@@ -8,7 +8,7 @@ reviewed_sha: fe2b9bc58af6c3eae0d0a9da64ac25a159db374f
 location: src/workspace.rs:5821
 provenance: undetermined
 first_bad:
-guard: the change that makes this test's failure report the registration's state and the writer's end beside the removal, meaning the removal access's result, its attempts and when the writer finished the tear relative to them, or any change to this test; keeping the assertion that the snapshot's registration is gone
+guard: any change to the snapshot cleanup's attempt in src/workspace.rs (the removal, its list, or the comparison of a listed path with the snapshot's) or to this test: it takes this finding up, says what the failure report printed on each red recorded here from 2026-11-29, and keeps the test's four assertions in their order with no retry, skip or weaker assertion
 ---
 
 # A snapshot's removal beside a tear its writer finished left the snapshot registered on a hosted Windows runner
@@ -388,3 +388,38 @@ gives the time the writer finished the tear, measured from the access's start be
 start and the deadline. It gives the snapshot's path as Upstroke spelled it, and whether the intent
 still exists. The listing stays in the message. There would be no retry, no skip and no weaker
 assertion.
+
+## What a failure of this test prints, from 2026-11-29
+
+This test's failure messages were changed on 2026-11-29 by the pull request on this finding's claim
+branch (ruling r125), which leaves this finding open. By line at `405864d0`, where the test is
+`src/workspace.rs:5797-5845`:
+
+- Before the writer is spawned, the test holds the snapshot's path and its intent's path
+  (`src/workspace.rs:5807`) and reads `contended_attempts` for the repository's common git dir
+  (`:5809-5810`).
+- Directly after the writer is joined, it builds one report (`:5817-5824`), which reads
+  `the cleanup held <path>; intent exists: <bool>; attempts failed: <n>; counted by the writer: <Some(n) or None>`.
+  `<path>` is the snapshot's path as Upstroke holds it. `intent exists` says whether the snapshot's
+  intent file exists after the drop. `attempts failed` is `contended_attempts` after the join less its
+  value before the spawn. `counted by the writer` is the count the writer saw move before it finished
+  the tear, or `None` when it saw none.
+- The messages of the first two assertions, `finished.is_some()` (`:5825`) and the directory gone
+  (`:5829`), end with `: ` and the report.
+- The registration assertion (`:5836`) prints `the snapshot's registration is gone: `, the report,
+  `; the cleanup's comparison finds it listed: `, a bool, `: ` and the listing. The bool is
+  `git_path_field_matches`, the comparison the cleanup's list uses, applied to the held path and each
+  `worktree ` line of the listing (`:5832-5835`).
+- The intent assertion (`:5841`) and its message are as before, and the four assertions keep their
+  conditions and their order.
+
+What a failure does not print: each attempt's removal exit status and words, and when the writer
+finished the tear relative to the attempts.
+
+No red of this test has printed the report yet: none is recorded in this file by 2026-11-29. A later
+red is recorded here with the values it prints: the assertion it failed at, `intent exists`,
+`attempts failed`, `counted by the writer` and, at the registration assertion, `finds it listed`.
+
+The change that takes this up keeps the test's four assertions in their order, with no retry, skip
+or weaker assertion, and says what the report printed on each red recorded here from 2026-11-29. It
+makes observable what the report does not print, above.
