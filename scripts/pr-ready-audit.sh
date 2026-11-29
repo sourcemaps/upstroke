@@ -1189,7 +1189,7 @@ audit_one() {
         fi
       fi
       # Commits the base already has arrived through a merge-in; only the branch's own count.
-      touched="$(git log --no-merges --name-only --format= "$reviewed..$head" --not "origin/$base" | sort -u)"
+      touched="$(git log --no-merges --no-renames --name-only --format= "$reviewed..$head" --not "origin/$base" | sort -u)"
       if [[ -n "$merge_edits" ]]; then
         moved="merge-edits:${merge_edits:0:7}"
       elif [[ -z "$touched" ]]; then
