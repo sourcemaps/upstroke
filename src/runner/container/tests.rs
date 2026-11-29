@@ -9873,3 +9873,38 @@ fn an_unanswered_docker_question_names_its_cancellation_only_when_its_stop_fired
         })
     );
 }
+
+#[test]
+fn an_unanswered_docker_question_names_its_cancellation_even_when_its_output_was_limited() {
+    use crate::agent::ProcessOutput;
+    let cli = DockerCli::default();
+    let op = RuntimeOp::Observe;
+    let args = ["ps", "--all"];
+    let limited = ProcessOutput {
+        code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        duration: Duration::from_millis(27),
+        timed_out: false,
+        output_limited: true,
+    };
+    let cancelled = crate::runner::Cancellation::new();
+    cancelled.cancel();
+
+    let mut cancelled_answer = None;
+    let stopped = cli.answer_recording_stop(op, "container", &args, &cancelled, |stop| {
+        cancelled_answer = Some(stop());
+        Ok(limited)
+    });
+    assert_eq!(cancelled_answer, Some(true));
+    assert_eq!(
+        stopped,
+        Err(RuntimeError::Failed {
+            operation: op,
+            detail: "`docker ps --all` ended before it answered: the bound it was asked under \
+                     passed, its invocation was cancelled, or a signal ended it; the end it met \
+                     was its invocation's cancellation, after 27 ms"
+                .to_owned(),
+        })
+    );
+}
