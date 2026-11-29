@@ -5804,23 +5804,39 @@ mod tests {
             .gate_snapshot_for_candidate_in_store(&parent, &candidate, &store)
             .expect("a gate snapshot");
         let root = snapshot.workspace().root().to_path_buf();
+        let (path, intent) = (snapshot.path.clone(), snapshot.intent_path.clone());
         let admin = plant_a_torn_registration(&repo, "foreign-remove");
+        let common = common_git_dir_of(&repo);
+        let before = crate::workspace_manager::contended_attempts(&common);
         let writer = OnceContended::spawn(common_git_dir_of(&repo), {
             let (admin, head) = (admin.clone(), parent.clone());
             move || finish_the_registration(&admin, &head)
         });
         drop(snapshot);
         let finished = writer.join();
+        let report = format!(
+            "the cleanup held {}; intent exists: {}; attempts failed: {}; counted by the \
+             writer: {:?}",
+            path.display(),
+            intent.exists(),
+            crate::workspace_manager::contended_attempts(&common) - before,
+            finished.map(|(count, ())| count)
+        );
         assert!(
             finished.is_some(),
-            "the removal failed on the tear at least once"
+            "the removal failed on the tear at least once: {report}"
         );
-        assert!(!root.exists(), "the snapshot's directory is gone");
+        assert!(!root.exists(), "the snapshot's directory is gone: {report}");
         let listed = String::from_utf8_lossy(&run_git(&repo, &["worktree", "list", "--porcelain"]))
             .into_owned();
+        let found = listed
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .any(|field| git_path_field_matches(field.as_bytes(), &path));
         assert!(
             !listed.contains("upstroke-gates-"),
-            "the snapshot's registration is gone: {listed}"
+            "the snapshot's registration is gone: {report}; the cleanup's comparison finds \
+             it listed: {found}: {listed}"
         );
         assert!(
             entries_of(&store.join("intents")).is_empty(),
