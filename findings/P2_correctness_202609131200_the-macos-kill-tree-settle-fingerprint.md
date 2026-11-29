@@ -173,6 +173,85 @@ is the job's only failure.
   fingerprint, which it describes as a live grandchild still holding the pipes after `kill_tree`
   returns.
 
+## A sighting on #447, 2026-11-28
+
+| run | job | date | branch | head |
+|---|---|---|---|---|
+| `46177525469` | `141079595753` | 2026-11-28T18:45:25Z | `fix-P3/correctness_an-add-refused-at-once-took-three-seconds-on-hosted-windows` | `fc135f3a` (checkout `cd22ec7`) |
+
+- **Run `46177525469`** (`pull_request`, #447 at `fc135f3a`), attempt 1, job `141079595753`,
+  `test (macos-latest, 12 of 12)`, on a GitHub-hosted `macos-latest` runner, image
+  `macos-26-arm64` version `20261123.0526.1` (log lines 17-18), 18:45:25Z to 18:54:23Z (the job's
+  record; inside the leg's 30-minute limit, `.github/workflows/ci.yml:281` at `cd22ec7`).
+- **The log.** `~/selfhost-findings-20261129/evidence/job-46177525469-141079595753.log`,
+  ANSI-stripped SHA-256 `3fdcea9cc43fa9bd1ff21f221ccc1f11b8e0a72bb547a5e4e11890361163035d`,
+  fetched for this record on 2026-11-29 and byte-identical (`cmp`) to the copy saved on 2026-11-28
+  (`~/selfhost-add-refusal-20261128/evidence/ci-46177525469/job-46177525469-141079595753.log`).
+  The log as fetched, before its ANSI escape sequences were removed, is byte-identical to that
+  copy's raw form and to the job's member, `39_test (macos-latest, 12 of 12).txt`, of a run log
+  archive saved at 18:55:44Z (`~/.cache/gh/run-log-46177525469-1795891502.zip`). Line 107:
+  `HEAD is now at cd22ec7 Merge fc135f3aef5e2f4a9e048f798a6b29b38e028f01 into d431d220f04a8fafd277b9bc55f4c113822167be`,
+  GitHub's merge of `fc135f3a` into `master` `d431d220`. Line 669:
+  `test agent::proc::tests::kill_tree_settles_the_whole_unix_group_before_it_returns ... FAILED`,
+  the only test line in the log that reads `... FAILED`. Lines 2974-2975: the panic at
+  `src/agent/proc/tests.rs:1263:5`, *"kill_tree returned while a member of the child's process group
+  was still running and still holding its pipes: only the direct child was killed"*. Line 2981:
+  `test result: FAILED. 2427 passed; 1 failed; 107 ignored; 0 measured; 1734 filtered out; finished in 311.68s`.
+- **From the run's attempt-1 job list**, not the log
+  (`~/selfhost-findings-20261129/evidence/job-records/run-46177525469-attempt-1-jobs.json`, SHA-256
+  `13e5cecc2066e8c8587360a394a13338cca66dc85f676e359a7f362e3435cccd`): 44 of the run's 46 jobs
+  succeeded, and the two failures were this job and the aggregate `upstroke-ci`
+  (job `141082064001`).
+- **What the test asserts, at `cd22ec7`:** `assert!(settled, …)` at `src/agent/proc/tests.rs:1263`,
+  in the test at line 1192, the assertion this file records. `src/agent/` at `cd22ec7` is
+  `d431d220`'s, and `git diff --name-only d431d220 cd22ec7` lists four paths, none under
+  `src/agent/`: `src/workspace_manager/tests.rs` and three finding files.
+
+**The same tree's passes**, each the same leg, each log with the test `... ok`:
+
+- Attempt 2 of the same run, a re-run of its failed jobs started at 19:00:05Z (the run's record),
+  job `141083567783`, 19:00:10Z to 19:08:10Z, on image version `20261123.0526.1` (line 18), checked
+  out `cd22ec7` (line 107); line 657 the test `... ok`; line 2968
+  `test result: ok. 2428 passed; 0 failed; 107 ignored; 0 measured; 1734 filtered out; finished in 294.64s`.
+  Attempt 2's job list
+  (`~/selfhost-findings-20261129/evidence/job-records/run-46177525469-attempt-2-jobs.json`, SHA-256
+  `ef8a2c98cecbdea03a098f61aa95b34ac6dbcb599116ae2ae7508ac6f3525928`) gives every job a new id; 44
+  of its 46 jobs carry attempt 1's start and end times exactly, and the two that do not are this
+  leg and the aggregate (job `141085824873`). Its log:
+  `~/selfhost-findings-20261129/evidence/job-46177525469-141083567783.log`, SHA-256
+  `4824cc3fde8a49e5dfc9ee1f80414aaee4a19d5dbc87f389cb15515105901c47`, byte-identical (`cmp`) to the
+  copy saved on 2026-11-28 beside the red's; as fetched, it is byte-identical to the member
+  `12_test (macos-latest, 12 of 12).txt` of a run log archive saved at 19:15:03Z
+  (`~/.cache/gh/run-log-46177525469-1795892405.zip`).
+- Run `46182469673` (`pull_request`, #447 at `fc135f3a`), job `141094891320`, 19:41:23Z to
+  19:52:04Z, on image version `20261117.0516.1` (line 18), checked out `cd22ec7` (line 107);
+  line 658 the test `... ok`; line 2970
+  `test result: ok. 2428 passed; 0 failed; 107 ignored; 0 measured; 1734 filtered out; finished in 331.58s`.
+- The merge-queue run `46184028819` (#447's entry), job `141099811383`, 19:59:57Z to 20:09:12Z, on
+  image version `20261123.0526.1` (line 18), checked out `9c983a86` (line 111), GitHub's merge of
+  `fc135f3a` into `d431d220`, whose tree, `d6654919`, is `cd22ec7`'s; line 659 the test `... ok`;
+  line 2970
+  `test result: ok. 2428 passed; 0 failed; 107 ignored; 0 measured; 1734 filtered out; finished in 302.88s`.
+- `master`'s push run `46184888869` of `9c983a86`, job `141102468695`, 20:09:29Z to 20:17:42Z, on
+  image version `20261123.0526.1` (line 18), checked out `9c983a86` (line 111); line 658 the test
+  `... ok`; line 2969
+  `test result: ok. 2428 passed; 0 failed; 107 ignored; 0 measured; 1734 filtered out; finished in 257.48s`.
+
+The last three logs, as GitHub's API serves them with ANSI escape sequences removed, each fetched
+for this record on 2026-11-29, with no earlier copy found on the operator's machine
+(`~/selfhost-findings-20261129/evidence/earlier-copies/search.txt`):
+`~/selfhost-findings-20261129/evidence/job-46182469673-141094891320.log`, SHA-256
+`eed0bad36b582093cb5024c1f41862af7792f89cd8cc973da57348a5c058a56d`;
+`~/selfhost-findings-20261129/evidence/job-46184028819-141099811383.log`, SHA-256
+`07d1ec8b2c936abc975c6fb4e7968439c87c98a33958bd336c12822d2a99acd8`; and
+`~/selfhost-findings-20261129/evidence/job-46184888869-141102468695.log`, SHA-256
+`6e83cbfb7ecd41cb1beb64a0ee10353c02e6321ee78656c43f474d63f8c6593b`.
+
+- **Established:** the same assertion failed once more on hosted macOS, on a change with no file
+  under `src/agent/`, and the same tree passed it in each of the four runs above, all after it.
+- **Not established:** which process held the pipes' writer, or the errno of the last read.
+- **Not established: the rate.**
+
 ## What the change that takes this up should do
 
 Read the settle predicate at `src/agent/proc/tests.rs:879` against what `kill_tree` actually

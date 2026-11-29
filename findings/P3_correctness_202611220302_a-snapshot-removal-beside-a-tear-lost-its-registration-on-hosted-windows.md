@@ -261,6 +261,113 @@ Their logs, as GitHub's API serves them with ANSI escape sequences removed:
   finished the tear relative to them.
 - **Not established: the rate.**
 
+## A third sighting, on hosted macOS, 2026-11-28
+
+| run | job | platform | date | pull request | head |
+|---|---|---|---|---|---|
+| `46185777847` (`pull_request`), attempt 1 | `141105240146`, `test (macos-latest, 4 of 12)` | a GitHub-hosted `macos-latest` runner, image `macos-26-arm64` version `20261123.0526.1` (log lines 17-18) | 2026-11-28, 20:19:23Z to 20:21:14Z (the job's record; inside the leg's 30-minute limit, `.github/workflows/ci.yml:281`) | #448 | `73e16c0a`, GitHub's merge of #448's head `80dfbaf8` into `master` `d431d220` (log line 107) |
+
+The file's id, name and title say Windows, where its first two sightings were; this sighting is on
+hosted macOS.
+
+Read from the job's log as GitHub's API serves it, with ANSI escape sequences removed
+(`~/selfhost-findings-20261129/evidence/job-46185777847-141105240146.log`, SHA-256
+`bf0c902660895b0db1fb53562750fae5068576c8bc07c94f21fef6f64a178e2d`, fetched for this record on
+2026-11-29; byte-identical (`cmp`) to the copy saved on 2026-11-28,
+`~/selfhost-findings-20261128b/evidence/r120-scratch/step4-red/job-46185777847-141105240146.log`):
+
+- Line 475:
+  `test workspace::tests::a_snapshot_removal_beside_a_tear_its_writer_finishes_takes_the_registration ... FAILED`.
+  It is the only test line in the log that reads `... FAILED`.
+- Line 547: the test panicked at `src/workspace.rs:5821:9`. Lines 548 to 560 give the message,
+  "the snapshot's registration is gone:", and then the listing.
+- In the listing, the snapshot is the entry at line 552,
+  `/private/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/upstroke-legacy-remove-tear-QP687SXY6H/gate-store/worktrees/upstroke-gates-10349-01M8HX34N0CVGR1YQSXR4XXVJP`,
+  with `detached` (line 554) and `prunable gitdir file points to non-existent location` (line 555).
+- The foreign entry is at line 557, spelled
+  `/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/upstroke-legacy-remove-tear-QP687SXY6H/foreign-remove-checkout`,
+  with `HEAD 8fbecfaeb790f24e996fdc1266124ac95c849c60` (line 558), `detached` (line 559) and
+  `prunable gitdir file points to non-existent location` (line 560). The repository, at line 548, is
+  spelled
+  `/private/var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/upstroke-legacy-remove-tear-QP687SXY6H/repo`.
+  The foreign entry's `gitdir` is the one the fixture writes (`src/workspace.rs:5551-5554`). The log
+  does not show how Upstroke spelled the snapshot's path.
+- Line 568:
+  `test result: FAILED. 108 passed; 1 failed; 15 ignored; 0 measured; 4145 filtered out; finished in 43.00s`,
+  after line 391, `Running unittests src/lib.rs`, the log's only `Running` line, and line 393,
+  `running 124 tests`.
+
+Read from the run's attempt-1 job list as GitHub's API serves it, not from the log
+(`~/selfhost-findings-20261129/evidence/job-records/run-46185777847-attempt-1-jobs.json`, SHA-256
+`f2360a7d1cc003076f5cf596d8033f36a279db05869045bf1e0495cc70c490c8`): 44 of the run's 46 jobs
+succeeded, and the two failures were this job and the aggregate `upstroke-ci` (job `141107867673`).
+
+**What the test asserts**, by line at `73e16c0a`. There `src/workspace.rs` is blob `b0015641`, as at
+`fe2b9bc5`, where this file's first sighting read it, and at `master` `f71d591a`. The test is at
+line 5797, and the assertions this file lists are at their lines: `finished.is_some()` (`:5814`),
+the directory gone (`:5818`), and the listing with no `upstroke-gates-` entry (`:5821`), the one
+that failed; the first two run before it, so they held.
+
+On macOS the path comparison compiled is the `#[cfg(unix)]` arm of `git_path_field_matches`
+(`src/workspace.rs:2628-2632`), which compares Git's field with the bytes of the path as Upstroke
+holds it; the arm this file's second reading cites, `:2634-2638`, is the `#[cfg(windows)]` one.
+Read at `73e16c0a`, not run.
+
+**What #448 changed:** eleven finding files (`git diff --name-only d431d220 73e16c0a`), and nothing
+outside `findings/`.
+
+**The same tree passed.** Run `46182583568` (`pull_request`, #448 at `80dfbaf8`), job
+`141095311147`, the same leg, 19:42:55Z to 19:47:34Z, on image version `20261123.0526.1` (line 18),
+checked out `73e16c0a` (line 107:
+`HEAD is now at 73e16c0 Merge 80dfbaf8f2cbef3aaa6d14ea090273da1160ca9f into d431d220f04a8fafd277b9bc55f4c113822167be`):
+line 478 logs
+`test workspace::tests::a_snapshot_removal_beside_a_tear_its_writer_finishes_takes_the_registration ... ok`,
+and line 544 reads
+`test result: ok. 109 passed; 0 failed; 15 ignored; 0 measured; 4145 filtered out; finished in 100.25s`.
+Attempt 2 of run `46185777847`, a re-run of the failed jobs (ruling r120 step 8), job
+`141109636682`, 20:35:28Z to 20:39:39Z, on image version `20261123.0526.1` (line 18), checked out
+`73e16c0a` (line 107): line 477 logs the test `... ok`, and line 543 reads
+`test result: ok. 109 passed; 0 failed; 15 ignored; 0 measured; 4145 filtered out; finished in 81.41s`.
+Attempt 2's job list
+(`~/selfhost-findings-20261129/evidence/job-records/run-46185777847-attempt-2-jobs.json`, SHA-256
+`38ece33e0ffd73d59e10749950e01342102afca233691e2a8f6aebc48daaf431`) gives every job a new id; 44 of
+its 46 jobs carry attempt 1's start and end times exactly, and the two that do not are this leg and
+the aggregate `upstroke-ci` (job `141110765623`). The two logs, as GitHub's API serves them with
+ANSI escape sequences removed:
+`~/selfhost-findings-20261129/evidence/job-46182583568-141095311147.log`, SHA-256
+`b8ea84c9cc8ad7a93d0d94b77102923d67126d74bf5ebfb8b5adf69e25da3475`, fetched for this record on
+2026-11-29, with no earlier copy found on the operator's machine
+(`~/selfhost-findings-20261129/evidence/earlier-copies/search.txt`); and
+`~/selfhost-findings-20261129/evidence/job-46185777847-141109636682.log`, SHA-256
+`28589454adfac671e606656f289a82f9e62842125e38b1ddb1895e49d83a9ddb`, byte-identical (`cmp`) to the
+copy saved on 2026-11-28 beside the red's.
+
+**On a later `master`, the same head passed it too.** The merge-queue run `46188151786`, job
+`141112616274`, the same leg, 20:46:38Z to 20:48:48Z, and `master`'s push run `46188945196`, job
+`141115098180`, 20:56:01Z to 21:01:35Z, each checked out `f71d591a` (line 111 of each), #448's head
+merged into #447's merge `9c983a86`. That is not the same tree:
+`git diff --name-only 73e16c0a f71d591a` lists #447's four paths, `src/workspace_manager/tests.rs`
+and three finding files, this one among them. Lines 476 and 479 log the test `... ok`. Their logs:
+`~/selfhost-findings-20261129/evidence/job-46188151786-141112616274.log`, SHA-256
+`96f8f13203e96cb60cbf9a4008e110aa969f77087bd8def006a8717f6a23c950`, and
+`~/selfhost-findings-20261129/evidence/job-46188945196-141115098180.log`, SHA-256
+`af32a7805683012897b1b9040b2ea94f187efbca35ccd6919fb2a8a49bb818ef`, each fetched for this record
+on 2026-11-29, with no earlier copy found (the same search).
+
+**What is and is not established for this sighting.**
+
+- **Established:** the same assertion failed once on a hosted macOS runner, on a change of finding
+  files alone; the same tree passed this test in run `46182583568` and in the run's attempt 2.
+- The log does not show the cleanup's result, how many attempts the access made, or when the writer
+  finished the tear relative to them.
+- **Not established: the rate.**
+- `FUD-FULL-NONCANONICALSTORE`
+  (`findings/P3_correctness_202610132109_a-non-canonical-store-path-lets-a-failed-snapshot-removal-pass.md:24-34`)
+  records that with the snapshot store behind a symlink, macOS's `/var` to `/private/var` among its
+  examples, the cleanup's attempt returns `Ok` after a removal that failed on another checkout's
+  torn `commondir`, leaving the snapshot's registration of a deleted directory behind, and that this
+  was executed with the test fixture under a `TMPDIR` behind a symlink.
+
 ## What the change that takes this up should do
 
 - **Make the failure report the registration's state and the writer's end beside the removal**,
