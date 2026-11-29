@@ -41,7 +41,8 @@ guard: a pull request of its own that makes the range listing hold exactly the c
   `findings-in-range.sh` blob `9ba8eacd`, `changed-in-range.sh` blob `a1465bdd`,
   `validate-pr-branch.sh` blob `9cb15f2b`
   (`~/selfhost-findings-20261129/evidence/repro-clock-skew/scripts.txt`). The two histories differ
-  only in T1 to T7's committer dates: one second apart after R, or all one second before R
+  only in T1 to T7's author and committer dates, which the fixture's line 40 sets, for each commit,
+  from one value: one second apart after R, or all one second before R
   (`~/selfhost-findings-20261129/scripts/repro-clock-skew.sh`, SHA-256
   `a1a5dad9b843820c83045c13ff2dba5aa01fa5a40d0a94c143b9b6b7539c42f9`). By log line, in
   `~/selfhost-findings-20261129/evidence/repro-clock-skew/`: under the skew, `case1-skew.log` lines
@@ -67,8 +68,7 @@ guard: a pull request of its own that makes the range listing hold exactly the c
   walk stops is that pass's citation, not read here.
 - **Not run:** another Git, the hosted runner's among them; the workflow on GitHub; fewer than
   seven target commits; more than one merge base; the audit's walk at
-  `scripts/pr-ready-audit.sh:1162`; a range of this repository's history in which epoch-dated
-  commits lie between a merge base and an ancestor the head reaches another way.
+  `scripts/pr-ready-audit.sh:1162`.
 - **The dates.** 241 commits on `master` carry the epoch as their committer date
   (`git rev-list --count --before=1971-01-01 origin/master`); the engine sets it
   (`src/workspace_manager.rs:7350-7353`). That date is not this finding.
@@ -78,9 +78,10 @@ guard: a pull request of its own that makes the range listing hold exactly the c
 Graded by ruling r122:
 
 - Only a `fix-P<n>/` name is resolved against the three listings
-  (`.github/scripts/validate-pr-branch.sh:3268-3274`). The two listings that judge every pull
-  request, `changed-paths` and `added-findings`, came out the same under both dates, so no path,
-  diff or severity check moves.
+  (`.github/scripts/validate-pr-branch.sh:3268-3274`). The validator's other two listings,
+  `added-findings`, which judges the files any pull request adds or renames under `findings/`
+  (`:3311-3313`), and `changed-paths`, which confines a `findings/` branch to the ledger
+  (`:3315-3321`), came out the same under both dates, so no path, diff or severity check moves.
 - `PR269-R2-UNION-SCOPE-FALSE-REFUSAL`
   (`findings/P2_correctness_202609111806_the-merge-base-union-can-fail-a-pull-request-over-an-unchanged-finding.md`)
   is P2 because its refusal comes from those two listings (its `:16-19`).
