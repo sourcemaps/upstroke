@@ -794,7 +794,7 @@ nothing else: not the prose, and not `via`. Admitted, the record replaces those 
 fields in the run's registry and records its id; the registry digest the run recorded at its start
 is not compared again.
 
-Every field is required, as every schema-4 payload field is, and the payload, its author and each
+Every field of the record is required, and the payload, its author and each
 op deny unknown fields. An older binary refuses a log holding the record. One that reads schema 4
 accepts the header, which still says 4, and refuses the log at the record's line, as a rewritten
 log, with serde's "unknown variant" as the detail.

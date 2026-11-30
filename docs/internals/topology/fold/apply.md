@@ -202,8 +202,10 @@ registered and named once, and the order of the ops changes nothing.
 count or generation; no question, lease, queue entry or transaction; and not the
 frozen inputs or the digests `run_started` recorded, which a replay still
 authenticates against the plan the run froze. The edit is text in the registry
-entry, and later checks read it from there: the task's next dispatch is checked
-against the region its new hints derive. A task parked on a question stays
+entry, and later checks read it from there: an original task's next dispatch is
+checked against the region its new hints derive. A repair's is not: a repair is
+dispatched inside its root's lineage lease and takes no lease of its own, so an
+edit of a repair's hints moves no region. A task parked on a question stays
 parked until the question is answered, and a task's ladder position is the one
 the log gave it.
 

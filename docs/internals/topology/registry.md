@@ -154,7 +154,8 @@ registers it and has to be readable without the run header beside it.
 ## `pub struct FrozenTaskSpec {`
 
 Everything about a task that is not its identity, its dependencies, or how
-it is run — frozen at registration.
+it is run — frozen at registration, except that a `plan_amended` edit
+replaces its title, body, acceptance and path hints (`amend_text`).
 
 ## `pub struct FrozenReviews {`
 
