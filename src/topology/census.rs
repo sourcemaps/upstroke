@@ -6137,4 +6137,147 @@ pub(crate) mod tests {
             "{rendered}"
         );
     }
+
+    #[test]
+    fn every_seeded_census_accepts_one_amendment_and_refuses_its_repeat() {
+        for member in family().iter().filter(|member| member.restricted) {
+            let name = member.name;
+            let census = member.census;
+            let amended: Vec<bool> = census
+                .states()
+                .iter()
+                .map(|state| {
+                    state.trace.iter().any(|event| {
+                        matches!(
+                            &event.body,
+                            TopologyEventBody::PlanAmended { data }
+                                if data.amendment.0 == BODY_AMENDMENT
+                        )
+                    })
+                })
+                .collect();
+            let mut landed: BTreeSet<usize> = BTreeSet::new();
+            for transition in census.transitions() {
+                let label = &*transition.label;
+                let TransitionOutcome::Accepted { to } = transition.outcome else {
+                    continue;
+                };
+                if !label.starts_with("plan_amended/edit-body/") {
+                    continue;
+                }
+                let from = transition.from;
+                assert!(
+                    !amended[from] && amended[to],
+                    "{name}: state {from} accepted `{label}` into state {to}, and an edit is \
+                     accepted only before its id is applied"
+                );
+                landed.insert(to);
+            }
+            assert!(
+                !landed.is_empty(),
+                "{name}: the edit offer is accepted in some state"
+            );
+            for to in landed {
+                let fold = &census.states()[to].fold;
+                let mut repeats = 0;
+                for transition in census.outgoing(to) {
+                    let label = &*transition.label;
+                    if !label.starts_with("plan_amended/edit-body/") {
+                        continue;
+                    }
+                    let TransitionOutcome::Refused { reason } = &transition.outcome else {
+                        panic!("{name}: state {to} accepted `{label}` again");
+                    };
+                    let offer = amended_body_offer(fold).expect("the edit is offered");
+                    assert_eq!(
+                        offer.label, label,
+                        "{name}: state {to}: the refusal is of the generator's own edit"
+                    );
+                    let error = refusal_of(fold, &offer.event);
+                    assert!(
+                        matches!(
+                            &error,
+                            FoldError::AmendmentRefused { amendment, refusal }
+                                if amendment == BODY_AMENDMENT
+                                    && format!("{refusal:?}") == "AlreadyApplied"
+                        ),
+                        "{name}: state {to} refused `{label}` for another reason: {error}"
+                    );
+                    assert_eq!(
+                        &**reason,
+                        error.to_string(),
+                        "{name}: state {to}: the census records the fold's own refusal"
+                    );
+                    repeats += 1;
+                }
+                assert!(
+                    repeats > 0,
+                    "{name}: state {to}, reached through an accepted edit, offers the edit again"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn an_amended_run_explores_under_the_full_generator() {
+        let spec_of = |fold: &TopologyFold| {
+            fold.registry()
+                .and_then(|registry| registry.get(ALEPH))
+                .map(|entry| entry.spec.clone())
+        };
+        let mut start = started();
+        let mut edited = spec_of(&start).expect("aleph is registered");
+        edited.title = format!("{}, amended", edited.title);
+        edited.body = AMENDED_BODY.to_owned();
+        edited.acceptance = vec!["aleph's amended acceptance holds".to_owned()];
+        let amendment = plan_amended(
+            BODY_AMENDMENT,
+            vec![crate::topology::events::AmendOp::EditSpec {
+                key: ALEPH,
+                title: edited.title.clone(),
+                body: edited.body.clone(),
+                acceptance: edited.acceptance.clone(),
+                path_hints: edited.path_hints.clone(),
+            }],
+        );
+        let mut seed = vec![run_started_event()];
+        apply_seed_event(&mut start, &mut seed, amendment.clone());
+        assert_eq!(
+            spec_of(&start).as_ref(),
+            Some(&edited),
+            "the seed holds aleph's edited text"
+        );
+        let census = Census::explore(
+            start,
+            seed,
+            CensusBounds {
+                max_states: 3_000,
+                ..CensusBounds::default()
+            },
+            classes,
+        );
+        assert_eq!(
+            census.states()[0].trace,
+            [run_started_event(), amendment],
+            "the amended run's trace is its start and the edit"
+        );
+        assert!(
+            census.states().len() > 1,
+            "the amended run explores past its seed"
+        );
+        for state in census.states() {
+            let id = state.id;
+            let replayed = TopologyFold::replay(inputs(), &state.trace)
+                .unwrap_or_else(|error| panic!("state {id} does not replay: {error}"));
+            assert!(
+                replayed.state() == state.fold.state(),
+                "state {id} replays to a different state"
+            );
+            assert_eq!(
+                spec_of(&state.fold).as_ref(),
+                Some(&edited),
+                "state {id} no longer holds aleph's edited text"
+            );
+        }
+    }
 }
