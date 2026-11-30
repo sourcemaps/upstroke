@@ -420,9 +420,19 @@
 #                                push that moved a file from outside the ledger into findings/
 #                                read `ledger-only` and kept the review, READY, instead of
 #                                `repairs`, NEEDS-ATTEST, and an unwitnessed `fixed` row it
-#                                satisfies blocked as `fixed-but-head-unmoved`; or the read
-#                                reached past a rename, so that an addition under findings/, or
-#                                a rename inside it, stopped reading `ledger-only` as before
+#                                satisfies blocked as `fixed-but-head-unmoved`; or the second
+#                                read, of the paths removed outside the ledger, missed one: a move
+#                                into reviews/FINDINGS.md, a move behind a merge that equals its
+#                                first parent outside the ledger, or a move audited from a
+#                                subdirectory or under an inherited GIT_LITERAL_PATHSPECS; or a
+#                                rename's source was judged as Git prints it, so a rename inside
+#                                the ledger from a name Git quotes read `repairs`, NEEDS-ATTEST,
+#                                instead of READY, and credited a `fixed` row it does not satisfy;
+#                                or a first read that failed was swallowed, and the second read's
+#                                answer printed a row at status 0; or an addition under findings/,
+#                                or a rename inside it, stopped reading `ledger-only` as before.
+#                                The preflights read the history the cases stand on, unforced, so
+#                                a runner whose settings change what Git lists fails there
 set -euo pipefail
 export PATH="/usr/bin:/bin:$PATH"
 # NOTHING HERE WRITES INTO THE TREE IT JUDGES. This gate runs `scripts/pr-review-parse.py`
@@ -9248,24 +9258,71 @@ expect "MUT-BODY-VALIDATOR-MISSING library control" "$policy_present_status" 0
 # push that moved `src/lib.rs` to `findings/lib.md` was listed as `findings/lib.md`, every listed
 # path was in the ledger, and the review was kept across a push that took a file outside the ledger
 # out of the tree -- READY, where it is `repairs` and NEEDS-ATTEST -- while an unwitnessed `fixed`
-# row the same push satisfies blocked as `fixed-but-head-unmoved`. The history is the finding's
-# experiment E1, in a repository of its own: a base, the reviewed commit on it, and three heads on
-# the reviewed commit, which are the move, an addition under findings/ and a rename inside
-# findings/. The first two cases fail on the read without `--no-renames`. The last two read
-# `ledger-only` with it as they did before it, so the flag is not a read that stopped seeing the
-# ledger.
+# row the same push satisfies blocked as `fixed-but-head-unmoved`. Listing both ends of every
+# rename instead, with `--no-renames`, was wrong the other way: Git prints a path holding a byte
+# outside ASCII in double quotes, the walk counts a line that begins with a quote as outside the
+# ledger, and a rename inside the ledger away from such a name read `repairs`, NEEDS-ATTEST, where
+# master read READY, and credited an unwitnessed `fixed` row that master blocked.
+#
+# SO THE READ IS TWO READS, joined by `&&` and sorted as one list. The first is master's, byte for
+# byte. The second lists removed paths alone, by `--diff-filter=D`, outside findings/ and
+# reviews/findings/, and it chooses them by pathspec, on each path's own bytes, so Git's quoting of
+# what it prints never decides which side of the ledger a path is on. Against master's read, the
+# one answer this can change is `ledger-only` to `repairs`. What each part of the second read does,
+# and the case below that fails without it:
+#   - `--no-renames`. For a move into findings/ or reviews/findings/ the pathspec has dropped the
+#     destination before Git pairs renames, so the source is a removal already; the flag is what
+#     makes it one when the destination is reviews/FINDINGS.md, the one name the walk counts as
+#     ledger that the pathspec keeps. [move into reviews/FINDINGS.md]
+#   - `--full-history`. A pathspec makes `git log` prune history, and a move behind a merge that
+#     equals its first parent outside the ledger would never be visited. [move behind a merge]
+#   - The `:(top)` forms. `.` and a plain `:(exclude)` are relative to the directory the audit is
+#     run from. [move, from a subdirectory]
+#   - `env -u`. An inherited GIT_LITERAL_PATHSPECS, GIT_ICASE_PATHSPECS, GIT_GLOB_PATHSPECS or
+#     GIT_NOGLOB_PATHSPECS changes what the pathspecs mean: under the first, `:(top)` is read as
+#     the name of a file, and the read lists nothing. [move, inherited literal pathspecs]
+#   - `&&`, not `;`. Bash clears errexit inside a command substitution, so after a `;` a first
+#     read that failed, on an object it could not read, would be swallowed and the second read's
+#     answer would stand. [unreadable object]
+#   - Each exclude. Without one, the second read lists the source in that directory as Git prints
+#     it, quoted, and the walk counts it as outside. [rename inside, quoted source]
+# reviews/FINDINGS.md is not excluded: the walk matches that name exactly, and counts anything
+# under a directory of that name as outside.
+#
+# The history is the finding's experiment E1, grown, in a repository of its own. The base also
+# holds a finding named with `\303\251`, under findings/ and under reviews/findings/, and a
+# forty-line notes/guide.md. Six heads stand on the reviewed commit: E1's move, an addition under
+# findings/, a rename inside findings/, the rename of both `\303\251` files to the same names with
+# `e`, a move to reviews/FINDINGS.md, and a rename of notes/guide.md with one line changed. A
+# second reviewed commit on the base only adds src/added.rs, and the merge case stands on it. E1's
+# move is audited again from notes/ and under GIT_LITERAL_PATHSPECS=1, and the guide's rename in
+# a copy of the repository that has lost the guide's first blob.
 move_repo="$tmp/move-repo"
 git init -q "$move_repo"
-# The read under test must face the rename detection Git applies to `git log` by default, whatever
-# a runner's global or system configuration says: turned off there, the move would be listed as a
-# deletion and an addition with or without the flag, and the first two cases would pass on the
-# defect. Set in the repository, it is on.
+# The reads under test must face what Git does by default, whatever a runner's global or system
+# configuration says: rename detection on for `git log`, and a path holding a byte outside ASCII
+# printed in quotes. Set in the repository, both hold against those files. A setting made for the
+# command overrides the repository's -- `git -c`, or a GIT_CONFIG_PARAMETERS the runner hands
+# down -- and under one the preflights below fail, rather than let a case pass on a read it no
+# longer tests.
 git -C "$move_repo" config diff.renames true
-mkdir -p "$move_repo/src/deep" "$move_repo/notes" "$move_repo/findings"
+git -C "$move_repo" config core.quotePath true
+mkdir -p "$move_repo/src/deep" "$move_repo/notes" "$move_repo/findings" \
+  "$move_repo/reviews/findings"
 printf '%s\n' 'fn main() {}' > "$move_repo/src/lib.rs"
 printf '%s\n' a > "$move_repo/src/deep/a.rs"
 printf '%s\n' backlog > "$move_repo/notes/backlog.md"
 printf '%s\n' --- 'id: OLD' --- > "$move_repo/findings/old.md"
+# The finding named with `\303\251`, its bytes written through printf; its name as Git prints it,
+# quoted; and the same name with `e`. The two files carry an id each, so Git pairs each rename
+# below by its content and never has to choose between two identical blobs.
+move_cafe="$(printf 'P3_correctness_202611290100_caf\303\251-note.md')"
+move_cafe_quoted='P3_correctness_202611290100_caf\303\251-note.md'
+move_cafe_ascii=P3_correctness_202611290100_cafe-note.md
+printf '%s\n' --- 'id: CAFE-NOTE' --- > "$move_repo/findings/$move_cafe"
+printf '%s\n' --- 'id: CAFE-NOTE-EARLIER' --- > "$move_repo/reviews/findings/$move_cafe"
+# Forty distinct lines, so that Git pairs a rename of the guide that changes one of them.
+printf 'Guide line %s, as the base wrote it.\n' {1..40} > "$move_repo/notes/guide.md"
 git -C "$move_repo" add -A
 git -C "$move_repo" -c user.email=t@example -c user.name=t \
   commit -q -m "the base the review was made against"
@@ -9290,15 +9347,86 @@ git -C "$move_repo" mv findings/old.md findings/renamed.md
 git -C "$move_repo" -c user.email=t@example -c user.name=t \
   commit -q -m "rename a finding inside findings/"
 move_head_rename="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv "findings/$move_cafe" "findings/$move_cafe_ascii"
+git -C "$move_repo" mv "reviews/findings/$move_cafe" "reviews/findings/$move_cafe_ascii"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename both quoted findings inside the ledger"
+move_head_quoted="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv src/lib.rs reviews/FINDINGS.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "move src/lib.rs to reviews/FINDINGS.md"
+move_head_ledger_file="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv notes/guide.md notes/handbook.md
+{ printf 'Guide line %s, as the base wrote it.\n' {1..19}
+  printf '%s\n' 'Guide line 20, changed as the guide was renamed.'
+  printf 'Guide line %s, as the base wrote it.\n' {21..40}; } > "$move_repo/notes/handbook.md"
+git -C "$move_repo" add notes/handbook.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename notes/guide.md, changing one line"
+move_head_guide="$(git -C "$move_repo" rev-parse HEAD)"
+# The merge case. A second reviewed commit, on the base, only adds src/added.rs; after it X moves
+# that file into findings/, G is an empty commit on the base, and M merges X into G as Git's own
+# merge does, first parent G. Outside the ledger M is G, so a read whose pathspec prunes history
+# follows G alone and never reaches X.
+git -C "$move_repo" checkout -q --detach "$move_base"
+printf '%s\n' 'pub fn added() {}' > "$move_repo/src/added.rs"
+git -C "$move_repo" add src/added.rs
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "the second head a review read, which adds src/added.rs"
+move_reviewed_added="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" mv src/added.rs findings/added.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "X: move src/added.rs into the ledger"
+move_merge_x="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" checkout -q --detach "$move_base"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q --allow-empty -m "G: an empty commit on the base"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  merge -q --no-ff -m "M: merge X into G" "$move_merge_x"
+move_head_merge="$(git -C "$move_repo" rev-parse HEAD)"
 git -C "$move_repo" remote add origin "$move_repo"
 git -C "$move_repo" update-ref refs/remotes/origin/master "$move_base"
-# The history is what it says, so a case below is about the read and not about a head built wrong:
-# with rename detection on, Git lists the move against the reviewed commit as one rename record.
-expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW the move head" \
+# The copy the unreadable-object case runs in, made once every head is committed: the whole
+# repository, less the loose object of the guide's first blob, which the first read has to open to
+# pair the guide's rename.
+move_lost_repo="$tmp/move-repo-lost-blob"
+cp -R "$move_repo" "$move_lost_repo"
+move_lost_blob="$(git -C "$move_repo" rev-parse "$move_base:notes/guide.md")"
+rm -f "$move_lost_repo/.git/objects/${move_lost_blob:0:2}/${move_lost_blob:2}"
+# PREFLIGHTS. The history is what it says, so a case below is about the read and not about a head
+# built wrong: the move under a forced `-M`, and then, unforced as the audit's first read is, each
+# rename a case turns on and the quoted head's removals. A runner whose own settings turn rename
+# detection or quoting off fails here, where its cases could pass on a read they no longer test.
+# Each listing is compared whole and, when it differs, printed on one line.
+move_listing() {  # move_listing CASE GOT WANT
+  [[ "$2" == "$3" ]] || error "$1: got [${2//$'\n'/ }], want [${3//$'\n'/ }]"
+}
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the move, under -M" \
   "$(git -C "$move_repo" diff --name-status -M "$move_reviewed" "$move_head_move")" \
   $'R100\tsrc/lib.rs\tfindings/lib.md'
-# The two reviews of the reviewed commit, in the workflow's fenced form: one with nothing to fix,
-# and one with an unwitnessed P3 that carries no MUST text.
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the move" \
+  "$(git -C "$move_repo" log --format= --name-status "$move_reviewed..$move_head_move")" \
+  $'R100\tsrc/lib.rs\tfindings/lib.md'
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the move behind a merge" \
+  "$(git -C "$move_repo" log --format= --name-status "$move_reviewed_added..$move_head_merge")" \
+  $'R100\tsrc/added.rs\tfindings/added.md'
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the move into reviews/FINDINGS.md" \
+  "$(git -C "$move_repo" log --format= --name-status "$move_reviewed..$move_head_ledger_file")" \
+  $'R100\tsrc/lib.rs\treviews/FINDINGS.md'
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the quoted head" \
+  "$(git -C "$move_repo" log --format= --name-status "$move_reviewed..$move_head_quoted")" \
+  "$(printf 'R100\t"%s"\t%s\n' "findings/$move_cafe_quoted" "findings/$move_cafe_ascii" \
+    "reviews/findings/$move_cafe_quoted" "reviews/findings/$move_cafe_ascii")"
+move_listing "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [preflight] the quoted head's removals" \
+  "$(git -C "$move_repo" log --no-renames --diff-filter=D --format= --name-only \
+    "$move_reviewed..$move_head_quoted")" \
+  "$(printf '"%s"\n' "findings/$move_cafe_quoted" "reviews/findings/$move_cafe_quoted")"
+# The reviews, in the workflow's fenced form: of the reviewed commit, one with nothing to fix and
+# one with an unwitnessed P3 that carries no MUST text; of the second reviewed commit, one with
+# nothing to fix.
 { printf 'Reviewed head: %s\n\n```json\n' "$move_reviewed"
   printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"PASS","findings":[]}' \
     "$move_reviewed" "$move_base"
@@ -9307,12 +9435,17 @@ expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW the move head" \
   printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[%s]}' \
     "$move_reviewed" "$move_base" '{"id":"DOC-ISSUE","severity":"P3"}'
   printf '\n```\n'; } > "$tmp/move-doc-issue.md"
+{ printf 'Reviewed head: %s\n\n```json\n' "$move_reviewed_added"
+  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"PASS","findings":[]}' \
+    "$move_reviewed_added" "$move_base"
+  printf '\n```\n'; } > "$tmp/move-pass-added.md"
 accept_ledger "$tmp/move-fixed-row.md" DOC-ISSUE P3 fixed
 expect "MUT-BODY-POLICY-DIVERGES [move-fixed-row] policy" "$(body_policy "$tmp/move-fixed-row.md")" pass
-move_run() {  # move_run HEAD REVIEW BODY: "<status>|<the audit's output, on one line>"
+move_run() {  # move_run HEAD REVIEW BODY [DIR]: "<status>|<the audit's output, on one line>"
+  # The audit runs in DIR, which is the repository's root when none is given.
   local out status=0
-  out="$(cd "$move_repo" && STUB_BRANCH=feature/a-slug STUB_REVIEW_BODY="$2" STUB_LEDGER_BODY="$3" \
-    STUB_HEAD="$1" \
+  out="$(cd "${4:-$move_repo}" && STUB_BRANCH=feature/a-slug STUB_REVIEW_BODY="$2" \
+    STUB_LEDGER_BODY="$3" STUB_HEAD="$1" \
     PATH="$accept_gh:$PATH" bash "$root/scripts/pr-ready-audit.sh" 999 2>&1)" || status=$?
   printf '%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")"
 }
@@ -9333,7 +9466,8 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row]" "$got" " moved=re
   && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row]: a repair push left its fixed row unmet: [$got]"
 [[ "$got" == *GH-UNSTUBBED* ]] \
   && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row]: the audit made a call this case does not model: [$got]"
-# An addition under findings/, and a rename inside it, touch the ledger alone and keep the review.
+# An addition under findings/, and a rename inside it, touch the ledger alone and keep the review,
+# as they did before the second read: it is not a read that stopped seeing the ledger.
 got="$(move_run "$move_head_addition" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY")"
 expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [addition] status" "${got%%|*}" 0
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [addition]" "$got" " READY "
@@ -9346,6 +9480,68 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside]" "$got" " READY "
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside]" "$got" " moved=ledger-only "
 [[ "$got" == *GH-UNSTUBBED* ]] \
   && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside]: the audit made a call this case does not model: [$got]"
+# A rename inside the ledger away from a name Git quotes, under each review: it touches the ledger
+# alone, so it keeps the review, READY, and a `fixed` row it does not satisfy stays unmet.
+got="$(move_run "$move_head_quoted" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source]" "$got" " READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source]" "$got" " moved=ledger-only "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source]: the audit made a call this case does not model: [$got]"
+got="$(move_run "$move_head_quoted" "$tmp/move-doc-issue.md" "$tmp/move-fixed-row.md")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source, fixed row] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source, fixed row]" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source, fixed row]" "$got" \
+  " moved=ledger-only "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source, fixed row]" "$got" \
+  "blockers=fixed-but-head-unmoved:DOC-ISSUE "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted source, fixed row]: the audit made a call this case does not model: [$got]"
+# The move behind the merge, under the second reviewed commit's clean review: X is a repair, and
+# the read has to walk past M to see it.
+got="$(move_run "$move_head_merge" "$tmp/move-pass-added.md" "$STUB_NO_FINDINGS_BODY")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind a merge] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind a merge]" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind a merge]" "$got" " moved=repairs "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind a merge]: the audit made a call this case does not model: [$got]"
+# E1's move again, with the audit run from notes/, and then with GIT_LITERAL_PATHSPECS=1 set for
+# that run alone: the same push, and the same repair.
+got="$(move_run "$move_head_move" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY" "$move_repo/notes")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, from a subdirectory] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, from a subdirectory]" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, from a subdirectory]" "$got" " moved=repairs "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, from a subdirectory]: the audit made a call this case does not model: [$got]"
+got="$(GIT_LITERAL_PATHSPECS=1 move_run "$move_head_move" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, inherited literal pathspecs] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, inherited literal pathspecs]" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, inherited literal pathspecs]" "$got" " moved=repairs "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, inherited literal pathspecs]: the audit made a call this case does not model: [$got]"
+# `src/lib.rs` moved, unchanged, to reviews/FINDINGS.md: the walk counts the destination as ledger,
+# and the source left the tree from outside it.
+got="$(move_run "$move_head_ledger_file" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md]" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md]" "$got" " moved=repairs "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md]: the audit made a call this case does not model: [$got]"
+# The guide's rename in the copy that lost the guide's first blob: the first read cannot pair the
+# rename and fails, and the audit fails with it, at a status that is not 0 and with no row, rather
+# than answer from the second read alone. In the intact repository the same head is a repair.
+git -C "$move_lost_repo" cat-file -e "$move_lost_blob" 2> /dev/null \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object]: the copy still holds the guide's first blob"
+got="$(move_run "$move_head_guide" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY" "$move_lost_repo")"
+[[ "${got%%|*}" == 0 ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object]: a read that failed ended at status 0: [$got]"
+[[ "$got" == *'#999 '* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object]: a read that failed printed a row: [$got]"
+got="$(move_run "$move_head_guide" "$tmp/move-pass.md" "$STUB_NO_FINDINGS_BODY")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object] intact status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object] intact" "$got" " NEEDS-ATTEST "
+[[ "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable object] intact: the audit made a call this case does not model: [$got]"
 
 # --- every body `ledger_policy_body` built, through main ---------------------------------------------
 # THE BLOCKER APPEARS EXACTLY WHEN `body_policy` SAYS `fail`, over every body this file built with
