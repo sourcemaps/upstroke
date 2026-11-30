@@ -380,6 +380,23 @@ impl TaskRegistry {
         self.entries.push(entry);
     }
 
+    pub fn amend_text(
+        &mut self,
+        key: TaskKey,
+        title: String,
+        body: String,
+        acceptance: Vec<String>,
+        path_hints: Vec<String>,
+    ) {
+        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) else {
+            return;
+        };
+        entry.spec.title = title;
+        entry.spec.body = body;
+        entry.spec.acceptance = acceptance;
+        entry.spec.path_hints = path_hints;
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -965,6 +982,111 @@ mod tests {
         }
         assert_eq!(registry.key_of("no-such-task"), None);
         assert_eq!(registry.get(TaskKey(3)), None);
+    }
+
+    #[test]
+    fn amend_text_keeps_the_display_index() {
+        let before = registry_of(&sample_plan());
+        let key = before.key_of("alpha").expect("alpha is registered");
+        let old = before.get(key).expect("alpha's entry").clone();
+        assert_ne!(
+            before.entries().first().map(|entry| entry.key),
+            Some(key),
+            "the amended entry must not be the first"
+        );
+
+        let title = "alpha, amended".to_owned();
+        let body = "alpha's amended body".to_owned();
+        let acceptance = vec!["the amended check passes".to_owned()];
+        let path_hints = vec!["src/amended.rs".to_owned()];
+        assert_ne!(title, old.spec.title);
+        assert_ne!(body, old.spec.body);
+        assert_ne!(acceptance, old.spec.acceptance);
+        assert_ne!(path_hints, old.spec.path_hints);
+        assert!(
+            before
+                .entries()
+                .iter()
+                .all(|entry| entry.display_id.as_str() != title),
+            "the new title must be no task's display id"
+        );
+
+        let mut registry = before.clone();
+        registry.amend_text(
+            key,
+            title.clone(),
+            body.clone(),
+            acceptance.clone(),
+            path_hints.clone(),
+        );
+
+        let amended = registry.get(key).expect("the amended entry");
+        assert_eq!(amended.spec.title, title);
+        assert_eq!(amended.spec.body, body);
+        assert_eq!(amended.spec.acceptance, acceptance);
+        assert_eq!(amended.spec.path_hints, path_hints);
+        let mut restored = amended.clone();
+        restored.spec.title.clone_from(&old.spec.title);
+        restored.spec.body.clone_from(&old.spec.body);
+        restored.spec.acceptance.clone_from(&old.spec.acceptance);
+        restored.spec.path_hints.clone_from(&old.spec.path_hints);
+        assert_eq!(
+            restored, old,
+            "with its four fields set back, the amended entry is not its old self"
+        );
+
+        assert_eq!(registry.len(), before.len());
+        for (entry, base) in registry.entries().iter().zip(before.entries()) {
+            if base.key != key {
+                assert_eq!(
+                    entry, base,
+                    "amending `alpha` moved `{}`, which it does not own",
+                    base.display_id
+                );
+            }
+        }
+
+        for base in before.entries() {
+            let id = base.display_id.as_str();
+            assert_eq!(
+                registry.key_of(id),
+                before.key_of(id),
+                "`{id}` resolves differently after the amendment"
+            );
+        }
+        for text in [&title, &old.spec.title] {
+            assert_eq!(
+                registry.key_of(text),
+                before.key_of(text),
+                "the title `{text}` resolves differently after the amendment"
+            );
+        }
+        assert_eq!(registry.originals_len(), before.originals_len());
+
+        let mut set_back = registry.clone();
+        for entry in &mut set_back.entries {
+            if entry.key == key {
+                entry.clone_from(&restored);
+            }
+        }
+        assert_eq!(set_back.digest(), before.digest());
+        assert_eq!(set_back, before);
+
+        for absent in [TaskKey(3), TaskKey(u32::MAX)] {
+            assert_eq!(before.get(absent), None);
+            let mut untouched = before.clone();
+            untouched.amend_text(
+                absent,
+                title.clone(),
+                body.clone(),
+                acceptance.clone(),
+                path_hints.clone(),
+            );
+            assert_eq!(
+                untouched, before,
+                "amending the absent key {absent} moved the registry"
+            );
+        }
     }
 
     #[test]
