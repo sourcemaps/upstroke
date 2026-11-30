@@ -111,6 +111,12 @@ impl RunState {
         if amended.ops.is_empty() {
             return Err(refused(AmendmentRefusal::NoOps));
         }
+        let parents: BTreeSet<TaskKey> = self
+            .registry
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.lineage.map(|lineage| lineage.parent))
+            .collect();
         let mut named: BTreeSet<TaskKey> = BTreeSet::new();
         for op in &amended.ops {
             let AmendOp::EditSpec {
@@ -143,11 +149,7 @@ impl RunState {
                     .transaction
                     .as_ref()
                     .is_some_and(|transaction| transaction.candidate.key == *key),
-                repair_child: self
-                    .registry
-                    .entries()
-                    .iter()
-                    .any(|entry| entry.lineage.is_some_and(|lineage| lineage.parent == *key)),
+                repair_child: parents.contains(key),
             };
             if let Some(refusal) = edit_refusal(facts) {
                 return Err(refused(refusal));

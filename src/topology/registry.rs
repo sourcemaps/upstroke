@@ -388,7 +388,7 @@ impl TaskRegistry {
         acceptance: Vec<String>,
         path_hints: Vec<String>,
     ) {
-        let Some(entry) = self.entries.iter_mut().find(|entry| entry.key == key) else {
+        let Some(entry) = self.entries.get_mut(key.index()) else {
             return;
         };
         entry.spec.title = title;
