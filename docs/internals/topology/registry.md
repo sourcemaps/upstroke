@@ -405,11 +405,12 @@ This is the half of the pair that is *narrow* on purpose.
 bytes exactly when nothing dynamic has been registered.
 
 The digest names the originals as they stand, and equals the recorded
-one until an original is edited. [`Self::amend_text`] edits an entry in
-place, so after a `plan_amended` has edited an original's text the
-digest is no longer the `registry_digest` that `run_started` recorded. A
-replay checks the recorded digest against the originals it rebuilt
-before any amendment applies
+one exactly while every original's text is the text the plan froze.
+[`Self::amend_text`] edits an entry in place, so while a `plan_amended`
+edit of an original's text stands the digest is not the
+`registry_digest` that `run_started` recorded, and an edit that restores
+the frozen text brings it back. A replay checks the recorded digest
+against the originals it rebuilt before any amendment applies
 (`a_replay_checks_the_recorded_digest_before_an_amendment_applies`).
 
 ## `impl TaskRegistry` › `pub fn verify_digest(&self, recorded: &str) -> Result<(), RegistryError> {`
