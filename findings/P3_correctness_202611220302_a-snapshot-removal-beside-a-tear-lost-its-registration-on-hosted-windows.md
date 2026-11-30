@@ -8,7 +8,7 @@ reviewed_sha: fe2b9bc58af6c3eae0d0a9da64ac25a159db374f
 location: src/workspace.rs:5821
 provenance: undetermined
 first_bad:
-guard: "any change to the snapshot cleanup's attempt in src/workspace.rs (the removal, its list, or the comparison of a listed path with the snapshot's) or to this test: it takes this finding up, says what the failure report printed on each red recorded here from 2026-11-29, and keeps the test's four assertions in their order with no retry, skip or weaker assertion"
+guard: "a red of this test after the merge of the pull request that repairs FUD-FULL-NONCANONICALSTORE: it is recorded here with the values its report printed and goes to a ruling; or, with no such red recorded, the findings pull request after the hundredth finished push run of CI on master since that merge, which deletes this file with a fixed row naming that pull request and the count"
 ---
 
 # A snapshot's removal beside a tear its writer finished left the snapshot registered on a hosted Windows runner
@@ -429,3 +429,42 @@ at the intent assertion prints only its message, `and so is its intent`, and no 
 The change that takes this up keeps the test's four assertions in their order, with no retry, skip
 or weaker assertion, and says what the report printed on each red recorded here from 2026-11-29. It
 makes observable what the report does not print, above.
+
+## The comparison's change, from 2026-11-30
+
+The pull request that repairs `FUD-FULL-NONCANONICALSTORE` (ruling r129) changed, on 2026-11-30, the
+comparison the snapshot cleanup's list makes of a listed path with the snapshot's. By line at
+`1a54c47a`, where this test is `src/workspace.rs:5811-5860`:
+
+- `git_path_field_matches` (`src/workspace.rs:2628-2631`) is true when a `worktree ` field spells the
+  snapshot's path as the cleanup holds it, or spells the path `resolved_spelling` (`:2633-2641`) gives:
+  `fs::canonicalize` of the longest ancestor of the path's parent that resolves, passed through
+  `strip_verbatim`, with the components below that ancestor and the path's own name joined back; `None`
+  when no ancestor resolves. The three platform arms keep their bodies, as `git_path_field_spells`
+  (`:2643-2658`).
+- The cleanup's list calls it as before (`:2625`), and so does this test's report: `finds it listed`
+  is that comparison (`:5847-5850`).
+- This test's four assertions, their order and its messages are as before.
+
+No red of this test is recorded in this file from 2026-11-29.
+
+C2 (ruling r125 step 3) ran on `405864d0`, whose `src/workspace.rs` is the file before this change. With
+the temp root behind a symbolic link, a 150 ms sleep directly before the cleanup's list and a 50 ms sleep
+at the head of the writer's closure, this test failed at the registration assertion and printed
+`intent exists: false`, `attempts failed: 1` and `finds it listed: false`, with the snapshot listed
+`prunable` (`~/selfhost-tear-test-20261129/evidence/r125-controls/c2-link-sleeps.log`, SHA-256
+`160296efbf5fef71ebd34e79988ca9159f3276c06bdbbdaa03f011572bd09d76`).
+
+K4 (ruling r129 step 8) ran on `1a54c47a`; the head of the pull request that adds this section carries its
+`src/workspace.rs` unchanged. With the same two sleeps behind the link, this test passed three times of
+three
+(`~/selfhost-store-path-20261130/evidence/r129-controls/k4-link-sleeps-1.log`, SHA-256
+`b5c721973348271c5bbccaab4e02712b7a16f67216f52d95c1d60c7a00645e92`; `k4-link-sleeps-2.log`, SHA-256
+`44eb7145519adfdf13e13ca8c21da0eef16bd1b1732a6501da1dc191a89ce67f`; `k4-link-sleeps-3.log`, SHA-256
+`28e13b8662f91a9af861de99aa0feb1069c45b181cd3120d489fdaee600c0fdf`).
+
+No hosted red has printed the report. No CI run of this repository from #452's first push
+(2026-11-29T16:43:45Z) to 2026-11-30T16:05Z failed a test job
+(`~/selfhost-store-path-20261130/evidence/hosted-ci-since-452.txt`, SHA-256
+`fd5bcab127652ad61855e896426774a2621390b6e88905cdfd68c73242a9c991`).
+So whether the three sightings recorded above had C2's sequence is not established.
