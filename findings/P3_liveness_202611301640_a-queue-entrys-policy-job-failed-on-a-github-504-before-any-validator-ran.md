@@ -18,9 +18,9 @@ guard: a recurrence, or the change that makes the step say which read failed and
 1. #449, at its head `1e2c3549`, enters the merge queue at 2026-11-29T12:30:20Z. The entry commit
    `b7c7f6c7` has the parents `f71d591a` and `1e2c3549` and the tree `7103deb5`.
 2. Run `46262642910` (`Pull request policy`, `merge_group`) starts job `141345552585`,
-   `upstroke-pr-policy`. Its step 3, `Resolve the pull request under review`, reads the pull
-   request four times with `gh pr view`, once each for its title, body, head and head branch
-   (`.github/workflows/pr-policy.yml:70-73`), in a shell started with `-e -o pipefail`
+   `upstroke-pr-policy`. Its step 3, `Resolve the pull request under review`, runs a script that
+   holds four `gh pr view` reads of the pull request, one each for its title, body, head and
+   head branch (`.github/workflows/pr-policy.yml:70-73`), in a shell started with `-e -o pipefail`
    (log line 178).
 3. Log line 189: `HTTP 504: 504 Gateway Timeout (https://api.github.com/graphql)`. Line 190:
    `##[error]Process completed with exit code 1.`
@@ -48,7 +48,7 @@ The job log as GitHub's API serves it, with ANSI escape sequences removed:
 16:30:47Z, it is byte-identical, raw and stripped, to the copies saved on 2026-11-29 under
 `~/selfhost-limit-precedence-20261129/evidence/queue-46262642910/`.
 
-- Line 154 (12:30:46.899Z) opens step 3; lines 159-162 are its four reads.
+- Line 154 (12:30:46.899Z) opens step 3; lines 159-162 print the script's four reads.
 - Line 178: `shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}`.
 - Line 189 (12:30:58.227Z) is the log's only line holding `HTTP `, and line 190 its only
   `##[error]` line. Nothing is printed between line 188, which closes the step's header, and
