@@ -21,6 +21,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand, ValueEnum};
+use upstroke::amend;
 use upstroke::answer::{self, Reply};
 use upstroke::capacity;
 use upstroke::connect;
@@ -156,6 +157,20 @@ enum Command {
         #[arg(long)]
         decline: bool,
     },
+    #[command(
+        about = "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)"
+    )]
+    Amend {
+        #[arg(help = "Run id, or any unambiguous prefix of one")]
+        run_id: String,
+        #[arg(
+            help = "Edit file: one section per task in the plan's markdown grammar, each naming its task with id="
+        )]
+        file: PathBuf,
+        #[arg(help = "Read the run and the file, print the answer, and append or write nothing")]
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -204,6 +219,7 @@ const fn command_class(command: &Command) -> CommandClass {
         | Command::Validate { .. }
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
+        | Command::Amend { .. }
         | Command::Answer { .. } => CommandClass::ReadOnly,
     }
 }
@@ -431,6 +447,24 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Amend {
+            run_id,
+            file,
+            dry_run,
+        } => {
+            if !dry_run {
+                anyhow::bail!(
+                    "`upstroke amend` applies nothing yet: only --dry-run is built. Nothing was read or written"
+                );
+            }
+            let repo_root = std::env::current_dir().context("resolving current directory")?;
+            let report = amend::dry_run(&repo_root, &run_id, &file)?;
+            print!("{}", report.render());
+            if !report.admitted() {
+                return Ok(ExitCode::FAILURE);
+            }
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -509,6 +543,10 @@ mod tests {
                 "Export one settled run's local routing decisions to stdout",
             ),
             ("answer", "Answer a question a run is parked on (§12)"),
+            (
+                "amend",
+                "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)",
+            ),
         ];
         for flag in ["-h", "--help"] {
             let root = rendered_cli_help(&["upstroke", flag]);
@@ -594,6 +632,14 @@ mod tests {
                     "Give up on the task; its dependents will be blocked",
                 ],
             ),
+            (
+                "amend",
+                &[
+                    "Run id, or any unambiguous prefix of one",
+                    "Edit file: one section per task in the plan's markdown grammar, each naming its task with id=",
+                    "Read the run and the file, print the answer, and append or write nothing",
+                ],
+            ),
         ];
         for (name, meanings) in cases {
             for flag in ["-h", "--help"] {
@@ -650,6 +696,11 @@ mod tests {
             &["upstroke", "answer", "q1", "--decline"],
             CommandClass::ReadOnly,
         ),
+        (
+            "amend",
+            &["upstroke", "amend", "01ABCDEF", "edit.md", "--dry-run"],
+            CommandClass::ReadOnly,
+        ),
     ];
 
     const ABSENT_PLAN: &str = "/upstroke-pr4-no-such-plan-33f1a9/plan.md";
@@ -668,8 +719,8 @@ mod tests {
             declared, tabled,
             "the dispatch and this table name different commands"
         );
-        assert_eq!(declared.len(), 8, "eight subcommands");
-        assert_eq!(DISPATCH.len(), 8, "eight rows, one per subcommand");
+        assert_eq!(declared.len(), 9, "nine subcommands");
+        assert_eq!(DISPATCH.len(), 9, "nine rows, one per subcommand");
 
         for (name, argv, expected) in DISPATCH {
             let cli = Cli::try_parse_from(*argv)
@@ -696,7 +747,7 @@ mod tests {
                 .iter()
                 .filter(|(_, _, class)| *class == CommandClass::ReadOnly)
                 .count(),
-            6
+            7
         );
     }
 
@@ -832,7 +883,7 @@ mod tests {
             vec!["upstroke", "run", "plan.md", "--dry-run"],
             CommandClass::Write,
         ));
-        assert_eq!(argvs.len(), 9, "eight subcommands and the dry-run preview");
+        assert_eq!(argvs.len(), 10, "nine subcommands and the dry-run preview");
 
         let mut joined = 0_usize;
         let mut skipped = 0_usize;
@@ -872,7 +923,7 @@ mod tests {
             );
         }
         assert_eq!(joined, 3, "`run`, `resume`, and the dry-run preview");
-        assert_eq!(skipped, 6, "the six read-only subcommands");
+        assert_eq!(skipped, 7, "the seven read-only subcommands");
     }
 
     #[test]
@@ -1094,6 +1145,30 @@ mod tests {
              rest of it says nothing; `read-only 0` or a read-only command established the \
              coordinator's ambient job; `write 1` or a write command ran without joining it \
              (INV-18)"
+        );
+    }
+
+    #[test]
+    fn amend_without_dry_run_refuses_before_it_reads() {
+        let run_id = "01AMENDNORUNHASTHISID00001";
+        let file = "/upstroke-r149-no-such-edit-file-5c2e81/edit.md";
+        let command = Cli::try_parse_from(["upstroke", "amend", run_id, file])
+            .expect("parse")
+            .command;
+        let contained = containment::establish(&command, || Ok(())).expect("containment");
+        let error = execute(command, contained).expect_err("amend without --dry-run refuses");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("--dry-run"),
+            "the refusal must name the one mode that is built: {error}"
+        );
+        assert!(
+            !error.contains(run_id),
+            "the refusal names the run, so the command reached it: {error}"
+        );
+        assert!(
+            !error.contains(file),
+            "the refusal names the file, so the command reached it: {error}"
         );
     }
 }
