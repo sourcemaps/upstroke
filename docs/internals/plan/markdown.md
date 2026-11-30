@@ -69,3 +69,47 @@ Bad values fall back rather than erroring.
 ## `let parsed = parse("## Task\n\n#### Done when\n- it works\n");`
 
 Deeper heading form inside a section arms too.
+
+## `pub struct WrittenAttributes {`
+
+What one edit section's annotation wrote, held exactly as the private
+`Annotation` of the `annotation` child holds it, less its `paths`, which
+become the head of the section's path hints. An attribute that was not
+written is `None`, and a list that was not written is an empty list, as
+the reader holds it: an unwritten `needs` or `out` reads the same as one
+written empty. `depends` alone keeps the difference, because the plan
+reader needs it: unwritten is `None`, and `depends=` written empty is
+`Some` of an empty list. A value the reader refuses, an empty `id` or an
+unknown kind or tier, is `None` as well, with the reader's warning.
+
+## `pub struct EditSection {`
+
+One `##` or `###` section of an edit file. Its title, body, acceptance
+criteria and path hints are the four new values for the task it names, and
+`written` is what its annotation wrote. The path hints are ordered as the
+assembler orders a task's: the annotation's `paths` first, then each hint
+found in the body that is not already there.
+
+## `pub struct EditFile {`
+
+The sections of an edit file in document order, and the reader's warnings
+in the order it raised them.
+
+## `pub fn parse_edit_file(raw: &str) -> EditFile {`
+
+The edit file's reader: a second entry over the plan reader's own section
+reader, `split_sections`, and draft builder, `section_draft`. A section of
+an edit file therefore reads exactly as the same section of a plan does,
+with the same warnings for an unknown, malformed or repeated attribute, a
+second annotation or an unterminated one. It stops before the assembler,
+so it raises none of the assembler's warnings.
+
+Nothing is defaulted. An edit file names tasks of a run that already
+exists, and a default would invent an id, a kind or a dependency the run
+does not have. So there is no id from the title, no kind by heuristic, no
+dependency on the previous section and no conventions brief; what the
+annotation did not write stays unwritten.
+
+A file with no `##` or `###` section gives no section and no warning. The
+checklist and numbered-step readers are not used, so a checklist is not
+read as tasks here, though the plan reader would read it so.
