@@ -196,6 +196,12 @@ new one.
 
 An agent CLI conversation an attempt may resume (§11.4).
 
+## `pub struct AmendmentId(pub String);`
+
+The name a `plan_amended` record gives itself, chosen by its writer. The
+fold refuses an empty one and applies an id once, so a record appended a
+second time is refused rather than applied again.
+
 ## `pub struct CommitSha(pub String);`
 
 A full commit sha. Full, never abbreviated: `--short` length varies with
@@ -1357,6 +1363,48 @@ so a binary that predates the record refuses a log holding one at parse, the saf
 ceiling. Never empty: a verification that charged nothing has nothing to record, and the fold
 refuses an empty list.
 
+## `pub enum AmendmentAuthor {`
+
+Who wrote an amendment, tagged on `author`.
+
+## `pub enum AmendmentAuthor` › `Human { via: String },`
+
+A person, and `via` the way their amendment reached the run.
+
+## `pub enum AmendOp {`
+
+One change an amendment makes, tagged on `op`.
+
+## `pub enum AmendOp` › `EditSpec {`
+
+Replace the text of the task at `key`: its title, body, acceptance and
+path hints, each given whole, so an edit that changes one field restates
+the other three as they stand. Nothing else about the task moves — not
+its kind, tiers, artifacts, dependencies or ladder, and not its state,
+rung or attempts. Whether the task may be edited is the fold's
+(`fold::check_amendment`).
+
+## `pub struct PlanAmended {`
+
+`plan_amended`: an amendment of the plan's tasks' text, admitted whole or
+refused whole. A transaction with no key, because one record may name
+many tasks, and no sequence, because it belongs to no integration.
+Every field is required, and the payload, its author and each op deny
+unknown fields (`a_plan_amended_record_requires_every_field`). Nothing in
+production writes one yet; the fold admits or refuses it.
+
+Appended last to the vocabulary, after `merge_verification_charged`, so
+that no existing position moved.
+
+## `pub struct PlanAmended` › `pub basis: String,`
+
+Why the plan was amended, in its author's words.
+
+## `pub struct PlanAmended` › `pub ops: Vec<AmendOp>,`
+
+The edits, in order. The fold refuses a record with none, and one that
+names a task twice.
+
 ## `pub enum PreparedDisposition {`
 
 How the integration ref is being moved.
@@ -1627,7 +1675,12 @@ has no production emitter of the record yet: the writer that adds one
 constructs it through `DesignDefect::discovered` by default and
 `::convicted` when the answer file carries a citation.
 
-## `pub const TOPOLOGY_EVENT_KINDS: [&str; 25] = [`
+## `pub enum TopologyEventBody` › `PlanAmended {`
+
+A transaction: the fold applies it, so an unknown field is refused. Last
+in the enum, as its tag is last in [`TOPOLOGY_EVENT_KINDS`].
+
+## `pub const TOPOLOGY_EVENT_KINDS: [&str; 26] = [`
 
 Every tag the vocabulary can write, in declaration order.
 
@@ -1635,8 +1688,10 @@ All but three are transactions — a fold applies them and refuses what it
 cannot apply. The three informational kinds are `capacity_snapshot`,
 `pool_exhausted` and `design_defect`; `merge_verification_charged`, a
 transaction, was appended after them so that no existing position moved.
+`plan_amended`, a transaction, was appended last, after
+`merge_verification_charged`, for the same reason.
 
-## `pub const TOPOLOGY_TRANSACTION_KINDS: usize = 22;`
+## `pub const TOPOLOGY_TRANSACTION_KINDS: usize = 23;`
 
 How many of [`TOPOLOGY_EVENT_KINDS`] are transactions rather than
 informational records.
@@ -1670,7 +1725,8 @@ Deliberately keyless: a verification outage and an interruption
 are facts about a transaction, and the fold resolves the
 candidate from the sequence rather than trusting a second copy.
 The known-spend record `merge_verification_charged` is keyless for
-the same reason.
+the same reason. `plan_amended` is keyless because one record may
+name many tasks, one in each op.
 
 ## `impl TopologyEventBody` › `pub fn sequence(&self) -> Option<SequenceId> {`
 
@@ -2091,9 +2147,9 @@ relative, and a file id that is short, long, uppercase or not hex are
 Test-owned oracles for the vocabulary itself
 ------------------------------------------------------------------
 
-## `mod tests` › `const FROZEN_VOCABULARY: [(&str, bool); 25] = [`
+## `mod tests` › `const FROZEN_VOCABULARY: [(&str, bool); 26] = [`
 
-The twenty-five tags a schema-4 log can carry, and whether a fold
+The twenty-six tags a schema-4 log can carry, and whether a fold
 applies each one.
 
 Written down here, in this test module, from the frozen contract.
@@ -2654,3 +2710,13 @@ The run's frozen ceilings, and the region vocabulary.
 Epoch-scoped, because raising the ceiling and resuming is the
 intended response: the stop belongs to the epoch that hit the old
 ceiling and must not outlive it.
+
+## `mod tests` › `fn a_plan_amended_record_requires_every_field() {`
+
+The payload's strictness, by name. An independently written payload
+decodes to the expected record and the record encodes back to it. Then,
+at each of its three objects — the payload, its author and its op — the
+object holds exactly the keys listed, each one removed in turn is
+refused, and an added key is refused. An author that is not a person
+(`agent`) and an op this binary does not know (`add_task`) are refused
+too.

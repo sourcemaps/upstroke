@@ -349,6 +349,22 @@ refused is the transition that introduces it.
 
 Does not move [`Self::digest`]: see that method for why.
 
+## `impl TaskRegistry` › `pub fn amend_text(`
+
+Replace one entry's title, body, acceptance and path hints with the
+values a `plan_amended` edit carries, and nothing else: not its key,
+display id, origin, lineage, dependencies, ladder, reviews or allow-list,
+and not the display index, which maps display ids and has nothing an
+edit of text could move.
+
+Infallible on purpose, as [`Self::register`] is: whether the key is
+registered, whether its task may be edited and whether the edit changes
+anything are decided by the checked fold before it applies the record.
+A key the registry does not hold changes nothing.
+
+An original's text is a digest input, so an edit of an original moves
+[`Self::digest`]: see that method.
+
 ## `impl TaskRegistry` › `pub fn key_of(&self, display_id: &str) -> Option<TaskKey> {`
 
 The key a display id names, or `None` if this run has no such task.
@@ -386,6 +402,14 @@ reader could ever recompute, and it would do so silently.
 This is the half of the pair that is *narrow* on purpose.
 [`Self::canonical_bytes`] is the whole registry; the two are the same
 bytes exactly when nothing dynamic has been registered.
+
+The digest names the originals as they stand, and equals the recorded
+one until an original is edited. [`Self::amend_text`] edits an entry in
+place, so after a `plan_amended` has edited an original's text the
+digest is no longer the `registry_digest` that `run_started` recorded. A
+replay checks the recorded digest against the originals it rebuilt
+before any amendment applies
+(`a_replay_checks_the_recorded_digest_before_an_amendment_applies`).
 
 ## `impl TaskRegistry` › `pub fn verify_digest(&self, recorded: &str) -> Result<(), RegistryError> {`
 
@@ -627,6 +651,18 @@ probed agents.
 -----------------------------------------------------------------------
 INV-04: the key is the identity, the display id is a projection
 -----------------------------------------------------------------------
+
+## `mod tests` › `fn amend_text_keeps_the_display_index() {`
+
+An edit of `alpha`, the second entry rather than the first, so an edit
+that landed on the first entry would show. The four fields take the new
+values, and with them set back the entry is its old self, so nothing
+else of it moved. Every other entry is unchanged, every display id
+resolves to the key it did, a lookup by the new title or the old one
+answers what it did before, and the count of originals stands. Setting
+the four fields back restores the registry and its digest, and an edit
+of a key the registry does not hold — one past the end, and `u32::MAX` —
+changes nothing.
 
 ## `fn dependencies_are_stored_as_keys_and_projected_as_written…` › `("mid", vec![1, 0], vec!["alpha", "zeta"]),`
 
