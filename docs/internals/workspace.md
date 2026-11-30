@@ -890,6 +890,16 @@ list registers it, or with the list's own error when the list fails. Wrapping th
 list apart from the removal (round 4's B1′) let a removal the tear failed be decided
 by a list that ran after the tear finished, which still registered the path
 (FUB-D4-B1REMOVE; `a_snapshot_removal_beside_a_tear_its_writer_finishes_takes_the_registration`).
+
+The list registers the path when one of its `worktree ` fields spells it as the cleanup
+holds it or as the filesystem resolves the directory that holds it
+(`git_path_field_matches`). Git registers a worktree by its real path, so a snapshot in a
+store reached through a link, macOS's `/var` or a Windows short name is listed under
+another spelling than the one held. Compared by the held spelling alone, such a snapshot
+was never found listed, and a removal that failed was counted as reclaimed: its directory
+and intent were removed and its registration left (FUD-FULL-NONCANONICALSTORE;
+`a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed`).
+
 Everything after the attempt is as it was. A snapshot's drop now waits up to the
 access's deadline when the store is in the way, where it failed at once and left
 residue for the resume; a refused add costs two such waits, the add's and then this
@@ -960,6 +970,46 @@ calls it on each shape.
 Makes the destination again as the private directory `PendingGateWorkspace` made
 (`create_private_dir`, mode 0700 on Unix) and answers `Again::Attempt`; a destination
 it removed and cannot make again is `Again::Undecidable`.
+
+## `fn git_path_field_matches(field: &[u8], path: &Path) -> bool {`
+
+The comparison the cleanup's list makes (`worktree_is_registered`), and the one its two
+test callers read: the fixture's `registered` and the tear test's report. A `worktree `
+field registers `path` when it spells `path` as the cleanup holds it, or as
+`resolved_spelling` gives it. Each platform's arm, `git_path_field_spells`, compares one
+spelling as the comparison did before: bytes on Unix; on Windows the field with `/`
+turned into `\`, compared as a `Path`, with letter case not folded.
+
+Either spelling matches, never the resolved one alone. Git registers a worktree by its
+real path, so behind a link the held spelling is never listed and the resolved one is
+the spelling that can be. Where no link is involved Git registers the bytes it is given,
+and the filesystem's answer can differ from them (letter case on a case-insensitive
+volume), so the held spelling is still compared, and first. A match only ever fails the
+attempt, so a second spelling cannot let a failed removal pass; for a destination never
+registered no field matches either spelling, and the attempt succeeds as before. The
+resolution runs once for each listed entry that does not match as held, and not for one
+that does.
+
+Not covered: a path that differs from the registered one in letter case alone, behind a
+link, since neither arm folds letter case; and a link made after the add on the way to
+the snapshot, which the resolution follows to where it points now, while Git registered
+the path as it resolved at the add.
+
+## `fn resolved_spelling(path: &Path) -> Option<PathBuf> {`
+
+The second spelling `git_path_field_matches` compares: the directory that holds `path`
+as the filesystem resolves it, with `path`'s own name joined back. It takes the parent's
+ancestors from the longest, resolves the first that `fs::canonicalize` resolves, passes
+that through `strip_verbatim`, which takes off the `\\?\` prefix `fs::canonicalize`
+gives on Windows and Git does not print, and joins back the components below it and the
+name as held. So when the parent is gone, the longest ancestor that exists is resolved
+and the rest joined back. The snapshot's own directory is never resolved: it is gone
+after a removal that worked, and after one that took the directory and not the
+registration; and resolving the parent follows no link planted at the snapshot's path.
+It is `None` when `path` has no name or no parent, or when no ancestor resolves, and the
+held spelling is then compared alone, as before. It observes only: it reads the
+filesystem, starts no Git child, creates and removes nothing, returns no `Result` and
+adds no error text.
 
 ## `fn sparse_checkout_is_refused_before_worker_spend()` › `run_git(&repo, &["update-index", "--skip-worktree", "README.md"]);`
 
@@ -1521,6 +1571,35 @@ failed attempt: the snapshot's directory, registration and intent are gone. It a
 distinguishes round 4's B1′, which ran the removal once with its status ignored and
 wrapped the list apart: there the first removal fails, the tear finishes, the separate
 list then succeeds and still registers the snapshot, and the drop leaves it.
+
+## `fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed() {`
+
+FUD-FULL-NONCANONICALSTORE's regression test, on every platform. It plants a snapshot
+store in the test's own scratch tree and reaches it by a spelling Git does not register:
+through a symbolic link on Unix, and on Windows through a `..` detour, the store's
+directory, its parent and the store's name again, since making a symbolic link there needs
+a privilege a runner may not hold. It asserts first that the store resolves to another
+spelling than the one held. Then three steps, each a `reclaim_gate_workspaces` of the
+store, the cleanup's resume path:
+
+- a destination never registered (`PendingGateWorkspace::create_in_store`, with no add)
+  is reclaimed: the reclaim returns 1 and leaves no intent;
+- a snapshot added there and locked with `git worktree lock`: the reclaim refuses as
+  `UpstrokeError::RegistryRefused` with the list's
+  `could not reclaim registered gate worktree`, the snapshot's directory and intent
+  stay, and `git worktree list --porcelain` still names the snapshot;
+- once unlocked, the reclaim returns 1, and the registration, the directory and the
+  intent are gone.
+
+The lock stands in for the tear. Git refuses `worktree remove --force` on a locked
+worktree, exits non-zero and keeps listing it until `git worktree unlock` (one `--force`
+does not override a lock; Git 2.43.0, run for this change), so the removal fails every
+time, with no writer thread and no sleep. The test reads the registration from the
+listing's text, never through the comparison it tests, and asserts no attempt count and
+no elapsed time; the refused step waits out the access's deadline. Red before this
+change, behind the link on Linux: the locked removal failed, the list did not find the
+held spelling, and the reclaim succeeded, so the test failed at the refusal with
+`a registry refusal, not success`.
 
 ## `fn a_branch_switch_beside_a_tear_its_writer_finishes_switches() {`
 
