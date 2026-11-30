@@ -8,7 +8,7 @@ reviewed_sha: 2467df322b17ba8ee93eb345e1a19367c0b75e37
 location: src/agent/proc/tests.rs:879
 provenance: pre_existing
 first_bad:
-guard: the project owner / the round that next opens `kill_tree`'s Unix group settlement. Filed as its own fingerprint rather than as a member of `CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES`: that row names four members and this is none of them
+guard: "the change that next opens kill_tree's Unix group settlement in src/agent/proc.rs, or this test's fixture, witness or assertion: it takes this finding up, says what the failure report printed on each red recorded here after the report merged, and keeps the failing assertion with no retry, skip or weaker assertion. Filed as its own fingerprint rather than as a member of CLASS-INTERMITTENT-SUBPROCESS-KILL-SETTLE-RESIDUE-FAILURES"
 ---
 
 ## Failure sequence
@@ -259,3 +259,43 @@ guarantees on Darwin: whether the test's witness (a member still holding its pip
 after a `kill_tree` that did everything correctly, or whether `kill_tree` genuinely returns before
 the group is reaped. Decide which, then either bound the witness or fix the settlement — and do not
 close this row by repairing a different member of the kill/settle family.
+
+## What a failure of this test prints, from 2026-11-30
+
+This test's failure message was changed on 2026-11-30 by the pull request on this finding's claim
+branch (ruling r138), which leaves this finding open. By line at `052fd582`, where the test is
+`src/agent/proc/tests.rs:1192-1408`:
+
+- After the 5 s poll and before the cleanup signal, the test binds `report` (`:1255-1394`). It is
+  empty when the pipe reached EOF; otherwise it is one line, in this order.
+- `last read:` the text of the error of one more read of the pipe's read end, taken directly after
+  that read answers that a writer remains, or `the pipe reached EOF after the deadline`
+  (`:1258-1262`).
+- `this process <pid>, group <id>, read end <n>:` the test process's pid, the fixture's group id
+  and the read end's descriptor number (`:1263`, `:1389`).
+- `the group's rows:` the rows of `/bin/ps -axo pid=,ppid=,pgid=,stat=,command=`, run with
+  `LC_ALL=C`, whose third field is the group id; then `rows whose parent is this process:` the rows
+  whose second field is the test process's pid (`:1265-1267`, `:1293-1312`).
+- `holders:` where `/proc/self/fd/<n>` reads as a link, each `/proc/<pid>/fd/<m>` with that target
+  and its `fdinfo` `flags:` line (`:1264`, `:1313-1343`); elsewhere, the row
+  `/usr/sbin/lsof -nP -a -p <pid> -d <n>` prints for the read end, then each row of
+  `/usr/sbin/lsof -nP` that holds one of that row's `0x` handles (`:1268-1274`, `:1344-1363`). Each
+  holder is printed with its pid, the test process's own read end among them.
+- `the holders' rows:` the `ps` row of each holder's pid (`:1365-1374`).
+- `commands that failed:` for each command that could not start, timed out or exited other than 0,
+  its command line and either the error with which it could not start, or whether it timed out,
+  whether it reached the output limit, its exit code and its stderr (`:1375-1387`).
+- Every command runs through the file's `run_with_timeout` with a limit of 20 s (`:1285`). The
+  assertion (`:1403-1407`) keeps its condition and its words, and its message ends with `: ` and
+  the report.
+
+What `lsof` prints for this fixture's pipe on macOS was read, not run: no macOS run of the report
+has been made, and only a red on hosted macOS shows what `ps` and `lsof` print there.
+
+What a failure does not print: a mark of which holders are inside the fixture's group (each row
+carries its process's group id instead); a process that started after the `ps` listing, which has
+no row among the holders' rows; on Linux, a process whose descriptors this user cannot read; any
+time; and anything from before the deadline other than the last read's error.
+
+No red of this test has printed the report yet: none is recorded in this file by 2026-11-30. A
+later red is recorded here with its report quoted.
