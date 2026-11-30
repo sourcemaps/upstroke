@@ -160,6 +160,10 @@ impl fmt::Display for SessionId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
+pub struct AmendmentId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CommitSha(pub String);
 
 impl CommitSha {
@@ -1108,6 +1112,33 @@ pub struct MergeVerificationCharged {
     pub sequence: SequenceId,
     #[serde(deserialize_with = "strict::list")]
     pub reviews: Vec<ReviewRecord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "author", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AmendmentAuthor {
+    Human { via: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AmendOp {
+    EditSpec {
+        key: TaskKey,
+        title: String,
+        body: String,
+        acceptance: Vec<String>,
+        path_hints: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanAmended {
+    pub amendment: AmendmentId,
+    pub author: AmendmentAuthor,
+    pub basis: String,
+    pub ops: Vec<AmendOp>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -5740,5 +5771,100 @@ mod tests {
         let mut other_ceiling = event;
         other_ceiling.budget = BudgetKind::Task;
         assert_ne!(other_ceiling.stop().budget, BudgetKind::Run);
+    }
+
+    #[test]
+    fn a_plan_amended_record_requires_every_field() {
+        fn object<'a>(
+            payload: &'a mut serde_json::Value,
+            pointer: &str,
+        ) -> &'a mut serde_json::Map<String, serde_json::Value> {
+            payload
+                .pointer_mut(pointer)
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("the canonical payload holds an object at this pointer")
+        }
+
+        fn refused(payload: serde_json::Value, what: &str) {
+            assert!(
+                serde_json::from_value::<PlanAmended>(payload.clone()).is_err(),
+                "{what} was admitted: {payload}"
+            );
+        }
+
+        let canonical = serde_json::json!({
+            "amendment": "amend-0001",
+            "author": {"author": "human", "via": "terminal"},
+            "basis": "the task named the wrong module",
+            "ops": [{
+                "op": "edit_spec",
+                "key": 3,
+                "title": "Parse the amended payload",
+                "body": "Add the payload types\nand their parse test.",
+                "acceptance": ["every field is required", "an unknown field is refused"],
+                "path_hints": ["events"],
+            }],
+        });
+        let expected = PlanAmended {
+            amendment: AmendmentId("amend-0001".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "terminal".to_owned(),
+            },
+            basis: "the task named the wrong module".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key: task_key(3),
+                title: "Parse the amended payload".to_owned(),
+                body: "Add the payload types\nand their parse test.".to_owned(),
+                acceptance: vec![
+                    "every field is required".to_owned(),
+                    "an unknown field is refused".to_owned(),
+                ],
+                path_hints: vec!["events".to_owned()],
+            }],
+        };
+        assert_eq!(
+            serde_json::from_value::<PlanAmended>(canonical.clone())
+                .expect("the canonical payload parses"),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(&expected).expect("the payload serializes"),
+            canonical
+        );
+
+        let objects: [(&str, &[&str]); 3] = [
+            ("", &["amendment", "author", "basis", "ops"]),
+            ("/author", &["author", "via"]),
+            (
+                "/ops/0",
+                &["op", "key", "title", "body", "acceptance", "path_hints"],
+            ),
+        ];
+        for (pointer, keys) in objects {
+            let mut whole = canonical.clone();
+            assert_eq!(object(&mut whole, pointer).len(), keys.len());
+            for key in keys {
+                let mut payload = canonical.clone();
+                let removed = object(&mut payload, pointer).remove(*key);
+                assert!(removed.is_some());
+                refused(payload, &format!("`{key}` missing at `{pointer}`"));
+            }
+            let mut payload = canonical.clone();
+            let extended = object(&mut payload, pointer);
+            let displaced = extended.insert("extra".to_owned(), true.into());
+            assert!(displaced.is_none());
+            refused(payload, &format!("an unknown key at `{pointer}`"));
+        }
+
+        let tags = [
+            ("/author", "author", serde_json::json!("agent")),
+            ("/ops/0", "op", serde_json::json!("add_task")),
+        ];
+        for (pointer, tag, unknown) in tags {
+            let mut payload = canonical.clone();
+            let displaced = object(&mut payload, pointer).insert(tag.to_owned(), unknown);
+            assert!(displaced.is_some());
+            refused(payload, &format!("the `{tag}` tag at `{pointer}`"));
+        }
     }
 }
