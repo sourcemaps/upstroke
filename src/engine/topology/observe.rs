@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::engine::RunReport;
 use crate::error::UpstrokeError;
+use crate::events::RunOutcome;
 use crate::interaction::Sleeper;
 use crate::ir::{Question, TaskId};
 use crate::rundir::{self, RunPaths};
@@ -13,6 +14,7 @@ use crate::topology::events::{
     AttemptSettlement, FrozenQuestion, FrozenSpawn, RunStarted4, RunnerKind, SettlementTransition,
     SpawnAdmission, TopologyEvent, TopologyEventBody, UnavailableOutcome,
 };
+use crate::topology::fold::FoldError;
 use crate::topology::fold::{OpenQuestion, QuestionOrigin, TopologyFold};
 use crate::topology::registry::{TaskKey, TaskRegistry};
 use crate::topology::schema::{
@@ -183,6 +185,16 @@ impl Observed {
     #[must_use]
     pub fn finished(&self) -> bool {
         self.fold.finished().is_some()
+    }
+
+    #[must_use]
+    pub fn outcome(&self) -> Option<&RunOutcome> {
+        self.fold.finished()
+    }
+
+    pub fn would_admit(&self, event: &TopologyEvent) -> Result<(), FoldError> {
+        self.fold.plan_transition(event)?;
+        Ok(())
     }
 
     pub fn report(&self) -> Result<TopologyReport, UpstrokeError> {

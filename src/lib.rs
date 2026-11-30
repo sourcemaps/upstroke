@@ -2,6 +2,7 @@
 
 #![forbid(non_local_definitions)]
 pub mod agent;
+pub mod amend;
 pub mod answer;
 pub mod capacity;
 pub mod catalog;

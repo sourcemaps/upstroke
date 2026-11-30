@@ -80,6 +80,27 @@ probes per attempt. A rewrite under the committed bytes, or a run that changed
 hands between the probes, retries; one that keeps doing so refuses rather than
 reporting a prefix it could not hold still.
 
+## `impl Observed` › `pub fn outcome(&self) -> Option<&RunOutcome> {`
+
+The outcome the run's `run_finished` recorded, read from the fold
+(`TopologyFold::finished`), or `None` while the run is still taking records.
+`finished` above is this answer's `is_some`. `amend::dry_run` reads it to tell
+a run that stopped parked or at its budget, which takes no record until it is
+resumed, from one the fold can be asked about.
+
+## `impl Observed` › `pub fn would_admit(&self, event: &TopologyEvent) -> Result<(), FoldError> {`
+
+Asks the fold whether `event`, appended as the next record of this log, would
+be admitted: `TopologyFold::plan_transition`, the check every record passes
+before it is appended, with its delta dropped. The answer is the fold's own,
+its refusal included, so a caller that reports it adds no rule of its own.
+
+It applies nothing and changes nothing: the fold is borrowed, the delta never
+reaches `apply_delta`, and the log is neither read again nor replayed again.
+The answer is about the committed prefix this observation read; a run another
+process holds may have appended since. `amend::dry_run` asks it about one
+`plan_amended` record.
+
 ## `impl Observed` › `pub fn render(&self) -> Result<String, UpstrokeError> {`
 
 `TopologyReport::render` (which names the runner identity), then the
