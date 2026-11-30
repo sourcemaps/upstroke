@@ -38,10 +38,6 @@ pub struct DryRun {
 struct Edit {
     key: TaskKey,
     display_id: String,
-    title: String,
-    body: String,
-    acceptance: Vec<String>,
-    path_hints: Vec<String>,
     changed: Vec<&'static str>,
 }
 
@@ -83,7 +79,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             message: format!("run {id}'s log records no task registry"),
         });
     };
-    let (edits, answer) = match compose(&parse_edit_file(&text), registry) {
+    let (edits, answer) = match compose(parse_edit_file(&text), registry) {
         Err(problems) => (
             Vec::new(),
             Answer::Problems {
@@ -91,10 +87,10 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                 problems,
             },
         ),
-        Ok(edits) => {
+        Ok((edits, ops)) => {
             let answer = match observed.outcome().and_then(stopped_reason) {
                 Some(reason) => Answer::Stopped { reason },
-                None => match observed.would_admit(&record(&edits)) {
+                None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
                     Err(error) => Answer::Refuse {
                         reason: error.to_string(),
@@ -185,13 +181,17 @@ fn stopped_reason(outcome: &RunOutcome) -> Option<&'static str> {
     }
 }
 
-fn compose(file: &EditFile, registry: &TaskRegistry) -> Result<Vec<Edit>, Vec<String>> {
-    let mut problems = file.warnings.clone();
+fn compose(
+    file: EditFile,
+    registry: &TaskRegistry,
+) -> Result<(Vec<Edit>, Vec<AmendOp>), Vec<String>> {
+    let mut problems = file.warnings;
     if file.sections.is_empty() {
         problems.push(NO_SECTION.to_owned());
     }
     let mut edits = Vec::with_capacity(file.sections.len());
-    for section in &file.sections {
+    let mut ops = Vec::with_capacity(file.sections.len());
+    for section in file.sections {
         let title = &section.title;
         let Some(id) = section.written.id.as_deref() else {
             problems.push(format!("section `{title}` names no task: it has no id="));
@@ -203,11 +203,18 @@ fn compose(file: &EditFile, registry: &TaskRegistry) -> Result<Vec<Edit>, Vec<St
             ));
             continue;
         };
-        problems.extend(attribute_problems(section, entry));
-        edits.push(edit(section, entry));
+        problems.extend(attribute_problems(&section, entry));
+        edits.push(edit(&section, entry));
+        ops.push(AmendOp::EditSpec {
+            key: entry.key,
+            title: section.title,
+            body: section.body,
+            acceptance: section.acceptance,
+            path_hints: section.path_hints,
+        });
     }
     if problems.is_empty() {
-        Ok(edits)
+        Ok((edits, ops))
     } else {
         Err(problems)
     }
@@ -281,25 +288,11 @@ fn edit(section: &EditSection, entry: &TaskEntry) -> Edit {
     Edit {
         key: entry.key,
         display_id: entry.display_id.to_string(),
-        title: section.title.clone(),
-        body: section.body.clone(),
-        acceptance: section.acceptance.clone(),
-        path_hints: section.path_hints.clone(),
         changed,
     }
 }
 
-fn record(edits: &[Edit]) -> TopologyEvent {
-    let ops = edits
-        .iter()
-        .map(|edit| AmendOp::EditSpec {
-            key: edit.key,
-            title: edit.title.clone(),
-            body: edit.body.clone(),
-            acceptance: edit.acceptance.clone(),
-            path_hints: edit.path_hints.clone(),
-        })
-        .collect();
+fn record(ops: Vec<AmendOp>) -> TopologyEvent {
     TopologyEvent::now(TopologyEventBody::PlanAmended {
         data: PlanAmended {
             amendment: AmendmentId(DRY_RUN.to_owned()),
