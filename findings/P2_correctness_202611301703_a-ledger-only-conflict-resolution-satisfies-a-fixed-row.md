@@ -20,9 +20,9 @@ guard: the audit sequence's merges change, under which merge edits earn no repai
 3. `scripts/pr-ready-audit.sh:1170-1173` find that the merge is not Git's own clean merge and set
    `merge_edits`, and `:1193-1194` set `moved=merge-edits:` and its id before any path is
    classified.
-4. `:1400` counts that as a repair for every `fixed` row, so an unrelated, unwitnessed `fixed` row
-   raises no `fixed-but-head-unmoved` blocker: NEEDS-ATTEST, though the merge changed only the
-   ledger.
+4. `:1400` counts that as a repair for every `fixed` row it reaches (a witnessed finding is blocked
+   before it, at `:1328-1330`), so an unrelated, unwitnessed `fixed` row raises no
+   `fixed-but-head-unmoved` blocker: NEEDS-ATTEST, though the merge changed only the ledger.
 
 **How each step is known.**
 
