@@ -2626,18 +2626,13 @@ fn worktree_is_registered(
 }
 
 fn git_path_field_matches(field: &[u8], path: &Path) -> bool {
-    git_path_field_spells(field, path)
-        || resolved_spelling(path).is_some_and(|resolved| git_path_field_spells(field, &resolved))
-}
-
-fn resolved_spelling(path: &Path) -> Option<PathBuf> {
-    let name = path.file_name()?;
-    let parent = path.parent()?;
-    parent.ancestors().find_map(|ancestor| {
-        let resolved = strip_verbatim(fs::canonicalize(ancestor).ok()?);
-        let below = parent.strip_prefix(ancestor).ok()?;
-        Some(resolved.join(below).join(name))
-    })
+    match path.file_name() {
+        Some(name) => field
+            .rsplit(|byte| std::path::is_separator(char::from(*byte)))
+            .next()
+            .is_some_and(|last| last == name.as_encoded_bytes()),
+        None => git_path_field_spells(field, path),
+    }
 }
 
 #[cfg(unix)]
@@ -5896,16 +5891,28 @@ mod tests {
         let snapshot = ws
             .gate_snapshot_for_candidate_in_store(&parent, &candidate, &store)
             .expect("a gate snapshot");
-        let held = snapshot
-            .path
-            .to_str()
-            .expect("the snapshot's path is UTF-8");
-        let name = snapshot
-            .path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .expect("the snapshot's name is UTF-8");
-        run_git(&repo, &["worktree", "lock", held]);
+        let name = snapshot.path.file_name().expect("the snapshot's name");
+        let named = |field: &[u8]| {
+            field
+                .rsplit(|byte| std::path::is_separator(char::from(*byte)))
+                .next()
+                .is_some_and(|last| last == name.as_encoded_bytes())
+        };
+        let worktree = |verb: &str| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(["worktree", verb])
+                .arg(snapshot.path.as_os_str())
+                .output()
+                .expect("run git");
+            assert!(
+                output.status.success(),
+                "git worktree {verb}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        worktree("lock");
         let message = registry_refusal(
             ws.reclaim_gate_workspaces(&store),
             "a reclaim while Git keeps the registration",
@@ -5922,26 +5929,162 @@ mod tests {
             snapshot.intent_path.exists(),
             "and so does its intent: {message}"
         );
-        let listing = run_git(&repo, &["worktree", "list", "--porcelain"]);
+        let listing = run_git(&repo, &["worktree", "list", "--porcelain", "-z"]);
+        let fields = listing
+            .split(|byte| *byte == 0)
+            .filter_map(|field| field.strip_prefix(b"worktree "))
+            .filter(|field| named(field))
+            .collect::<Vec<_>>();
         let listed = String::from_utf8_lossy(&listing);
-        assert!(listed.contains(name), "Git still lists {name}: {listed}");
+        assert_eq!(fields.len(), 1, "Git lists the snapshot once: {listed}");
+        assert!(
+            fields
+                .iter()
+                .all(|field| !git_path_field_spells(field, &snapshot.path)),
+            "under another spelling than the one the cleanup holds: {listed}"
+        );
 
-        run_git(&repo, &["worktree", "unlock", held]);
+        worktree("unlock");
         assert_eq!(
             ws.reclaim_gate_workspaces(&store)
                 .expect("the reclaim takes the snapshot once Git lets it go"),
             1
         );
-        let listing = run_git(&repo, &["worktree", "list", "--porcelain"]);
-        let listed = String::from_utf8_lossy(&listing);
+        let listing = run_git(&repo, &["worktree", "list", "--porcelain", "-z"]);
         assert!(
-            !listed.contains("upstroke-gates-"),
-            "the snapshot's registration is gone: {listed}"
+            !listing
+                .split(|byte| *byte == 0)
+                .filter_map(|field| field.strip_prefix(b"worktree "))
+                .any(named),
+            "the snapshot's registration is gone: {}",
+            String::from_utf8_lossy(&listing)
         );
         assert!(!snapshot.path.exists(), "the snapshot's directory is gone");
         assert!(
             entries_of(&store.join("intents")).is_empty(),
             "and so is its intent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreSearch<'a>(&'a Path);
+
+        impl Drop for RestoreSearch<'_> {
+            fn drop(&mut self) {
+                match fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("restore search on {}: {error}", self.0.display()),
+                }
+            }
+        }
+
+        let (tree, repo) = temp_repo("legacy-remove-unsearchable");
+        let ws = Workspace::open(&repo).expect("open");
+        let parent = ws.head_sha_full().expect("parent");
+        let candidate = ws.staged_tree_oid().expect("tree");
+        let store = snapshot_store(&tree);
+        let hidden = tree.path().join("hidden");
+        let target = hidden.join("worktrees");
+        fs::create_dir_all(&target).expect("the link's target");
+        std::os::unix::fs::symlink(&target, store.join("worktrees"))
+            .expect("the store's worktrees, a link into hidden");
+        let snapshot = ws
+            .gate_snapshot_for_candidate_in_store(&parent, &candidate, &store)
+            .expect("a gate snapshot");
+        let name = snapshot.path.file_name().expect("the snapshot's name");
+        let listed = || {
+            run_git(&repo, &["worktree", "list", "--porcelain", "-z"])
+                .split(|byte| *byte == 0)
+                .filter_map(|field| field.strip_prefix(b"worktree "))
+                .any(|field| {
+                    field
+                        .rsplit(|byte| std::path::is_separator(char::from(*byte)))
+                        .next()
+                        .is_some_and(|last| last == name.as_encoded_bytes())
+                })
+        };
+
+        {
+            let _restore = RestoreSearch(&hidden);
+            fs::set_permissions(&hidden, fs::Permissions::from_mode(0o600))
+                .expect("search on hidden removed");
+            assert!(
+                fs::symlink_metadata(&snapshot.path).is_err(),
+                "prerequisite not met: the mode bit did not bind (running as root or with \
+                 CAP_DAC_OVERRIDE); this test needs an unprivileged user"
+            );
+            registry_refusal(
+                ws.reclaim_gate_workspaces(&store),
+                "a reclaim while Git cannot search the link's target",
+            );
+        }
+        assert!(snapshot.intent_path.exists(), "the snapshot's intent stays");
+        assert!(snapshot.path.exists(), "and so does its directory");
+        assert!(listed(), "and Git still lists the snapshot");
+
+        assert_eq!(
+            ws.reclaim_gate_workspaces(&store)
+                .expect("the reclaim takes the snapshot once Git can search again"),
+            1
+        );
+        assert!(!listed(), "the snapshot's registration is gone");
+        assert!(!snapshot.path.exists(), "the snapshot's directory is gone");
+        assert!(
+            entries_of(&store.join("intents")).is_empty(),
+            "and so is its intent"
+        );
+    }
+
+    #[test]
+    fn the_cleanups_comparison_finds_a_snapshot_by_its_name() {
+        let held = Path::new("held/upstroke-gates-7-01JDQX3V9J4MZ6T8R2N5Q0W1E3");
+        for (field, registers, what) in [
+            (
+                "real/upstroke-gates-7-01JDQX3V9J4MZ6T8R2N5Q0W1E3",
+                true,
+                "the name under another directory",
+            ),
+            (
+                "held/upstroke-gates-7-01JDQX3V9J4MZ6T8R2N5Q0W1E3-2",
+                false,
+                "a longer last component",
+            ),
+            (
+                "held/x-upstroke-gates-7-01JDQX3V9J4MZ6T8R2N5Q0W1E3",
+                false,
+                "the name as the suffix of a longer one",
+            ),
+            (
+                "upstroke-gates-7-01JDQX3V9J4MZ6T8R2N5Q0W1E3/repo",
+                false,
+                "the name as a directory on the way",
+            ),
+            (
+                "upstroke-gates-temp/repo",
+                false,
+                "`upstroke-gates-` in a parent only",
+            ),
+        ] {
+            assert_eq!(
+                git_path_field_matches(field.as_bytes(), held),
+                registers,
+                "{what}: {field}"
+            );
+        }
+
+        let whole = Path::new("held/..");
+        assert!(
+            git_path_field_matches(b"held/..", whole),
+            "a path with no last component is compared whole"
+        );
+        assert!(
+            !git_path_field_matches(b"elsewhere/..", whole),
+            "and not by the field's last component"
         );
     }
 
