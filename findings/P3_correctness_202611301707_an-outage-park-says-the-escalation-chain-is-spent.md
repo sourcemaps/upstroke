@@ -19,12 +19,15 @@ guard: a fix of its own that words an outage park's question from the deferrals 
    `RateLimited` (`src/agent/claude.rs:361-368`), and the ladder treats it as an outage
    (`src/ladder.rs:131-138`), which spends no allowance (`:146-148`, consulted at
    `src/engine/topology/run.rs:2696-2701`).
-2. While the task's deferrals are under the bound, an outage defers; at the bound it asks `Unblock`
-   (`src/ladder.rs:180-185`).
+2. While the task's deferrals are under the bound, the ladder answers an outage with a deferral,
+   which, for a worker's rate limit, the run turns into a retry on the same rung when another of
+   the agent's pools is not recorded as exhausted (`src/engine/topology/run.rs:2715-2726`,
+   `:2797-2816`); at the bound the ladder asks `Unblock` (`src/ladder.rs:180-185`).
 3. The park question (`src/engine/topology/run.rs:2728-2731`) counts the task's attempts across its
-   generations (`:2922-2927`) and takes its text from `question_context`, which for every kind of
-   question but `Clarify` says "Nothing further can move this task: {} attempt(s) across {} rung(s)
-   all failed, and the escalation chain is spent" (`src/engine/coordinator.rs:1400-1406`).
+   generations (`:2922-2927`) and takes its text from `question_context`, which, for a failure
+   other than a review input too large or opaque (`src/engine/coordinator.rs:1373-1391`) and a
+   question other than `Clarify`, says "Nothing further can move this task: {} attempt(s) across {}
+   rung(s) all failed, and the escalation chain is spent" (`src/engine/coordinator.rs:1400-1406`).
 4. The run's summary writes the task's trail as the tier, its count and the last attempt's verdict
    (`src/engine/report.rs:77-101`): `frontier×4 failed` in three of the parks below and
    `frontier×6 failed` in the fourth.
