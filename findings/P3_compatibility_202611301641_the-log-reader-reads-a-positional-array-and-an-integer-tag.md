@@ -55,4 +55,9 @@ it here at P3 `compatibility` (`~/selfhost-rulings-20261113/r147-pr454-round1/de
 
 Refuse, in `parse_log`, any committed line the writer would not write, with a table test over the
 canonical corpus, before the first release that writes schema-4 logs. Every line the writer writes
-stays readable.
+stays readable. The events note says that an empty `mounts` list is not written and that an
+explicit `"mounts": []` "reads as empty too" (`docs/internals/topology/events.md:357-360`,
+`:371-372`). The check as worded would therefore refuse a `run_started` or `run_resumed` line that
+carries one (`src/topology/events.rs:457`, `:518`), and the test at `:3098-3105` decodes one as a
+`RunnerPolicy`, not through `parse_log`. The change keeps that reading or changes that note on
+purpose.
