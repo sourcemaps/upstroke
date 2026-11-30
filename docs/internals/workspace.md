@@ -890,6 +890,18 @@ list registers it, or with the list's own error when the list fails. Wrapping th
 list apart from the removal (round 4's B1′) let a removal the tear failed be decided
 by a list that ran after the tear finished, which still registered the path
 (FUB-D4-B1REMOVE; `a_snapshot_removal_beside_a_tear_its_writer_finishes_takes_the_registration`).
+
+The list registers the snapshot when the last component of one of its `worktree ` fields
+is the snapshot's name (`git_path_field_matches`). The name holds the process id and a
+ULID and is the last component of the path the add was given, and Git lists the snapshot
+under a path that ends in it, whatever spells the store: a link, macOS's `/var`, a
+Windows short name, a link whose target can no longer be searched. Compared by the whole
+path as held, a snapshot in such a store was never found listed, and a removal that
+failed was counted as reclaimed: its intent was removed and its registration left
+(FUD-FULL-NONCANONICALSTORE;
+`a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed`,
+`a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed`).
+
 Everything after the attempt is as it was. A snapshot's drop now waits up to the
 access's deadline when the store is in the way, where it failed at once and left
 residue for the resume; a refused add costs two such waits, the add's and then this
@@ -960,6 +972,27 @@ calls it on each shape.
 Makes the destination again as the private directory `PendingGateWorkspace` made
 (`create_private_dir`, mode 0700 on Unix) and answers `Again::Attempt`; a destination
 it removed and cannot make again is `Again::Undecidable`.
+
+## `fn git_path_field_matches(field: &[u8], path: &Path) -> bool {`
+
+The comparison the cleanup's list makes (`worktree_is_registered`), and the one its two
+test callers read: the fixture's `registered` and the tear test's report. Where `path`
+has a last component, a `worktree ` field registers `path` when the field's last
+component, cut at the platform's separators (`std::path::is_separator`), is that
+component byte for byte (`OsStr::as_encoded_bytes`); for a snapshot that component is
+its name. Letter case is not folded. Where `path` has no last component (it ends in `..`,
+or is a root), the field is compared with the whole path by the platform's arm,
+`git_path_field_spells`: bytes on Unix; on Windows the field with `/` turned into `\`,
+compared as a `Path`.
+
+It reads no filesystem: it compares the bytes it is given, so there is no error for it to
+drop. A match only ever fails the attempt, so it cannot let a failed removal pass; for a
+destination never registered no field ends in its name, and the attempt succeeds as
+before.
+
+Its limit: the cleanup refuses wherever Git lists the name. That includes a registration
+left where the store has since moved from: the reclaim of a snapshot whose name Git lists
+there refuses until `git worktree prune` takes that registration.
 
 ## `fn sparse_checkout_is_refused_before_worker_spend()` › `run_git(&repo, &["update-index", "--skip-worktree", "README.md"]);`
 
@@ -1521,6 +1554,76 @@ failed attempt: the snapshot's directory, registration and intent are gone. It a
 distinguishes round 4's B1′, which ran the removal once with its status ignored and
 wrapped the list apart: there the first removal fails, the tear finishes, the separate
 list then succeeds and still registers the snapshot, and the drop leaves it.
+
+## `fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed() {`
+
+FUD-FULL-NONCANONICALSTORE's regression test, on every platform. It plants a snapshot
+store in the test's own scratch tree and reaches it by a spelling Git does not register:
+through a symbolic link on Unix, and on Windows through a `..` detour, the store's
+directory, its parent and the store's name again, since making a symbolic link there needs
+a privilege a runner may not hold. It asserts first that the store resolves to another
+spelling than the one held. Then three steps, each a `reclaim_gate_workspaces` of the
+store, the cleanup's resume path:
+
+- a destination never registered (`PendingGateWorkspace::create_in_store`, with no add)
+  is reclaimed: the reclaim returns 1 and leaves no intent;
+- a snapshot added there and locked with `git worktree lock`: the reclaim refuses as
+  `UpstrokeError::RegistryRefused` with the list's
+  `could not reclaim registered gate worktree`, and the snapshot's directory and intent
+  stay. Exactly one `worktree ` field of `git worktree list --porcelain -z` has the
+  snapshot's name as its last component, and `git_path_field_spells` does not find that
+  field as the cleanup holds the path: Git lists the snapshot under another spelling;
+- once unlocked, the reclaim returns 1, no field has the snapshot's name as its last
+  component, and the directory and the intent are gone.
+
+The lock stands in for the tear. Git refuses `worktree remove --force` on a locked
+worktree, exits non-zero and keeps listing it until `git worktree unlock` (one `--force`
+does not override a lock; Git 2.43.0, run for this change), so the removal fails every
+time, with no writer thread and no sleep. The lock and the unlock take the snapshot's
+path as an `OsStr` through a `Command` the test builds, so a temp root that is not UTF-8
+runs it too. The test reads the listing's fields with its own cut at the platform's
+separators, never through the comparison it tests, and asserts no attempt count and no
+elapsed time; the refused step waits out the access's deadline. Red with the comparison
+by the whole path as held: the locked removal failed, no field matched, and the reclaim
+succeeded, so the test fails at the refusal with `a registry refusal, not success`. Red
+with a comparison that is always true, at the never-registered step.
+
+## `fn a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed() {`
+
+On Unix, where a mode bit binds a non-root user. It plants a snapshot store in the
+test's own scratch tree whose `worktrees` is a symbolic link into a directory, `hidden`,
+beside it, and adds a snapshot there, with no lock. Search on `hidden` is then removed
+(mode 0600) under a guard that restores it (mode 0700) on drop, and the test asserts
+first that the snapshot's path can no longer be read, so that a run as root, or with
+`CAP_DAC_OVERRIDE`, fails there rather than measuring nothing. Then:
+
+- the reclaim under the denial refuses as `UpstrokeError::RegistryRefused`; its text is
+  not asserted;
+- with access restored, the snapshot's intent and directory exist, and a `worktree `
+  field of the listing has the snapshot's name as its last component;
+- the next reclaim returns 1, and the registration, the directory and the intent are
+  gone.
+
+Under the denial Git's removal of the held path exits non-zero and its list still names
+the snapshot (Git 2.43.0, run for this change, with no lock), so the removal fails with
+no lock, no writer thread and no sleep. Red with the comparison by the whole path as
+held, and with a comparison that also tries the filesystem's spelling of the directory
+holding the path and, where that cannot be resolved, the held path alone: each counts the
+failed removal as reclaimed, so the test fails at the refusal with
+`a registry refusal, not success`. Red with a comparison that is always true, at the next
+reclaim.
+
+## `fn the_cleanups_comparison_finds_a_snapshot_by_its_name() {`
+
+On every platform, with no filesystem: it calls `git_path_field_matches` on literal
+fields spelled with `/`. For a held snapshot path, a field registers it when it holds the
+snapshot's name under another directory, and not for a longer last component, the name
+as the suffix of a longer one, the name as a directory on the way, or `upstroke-gates-`
+in a parent only. A path with no last component, one ending in `..`, is compared whole:
+its own spelling registers it, and another field ending in `..` does not. Red with the
+comparison by the whole path as held, with the comparison that also tries the
+filesystem's spelling, and with a comparison that is always true; and, of these three
+tests, the only one red with a match of the name as a suffix of the field's bytes.
 
 ## `fn a_branch_switch_beside_a_tear_its_writer_finishes_switches() {`
 
