@@ -768,6 +768,37 @@ refuses a log holding one for the same reason. Each is a Class C wire change und
 classification asks for; the record's also moves files G6 compares with its G5 range, which the
 owner's rulings on G6's diff proof name by path and merge.
 
+#### The `plan_amended` record
+
+Added under §13's same-change rule; not part of the verbatim record above. It records the shape of
+the record that amends a running plan's task text (`design/05`, the plan-changes paragraph) and
+which of those records the fold refuses. Nothing writes one yet: no command, no coordinator and no
+mailbox appends it.
+
+`plan_amended` is the 26th kind of the schema-4 vocabulary, appended last so that no existing
+position moved. It is a transaction with no task key, because one record may name many tasks, and
+no sequence, because it belongs to no integration. Its payload is
+`{ amendment, author, basis, ops }`: `amendment` is the id the record gives itself; `author` is
+`{ "author": "human", via }`, a person and the way their amendment reached the run; `basis` is why
+the plan was amended, in its author's words; and `ops` holds the edits, in order. The one op is
+`{ "op": "edit_spec", key, title, body, acceptance, path_hints }`. It gives the four text fields of
+the task at `key` whole, so an edit that changes one restates the other three as they stand, and
+it moves nothing else about the task.
+
+The fold admits the record whole or refuses it whole. It refuses it when the id is empty or already
+applied; when `ops` is empty, names a key twice or names an unregistered key; when an edit changes
+none of the four fields; or when a task it edits is not `Pending`, `Deferred` or `AwaitingInput`,
+has an open generation (any class but `Closed`), is queued for merge, owns the open transaction or
+has a repair child. A finished run refuses it, by a rule that predates the record. The fold judges
+nothing else: not the prose, and not `via`. Admitted, the record replaces those tasks' four text
+fields in the run's registry and records its id; the registry digest the run recorded at its start
+is not compared again.
+
+Every field is required, as every schema-4 payload field is, and the payload, its author and each
+op deny unknown fields. An older binary refuses a log holding the record. One that reads schema 4
+accepts the header, which still says 4, and refuses the log at the record's line, as a rewritten
+log, with serde's "unknown variant" as the detail.
+
 #### A verification in a checkout a prune emptied
 
 Added under §13's same-change rule; not part of the verbatim record above. It records which outcome an
