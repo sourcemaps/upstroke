@@ -42,6 +42,7 @@ impl RunState {
             TopologyEventBody::MergeVerificationCharged { data } => {
                 self.charged = Some(data.sequence);
             }
+            TopologyEventBody::PlanAmended { data } => self.apply_plan_amended(data),
             TopologyEventBody::MergePrepared { data } => self.apply_merge_prepared(data),
             TopologyEventBody::MergeRejected { data } => self.apply_merge_rejected(data),
             TopologyEventBody::TaskMerged { data } => self.apply_task_merged(data),
@@ -75,6 +76,26 @@ impl RunState {
         self.budget_stop = None;
         self.finished = None;
         self.wake_backoff();
+    }
+
+    fn apply_plan_amended(&mut self, amended: &PlanAmended) {
+        for op in &amended.ops {
+            let AmendOp::EditSpec {
+                key,
+                title,
+                body,
+                acceptance,
+                path_hints,
+            } = op;
+            self.registry.amend_text(
+                *key,
+                title.clone(),
+                body.clone(),
+                acceptance.clone(),
+                path_hints.clone(),
+            );
+        }
+        self.amendments.insert(amended.amendment.clone());
     }
 
     fn wake_backoff(&mut self) {

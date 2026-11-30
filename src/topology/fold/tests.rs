@@ -13,6 +13,7 @@ use crate::ir::{
     TaskKind, Usage,
 };
 use crate::review::{PassBinding, ReviewPlan};
+use crate::topology::events::AmendmentAuthor;
 use crate::topology::events::{
     DeferWaitElapsed4, GenerationCloseReason, ImageIdentity, InfrastructureKind, Materialization,
     QuestionRaised4, RungBinding, RunnerContract, RunnerKind, RunnerPolicy, TOPOLOGY_EVENT_KINDS,
@@ -8464,6 +8465,22 @@ fn every_kind() -> Vec<TopologyEvent> {
                 reviews: vec![review_pass("integration", ReviewPassOutcome::Passed)],
             },
         }),
+        ev(TopologyEventBody::PlanAmended {
+            data: PlanAmended {
+                amendment: AmendmentId("amend-Ünicode".to_owned()),
+                author: AmendmentAuthor::Human {
+                    via: "  upstroke amend  ".to_owned(),
+                },
+                basis: "  the task named the wrong Ünicode module  ".to_owned(),
+                ops: vec![AmendOp::EditSpec {
+                    key: MID,
+                    title: "  mid, amended  ".to_owned(),
+                    body: "  the amended Ünicode body  ".to_owned(),
+                    acceptance: vec!["  the amended check passes  ".to_owned()],
+                    path_hints: vec!["src/amended".to_owned()],
+                }],
+            },
+        }),
     ];
     assert_eq!(
         events.len(),
@@ -8819,6 +8836,31 @@ fn finished_trace() -> Vec<TopologyEvent> {
     let mut live = started();
     let mut trace = vec![run_started_event()];
     let base = sha("base");
+    let spec = live
+        .registry()
+        .and_then(|registry| registry.get(MID))
+        .map(|entry| entry.spec.clone())
+        .expect("MID is registered");
+    push(
+        &mut live,
+        &mut trace,
+        ev(TopologyEventBody::PlanAmended {
+            data: PlanAmended {
+                amendment: AmendmentId("amend-mid-body".to_owned()),
+                author: AmendmentAuthor::Human {
+                    via: "  upstroke amend  ".to_owned(),
+                },
+                basis: "  MID's body named the wrong Ünicode module  ".to_owned(),
+                ops: vec![AmendOp::EditSpec {
+                    key: MID,
+                    title: spec.title,
+                    body: format!("{}\nAmended: the module is the Ünicode one.", spec.body),
+                    acceptance: spec.acceptance,
+                    path_hints: spec.path_hints,
+                }],
+            },
+        }),
+    );
     for (key, sequence) in [(ALPHA, 0), (ZETA, 1), (MID, 2)] {
         push(&mut live, &mut trace, dispatch(key, 0, &base));
         let start = attempt_started(&live, key, 0, 1, 0);
@@ -9177,6 +9219,20 @@ fn one_field_invalid(event: &TopologyEvent) -> Vec<(String, TopologyEvent)> {
                 "reviews",
                 TopologyEventBody::MergeVerificationCharged { data: moved },
             );
+        }
+        TopologyEventBody::PlanAmended { data } => {
+            let mut moved = data.clone();
+            moved.amendment = AmendmentId(String::new());
+            case("amendment", TopologyEventBody::PlanAmended { data: moved });
+            let mut moved = data.clone();
+            moved.ops.clear();
+            case("ops", TopologyEventBody::PlanAmended { data: moved });
+            let mut moved = data.clone();
+            for op in &mut moved.ops {
+                let AmendOp::EditSpec { key, .. } = op;
+                *key = TaskKey(9);
+            }
+            case("ops.key", TopologyEventBody::PlanAmended { data: moved });
         }
         TopologyEventBody::CapacitySnapshot { .. }
         | TopologyEventBody::PoolExhausted { .. }

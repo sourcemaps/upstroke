@@ -292,6 +292,7 @@ pub enum DurableEvent {
     PoolExhausted,
     DesignDefect,
     MergeVerificationCharged,
+    PlanAmended,
 }
 
 impl DurableEvent {
@@ -322,6 +323,7 @@ impl DurableEvent {
         Self::PoolExhausted,
         Self::DesignDefect,
         Self::MergeVerificationCharged,
+        Self::PlanAmended,
     ];
 
     /// This kind's tag, as the log writes it.
@@ -352,6 +354,7 @@ impl DurableEvent {
             Self::PoolExhausted => "pool_exhausted",
             Self::DesignDefect => "design_defect",
             Self::MergeVerificationCharged => "merge_verification_charged",
+            Self::PlanAmended => "plan_amended",
         }
     }
 }

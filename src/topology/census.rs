@@ -1707,6 +1707,23 @@ pub(crate) mod tests {
                 ),
             }),
         ));
+        out.push(Candidate::new(
+            "plan_amended/unregistered-key",
+            plan_amended(
+                REFUSED_AMENDMENT,
+                vec![crate::topology::events::AmendOp::EditSpec {
+                    key: TaskKey(99),
+                    title: "  an unregistered task's title  ".to_owned(),
+                    body: "an unregistered task's body".to_owned(),
+                    acceptance: vec!["an unregistered task holds".to_owned()],
+                    path_hints: vec!["src/unregistered/".to_owned()],
+                }],
+            ),
+        ));
+        out.push(Candidate::new(
+            "plan_amended/no-ops",
+            plan_amended(REFUSED_AMENDMENT, Vec::new()),
+        ));
         out
     }
 
@@ -1739,7 +1756,56 @@ pub(crate) mod tests {
                 .any(|prefix| candidate.label.starts_with(prefix))
                     && !candidate.label.starts_with("attempt_started/resumed/")
             })
+            .chain(amended_body_offer(fold))
             .collect()
+    }
+
+    const REFUSED_AMENDMENT: &str = "census-amendment-refused";
+
+    const BODY_AMENDMENT: &str = "census-amendment-body";
+
+    const AMENDED_BODY: &str = "  the census's amended body, Ünicode  ";
+
+    fn plan_amended(amendment: &str, ops: Vec<crate::topology::events::AmendOp>) -> TopologyEvent {
+        ev(TopologyEventBody::PlanAmended {
+            data: crate::topology::events::PlanAmended {
+                amendment: crate::topology::events::AmendmentId(amendment.to_owned()),
+                author: crate::topology::events::AmendmentAuthor::Human {
+                    via: "census".to_owned(),
+                },
+                basis: "the census amends a task's text".to_owned(),
+                ops,
+            },
+        })
+    }
+
+    fn amended_body_offer(fold: &TopologyFold) -> Option<Candidate> {
+        let offers: Vec<Candidate> = fold
+            .registry()
+            .map(|registry| registry.entries().to_vec())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|entry| {
+                Candidate::new(
+                    format!("plan_amended/edit-body/{}", label(entry.key)),
+                    plan_amended(
+                        BODY_AMENDMENT,
+                        vec![crate::topology::events::AmendOp::EditSpec {
+                            key: entry.key,
+                            title: entry.spec.title,
+                            body: AMENDED_BODY.to_owned(),
+                            acceptance: entry.spec.acceptance,
+                            path_hints: entry.spec.path_hints,
+                        }],
+                    ),
+                )
+            })
+            .collect();
+        let lowest = offers.first().cloned();
+        offers
+            .into_iter()
+            .find(|offer| fold.plan_transition(&offer.event).is_ok())
+            .or(lowest)
     }
 
     fn apply_seed_event(
@@ -3950,7 +4016,7 @@ pub(crate) mod tests {
     #[test]
     fn every_plan_transition_arm_is_executed_by_the_census() {
         let arms = production_arms();
-        assert_eq!(arms.len(), 25, "{arms:?}");
+        assert_eq!(arms.len(), 26, "{arms:?}");
         let members = family();
         let executed: BTreeSet<&'static str> = members
             .iter()

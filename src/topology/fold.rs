@@ -1,6 +1,7 @@
 //! Extended notes: `docs/internals/topology/fold.md`
 
 mod apply;
+mod check_amendment;
 mod check_attempt;
 mod check_candidate;
 mod check_end;
@@ -17,6 +18,7 @@ use thiserror::Error;
 
 use crate::events::RunOutcome;
 use crate::ir::{Plan, QuestionId, Tier};
+use crate::topology::events::{AmendOp, AmendmentId, PlanAmended};
 use crate::topology::events::{
     Answer4, AttemptFinished4, AttemptInterrupted4, AttemptNumber, AttemptSettlement,
     AttemptStarted4, BindingOverride, BudgetExceeded4, BudgetStop, CandidateLeaseEffect,
@@ -302,6 +304,15 @@ pub enum FoldError {
          derived from what is left would be confidently wrong."
     )]
     RewrittenLog { line: usize, detail: String },
+
+    #[error(
+        "`plan_amended` amendment `{amendment}` is refused whole, and none of its edits is \
+         applied: {refusal}"
+    )]
+    AmendmentRefused {
+        amendment: String,
+        refusal: check_amendment::AmendmentRefusal,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -473,6 +484,7 @@ pub struct RunState {
     transaction: Option<Transaction>,
     next_sequence: u32,
     charged: Option<SequenceId>,
+    amendments: BTreeSet<AmendmentId>,
     halted_at: Option<TaskKey>,
     halted_epoch: Option<Epoch>,
     budget_stop: Option<BudgetStop>,
@@ -587,6 +599,7 @@ impl RunState {
             transaction: None,
             next_sequence: 0,
             charged: None,
+            amendments: BTreeSet::new(),
             halted_at: None,
             halted_epoch: None,
             budget_stop: None,
@@ -750,6 +763,7 @@ mod parent_tests {
             FoldError::OutcomeMismatch { .. } => "OutcomeMismatch",
             FoldError::Poisoned => "Poisoned",
             FoldError::RewrittenLog { .. } => "RewrittenLog",
+            FoldError::AmendmentRefused { .. } => "AmendmentRefused",
         }
     }
 
@@ -1037,6 +1051,13 @@ mod parent_tests {
                 },
                 vec!["931".to_owned(), "detail-31".to_owned()],
             ),
+            (
+                FoldError::AmendmentRefused {
+                    amendment: "amendment-33".to_owned(),
+                    refusal: check_amendment::AmendmentRefusal::UnregisteredKey { key: 933 },
+                },
+                vec!["amendment-33".to_owned(), "933".to_owned()],
+            ),
         ]
     }
 
@@ -1045,7 +1066,7 @@ mod parent_tests {
         let refusals = refusals();
         assert_eq!(
             refusals.len(),
-            33,
+            34,
             "the sample list is one refusal per `FoldError` variant; `variant_name` is exhaustive, \
              so a new variant cannot compile without an arm there and a sample here"
         );

@@ -1397,9 +1397,10 @@ pub enum TopologyEventBody {
     PoolExhausted { data: PoolExhausted },
     DesignDefect { data: DesignDefect },
     MergeVerificationCharged { data: MergeVerificationCharged },
+    PlanAmended { data: PlanAmended },
 }
 
-pub const TOPOLOGY_EVENT_KINDS: [&str; 25] = [
+pub const TOPOLOGY_EVENT_KINDS: [&str; 26] = [
     "run_started",
     "run_resumed",
     "task_spawned",
@@ -1425,9 +1426,10 @@ pub const TOPOLOGY_EVENT_KINDS: [&str; 25] = [
     "pool_exhausted",
     "design_defect",
     "merge_verification_charged",
+    "plan_amended",
 ];
 
-pub const TOPOLOGY_TRANSACTION_KINDS: usize = 22;
+pub const TOPOLOGY_TRANSACTION_KINDS: usize = 23;
 
 impl TopologyEventBody {
     pub fn kind(&self) -> &'static str {
@@ -1457,6 +1459,7 @@ impl TopologyEventBody {
             Self::PoolExhausted { .. } => "pool_exhausted",
             Self::DesignDefect { .. } => "design_defect",
             Self::MergeVerificationCharged { .. } => "merge_verification_charged",
+            Self::PlanAmended { .. } => "plan_amended",
         }
     }
 
@@ -1493,6 +1496,7 @@ impl TopologyEventBody {
             | Self::RunFinished { .. }
             | Self::CapacitySnapshot { .. }
             | Self::PoolExhausted { .. }
+            | Self::PlanAmended { .. }
             | Self::DesignDefect { .. } => None,
         }
     }
@@ -1523,6 +1527,7 @@ impl TopologyEventBody {
             | Self::RunFinished { .. }
             | Self::CapacitySnapshot { .. }
             | Self::PoolExhausted { .. }
+            | Self::PlanAmended { .. }
             | Self::DesignDefect { .. } => None,
         }
     }
@@ -2232,6 +2237,22 @@ mod tests {
                     reviews: unavailable_reviews(),
                 },
             },
+            TopologyEventBody::PlanAmended {
+                data: PlanAmended {
+                    amendment: AmendmentId("amend-Ünicode-0001".to_owned()),
+                    author: AmendmentAuthor::Human {
+                        via: "  upstroke amend  ".to_owned(),
+                    },
+                    basis: "  the task named the wrong Ünicode module  ".to_owned(),
+                    ops: vec![AmendOp::EditSpec {
+                        key: task_key(3),
+                        title: "  Parse the Ünicode payload  ".to_owned(),
+                        body: "Add the payload types\nand their parse test.".to_owned(),
+                        acceptance: vec!["every field is required".to_owned()],
+                        path_hints: vec!["src/topology/Ünicode events.rs".to_owned()],
+                    }],
+                },
+            },
         ]
     }
 
@@ -2543,7 +2564,7 @@ mod tests {
             }
         }
         assert_eq!(
-            visited, 134,
+            visited, 138,
             "the corpus covers a different number of object boundaries than it did"
         );
         assert_eq!(
@@ -2662,7 +2683,7 @@ mod tests {
             }
         }
         assert_eq!(
-            deletions, 383,
+            deletions, 398,
             "the corpus requires a different number of fields than it did"
         );
     }
@@ -3626,7 +3647,7 @@ mod tests {
         );
     }
 
-    const FROZEN_VOCABULARY: [(&str, bool); 25] = [
+    const FROZEN_VOCABULARY: [(&str, bool); 26] = [
         ("run_started", true),
         ("run_resumed", true),
         ("task_spawned", true),
@@ -3652,6 +3673,7 @@ mod tests {
         ("pool_exhausted", false),
         ("design_defect", false),
         ("merge_verification_charged", true),
+        ("plan_amended", true),
     ];
 
     #[test]
@@ -4575,6 +4597,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ];
         let expected_sequences: Vec<Option<u32>> = vec![
             None,
@@ -4602,6 +4625,7 @@ mod tests {
             None,
             None,
             Some(6),
+            None,
         ];
         assert_eq!(expected_keys.len(), TOPOLOGY_EVENT_KINDS.len());
         assert_eq!(expected_sequences.len(), TOPOLOGY_EVENT_KINDS.len());
@@ -5249,6 +5273,22 @@ mod tests {
                     ),
                 }),
             ),
+            envelope(
+                "plan_amended",
+                serde_json::json!({
+                    "amendment": "amend-Ünicode-0001",
+                    "author": {"author": "human", "via": "  upstroke amend  "},
+                    "basis": "  the task named the wrong Ünicode module  ",
+                    "ops": [{
+                        "op": "edit_spec",
+                        "key": 3,
+                        "title": "  Parse the Ünicode payload  ",
+                        "body": "Add the payload types\nand their parse test.",
+                        "acceptance": ["every field is required"],
+                        "path_hints": ["src/topology/Ünicode events.rs"],
+                    }],
+                }),
+            ),
         ]
     }
 
@@ -5323,8 +5363,8 @@ mod tests {
             .find(|(body, _)| body.kind() == "question_answered")
             .map(|(_, canonical)| canonical)
             .expect("the corpus has a question_answered payload");
-        assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 25);
-        assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 22);
+        assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 26);
+        assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 23);
 
         for fixture in attributed_design_defects() {
             let decoded: TopologyEvent = serde_json::from_value(fixture.payload.clone())
