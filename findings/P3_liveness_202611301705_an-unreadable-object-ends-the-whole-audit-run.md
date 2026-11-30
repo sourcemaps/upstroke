@@ -30,8 +30,9 @@ The audit fails closed: no pull request is passed on a read that failed. The run
 - `scripts/pr-ready-audit.sh` is blob `8f471aa5` at `3b04c1d7`, `f71d591a` and `f1edf5c2`
   (`git rev-parse`), so a run of either earlier commit's audit below is a run of `master`'s.
 - **Run:** #451's round-one witnesses ran `f71d591a`'s audit on throwaway repositories,
-  with GitHub stubbed, on 2026-11-29 at 13:28:14Z
-  (`~/selfhost-audit-rename-20261129/evidence/round1-witnesses/results.md`; its `SHA256SUMS` checks
+  with GitHub stubbed, on 2026-11-29 from 13:27:00Z to 13:28:14Z (the times:
+  `~/selfhost-audit-rename-20261129/evidence/round1-triage.md:7-8`; the results:
+  `~/selfhost-audit-rename-20261129/evidence/round1-witnesses/results.md`; its `SHA256SUMS` checks
   OK on 2026-11-30), Part C: with `docs/guide.md` renamed to `docs/manual.md` and the old blob
   withheld, `master`'s read exits 128, "fatal: unable to read b55fe5cf…" (`:129-131`), and the
   audit exits 128 with no row (`:142`); with the old `docs` tree withheld, the same (`:144`).
