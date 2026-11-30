@@ -2625,20 +2625,35 @@ fn worktree_is_registered(
         .any(|field| git_path_field_matches(field, path)))
 }
 
-#[cfg(unix)]
 fn git_path_field_matches(field: &[u8], path: &Path) -> bool {
+    git_path_field_spells(field, path)
+        || resolved_spelling(path).is_some_and(|resolved| git_path_field_spells(field, &resolved))
+}
+
+fn resolved_spelling(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?;
+    let parent = path.parent()?;
+    parent.ancestors().find_map(|ancestor| {
+        let resolved = strip_verbatim(fs::canonicalize(ancestor).ok()?);
+        let below = parent.strip_prefix(ancestor).ok()?;
+        Some(resolved.join(below).join(name))
+    })
+}
+
+#[cfg(unix)]
+fn git_path_field_spells(field: &[u8], path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
     field == path.as_os_str().as_bytes()
 }
 
 #[cfg(windows)]
-fn git_path_field_matches(field: &[u8], path: &Path) -> bool {
+fn git_path_field_spells(field: &[u8], path: &Path) -> bool {
     let rendered = String::from_utf8_lossy(field).replace('/', "\\");
     Path::new(&rendered) == path
 }
 
 #[cfg(not(any(unix, windows)))]
-fn git_path_field_matches(field: &[u8], path: &Path) -> bool {
+fn git_path_field_spells(field: &[u8], path: &Path) -> bool {
     String::from_utf8_lossy(field) == path.to_string_lossy()
 }
 
@@ -5838,6 +5853,92 @@ mod tests {
             "the snapshot's registration is gone: {report}; the cleanup's comparison finds \
              it listed: {found}: {listed}"
         );
+        assert!(
+            entries_of(&store.join("intents")).is_empty(),
+            "and so is its intent"
+        );
+    }
+
+    #[test]
+    fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed() {
+        let (tree, repo) = temp_repo("legacy-remove-spelling");
+        let ws = Workspace::open(&repo).expect("open");
+        let parent = ws.head_sha_full().expect("parent");
+        let candidate = ws.staged_tree_oid().expect("tree");
+        let directory = snapshot_store(&tree);
+        #[cfg(unix)]
+        let store = {
+            let link = tree.path().join("gate-store-link");
+            std::os::unix::fs::symlink(&directory, &link).expect("a link to the store");
+            link
+        };
+        #[cfg(windows)]
+        let store = directory.join("..").join("gate-store");
+        assert_ne!(
+            strip_verbatim(fs::canonicalize(&store).expect("the store resolves")),
+            store,
+            "the store resolves to another spelling than the one the cleanup holds"
+        );
+
+        let never_added = PendingGateWorkspace::create_in_store(&repo, &store)
+            .expect("a snapshot destination never registered");
+        assert_eq!(
+            ws.reclaim_gate_workspaces(&store)
+                .expect("a destination never registered is reclaimed"),
+            1
+        );
+        assert!(
+            entries_of(&store.join("intents")).is_empty(),
+            "the reclaim takes the intent of a destination never registered"
+        );
+        drop(never_added);
+
+        let snapshot = ws
+            .gate_snapshot_for_candidate_in_store(&parent, &candidate, &store)
+            .expect("a gate snapshot");
+        let held = snapshot
+            .path
+            .to_str()
+            .expect("the snapshot's path is UTF-8");
+        let name = snapshot
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the snapshot's name is UTF-8");
+        run_git(&repo, &["worktree", "lock", held]);
+        let message = registry_refusal(
+            ws.reclaim_gate_workspaces(&store),
+            "a reclaim while Git keeps the registration",
+        );
+        assert!(
+            message.contains("could not reclaim registered gate worktree"),
+            "the list finds the registration the removal left: {message}"
+        );
+        assert!(
+            snapshot.path.exists(),
+            "the snapshot's directory stays: {message}"
+        );
+        assert!(
+            snapshot.intent_path.exists(),
+            "and so does its intent: {message}"
+        );
+        let listing = run_git(&repo, &["worktree", "list", "--porcelain"]);
+        let listed = String::from_utf8_lossy(&listing);
+        assert!(listed.contains(name), "Git still lists {name}: {listed}");
+
+        run_git(&repo, &["worktree", "unlock", held]);
+        assert_eq!(
+            ws.reclaim_gate_workspaces(&store)
+                .expect("the reclaim takes the snapshot once Git lets it go"),
+            1
+        );
+        let listing = run_git(&repo, &["worktree", "list", "--porcelain"]);
+        let listed = String::from_utf8_lossy(&listing);
+        assert!(
+            !listed.contains("upstroke-gates-"),
+            "the snapshot's registration is gone: {listed}"
+        );
+        assert!(!snapshot.path.exists(), "the snapshot's directory is gone");
         assert!(
             entries_of(&store.join("intents")).is_empty(),
             "and so is its intent"
