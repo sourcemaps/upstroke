@@ -8,7 +8,7 @@ reviewed_sha: f1edf5c2894d845d6b5a18d7461d1f05a71c1c6f
 location: design/26_design_merge_queue_protocol.md:761
 provenance: pre_existing
 first_bad:
-guard: the docs change that next edits any of these sentences: it names the schema-4 payload fields an older record may omit, as the two tests read them
+guard: the docs change that next edits any of these sentences, naming the schema-4 payload fields an older record may omit, as the two tests read them
 ---
 
 # Two notes say every schema-4 payload field is required; two tests read records that omit one
@@ -21,9 +21,10 @@ guard: the docs change that next edits any of these sentences: it names the sche
    note's `:1294` says "The field is required on the wire, like every other schema-4 payload
    field".
 3. `src/topology/events.rs:2304`,
-   `a_question_answered_keeps_its_words_and_an_older_record_reads_without_them`, reads a
-   `question_answered` record, the payload `QuestionAnswered4` (`:617`), written before its `text`
-   field existed; its comment at `:2300-2302` says such a record "decodes with no words".
+   `a_question_answered_keeps_its_words_and_an_older_record_reads_without_them`, serializes a
+   current `QuestionAnswered4` (`:617`), the payload of a `question_answered` record, removes its
+   `text` key and decodes what is left (`:2316-2328`); its comment at `:2300-2301` says a record
+   written before the field existed "decodes with no words".
 4. `src/topology/events.rs:3075`,
    `an_empty_mount_list_is_omitted_and_an_absent_one_reads_as_empty`, reads a `RunnerPolicy`, the
    type of `RunStarted4`'s `runner` field (`:452`, `:457`), with no `mounts` key, and asserts that
