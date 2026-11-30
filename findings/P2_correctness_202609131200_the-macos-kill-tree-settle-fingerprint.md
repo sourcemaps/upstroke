@@ -263,39 +263,45 @@ close this row by repairing a different member of the kill/settle family.
 ## What a failure of this test prints, from 2026-11-30
 
 This test's failure message was changed on 2026-11-30 by the pull request on this finding's claim
-branch (ruling r138), which leaves this finding open. By line at `052fd582`, where the test is
-`src/agent/proc/tests.rs:1192-1408`:
+branch (rulings r138 and r144), which leaves this finding open. By line at `a4e54f28`, where the
+test is `src/agent/proc/tests.rs:1192-1318`:
 
-- After the 5 s poll and before the cleanup signal, the test binds `report` (`:1255-1394`). It is
+- After the 5 s poll and before the cleanup signal, the test binds `report` (`:1255-1304`). It is
   empty when the pipe reached EOF; otherwise it is one line, in this order.
-- `last read:` the text of the error of one more read of the pipe's read end, taken directly after
-  that read answers that a writer remains, or `the pipe reached EOF after the deadline`
-  (`:1258-1262`).
-- `this process <pid>, group <id>, read end <n>:` the test process's pid, the fixture's group id
-  and the read end's descriptor number (`:1263`, `:1389`).
-- `the group's rows:` the rows of `/bin/ps -axo pid=,ppid=,pgid=,stat=,command=`, run with
-  `LC_ALL=C`, whose third field is the group id; then `rows whose parent is this process:` the rows
-  whose second field is the test process's pid (`:1265-1267`, `:1293-1312`).
-- `holders:` where `/proc/self/fd/<n>` reads as a link, each `/proc/<pid>/fd/<m>` with that target
-  and its `fdinfo` `flags:` line (`:1264`, `:1313-1343`); elsewhere, the row
-  `/usr/sbin/lsof -nP -a -p <pid> -d <n>` prints for the read end, then each row of
-  `/usr/sbin/lsof -nP` that holds one of that row's `0x` handles (`:1268-1274`, `:1344-1363`). Each
-  holder is printed with its pid, the test process's own read end among them.
-- `the holders' rows:` the `ps` row of each holder's pid (`:1365-1374`).
-- `commands that failed:` for each command that could not start, timed out or exited other than 0,
-  its command line and either the error with which it could not start, or whether it timed out,
-  whether it reached the output limit, its exit code and its stderr (`:1375-1387`).
-- Every command runs through the file's `run_with_timeout` with a limit of 20 s (`:1285`). The
-  assertion (`:1403-1407`) keeps its condition and its words, and its message ends with `: ` and
-  the report.
+- `this process <pid>, group <id>, read end <n>;` the test process's pid, the fixture's group id
+  and the read end's descriptor number (`:1258`, `:1300-1303`).
+- One listing, `/bin/ps -axo pid=,ppid=,pgid=,stat=,command=`, run with `LC_ALL=C` by
+  `Command::output()`, with no time limit of its own (`:1259-1262`). If it exited 0:
+  `the group's rows:` its rows whose third field is the group id, then
+  `rows whose parent is this process:` its rows whose second field is the test process's pid
+  (`:1264-1287`). Otherwise no rows field, but `no listing: failed:` followed by the error with
+  which it could not run, as text, or by its exit status and its stderr (`:1288-1293`).
+- `last read, after the listing:` the text of the error of one more read of the pipe's read end,
+  taken after the listing and directly after that read answers that a writer remains, or
+  `the pipe reached EOF` (`:1295-1299`).
+- The report starts no other process. The assertion (`:1313-1317`) keeps its condition and its
+  words, and its message ends with `: ` and the report.
 
-What `lsof` prints for this fixture's pipe on macOS was read, not run: no macOS run of the report
-has been made, and only a red on hosted macOS shows what `ps` and `lsof` print there.
+What macOS's `ps` prints for these keywords was read, not run: no macOS run of the report has been
+made, and only a red on hosted macOS shows what it prints there.
 
-What a failure does not print: a mark of which holders are inside the fixture's group (each row
-carries its process's group id instead); a process that started after the `ps` listing, which has
-no row among the holders' rows; on Linux, a process whose descriptors this user cannot read; any
-time; and anything from before the deadline other than the last read's error.
+What a failure does not print: any holder of the pipe's write end; a process that started or ended
+between the listing and the last read; any time; and the errors of the poll's own reads.
+
+Withdrawn after the first review. At `3b586103` the report also listed the pipe's holders: where
+the read end's descriptor read as a link under the proc filesystem, every process's descriptors
+with that target and their flags; elsewhere, the read end's `lsof` row and every `lsof` row holding
+one of its `0x` handles. The first review pair of the pull request found five findings in that
+listing, and ruling r144 withdrew it rather than repair it. `PR453-LSOF-MATCHES-NONHANDLE-FIELDS`:
+the handles were taken from every field of the read end's row, so a user name holding `0x` made an
+unrelated process a holder. `PR453-FDINFO-FLAGS-FROM-REUSED-DESCRIPTOR`: a descriptor's flags were
+read apart from its target, so a descriptor reused between the two reads printed another file's
+flags. `PR453-PROC-SCAN-ERROR-LOOKS-EMPTY`: a scan that failed printed as no holders.
+`PR453-LSOF-READ-END-ROW-DROPPED-ON-LAYOUT`: the read end's own row was dropped when its PID was
+not the second column. `PR453-PROC-PATH-BUILT-AS-STRING`: the descriptor's path was built as a
+formatted string. A change that lists holders must take the handle from the one field that carries
+it, print the read end's row unparsed, print a failed scan as failed, read a descriptor's target
+and flags without a gap, and run on macOS before it is relied on.
 
 No red of this test has printed the report yet: none is recorded in this file by 2026-11-30. A
 later red is recorded here with its report quoted.
