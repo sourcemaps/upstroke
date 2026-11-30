@@ -12,6 +12,8 @@ mod predicates;
 mod region;
 mod start;
 
+pub use check_amendment::AmendmentRefusal;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;

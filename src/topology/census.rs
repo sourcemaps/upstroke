@@ -375,8 +375,8 @@ pub(crate) mod tests {
         VerificationRecord, VerificationSource, VerificationVerdict,
     };
     use crate::topology::fold::{
-        FoldError, FrozenInputs, GenerationClass, PreparedCandidate, TaskState, TopologyFold,
-        TransactionClass,
+        AmendmentRefusal, FoldError, FrozenInputs, GenerationClass, PreparedCandidate, TaskState,
+        TopologyFold, TransactionClass,
     };
     use crate::topology::paths::{GitPath, PathGrammar, PathPolicy, PathPolicyVersion, PathSet};
     use crate::topology::registry::{TaskKey, TaskRegistry};
@@ -6197,9 +6197,10 @@ pub(crate) mod tests {
                     assert!(
                         matches!(
                             &error,
-                            FoldError::AmendmentRefused { amendment, refusal }
-                                if amendment == BODY_AMENDMENT
-                                    && format!("{refusal:?}") == "AlreadyApplied"
+                            FoldError::AmendmentRefused {
+                                amendment,
+                                refusal: AmendmentRefusal::AlreadyApplied,
+                            } if amendment == BODY_AMENDMENT
                         ),
                         "{name}: state {to} refused `{label}` for another reason: {error}"
                     );
