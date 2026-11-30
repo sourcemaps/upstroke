@@ -160,6 +160,10 @@ impl fmt::Display for SessionId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
+pub struct AmendmentId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct CommitSha(pub String);
 
 impl CommitSha {
@@ -1110,6 +1114,33 @@ pub struct MergeVerificationCharged {
     pub reviews: Vec<ReviewRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "author", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AmendmentAuthor {
+    Human { via: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AmendOp {
+    EditSpec {
+        key: TaskKey,
+        title: String,
+        body: String,
+        acceptance: Vec<String>,
+        path_hints: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanAmended {
+    pub amendment: AmendmentId,
+    pub author: AmendmentAuthor,
+    pub basis: String,
+    pub ops: Vec<AmendOp>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreparedDisposition {
@@ -1366,9 +1397,10 @@ pub enum TopologyEventBody {
     PoolExhausted { data: PoolExhausted },
     DesignDefect { data: DesignDefect },
     MergeVerificationCharged { data: MergeVerificationCharged },
+    PlanAmended { data: PlanAmended },
 }
 
-pub const TOPOLOGY_EVENT_KINDS: [&str; 25] = [
+pub const TOPOLOGY_EVENT_KINDS: [&str; 26] = [
     "run_started",
     "run_resumed",
     "task_spawned",
@@ -1394,9 +1426,10 @@ pub const TOPOLOGY_EVENT_KINDS: [&str; 25] = [
     "pool_exhausted",
     "design_defect",
     "merge_verification_charged",
+    "plan_amended",
 ];
 
-pub const TOPOLOGY_TRANSACTION_KINDS: usize = 22;
+pub const TOPOLOGY_TRANSACTION_KINDS: usize = 23;
 
 impl TopologyEventBody {
     pub fn kind(&self) -> &'static str {
@@ -1426,6 +1459,7 @@ impl TopologyEventBody {
             Self::PoolExhausted { .. } => "pool_exhausted",
             Self::DesignDefect { .. } => "design_defect",
             Self::MergeVerificationCharged { .. } => "merge_verification_charged",
+            Self::PlanAmended { .. } => "plan_amended",
         }
     }
 
@@ -1462,6 +1496,7 @@ impl TopologyEventBody {
             | Self::RunFinished { .. }
             | Self::CapacitySnapshot { .. }
             | Self::PoolExhausted { .. }
+            | Self::PlanAmended { .. }
             | Self::DesignDefect { .. } => None,
         }
     }
@@ -1492,6 +1527,7 @@ impl TopologyEventBody {
             | Self::RunFinished { .. }
             | Self::CapacitySnapshot { .. }
             | Self::PoolExhausted { .. }
+            | Self::PlanAmended { .. }
             | Self::DesignDefect { .. } => None,
         }
     }
@@ -2201,6 +2237,22 @@ mod tests {
                     reviews: unavailable_reviews(),
                 },
             },
+            TopologyEventBody::PlanAmended {
+                data: PlanAmended {
+                    amendment: AmendmentId("amend-Ünicode-0001".to_owned()),
+                    author: AmendmentAuthor::Human {
+                        via: "  upstroke amend  ".to_owned(),
+                    },
+                    basis: "  the task named the wrong Ünicode module  ".to_owned(),
+                    ops: vec![AmendOp::EditSpec {
+                        key: task_key(3),
+                        title: "  Parse the Ünicode payload  ".to_owned(),
+                        body: "Add the payload types\nand their parse test.".to_owned(),
+                        acceptance: vec!["every field is required".to_owned()],
+                        path_hints: vec!["src/topology/Ünicode events.rs".to_owned()],
+                    }],
+                },
+            },
         ]
     }
 
@@ -2512,7 +2564,7 @@ mod tests {
             }
         }
         assert_eq!(
-            visited, 134,
+            visited, 138,
             "the corpus covers a different number of object boundaries than it did"
         );
         assert_eq!(
@@ -2631,7 +2683,7 @@ mod tests {
             }
         }
         assert_eq!(
-            deletions, 383,
+            deletions, 398,
             "the corpus requires a different number of fields than it did"
         );
     }
@@ -3595,7 +3647,7 @@ mod tests {
         );
     }
 
-    const FROZEN_VOCABULARY: [(&str, bool); 25] = [
+    const FROZEN_VOCABULARY: [(&str, bool); 26] = [
         ("run_started", true),
         ("run_resumed", true),
         ("task_spawned", true),
@@ -3621,6 +3673,7 @@ mod tests {
         ("pool_exhausted", false),
         ("design_defect", false),
         ("merge_verification_charged", true),
+        ("plan_amended", true),
     ];
 
     #[test]
@@ -4544,6 +4597,7 @@ mod tests {
             None,
             None,
             None,
+            None,
         ];
         let expected_sequences: Vec<Option<u32>> = vec![
             None,
@@ -4571,6 +4625,7 @@ mod tests {
             None,
             None,
             Some(6),
+            None,
         ];
         assert_eq!(expected_keys.len(), TOPOLOGY_EVENT_KINDS.len());
         assert_eq!(expected_sequences.len(), TOPOLOGY_EVENT_KINDS.len());
@@ -5218,6 +5273,22 @@ mod tests {
                     ),
                 }),
             ),
+            envelope(
+                "plan_amended",
+                serde_json::json!({
+                    "amendment": "amend-Ünicode-0001",
+                    "author": {"author": "human", "via": "  upstroke amend  "},
+                    "basis": "  the task named the wrong Ünicode module  ",
+                    "ops": [{
+                        "op": "edit_spec",
+                        "key": 3,
+                        "title": "  Parse the Ünicode payload  ",
+                        "body": "Add the payload types\nand their parse test.",
+                        "acceptance": ["every field is required"],
+                        "path_hints": ["src/topology/Ünicode events.rs"],
+                    }],
+                }),
+            ),
         ]
     }
 
@@ -5292,8 +5363,8 @@ mod tests {
             .find(|(body, _)| body.kind() == "question_answered")
             .map(|(_, canonical)| canonical)
             .expect("the corpus has a question_answered payload");
-        assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 25);
-        assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 22);
+        assert_eq!(TOPOLOGY_EVENT_KINDS.len(), 26);
+        assert_eq!(TOPOLOGY_TRANSACTION_KINDS, 23);
 
         for fixture in attributed_design_defects() {
             let decoded: TopologyEvent = serde_json::from_value(fixture.payload.clone())
@@ -5740,5 +5811,100 @@ mod tests {
         let mut other_ceiling = event;
         other_ceiling.budget = BudgetKind::Task;
         assert_ne!(other_ceiling.stop().budget, BudgetKind::Run);
+    }
+
+    #[test]
+    fn a_plan_amended_record_requires_every_field() {
+        fn object<'a>(
+            payload: &'a mut serde_json::Value,
+            pointer: &str,
+        ) -> &'a mut serde_json::Map<String, serde_json::Value> {
+            payload
+                .pointer_mut(pointer)
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("the canonical payload holds an object at this pointer")
+        }
+
+        fn refused(payload: serde_json::Value, what: &str) {
+            assert!(
+                serde_json::from_value::<PlanAmended>(payload.clone()).is_err(),
+                "{what} was admitted: {payload}"
+            );
+        }
+
+        let canonical = serde_json::json!({
+            "amendment": "amend-0001",
+            "author": {"author": "human", "via": "terminal"},
+            "basis": "the task named the wrong module",
+            "ops": [{
+                "op": "edit_spec",
+                "key": 3,
+                "title": "Parse the amended payload",
+                "body": "Add the payload types\nand their parse test.",
+                "acceptance": ["every field is required", "an unknown field is refused"],
+                "path_hints": ["events"],
+            }],
+        });
+        let expected = PlanAmended {
+            amendment: AmendmentId("amend-0001".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "terminal".to_owned(),
+            },
+            basis: "the task named the wrong module".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key: task_key(3),
+                title: "Parse the amended payload".to_owned(),
+                body: "Add the payload types\nand their parse test.".to_owned(),
+                acceptance: vec![
+                    "every field is required".to_owned(),
+                    "an unknown field is refused".to_owned(),
+                ],
+                path_hints: vec!["events".to_owned()],
+            }],
+        };
+        assert_eq!(
+            serde_json::from_value::<PlanAmended>(canonical.clone())
+                .expect("the canonical payload parses"),
+            expected
+        );
+        assert_eq!(
+            serde_json::to_value(&expected).expect("the payload serializes"),
+            canonical
+        );
+
+        let objects: [(&str, &[&str]); 3] = [
+            ("", &["amendment", "author", "basis", "ops"]),
+            ("/author", &["author", "via"]),
+            (
+                "/ops/0",
+                &["op", "key", "title", "body", "acceptance", "path_hints"],
+            ),
+        ];
+        for (pointer, keys) in objects {
+            let mut whole = canonical.clone();
+            assert_eq!(object(&mut whole, pointer).len(), keys.len());
+            for key in keys {
+                let mut payload = canonical.clone();
+                let removed = object(&mut payload, pointer).remove(*key);
+                assert!(removed.is_some());
+                refused(payload, &format!("`{key}` missing at `{pointer}`"));
+            }
+            let mut payload = canonical.clone();
+            let extended = object(&mut payload, pointer);
+            let displaced = extended.insert("extra".to_owned(), true.into());
+            assert!(displaced.is_none());
+            refused(payload, &format!("an unknown key at `{pointer}`"));
+        }
+
+        let tags = [
+            ("/author", "author", serde_json::json!("agent")),
+            ("/ops/0", "op", serde_json::json!("add_task")),
+        ];
+        for (pointer, tag, unknown) in tags {
+            let mut payload = canonical.clone();
+            let displaced = object(&mut payload, pointer).insert(tag.to_owned(), unknown);
+            assert!(displaced.is_some());
+            refused(payload, &format!("the `{tag}` tag at `{pointer}`"));
+        }
     }
 }

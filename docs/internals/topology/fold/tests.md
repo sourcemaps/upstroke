@@ -6,6 +6,12 @@ The code is the authority for what it does; this file is the whole of its prose,
 the source verbatim. Each section is headed by the line of code the comment sat above, spelled
 as it is in the source, so the heading is the grep string that finds the code.
 
+## `mod amend;`
+
+The `plan_amended` tests: what an admitted edit changes, which records the fold
+refuses and why, live and on replay. The kind's place in this file's sweeps over
+the whole vocabulary is `every_kind`, `one_field_invalid` and `finished_trace`.
+
 ## `type BreakRunner = fn(&mut RunnerPolicy);`
 
 One way to damage an otherwise valid record, for the refusal tables.
@@ -2429,6 +2435,13 @@ stays in the table on a transition a healthy fold would take.
 T-ATTEMPT closes the generation, so an ordinary one
 releases the region it predicted.
 
+## `fn every_kind() -> Vec<TopologyEvent>` › `ev(TopologyEventBody::PlanAmended {`
+
+`plan_amended`, the vocabulary's twenty-sixth kind and so the table's last
+row: one human edit of `mid`'s text, which a fold with `mid` pending and idle
+admits, so a poisoned fold's refusal of it is about the poison and not about
+the record.
+
 ## `fn a_poisoned_fold_refuses_every_transition()` › `let mut fold = started();`
 
 refusals[24]: the command has already ended. Nothing is appended and
@@ -2523,6 +2536,13 @@ And a question is asked about a third task and answered.
 
 Every task merged, and the run saying so.
 
+It opens with an amendment of `mid`'s body alone. That is the trace through
+which the hostile-replay sweep reaches `plan_amended`, and it puts a registry
+that moved after `run_started` under the live/replay comparison. The body alone,
+because the title, acceptance and path hints stay `mid`'s own: [`dispatch`]
+records `mid`'s region from the default plan's table, which an edit of the hints
+would leave behind, and the dispatch would then be refused.
+
 ## `fn live_and_replay_reach_the_same_state_over_a_long_trace()` › `for trace in [long_trace(), settled_trace(), finished_trace()] {`
 
 INV-02, as the property rather than as the claim: a fold driven
@@ -2576,6 +2596,15 @@ The configured passes, emptied. Every remaining entry is
 green — there are none — so `is_successful` is true of this
 record and only the frozen plan can tell it apart from a
 reviewed one.
+
+## `fn one_field_invalid(event: &TopologyEvent) -> Vec<(String,…` › `TopologyEventBody::PlanAmended { data } => {`
+
+Three cells the record earns wherever it sits: the id emptied (`EmptyId`), the
+ops cleared (`NoOps`), and every op's key moved to 9, which no trace registers
+(`UnregisteredKey`). The refusals that read the state — a repeated id, an
+unchanged edit, the task's state and its four facts — are not here, because
+whether one refuses depends on where the record sits; `tests/amend.rs` covers
+each of them.
 
 ## `fn every_guarded_event_is_refused_the_same_way_live_and_on_…` › `let mut covered: BTreeSet<&'static str> = BTreeSet::new();`
 
@@ -2657,6 +2686,8 @@ difference is satisfied by any fold, including one whose applier does nothing.
 So the test now takes the accepted delta it asked for, applies it, and requires
 the same comparison to report a difference; making `apply_delta` inert for
 `question_raised` fails this test with 22 others, where before it failed 22.
+That count was taken before `tests/amend.rs`, three of whose tests rely on a
+question that arm opens.
 The claim about asking is where it belongs, in [`ASK`] above.
 
 ## `fn the_registry_digest_does_not_widen_when_a_repair_is_regi…` › `let mut fold = started();`

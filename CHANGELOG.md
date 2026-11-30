@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text; nothing
+  writes one yet.
 - Capacity is now tracked for the machine rather than for a repository; `[capacity] scope = "repo"`
   or `upstroke capacity --scope repo` folds only this repository. Nothing routes on any of this yet.
   Only an attempt that passed, in a run of any schema, clears another run's rate limit on its pool,

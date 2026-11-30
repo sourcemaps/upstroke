@@ -78,6 +78,14 @@ only event that continues it is the resume that opens the next epoch.
 
 The known-spend record goes to `check_verification_charged` and derives nothing (RULING Q-2).
 
+## `impl TopologyFold` › `TopologyEventBody::PlanAmended { data } => {`
+
+`plan_amended` goes to `check_plan_amended` and derives nothing: the applier
+reads the edits off the record itself. A finished run refuses the record before
+this arm is reached, by the `run.finished` check above — a Complete or Halted
+run for good, a Parked or BudgetExceeded one until the resume that continues
+it — so the amendment check holds no rule of its own about the end of a run.
+
 ## `impl TopologyFold` › `pub fn derived_outcome(&self) -> DerivedOutcome {`
 
 -----------------------------------------------------------------------

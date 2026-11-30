@@ -836,6 +836,18 @@ mid-run at every state it would copy the whole space once per
 epoch; the classification of every mid-run state as a resume
 action is the classifier tests' claim, over the same states.
 
+## `fn classes(fold: &TopologyFold) -> Vec<Candidate>` › `"plan_amended/unregistered-key",`
+
+The full generator offers amendments the fold refuses: an edit of a key
+no registry here holds, and a record with no ops, both under
+`REFUSED_AMENDMENT`. So the prefix executes the `plan_amended` arm by
+refusal only. An edit the fold accepted would branch the run at every
+state where a task may still be edited, and those amended branches would
+spend the states the prefix needs to reach all ten bounds at its 20,000-state
+ceiling. The accepted edit is the seeded members' (`amended_body_offer`),
+and `an_amended_run_explores_under_the_full_generator` explores this
+generator from a seed that already holds one.
+
 ## `mod tests` › `fn integration_path_classes(fold: &TopologyFold) -> Vec<Can…`
 
 The classes of the integration path alone: what each seeded census
@@ -843,12 +855,31 @@ explores from its shape's seed, so that four sequences and two repairs
 are a few steps away rather than forty. The one publication negative that
 concerns a repair, `merge_prepared/fast/self-satisfies/`, is admitted
 too, so each seeded census answers the satisfies relation both ways.
+One amendment is offered beside them (`amended_body_offer`), so each
+seeded census accepts an edit of a task's text and refuses its repeat.
 No `question_answered` is among
 them, so a repair whose admission asks a person — in this fixture a
 repair of bet, whose one small rung lies below the repair floor of mid
 (`repair_ladder`, `admission_for`) — parks the run where it stands, and
 the `run_finished` offers reach `Complete` and `Parked` and no other
 outcome.
+
+## `mod tests` › `fn amended_body_offer(fold: &TopologyFold) -> Option<Candidate> {`
+
+The seeded members' one accepted edit: a `plan_amended/edit-body/<task>`
+offer that replaces one task's body with `AMENDED_BODY` and restates its
+title, acceptance and path hints as they stand, so its region does not
+move. One offer per state, not one per task: for the lowest-keyed task
+the fold would let it edit, or the lowest-keyed task where it would let
+it edit none, so the offer is still made, and refused, there.
+
+Every offer carries the same id, `BODY_AMENDMENT`, and the fold applies
+an id once: after a path has accepted the edit, every later offer on it
+is refused as `AlreadyApplied`, so a path holds at most one amendment.
+An id per offer would let a path edit each task in turn, and every
+combination of edits would be states of its own; the fixed id keeps each
+seeded census small enough to close. The seeded members' sizes measured
+in these notes predate this offer.
 
 ## `mod tests` › `fn apply_seed_event(`
 
@@ -2007,3 +2038,25 @@ unmounted record the runner projects exactly the four historical keys and
 the rendering has no mount line, so a historical report keeps its bytes.
 Both read back fresh. A record with a Windows identity renders its drive
 path, its volume serial and its full file id.
+
+## `mod tests` › `fn every_seeded_census_accepts_one_amendment_and_refuses_its_repeat() {`
+
+Every seeded member, over its own transitions. Each accepted
+`plan_amended/edit-body/` offer leads from a state whose trace holds no
+`BODY_AMENDMENT` to one whose trace holds it, and some offer is accepted.
+At every state an accepted edit landed on, the edit is offered again and
+refused: by the generator's own offer, as `AlreadyApplied` for
+`BODY_AMENDMENT`, and with the fold's own refusal text in the census's
+record.
+
+## `mod tests` › `fn an_amended_run_explores_under_the_full_generator() {`
+
+The amended run the prefix never reaches, since its own amendments are
+refusals: the fan-out started, then one edit of aleph's title, body and
+acceptance, explored from that seed under `classes` to a ceiling of 3,000
+states. Aleph's path hints are restated rather than edited, because its
+region derives from them and every dispatch the generator offers names
+the region the fixture's hints derive (`region`). The seed's trace is the
+start and the edit and nothing else, the census explores past it, every
+explored state replays from its trace to the state the exploration
+reached, and every state still holds aleph's edited text.
