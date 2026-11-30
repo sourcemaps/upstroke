@@ -24,7 +24,8 @@ guard: the audit sequence's additions-only change, which reads a ledger path who
    a double quote: `"findings/P3_correctness_202611290100_caf\303\251-note.md"`.
 3. `:1218` compares the listed text with the ledger's prefixes; the quoted text matches none, so
    it is counted outside the ledger, and `:1222` sets `moved=repairs`.
-4. `:1400` counts `repairs` as a repair for every `fixed` row, so the unrelated row raises no
+4. `:1400` counts `repairs` as a repair for every `fixed` row it reaches (a witnessed finding is
+   blocked before it, at `:1328-1330`), so the unrelated, unwitnessed row raises no
    `fixed-but-head-unmoved` blocker, and `:532-533` print NEEDS-ATTEST. An ASCII-named finding
    renamed inside the ledger, in the same position, prints NOT-READY with that blocker.
 
@@ -33,11 +34,13 @@ guard: the audit sequence's additions-only change, which reads a ledger path who
 - `scripts/pr-ready-audit.sh` is blob `8f471aa5` at `3b04c1d7`, `f71d591a` and `f1edf5c2`
   (`git rev-parse`), so a run of either earlier commit's audit below is a run of `master`'s.
 - **Run:** #451's round-one witnesses ran `f71d591a`'s audit on throwaway repositories, with
-  GitHub stubbed, on 2026-11-29 at 13:28:14Z
-  (`~/selfhost-audit-rename-20261129/evidence/round1-witnesses/results.md`; its `SHA256SUMS`
+  GitHub stubbed, on 2026-11-29 from 13:27:00Z to 13:28:14Z (the times:
+  `~/selfhost-audit-rename-20261129/evidence/round1-triage.md:7-8`; the results:
+  `~/selfhost-audit-rename-20261129/evidence/round1-witnesses/results.md`; its `SHA256SUMS`
   checks OK on 2026-11-30). With the unrelated row `fixed`, deleting the quoted-name file
   (`:10`), appending a line to it (`:14`), deleting it and adding the same bytes as
-  `cafe-note.md` in two commits (`:18`), and adding
+  `findings/P3_correctness_202611290100_cafe-note.md` in two commits (`:18`; the name, `:68`),
+  and adding
   `findings/P3_correctness_202611290200_naïve-note.md` (`:22`) each print NEEDS-ATTEST
   `moved=repairs` with no blocker. Renaming the ASCII-named `old.md` to `renamed.md` prints
   NOT-READY `moved=ledger-only` `blockers=fixed-but-head-unmoved:DOC-ISSUE` (`:26`).
@@ -60,7 +63,8 @@ guard: the audit sequence's additions-only change, which reads a ledger path who
 Graded by ruling r150:
 
 - The audit prints NEEDS-ATTEST here, never READY (`:532-533`). That read of the whole delta is
-  what judges a repair (`MAINTAINING.md:161-163`), and a delta confined to the ledger holds none.
+  what judges a repair (`MAINTAINING.md:161-163`), and deleting a ledger file repairs no
+  unrelated row.
 - The same quoting makes the audit stricter about the review: an addition loses READY.
 - It needs a name Git quotes, and no finding has one.
 - Unlike `AUDIT-MOVE-INTO-LEDGER-KEEPS-REVIEW`, no file outside the ledger leaves the tree unread.
