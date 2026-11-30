@@ -11,7 +11,7 @@ first_bad: 7a83e698824ee516b71d31c6728b64149f5642a0
 guard: the design decision on what date a commit the engine writes carries, recorded in DESIGN.md before code changes it; until then the selfhost kit's ship step re-dates engine-written commits before a push (ruling r121 item 9(c)), and a merge worker reads the head commit's own check runs
 ---
 
-# The engine dates every commit it writes at the Unix epoch
+# The engine's workspace manager dates the commits it writes at the Unix epoch
 
 ## Failure sequence
 
