@@ -377,6 +377,26 @@ mod tests {
         - each token has an example\n\
         \n";
 
+    const CHECKS: &str = "## Check the tokens\n\
+        <!-- upstroke: id=checks kind=test tier=frontier min=mid depends=parser,lexer \
+        needs=grammar,tokens out=report paths=tests/tokens -->\n\
+        Check each token against the grammar.\n\
+        \n\
+        Acceptance:\n\
+        - every token is checked\n";
+
+    const RESTATED_CHECKS: &str = "## Check the tokens\n\
+        <!-- upstroke: id=checks kind=test tier=frontier min=mid depends=lexer,parser \
+        needs=tokens,grammar out=report paths=tests/tokens -->\n\
+        Check each token against the grammar and the source text.\n\
+        \n\
+        Acceptance:\n\
+        - every token is checked\n";
+
+    const PRINTER: &str = "## Print the tokens\n\
+        <!-- upstroke: id=printer -->\n\
+        Print each token.\n";
+
     fn fixture_plan() -> crate::ir::Plan {
         let parsed = crate::plan::markdown::MarkdownPlanAdapter
             .parse_with_warnings(&[PARSER, LEXER, DOCS].concat())
@@ -503,7 +523,10 @@ mod tests {
 
     impl Schema4Run {
         fn started(repo: &Path, run_id: &str) -> Self {
-            let plan = fixture_plan();
+            Self::started_with(repo, run_id, fixture_plan())
+        }
+
+        fn started_with(repo: &Path, run_id: &str, plan: crate::ir::Plan) -> Self {
             let mut plan_bytes = serde_json::to_vec_pretty(&plan).expect("the plan serializes");
             plan_bytes.push(b'\n');
             let normalized_plan_digest = crate::events::normalized_plan_digest(&plan_bytes);
@@ -582,6 +605,33 @@ mod tests {
         format!("would refuse: {error}")
     }
 
+    fn not_an_edit(run: &Schema4Run, file: &Path, problems: &[&str]) -> String {
+        let header = format!(
+            "not an edit this run can be asked about: {} problem(s) in {}",
+            problems.len(),
+            file.display()
+        );
+        let mut owned = vec![header];
+        owned.extend(problems.iter().map(|problem| format!("  {problem}")));
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        expected(run, &lines)
+    }
+
+    fn lexer_writing(attributes: &str) -> String {
+        format!(
+            "## Build the lexer\n\
+             <!-- upstroke: id=lexer {attributes} paths=src/lexer -->\n\
+             Turn the source text into tokens.\n"
+        )
+    }
+
+    fn differs(name: &str, written: &str, run: &str) -> String {
+        format!(
+            "section `Build the lexer` (task lexer): {name}={written} differs from the run's \
+             {name}={run}; an edit changes only title, body, acceptance and path hints"
+        )
+    }
+
     #[test]
     fn a_dry_run_admits_an_edit_and_names_what_it_changes() {
         let tree = crate::workspace_manager::fixture::scratch("amend-admits");
@@ -616,5 +666,125 @@ mod tests {
         let lines = [refusal.as_str(), "  docs (task 2)", "  docs (task 2)"];
         assert_eq!(twice.render(), expected(&run, &lines));
         assert!(!twice.admitted());
+    }
+
+    #[test]
+    fn every_file_problem_is_reported_and_the_fold_is_not_asked() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-problems");
+        let repo = tree.path();
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(&[PARSER, LEXER, CHECKS].concat())
+            .expect("a plan with a task of two dependencies parses");
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let run = Schema4Run::started_with(repo, RUN, parsed.plan);
+
+        let not_a_task = "section `Print the tokens`: id=printer is not a task of this run";
+        let rows = [
+            (
+                "warned.md",
+                lexer_writing("wibble=frob"),
+                "unknown annotation attribute `wibble` in section `Build the lexer`; ignored"
+                    .to_owned(),
+            ),
+            (
+                "sectionless.md",
+                "Tighten the lexer.\n\n- [ ] Build it\n- [ ] Check it\n".to_owned(),
+                "the file has no section: each task to edit is a section of its own, naming its \
+                 task with id="
+                    .to_owned(),
+            ),
+            (
+                "unnamed.md",
+                "## Build the lexer\nTurn the source text into tokens.\n".to_owned(),
+                "section `Build the lexer` names no task: it has no id=".to_owned(),
+            ),
+            ("unknown.md", PRINTER.to_owned(), not_a_task.to_owned()),
+            (
+                "kind.md",
+                lexer_writing("kind=fix"),
+                differs("kind", "fix", "implement"),
+            ),
+            (
+                "tier.md",
+                lexer_writing("tier=mid"),
+                differs("tier", "mid", "frontier"),
+            ),
+            (
+                "min.md",
+                lexer_writing("min=small"),
+                differs("min", "small", "mid"),
+            ),
+            (
+                "depends.md",
+                lexer_writing("depends=checks"),
+                differs("depends", "checks", "parser"),
+            ),
+            (
+                "needs.md",
+                lexer_writing("needs=tokens"),
+                differs("needs", "tokens", "grammar"),
+            ),
+            (
+                "out.md",
+                lexer_writing("out=grammar"),
+                differs("out", "grammar", "tokens"),
+            ),
+        ];
+        for (name, text, problem) in &rows {
+            let file = repo.join(name);
+            let dry = dry_run_of(repo, name, &[text.as_str()]);
+            let render = dry.render();
+            assert_eq!(render, not_an_edit(&run, &file, &[problem.as_str()]));
+            assert!(!dry.admitted(), "{name}");
+            assert!(!render.contains("would admit"), "{render}");
+            assert!(!render.contains("would refuse"), "{render}");
+        }
+
+        let lexer_tier = lexer_writing("tier=mid");
+        let two = dry_run_of(repo, "two.md", &[PRINTER, lexer_tier.as_str()]);
+        let tier = differs("tier", "mid", "frontier");
+        let problems = [not_a_task, tier.as_str()];
+        assert_eq!(
+            two.render(),
+            not_an_edit(&run, &repo.join("two.md"), &problems)
+        );
+        assert!(!two.admitted());
+
+        let restated = dry_run_of(repo, "restated.md", &[RESTATED_CHECKS]);
+        let lines = ["would admit: 1 edit(s)", "  checks (task 2): body"];
+        assert_eq!(restated.render(), expected(&run, &lines));
+        assert!(restated.admitted());
+    }
+
+    #[test]
+    fn an_absent_file_and_an_unknown_run_are_errors_not_verdicts() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-errors");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+
+        let absent = repo.join("absent.md");
+        let Err(error) = dry_run(repo, RUN, &absent) else {
+            panic!("an absent edit file is an error, not a verdict");
+        };
+        assert!(
+            matches!(&error, UpstrokeError::Io { path, .. } if *path == absent),
+            "{error}"
+        );
+
+        let garbled = repo.join("garbled.md");
+        crate::workspace_manager::fixture::write_file(&garbled, b"## Lexer\n\xff\n");
+        let Err(error) = dry_run(repo, RUN, &garbled) else {
+            panic!("an edit file that is not UTF-8 is an error, not a verdict");
+        };
+        assert!(
+            matches!(&error, UpstrokeError::Refused { message } if message.contains("UTF-8")),
+            "{error}"
+        );
+
+        let good = dry_run_of(repo, "good.md", &[RETITLED_PARSER]);
+        assert!(good.admitted());
+        let file = repo.join("good.md");
+        let unknown = dry_run(repo, "01AMENDNOSUCHRUN0000000001", &file);
+        assert!(unknown.is_err(), "a run id that no run has is an error");
     }
 }
