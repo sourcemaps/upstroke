@@ -187,6 +187,26 @@ from it, and the next resume's census and recovery step (f) settle it exactly as
 the record. Recording the sequence is what lets the fold refuse a second record, and a terminal that
 carries passes, for it, live and on replay.
 
+## `apply` › `TopologyEventBody::PlanAmended { data } => self.apply_plan_amended(data),`
+
+An admitted amendment, applied by `apply_plan_amended` below.
+
+## `fn apply_plan_amended(&mut self, amended: &PlanAmended) {`
+
+Replace the title, body, acceptance and path hints of each task the record
+names, through `TaskRegistry::amend_text`, and record the amendment's id in
+`amendments`. `check_plan_amended` admitted every op first, so each key is
+registered and named once, and the order of the ops changes nothing.
+
+**What it does not change.** No task's state, rung, attempt count, deferral
+count or generation; no question, lease, queue entry or transaction; and not the
+frozen inputs or the digests `run_started` recorded, which a replay still
+authenticates against the plan the run froze. The edit is text in the registry
+entry, and later checks read it from there: the task's next dispatch is checked
+against the region its new hints derive. A task parked on a question stays
+parked until the question is answered, and a task's ladder position is the one
+the log gave it.
+
 ## `apply` › `self.open_question(&data.question, QuestionOrigin::Admission, None);`
 
 A bare `question_raised` carries no admission and so

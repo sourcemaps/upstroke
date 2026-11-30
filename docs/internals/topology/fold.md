@@ -50,6 +50,13 @@ shapes, and a reader looking for them in one event will not find them:
 This module performs no I/O or Git effects. The schema-4 emitter owns the
 append protocol, while this fold checks transitions and derives run state.
 
+## `mod check_amendment;`
+
+`plan_amended`'s check, in a file of its own: `check_plan_amended`, the
+refusals it names ([`check_amendment::AmendmentRefusal`]), and the pure
+`edit_refusal` that decides an edit of one task from its facts. The rule is
+ruling r126's, and `design/05`, line 14, is its authority.
+
 ## `pub enum FoldError {`
 
 ---------------------------------------------------------------------------
@@ -63,6 +70,16 @@ Why a transition was refused.
 Every message names the record it refused and the value it disagreed with,
 because a fold error reaches an operator as "your log is invalid" unless it
 says which line and which field.
+
+## `pub enum FoldError` › `AmendmentRefused {`
+
+A `plan_amended` refused, and why. One variant, with the reason as a value of
+its own ([`check_amendment::AmendmentRefusal`]) rather than a variant per
+reason, because the record is refused whole: the message names the amendment,
+says that none of its edits is applied, and carries the reason, which names the
+task and the value where there is one. Its sample in `parent_tests` is an
+unregistered key, so the distinctness test reads the amendment id and the key in
+one message.
 
 ## `pub enum TaskState {`
 
@@ -352,6 +369,15 @@ for the open verification of its sequence, a cancelled one included until its te
 are dense and never reused, so a record or a carrying terminal for an earlier sequence is refused by
 `open_transaction` whether or not this still names it. On a log with no record it is never set, and every existing kind's checks are
 exactly what they were.
+
+## `pub struct RunState` › `amendments: BTreeSet<AmendmentId>,`
+
+Every amendment id this log has applied. `apply_plan_amended` adds one and
+nothing removes it, `run_resumed` included; `check_plan_amended` reads it to
+refuse a record under an id already applied, so an amendment is applied once,
+live and on replay. A refused record adds nothing. On a log with no
+`plan_amended` it stays empty, and every existing kind's checks are exactly
+what they were.
 
 ## `pub struct RunState` › `halted_epoch: Option<Epoch>,`
 
