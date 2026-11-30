@@ -25,6 +25,7 @@ use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
 use crate::topology::registry::{FrozenReviews, FrozenRung, FrozenTaskSpec, Lineage, Origin};
 use crate::topology::schema::TOPOLOGY_SCHEMA;
 
+#[cfg(test)]
 mod amend;
 #[cfg(test)]
 mod outcome;
