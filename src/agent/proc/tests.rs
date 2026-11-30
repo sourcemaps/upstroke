@@ -1252,6 +1252,146 @@ fn kill_tree_settles_the_whole_unix_group_before_it_returns() {
         thread::sleep(Duration::from_millis(10));
         settled = every_pipe_writer_is_gone(fd);
     }
+    let report = if settled {
+        String::new()
+    } else {
+        let last_read = if every_pipe_writer_is_gone(fd) {
+            String::from("the pipe reached EOF after the deadline")
+        } else {
+            std::io::Error::last_os_error().to_string()
+        };
+        let pid = std::process::id();
+        let target = std::fs::read_link(format!("/proc/self/fd/{fd}"));
+        let mut ps = Command::new("/bin/ps");
+        ps.env("LC_ALL", "C")
+            .args(["-axo", "pid=,ppid=,pgid=,stat=,command="]);
+        let mut own = Command::new("/usr/sbin/lsof");
+        own.args(["-nP", "-a", "-p"])
+            .arg(pid.to_string())
+            .arg("-d")
+            .arg(fd.to_string());
+        let mut all = Command::new("/usr/sbin/lsof");
+        all.arg("-nP");
+        let commands = if target.is_ok() {
+            vec![ps]
+        } else {
+            vec![ps, own, all]
+        };
+        let ran: Vec<_> = commands
+            .into_iter()
+            .map(|command| {
+                (
+                    format!("{command:?}"),
+                    run_with_timeout(command, "", Duration::from_secs(20)),
+                )
+            })
+            .collect();
+        let mut outputs = ran
+            .iter()
+            .map(|(_, result)| result.as_ref().map_or("", |out| out.stdout.as_str()));
+        let (listing, own, all) = (outputs.next(), outputs.next(), outputs.next());
+        let group: Vec<&str> = listing
+            .into_iter()
+            .flat_map(str::lines)
+            .filter(|row| {
+                row.split_whitespace()
+                    .nth(2)
+                    .and_then(|field| field.parse::<i32>().ok())
+                    == Some(pgid)
+            })
+            .collect();
+        let children: Vec<&str> = listing
+            .into_iter()
+            .flat_map(str::lines)
+            .filter(|row| {
+                row.split_whitespace()
+                    .nth(1)
+                    .and_then(|field| field.parse::<u32>().ok())
+                    == Some(pid)
+            })
+            .collect();
+        let holders: Vec<(u32, String)> = match &target {
+            Ok(target) => std::fs::read_dir("/proc")
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|process| {
+                    let holder = process.file_name().to_str()?.parse::<u32>().ok()?;
+                    let fds = std::fs::read_dir(process.path().join("fd")).ok()?;
+                    Some((holder, process.path(), fds))
+                })
+                .flat_map(|(holder, process, fds)| {
+                    fds.flatten()
+                        .filter(move |entry| {
+                            std::fs::read_link(entry.path()).is_ok_and(|link| link == *target)
+                        })
+                        .map(move |entry| {
+                            let flags = std::fs::read_to_string(
+                                process.join("fdinfo").join(entry.file_name()),
+                            )
+                            .map_or_else(
+                                |error| error.to_string(),
+                                |info| {
+                                    info.lines()
+                                        .filter(|line| line.starts_with("flags:"))
+                                        .collect()
+                                },
+                            );
+                            (holder, format!("{} {flags}", entry.path().display()))
+                        })
+                })
+                .collect(),
+            Err(_) => {
+                let handles: Vec<&str> = own
+                    .into_iter()
+                    .flat_map(|row| row.split(|c: char| !c.is_ascii_alphanumeric()))
+                    .filter(|token| token.starts_with("0x"))
+                    .collect();
+                own.into_iter()
+                    .flat_map(str::lines)
+                    .chain(all.into_iter().flat_map(str::lines).filter(|row| {
+                        row.split(|c: char| !c.is_ascii_alphanumeric())
+                            .any(|token| handles.contains(&token))
+                    }))
+                    .filter_map(|row| {
+                        Some((
+                            row.split_whitespace().nth(1)?.parse::<u32>().ok()?,
+                            row.to_owned(),
+                        ))
+                    })
+                    .collect()
+            }
+        };
+        let holder_rows: Vec<&str> = listing
+            .into_iter()
+            .flat_map(str::lines)
+            .filter(|row| {
+                row.split_whitespace()
+                    .next()
+                    .and_then(|field| field.parse::<u32>().ok())
+                    .is_some_and(|row_pid| holders.iter().any(|(holder, _)| *holder == row_pid))
+            })
+            .collect();
+        let failed: Vec<String> = ran
+            .iter()
+            .filter_map(|(command, result)| match result {
+                Err(error) => Some(format!("{command} could not start: {error}")),
+                Ok(out) if out.timed_out || out.output_limited || out.code != Some(0) => {
+                    Some(format!(
+                        "{command} timed out: {}, output limited: {}, code: {:?}, stderr: {:?}",
+                        out.timed_out, out.output_limited, out.code, out.stderr
+                    ))
+                }
+                Ok(_) => None,
+            })
+            .collect();
+        format!(
+            "last read: {last_read}; this process {pid}, group {pgid}, read end {fd}; \
+             the group's rows: {group:?}; rows whose parent is this process: {children:?}; \
+             holders: {holders:?}; the holders' rows: {holder_rows:?}; commands that failed: [{}]",
+            failed.join(" | ")
+        )
+    };
     // SAFETY: a negative pid names the group; this is cleanup for the
     // failing case and a no-op for the passing one.
     unsafe {
@@ -1263,7 +1403,7 @@ fn kill_tree_settles_the_whole_unix_group_before_it_returns() {
     assert!(
         settled,
         "kill_tree returned while a member of the child's process group was still \
-         running and still holding its pipes: only the direct child was killed"
+         running and still holding its pipes: only the direct child was killed: {report}"
     );
 }
 
