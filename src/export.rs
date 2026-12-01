@@ -306,6 +306,19 @@ pub fn load(repo_root: &Path, wanted: &str) -> Result<Loaded, UpstrokeError> {
 
 type Attempt4 = (u32, u32, u32);
 
+fn amendment_offsets(bytes: &[u8], events: &[TopologyEvent]) -> Vec<usize> {
+    let lines = bytes.split_inclusive(|byte| *byte == b'\n');
+    let mut offsets = Vec::new();
+    let mut offset = 0;
+    for (event, line) in events.iter().zip(lines) {
+        if matches!(event.body, TopologyEventBody::PlanAmended { .. }) {
+            offsets.push(offset);
+        }
+        offset += line.len();
+    }
+    offsets
+}
+
 fn schema_4_rows(
     run_id: &str,
     public: &Path,
@@ -330,6 +343,7 @@ fn schema_4_rows(
         path: events_path.to_path_buf(),
         message: "the run records no task registry".to_owned(),
     })?;
+    let offsets = amendment_offsets(bytes, observed.events());
     let started_at = observed
         .events()
         .first()
@@ -370,6 +384,8 @@ fn schema_4_rows(
 
     let mut overrides: BTreeMap<u32, &BindingOverride> = BTreeMap::new();
     let mut seen = BTreeSet::new();
+    let mut amendments = 0;
+    let mut held: Option<(usize, observe::Observed)> = None;
     let mut rows = Vec::new();
     for event in observed.events() {
         match &event.body {
@@ -382,6 +398,7 @@ fn schema_4_rows(
                     overrides.insert(data.key.0, binding);
                 }
             }
+            TopologyEventBody::PlanAmended { .. } => amendments += 1,
             TopologyEventBody::AttemptStarted { data } => {
                 let id = (data.key.0, data.generation.0, data.attempt.0);
                 if !seen.insert(id) {
@@ -395,6 +412,26 @@ fn schema_4_rows(
                     &format!("run `{run_id}`, {} start", key_4(id)),
                     &event.ts,
                 )?;
+                let as_it_stood = match offsets.get(amendments) {
+                    Some(&end) => {
+                        if !matches!(&held, Some((index, _)) if *index == amendments) {
+                            drop(held.take());
+                            let Some(head) = bytes.get(..end) else {
+                                return invalid(
+                                    events_path,
+                                    "an amendment begins past the log's end".to_owned(),
+                                );
+                            };
+                            let fresh = observe::observe_bytes(run_id, public, head, false)?;
+                            held = Some((amendments, fresh));
+                        }
+                        held.as_ref().and_then(|(_, prefix)| prefix.registry())
+                    }
+                    None => Some(registry),
+                };
+                let Some(registry) = as_it_stood else {
+                    return invalid(events_path, "the run records no task registry".to_owned());
+                };
                 let entry = registry
                     .get(data.key)
                     .ok_or_else(|| UpstrokeError::EventLog {
@@ -2804,5 +2841,121 @@ mod tests {
             (UNAMENDED_JSONL, UNAMENDED_CSV)
         );
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    fn amended_at(ts: &str, id: &str, edits: &[(TaskKey, &str, usize, &str)]) -> TopologyEvent {
+        use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+        let ops = edits
+            .iter()
+            .map(|&(key, title, checks, hint)| AmendOp::EditSpec {
+                key,
+                title: title.to_owned(),
+                body: format!("{title} body"),
+                acceptance: (0..checks).map(|n| format!("{title} {n}")).collect(),
+                path_hints: vec![hint.to_owned()],
+            })
+            .collect();
+        let body = TopologyEventBody::PlanAmended {
+            data: PlanAmended {
+                amendment: AmendmentId(id.to_owned()),
+                author: AmendmentAuthor::Human {
+                    via: "upstroke amend".to_owned(),
+                },
+                basis: format!("{id} rewrites the tasks it names"),
+                ops,
+            },
+        };
+        stamped(ts, body)
+    }
+
+    #[test]
+    fn an_amendment_recorded_after_an_attempt_changes_no_byte_of_its_row() {
+        let mut run = run_l();
+        let edits = [(BETA, "beta amended", 2, "src/beta/amended/")];
+        run.push(amended_at("2026-11-02T09:25:00Z", "amend-beta", &edits));
+        let path = rundir::public_dir(&run.root, RUN_ID).join(rundir::EVENT_LOG);
+        let mut log = fs::read(&path).expect("read the run's log");
+        log.push(b'{');
+        fs::write(&path, log).expect("write the torn tail");
+        let (jsonl, csv, warnings) = run.exported();
+        assert_eq!(
+            (jsonl.as_str(), csv.as_str()),
+            (UNAMENDED_JSONL, UNAMENDED_CSV)
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("after the last commit marker"),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_carries_its_tasks_title_and_features_as_they_stood_when_its_attempt_started() {
+        use crate::topology::events::SettlementTransition::{Escalated, Retry};
+        let first = [
+            (ALPHA, "alpha amended 1", 2, "src/alpha/one/"),
+            (BETA, "beta amended 1", 5, "src/beta/one/"),
+        ];
+        let second = [(ALPHA, "alpha amended 2", 3, "src/alpha/two/")];
+        let third = [
+            (ALPHA, "alpha amended 3", 4, "src/alpha/three/"),
+            (BETA, "beta amended 3", 6, "src/beta/three/"),
+        ];
+        let mut run = Schema4Export::started("2026-11-02T09:00:00Z");
+        run.push(amended_at("2026-11-02T09:00:30Z", "amend-1", &first));
+        run.dispatch("2026-11-02T09:01:00Z", ALPHA, 0);
+        run.start_attempt("2026-11-02T09:01:05Z", ALPHA, 0, 0);
+        run.fail_closed("2026-11-02T09:13:00Z", ALPHA, 0, 0, Retry);
+        run.push(amended_at("2026-11-02T09:13:30Z", "amend-2", &second));
+        run.dispatch("2026-11-02T09:14:00Z", ALPHA, 1);
+        run.start_attempt("2026-11-02T09:14:05Z", ALPHA, 1, 0);
+        run.fail_closed("2026-11-02T09:20:00Z", ALPHA, 1, 0, Escalated { rung: 1 });
+        run.dispatch("2026-11-02T09:20:05Z", BETA, 0);
+        run.start_attempt("2026-11-02T09:20:10Z", BETA, 0, 0);
+        run.fail_closed("2026-11-02T09:30:00Z", BETA, 0, 0, Retry);
+        run.push(amended_at("2026-11-02T09:15:00Z", "amend-3", &third));
+        run.dispatch("2026-11-02T09:31:00Z", ALPHA, 2);
+        run.start_attempt("2026-11-02T09:31:05Z", ALPHA, 2, 1);
+        let (jsonl, csv, warnings) = run.exported();
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let expected: [(&str, &str, usize, &str); 4] = [
+            ("alpha", "alpha amended 1", 2, "src/alpha/one/"),
+            ("alpha", "alpha amended 2", 3, "src/alpha/two/"),
+            ("beta", "beta amended 1", 5, "src/beta/one/"),
+            ("alpha", "alpha amended 3", 4, "src/alpha/three/"),
+        ];
+        let rows = jsonl
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("a JSONL row"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), expected.len(), "{jsonl}");
+        for (row, (id, title, checks, hint)) in rows.iter().zip(expected) {
+            let features = &row["task_features"];
+            assert_eq!(row["task_id"], id, "{row}");
+            assert_eq!(row["task_title"], title, "{row}");
+            assert_eq!(features["acceptance_count"], checks, "{row}");
+            assert_eq!(features["path_hints"], json!([hint]), "{row}");
+        }
+
+        let table = csv_records(&csv);
+        let (header, records) = table.split_first().expect("a CSV header");
+        let column = |name: &str| {
+            header
+                .iter()
+                .position(|field| field == name)
+                .expect("the CSV header names the column")
+        };
+        let id_at = column("task_id");
+        let title_at = column("task_title");
+        let checks_at = column("acceptance_count");
+        let hints_at = column("path_hints_json");
+        assert_eq!(records.len(), expected.len(), "{csv}");
+        for (record, (id, title, checks, hint)) in records.iter().zip(expected) {
+            assert_eq!(record[id_at], id);
+            assert_eq!(record[title_at], title);
+            assert_eq!(record[checks_at], checks.to_string());
+            assert_eq!(record[hints_at], json!([hint]).to_string());
+        }
     }
 }
