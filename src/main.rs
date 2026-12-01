@@ -133,7 +133,7 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         amend: Option<PathBuf>,
         #[arg(
-            help = "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; another basis applies the same edits again"
+            help = "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands"
         )]
         #[arg(long, value_name = "TEXT", requires = "amend")]
         basis: Option<String>,
@@ -278,6 +278,12 @@ fn error_text(error: &anyhow::Error) -> String {
     text
 }
 
+fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .context("printing the offer")?;
+    out.flush().context("printing the offer")
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -413,7 +419,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             opts.budget_usd = budget;
             if let Some(file) = edit_file {
                 let offer = amend::offer(&opts.repo_root, &opts.run_id, &file)?;
-                print!("{}", offer.render());
+                print_offer(&mut std::io::stdout(), &offer.render())?;
                 if !offer.apply_to(basis.unwrap_or_default(), &mut opts)? {
                     return Ok(ExitCode::FAILURE);
                 }
@@ -641,7 +647,7 @@ mod tests {
                     "Repo config path (default: the one the run recorded)",
                     "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run",
                     "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched",
-                    "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; another basis applies the same edits again",
+                    "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands",
                 ],
             ),
             (
@@ -1440,5 +1446,116 @@ mod tests {
             main_error_print(&injected).is_none(),
             "a write through std::io::Write in main went unseen"
         );
+    }
+
+    #[test]
+    fn the_offer_is_printed_through_a_write_that_can_fail() {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let text = "resume --amend: run R\nnothing was appended or dispatched\n";
+        let mut taken = Vec::new();
+        print_offer(&mut taken, text).expect("a buffer takes the offer");
+        assert_eq!(taken, text.as_bytes());
+        let mut one_byte = OneByte(Vec::new());
+        print_offer(&mut one_byte, text).expect("a writer of one byte a call takes the offer");
+        assert_eq!(one_byte.0, text.as_bytes());
+        for on_flush in [false, true] {
+            let error = print_offer(&mut Fails { on_flush }, text)
+                .expect_err("a write that fails is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the offer: the offer's reader went away",
+                "on_flush {on_flush}"
+            );
+        }
+    }
+
+    fn offer_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let start = code.find("amend::offer(")?;
+        let end = start + code.get(start..)?.find("engine::resume(")?;
+        code.get(start..end).map(str::to_owned)
+    }
+
+    fn prints_through_print_offer(source: &str) -> bool {
+        offer_arm(source).is_some_and(|arm| {
+            arm.matches("print_offer(&mut std::io::stdout(), &offer.render())?;")
+                .count()
+                == 1
+                && !arm.contains("print!(")
+        })
+    }
+
+    #[test]
+    fn the_resume_arm_prints_its_offer_through_print_offer() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            prints_through_print_offer(&source),
+            "the resume arm prints its offer other than through print_offer"
+        );
+
+        let line = "print_offer(&mut std::io::stdout(), &offer.render())?;";
+        for (replacement, what) in [
+            (
+                "print!(\"{}\", offer.render());",
+                "the offer printed with print!",
+            ),
+            (
+                "let _ = print_offer(&mut std::io::stdout(), &offer.render());",
+                "the offer's write error dropped",
+            ),
+            (
+                "print_offer(&mut std::io::stdout(), &offer.render())?;\n                print!(\"{}\", offer.render());",
+                "a second print of the offer",
+            ),
+        ] {
+            let injected = source.replacen(line, replacement, 1);
+            assert_ne!(injected, source, "nothing was injected");
+            assert!(!prints_through_print_offer(&injected), "{what} went unseen");
+        }
     }
 }
