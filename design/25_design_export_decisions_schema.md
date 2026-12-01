@@ -64,6 +64,8 @@ A successful schema-4 attempt's `attempt_finished_at` is its
 `candidate_prepared`. The order is the protected admission code's, and this
 paragraph describes it rather than changing it.
 
+**Which text a row carries (schema 4).** A schema-4 run joins each attempt to its task's entry in the run's registry. A `plan_amended` record (§26) replaces that entry's title, body, acceptance criteria and path hints, so a row's `task_title` and `task_features` are read from the entry as the log's fold held it when the row's `attempt_started` was appended: every `plan_amended` recorded before that start is applied, and none recorded after it. Rows of one task can therefore differ in `task_title`, `acceptance_count` and `path_hints`. An edit of the body alone changes no exported field, and no field names an amendment. Where the rest of this section says a title, a count, a path hint or a join comes from the frozen plan, a schema-4 row takes it from that entry.
+
 `task_features` has exactly: measured `kind` (string), `suggested_tier` (string or null), `minimum_tier` (string or null), and `path_hints` (array of strings, exact and ordered as frozen); plus derived `dependency_count`, `acceptance_count`, `artifact_input_count`, and `artifact_output_count` (each a non-negative integer equal to the length of its frozen-plan array). No diff size or other post-execution feature belongs here.
 
 `chain` has `tiers` (non-empty ordered array of tier strings) and `attempts_per` (positive integer), copied from the run-start chain for that task. `selected_tier` is separate because it is the choice actually made for this attempt.
