@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::UpstrokeError;
 
-pub(crate) mod terminal;
+pub mod terminal;
 mod thread_barriers;
 
 use self::thread_barriers::THREAD_BARRIERS;
