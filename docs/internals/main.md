@@ -297,6 +297,17 @@ Establish containment for `command`, or refuse it.
 On Unix the join is a no-op that returns `Ok`: containment there is the
 per-invocation reaper and the isolated process group.
 
+## `fn error_text(error: &anyhow::Error) -> String {`
+
+Builds what `main` prints on stderr when a command stops on an error:
+the error's chain as `{error:#}` joins it, split at each line feed. The
+first line follows `error: ` and each later line follows two spaces, and
+every line passes through `util::terminal::one_line`, so a carriage
+return or tab becomes a space and any other control character its
+`\u{..}` escape. A line feed inside a message still breaks the line, but
+the line it starts is indented, so no text inside an error can start a
+line of its own.
+
 ## `fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {`
 
 One construction point so `validate` and `run --dry-run` can never drift

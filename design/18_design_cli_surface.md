@@ -32,6 +32,11 @@ offered one `plan_amended` record holding one edit per section, and the command 
 is reported as not checked. Control characters in the file's or the log's text are printed visibly.
 The exit code is 0 when the fold would admit the edit and 1 otherwise.
 
+A command stopped by an error prints `error:` and the reason on stderr. The reason may span lines,
+as a failed plan validation's list does, and every line after the first is indented two spaces, so
+no text inside it can start a line of its own. A carriage return or tab inside it becomes one space,
+and any other control character but a line feed is written as its `\u{..}` escape.
+
 `connect` prints an agent summary with its auth state and pool, or its reason for being skipped.
 The summary marks a pool whose `kind` is a default. Discovery notes follow on indented continuation
 lines; each physical note line is prefixed separately and control characters become spaces, so a

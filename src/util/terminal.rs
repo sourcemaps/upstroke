@@ -8,7 +8,7 @@
 
 /// One assembled line with control characters made visible or replaced by
 /// spaces. Clean text keeps its allocation. Persisted values are unchanged.
-pub(crate) fn one_line(text: String) -> String {
+pub fn one_line(text: String) -> String {
     if !text.chars().any(char::is_control) {
         return text;
     }
