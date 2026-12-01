@@ -123,9 +123,10 @@ real-directory check by `RunnerResolved::authorize`.
    refuses — a retained husk's among them — refuses with the resolver's own
    refusal, first of all; a legacy log, or one whose header does not parse,
    returns `None` and `resume_harness` runs today's sequential lines
-   unchanged; a log the router cannot read refuses with that read's own
-   error; a schema above the ceiling refuses with the probe's own refusal.
-   For a topology log it returns `RootDerived::derive` (a0).
+   unchanged, unless the resume was handed an amendment, which is refused
+   here for either log; a log the router cannot read refuses with that
+   read's own error; a schema above the ceiling refuses with the probe's
+   own refusal. For a topology log it returns `RootDerived::derive` (a0).
 2. `resume_harness` establishes containment.
 3. [`prepare_resume`], read-only: the recorded private half must already be
    a directory (a resume never creates it); the frozen plan is read from
@@ -449,8 +450,10 @@ header `probe_header` cannot read still goes to the legacy lines, since a
 schema-less legacy header is one (`HeaderWithoutSchema`), and the legacy lines
 diagnose it after their prelude has published the include. A resume handed an
 amendment is refused there instead, before any lock. A resolved run's header
-failing to probe needs the log to change between the census and this read;
-that race is not separately reproduced here.
+can fail to probe with no write between the census and this read: the resolver
+admits a first line that `probe_header` refuses, and
+`engine::tests::an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock`
+writes one.
 
 ## `pub(super) fn read_initial_log(log: &Path) -> Result<Vec<u8>, UpstrokeError> {`
 
