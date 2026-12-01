@@ -33,20 +33,26 @@ offered one `plan_amended` record holding one edit per section, and the command 
 (§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and
 is reported as not checked, with the command that resumes it: for a budget stop the run-end
 report's `upstroke resume <id> --budget <usd>`, otherwise `upstroke resume <id>`; the answer names
-the resume that would take the file: that command with `--amend <file>` after it. Control
+the resume that would take an edit file: that command with `--amend <file>` after it, `<file>`
+printed as written. No path is put into the command: a path is not shell text, and an edit read from
+a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
 
 `upstroke resume <run-id> --amend <file> [--basis <text>]` reads the file and the run's log before
-any lock and composes the edits as the dry run does. A file problem is printed and the command exits
-1 with nothing locked, appended or dispatched. Otherwise it prints what it offers, and the resume
+the resume takes its locks and composes the edits as the dry run does. A file problem is printed
+and the command exits 1 with nothing appended or dispatched. Otherwise it prints what it offers,
+and the resume
 offers one `plan_amended` record to the run's fold after its recovery and before it dispatches
 anything, under its locks. A refusal ends the resume with the fold's reason and nothing dispatched,
 `run_resumed` standing, and the run resumable as it stands. The record's author is a human via
 `resume --amend` and its basis the `--basis` text, empty without it. An amendment's id is derived
-from its basis and its edits, so the same basis and edits are applied to a run once: offered again
-they are refused as already applied, whatever was amended in between, and a different `--basis`
-applies the same edits again. A file with other text is a new amendment and replaces the tasks' text
+from its basis and its edits, so the same basis and edits are applied to a run once. Offered again
+to a run that still resumes, they are refused as already applied, whatever was amended in between;
+a run that has completed or halted refuses the resume itself, as it refuses any. Under a different
+`--basis` the same edits are a new amendment, and the fold judges it as any other: it is admitted
+only if every edit changes its task's text as it then stands. A file with other text is a new
+amendment and replaces the tasks' text
 whole, which is the operator's act. The dry run asks under its own fixed id and does not report an
 amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
 `--amend`. `Unchanged`: nothing of this offer was applied. Remove or correct that task's section and
