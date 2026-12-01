@@ -31,6 +31,7 @@ use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
 use upstroke::status;
 use upstroke::tracker;
+use upstroke::util::terminal::one_line;
 use upstroke::validate::{self, ValidateOptions};
 
 const EXIT_PARKED: u8 = 2;
@@ -248,10 +249,23 @@ fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("error: {error:#}");
+            eprintln!("{}", error_text(&error));
             ExitCode::FAILURE
         }
     }
+}
+
+fn error_text(error: &anyhow::Error) -> String {
+    let mut text = String::new();
+    for (at, line) in format!("{error:#}").split('\n').enumerate() {
+        if at == 0 {
+            text.push_str(&one_line(format!("error: {line}")));
+        } else {
+            text.push('\n');
+            text.push_str(&one_line(format!("  {line}")));
+        }
+    }
+    text
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -1169,6 +1183,138 @@ mod tests {
         assert!(
             !error.contains(file),
             "the refusal names the file, so the command reached it: {error}"
+        );
+    }
+
+    #[test]
+    fn a_one_line_error_prints_what_it_printed_before() {
+        let errors = [
+            anyhow::anyhow!("no run matches that id"),
+            anyhow::Error::new(UpstrokeError::Io {
+                path: PathBuf::from("plan-file"),
+                source: std::io::Error::other("not found"),
+            }),
+            anyhow::Error::new(UpstrokeError::Refused {
+                message: "refused plainly".to_owned(),
+            })
+            .context("reading the plan"),
+        ];
+        for error in errors {
+            assert_eq!(error_text(&error), format!("error: {error:#}"));
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_an_error_is_printed_as_text() {
+        let message = anyhow::anyhow!("message\r\t\u{7}\u{1b}\u{7f}\u{85}end");
+        assert_eq!(
+            error_text(&message),
+            "error: message  \\u{7}\\u{1b}\\u{7f}\\u{85}end"
+        );
+
+        let context = anyhow::Error::new(UpstrokeError::Refused {
+            message: "refused plainly".to_owned(),
+        })
+        .context("context\r\t\u{7}\u{1b}\u{7f}\u{85}end");
+        assert_eq!(
+            error_text(&context),
+            "error: context  \\u{7}\\u{1b}\\u{7f}\\u{85}end: refused plainly"
+        );
+
+        let io = anyhow::Error::new(UpstrokeError::Io {
+            path: PathBuf::from("path\r\t\u{7}\u{1b}\u{7f}\u{85}end"),
+            source: std::io::Error::other("source\r\t\u{7}\u{1b}\u{7f}\u{85}end"),
+        });
+        assert_eq!(
+            error_text(&io),
+            "error: failed to read path  \\u{7}\\u{1b}\\u{7f}\\u{85}end: source  \\u{7}\\u{1b}\\u{7f}\\u{85}end: source  \\u{7}\\u{1b}\\u{7f}\\u{85}end"
+        );
+    }
+
+    #[test]
+    fn every_line_of_an_error_after_its_first_is_indented() {
+        let listed = vec!["first".to_owned(), "second".to_owned()];
+        let listed = UpstrokeError::Validation(upstroke::error::ValidationErrors(listed));
+        assert_eq!(
+            error_text(&anyhow::Error::new(listed)),
+            "error: plan validation failed:\n    - first\n    - second"
+        );
+
+        let forged = vec!["problem\nerror: forged".to_owned()];
+        let forged = UpstrokeError::Validation(upstroke::error::ValidationErrors(forged));
+        let warned = upstroke::error::WarnedError {
+            error: Box::new(forged),
+            warnings: vec!["warning\nwarnings:\u{1b}".to_owned()],
+        };
+        let warned = anyhow::Error::new(UpstrokeError::WithWarnings(warned));
+        assert_eq!(
+            error_text(&warned),
+            "error: plan validation failed:\n    - problem\n  error: forged\n  warnings:\n    - warning\n  warnings:\\u{1b}"
+        );
+
+        let config = anyhow::Error::new(UpstrokeError::Config {
+            path: PathBuf::from("bad-config"),
+            message: "invalid string\nexpected `\"`, `'`".to_owned(),
+        });
+        assert_eq!(
+            error_text(&config),
+            "error: config error in bad-config: invalid string\n  expected `\"`, `'`"
+        );
+
+        let refused = anyhow::Error::new(UpstrokeError::Refused {
+            message: "left\nright".to_owned(),
+        });
+        assert_eq!(error_text(&refused), "error: left\n  right");
+    }
+
+    fn main_error_print(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let signature = "fn main() -> ExitCode {";
+        let open = code.find(signature)? + signature.len() - 1;
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (at, byte) in code.bytes().enumerate().skip(open) {
+            if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+        }
+        let body = code.get(open..=close?)?;
+        if !body.contains("run()") || body.matches("!(").count() != 1 {
+            return None;
+        }
+        let print = open + body.find("!(")?;
+        let row = code.get(..print)?.matches('\n').count();
+        let line = source.lines().nth(row)?;
+        Some(line.trim().to_owned())
+    }
+
+    #[test]
+    fn main_prints_an_error_only_through_error_text() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert_eq!(
+            main_error_print(&source).as_deref(),
+            Some("eprintln!(\"{}\", error_text(&error));")
+        );
+
+        let injected = source.replacen(
+            "        Err(error) => {\n",
+            "        Err(error) => {\n            eprint!(\"{error:#}\");\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a raw print in `main` went unseen"
         );
     }
 }
