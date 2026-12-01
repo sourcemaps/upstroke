@@ -34,7 +34,8 @@ use crate::runner::container::runtime::{
 use crate::runner::container::view::RoleGitView;
 use crate::runner::host::{HostEnvironment, HostRunner, ManagedRepository, ObjectGraph};
 use crate::topology::events::{
-    CommitSha, GitRef, IncarnationId, RunStarted4, RunnerKind, RunnerPolicy, TopologyLimits,
+    CommitSha, GitRef, IncarnationId, PlanAmended, RunStarted4, RunnerKind, RunnerPolicy,
+    TopologyLimits,
 };
 use crate::topology::fold::FrozenInputs;
 use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
@@ -424,7 +425,7 @@ impl FreshLeased {
         let run = TopologyRun::resumed(handle, inputs, ceiling)
             .with_spend_approval(analysis.config.ask_before.frontier_escalation_over_usd)
             .with_notifiers(notifiers);
-        finish(run, &driving, harness, warnings)
+        finish(run, &driving, harness, warnings, None)
     }
 }
 
@@ -461,11 +462,31 @@ pub fn route_resume(opts: &ResumeOptions) -> Result<Option<RootDerived>, Upstrok
     let log = rundir::public_dir(&opts.repo_root, &run_id).join(rundir::EVENT_LOG);
     let bytes = read_initial_log(&log)?;
     let Ok(header) = probe_header(&bytes) else {
+        if opts.amendment.is_some() {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "an amendment is a record of a schema-4 run's log, and {} is not one. \
+                     Nothing was locked, appended or dispatched",
+                    log.display()
+                ),
+            });
+        }
         return Ok(None);
     };
     match select_for_schema(header.schema, MAX_READABLE_SCHEMA) {
         Ok(ReaderSelection::Topology) => {}
-        Ok(ReaderSelection::Legacy { .. }) => return Ok(None),
+        Ok(ReaderSelection::Legacy { .. }) => {
+            if opts.amendment.is_some() {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "an amendment is a record of a schema-4 run's log, and {} is not one. \
+                         Nothing was locked, appended or dispatched",
+                        log.display()
+                    ),
+                });
+            }
+            return Ok(None);
+        }
         Err(refusal) => {
             return Err(UpstrokeError::Refused {
                 message: format!("{refusal} ({})", log.display()),
@@ -727,7 +748,7 @@ impl ResumeVerified {
         let run = TopologyRun::resumed(handle, inputs, ceiling)
             .with_spend_approval(config.ask_before.frontier_escalation_over_usd)
             .with_notifiers(notifiers);
-        finish(run, &driving, harness, warnings)
+        finish(run, &driving, harness, warnings, opts.amendment.clone())
     }
 }
 
@@ -856,8 +877,9 @@ fn finish(
     driving: &Driving,
     harness: &Harness<'_>,
     mut warnings: Vec<String>,
+    amendment: Option<PlanAmended>,
 ) -> Result<RunReport, UpstrokeError> {
-    let outcome = drive(&mut run, driving, harness)?;
+    let outcome = drive(&mut run, driving, harness, amendment)?;
     warnings.extend(run.warnings().iter().cloned());
     let mut report = RunReport::from_topology(run.fold(), run.events(), warnings);
     let reported = reported_outcome(&outcome);
@@ -875,6 +897,7 @@ fn drive(
     run: &mut TopologyRun,
     driving: &Driving,
     harness: &Harness<'_>,
+    amendment: Option<PlanAmended>,
 ) -> Result<RunOutcome, UpstrokeError> {
     let sleeper: &dyn Sleeper = harness.sleeper.unwrap_or(&RealSleeper);
     let default_answers = DeliveredFirst::new(
@@ -912,6 +935,9 @@ fn drive(
         halts_run: driving.halts_run,
     };
     let mut hooks = NoTopologyHooks::new();
+    if let Some(record) = amendment {
+        run.offer_amendment(record, &seams, &mut hooks)?;
+    }
     let mut progress = match harness.adapters.shared() {
         Some(adapters) => {
             let pipelines = PipelineSeams {

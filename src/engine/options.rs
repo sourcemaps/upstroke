@@ -128,6 +128,9 @@ pub struct ResumeOptions {
     pub private_root: Option<PathBuf>,
     pub wait_on_block: Option<Duration>,
     pub budget_usd: Option<f64>,
+    /// The record a resume offers its run's fold after its recovery and before its first step, and
+    /// `None` offers nothing.
+    pub(crate) amendment: Option<crate::topology::events::PlanAmended>,
 }
 
 impl ResumeOptions {
@@ -144,6 +147,7 @@ impl ResumeOptions {
             private_root: None,
             wait_on_block: None,
             budget_usd: None,
+            amendment: None,
         }
     }
 }

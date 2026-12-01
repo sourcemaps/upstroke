@@ -29335,6 +29335,106 @@ fn a_schema_4_answer_in_words_reaches_the_next_worker_and_its_reviewer() {
     }
 }
 
+/// r158: a resume handed a `plan_amended` record appends it before its first step, under the
+/// coordinator and under the step loop, and the worker it then runs reads the amended text.
+#[test]
+fn a_resume_handed_an_amendment_appends_it_before_anything_else_and_the_next_worker_reads_the_new_text()
+ {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+
+    let marker = "AMENDED_KESTREL_FORMAT_418";
+    for shared in [true, false] {
+        let (_tree, repo) = temp_engine_repo(&format!("topology-amend-first-{shared}"));
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("one question: {parked:#?}");
+        };
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+
+        let observed = crate::engine::topology::observe::observe(&repo, &parked.run_id)
+            .expect("the parked run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let entry = registry.get(key).expect("t1's entry");
+        let record = PlanAmended {
+            amendment: AmendmentId("a-0123456789abcdef0123456789abcdef".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis: "The widget's task now names the format it is built in.".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key,
+                title: entry.spec.title.clone(),
+                body: format!("Make the widget in the {marker} format."),
+                acceptance: entry.spec.acceptance.clone(),
+                path_hints: entry.spec.path_hints.clone(),
+            }],
+        };
+        let before = stub.built().len();
+
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        resume.amendment = Some(record.clone());
+        let report = resume_with(&resume, source).expect("the resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+
+        let events = log_events(&repo, &parked.run_id);
+        let resumed_at = events
+            .iter()
+            .rposition(|event| event["event"] == "run_resumed")
+            .expect("the resume's record");
+        let amended = events.get(resumed_at + 1).expect("a record after it");
+        assert_eq!(
+            amended["event"], "plan_amended",
+            "shared {shared}: the record after the last `run_resumed` is the amendment: {amended}"
+        );
+        let handed = serde_json::to_value(&record).expect("the record");
+        assert_eq!(
+            amended["data"], handed,
+            "shared {shared}: the log holds the record handed in"
+        );
+        let amendments = events
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count();
+        assert_eq!(amendments, 1, "shared {shared}: one amendment");
+
+        let resumed = stub.built().split_off(before);
+        let worker = resumed
+            .iter()
+            .find(|built| !built.reviewer)
+            .expect("a resumed worker");
+        assert!(
+            worker.prompt.contains(marker),
+            "shared {shared}: the worker reads the amended body:\n{}",
+            worker.prompt
+        );
+        if let Err(error) = crate::status::load(&repo, Some(parked.run_id.as_str())) {
+            panic!("shared {shared}: status reads the amended log: {error}");
+        }
+    }
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]

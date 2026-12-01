@@ -1779,6 +1779,23 @@ impl TopologyRun {
         })
     }
 
+    /// Append the record its caller handed the resume, unchanged, through the run's one append
+    /// funnel, whose fold judges it first, so a refusal is the fold's own text and appends nothing.
+    pub(super) fn offer_amendment(
+        &mut self,
+        record: crate::topology::events::PlanAmended,
+        seams: &RunSeams<'_>,
+        hooks: &mut dyn TopologyHooks,
+    ) -> Result<(), UpstrokeError> {
+        let _cleanup_scope = self.handle.cleanup_scope();
+        self.emit(
+            TopologyEventBody::PlanAmended { data: record },
+            seams,
+            hooks,
+        )?;
+        Ok(())
+    }
+
     pub(super) fn cleanup_scope(&self) -> crate::rundir::CleanupScope {
         self.handle.cleanup_scope()
     }
