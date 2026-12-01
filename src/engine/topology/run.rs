@@ -1779,8 +1779,6 @@ impl TopologyRun {
         })
     }
 
-    /// Append the record its caller handed the resume, unchanged, through the run's one append
-    /// funnel, whose fold judges it first, so a refusal is the fold's own text and appends nothing.
     pub(super) fn offer_amendment(
         &mut self,
         record: crate::topology::events::PlanAmended,
