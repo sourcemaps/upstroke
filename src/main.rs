@@ -1288,6 +1288,15 @@ mod tests {
         if !body.contains("run()") || body.matches("!(").count() != 1 {
             return None;
         }
+        let whole_body = source
+            .get(open..=close?)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = "{ match run() { Ok(code) => code, Err(error) => { eprintln!(\"{}\", error_text(&error)); ExitCode::FAILURE } } }";
+        if whole_body != expected {
+            return None;
+        }
         let print = open + body.find("!(")?;
         let row = code.get(..print)?.matches('\n').count();
         let line = source.lines().nth(row)?;
@@ -1315,6 +1324,28 @@ mod tests {
         assert!(
             main_error_print(&injected).is_none(),
             "a raw print in `main` went unseen"
+        );
+
+        let injected = source.replacen(
+            "            eprintln!(\"{}\", error_text(&error));\n",
+            "            eprintln!(\"{}\", error_text(&error));\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {\n                return ExitCode::FAILURE;\n            }\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a second write to stderr in main went unseen"
+        );
+
+        let injected = source.replacen(
+            "            eprintln!(\"{}\", error_text(&error));\n",
+            "            eprintln!(\"{}\", error_text(&error));\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a write through std::io::Write in main went unseen"
         );
     }
 }
