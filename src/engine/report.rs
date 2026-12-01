@@ -502,11 +502,9 @@ impl RunReport {
 }
 
 fn quoted(text: &str, max: usize) -> String {
-    let end = text
-        .char_indices()
-        .map(|(start, c)| start + c.len_utf8())
-        .take_while(|end| *end <= max)
-        .last()
+    let end = (0..=max.min(text.len()))
+        .rev()
+        .find(|end| text.is_char_boundary(*end))
         .unwrap_or(0);
     let kept = text.get(..end).unwrap_or_default();
     let mut out = String::with_capacity(kept.len() + 2);
