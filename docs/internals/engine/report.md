@@ -6,8 +6,9 @@ These notes preserve the module comments after the status repairs. Item headings
 
 ## Module
 
-The remaining write! assembles a ledger cell into String, whose fmt::Write
-implementation cannot return Err. The discard does not hide an I/O error.
+Each remaining write! assembles text into a String: a ledger cell, or an
+amendment row's `, and N more` or its basis. String's fmt::Write implementation
+cannot return Err, so the discard does not hide an I/O error.
 
 ## `#![forbid(`
 
