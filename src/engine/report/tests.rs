@@ -676,6 +676,20 @@ fn an_amendment_row_names_what_its_record_holds() {
         ),
         "\"a-\u{1b}[2J\u{7}\n\\\"id\" [human via \"via\u{1b}\u{7}\n\\\"x\"] \"name\u{1b}\u{7}\n\\\"y\" — \"basis\u{1b}\u{7}\n\\\"z\""
     );
+    let mut shown = report();
+    shown.amendments.push(amendment_row(
+        &amended(
+            "a-\u{1b}[2J\u{7}\n\"id",
+            "via\u{1b}\u{7}\n\"x",
+            "basis\u{1b}\u{7}\n\"z",
+            &[12],
+        ),
+        lookup,
+    ));
+    assert_eq!(
+        shown.render_amendments(),
+        "amendments (1):\n  \"a-\\u{1b}[2J\\u{7} \\\"id\" [human via \"via\\u{1b}\\u{7} \\\"x\"] \"name\\u{1b}\\u{7} \\\"y\" — \"basis\\u{1b}\\u{7} \\\"z\"\n"
+    );
 }
 
 #[test]

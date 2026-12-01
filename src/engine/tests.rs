@@ -29707,12 +29707,19 @@ fn status_and_the_run_end_report_list_the_amendment_a_resume_appended() {
         let lines = text.lines().collect::<Vec<_>>();
         let at = lines.iter().position(|line| *line == header);
         lines.iter().filter(|line| **line == header).count() == 1
+            && lines.iter().filter(|line| **line == row).count() == 1
             && at.is_some_and(|at| {
                 lines.get(at + 1) == Some(&row)
                     && lines.get(at + 2).is_some_and(|line| line.starts_with(next))
                     && lines.iter().take(at).any(|line| line.starts_with(earlier))
             })
     };
+    let duplicated =
+        format!("ledger:\n{header}\n{row}\nlog: schema 4, 17 committed lines\n{row}\n");
+    assert!(
+        !placed(&duplicated, "ledger:", "log: schema 4,"),
+        "duplicate row accepted"
+    );
     for shared in [true, false] {
         let (_tree, repo) = temp_engine_repo(&format!("topology-amend-listed-{shared}"));
         let stub = std::sync::Arc::new(ObservedStub::new(1));
