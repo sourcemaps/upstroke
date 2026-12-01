@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `upstroke status`, and the report `run` and `resume` print when they end, now list the
+  `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
+  it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
+  none prints what it printed before.
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
