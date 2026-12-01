@@ -13,9 +13,11 @@ use pulldown_cmark::Options;
 use super::{Parsed, PlanAdapter};
 use crate::error::UpstrokeError;
 use crate::ir::{Plan, PlanSource, content_hash};
+use crate::ir::{TaskKind, Tier};
 
 use assemble::{assemble, collect_artifacts};
 use drafts::{Draft, checklist_drafts, section_draft};
+use hints::push_unique;
 use sections::split_sections;
 
 pub const ADAPTER_ID: &str = "markdown";
@@ -67,6 +69,69 @@ impl PlanAdapter for MarkdownPlanAdapter {
             },
             warnings,
         })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenAttributes {
+    pub id: Option<String>,
+    pub kind: Option<TaskKind>,
+    pub depends: Option<Vec<String>>,
+    pub tier: Option<Tier>,
+    pub min: Option<Tier>,
+    pub needs: Vec<String>,
+    pub out: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditSection {
+    pub title: String,
+    pub body: String,
+    pub acceptance: Vec<String>,
+    pub path_hints: Vec<String>,
+    pub written: WrittenAttributes,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditFile {
+    pub sections: Vec<EditSection>,
+    pub warnings: Vec<String>,
+}
+
+pub fn parse_edit_file(raw: &str) -> EditFile {
+    let mut warnings = Vec::new();
+    let mut edits = Vec::new();
+    for section in split_sections(raw, &mut warnings) {
+        let Draft {
+            title,
+            body,
+            acceptance,
+            hints,
+            annotation,
+        } = section_draft(raw, &section, &mut warnings);
+        let mut path_hints = annotation.paths;
+        for hint in &hints {
+            push_unique(&mut path_hints, hint);
+        }
+        edits.push(EditSection {
+            title,
+            body,
+            acceptance,
+            path_hints,
+            written: WrittenAttributes {
+                id: annotation.id,
+                kind: annotation.kind,
+                depends: annotation.depends,
+                tier: annotation.tier,
+                min: annotation.min,
+                needs: annotation.needs,
+                out: annotation.out,
+            },
+        });
+    }
+    EditFile {
+        sections: edits,
+        warnings,
     }
 }
 
@@ -519,5 +584,118 @@ mod tests {
         assert!(MarkdownPlanAdapter.sniff("# Title\n"));
         assert!(MarkdownPlanAdapter.sniff("- [ ] item\n"));
         assert!(!MarkdownPlanAdapter.sniff("{\"tasks\": []}"));
+    }
+
+    #[test]
+    fn an_edit_file_reads_each_section_as_the_plan_reader_reads_it() {
+        let hinted = "## Rework the codec\n<!-- upstroke: paths=src/api/cursor.rs -->\nTouch `src/api/codec.rs` and src/api/mod.rs; src/api/cursor.rs stays as it is.\n";
+        for raw in [corpus::SAMPLE_PLAN, corpus::BARE_PLAN, hinted] {
+            let tasks = parse(raw).plan.tasks;
+            let edit = parse_edit_file(raw);
+            assert_eq!(edit.sections.len(), tasks.len(), "{raw:?}");
+            for (section, task) in edit.sections.iter().zip(&tasks) {
+                assert_eq!(section.title, task.title, "{raw:?}");
+                assert_eq!(section.body, task.body, "{raw:?}");
+                assert_eq!(section.acceptance, task.acceptance, "{raw:?}");
+                assert_eq!(section.path_hints, task.path_hints, "{raw:?}");
+            }
+        }
+        assert_eq!(
+            parse_edit_file(hinted).sections[0].path_hints,
+            ["src/api/cursor.rs", "src/api/codec.rs", "src/api/mod.rs"]
+        );
+    }
+
+    #[test]
+    fn an_edit_file_defaults_nothing() {
+        let raw = "## Design the codec\n\nSketch it.\n\n## Fix the codec\n\nRepair it.\n";
+        let tasks = parse(raw).plan.tasks;
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].id, TaskId::from("design-the-codec"));
+        assert_eq!(tasks[0].kind, TaskKind::Design);
+        assert_eq!(
+            tasks[0].artifacts_out,
+            [ArtifactId::from("conventions-brief")]
+        );
+        assert_eq!(tasks[1].id, TaskId::from("fix-the-codec"));
+        assert_eq!(tasks[1].kind, TaskKind::Fix);
+        assert_eq!(tasks[1].depends_on, [tasks[0].id.clone()]);
+        let unwritten = WrittenAttributes {
+            id: None,
+            kind: None,
+            depends: None,
+            tier: None,
+            min: None,
+            needs: Vec::new(),
+            out: Vec::new(),
+        };
+        let edit = parse_edit_file(raw);
+        assert_eq!(edit.sections.len(), 2);
+        for section in &edit.sections {
+            assert_eq!(section.written, unwritten, "{}", section.title);
+        }
+
+        let raw = "## Rework the codec\n<!-- upstroke: id=codec kind=refactor depends=api,store tier=frontier min=mid needs=contract out=notes paths=src/codec/**,src/api.rs -->\nTouch `src/codec/mod.rs`.\n";
+        let edit = parse_edit_file(raw);
+        assert!(edit.warnings.is_empty(), "{:?}", edit.warnings);
+        assert_eq!(edit.sections.len(), 1);
+        let section = &edit.sections[0];
+        assert_eq!(
+            section.written,
+            WrittenAttributes {
+                id: Some("codec".to_owned()),
+                kind: Some(TaskKind::Refactor),
+                depends: Some(vec!["api".to_owned(), "store".to_owned()]),
+                tier: Some(Tier::Frontier),
+                min: Some(Tier::Mid),
+                needs: vec!["contract".to_owned()],
+                out: vec!["notes".to_owned()],
+            }
+        );
+        assert_eq!(
+            section.path_hints,
+            ["src/codec/**", "src/api.rs", "src/codec/mod.rs"]
+        );
+    }
+
+    #[test]
+    fn an_edit_file_reports_what_the_plan_reader_warns_of() {
+        for (raw, warned) in [
+            (
+                "## Task\n<!-- upstroke: id=a wibble=frob -->\n",
+                "unknown annotation attribute `wibble`",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a standalone -->\n",
+                "malformed annotation attribute `standalone`",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a id=b -->\n",
+                "annotation attribute `id` repeated",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a -->\n<!-- upstroke: id=b -->\n",
+                "multiple upstroke annotations in section `Task`",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a kind=fix\nBody.\n",
+                "unterminated upstroke annotation in section `Task`",
+            ),
+        ] {
+            let edit = parse_edit_file(raw);
+            assert!(!edit.warnings.is_empty(), "{raw:?}");
+            assert!(
+                edit.warnings.iter().any(|w| w.contains(warned)),
+                "{raw:?}: {:?}",
+                edit.warnings
+            );
+            assert_eq!(edit.warnings, parse(raw).warnings, "{raw:?}");
+        }
+
+        let checklist = "- [ ] Design the widget\n- [ ] Build the widget\n";
+        let edit = parse_edit_file(checklist);
+        assert!(edit.sections.is_empty(), "{:?}", edit.sections);
+        assert!(edit.warnings.is_empty(), "{:?}", edit.warnings);
+        assert_eq!(parse(checklist).plan.tasks.len(), 2);
     }
 }

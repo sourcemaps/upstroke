@@ -1,0 +1,1031 @@
+//! Extended notes: `docs/internals/amend.md`
+
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use std::collections::BTreeSet;
+use std::fmt::Display;
+use std::path::{Path, PathBuf};
+
+use crate::engine::topology::observe::observe;
+use crate::error::UpstrokeError;
+use crate::events::RunOutcome;
+use crate::plan::markdown::{EditFile, EditSection, parse_edit_file};
+use crate::rundir;
+use crate::topology::events::{
+    AmendOp, AmendmentAuthor, AmendmentId, PlanAmended, TopologyEvent, TopologyEventBody,
+};
+use crate::topology::registry::{TaskEntry, TaskKey, TaskRegistry};
+use crate::util::terminal::TerminalLines;
+
+const DRY_RUN: &str = "dry-run";
+
+const NO_SECTION: &str =
+    "the file has no section: each task to edit is a section of its own, naming its task with id=";
+
+pub struct DryRun {
+    run: String,
+    committed: usize,
+    log: PathBuf,
+    running: bool,
+    edits: Vec<Edit>,
+    answer: Answer,
+}
+
+struct Edit {
+    key: TaskKey,
+    display_id: String,
+    changed: Vec<&'static str>,
+}
+
+enum Answer {
+    Admit,
+    Refuse {
+        reason: String,
+    },
+    Problems {
+        file: PathBuf,
+        problems: Vec<String>,
+    },
+    Stopped {
+        reason: &'static str,
+    },
+}
+
+pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, UpstrokeError> {
+    let id = rundir::resolve_run_id(repo_root, run)?;
+    let Some(observed) = observe(repo_root, &id)? else {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "run {id} is not a schema-4 run, and `upstroke amend` reads schema-4 runs only"
+            ),
+        });
+    };
+    let bytes = crate::util::read_file_bounded(file).map_err(|source| UpstrokeError::Io {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    let text = String::from_utf8(bytes).map_err(|_| UpstrokeError::Refused {
+        message: format!(
+            "{} is not UTF-8 text, so it is not an edit file",
+            file.display()
+        ),
+    })?;
+    let Some(registry) = observed.registry() else {
+        return Err(UpstrokeError::Refused {
+            message: format!("run {id}'s log records no task registry"),
+        });
+    };
+    let (edits, answer) = match compose(parse_edit_file(&text), registry) {
+        Err(problems) => (
+            Vec::new(),
+            Answer::Problems {
+                file: file.to_path_buf(),
+                problems,
+            },
+        ),
+        Ok((edits, ops)) => {
+            let answer = match observed.outcome().and_then(stopped_reason) {
+                Some(reason) => Answer::Stopped { reason },
+                None => match observed.would_admit(&record(ops)) {
+                    Ok(()) => Answer::Admit,
+                    Err(error) => Answer::Refuse {
+                        reason: error.to_string(),
+                    },
+                },
+            };
+            (edits, answer)
+        }
+    };
+    Ok(DryRun {
+        run: id,
+        committed: observed.events().len(),
+        log: observed.paths().events(),
+        running: observed.running(),
+        edits,
+        answer,
+    })
+}
+
+impl DryRun {
+    #[must_use]
+    pub fn admitted(&self) -> bool {
+        matches!(self.answer, Answer::Admit)
+    }
+
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = TerminalLines::default();
+        out.push(format_args!(
+            "amend --dry-run: run {}, {} committed line(s) of {}",
+            self.run,
+            self.committed,
+            self.log.display()
+        ));
+        if self.running {
+            out.push(format_args!(
+                "the run is live: another process holds it, and its log may have grown since \
+                 this read"
+            ));
+        }
+        match &self.answer {
+            Answer::Admit => {
+                out.push(format_args!("would admit: {} edit(s)", self.edits.len()));
+                for edit in &self.edits {
+                    out.push(format_args!(
+                        "  {} (task {}): {}",
+                        edit.display_id,
+                        edit.key,
+                        edit.changed.join(", ")
+                    ));
+                }
+            }
+            Answer::Refuse { reason } => {
+                out.push(format_args!("would refuse: {reason}"));
+                for edit in &self.edits {
+                    out.push(format_args!("  {} (task {})", edit.display_id, edit.key));
+                }
+            }
+            Answer::Problems { file, problems } => {
+                out.push(format_args!(
+                    "not an edit this run can be asked about: {} problem(s) in {}",
+                    problems.len(),
+                    file.display()
+                ));
+                for problem in problems {
+                    out.push(format_args!("  {problem}"));
+                }
+            }
+            Answer::Stopped { reason } => {
+                let run = &self.run;
+                out.push(format_args!(
+                    "not checked: run {run} is stopped ({reason}) and takes no record until it \
+                     is resumed; this command does not yet say what it would admit then. Resume \
+                     it with: upstroke resume {run}"
+                ));
+            }
+        }
+        out.push(format_args!("nothing was appended or written"));
+        out.into_string()
+    }
+}
+
+fn stopped_reason(outcome: &RunOutcome) -> Option<&'static str> {
+    match outcome {
+        RunOutcome::Parked => Some("parked on unanswered questions"),
+        RunOutcome::BudgetExceeded => Some("at its budget"),
+        RunOutcome::Complete | RunOutcome::Halted => None,
+    }
+}
+
+fn compose(
+    file: EditFile,
+    registry: &TaskRegistry,
+) -> Result<(Vec<Edit>, Vec<AmendOp>), Vec<String>> {
+    let mut problems = file.warnings;
+    if file.sections.is_empty() {
+        problems.push(NO_SECTION.to_owned());
+    }
+    let mut edits = Vec::with_capacity(file.sections.len());
+    let mut ops = Vec::with_capacity(file.sections.len());
+    for section in file.sections {
+        let title = &section.title;
+        let Some(id) = section.written.id.as_deref() else {
+            problems.push(format!("section `{title}` names no task: it has no id="));
+            continue;
+        };
+        let Some(entry) = registry.key_of(id).and_then(|key| registry.get(key)) else {
+            problems.push(format!(
+                "section `{title}`: id={id} is not a task of this run"
+            ));
+            continue;
+        };
+        problems.extend(attribute_problems(&section, entry));
+        edits.push(edit(&section, entry));
+        ops.push(AmendOp::EditSpec {
+            key: entry.key,
+            title: section.title,
+            body: section.body,
+            acceptance: section.acceptance,
+            path_hints: section.path_hints,
+        });
+    }
+    if problems.is_empty() {
+        Ok((edits, ops))
+    } else {
+        Err(problems)
+    }
+}
+
+fn attribute_problems(section: &EditSection, entry: &TaskEntry) -> Vec<String> {
+    let written = &section.written;
+    let spec = &entry.spec;
+    let depends = written.depends.as_deref();
+    let needs = when_written(&written.needs);
+    let out = when_written(&written.out);
+    let differing = [
+        ("kind", scalar(written.kind, Some(spec.kind))),
+        ("tier", scalar(written.tier, spec.suggested_tier)),
+        ("min", scalar(written.min, spec.min_tier)),
+        ("depends", list(depends, &entry.display_deps)),
+        ("needs", list(needs, &spec.artifacts_in)),
+        ("out", list(out, &spec.artifacts_out)),
+    ];
+    let title = &section.title;
+    let task = &entry.display_id;
+    differing
+        .into_iter()
+        .filter_map(|(name, values)| {
+            let (written, run) = values?;
+            Some(format!(
+                "section `{title}` (task {task}): {name}={written} differs from the run's \
+                 {name}={run}; an edit changes only title, body, acceptance and path hints"
+            ))
+        })
+        .collect()
+}
+
+fn scalar<T: Eq + Display>(written: Option<T>, run: Option<T>) -> Option<(String, String)> {
+    let written = written?;
+    if run.as_ref() == Some(&written) {
+        return None;
+    }
+    let run = run.map_or_else(String::new, |run| run.to_string());
+    Some((written.to_string(), run))
+}
+
+fn list<T: Display>(written: Option<&[String]>, run: &[T]) -> Option<(String, String)> {
+    let written = written?;
+    let run: Vec<String> = run.iter().map(ToString::to_string).collect();
+    let written_names: BTreeSet<&String> = written.iter().collect();
+    let run_names: BTreeSet<&String> = run.iter().collect();
+    if written_names == run_names {
+        return None;
+    }
+    Some((written.join(","), run.join(",")))
+}
+
+fn when_written(names: &[String]) -> Option<&[String]> {
+    (!names.is_empty()).then_some(names)
+}
+
+fn edit(section: &EditSection, entry: &TaskEntry) -> Edit {
+    let spec = &entry.spec;
+    let compared = [
+        ("title", section.title != spec.title),
+        ("body", section.body != spec.body),
+        ("acceptance", section.acceptance != spec.acceptance),
+        ("path hints", section.path_hints != spec.path_hints),
+    ];
+    let changed = compared
+        .into_iter()
+        .filter(|(_, differs)| *differs)
+        .map(|(name, _)| name)
+        .collect();
+    Edit {
+        key: entry.key,
+        display_id: entry.display_id.to_string(),
+        changed,
+    }
+}
+
+fn record(ops: Vec<AmendOp>) -> TopologyEvent {
+    TopologyEvent::now(TopologyEventBody::PlanAmended {
+        data: PlanAmended {
+            amendment: AmendmentId(DRY_RUN.to_owned()),
+            author: AmendmentAuthor::Human {
+                via: DRY_RUN.to_owned(),
+            },
+            basis: String::new(),
+            ops,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plan::PlanAdapter;
+    use crate::topology::fold::{AmendmentRefusal, FoldError};
+
+    const RUN: &str = "01AMENDSCHEMA4000000000001";
+
+    const PARKED: &str = "01AMENDPARKED0000000000001";
+
+    const HALTED: &str = "01AMENDHALTED0000000000001";
+
+    const PARSER: &str = "## Shape the parser\n\
+        <!-- upstroke: id=parser kind=design paths=src/parser out=grammar -->\n\
+        Write the grammar the parser reads.\n\
+        \n\
+        Acceptance:\n\
+        - the grammar names every token\n\
+        \n";
+
+    const LEXER: &str = "## Build the lexer\n\
+        <!-- upstroke: id=lexer kind=implement tier=frontier min=mid depends=parser \
+        needs=grammar out=tokens paths=src/lexer -->\n\
+        Turn the source text into tokens.\n\
+        \n\
+        Acceptance:\n\
+        - every token carries its span\n\
+        \n";
+
+    const DOCS: &str = "## Document the tokens\n\
+        <!-- upstroke: id=docs paths=docs/tokens -->\n\
+        Explain each token to a reader.\n\
+        \n\
+        Acceptance:\n\
+        - each token has an example\n";
+
+    const RETITLED_PARSER: &str = "## Shape the parser grammar\n\
+        <!-- upstroke: id=parser paths=src/parser -->\n\
+        Write the grammar the parser reads, with its precedence table.\n\
+        \n\
+        Acceptance:\n\
+        - the grammar names every token\n\
+        \n";
+
+    const REACCEPTED_LEXER: &str = "## Build the lexer\n\
+        <!-- upstroke: id=lexer paths=src/lexer,src/span -->\n\
+        Turn the source text into tokens.\n\
+        \n\
+        Acceptance:\n\
+        - every token carries its span\n\
+        - an unknown byte becomes an error token\n\
+        \n";
+
+    const REWORDED_DOCS: &str = "## Document the tokens\n\
+        <!-- upstroke: id=docs paths=docs/tokens -->\n\
+        Explain each token to a reader, with an example of it.\n\
+        \n\
+        Acceptance:\n\
+        - each token has an example\n\
+        \n";
+
+    const REPHRASED_DOCS: &str = "## Document the tokens\n\
+        <!-- upstroke: id=docs paths=docs/tokens -->\n\
+        Explain each token to a reader new to the language.\n\
+        \n\
+        Acceptance:\n\
+        - each token has an example\n\
+        \n";
+
+    const CHECKS: &str = "## Check the tokens\n\
+        <!-- upstroke: id=checks kind=test tier=frontier min=mid depends=parser,lexer \
+        needs=grammar,tokens out=report paths=tests/tokens -->\n\
+        Check each token against the grammar.\n\
+        \n\
+        Acceptance:\n\
+        - every token is checked\n";
+
+    const RESTATED_CHECKS: &str = "## Check the tokens\n\
+        <!-- upstroke: id=checks kind=test tier=frontier min=mid depends=lexer,parser \
+        needs=tokens,grammar out=report paths=tests/tokens -->\n\
+        Check each token against the grammar and the source text.\n\
+        \n\
+        Acceptance:\n\
+        - every token is checked\n";
+
+    const PRINTER: &str = "## Print the tokens\n\
+        <!-- upstroke: id=printer -->\n\
+        Print each token.\n";
+
+    fn fixture_plan() -> crate::ir::Plan {
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(&[PARSER, LEXER, DOCS].concat())
+            .expect("the fixture's plan parses");
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        parsed.plan
+    }
+
+    fn schema_4_run_started(
+        run_id: &str,
+        plan: &crate::ir::Plan,
+        normalized_plan_digest: &str,
+    ) -> crate::topology::events::RunStarted4 {
+        use crate::events::{BindingSummary, ChainSummary, GateSummary};
+        use crate::gates::ShellKind;
+        use crate::ir::{Effort, ResolvedEffortPolicy, Tier};
+        use crate::review::{PassBinding, ReviewPlan};
+        use crate::topology::events::{
+            CommitSha, GitRef, IncarnationId, RunStarted4, RunnerContract, RunnerKind,
+            RunnerPolicy, TopologyLimits,
+        };
+        use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
+
+        let chain = |task: &str| ChainSummary {
+            task: task.to_owned(),
+            tiers: vec![Tier::Mid, Tier::Frontier],
+            attempts_per: 2,
+            bindings: Some(vec![
+                BindingSummary {
+                    tier: Tier::Mid,
+                    agent: crate::agent::claude::ADAPTER_ID.to_owned(),
+                    model: format!("{task}-mid-model"),
+                    pinned: false,
+                },
+                BindingSummary {
+                    tier: Tier::Frontier,
+                    agent: crate::agent::claude::ADAPTER_ID.to_owned(),
+                    model: format!("{task}-frontier-model"),
+                    pinned: true,
+                },
+            ]),
+        };
+        let unauthenticated = RunStarted4 {
+            schema: crate::topology::schema::TOPOLOGY_SCHEMA,
+            upstroke_version: "0.2.0-amend".to_owned(),
+            run_id: run_id.to_owned(),
+            incarnation: IncarnationId("01AMENDINC0000000000000000".to_owned()),
+            runner: RunnerPolicy {
+                kind: RunnerKind::Host,
+                policy: RunnerContract::HostV1,
+                image: None,
+                credential_volumes: None,
+                mounts: Vec::new(),
+            },
+            probed_agents: vec![
+                crate::agent::claude::ADAPTER_ID.to_owned(),
+                "copilot".to_owned(),
+            ],
+            shell: ShellKind::Bash,
+            branch: format!("upstroke/run-{run_id}"),
+            integration_ref: GitRef(format!("refs/heads/upstroke/run-{run_id}")),
+            base_sha: CommitSha("a".repeat(40)),
+            execution_root: "/var/lib/upstroke/execution".to_owned(),
+            private_dir: format!("/var/lib/upstroke/runs/{run_id}"),
+            plan_path: "docs/plan.md".to_owned(),
+            config_path: Some("upstroke.toml".to_owned()),
+            plan_hash: plan.source.hash.clone(),
+            normalized_plan_digest: normalized_plan_digest.to_owned(),
+            registry_digest: String::new(),
+            path_policy: PathPolicy {
+                version: PathPolicyVersion::V2,
+                case_fold: true,
+                grammar: PathGrammar::Globset,
+            },
+            limits: TopologyLimits {
+                max_parallel: 1,
+                max_defers: 2,
+                max_merge_repairs: 3,
+            },
+            gates: vec!["fmt".to_owned()],
+            gates_from_config: true,
+            gate_cmds: vec![GateSummary {
+                name: "fmt".to_owned(),
+                cmd: "cargo fmt --check".to_owned(),
+                timeout: std::time::Duration::from_secs(60),
+                shell: ShellKind::Bash,
+            }],
+            interaction_mode: "never".to_owned(),
+            chains: plan.tasks.iter().map(|t| chain(t.id.as_str())).collect(),
+            effort_policy: ResolvedEffortPolicy {
+                small: Effort::Low,
+                mid: Effort::High,
+                frontier: Effort::Max,
+                review: Effort::Medium,
+            },
+            reviews: ReviewPlan {
+                enabled: Some(true),
+                alternative_available: Some(true),
+                pass_timeout_secs: Some(900),
+                primary: Some(PassBinding::new(crate::agent::claude::ADAPTER_ID, "opus")),
+                alternative: Some(PassBinding::new("copilot", "gpt")),
+                second_opinion: vec![None; plan.tasks.len()],
+            },
+        };
+        let registry_digest = crate::topology::registry::TaskRegistry::originals_with_agents(
+            plan,
+            &unauthenticated.registry_record(),
+            &unauthenticated.probed_agents,
+        )
+        .expect("the fixture record derives a registry")
+        .digest();
+        RunStarted4 {
+            registry_digest,
+            ..unauthenticated
+        }
+    }
+
+    struct Schema4Run {
+        log: crate::events::EventLog,
+        path: PathBuf,
+        fold: crate::topology::fold::TopologyFold,
+        committed: usize,
+    }
+
+    impl Schema4Run {
+        fn started(repo: &Path, run_id: &str) -> Self {
+            Self::started_with(repo, run_id, fixture_plan())
+        }
+
+        fn started_with(repo: &Path, run_id: &str, plan: crate::ir::Plan) -> Self {
+            let mut plan_bytes = serde_json::to_vec_pretty(&plan).expect("the plan serializes");
+            plan_bytes.push(b'\n');
+            let normalized_plan_digest = crate::events::normalized_plan_digest(&plan_bytes);
+            let public = crate::rundir::public_dir(repo, run_id);
+            let hooks = &mut crate::rundir::NoHooks;
+            crate::rundir::create_public_dir(&public, hooks).expect("the run's public directory");
+            crate::rundir::write_plan(&public, &plan_bytes, hooks).expect("the frozen plan");
+            let path = public.join(crate::rundir::EVENT_LOG);
+            let log = crate::events::EventLog::open(
+                crate::topology::effects::EventSite::OpenLog,
+                &path,
+                &mut Vec::new(),
+            )
+            .expect("open the run's log");
+            let started = schema_4_run_started(run_id, &plan, &normalized_plan_digest);
+            let mut run = Self {
+                log,
+                path,
+                fold: crate::topology::fold::TopologyFold::new(
+                    crate::topology::fold::FrozenInputs {
+                        plan,
+                        normalized_plan_digest,
+                    },
+                ),
+                committed: 0,
+            };
+            run.push(TopologyEvent::now(TopologyEventBody::RunStarted {
+                data: Box::new(started),
+            }));
+            run
+        }
+
+        #[track_caller]
+        fn push(&mut self, event: TopologyEvent) {
+            let (line, checked) = crate::events::log::TopologyLine::round_trip(&event)
+                .expect("the event survives its own wire format");
+            let delta = self.fold.plan_transition(&checked).unwrap_or_else(|error| {
+                panic!(
+                    "the fold refuses this fixture's `{}`: {error}",
+                    checked.body.kind()
+                )
+            });
+            self.log
+                .append_topology(line.site(), &line)
+                .expect("append the committed line");
+            self.fold.apply_delta(delta);
+            self.committed += 1;
+        }
+
+        fn parked(repo: &Path, run_id: &str) -> Self {
+            let mut run = Self::started(repo, run_id);
+            run.raise("q-parser", "parser");
+            run.raise("q-docs", "docs");
+            run.finish(RunOutcome::Parked, None, 2);
+            run
+        }
+
+        fn halted(repo: &Path, run_id: &str) -> Self {
+            use crate::topology::events::{Answer4, QuestionAnswered4};
+
+            let mut run = Self::started(repo, run_id);
+            let parser = run.raise("q-halt", "parser");
+            run.push(TopologyEvent::now(TopologyEventBody::QuestionAnswered {
+                data: QuestionAnswered4 {
+                    key: parser,
+                    question: crate::ir::QuestionId::from("q-halt"),
+                    answer: Answer4::Declined {
+                        decline_halts_run: true,
+                    },
+                    via: "upstroke answer".to_owned(),
+                    text: None,
+                },
+            }));
+            run.finish(RunOutcome::Halted, Some(parser), 0);
+            run
+        }
+
+        fn raise(&mut self, question: &str, task: &str) -> TaskKey {
+            use crate::topology::events::{FrozenQuestion, QuestionRaised4};
+
+            let key = self
+                .fold
+                .registry()
+                .and_then(|registry| registry.key_of(task))
+                .expect("the fixture's plan names the task");
+            self.push(TopologyEvent::now(TopologyEventBody::QuestionRaised {
+                data: QuestionRaised4 {
+                    question: FrozenQuestion {
+                        id: crate::ir::QuestionId::from(question),
+                        key,
+                        kind: crate::ir::QuestionKind::Unblock,
+                        context: format!("Is task {task} still wanted?"),
+                        options: vec!["yes".to_owned(), "no".to_owned()],
+                    },
+                },
+            }));
+            key
+        }
+
+        fn finish(&mut self, outcome: RunOutcome, halted_at: Option<TaskKey>, parked: u32) {
+            self.push(TopologyEvent::now(TopologyEventBody::RunFinished {
+                data: crate::topology::events::RunFinished4 {
+                    outcome,
+                    halted_at,
+                    merged: 0,
+                    parked,
+                },
+            }));
+        }
+    }
+
+    fn dry_run_of(repo: &Path, name: &str, sections: &[&str]) -> DryRun {
+        let file = repo.join(name);
+        crate::workspace_manager::fixture::write_file(&file, sections.concat().as_bytes());
+        dry_run(repo, RUN, &file).expect("the dry run answers")
+    }
+
+    fn expected(run: &Schema4Run, answer: &[&str]) -> String {
+        let mut text = format!(
+            "amend --dry-run: run {RUN}, {} committed line(s) of {}\n",
+            run.committed,
+            run.path.display()
+        );
+        for line in answer {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str("nothing was appended or written\n");
+        text
+    }
+
+    fn refused(refusal: AmendmentRefusal) -> String {
+        let error = FoldError::AmendmentRefused {
+            amendment: "dry-run".to_owned(),
+            refusal,
+        };
+        format!("would refuse: {error}")
+    }
+
+    fn not_an_edit(run: &Schema4Run, file: &Path, problems: &[&str]) -> String {
+        let header = format!(
+            "not an edit this run can be asked about: {} problem(s) in {}",
+            problems.len(),
+            file.display()
+        );
+        let mut owned = vec![header];
+        owned.extend(problems.iter().map(|problem| format!("  {problem}")));
+        let lines: Vec<&str> = owned.iter().map(String::as_str).collect();
+        expected(run, &lines)
+    }
+
+    fn lexer_writing(attributes: &str) -> String {
+        format!(
+            "## Build the lexer\n\
+             <!-- upstroke: id=lexer {attributes} paths=src/lexer -->\n\
+             Turn the source text into tokens.\n"
+        )
+    }
+
+    fn differs(name: &str, written: &str, run: &str) -> String {
+        format!(
+            "section `Build the lexer` (task lexer): {name}={written} differs from the run's \
+             {name}={run}; an edit changes only title, body, acceptance and path hints"
+        )
+    }
+
+    fn expected_for(run_id: &str, run: &Schema4Run, answer: &[&str]) -> String {
+        let mut text = format!(
+            "amend --dry-run: run {run_id}, {} committed line(s) of {}\n",
+            run.committed,
+            run.path.display()
+        );
+        for line in answer {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str("nothing was appended or written\n");
+        text
+    }
+
+    fn not_checked(run_id: &str, reason: &str) -> String {
+        format!(
+            "not checked: run {run_id} is stopped ({reason}) and takes no record until it is \
+             resumed; this command does not yet say what it would admit then. Resume it with: \
+             upstroke resume {run_id}"
+        )
+    }
+
+    fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+        let mut tree = std::collections::BTreeMap::new();
+        let mut directories = vec![root.to_path_buf()];
+        while let Some(directory) = directories.pop() {
+            let entries = std::fs::read_dir(directory).expect("list a directory of the tree");
+            for entry in entries {
+                let path = entry.expect("an entry of the tree").path();
+                let metadata = std::fs::symlink_metadata(&path).expect("the entry's metadata");
+                if metadata.is_dir() {
+                    directories.push(path.clone());
+                    tree.insert(path, None);
+                } else {
+                    let bytes = std::fs::read(&path).expect("read a file of the tree");
+                    tree.insert(path, Some(bytes));
+                }
+            }
+        }
+        tree
+    }
+
+    #[test]
+    fn a_dry_run_admits_an_edit_and_names_what_it_changes() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-admits");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let dry = dry_run_of(repo, "admit.md", &[RETITLED_PARSER, REACCEPTED_LEXER]);
+
+        let lines = [
+            "would admit: 2 edit(s)",
+            "  parser (task 0): title, body",
+            "  lexer (task 1): body, acceptance, path hints",
+        ];
+        assert_eq!(dry.render(), expected(&run, &lines));
+        assert!(dry.admitted());
+    }
+
+    #[test]
+    fn a_dry_run_prints_the_folds_own_refusal() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-refuses");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let restated = dry_run_of(repo, "restated.md", &[LEXER]);
+        let refusal = refused(AmendmentRefusal::Unchanged { key: 1 });
+        let lines = [refusal.as_str(), "  lexer (task 1)"];
+        assert_eq!(restated.render(), expected(&run, &lines));
+        assert!(!restated.admitted());
+
+        let twice = dry_run_of(repo, "twice.md", &[REWORDED_DOCS, REPHRASED_DOCS]);
+        let refusal = refused(AmendmentRefusal::KeyTwice { key: 2 });
+        let lines = [refusal.as_str(), "  docs (task 2)", "  docs (task 2)"];
+        assert_eq!(twice.render(), expected(&run, &lines));
+        assert!(!twice.admitted());
+    }
+
+    #[test]
+    fn every_file_problem_is_reported_and_the_fold_is_not_asked() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-problems");
+        let repo = tree.path();
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(&[PARSER, LEXER, CHECKS].concat())
+            .expect("a plan with a task of two dependencies parses");
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let run = Schema4Run::started_with(repo, RUN, parsed.plan);
+
+        let not_a_task = "section `Print the tokens`: id=printer is not a task of this run";
+        let rows = [
+            (
+                "warned.md",
+                lexer_writing("wibble=frob"),
+                "unknown annotation attribute `wibble` in section `Build the lexer`; ignored"
+                    .to_owned(),
+            ),
+            (
+                "sectionless.md",
+                "Tighten the lexer.\n\n- [ ] Build it\n- [ ] Check it\n".to_owned(),
+                "the file has no section: each task to edit is a section of its own, naming its \
+                 task with id="
+                    .to_owned(),
+            ),
+            (
+                "unnamed.md",
+                "## Build the lexer\nTurn the source text into tokens.\n".to_owned(),
+                "section `Build the lexer` names no task: it has no id=".to_owned(),
+            ),
+            ("unknown.md", PRINTER.to_owned(), not_a_task.to_owned()),
+            (
+                "kind.md",
+                lexer_writing("kind=fix"),
+                differs("kind", "fix", "implement"),
+            ),
+            (
+                "tier.md",
+                lexer_writing("tier=mid"),
+                differs("tier", "mid", "frontier"),
+            ),
+            (
+                "min.md",
+                lexer_writing("min=small"),
+                differs("min", "small", "mid"),
+            ),
+            (
+                "depends.md",
+                lexer_writing("depends=checks"),
+                differs("depends", "checks", "parser"),
+            ),
+            (
+                "needs.md",
+                lexer_writing("needs=tokens"),
+                differs("needs", "tokens", "grammar"),
+            ),
+            (
+                "out.md",
+                lexer_writing("out=grammar"),
+                differs("out", "grammar", "tokens"),
+            ),
+        ];
+        for (name, text, problem) in &rows {
+            let file = repo.join(name);
+            let dry = dry_run_of(repo, name, &[text.as_str()]);
+            let render = dry.render();
+            assert_eq!(render, not_an_edit(&run, &file, &[problem.as_str()]));
+            assert!(!dry.admitted(), "{name}");
+            assert!(!render.contains("would admit"), "{render}");
+            assert!(!render.contains("would refuse"), "{render}");
+        }
+
+        let lexer_tier = lexer_writing("tier=mid");
+        let two = dry_run_of(repo, "two.md", &[PRINTER, lexer_tier.as_str()]);
+        let tier = differs("tier", "mid", "frontier");
+        let problems = [not_a_task, tier.as_str()];
+        assert_eq!(
+            two.render(),
+            not_an_edit(&run, &repo.join("two.md"), &problems)
+        );
+        assert!(!two.admitted());
+
+        let restated = dry_run_of(repo, "restated.md", &[RESTATED_CHECKS]);
+        let lines = ["would admit: 1 edit(s)", "  checks (task 2): body"];
+        assert_eq!(restated.render(), expected(&run, &lines));
+        assert!(restated.admitted());
+    }
+
+    #[test]
+    fn an_absent_file_and_an_unknown_run_are_errors_not_verdicts() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-errors");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+
+        let absent = repo.join("absent.md");
+        let Err(error) = dry_run(repo, RUN, &absent) else {
+            panic!("an absent edit file is an error, not a verdict");
+        };
+        assert!(
+            matches!(&error, UpstrokeError::Io { path, .. } if *path == absent),
+            "{error}"
+        );
+
+        let garbled = repo.join("garbled.md");
+        crate::workspace_manager::fixture::write_file(&garbled, b"## Lexer\n\xff\n");
+        let Err(error) = dry_run(repo, RUN, &garbled) else {
+            panic!("an edit file that is not UTF-8 is an error, not a verdict");
+        };
+        assert!(
+            matches!(&error, UpstrokeError::Refused { message } if message.contains("UTF-8")),
+            "{error}"
+        );
+
+        let good = dry_run_of(repo, "good.md", &[RETITLED_PARSER]);
+        assert!(good.admitted());
+        let file = repo.join("good.md");
+        let unknown = dry_run(repo, "01AMENDNOSUCHRUN0000000001", &file);
+        assert!(unknown.is_err(), "a run id that no run has is an error");
+    }
+
+    #[test]
+    fn a_stopped_run_is_not_checked_and_a_halted_run_is_refused_by_the_fold() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-stopped");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let parked = Schema4Run::parked(repo, PARKED);
+        let halted = Schema4Run::halted(repo, HALTED);
+        let started = dry_run_of(repo, "edit.md", &[RETITLED_PARSER, REACCEPTED_LEXER]);
+        assert!(started.admitted(), "{}", started.render());
+        let file = repo.join("edit.md");
+
+        let stopped = dry_run(repo, PARKED, &file).expect("the parked run answers");
+        let render = stopped.render();
+        let line = not_checked(PARKED, "parked on unanswered questions");
+        assert_eq!(render, expected_for(PARKED, &parked, &[line.as_str()]));
+        assert!(!render.contains("terminal"), "{render}");
+        assert!(!stopped.admitted());
+
+        let over = FoldError::RunIsOver {
+            kind: "plan_amended",
+            outcome: "halted",
+        }
+        .to_string();
+        assert!(over.contains("terminal"), "{over}");
+        let refusal = format!("would refuse: {over}");
+        let ended = dry_run(repo, HALTED, &file).expect("the halted run answers");
+        let render = ended.render();
+        assert!(render.contains(&refusal), "{render}");
+        let lines = [refusal.as_str(), "  parser (task 0)", "  lexer (task 1)"];
+        assert_eq!(render, expected_for(HALTED, &halted, &lines));
+        assert!(!ended.admitted());
+
+        for (outcome, reason) in [
+            (RunOutcome::Complete, None),
+            (RunOutcome::Parked, Some("parked on unanswered questions")),
+            (RunOutcome::Halted, None),
+            (RunOutcome::BudgetExceeded, Some("at its budget")),
+        ] {
+            assert_eq!(stopped_reason(&outcome), reason, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_dry_run_changes_nothing_on_disk() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-disk");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let parked = Schema4Run::parked(repo, PARKED);
+        let admit = repo.join("admit.md");
+        let restated = repo.join("restated.md");
+        let unknown = repo.join("unknown.md");
+        let write = crate::workspace_manager::fixture::write_file;
+        write(
+            &admit,
+            [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
+        );
+        write(&restated, LEXER.as_bytes());
+        write(&unknown, PRINTER.as_bytes());
+        let before = snapshot(repo);
+        for log in [&run.path, &parked.path] {
+            assert!(
+                matches!(before.get(log), Some(Some(bytes)) if !bytes.is_empty()),
+                "the snapshot holds no bytes of {}",
+                log.display()
+            );
+        }
+
+        let admits = dry_run(repo, RUN, &admit).expect("answer A");
+        let lines = [
+            "would admit: 2 edit(s)",
+            "  parser (task 0): title, body",
+            "  lexer (task 1): body, acceptance, path hints",
+        ];
+        assert_eq!(admits.render(), expected(&run, &lines));
+        assert!(admits.admitted());
+
+        let refuses = dry_run(repo, RUN, &restated).expect("answer B");
+        let refusal = refused(AmendmentRefusal::Unchanged { key: 1 });
+        let lines = [refusal.as_str(), "  lexer (task 1)"];
+        assert_eq!(refuses.render(), expected(&run, &lines));
+        assert!(!refuses.admitted());
+
+        let problem = "section `Print the tokens`: id=printer is not a task of this run";
+        let reports = dry_run(repo, RUN, &unknown).expect("answer C");
+        assert_eq!(reports.render(), not_an_edit(&run, &unknown, &[problem]));
+        assert!(!reports.admitted());
+
+        let stops = dry_run(repo, PARKED, &admit).expect("answer D");
+        let line = not_checked(PARKED, "parked on unanswered questions");
+        assert_eq!(
+            stops.render(),
+            expected_for(PARKED, &parked, &[line.as_str()])
+        );
+        assert!(!stops.admitted());
+
+        let after = snapshot(repo);
+        let changed: Vec<&PathBuf> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .collect();
+        assert!(after == before, "a dry run changed {changed:?}");
+    }
+
+    #[test]
+    fn a_dry_run_prints_file_text_one_line_per_line() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-escapes");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let titled = "## Build \u{1b}[31mthe&#13;lexer\nTurn the source text into tokens.\n\n";
+        let named = "## Check the tokens\n\
+            <!-- upstroke: id=\u{1b}[2Jlexer -->\n\
+            Check each token.\n";
+        let parsed = parse_edit_file(&[titled, named].concat());
+        let read: Vec<(&str, Option<&str>)> = parsed
+            .sections
+            .iter()
+            .map(|section| (section.title.as_str(), section.written.id.as_deref()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("Build \u{1b}[31mthe\rlexer", None),
+                ("Check the tokens", Some("\u{1b}[2Jlexer")),
+            ]
+        );
+
+        let dry = dry_run_of(repo, "escapes.md", &[titled, named]);
+        let render = dry.render();
+        assert!(!render.contains('\u{1b}'), "{render:?}");
+        assert!(!render.contains('\r'), "{render:?}");
+        assert_eq!(render.lines().count(), 5, "{render:?}");
+        let problems = [
+            "section `Build \\u{1b}[31mthe lexer` names no task: it has no id=",
+            "section `Check the tokens`: id=\\u{1b}[2Jlexer is not a task of this run",
+        ];
+        let file = repo.join("escapes.md");
+        assert_eq!(render, not_an_edit(&run, &file, &problems));
+        assert!(!dry.admitted());
+    }
+}

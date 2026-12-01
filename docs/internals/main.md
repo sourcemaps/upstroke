@@ -199,6 +199,23 @@ Answer in your own words
 
 Give up on the task; its dependents will be blocked
 
+## `enum Command` › `Amend {`
+
+Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)
+
+## `enum Command` › `run_id: String,`
+
+Run id, or any unambiguous prefix of one
+
+## `enum Command` › `file: PathBuf,`
+
+Edit file: one section per task in the plan's markdown grammar, each
+naming its task with id=
+
+## `enum Command` › `dry_run: bool,`
+
+Read the run and the file, print the answer, and append or write nothing
+
 ## `enum Interaction {`
 
 CLI spelling of [`InteractionMode`], so CI does not have to edit
@@ -355,6 +372,15 @@ computed, and the closing summary is the useful one.
 
 Nothing given: show the question and read one line, so the
 common case is `upstroke answer <id>` and then just type.
+
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if !dry_run {`
+
+Applying an edit is not built: only the preview is, so `amend` without
+`--dry-run` refuses. It refuses first, before the arm reads the current
+directory, the edit file or the run, so the refusal can say truthfully that
+nothing was read or written — and it names the flag that is built rather
+than the run or the file, which it never looked at.
+`amend_without_dry_run_refuses_before_it_reads` holds the order.
 
 ## `const IDLE_POLLS_BEFORE_GIVING_UP: u32 = 240;`
 

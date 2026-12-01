@@ -8,11 +8,27 @@ upstroke run <plan> [--dry-run] [--budget <usd>] [--config <path>]
 upstroke resume <run-id>
 upstroke status [<run-id>] [--follow]
 upstroke answer <question-id> [--option N | --text "..."]
+upstroke amend <run-id> <file> --dry-run              # whether the run would admit an edit to its tasks' text; appends and writes nothing
 upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, resets, active strategy effect
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
+
+`upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
+text, and appends and writes nothing. Applying an edit is not built: without `--dry-run` the
+command refuses before it reads anything. The file holds one `##` or `###` section per task, read
+by the plan reader's own section reader; a section's title, body, acceptance criteria and path
+hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
+is defaulted. Each section names its task with `id=`. A warning of the plan reader, a file with no
+section, a section with no `id=`, an id the run does not have, and a `kind`, `tier`, `min`,
+`depends`, `needs` or `out` written with a value other than the run's are each reported, and with
+any of them the fold is not asked. Otherwise the run's fold, at the log's committed lines, is
+offered one `plan_amended` record holding one edit per section, and the command prints its answer:
+`would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
+(§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and
+is reported as not checked. Control characters in the file's or the log's text are printed visibly.
+The exit code is 0 when the fold would admit the edit and 1 otherwise.
 
 `connect` prints an agent summary with its auth state and pool, or its reason for being skipped.
 The summary marks a pool whose `kind` is a default. Discovery notes follow on indented continuation

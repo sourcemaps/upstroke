@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
+  changes to its tasks' text, and appends and writes nothing. Applying an edit is not built.
 - The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text; nothing
   writes one yet.
 - Capacity is now tracked for the machine rather than for a repository; `[capacity] scope = "repo"`
