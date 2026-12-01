@@ -398,9 +398,17 @@ pub(super) fn strip_spans(slice: &str, spans: &[Range<usize>]) -> Option<String>
     Some(out)
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum ReadAs {
+    #[default]
+    Plan,
+    Edit,
+}
+
 #[derive(Default)]
 pub(super) struct AnnotationSink {
     pub(super) annotation: Option<Annotation>,
+    pub(super) read_as: ReadAs,
 }
 
 impl AnnotationSink {
@@ -429,7 +437,7 @@ impl AnnotationSink {
             ));
             return;
         }
-        self.annotation = Some(parse_annotation(body, ctx, warnings));
+        self.annotation = Some(parse_annotation(body, ctx, self.read_as, warnings));
     }
 }
 
@@ -486,7 +494,14 @@ impl Key {
     }
 }
 
-fn parse_annotation(body: &str, ctx: &str, warnings: &mut Vec<String>) -> Annotation {
+const AN_EDIT_CHANGES_ONLY: &str = "an edit changes only title, body, acceptance and path hints";
+
+fn parse_annotation(
+    body: &str,
+    ctx: &str,
+    read_as: ReadAs,
+    warnings: &mut Vec<String>,
+) -> Annotation {
     let mut values: Vec<(Key, &str)> = Vec::new();
     for token in body.split_whitespace() {
         let Some((name, value)) = token.split_once('=') else {
@@ -518,34 +533,45 @@ fn parse_annotation(body: &str, ctx: &str, warnings: &mut Vec<String>) -> Annota
             Key::Id => {
                 ann.id = non_empty(value);
                 if ann.id.is_none() {
-                    warnings.push(format!(
-                        "empty id in {ctx}; the id is derived from the title"
-                    ));
+                    let consequence = match read_as {
+                        ReadAs::Plan => "the id is derived from the title",
+                        ReadAs::Edit => "an edit derives no id from the title",
+                    };
+                    warnings.push(format!("empty id in {ctx}; {consequence}"));
                 }
             }
             Key::Kind => {
                 ann.kind = TaskKind::parse(value);
                 if ann.kind.is_none() {
-                    warnings.push(format!(
-                        "unknown kind `{value}` in {ctx}; falling back to heuristics"
-                    ));
+                    let consequence = match read_as {
+                        ReadAs::Plan => "falling back to heuristics",
+                        ReadAs::Edit => AN_EDIT_CHANGES_ONLY,
+                    };
+                    warnings.push(format!("unknown kind `{value}` in {ctx}; {consequence}"));
                 }
             }
             Key::Depends => ann.depends = Some(csv(value)),
             Key::Tier => {
                 ann.tier = Tier::parse(value);
                 if ann.tier.is_none() {
-                    warnings.push(format!(
-                        "unknown tier `{value}` in {ctx}; ignored, routing chooses the tier"
-                    ));
+                    let consequence = match read_as {
+                        ReadAs::Plan => "ignored, routing chooses the tier",
+                        ReadAs::Edit => AN_EDIT_CHANGES_ONLY,
+                    };
+                    warnings.push(format!("unknown tier `{value}` in {ctx}; {consequence}"));
                 }
             }
             Key::Min => {
                 ann.min = Tier::parse(value);
                 if ann.min.is_none() {
+                    let consequence = match read_as {
+                        ReadAs::Plan => {
+                            "ignored, so no floor binds and the task may run at any tier"
+                        }
+                        ReadAs::Edit => AN_EDIT_CHANGES_ONLY,
+                    };
                     warnings.push(format!(
-                        "unknown min tier `{value}` in {ctx}; ignored, so no floor binds and \
-                         the task may run at any tier"
+                        "unknown min tier `{value}` in {ctx}; {consequence}"
                     ));
                 }
             }

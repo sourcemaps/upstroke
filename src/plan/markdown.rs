@@ -15,6 +15,7 @@ use crate::error::UpstrokeError;
 use crate::ir::{Plan, PlanSource, content_hash};
 use crate::ir::{TaskKind, Tier};
 
+use annotation::ReadAs;
 use assemble::{assemble, collect_artifacts};
 use drafts::{Draft, checklist_drafts, section_draft};
 use hints::push_unique;
@@ -45,7 +46,7 @@ impl PlanAdapter for MarkdownPlanAdapter {
         } else {
             sections
                 .iter()
-                .map(|s| section_draft(raw, s, &mut warnings))
+                .map(|s| section_draft(raw, s, ReadAs::Plan, &mut warnings))
                 .collect()
         };
         if drafts.is_empty() {
@@ -108,7 +109,7 @@ pub fn parse_edit_file(raw: &str) -> EditFile {
             acceptance,
             hints,
             annotation,
-        } = section_draft(raw, &section, &mut warnings);
+        } = section_draft(raw, &section, ReadAs::Edit, &mut warnings);
         let mut path_hints = annotation.paths;
         for hint in &hints {
             push_unique(&mut path_hints, hint);
@@ -697,5 +698,40 @@ mod tests {
         assert!(edit.sections.is_empty(), "{:?}", edit.sections);
         assert!(edit.warnings.is_empty(), "{:?}", edit.warnings);
         assert_eq!(parse(checklist).plan.tasks.len(), 2);
+    }
+
+    #[test]
+    fn a_refused_value_is_warned_of_in_the_terms_of_the_file_read() {
+        for (raw, as_plan, as_edit) in [
+            (
+                "## Task\n<!-- upstroke: id= -->\n",
+                "empty id in section `Task`; the id is derived from the title",
+                "empty id in section `Task`; an edit derives no id from the title",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a kind=wat -->\n",
+                "unknown kind `wat` in section `Task`; falling back to heuristics",
+                "unknown kind `wat` in section `Task`; an edit changes only title, body, acceptance and path hints",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a tier=wat -->\n",
+                "unknown tier `wat` in section `Task`; ignored, routing chooses the tier",
+                "unknown tier `wat` in section `Task`; an edit changes only title, body, acceptance and path hints",
+            ),
+            (
+                "## Task\n<!-- upstroke: id=a min=wat -->\n",
+                "unknown min tier `wat` in section `Task`; ignored, so no floor binds and the task may run at any tier",
+                "unknown min tier `wat` in section `Task`; an edit changes only title, body, acceptance and path hints",
+            ),
+        ] {
+            assert_eq!(parse(raw).warnings, [as_plan], "{raw:?}");
+            assert_eq!(parse_edit_file(raw).warnings, [as_edit], "{raw:?}");
+        }
+
+        let checklist = "- [ ] Design the widget\n  <!-- upstroke: id= -->\n";
+        assert_eq!(
+            parse(checklist).warnings,
+            ["empty id in checklist item; the id is derived from the title"]
+        );
     }
 }
