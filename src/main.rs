@@ -127,6 +127,16 @@ enum Command {
         )]
         #[arg(long)]
         budget: Option<f64>,
+        #[arg(
+            help = "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched"
+        )]
+        #[arg(long, value_name = "FILE")]
+        amend: Option<PathBuf>,
+        #[arg(
+            help = "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; another basis applies the same edits again"
+        )]
+        #[arg(long, value_name = "TEXT", requires = "amend")]
+        basis: Option<String>,
     },
     #[command(about = "Show a run: what happened, what it cost, and what it is waiting for")]
     Status {
@@ -159,7 +169,7 @@ enum Command {
         decline: bool,
     },
     #[command(
-        about = "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)"
+        about = "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one"
     )]
     Amend {
         #[arg(help = "Run id, or any unambiguous prefix of one")]
@@ -393,12 +403,21 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             interaction,
             budget,
+            amend: edit_file,
+            basis,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let mut opts = engine::ResumeOptions::new(run_id, repo_root);
             opts.config_path = config;
             opts.interaction = interaction.map(Into::into);
             opts.budget_usd = budget;
+            if let Some(file) = edit_file {
+                let offer = amend::offer(&opts.repo_root, &opts.run_id, &file)?;
+                print!("{}", offer.render());
+                if !offer.apply_to(basis.unwrap_or_default(), &mut opts)? {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
             let report = engine::resume(&opts)?;
             finish(&report)
         }
@@ -468,7 +487,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
         } => {
             if !dry_run {
                 anyhow::bail!(
-                    "`upstroke amend` applies nothing yet: only --dry-run is built. Nothing was read or written"
+                    "`upstroke amend` applies nothing: it asks, with --dry-run, and upstroke resume <RUN_ID> --amend <FILE> applies an edit. Nothing was read or written"
                 );
             }
             let repo_root = std::env::current_dir().context("resolving current directory")?;
@@ -559,7 +578,7 @@ mod tests {
             ("answer", "Answer a question a run is parked on (§12)"),
             (
                 "amend",
-                "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)",
+                "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
             ),
         ];
         for flag in ["-h", "--help"] {
@@ -621,6 +640,8 @@ mod tests {
                     "Run id, or any unambiguous prefix of one",
                     "Repo config path (default: the one the run recorded)",
                     "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run",
+                    "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched",
+                    "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; another basis applies the same edits again",
                 ],
             ),
             (
@@ -1177,12 +1198,84 @@ mod tests {
             "the refusal must name the one mode that is built: {error}"
         );
         assert!(
+            error.contains("upstroke resume <RUN_ID> --amend <FILE>"),
+            "the refusal must point at the command that applies an edit: {error}"
+        );
+        assert!(
             !error.contains(run_id),
             "the refusal names the run, so the command reached it: {error}"
         );
         assert!(
             !error.contains(file),
             "the refusal names the file, so the command reached it: {error}"
+        );
+    }
+
+    #[test]
+    fn resume_takes_a_basis_only_with_an_amend_file() {
+        let sentence = "The reviewer asked for the second task to name its fixture.";
+        let both = Cli::try_parse_from([
+            "upstroke",
+            "resume",
+            "01ABCDEF",
+            "--amend",
+            "edits/fixture.md",
+            "--basis",
+            sentence,
+        ])
+        .expect("parse")
+        .command;
+        let Command::Resume { amend, basis, .. } = both else {
+            panic!("`resume --amend --basis` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edits/fixture.md")));
+        assert_eq!(basis.as_deref(), Some(sentence));
+
+        let parsed = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--basis", sentence]);
+        let Err(refused) = parsed else {
+            panic!("`resume --basis` parsed without --amend");
+        };
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let alone = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--amend", "edit.md"])
+            .expect("an edit file alone parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = alone else {
+            panic!("`resume --amend` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edit.md")));
+        assert_eq!(basis, None);
+
+        let neither = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF"])
+            .expect("a plain resume parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = neither else {
+            panic!("`resume` did not parse as resume");
+        };
+        assert_eq!(amend, None);
+        assert_eq!(basis, None);
+    }
+
+    #[test]
+    fn resume_with_an_unreadable_amend_file_fails_on_that_file() {
+        let run_id = "01RESUMENORUNHASTHISID0001";
+        let file = "/upstroke-r158-no-such-amend-file-7d4b19/edit.md";
+        let command = Cli::try_parse_from(["upstroke", "resume", run_id, "--amend", file])
+            .expect("parse")
+            .command;
+        let contained = containment::establish(&command, || Ok(())).expect("containment");
+        let error = execute(command, contained).expect_err("an unreadable edit file fails");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(file),
+            "the error must name the edit file it could not read: {error}"
+        );
+        assert!(
+            !error.contains(run_id),
+            "the error names the run, so the run was looked at before the file: {error}"
         );
     }
 
