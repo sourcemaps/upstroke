@@ -20,10 +20,12 @@ text, and appends and writes nothing. Applying an edit is not built: without `--
 command refuses before it reads anything. The file holds one `##` or `###` section per task, read
 by the plan reader's own section reader; a section's title, body, acceptance criteria and path
 hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
-is defaulted. Each section names its task with `id=`. A warning of the plan reader, a file with no
-section, a section with no `id=`, an id the run does not have, and a `kind`, `tier`, `min`,
-`depends`, `needs` or `out` written with a value other than the run's are each reported, and with
-any of them the fold is not asked. Otherwise the run's fold, at the log's committed lines, is
+is defaulted. Each section names its task with `id=`. A warning of the file's reader, a file with
+no section, a section whose `id=` is missing or empty, an id the run does not have, and a `kind`,
+`tier`, `min`, `depends`, `needs` or `out` written with a value other than the run's are each
+reported, and with any of them the fold is not asked. A differing `depends`, `needs` or `out` is
+printed as a list of quoted names, so a name that holds a comma does not read as two. Otherwise the
+run's fold, at the log's committed lines, is
 offered one `plan_amended` record holding one edit per section, and the command prints its answer:
 `would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
 (§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and

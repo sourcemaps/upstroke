@@ -27,9 +27,12 @@ file problems are only about whether the file describes an edit at all:
 
 - the reader's warnings;
 - a file with no section;
-- a section with no `id=`, or with an id this run's registry does not have;
+- a section whose `id=` is missing or empty, or whose id this run's registry does not have;
 - a section that writes `kind`, `tier`, `min`, `depends`, `needs` or `out` with a value other
   than the run's, because an edit changes only title, body, acceptance and path hints.
+
+A differing list is printed as a list of quoted names, so a name that holds a comma does not
+read as two.
 
 An attribute that is not written is not compared. The composer does not merge, reorder or
 drop sections: two sections naming one task are two ops, and the fold refuses them as
