@@ -272,7 +272,7 @@ impl RunState {
                         kind: KIND,
                         key: dispatched.key.0,
                         detail: format!(
-                            "it takes the predicted region {} and this entry's frozen path \
+                            "it takes the predicted region {} and this entry's path \
                              hints derive {}; an ordinary dispatch takes the region the fold \
                              admitted it on",
                             describe_region(paths),

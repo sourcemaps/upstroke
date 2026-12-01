@@ -72,23 +72,41 @@ historical leap second is outside the writer's supported subset.
 
 These current inputs are traps: the exporter must never consult them.
 
+## `fn amendment_offsets(bytes: &[u8], events: &[TopologyEvent]) -> Vec<usize> {`
+
+The byte offset at which each `plan_amended` line of the log begins, in log
+order: the total length of the committed lines before it. The log's events are
+its newline-terminated lines, one for one, so the walk pairs each event with
+its own line. A log with no `plan_amended` has none.
+
 ## `fn schema_4_rows(`
 
 D10 (PR12), the minimal schema-4 export: attempts only, one row per
-`attempt_started`, joined to the frozen registry for its task (so a dynamic
-repair task is exported like an original), in today's row shape. Values the
-schema-4 log does not record are left empty where the shape allows
-(`adapter_cli_version`). The selection origin is `user_override` when an
-answered binding override for the task names the attempt's agent and model,
-`pin` for a pinned rung, and `auto` otherwise. No merge verification, merge or
-other integration-ledger event becomes a row; that ledger stays in `status`
-and `report.json`. The snapshot rule is legacy's: a live run refuses, and the
-closing stability check runs whatever the projection returned.
+`attempt_started`, joined to its task's registry entry as that entry stood
+when the attempt started (so a dynamic repair task is exported like an
+original, and a `plan_amended` recorded after the start does not reach the
+row), in today's row shape. Values the schema-4 log does not record are left
+empty where the shape allows (`adapter_cli_version`). The selection origin is
+`user_override` when an answered binding override for the task names the
+attempt's agent and model, `pin` for a pinned rung, and `auto` otherwise. No
+merge verification, merge or other integration-ledger event becomes a row;
+that ledger stays in `status` and `report.json`. The snapshot rule is
+legacy's: a live run refuses, and the closing stability check runs whatever
+the projection returned.
 
 A row's `attempt_started_at` is the attempt's admission, which precedes its
 slot permit. So a row's interval can include waiting for a slot, and
 overlapping rows are not worker concurrency (design/25, "What an attempt's
 interval is not").
+
+A log that holds a `plan_amended` is observed again up to the line where an
+amendment begins, once for each amendment an attempt precedes with no other
+amendment between them, and never otherwise; one such prefix observation is
+held at a time, released before the next is made, so the export holds up to
+two observations where an unamended log needs one. Each prefix observation
+re-reads the frozen plan and checks its digest, so a frozen plan removed or
+changed while an amended run is being exported ends that export in an error;
+it never exports another plan's text.
 
 ## `fn build_row_4(`
 
