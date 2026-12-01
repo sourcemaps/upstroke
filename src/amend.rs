@@ -1433,4 +1433,126 @@ mod tests {
         };
         assert_eq!(opts.amendment, Some(amended));
     }
+
+    #[test]
+    fn an_offer_with_file_problems_lists_them_and_holds_no_request() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-problems");
+        let repo = tree.path();
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(&[PARSER, LEXER, CHECKS].concat())
+            .expect("a plan with a task of two dependencies parses");
+        assert_eq!(parsed.warnings, Vec::<String>::new());
+        let run = Schema4Run::started_with(repo, RUN, parsed.plan);
+        let file = repo.join("two.md");
+        let lexer_tier = lexer_writing("tier=mid");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [PRINTER, lexer_tier.as_str()].concat().as_bytes(),
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer answers");
+
+        let tier = differs("tier", "mid", "frontier");
+        let expected = format!(
+            "resume --amend: run {RUN}, {} committed line(s) of {}\n\
+             not an edit this run can be asked about: 2 problem(s) in {}\n  \
+             section `Print the tokens`: id=printer is not a task of this run\n  \
+             {tier}\n\
+             nothing was locked, appended or dispatched\n",
+            run.committed,
+            run.path.display(),
+            file.display()
+        );
+        assert_eq!(offered.render(), expected);
+
+        let basis = "the lexer is asked for a cheaper tier";
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to(basis.to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(false)), "{applied:?}");
+        assert_eq!(opts.run_id, RUN);
+        assert_eq!(opts.amendment, None);
+    }
+
+    #[test]
+    fn an_offer_reads_a_stopped_run_and_changes_nothing_on_disk() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-stopped");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let parked = Schema4Run::parked(repo, PARKED);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
+        let before = snapshot(repo);
+        for log in [&run.path, &parked.path] {
+            assert!(
+                matches!(before.get(log), Some(Some(bytes)) if !bytes.is_empty()),
+                "the snapshot holds no bytes of {}",
+                log.display()
+            );
+        }
+
+        let offered = offer(repo, PARKED, &file).expect("the parked run offers");
+        let render = offered.render();
+        let first = format!(
+            "resume --amend: run {PARKED}, {} committed line(s) of {}",
+            parked.committed,
+            parked.path.display()
+        );
+        assert_eq!(render.lines().next(), Some(first.as_str()), "{render}");
+        assert!(render.contains("offering 1 edit(s)"), "{render}");
+
+        let basis = "the parser gains its precedence table";
+        let mut opts = ResumeOptions::new(PARKED.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to(basis.to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+        assert_eq!(opts.run_id, PARKED);
+        let Some(amended) = &opts.amendment else {
+            panic!("an offer on a parked run sets no amendment");
+        };
+        let [AmendOp::EditSpec { key, title, .. }] = amended.ops.as_slice() else {
+            panic!("the amendment holds other than one edit: {amended:?}");
+        };
+        assert_eq!(*key, TaskKey(0), "{amended:?}");
+        assert_eq!(title.as_str(), "Shape the parser grammar");
+
+        let after = snapshot(repo);
+        let changed: Vec<&PathBuf> = before
+            .keys()
+            .chain(after.keys())
+            .filter(|path| before.get(*path) != after.get(*path))
+            .collect();
+        assert!(after == before, "an offer changed {changed:?}");
+    }
+
+    #[test]
+    fn the_same_basis_and_edits_give_one_amendment_id_and_another_basis_another() {
+        let _tree = crate::workspace_manager::fixture::scratch("amend-offer-id");
+        let edit = |body: &str| {
+            vec![AmendOp::EditSpec {
+                key: TaskKey(0),
+                title: "Shape the parser grammar".to_owned(),
+                body: body.to_owned(),
+                acceptance: vec!["the grammar names every token".to_owned()],
+                path_hints: vec!["src/parser".to_owned()],
+            }]
+        };
+        let first = edit("Write the grammar, with its precedence table.");
+        let second = edit("Write the grammar, with its associativity table.");
+        let basis = "the parser gains its precedence table";
+        let other = "the parser gains its associativity table";
+
+        let once = amendment_id(basis, &first).expect("the ops encode");
+        let again = amendment_id(basis, &first).expect("the ops encode");
+        assert_eq!(once, again);
+        let rebased = amendment_id(other, &first).expect("the ops encode");
+        assert_ne!(once, rebased);
+        let reworded = amendment_id(basis, &second).expect("the ops encode");
+        assert_ne!(once, reworded);
+
+        for id in [&once, &rebased, &reworded] {
+            let hex = id.0.strip_prefix("a-").expect("the id begins with a-");
+            assert_eq!(hex.len(), 32, "{id:?}");
+            assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id:?}");
+            assert_eq!(hex, hex.to_ascii_lowercase(), "{id:?}");
+        }
+    }
 }
