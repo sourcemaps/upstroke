@@ -1327,6 +1327,7 @@ fn invalid<T>(path: &Path, message: String) -> Result<T, UpstrokeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::topology::registry::TaskKey;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
@@ -2455,5 +2456,353 @@ mod tests {
                 }
             );
         }
+    }
+
+    const ALPHA: TaskKey = TaskKey(0);
+    const BETA: TaskKey = TaskKey(1);
+    const SCHEMA_4_POOL: &str = "claude-max";
+
+    fn schema_4_plan() -> Plan {
+        use crate::ir::{Artifact, ArtifactId, PlanSource, TaskId};
+        let spec = |id: &str| Task {
+            id: TaskId::from(id),
+            kind: TaskKind::Refactor,
+            title: format!("{id} title"),
+            body: format!("{id} body"),
+            depends_on: Vec::new(),
+            acceptance: vec![format!("{id} passes")],
+            path_hints: vec![format!("src/{id}/")],
+            suggested_tier: None,
+            min_tier: None,
+            artifacts_in: Vec::new(),
+            artifacts_out: vec![ArtifactId::from(format!("{id}-out").as_str())],
+        };
+        Plan {
+            source: PlanSource {
+                adapter: "markdown".to_owned(),
+                hash: "export-plan-hash".to_owned(),
+            },
+            tasks: vec![spec("alpha"), spec("beta")],
+            artifacts: vec![Artifact {
+                id: ArtifactId::from("alpha-out"),
+                produced_by: Some(TaskId::from("alpha")),
+            }],
+        }
+    }
+
+    fn schema_4_run_started(
+        run_id: &str,
+        plan: &Plan,
+        normalized_plan_digest: &str,
+    ) -> crate::topology::events::RunStarted4 {
+        use crate::events::{BindingSummary, ChainSummary, GateSummary};
+        use crate::gates::ShellKind;
+        use crate::ir::ResolvedEffortPolicy;
+        use crate::review::{PassBinding, ReviewPlan};
+        use crate::topology::events::{
+            CommitSha, GitRef, IncarnationId, RunStarted4, RunnerContract, RunnerKind,
+            RunnerPolicy, TopologyLimits,
+        };
+        use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
+
+        let chain = |id: &str| ChainSummary {
+            task: id.to_owned(),
+            tiers: vec![Tier::Mid, Tier::Frontier],
+            attempts_per: 2,
+            bindings: Some(vec![
+                BindingSummary {
+                    tier: Tier::Mid,
+                    agent: crate::agent::claude::ADAPTER_ID.to_owned(),
+                    model: format!("{id}-mid-model"),
+                    pinned: false,
+                },
+                BindingSummary {
+                    tier: Tier::Frontier,
+                    agent: crate::agent::claude::ADAPTER_ID.to_owned(),
+                    model: format!("{id}-frontier-model"),
+                    pinned: true,
+                },
+            ]),
+        };
+        let unauthenticated = RunStarted4 {
+            schema: crate::topology::schema::TOPOLOGY_SCHEMA,
+            upstroke_version: "0.2.0-export".to_owned(),
+            run_id: run_id.to_owned(),
+            incarnation: IncarnationId("01EXPORTINCARNATION0000000".to_owned()),
+            runner: RunnerPolicy {
+                kind: RunnerKind::Host,
+                policy: RunnerContract::HostV1,
+                image: None,
+                credential_volumes: None,
+                mounts: Vec::new(),
+            },
+            probed_agents: vec![
+                crate::agent::claude::ADAPTER_ID.to_owned(),
+                "copilot".to_owned(),
+            ],
+            shell: ShellKind::Bash,
+            branch: format!("upstroke/run-{run_id}"),
+            integration_ref: GitRef(format!("refs/heads/upstroke/run-{run_id}")),
+            base_sha: CommitSha("a".repeat(40)),
+            execution_root: "/var/lib/upstroke/execution".to_owned(),
+            private_dir: format!("/var/lib/upstroke/runs/{run_id}"),
+            plan_path: "docs/plan.md".to_owned(),
+            config_path: Some("upstroke.toml".to_owned()),
+            plan_hash: plan.source.hash.clone(),
+            normalized_plan_digest: normalized_plan_digest.to_owned(),
+            registry_digest: String::new(),
+            path_policy: PathPolicy {
+                version: PathPolicyVersion::V2,
+                case_fold: true,
+                grammar: PathGrammar::Globset,
+            },
+            limits: TopologyLimits {
+                max_parallel: 1,
+                max_defers: 2,
+                max_merge_repairs: 3,
+            },
+            gates: vec!["fmt".to_owned()],
+            gates_from_config: true,
+            gate_cmds: vec![GateSummary {
+                name: "fmt".to_owned(),
+                cmd: "cargo fmt --check".to_owned(),
+                timeout: std::time::Duration::from_secs(60),
+                shell: ShellKind::Bash,
+            }],
+            interaction_mode: "never".to_owned(),
+            chains: plan.tasks.iter().map(|t| chain(t.id.as_str())).collect(),
+            effort_policy: ResolvedEffortPolicy {
+                small: Effort::Low,
+                mid: Effort::High,
+                frontier: Effort::Max,
+                review: Effort::Medium,
+            },
+            reviews: ReviewPlan {
+                enabled: Some(true),
+                alternative_available: Some(true),
+                pass_timeout_secs: Some(900),
+                primary: Some(PassBinding::new(crate::agent::claude::ADAPTER_ID, "opus")),
+                alternative: Some(PassBinding::new("copilot", "gpt")),
+                second_opinion: vec![None; plan.tasks.len()],
+            },
+        };
+        let registry_digest = crate::topology::registry::TaskRegistry::originals_with_agents(
+            plan,
+            &unauthenticated.registry_record(),
+            &unauthenticated.probed_agents,
+        )
+        .expect("the fixture record derives a registry")
+        .digest();
+        RunStarted4 {
+            registry_digest,
+            ..unauthenticated
+        }
+    }
+
+    fn stamped(ts: &str, body: TopologyEventBody) -> TopologyEvent {
+        TopologyEvent {
+            ts: ts.to_owned(),
+            body,
+        }
+    }
+
+    struct Schema4Export {
+        root: PathBuf,
+        log: crate::events::EventLog,
+        fold: crate::topology::fold::TopologyFold,
+        _tree: crate::rundir::scratch_tree::ScratchTree,
+    }
+
+    impl Schema4Export {
+        #[track_caller]
+        fn started(ts: &str) -> Self {
+            let parent = std::env::temp_dir();
+            let tag = "export-schema-4";
+            let tree = match crate::rundir::scratch_tree::acquire(&parent, tag) {
+                Ok(tree) => tree,
+                Err(refusal) => panic!(
+                    "a scratch tree for `{tag}` under {}: {refusal:?}",
+                    parent.display()
+                ),
+            };
+            let root = tree.path().to_path_buf();
+            let plan = schema_4_plan();
+            let mut plan_bytes = serde_json::to_vec_pretty(&plan).expect("the plan serializes");
+            plan_bytes.push(b'\n');
+            let normalized_plan_digest = crate::events::normalized_plan_digest(&plan_bytes);
+            let public = rundir::public_dir(&root, RUN_ID);
+            let hooks = &mut crate::rundir::NoHooks;
+            crate::rundir::create_public_dir(&public, hooks).expect("the run's public directory");
+            crate::rundir::write_plan(&public, &plan_bytes, hooks).expect("the frozen plan");
+            let path = public.join(crate::rundir::EVENT_LOG);
+            let log = crate::events::EventLog::open(
+                crate::topology::effects::EventSite::OpenLog,
+                &path,
+                &mut Vec::new(),
+            )
+            .expect("open the run's log");
+            let started = schema_4_run_started(RUN_ID, &plan, &normalized_plan_digest);
+            let mut run = Self {
+                root,
+                log,
+                fold: crate::topology::fold::TopologyFold::new(
+                    crate::topology::fold::FrozenInputs {
+                        plan,
+                        normalized_plan_digest,
+                    },
+                ),
+                _tree: tree,
+            };
+            let body = TopologyEventBody::RunStarted {
+                data: Box::new(started),
+            };
+            run.push(stamped(ts, body));
+            run
+        }
+
+        #[track_caller]
+        fn push(&mut self, event: TopologyEvent) {
+            let (line, checked) = crate::events::log::TopologyLine::round_trip(&event)
+                .expect("the event survives its own wire format");
+            let delta = self.fold.plan_transition(&checked).unwrap_or_else(|error| {
+                panic!(
+                    "the fold refuses this fixture's `{}`: {error}",
+                    checked.body.kind()
+                )
+            });
+            self.log
+                .append_topology(line.site(), &line)
+                .expect("append the committed line");
+            self.fold.apply_delta(delta);
+        }
+
+        fn binding(&self, key: TaskKey, rung: u32) -> crate::topology::events::RungBinding {
+            self.fold
+                .frozen_rung_binding(key, rung)
+                .expect("the task's ladder has this rung")
+        }
+
+        #[track_caller]
+        fn dispatch(&mut self, ts: &str, key: TaskKey, generation: u32) {
+            use crate::topology::events::{CommitSha, GenerationId, LeaseGrant, TaskDispatched};
+            let paths = self
+                .fold
+                .predicted_region(key)
+                .expect("the run has started and registers this task");
+            let body = TopologyEventBody::TaskDispatched {
+                data: TaskDispatched {
+                    key,
+                    generation: GenerationId(generation),
+                    base_sha: CommitSha("a".repeat(40)),
+                    worktree_path: format!("/var/lib/upstroke/tasks/k{}-g{generation}", key.0),
+                    lease: LeaseGrant::Predicted { paths },
+                    source_candidate: None,
+                },
+            };
+            self.push(stamped(ts, body));
+        }
+
+        #[track_caller]
+        fn start_attempt(&mut self, ts: &str, key: TaskKey, generation: u32, rung: u32) {
+            use crate::topology::events::{AttemptNumber, GenerationId};
+            let body = TopologyEventBody::AttemptStarted {
+                data: AttemptStarted4 {
+                    key,
+                    generation: GenerationId(generation),
+                    attempt: AttemptNumber(1),
+                    rung,
+                    binding: self.binding(key, rung),
+                    pool: Some(SCHEMA_4_POOL.to_owned()),
+                    resume_session: None,
+                    materialization_observed: None,
+                },
+            };
+            self.push(stamped(ts, body));
+        }
+
+        #[track_caller]
+        fn fail_closed(
+            &mut self,
+            ts: &str,
+            key: TaskKey,
+            generation: u32,
+            rung: u32,
+            transition: crate::topology::events::SettlementTransition,
+        ) {
+            use crate::topology::events::{
+                AttemptFinished4, AttemptNumber, AttemptSettlement, GenerationId, LeaseDisposition,
+            };
+            let binding = self.binding(key, rung);
+            let record = AttemptRecord {
+                attempt: 1,
+                tier: tier(binding.tier).to_owned(),
+                model: binding.model,
+                pool: Some(SCHEMA_4_POOL.to_owned()),
+                resumed: false,
+                duration: std::time::Duration::from_millis(61_000),
+                cost_usd: Some(0.75),
+                reviews: Vec::new(),
+                session_id: None,
+                usage: None,
+                failure: Some(crate::events::FailureRecord {
+                    kind: FailureKind::GateFailed,
+                    origin: FailureOrigin::Worker,
+                    reason: "the fmt gate failed".to_owned(),
+                    detail: None,
+                }),
+            };
+            let body = TopologyEventBody::AttemptFinished {
+                data: Box::new(AttemptFinished4 {
+                    key,
+                    generation: GenerationId(generation),
+                    attempt: AttemptNumber(1),
+                    record: Box::new(record),
+                    settlement: AttemptSettlement::Closed {
+                        transition,
+                        lease: LeaseDisposition::PredictedReleased,
+                    },
+                }),
+            };
+            self.push(stamped(ts, body));
+        }
+
+        fn exported(&self) -> (String, String, Vec<String>) {
+            let loaded = load(&self.root, RUN_ID).expect("the schema-4 run exports");
+            let text = |format: Format| {
+                let mut out = Vec::new();
+                write(&loaded.rows, format, &mut out).expect("the rows are written");
+                String::from_utf8(out).expect("the export is UTF-8")
+            };
+            let jsonl = text(Format::Jsonl);
+            let csv = text(Format::Csv);
+            (jsonl, csv, loaded.warnings)
+        }
+    }
+
+    fn run_l() -> Schema4Export {
+        use crate::topology::events::SettlementTransition::Retry;
+        let mut run = Schema4Export::started("2026-11-02T09:00:00Z");
+        run.dispatch("2026-11-02T09:01:00Z", ALPHA, 0);
+        run.start_attempt("2026-11-02T09:01:05Z", ALPHA, 0, 0);
+        run.fail_closed("2026-11-02T09:13:00Z", ALPHA, 0, 0, Retry);
+        run.dispatch("2026-11-02T09:13:05Z", BETA, 0);
+        run.start_attempt("2026-11-02T09:13:10Z", BETA, 0, 0);
+        run.fail_closed("2026-11-02T09:24:00Z", BETA, 0, 0, Retry);
+        run.dispatch("2026-11-02T09:24:05Z", ALPHA, 1);
+        run.start_attempt("2026-11-02T09:24:10Z", ALPHA, 1, 0);
+        run
+    }
+
+    const UNAMENDED_JSONL: &str = "{\"schema_version\":2,\"run_id\":\"01EXPORTTEST00000000000000\",\"upstroke_version\":\"0.2.0-export\",\"run_started_at\":\"2026-11-02T09:00:00Z\",\"attempt_started_at\":\"2026-11-02T09:01:05Z\",\"attempt_finished_at\":\"2026-11-02T09:13:00Z\",\"task_id\":\"alpha\",\"task_title\":\"alpha title\",\"attempt\":1,\"rung\":0,\"task_features\":{\"kind\":\"refactor\",\"suggested_tier\":null,\"minimum_tier\":null,\"dependency_count\":0,\"acceptance_count\":1,\"path_hints\":[\"src/alpha/\"],\"artifact_input_count\":0,\"artifact_output_count\":1},\"chain\":{\"tiers\":[\"mid\",\"frontier\"],\"attempts_per\":2},\"selected_tier\":\"mid\",\"selection_origin\":\"auto\",\"adapter_id\":\"claude-code\",\"adapter_cli_version\":null,\"model\":\"alpha-mid-model\",\"effort\":\"high\",\"pool\":\"claude-max\",\"session_resumed\":false,\"duration_ms\":61000,\"cost_usd\":0.75,\"usage\":null,\"outcome\":\"failed\",\"failure_kind\":\"gate_failed\",\"failure_origin\":\"worker\",\"failure_category\":\"capability\",\"work_evidence\":\"gate\",\"failure_reason\":\"the fmt gate failed\",\"reviews\":[]}\n{\"schema_version\":2,\"run_id\":\"01EXPORTTEST00000000000000\",\"upstroke_version\":\"0.2.0-export\",\"run_started_at\":\"2026-11-02T09:00:00Z\",\"attempt_started_at\":\"2026-11-02T09:13:10Z\",\"attempt_finished_at\":\"2026-11-02T09:24:00Z\",\"task_id\":\"beta\",\"task_title\":\"beta title\",\"attempt\":1,\"rung\":0,\"task_features\":{\"kind\":\"refactor\",\"suggested_tier\":null,\"minimum_tier\":null,\"dependency_count\":0,\"acceptance_count\":1,\"path_hints\":[\"src/beta/\"],\"artifact_input_count\":0,\"artifact_output_count\":1},\"chain\":{\"tiers\":[\"mid\",\"frontier\"],\"attempts_per\":2},\"selected_tier\":\"mid\",\"selection_origin\":\"auto\",\"adapter_id\":\"claude-code\",\"adapter_cli_version\":null,\"model\":\"beta-mid-model\",\"effort\":\"high\",\"pool\":\"claude-max\",\"session_resumed\":false,\"duration_ms\":61000,\"cost_usd\":0.75,\"usage\":null,\"outcome\":\"failed\",\"failure_kind\":\"gate_failed\",\"failure_origin\":\"worker\",\"failure_category\":\"capability\",\"work_evidence\":\"gate\",\"failure_reason\":\"the fmt gate failed\",\"reviews\":[]}\n{\"schema_version\":2,\"run_id\":\"01EXPORTTEST00000000000000\",\"upstroke_version\":\"0.2.0-export\",\"run_started_at\":\"2026-11-02T09:00:00Z\",\"attempt_started_at\":\"2026-11-02T09:24:10Z\",\"attempt_finished_at\":null,\"task_id\":\"alpha\",\"task_title\":\"alpha title\",\"attempt\":1,\"rung\":0,\"task_features\":{\"kind\":\"refactor\",\"suggested_tier\":null,\"minimum_tier\":null,\"dependency_count\":0,\"acceptance_count\":1,\"path_hints\":[\"src/alpha/\"],\"artifact_input_count\":0,\"artifact_output_count\":1},\"chain\":{\"tiers\":[\"mid\",\"frontier\"],\"attempts_per\":2},\"selected_tier\":\"mid\",\"selection_origin\":\"auto\",\"adapter_id\":\"claude-code\",\"adapter_cli_version\":null,\"model\":\"alpha-mid-model\",\"effort\":\"high\",\"pool\":\"claude-max\",\"session_resumed\":false,\"duration_ms\":null,\"cost_usd\":null,\"usage\":null,\"outcome\":\"interrupted\",\"failure_kind\":\"interrupted\",\"failure_origin\":\"worker\",\"failure_category\":\"infrastructure\",\"work_evidence\":\"none\",\"failure_reason\":null,\"reviews\":[]}\n";
+    const UNAMENDED_CSV: &str = "schema_version,run_id,upstroke_version,run_started_at,attempt_started_at,attempt_finished_at,task_id,task_title,attempt,rung,task_kind,suggested_tier,minimum_tier,dependency_count,acceptance_count,path_hints_json,artifact_input_count,artifact_output_count,chain_tiers_json,attempts_per,selected_tier,selection_origin,adapter_id,adapter_cli_version,model,effort,pool,session_resumed,duration_ms,cost_usd,usage_input_tokens,usage_output_tokens,usage_cache_creation_input_tokens,usage_cache_read_input_tokens,usage_num_turns,usage_reasoning_output_tokens,outcome,failure_kind,failure_origin,failure_category,work_evidence,failure_reason,reviews_json\r\n2,01EXPORTTEST00000000000000,0.2.0-export,2026-11-02T09:00:00Z,2026-11-02T09:01:05Z,2026-11-02T09:13:00Z,alpha,alpha title,1,0,refactor,,,0,1,\"[\"\"src/alpha/\"\"]\",0,1,\"[\"\"mid\"\",\"\"frontier\"\"]\",2,mid,auto,claude-code,,alpha-mid-model,high,claude-max,false,61000,0.75,,,,,,,failed,gate_failed,worker,capability,gate,the fmt gate failed,[]\r\n2,01EXPORTTEST00000000000000,0.2.0-export,2026-11-02T09:00:00Z,2026-11-02T09:13:10Z,2026-11-02T09:24:00Z,beta,beta title,1,0,refactor,,,0,1,\"[\"\"src/beta/\"\"]\",0,1,\"[\"\"mid\"\",\"\"frontier\"\"]\",2,mid,auto,claude-code,,beta-mid-model,high,claude-max,false,61000,0.75,,,,,,,failed,gate_failed,worker,capability,gate,the fmt gate failed,[]\r\n2,01EXPORTTEST00000000000000,0.2.0-export,2026-11-02T09:00:00Z,2026-11-02T09:24:10Z,,alpha,alpha title,1,0,refactor,,,0,1,\"[\"\"src/alpha/\"\"]\",0,1,\"[\"\"mid\"\",\"\"frontier\"\"]\",2,mid,auto,claude-code,,alpha-mid-model,high,claude-max,false,,,,,,,,,interrupted,interrupted,worker,infrastructure,none,,[]\r\n";
+
+    #[test]
+    fn a_schema_4_run_with_no_amendment_exports_these_bytes() {
+        let (jsonl, csv, warnings) = run_l().exported();
+        assert_eq!(
+            (jsonl.as_str(), csv.as_str()),
+            (UNAMENDED_JSONL, UNAMENDED_CSV)
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
