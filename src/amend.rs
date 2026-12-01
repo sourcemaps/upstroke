@@ -1073,4 +1073,38 @@ mod tests {
             assert!(!dry.admitted(), "{name}");
         }
     }
+
+    #[test]
+    fn a_refused_value_is_reported_with_no_plan_default() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-refused-values");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let text = "## Fix the parser\n\
+                    <!-- upstroke: id= kind=mistyped tier=mistyped min=mistyped -->\n";
+        let dry = dry_run_of(repo, "mistyped.md", &[text]);
+        let render = dry.render();
+        let problems = [
+            "empty id in section `Fix the parser`; an edit derives no id from the title",
+            "unknown kind `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "unknown tier `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "unknown min tier `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "section `Fix the parser` names no task: its id= is missing or empty",
+        ];
+        let file = repo.join("mistyped.md");
+        assert_eq!(render, not_an_edit(&run, &file, &problems));
+        assert!(!dry.admitted());
+        let plan_clauses = [
+            "the id is derived from the title",
+            "falling back to heuristics",
+            "ignored, routing chooses the tier",
+            "ignored, so no floor binds and the task may run at any tier",
+        ];
+        for clause in plan_clauses {
+            assert!(!render.contains(clause), "{clause}: {render}");
+        }
+    }
 }
