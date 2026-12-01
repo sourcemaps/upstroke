@@ -198,3 +198,13 @@ For SemVer: a crate-private field ends struct-literal construction of
 `ResumeOptions` outside the crate, and a pattern there that names
 every field no longer compiles until it ends in `..`; `new` stays its
 constructor.
+
+## `pub struct ResumeOptions` › `pub(crate) composed_from: Option<crate::topology::events::RunStarted4>,`
+
+The `run_started` record of the log the amendment was composed from.
+`Offer::apply_to` sets it with the record; `None`, which `new` sets,
+says nothing of where a record came from. `TopologyRun::offer_amendment`
+refuses a record whose `composed_from` is not the `run_started` of the
+log the resume holds: `run_id` and `repo_root` are public and can change
+after `apply_to`, and a record's edits name tasks by their keys in one
+log.

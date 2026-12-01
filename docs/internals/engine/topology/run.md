@@ -1467,7 +1467,17 @@ step (`entry`'s `drive`). It holds the run lock's cleanup scope for the call,
 as `step` does, and appends the record unchanged through [`Self::emit`], the
 run's one append funnel, whose [`emit`] asks the fold first.
 
-So a refusal is the fold's own text and appends nothing. There is no probe of
+A record handed with the `run_started` record of the log it was composed from
+is offered only when that is the record this run's fold replayed. An
+amendment's edits name tasks by their keys, and the fold holds a log's
+registry to the digest its `run_started` records, so one start record means
+one registry. Otherwise the call refuses before the append, and the resume
+ends with `run_resumed` standing, nothing appended for the amendment and
+nothing dispatched. A record handed with none is offered as it is: only code
+inside the crate can hand one so.
+
+So a refusal is this one or the fold's own text and appends nothing. There is
+no probe of
 its own and no admission rule of its own: what the fold admits is appended,
 and what it refuses ends the resume. The append ends in `?`, as every driver
 append does, which keeps the append census whole
