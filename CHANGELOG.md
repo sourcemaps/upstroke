@@ -7,6 +7,10 @@
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing. Applying an edit is not built.
+- `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
+  run-end report gives, `upstroke resume <id> --budget <usd>`, and reads an edit file piped to it to
+  its end, as `validate` reads a plan (`PR458-BUDGET-RESUME-OMITS-CEILING`,
+  `PR458-PIPE-EDIT-READ-AS-EMPTY`).
 - The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text; nothing
   writes one yet.
 - Capacity is now tracked for the machine rather than for a repository; `[capacity] scope = "repo"`
