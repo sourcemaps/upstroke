@@ -1460,6 +1460,19 @@ spend so far: $0.0100. This is what the run has already cost…" and no floor
 warning (the reviewer's focused guard), while the report of the same log said
 its total was a floor.
 
+## `impl TopologyRun` › `pub(super) fn offer_amendment(`
+
+The `plan_amended` record a resume was handed, offered before the run's first
+step (`entry`'s `drive`). It holds the run lock's cleanup scope for the call,
+as `step` does, and appends the record unchanged through [`Self::emit`], the
+run's one append funnel, whose [`emit`] asks the fold first.
+
+So a refusal is the fold's own text and appends nothing. There is no probe of
+its own and no admission rule of its own: what the fold admits is appended,
+and what it refuses ends the resume. The append ends in `?`, as every driver
+append does, which keeps the append census whole
+(`tests::every_driver_append_propagates_its_error`).
+
 ## `impl TopologyRun` › `pub(super) fn exceed_budget(`
 
 `loop`: "a breach appends `budget_exceeded` before any effect".

@@ -772,8 +772,8 @@ owner's rulings on G6's diff proof name by path and merge.
 
 Added under §13's same-change rule; not part of the verbatim record above. It records the shape of
 the record that amends a running plan's task text (`design/05`, the plan-changes paragraph) and
-which of those records the fold refuses. Nothing writes one yet: no command, no coordinator and no
-mailbox appends it.
+which of those records the fold refuses. A resume appends one when its caller hands it one; no
+command and no public call hands it one yet, and there is no mailbox.
 
 `plan_amended` is the 26th kind of the schema-4 vocabulary, appended last so that no existing
 position moved. It is a transaction with no task key, because one record may name many tasks, and
@@ -798,6 +798,27 @@ Every field of the record is required, and the payload, its author and each
 op deny unknown fields. An older binary refuses a log holding the record. One that reads schema 4
 accepts the header, which still says 4, and refuses the log at the record's line, as a rewritten
 log, with serde's "unknown variant" as the detail.
+
+Under the locks, a resume handed a record verifies and recovers as any resume does, ending with
+`run_resumed`, then offers the record its caller handed it, unchanged, through the run's one append
+funnel, before its first step ingests an answer or dispatches anything, under either driver. The
+funnel asks the fold first, and a refusal ends the resume with the fold's own text: nothing is
+appended for the record and nothing is dispatched, `run_resumed` stands with no `run_finished`, as
+after any interrupted incarnation, and the run is resumable as it stands. A log that is not
+schema 4, or whose header cannot be probed, refuses a resume handed a record before any lock;
+a run another process holds is refused as any resume of it is, at the worktree lock unless a check
+before the locks refuses first; a run that finished complete or halted is refused by recovery, as
+any resume of it is, and one that finished parked or at its budget resumes and its fold judges the
+record. A crash before the append leaves the run holding no amendment, though recovery's own
+records stand; a torn append is discarded as any torn tail is, and the amendment is absent; after
+the append, every replay applies the record. An append that writes its line and then reports an
+error ends the resume with nothing dispatched, and its error says what the log's proven prefix
+holds: the line present, and every replay applies the record; absent, and none does; or
+undetermined, when the prefix could not be proven, and then neither is asserted and the next resume
+proves one before it acts. A run whose halt was recorded before a crash can take the record and
+then closes halted with nothing dispatched. A repeat is refused: a record whose id is in the log is
+refused as already applied, and the amendment stands, so the run is resumed without one; a record
+under another id whose edits change nothing is refused as unchanged, and nothing of it is applied.
 
 #### A verification in a checkout a prune emptied
 

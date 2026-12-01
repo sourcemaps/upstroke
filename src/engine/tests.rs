@@ -29335,6 +29335,491 @@ fn a_schema_4_answer_in_words_reaches_the_next_worker_and_its_reviewer() {
     }
 }
 
+#[test]
+fn a_resume_handed_an_amendment_appends_it_before_anything_else_and_the_next_worker_reads_the_new_text()
+ {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+
+    let marker = "AMENDED_KESTREL_FORMAT_418";
+    for shared in [true, false] {
+        let (_tree, repo) = temp_engine_repo(&format!("topology-amend-first-{shared}"));
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("one question: {parked:#?}");
+        };
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+
+        let observed = crate::engine::topology::observe::observe(&repo, &parked.run_id)
+            .expect("the parked run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let entry = registry.get(key).expect("t1's entry");
+        let record = PlanAmended {
+            amendment: AmendmentId("a-0123456789abcdef0123456789abcdef".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis: "The widget's task now names the format it is built in.".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key,
+                title: entry.spec.title.clone(),
+                body: format!("Make the widget in the {marker} format."),
+                acceptance: entry.spec.acceptance.clone(),
+                path_hints: entry.spec.path_hints.clone(),
+            }],
+        };
+        let before = stub.built().len();
+
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        resume.amendment = Some(record.clone());
+        let report = resume_with(&resume, source).expect("the resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+
+        let events = log_events(&repo, &parked.run_id);
+        let resumed_at = events
+            .iter()
+            .rposition(|event| event["event"] == "run_resumed")
+            .expect("the resume's record");
+        let amended = events.get(resumed_at + 1).expect("a record after it");
+        assert_eq!(
+            amended["event"], "plan_amended",
+            "shared {shared}: the record after the last `run_resumed` is the amendment: {amended}"
+        );
+        let handed = serde_json::to_value(&record).expect("the record");
+        assert_eq!(
+            amended["data"], handed,
+            "shared {shared}: the log holds the record handed in"
+        );
+        let amendments = events
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count();
+        assert_eq!(amendments, 1, "shared {shared}: one amendment");
+
+        let resumed = stub.built().split_off(before);
+        let worker = resumed
+            .iter()
+            .find(|built| !built.reviewer)
+            .expect("a resumed worker");
+        assert!(
+            worker.prompt.contains(marker),
+            "shared {shared}: the worker reads the amended body:\n{}",
+            worker.prompt
+        );
+        if let Err(error) = crate::status::load(&repo, Some(parked.run_id.as_str())) {
+            panic!("shared {shared}: status reads the amended log: {error}");
+        }
+    }
+}
+
+#[test]
+fn a_refused_amendment_ends_the_resume_with_nothing_dispatched_and_the_run_resumes_without_it() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::fold::AmendmentRefusal;
+    use crate::topology::registry::TaskKey;
+
+    for shared in [true, false] {
+        let (_tree, repo) = temp_engine_repo(&format!("topology-amend-refused-{shared}"));
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            parked.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {parked:#?}"
+        );
+        let before = stub.built().len();
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("shared {shared}: one question: {parked:#?}");
+        };
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+
+        let observed = crate::engine::topology::observe::observe(&repo, &parked.run_id)
+            .expect("the parked run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let entry = registry.get(key).expect("t1's entry");
+        let restated = AmendOp::EditSpec {
+            key,
+            title: entry.spec.title.clone(),
+            body: entry.spec.body.clone(),
+            acceptance: entry.spec.acceptance.clone(),
+            path_hints: entry.spec.path_hints.clone(),
+        };
+        let unregistered = AmendOp::EditSpec {
+            key: TaskKey(999),
+            title: entry.spec.title.clone(),
+            body: entry.spec.body.clone(),
+            acceptance: entry.spec.acceptance.clone(),
+            path_hints: entry.spec.path_hints.clone(),
+        };
+        for (id, op, reason) in [
+            (
+                "a-11111111111111111111111111111111",
+                restated,
+                AmendmentRefusal::Unchanged { key: key.0 },
+            ),
+            (
+                "a-22222222222222222222222222222222",
+                unregistered,
+                AmendmentRefusal::UnregisteredKey { key: 999 },
+            ),
+        ] {
+            until_released(&repo, &parked.run_id);
+            let mut resume = resume_options(&repo, &parked.run_id);
+            resume.private_root = None;
+            resume.amendment = Some(PlanAmended {
+                amendment: AmendmentId(id.to_owned()),
+                author: AmendmentAuthor::Human {
+                    via: "resume --amend".to_owned(),
+                },
+                basis: "The widget's task is offered as the fold should refuse it.".to_owned(),
+                ops: vec![op],
+            });
+            let refused = match resume_with(&resume, source) {
+                Ok(report) => panic!("shared {shared}: `{id}` is refused: {report:#?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                refused.contains(&reason.to_string()),
+                "shared {shared}: `{id}` is refused for `{reason}`: {refused}"
+            );
+            let events = log_events(&repo, &parked.run_id);
+            let last = events.last().expect("the log's last record");
+            assert_eq!(
+                last["event"], "run_resumed",
+                "shared {shared}: `{id}` leaves `run_resumed` the log's last record: {last}"
+            );
+            let amendments = events
+                .iter()
+                .filter(|event| event["event"] == "plan_amended")
+                .count();
+            assert_eq!(
+                amendments, 0,
+                "shared {shared}: `{id}` appended no `plan_amended`"
+            );
+            assert_eq!(
+                stub.built().len(),
+                before,
+                "shared {shared}: `{id}` dispatched nothing"
+            );
+        }
+
+        until_released(&repo, &parked.run_id);
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        let report = resume_with(&resume, source).expect("the resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+        let amendments = log_events(&repo, &parked.run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count();
+        assert_eq!(
+            amendments, 0,
+            "shared {shared}: the completed run holds no `plan_amended`"
+        );
+    }
+}
+
+#[test]
+fn an_applied_amendment_is_replayed_and_the_same_edit_offered_again_is_refused_as_unchanged() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::fold::AmendmentRefusal;
+
+    let marker = "AMENDED_OSPREY_FORMAT_527";
+    for shared in [true, false] {
+        let (_tree, repo) = temp_engine_repo(&format!("topology-amend-replayed-{shared}"));
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            parked.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {parked:#?}"
+        );
+        let before = stub.built().len();
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("shared {shared}: one question: {parked:#?}");
+        };
+
+        let observed = crate::engine::topology::observe::observe(&repo, &parked.run_id)
+            .expect("the parked run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let entry = registry.get(key).expect("t1's entry");
+        let record = PlanAmended {
+            amendment: AmendmentId("a-33333333333333333333333333333333".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis: "The widget's task now names the format it is built in.".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key,
+                title: entry.spec.title.clone(),
+                body: format!("Make the widget in the {marker} format."),
+                acceptance: entry.spec.acceptance.clone(),
+                path_hints: entry.spec.path_hints.clone(),
+            }],
+        };
+        let renamed = PlanAmended {
+            amendment: AmendmentId("a-44444444444444444444444444444444".to_owned()),
+            ..record.clone()
+        };
+
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        resume.amendment = Some(record.clone());
+        let again = resume_with(&resume, source).expect("the amended resume parks again");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        let events = log_events(&repo, &parked.run_id);
+        let resumed_at = events
+            .iter()
+            .rposition(|event| event["event"] == "run_resumed")
+            .expect("the resume's record");
+        let amended = events.get(resumed_at + 1).expect("a record after it");
+        assert_eq!(
+            amended["event"], "plan_amended",
+            "shared {shared}: the record after the last `run_resumed` is the amendment: {amended}"
+        );
+        let handed = serde_json::to_value(&record).expect("the record");
+        assert_eq!(
+            amended["data"], handed,
+            "shared {shared}: the log holds the record handed in, under its own id"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the amended resume built nothing"
+        );
+
+        for (offered, reason) in [
+            (record, AmendmentRefusal::AlreadyApplied),
+            (renamed, AmendmentRefusal::Unchanged { key: key.0 }),
+        ] {
+            let id = offered.amendment.0.clone();
+            until_released(&repo, &parked.run_id);
+            resume.amendment = Some(offered);
+            let refused = match resume_with(&resume, source) {
+                Ok(report) => panic!("shared {shared}: `{id}` is refused: {report:#?}"),
+                Err(error) => error.to_string(),
+            };
+            assert!(
+                refused.contains(&reason.to_string()),
+                "shared {shared}: `{id}` is refused for `{reason}`: {refused}"
+            );
+        }
+        let amendments = log_events(&repo, &parked.run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count();
+        assert_eq!(amendments, 1, "shared {shared}: one amendment");
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the refused resumes built nothing"
+        );
+
+        until_released(&repo, &parked.run_id);
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+        resume.amendment = None;
+        let report = resume_with(&resume, source).expect("the resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+        let resumed = stub.built().split_off(before);
+        let worker = resumed
+            .iter()
+            .find(|built| !built.reviewer)
+            .expect("a resumed worker");
+        assert!(
+            worker.prompt.contains(marker),
+            "shared {shared}: the worker reads the body the log replays:\n{}",
+            worker.prompt
+        );
+    }
+}
+
+#[test]
+fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::registry::TaskKey;
+
+    let files_under = |root: &Path| {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).expect("a directory under the run") {
+                let path = entry.expect("an entry under the run").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let bytes = fs::read(&path).expect("a file under the run");
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("a path under the run's directory")
+                        .to_path_buf();
+                    files.insert(relative, bytes);
+                }
+            }
+        }
+        files
+    };
+    let refused_as_not_schema_4 = |said: &str| {
+        said.contains("an amendment is a record of a schema-4 run's log")
+            && said.contains("Nothing was locked, appended or dispatched")
+    };
+    let record = PlanAmended {
+        amendment: AmendmentId("a-fedcba9876543210fedcba9876543210".to_owned()),
+        author: AmendmentAuthor::Human {
+            via: "resume --amend".to_owned(),
+        },
+        basis: "The run's first task is offered a new body.".to_owned(),
+        ops: vec![AmendOp::EditSpec {
+            key: TaskKey(0),
+            title: "Doomed".to_owned(),
+            body: "Make the widget in one named format.".to_owned(),
+            acceptance: vec!["The widget builds.".to_owned()],
+            path_hints: vec!["src/widget.rs".to_owned()],
+        }],
+    };
+
+    let (_tree, repo, run_id) = parked_run("amend-not-schema-4");
+    let source = fake(Effect::EditFile);
+    let public = rundir::public_dir(&repo, &run_id);
+    let legacy = fs::read_to_string(public.join("events.jsonl")).expect("the legacy log");
+    assert!(
+        legacy
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("\"schema\":3")),
+        "the parked run's log is schema 3"
+    );
+    let mut resume = resume_options(&repo, &run_id);
+    resume.amendment = Some(record.clone());
+    let before = files_under(&public);
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a schema-3 run is refused")
+        .to_string();
+    assert!(
+        refused_as_not_schema_4(&refused) && refused.contains(&run_id),
+        "a schema-3 run refuses the amendment: {refused}"
+    );
+    assert_eq!(
+        files_under(&public),
+        before,
+        "the refused resume changed a file of the schema-3 run"
+    );
+
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a schema-3 run is refused under a held lock")
+        .to_string();
+    drop(held);
+    assert!(
+        refused_as_not_schema_4(&refused) && !refused.contains("already driving worktree"),
+        "with the worktree lock held, the amendment's refusal came before any lock: {refused}"
+    );
+    assert_eq!(
+        files_under(&public),
+        before,
+        "the refused resume under a held lock changed a file of the schema-3 run"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+
+    let unprobed_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let header = "{\"event\":\"run_started\",\"data\":[1,\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]}\n";
+    let unprobed = rundir::public_dir(&repo, unprobed_id);
+    fs::create_dir_all(&unprobed).expect("a run directory");
+    fs::write(unprobed.join("events.jsonl"), header).expect("a header the router cannot probe");
+    assert_eq!(
+        rundir::resolve_run_id(&repo, unprobed_id).expect("the resolver admits the id"),
+        unprobed_id,
+        "the resolver reads the log's first line as a committed run_started"
+    );
+    assert!(
+        crate::topology::schema::probe_header(header.as_bytes()).is_err(),
+        "the router's probe cannot read the log's header"
+    );
+    let before = files_under(&unprobed);
+    let mut resume = resume_options(&repo, unprobed_id);
+    resume.amendment = Some(record);
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a log the router cannot probe is refused")
+        .to_string();
+    drop(held);
+    assert!(
+        refused_as_not_schema_4(&refused)
+            && refused.contains(unprobed_id)
+            && !refused.contains("already driving worktree")
+            && !refused.contains("never recorded a committed run_started"),
+        "with the worktree lock held, the amendment's refusal came before any lock: {refused}"
+    );
+    assert_eq!(
+        files_under(&unprobed),
+        before,
+        "the refused resume changed the log the router cannot probe"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]
