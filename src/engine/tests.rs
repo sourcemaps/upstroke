@@ -29335,8 +29335,6 @@ fn a_schema_4_answer_in_words_reaches_the_next_worker_and_its_reviewer() {
     }
 }
 
-/// r158: a resume handed a `plan_amended` record appends it before its first step, under the
-/// coordinator and under the step loop, and the worker it then runs reads the amended text.
 #[test]
 fn a_resume_handed_an_amendment_appends_it_before_anything_else_and_the_next_worker_reads_the_new_text()
  {
@@ -29435,8 +29433,6 @@ fn a_resume_handed_an_amendment_appends_it_before_anything_else_and_the_next_wor
     }
 }
 
-/// r158: a resume handed an amendment its run's fold refuses ends with the fold's reason, appends
-/// nothing for it and dispatches nothing, and the run then resumes without it.
 #[test]
 fn a_refused_amendment_ends_the_resume_with_nothing_dispatched_and_the_run_resumes_without_it() {
     use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
@@ -29563,8 +29559,6 @@ fn a_refused_amendment_ends_the_resume_with_nothing_dispatched_and_the_run_resum
     }
 }
 
-/// r158: an amendment a resume applies is replayed from the log, so the same record and its edit
-/// under another id are refused when offered again, and the next worker reads the amended text.
 #[test]
 fn an_applied_amendment_is_replayed_and_the_same_edit_offered_again_is_refused_as_unchanged() {
     use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
@@ -29702,8 +29696,6 @@ fn an_applied_amendment_is_replayed_and_the_same_edit_offered_again_is_refused_a
     }
 }
 
-/// r158: a resume handed an amendment for a run whose log is not schema 4 refuses it before any
-/// lock, whether the log is legacy or its header cannot be probed, and changes none of its files.
 #[test]
 fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
     use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
