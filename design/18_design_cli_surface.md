@@ -65,7 +65,7 @@ contained, not whether it writes files: `capacity --refresh` already stores repo
 `~/.upstroke/capacity/usage/`. Until it exists, the
 sentence above stands: there is no daemon.
 
-`--dry-run` executes everything except agents: parse, route, and print task → kind → chain (with source of each decision: config/annotation/override) → gates → pool + strategy effect, at zero spend. It exists from day one; it is both the config-iteration loop and the sales demo.
+`upstroke run --dry-run` executes everything except agents: parse, route, and print task → kind → chain (with source of each decision: config/annotation/override) → gates → pool + strategy effect, at zero spend. It exists from day one; it is both the config-iteration loop and the sales demo.
 
 `status` prints the settled view: the report and its ledger (§13), then a `state:` line wherever
 the run is still owned or stopped without finishing, the `upstroke answer` command for each open

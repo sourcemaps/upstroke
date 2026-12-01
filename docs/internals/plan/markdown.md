@@ -113,6 +113,10 @@ does not have. So there is no id from the title, no kind by heuristic, no
 dependency on the previous section and no conventions brief; what the
 annotation did not write stays unwritten.
 
-A file with no `##` or `###` section gives no section and no warning. The
-checklist and numbered-step readers are not used, so a checklist is not
-read as tasks here, though the plan reader would read it so.
+A file in which the section reader finds no section gives no section and
+no warning. The checklist and numbered-step readers are not used, so a
+checklist is not read as tasks here, though the plan reader would read it
+so. `plan::detect` is not asked either: it chooses a plan's adapter, and
+an edit file has one reader. So a section whose heading is underlined
+with `---` is read here as in a plan, even alone in a file that
+`plan::detect` would refuse.
