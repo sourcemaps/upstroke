@@ -50,8 +50,11 @@ before anything else can be. Asking the fold about this log as it stands would o
 `RunIsOver`. That says nothing about the edit. The useful answer is what the fold would say
 after the resume, and giving it means folding what the resume would append first. That needs
 the fold's help, which is not built. So the command says the run is not checked and gives the
-resume that takes the file, which asks the fold itself after its recovery and before it
-dispatches anything: the command that resumes the run, with `--amend <file>` after it. For a
+resume that takes an edit file, which asks the fold itself after its recovery and before it
+dispatches anything: the command that resumes the run, with `--amend <file>` after it. `<file>` is
+printed as written and no path is put into the command: a path is not shell text, and an edit read
+from a pipe cannot be read again. `resume_hint` words the command from the run's id and its
+outcome, and is handed nothing else. For a
 run stopped at its budget, that is the command the run-end report gives,
 `upstroke resume <id> --budget <usd>`, written by the report's own
 `RunReport::budget_resume_command`, so the two cannot drift; a parked run is given
@@ -122,10 +125,10 @@ warning when the run is live. Then the answer:
   acceptance and path hints it changes.
 - **Refuse:** the fold's own text, then each edit.
 - **File problems:** each problem.
-- **Stopped:** why the run was not checked, and the resume that takes the file, which asks the
+- **Stopped:** why the run was not checked, and the resume that takes an edit file, which asks the
   fold itself after its recovery and before it dispatches anything: the command that resumes the
   run, for a budget stop the run-end report's, from `RunReport::budget_resume_command`, with
-  `--amend <file>` after it.
+  `--amend <file>` after it, printed as written.
 
 Last, always, `nothing was appended or written`.
 
@@ -133,8 +136,10 @@ Last, always, `nothing was appended or written`.
 
 The library side of `upstroke resume <RUN_ID> --amend <FILE>` (Fable ruling r158): an edit
 composed for a resume, held until the resume takes it. It holds the resolved run id, the committed
-line count and the log the observer read, the file, the edits in file order, and either the ops
-composed from them or the file's problems. It holds no answer of the fold's, because the offer
+line count and the log the observer read, that log's `run_started` record, the file, the edits in
+file order, and either the ops composed from them or the file's problems. The record is copied out
+of the observation once, because the offer outlives it. It holds no answer of the fold's, because
+the offer
 never asks the fold. The fields are private. A caller reads the offer through `render` and hands
 it to a resume through `apply_to`.
 
@@ -142,17 +147,20 @@ it to a resume through `apply_to`.
 
 It reads the file first, with the read `dry_run` makes, then the run, through the resolver and
 the observer `dry_run` uses, and then composes the edits against the observer's registry exactly
-as the dry run does. All of it comes before the resume takes its locks, and it takes no lock of
-its own. It never asks the fold and does not look at the run's outcome: a run parked or stopped
+as the dry run does. All of it comes before the resume takes its locks. It takes no lock of its
+own; what the observer's liveness probe does is said under **Nothing is written** above. It never
+asks the fold and does not look at the run's outcome: a run parked or stopped
 at its budget is offered as any other is, because the resume it feeds is what continues it.
 `an_offer_reads_a_stopped_run_and_changes_nothing_on_disk` holds that, and that it writes nothing.
 
 Its refusals are errors, and no offer is built from one: a file that cannot be read
 (`UpstrokeError::Io`, naming the file) or is not UTF-8, the resolver's unknown and ambiguous ids,
-a log that records no task registry, and a run that is not schema 4. That last is refused here,
-before the resume's own router (`route_resume`) would refuse the amendment, because the observer
-reads schema-4 runs only: for any other run there is no registry to compose against. The refusal
-names the run and `upstroke resume --amend`, and says nothing was locked, appended or dispatched.
+a log that records no task registry, and a log this binary does not read as schema 4. A log of
+schema 1 to 3, or one whose header cannot be probed, is refused here, before the resume's own
+router (`route_resume`) would refuse the amendment, because the observer reads schema-4 runs only:
+the refusal names the run and `upstroke resume --amend`, and says nothing was locked, appended or
+dispatched. A log of a newer schema is the observer's own refusal, which names the log's schema,
+the schema this binary reads up to, and the log.
 
 Composing before the lock is sound. Task keys never move, so the key an op names is still the
 task its section named when the resume holds the run. The six attributes the composer compares,
@@ -168,7 +176,7 @@ or the log can break a line or reach the terminal as a control. First the run, i
 count and its log. Then one of two endings:
 
 - **File problems:** their count and the file, each problem as the dry run words it, and last
-  `nothing was locked, appended or dispatched`.
+  `nothing was appended or dispatched`.
 - **Edits:** how many and from which file, each edit with its task's display id and key and which
   of title, body, acceptance and path hints it changes, and last that the resume offers them to
   the run's fold after its recovery and before it dispatches anything, and that a refusal ends it
@@ -181,12 +189,15 @@ No line says what the fold would answer: the offer never asked it.
 With file problems it sets nothing and returns `false`. Otherwise it sets `opts.run_id` to the
 full id the offer resolved, so the resume acts on the run the offer read and not on the prefix
 the operator typed, and sets `opts.amendment` to one `plan_amended` record: the id `amendment_id`
-derives, author `human` via `resume --amend`, the basis as given, and the ops in file order. Then
+derives, author `human` via `resume --amend`, the basis as given, and the ops in file order. It
+also sets `opts.composed_from` to the `run_started` record of the log the offer read. Then
 it returns `true`. It is an `Err` only when the ops cannot be encoded for their id.
 
-The `amendment` field of `ResumeOptions` is `pub(crate)`, so `apply_to` is the only way a caller
-outside the crate hands a resume a record. `an_offer_holds_the_ops_a_dry_run_would_ask_about` and
-`an_offer_with_file_problems_lists_them_and_holds_no_request` hold the two sides.
+The `amendment` and `composed_from` fields of `ResumeOptions` are `pub(crate)`, so `apply_to` is
+the only way a caller outside the crate hands a resume a record, and it always hands the two
+together. The resume offers the record only if `composed_from` is the `run_started` of the log it
+holds (`TopologyRun::offer_amendment`), so options aimed at another run or another repository
+after `apply_to` amend nothing.
 
 ## `fn amendment_id(basis: &str, ops: &[AmendOp]) -> Result<AmendmentId, UpstrokeError> {`
 
@@ -196,8 +207,11 @@ log already holds (`AlreadyApplied`), so the same basis and edits are applied to
 `the_same_basis_and_edits_give_one_amendment_id_and_another_basis_another` holds the derivation.
 
 An amendment's id is derived from its basis and its edits, so the same basis and edits are
-applied to a run once: offered again they are refused as already applied, whatever was amended
-in between, and a different `--basis` applies the same edits again. A file with other text is a
+applied to a run once. Offered again to a run that still resumes, they are refused as already
+applied, whatever was amended in between; a run that has completed or halted refuses the resume
+itself, as it refuses any. Under a different `--basis` the same edits are a new amendment, and the
+fold judges it as any other: it is admitted only if every edit changes its task's text as it then
+stands. A file with other text is a
 new amendment and replaces the tasks' text whole, which is the operator's act. The dry run asks
 under its own fixed id and does not report an amendment as already applied.
 

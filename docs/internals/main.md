@@ -164,8 +164,9 @@ run's fold refuses it, the resume ends with nothing dispatched
 ## `enum Command` › `basis: Option<String>,`
 
 Why the plan is amended, recorded with the amendment (needs --amend).
-The same basis and edits are applied to a run once; another basis
-applies the same edits again
+The same basis and edits are applied to a run once; under another
+basis they are a new amendment, admitted only if every edit changes
+its task's text as it then stands
 
 The flag is accepted only with `--amend`, and without it the record's
 basis is empty.
@@ -323,6 +324,13 @@ return or tab becomes a space and any other control character its
 the line it starts is indented, so no text inside an error can start a
 line of its own.
 
+## `fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {`
+
+The one write of this file that returns its error. A standard stream
+reports a descriptor it cannot write (`EBADF`) as success, so this
+write, like every print here, says nothing of an offer such a stdout
+lost. The file's other prints are unchanged.
+
 ## `fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {`
 
 One construction point so `validate` and `run --dry-run` can never drift
@@ -386,13 +394,16 @@ pools file that says something else entirely.
 
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if let Some(file) = edit_file {`
 
-With an edit file, the arm asks `amend::offer` for an offer, prints it,
-and lets `apply_to` decide. If the file has problems, the offer has
-listed them, and the arm exits 1 with nothing locked; otherwise
-`apply_to` hands the resume the record and the run's full id, and the
-resume offers the record to the run's fold under its lock. The binary
-never names the record's type: the offer is the only way it reaches
-the resume.
+With an edit file, the arm asks `amend::offer` for an offer, writes it
+to stdout through `print_offer`, and lets `apply_to` decide. If the
+write or its flush returns an error, the arm ends in that error,
+`printing the offer`, before `apply_to`, and nothing is appended or
+dispatched. If the file has problems, the offer has listed them, and
+the arm exits 1 before the resume is called; otherwise `apply_to`
+hands the resume the record, the `run_started` it was composed under
+and the run's full id. The resume offers the record to the run's fold
+under its lock. The binary never names the record's type: the offer is
+the only way it reaches the resume.
 
 The offer reads the file before the run, so an edit file it cannot read
 fails on that file and names no run.
