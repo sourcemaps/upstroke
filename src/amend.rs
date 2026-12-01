@@ -65,7 +65,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             ),
         });
     };
-    let bytes = crate::util::read_file_bounded(file).map_err(|source| UpstrokeError::Io {
+    let bytes = std::fs::read(file).map_err(|source| UpstrokeError::Io {
         path: file.to_path_buf(),
         source,
     })?;
@@ -1159,5 +1159,36 @@ mod tests {
         for clause in plan_clauses {
             assert!(!render.contains(clause), "{clause}: {render}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-fifo");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let fifo = repo.join("piped.md");
+        crate::workspace_manager::fixture::make_fifo(&fifo);
+
+        let piped = fifo.clone();
+        let writer = std::thread::spawn(move || {
+            crate::workspace_manager::fixture::write_file(
+                &piped,
+                [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
+            );
+        });
+        let dry = dry_run(repo, RUN, &fifo).expect("the dry run answers");
+
+        let lines = [
+            "would admit: 2 edit(s)",
+            "  parser (task 0): title, body",
+            "  lexer (task 1): body, acceptance, path hints",
+        ];
+        assert_eq!(dry.render(), expected(&run, &lines));
+        assert!(dry.admitted());
+        assert!(
+            writer.join().is_ok(),
+            "the writer wrote the whole edit file into the fifo"
+        );
     }
 }

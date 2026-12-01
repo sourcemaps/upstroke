@@ -950,6 +950,23 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) {
     file.write_all(bytes).expect("write a fixture file");
 }
 
+/// Make a fifo at `path`, readable and writable by its owner alone.
+#[cfg(unix)]
+pub(crate) fn make_fifo(path: &Path) {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .expect("a fixture path holds no interior NUL");
+    // SAFETY: `name` is a live NUL-terminated path; `mkfifo` borrows it for
+    // the duration of the call.
+    let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "could not make the fifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
 /// Each path [`update_file`] has updated in this process, and the lock its
 /// updates take turns on. Never pruned, one entry per path; shared ownership
 /// is the lifecycle, as in `REGISTRY_LOCKS`: an update holds the `Arc` only
