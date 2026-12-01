@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- The `error:` text of a command stopped by an error now indents every line after its first by two
+  spaces, and prints a carriage return or tab as one space and any other control character as its
+  `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
   changes to its tasks' text, and appends and writes nothing. Applying an edit is not built.
 - The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text; nothing
