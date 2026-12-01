@@ -436,12 +436,21 @@ default or that root, whatever lease another conductor held. The legacy
 prelude itself predates PR12 (base's resume published before resolving any id)
 and is unchanged; only what reaches it changed.
 
+**A resume handed an amendment is refused at both `None` returns.** The header
+`probe_header` cannot read and the legacy schema send every other resume down
+the legacy lines; one handed an amendment (`ResumeOptions`'s `amendment`) is
+refused instead, before containment, any lock or any write, since the record
+belongs only to a schema-4 log. The refusal reads
+`an amendment is a record of a schema-4 run's log, and <log> is not one. Nothing was locked, appended or dispatched`,
+with the log's path for `<log>`.
+
 One `None` is left besides a legacy schema, and it is not this repair's: a
 header `probe_header` cannot read still goes to the legacy lines, since a
 schema-less legacy header is one (`HeaderWithoutSchema`), and the legacy lines
-diagnose it after their prelude has published the include. A resolved run's
-header failing to probe needs the log to change between the census and this
-read; that race is not separately reproduced here.
+diagnose it after their prelude has published the include. A resume handed an
+amendment is refused there instead, before any lock. A resolved run's header
+failing to probe needs the log to change between the census and this read;
+that race is not separately reproduced here.
 
 ## `pub(super) fn read_initial_log(log: &Path) -> Result<Vec<u8>, UpstrokeError> {`
 
@@ -627,6 +636,14 @@ The loop. A source that [`crate::agent::AdapterSource::shared`] can share
 drives the run through `TopologyRun::run_concurrently` at any width; one
 that cannot was refused above width 1 before any lock and is driven by
 `TopologyRun::step` until `Progress::Finished`.
+
+A resume handed an amendment (`ResumeOptions`'s `amendment`, through
+`finish`) offers it first, through `TopologyRun::offer_amendment`: after its
+recovery's `run_resumed` and before either driver takes its first step, so
+no answer is ingested and nothing is dispatched ahead of the record. A
+refusal ends the resume there with the fold's text, with `run_resumed`
+standing and no `run_finished`, and the run stays resumable. The fresh run
+hands `None`.
 
 ## `fn confirm_unchanged(`
 

@@ -182,3 +182,16 @@ protect a run's *identity*. A budget is not identity — it is an
 operator's ceiling on their own spending, and re-reading it is precisely
 what makes a budget stop recoverable in one command instead of a dead
 run and a new branch.
+
+## `pub struct ResumeOptions` › `pub(crate) amendment: Option<crate::topology::events::PlanAmended>,`
+
+The `plan_amended` record a resume offers its run's fold after its
+recovery and before its first step. `None`, which `new` sets, offers
+nothing.
+
+Crate-private, so no caller outside the crate hands a resume a record, and
+no command does yet. The record's id is its caller's: the resume offers the
+record as it was handed and never changes it.
+
+For SemVer: a crate-private field ends struct-literal construction of
+`ResumeOptions` outside the crate, and `new` stays its constructor.

@@ -1390,8 +1390,9 @@ rung or attempts. Whether the task may be edited is the fold's
 refused whole. A transaction with no key, because one record may name
 many tasks, and no sequence, because it belongs to no integration.
 Every field is required, and the payload, its author and each op deny
-unknown fields (`a_plan_amended_record_requires_every_field`). Nothing in
-production writes one yet; the fold admits or refuses it.
+unknown fields (`a_plan_amended_record_requires_every_field`). A resume
+appends one when its caller hands it one; no command and no public call
+hands it one yet, and there is no mailbox.
 
 Appended last to the vocabulary, after `merge_verification_charged`, so
 that no existing position moved.
