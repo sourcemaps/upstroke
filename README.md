@@ -58,6 +58,7 @@ On Windows, Codex can review but not implement.
 | `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
 | `upstroke answer <question-id>` | Answers a question that parked a task. |
 | `upstroke resume <run-id> [--budget 30]` | Continues a stopped run from its event log. |
+| `upstroke resume <run-id> --amend edit.md` | Applies an edit of task text to a stopped run before anything is dispatched. |
 | `upstroke export-decisions <run-id> [--format csv]` | Exports a finished run's routing decisions. |
 
 `run` and `resume` exit `0` when the run is complete, `2` when it is parked on unanswered

@@ -189,9 +189,10 @@ The `plan_amended` record a resume offers its run's fold after its
 recovery and before its first step. `None`, which `new` sets, offers
 nothing.
 
-Crate-private, so no caller outside the crate hands a resume a record, and
-no command does yet. The record's id is its caller's: the resume offers the
-record as it was handed and never changes it.
+Crate-private, so a caller outside the crate hands a resume a record only
+through the amend module's `Offer::apply_to`, which
+`upstroke resume --amend` calls. The record's id is its caller's: the resume
+offers the record as it was handed and never changes it.
 
 For SemVer: a crate-private field ends struct-literal construction of
 `ResumeOptions` outside the crate, and a pattern there that names

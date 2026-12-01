@@ -772,8 +772,8 @@ owner's rulings on G6's diff proof name by path and merge.
 
 Added under §13's same-change rule; not part of the verbatim record above. It records the shape of
 the record that amends a running plan's task text (`design/05`, the plan-changes paragraph) and
-which of those records the fold refuses. A resume appends one when its caller hands it one; no
-command and no public call hands it one yet, and there is no mailbox.
+which of those records the fold refuses. A resume appends one when its caller hands it one;
+`upstroke resume --amend` hands it one (§18), and there is no mailbox.
 
 `plan_amended` is the 26th kind of the schema-4 vocabulary, appended last so that no existing
 position moved. It is a transaction with no task key, because one record may name many tasks, and
