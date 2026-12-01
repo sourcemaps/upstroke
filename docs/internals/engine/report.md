@@ -201,6 +201,15 @@ after its start. Only `from_topology` sets it; `build_report` leaves it
 false. Defaulted and never serialized when false, as `questions_in_log` is,
 so a legacy report's JSON is unchanged.
 
+## `pub amendments: Vec<String>,`
+
+One row for each `plan_amended` record in the events `from_topology` was given,
+in their order: the record's id, `human via` and how it reached the run, the
+tasks it edits, and its basis when it has one. A row is cut and quoted when it
+is built and is not sanitized: control characters are made visible only when a
+line is printed. A legacy run has none, and an empty list is not serialized. The
+rows are strings because they are display text, as `warnings` are.
+
 ## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
 
 One pool's line in the ledger: what this run drew from which subscription.
@@ -375,6 +384,26 @@ stays the authority; this is the command's summary of the same run.
 - `halted_at` and `budget_stop` are set only as the fold's own outcome says,
   so [`RunReport::outcome`] agrees with it; the entry compares the two and
   warns if they ever disagree.
+
+## `fn quoted(text: &str, max: usize) -> String {`
+
+A recorded text as a row shows it: its longest prefix of at most `max` bytes
+that ends on a character boundary, in double quotes, with each `\` and `"` in it
+escaped, and `…` after the closing quote when the prefix is shorter than the
+text. Nothing is trimmed, so an id of spaces is seen as one. The walk stops at
+`max`, so a long text costs no more than a short one. `util::head` is not used
+because it trims: the fold admits an id with a space at either end, and a
+trimmed id would name an amendment the log does not hold.
+
+## `fn amendment_row<'a>(`
+
+One row: the id, `[human via …]`, the tasks, then ` — ` and the basis unless the
+record's basis is the empty string. The id and each task's display id are cut at
+64 bytes, the `via` text at 40 and the basis at 120. The first eight ops' tasks
+are named, then `, and N more`. A key the lookup does not know prints as
+`k<key>`, unquoted; an admitted record never reaches that, because the fold
+refuses an unregistered key. Both matches are exhaustive, so a new author or op
+is a build error here.
 
 ## `fn derived_blocked(`
 
@@ -747,3 +776,11 @@ resume advice. Printing both put two near-identical
 paragraphs, formatted to different precision, with two copies
 of the same command, back to back in `upstroke status` — which
 reads as two things having happened.
+
+## `pub fn render_amendments(&self) -> String {`
+
+The amendments block alone: `amendments (N):` and one indented row each, pushed
+through `TerminalLines`; nothing for a run with none. `render` prints the same
+lines directly before its `total:` line, and a schema-4 `status` prints this
+block after the ledger, so both read the same. A row says what the record holds,
+not which of a task's four text fields changed.
