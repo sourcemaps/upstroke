@@ -252,6 +252,88 @@ for this record on 2026-11-29, with no earlier copy found on the operator's mach
 - **Not established:** which process held the pipes' writer, or the errno of the last read.
 - **Not established: the rate.**
 
+## A failure report withdrawn on #453, 2026-11-30
+
+Pull request 453 changed this test's failure report and closed unmerged at `fb0fa470` on 2026-11-30
+(ruling r144, steps 7 and 9), so on master the test's failure message is unchanged. The branch
+`fix-P2/correctness_the-macos-kill-tree-settle-fingerprint` keeps `3b586103` and `fb0fa470`. That
+branch's copy of this file (blob `6dce5f95`) recorded the report withdrawn after the first review in
+this paragraph:
+
+> Withdrawn after the first review. At `3b586103` the report also listed the pipe's holders: where
+> the read end's descriptor read as a link under the proc filesystem, every process's descriptors
+> with that target and their flags; elsewhere, the read end's `lsof` row and every `lsof` row
+> holding one of its `0x` handles. The first review pair of the pull request found five findings in
+> that listing, and ruling r144 withdrew it rather than repair it.
+> `PR453-LSOF-MATCHES-NONHANDLE-FIELDS`: the handles were taken from every field of the read end's
+> row, so a user name holding `0x` made an unrelated process a holder.
+> `PR453-FDINFO-FLAGS-FROM-REUSED-DESCRIPTOR`: a descriptor's flags were read apart from its target,
+> so a descriptor reused between the two reads printed another file's flags.
+> `PR453-PROC-SCAN-ERROR-LOOKS-EMPTY`: a scan that failed printed as no holders.
+> `PR453-LSOF-READ-END-ROW-DROPPED-ON-LAYOUT`: the read end's own row was dropped when its PID was
+> not the second column. `PR453-PROC-PATH-BUILT-AS-STRING`: the descriptor's path was built as a
+> formatted string. A change that lists holders must take the handle from the one field that carries
+> it, print the read end's row unparsed, print a failed scan as failed, read a descriptor's target
+> and flags without a gap, and run on macOS before it is relied on.
+
+## A sighting on #457, 2026-12-01
+
+| run | job | date | branch | head |
+|---|---|---|---|---|
+| `46532055504` att. 2 | `142285691720` | 2026-12-01T00:09:31Z | `docs/correct-two-topology-notes-on-plan-amendments` | `9995462` (checkout `5cbfe68`) |
+
+- **Run `46532055504`** (`pull_request`, #457 at `9995462283e6daefd6b387a634409297374fb8e2`),
+  attempt 2 (a re-run of attempt 1's failed jobs under ruling r160), job `142285691720`,
+  `test (macos-latest, 12 of 12)`, on a GitHub-hosted `macos-latest` runner, image `macos-26-arm64`
+  version `20261123.0526.1` (log lines 17-18), 00:09:31Z to 00:18:37Z (the job's record; inside the
+  leg's 30-minute limit, `.github/workflows/ci.yml:281` at `b6605ce7`).
+- **The log.**
+  `~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-2/job-142285691720.stripped.log`,
+  from `actions/jobs/142285691720/logs` with ANSI escape sequences and the leading timestamps
+  removed, SHA-256 `52bc269f37aee4ef8aa5dd31e55884ea87ddd1c34807bf90465e80e49a821527`; the response
+  as served is beside it as `job-142285691720.raw.log`, SHA-256
+  `2b59e68c42389d5efe45f1d7a8b4e058b1b1d6d958a004f57bac9885c35064e0`. Line 107:
+  `HEAD is now at 5cbfe68 Merge 9995462283e6daefd6b387a634409297374fb8e2 into b6605ce76f9a5c174ee5de1bc68723d884a57eae`,
+  GitHub's merge of the head into `master` `b6605ce7`. Line 675:
+  `test agent::proc::tests::kill_tree_settles_the_whole_unix_group_before_it_returns ... FAILED`,
+  the only test line in the log that reads `... FAILED`. Lines 2987-2988: the panic at
+  `src/agent/proc/tests.rs:1263:5`, *"kill_tree returned while a member of the child's process group
+  was still running and still holding its pipes: only the direct child was killed"*. Line 2994:
+  `test result: FAILED. 2441 passed; 1 failed; 107 ignored; 0 measured; 1740 filtered out; finished in 319.72s`.
+- **From the run's attempt-2 job list**, not the log
+  (`~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-2/jobs-attempt-2.json`, SHA-256
+  `545edea846c1699e89e693d5a3623a11398d04122c92087bb8d0359c8a6cad35`): every job has a new id; 44 of
+  its 46 jobs carry attempt 1's start and end times exactly and succeeded, and the two that do not
+  are this leg and the aggregate `upstroke-ci` (job `142290230168`). The aggregate's log reads
+  `TEST_MACOS_RESULT: failure` at line 51, and each of the other six gates at lines 46-52 reads
+  `success` (`job-142290230168.stripped.log`, beside the job list).
+- **What the test asserts, at `b6605ce7`:** `assert!(settled, …)` at `src/agent/proc/tests.rs:1263`,
+  in the test at line 1192, the assertion this file records.
+  `git diff --name-only b6605ce7...99954622` lists two paths, none under `src/`:
+  `docs/internals/topology/census.md` and `docs/internals/topology/registry.md`.
+
+**The same tree's passes**, each the same leg and the same checkout, `5cbfe684` (each log's lines
+107 and 110), each log with the test `... ok`:
+
+- Attempt 1 of the same run, job `142248489870`, 2026-11-30 22:57:36Z to 23:08:16Z; line 657 the
+  test `... ok`. That job failed on another test, recorded as
+  `CI-FLAKE-MACOS-TERMINAL-QUIT-LEFT-THE-AGENT-TREE-ALIVE`. Log:
+  `~/selfhost-lane-c-docs-20261130/evidence/ci-red-46532055504/job-142248489870.stripped.log`,
+  SHA-256 `c538f6ed2ecfce6482a5a99bc255c773a643c97cdec7493bc2fbe40453978bc4`.
+- Attempt 3, a re-run of attempt 2's failed jobs under ruling r160 continuation 2, job
+  `142296066374`, 00:30:45Z to 00:41:03Z, on image version `20261123.0526.1` (line 18); line 658 the
+  test `... ok`; line 2984
+  `test result: ok. 2442 passed; 0 failed; 107 ignored; 0 measured; 1740 filtered out; finished in 335.11s`.
+  Log:
+  `~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-3/job-142296066374.stripped.log`,
+  SHA-256 `a8e0b9938538ee254c6a0746bd96d24acb6f40600c5c5ad155a354b4a35ccba7`.
+
+- **Established:** the same assertion failed once more on hosted macOS, on a change with no file
+  under `src/`, and the same checkout passed it in the run's attempt 1, before, and in its attempt
+  3, after.
+- **Not established:** which process held the pipes' writer, or the errno of the last read.
+- **Not established: the rate.**
+
 ## What the change that takes this up should do
 
 Read the settle predicate at `src/agent/proc/tests.rs:879` against what `kill_tree` actually
