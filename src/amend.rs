@@ -19,7 +19,8 @@ use crate::events::RunOutcome;
 use crate::plan::markdown::{EditFile, EditSection, parse_edit_file};
 use crate::rundir;
 use crate::topology::events::{
-    AmendOp, AmendmentAuthor, AmendmentId, PlanAmended, TopologyEvent, TopologyEventBody,
+    AmendOp, AmendmentAuthor, AmendmentId, PlanAmended, RunStarted4, TopologyEvent,
+    TopologyEventBody,
 };
 use crate::topology::registry::{TaskEntry, TaskKey, TaskRegistry};
 use crate::util::terminal::TerminalLines;
@@ -65,6 +66,7 @@ pub struct Offer {
     run: String,
     committed: usize,
     log: PathBuf,
+    started: RunStarted4,
     file: PathBuf,
     edits: Vec<Edit>,
     composed: Result<Vec<AmendOp>, Vec<String>>,
@@ -98,18 +100,10 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                 .outcome()
                 .and_then(|outcome| stopped_reason(outcome).map(|reason| (reason, outcome)));
             let answer = match stopped {
-                Some((reason, outcome)) => {
-                    let command = match outcome {
-                        RunOutcome::BudgetExceeded => {
-                            crate::engine::RunReport::budget_resume_command(&id)
-                        }
-                        RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
-                            format!("upstroke resume {id}")
-                        }
-                    };
-                    let resume = format!("{command} --amend {}", file.display());
-                    Answer::Stopped { reason, resume }
-                }
+                Some((reason, outcome)) => Answer::Stopped {
+                    reason,
+                    resume: resume_hint(&id, outcome),
+                },
                 None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
                     Err(error) => Answer::Refuse {
@@ -128,6 +122,16 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
         edits,
         answer,
     })
+}
+
+fn resume_hint(id: &str, outcome: &RunOutcome) -> String {
+    let command = match outcome {
+        RunOutcome::BudgetExceeded => crate::engine::RunReport::budget_resume_command(id),
+        RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
+            format!("upstroke resume {id}")
+        }
+    };
+    format!("{command} --amend <file>")
 }
 
 impl DryRun {
@@ -183,8 +187,8 @@ impl DryRun {
                 let run = &self.run;
                 out.push(format_args!(
                     "not checked: run {run} is stopped ({reason}) and takes no record until it \
-                     is resumed. The resume that takes this file asks the fold itself, after its \
-                     recovery and before it dispatches anything: {resume}"
+                     is resumed. The resume that takes an edit file asks the fold itself, after \
+                     its recovery and before it dispatches anything: {resume}"
                 ));
             }
         }
@@ -204,7 +208,7 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
             ),
         });
     };
-    let Some(registry) = observed.registry() else {
+    let (Some(registry), Some(started)) = (observed.registry(), observed.started()) else {
         return Err(UpstrokeError::Refused {
             message: format!("run {id}'s log records no task registry"),
         });
@@ -217,6 +221,7 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
         run: id,
         committed: observed.events().len(),
         log: observed.paths().events(),
+        started: started.clone(),
         file: file.to_path_buf(),
         edits,
         composed,
@@ -243,7 +248,7 @@ impl Offer {
                 for problem in problems {
                     out.push(format_args!("  {problem}"));
                 }
-                out.push(format_args!("nothing was locked, appended or dispatched"));
+                out.push(format_args!("nothing was appended or dispatched"));
             }
             Ok(_) => {
                 out.push(format_args!(
@@ -274,6 +279,7 @@ impl Offer {
         };
         let amendment = amendment_id(&basis, &ops)?;
         opts.run_id = self.run;
+        opts.composed_from = Some(self.started);
         opts.amendment = Some(PlanAmended {
             amendment,
             author: AmendmentAuthor::Human {
@@ -866,12 +872,11 @@ mod tests {
         text
     }
 
-    fn not_checked(run_id: &str, reason: &str, file: &Path) -> String {
+    fn not_checked(run_id: &str, reason: &str) -> String {
         format!(
             "not checked: run {run_id} is stopped ({reason}) and takes no record until it is \
-             resumed. The resume that takes this file asks the fold itself, after its recovery \
-             and before it dispatches anything: upstroke resume {run_id} --amend {}",
-            file.display()
+             resumed. The resume that takes an edit file asks the fold itself, after its recovery \
+             and before it dispatches anything: upstroke resume {run_id} --amend <file>"
         )
     }
 
@@ -929,6 +934,19 @@ mod tests {
         let lines = [refusal.as_str(), "  docs (task 2)", "  docs (task 2)"];
         assert_eq!(twice.render(), expected(&run, &lines));
         assert!(!twice.admitted());
+    }
+
+    #[test]
+    fn a_second_section_that_changes_nothing_refuses_the_whole_edit() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-second-unchanged");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let second = dry_run_of(repo, "second.md", &[RETITLED_PARSER, LEXER]);
+        let refusal = refused(AmendmentRefusal::Unchanged { key: 1 });
+        let lines = [refusal.as_str(), "  parser (task 0)", "  lexer (task 1)"];
+        assert_eq!(second.render(), expected(&run, &lines));
+        assert!(!second.admitted());
     }
 
     #[test]
@@ -1064,8 +1082,20 @@ mod tests {
 
         let stopped = dry_run(repo, PARKED, &file).expect("the parked run answers");
         let render = stopped.render();
-        let line = not_checked(PARKED, "parked on unanswered questions", &file);
+        let line = not_checked(PARKED, "parked on unanswered questions");
         assert_eq!(render, expected_for(PARKED, &parked, &[line.as_str()]));
+        dry_run_of(
+            repo,
+            "it's a review.md",
+            &[RETITLED_PARSER, REACCEPTED_LEXER],
+        );
+        let quoted = repo.join("it's a review.md");
+        let stopped_quoted = dry_run(repo, PARKED, &quoted).expect("the parked run answers");
+        assert_eq!(
+            stopped_quoted.render(),
+            expected_for(PARKED, &parked, &[line.as_str()]),
+            "the hint names no file"
+        );
         assert!(!render.contains("terminal"), "{render}");
         assert!(!stopped.admitted());
 
@@ -1104,13 +1134,11 @@ mod tests {
 
         let stopped = dry_run(repo, BUDGET, &file).expect("the budget-stopped run answers");
         let render = stopped.render();
-        let line = format!(
-            "not checked: run 01AMENDBUDGET0000000000001 is stopped (at its budget) and takes no \
-             record until it is resumed. The resume that takes this file asks the fold itself, \
-             after its recovery and before it dispatches anything: upstroke resume \
-             01AMENDBUDGET0000000000001 --budget <usd> --amend {}",
-            file.display()
-        );
+        let line = "not checked: run 01AMENDBUDGET0000000000001 is stopped (at its budget) and \
+                    takes no record until it is resumed. The resume that takes an edit file asks \
+                    the fold itself, after its recovery and before it dispatches anything: \
+                    upstroke resume 01AMENDBUDGET0000000000001 --budget <usd> --amend <file>"
+            .to_owned();
         assert_eq!(render, expected_for(BUDGET, &budget, &[line.as_str()]));
         let command = crate::engine::RunReport::budget_resume_command(BUDGET);
         assert!(render.contains(&command), "{command}: {render}");
@@ -1163,7 +1191,7 @@ mod tests {
         assert!(!reports.admitted());
 
         let stops = dry_run(repo, PARKED, &admit).expect("answer D");
-        let line = not_checked(PARKED, "parked on unanswered questions", &admit);
+        let line = not_checked(PARKED, "parked on unanswered questions");
         assert_eq!(
             stops.render(),
             expected_for(PARKED, &parked, &[line.as_str()])
@@ -1432,6 +1460,11 @@ mod tests {
             ops,
         };
         assert_eq!(opts.amendment, Some(amended));
+        let started = run
+            .fold
+            .started()
+            .expect("the started run's fold holds its run_started");
+        assert_eq!(opts.composed_from.as_ref(), Some(started));
     }
 
     #[test]
@@ -1458,7 +1491,7 @@ mod tests {
              not an edit this run can be asked about: 2 problem(s) in {}\n  \
              section `Print the tokens`: id=printer is not a task of this run\n  \
              {tier}\n\
-             nothing was locked, appended or dispatched\n",
+             nothing was appended or dispatched\n",
             run.committed,
             run.path.display(),
             file.display()
@@ -1471,6 +1504,7 @@ mod tests {
         assert!(matches!(applied, Ok(false)), "{applied:?}");
         assert_eq!(opts.run_id, RUN);
         assert_eq!(opts.amendment, None);
+        assert_eq!(opts.composed_from, None);
     }
 
     #[test]
@@ -1508,6 +1542,10 @@ mod tests {
         let Some(amended) = &opts.amendment else {
             panic!("an offer on a parked run sets no amendment");
         };
+        let Some(started) = &opts.composed_from else {
+            panic!("an offer on a parked run hands no run_started");
+        };
+        assert_eq!(started.run_id, PARKED);
         let [AmendOp::EditSpec { key, title, .. }] = amended.ops.as_slice() else {
             panic!("the amendment holds other than one edit: {amended:?}");
         };
