@@ -30041,6 +30041,30 @@ fn the_same_file_and_basis_offered_after_a_later_amendment_is_refused_and_anothe
         );
 
         until_released(&repo, &parked.run_id);
+        let resume = offered(&f, second_basis);
+        let refused = match resume_with(&resume, source) {
+            Ok(report) => {
+                panic!("shared {shared}: F under the second basis at once is refused: {report:#?}")
+            }
+            Err(error) => error.to_string(),
+        };
+        let reason = AmendmentRefusal::Unchanged { key: 0 }.to_string();
+        assert!(
+            refused.contains(&reason),
+            "shared {shared}: F under the second basis at once is refused for `{reason}`: {refused}"
+        );
+        assert_eq!(
+            amendments(&log_events(&repo, &parked.run_id)).len(),
+            1,
+            "shared {shared}: the unchanged offer appended no `plan_amended`"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the unchanged offer built nothing"
+        );
+
+        until_released(&repo, &parked.run_id);
         let resume = offered(&g, first_basis);
         let again = resume_with(&resume, source).expect("G under the first basis parks");
         assert_eq!(
@@ -30131,6 +30155,129 @@ fn the_same_file_and_basis_offered_after_a_later_amendment_is_refused_and_anothe
             worker.prompt
         );
     }
+}
+
+#[test]
+fn an_amendment_composed_from_another_log_is_refused_before_it_is_appended() {
+    fn refusal(composed: &str, run: &str) -> String {
+        format!(
+            "this resume's amendment was composed from another log: its `run_started` record \
+             (run {composed:?}) is not this run's (run {run:?}), and an amendment's edits name \
+             tasks by their keys in the log it was composed from. The amendment was not \
+             appended and nothing was dispatched"
+        )
+    }
+
+    let (tree, repo) = temp_engine_repo("topology-amend-composed-from");
+    let stub = ObservedStub::new(2);
+    let source = BorrowedObserved(&stub);
+    let amendments = |run_id: &str| {
+        log_events(&repo, run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count()
+    };
+    let composed = |run_id: &str, name: &str, marker: &str| {
+        let file = tree.path().join(name);
+        fs::write(&file, format!("{WORKER_ONLY_PLAN}{marker}\n")).expect("the edit file");
+        let mut resume = resume_options(&repo, run_id);
+        resume.private_root = None;
+        let offer = crate::amend::offer(&resume.repo_root, &resume.run_id, &file)
+            .expect("the offer composes");
+        let applied = offer.apply_to(format!("The widget's task names {marker}."), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "the offer applies: {applied:?}"
+        );
+        resume
+    };
+
+    let a = run_with(&topology_options(&repo), &source).expect("run A parks");
+    assert_eq!(a.outcome(), RunOutcome::Parked, "{a:#?}");
+    until_released(&repo, &a.run_id);
+    let mut resume = composed(&a.run_id, "edit-a.md", "AMENDED_KESTREL_FORMAT_853");
+    let own = resume
+        .composed_from
+        .clone()
+        .expect("apply_to hands the record with its log's `run_started`");
+    assert_eq!(own.run_id, a.run_id, "the `run_started` handed is A's own");
+    let again = resume_with(&resume, &source).expect("A's amended resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &a.run_id);
+    assert_eq!(
+        amendments(&a.run_id),
+        1,
+        "A's resume appended its amendment"
+    );
+
+    seed(
+        &repo,
+        &format!("{WORKER_ONLY_PLAN}Reconcile the balances.\n"),
+        None,
+    );
+    let b = run_with(&topology_options(&repo), &source).expect("run B parks");
+    assert_eq!(b.outcome(), RunOutcome::Parked, "{b:#?}");
+    until_released(&repo, &b.run_id);
+
+    let built = stub.built().len();
+    resume.run_id = b.run_id.clone();
+    let refused = resume_with(&resume, &source)
+        .expect_err("A's amendment is refused by a resume of run B")
+        .to_string();
+    let expected = refusal(&a.run_id, &b.run_id);
+    assert!(
+        refused.contains(&expected),
+        "the refusal names both runs: {refused}"
+    );
+    let events = log_events(&repo, &b.run_id);
+    assert!(
+        events.iter().all(|event| event["event"] != "plan_amended"),
+        "B's log took no `plan_amended`"
+    );
+    let last = events.last().expect("B's log's last record");
+    assert_eq!(
+        last["event"], "run_resumed",
+        "B's last record is `run_resumed`: {last}"
+    );
+    assert_eq!(
+        stub.built().len(),
+        built,
+        "the refused resume of B built nothing"
+    );
+    until_released(&repo, &b.run_id);
+
+    let mut resume = composed(&a.run_id, "edit-a2.md", "AMENDED_KESTREL_FORMAT_854");
+    let mut digest = own.clone();
+    digest.registry_digest.push('0');
+    let mut renamed = own.clone();
+    renamed.run_id = b.run_id.clone();
+    for (started, named) in [(digest, &a.run_id), (renamed, &b.run_id)] {
+        resume.composed_from = Some(started);
+        let refused = resume_with(&resume, &source)
+            .expect_err("a record handed with another `run_started` is refused")
+            .to_string();
+        let expected = refusal(named, &a.run_id);
+        assert!(
+            refused.contains(&expected),
+            "the refusal names both runs: {refused}"
+        );
+        assert_eq!(
+            amendments(&a.run_id),
+            1,
+            "A's log still holds one `plan_amended`"
+        );
+        until_released(&repo, &a.run_id);
+    }
+
+    resume.composed_from = Some(own);
+    let again = resume_with(&resume, &source).expect("the record with A's own `run_started` parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &a.run_id);
+    assert_eq!(
+        amendments(&a.run_id),
+        2,
+        "A's log holds the second `plan_amended`"
+    );
 }
 
 #[cfg(unix)]
