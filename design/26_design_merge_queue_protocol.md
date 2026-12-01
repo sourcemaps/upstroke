@@ -801,7 +801,11 @@ log, with serde's "unknown variant" as the detail.
 
 Under the locks, a resume handed a record verifies and recovers as any resume does, ending with
 `run_resumed`, then offers the record its caller handed it, unchanged, through the run's one append
-funnel, before its first step ingests an answer or dispatches anything, under either driver. The
+funnel, before its first step ingests an answer or dispatches anything, under either driver. A
+record handed with the `run_started` record of the log it was composed from is offered only if that
+is the record of the log the resume holds; otherwise the resume ends there, with nothing appended
+for the amendment and nothing dispatched, and `run_resumed` standing. `upstroke resume --amend`
+hands its record so (§18). The
 funnel asks the fold first, and a refusal ends the resume with the fold's own text: nothing is
 appended for the record and nothing is dispatched, `run_resumed` stands with no `run_finished`, as
 after any interrupted incarnation, and the run is resumable as it stands. A log that is not
