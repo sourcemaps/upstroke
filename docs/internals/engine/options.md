@@ -194,4 +194,6 @@ no command does yet. The record's id is its caller's: the resume offers the
 record as it was handed and never changes it.
 
 For SemVer: a crate-private field ends struct-literal construction of
-`ResumeOptions` outside the crate, and `new` stays its constructor.
+`ResumeOptions` outside the crate, and a pattern there that names
+every field no longer compiles until it ends in `..`; `new` stays its
+constructor.
