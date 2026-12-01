@@ -5,7 +5,7 @@ upstroke connect                     # discover installed agent CLIs, auth, plan
 upstroke design <brief>              # v0.3: interactive design phase (until then: Claude Code plan mode)
 upstroke validate <plan>             # parse, task table, routing + capacity preview
 upstroke run <plan> [--dry-run] [--budget <usd>] [--config <path>]
-upstroke resume <run-id>
+upstroke resume <run-id> [--amend <file> [--basis <text>]]
 upstroke status [<run-id>] [--follow]
 upstroke answer <question-id> [--option N | --text "..."]
 upstroke amend <run-id> <file> --dry-run              # whether the run would admit an edit to its tasks' text; appends and writes nothing
@@ -16,8 +16,9 @@ upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: loc
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
-text, and appends and writes nothing. Applying an edit is not built: without `--dry-run` the
-command refuses before it reads anything. The file is read to its end, as `validate` reads a plan,
+text, and appends and writes nothing. Without `--dry-run` the command refuses before it reads
+anything, and points to `upstroke resume --amend`, which applies an edit. The file is read to its
+end, as `validate` reads a plan,
 so a file piped to the command is read in full. The file holds one `##` or `###` section per task,
 read by the plan reader's own section reader; a section's title, body, acceptance criteria and path
 hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
@@ -31,9 +32,32 @@ offered one `plan_amended` record holding one edit per section, and the command 
 `would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
 (§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and
 is reported as not checked, with the command that resumes it: for a budget stop the run-end
-report's `upstroke resume <id> --budget <usd>`, otherwise `upstroke resume <id>`. Control
+report's `upstroke resume <id> --budget <usd>`, otherwise `upstroke resume <id>`; the answer names
+the resume that would take an edit file: that command with `--amend <file>` after it, `<file>`
+printed as written. No path is put into the command: a path is not shell text, and an edit read from
+a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
+
+`upstroke resume <run-id> --amend <file> [--basis <text>]` reads the file and the run's log before
+the resume takes its locks and composes the edits as the dry run does. A file problem is printed
+and the command exits 1 with nothing appended or dispatched. Otherwise it prints what it offers,
+and the resume
+offers one `plan_amended` record to the run's fold after its recovery and before it dispatches
+anything, under its locks. A refusal ends the resume with the fold's reason and nothing dispatched,
+`run_resumed` standing, and the run resumable as it stands. The record's author is a human via
+`resume --amend` and its basis the `--basis` text, empty without it. An amendment's id is derived
+from its basis and its edits, so the same basis and edits are applied to a run once. Offered again
+to a run that still resumes, they are refused as already applied, whatever was amended in between;
+a run that has completed or halted refuses the resume itself, as it refuses any. Under a different
+`--basis` the same edits are a new amendment, and the fold judges it as any other: it is admitted
+only if every edit changes its task's text as it then stands. A file with other text is a new
+amendment and replaces the tasks' text
+whole, which is the operator's act. The dry run asks under its own fixed id and does not report an
+amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
+`--amend`. `Unchanged`: nothing of this offer was applied. Remove or correct that task's section and
+offer again. A run another process holds is refused at its lock, as any resume is, so a run in
+progress cannot be amended yet.
 
 A command stopped by an error prints `error:` and the reason on stderr. The reason may span lines,
 as a failed plan validation's list does, and every line after the first is indented two spaces, so

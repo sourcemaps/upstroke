@@ -127,6 +127,16 @@ enum Command {
         )]
         #[arg(long)]
         budget: Option<f64>,
+        #[arg(
+            help = "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched"
+        )]
+        #[arg(long, value_name = "FILE")]
+        amend: Option<PathBuf>,
+        #[arg(
+            help = "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands"
+        )]
+        #[arg(long, value_name = "TEXT", requires = "amend")]
+        basis: Option<String>,
     },
     #[command(about = "Show a run: what happened, what it cost, and what it is waiting for")]
     Status {
@@ -159,7 +169,7 @@ enum Command {
         decline: bool,
     },
     #[command(
-        about = "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)"
+        about = "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one"
     )]
     Amend {
         #[arg(help = "Run id, or any unambiguous prefix of one")]
@@ -266,6 +276,12 @@ fn error_text(error: &anyhow::Error) -> String {
         }
     }
     text
+}
+
+fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .context("printing the offer")?;
+    out.flush().context("printing the offer")
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -393,12 +409,21 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             interaction,
             budget,
+            amend: edit_file,
+            basis,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let mut opts = engine::ResumeOptions::new(run_id, repo_root);
             opts.config_path = config;
             opts.interaction = interaction.map(Into::into);
             opts.budget_usd = budget;
+            if let Some(file) = edit_file {
+                let offer = amend::offer(&opts.repo_root, &opts.run_id, &file)?;
+                print_offer(&mut std::io::stdout(), &offer.render())?;
+                if !offer.apply_to(basis.unwrap_or_default(), &mut opts)? {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
             let report = engine::resume(&opts)?;
             finish(&report)
         }
@@ -468,7 +493,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
         } => {
             if !dry_run {
                 anyhow::bail!(
-                    "`upstroke amend` applies nothing yet: only --dry-run is built. Nothing was read or written"
+                    "`upstroke amend` applies nothing: it asks, with --dry-run, and upstroke resume <RUN_ID> --amend <FILE> applies an edit. Nothing was read or written"
                 );
             }
             let repo_root = std::env::current_dir().context("resolving current directory")?;
@@ -559,7 +584,7 @@ mod tests {
             ("answer", "Answer a question a run is parked on (§12)"),
             (
                 "amend",
-                "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)",
+                "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
             ),
         ];
         for flag in ["-h", "--help"] {
@@ -621,6 +646,8 @@ mod tests {
                     "Run id, or any unambiguous prefix of one",
                     "Repo config path (default: the one the run recorded)",
                     "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run",
+                    "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched",
+                    "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands",
                 ],
             ),
             (
@@ -1177,12 +1204,84 @@ mod tests {
             "the refusal must name the one mode that is built: {error}"
         );
         assert!(
+            error.contains("upstroke resume <RUN_ID> --amend <FILE>"),
+            "the refusal must point at the command that applies an edit: {error}"
+        );
+        assert!(
             !error.contains(run_id),
             "the refusal names the run, so the command reached it: {error}"
         );
         assert!(
             !error.contains(file),
             "the refusal names the file, so the command reached it: {error}"
+        );
+    }
+
+    #[test]
+    fn resume_takes_a_basis_only_with_an_amend_file() {
+        let sentence = "The reviewer asked for the second task to name its fixture.";
+        let both = Cli::try_parse_from([
+            "upstroke",
+            "resume",
+            "01ABCDEF",
+            "--amend",
+            "edits/fixture.md",
+            "--basis",
+            sentence,
+        ])
+        .expect("parse")
+        .command;
+        let Command::Resume { amend, basis, .. } = both else {
+            panic!("`resume --amend --basis` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edits/fixture.md")));
+        assert_eq!(basis.as_deref(), Some(sentence));
+
+        let parsed = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--basis", sentence]);
+        let Err(refused) = parsed else {
+            panic!("`resume --basis` parsed without --amend");
+        };
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let alone = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--amend", "edit.md"])
+            .expect("an edit file alone parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = alone else {
+            panic!("`resume --amend` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edit.md")));
+        assert_eq!(basis, None);
+
+        let neither = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF"])
+            .expect("a plain resume parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = neither else {
+            panic!("`resume` did not parse as resume");
+        };
+        assert_eq!(amend, None);
+        assert_eq!(basis, None);
+    }
+
+    #[test]
+    fn resume_with_an_unreadable_amend_file_fails_on_that_file() {
+        let run_id = "01RESUMENORUNHASTHISID0001";
+        let file = "/upstroke-r158-no-such-amend-file-7d4b19/edit.md";
+        let command = Cli::try_parse_from(["upstroke", "resume", run_id, "--amend", file])
+            .expect("parse")
+            .command;
+        let contained = containment::establish(&command, || Ok(())).expect("containment");
+        let error = execute(command, contained).expect_err("an unreadable edit file fails");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(file),
+            "the error must name the edit file it could not read: {error}"
+        );
+        assert!(
+            !error.contains(run_id),
+            "the error names the run, so the run was looked at before the file: {error}"
         );
     }
 
@@ -1347,5 +1446,116 @@ mod tests {
             main_error_print(&injected).is_none(),
             "a write through std::io::Write in main went unseen"
         );
+    }
+
+    #[test]
+    fn the_offer_is_printed_through_a_write_that_can_fail() {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let text = "resume --amend: run R\nnothing was appended or dispatched\n";
+        let mut taken = Vec::new();
+        print_offer(&mut taken, text).expect("a buffer takes the offer");
+        assert_eq!(taken, text.as_bytes());
+        let mut one_byte = OneByte(Vec::new());
+        print_offer(&mut one_byte, text).expect("a writer of one byte a call takes the offer");
+        assert_eq!(one_byte.0, text.as_bytes());
+        for on_flush in [false, true] {
+            let error = print_offer(&mut Fails { on_flush }, text)
+                .expect_err("a write that fails is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the offer: the offer's reader went away",
+                "on_flush {on_flush}"
+            );
+        }
+    }
+
+    fn offer_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let start = code.find("amend::offer(")?;
+        let end = start + code.get(start..)?.find("engine::resume(")?;
+        code.get(start..end).map(str::to_owned)
+    }
+
+    fn prints_through_print_offer(source: &str) -> bool {
+        offer_arm(source).is_some_and(|arm| {
+            arm.matches("print_offer(&mut std::io::stdout(), &offer.render())?;")
+                .count()
+                == 1
+                && !arm.contains("print!(")
+        })
+    }
+
+    #[test]
+    fn the_resume_arm_prints_its_offer_through_print_offer() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            prints_through_print_offer(&source),
+            "the resume arm prints its offer other than through print_offer"
+        );
+
+        let line = "print_offer(&mut std::io::stdout(), &offer.render())?;";
+        for (replacement, what) in [
+            (
+                "print!(\"{}\", offer.render());",
+                "the offer printed with print!",
+            ),
+            (
+                "let _ = print_offer(&mut std::io::stdout(), &offer.render());",
+                "the offer's write error dropped",
+            ),
+            (
+                "print_offer(&mut std::io::stdout(), &offer.render())?;\n                print!(\"{}\", offer.render());",
+                "a second print of the offer",
+            ),
+        ] {
+            let injected = source.replacen(line, replacement, 1);
+            assert_ne!(injected, source, "nothing was injected");
+            assert!(!prints_through_print_offer(&injected), "{what} went unseen");
+        }
     }
 }

@@ -641,10 +641,13 @@ that cannot was refused above width 1 before any lock and is driven by
 `TopologyRun::step` until `Progress::Finished`.
 
 A resume handed an amendment (`ResumeOptions`'s `amendment`, through
-`finish`) offers it first, through `TopologyRun::offer_amendment`: after its
+`finish`) offers it first, with the `run_started` record it was composed
+under, when the options hold one, through `TopologyRun::offer_amendment`:
+after its
 recovery's `run_resumed` and before either driver takes its first step, so
 no answer is ingested and nothing is dispatched ahead of the record. A
-refusal ends the resume there with the fold's text, with `run_resumed`
+refusal, the fold's or `offer_amendment`'s own, ends the resume there, with
+`run_resumed`
 standing and no `run_finished`, and the run stays resumable. The fresh run
 hands `None`.
 

@@ -155,6 +155,22 @@ Repo config path (default: the one the run recorded)
 Raise the ceiling and continue. Budgets are re-derived at resume
 rather than inherited from the stopped run
 
+## `enum Command` › `amend: Option<PathBuf>,`
+
+Edit file to apply before anything is dispatched: one section per task
+in the plan's markdown grammar, each naming its task with id=. If the
+run's fold refuses it, the resume ends with nothing dispatched
+
+## `enum Command` › `basis: Option<String>,`
+
+Why the plan is amended, recorded with the amendment (needs --amend).
+The same basis and edits are applied to a run once; under another
+basis they are a new amendment, admitted only if every edit changes
+its task's text as it then stands
+
+The flag is accepted only with `--amend`, and without it the record's
+basis is empty.
+
 ## `enum Command` › `Status {`
 
 Show a run: what happened, what it cost, and what it is waiting for
@@ -201,7 +217,7 @@ Give up on the task; its dependents will be blocked
 
 ## `enum Command` › `Amend {`
 
-Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)
+Ask whether a run would admit an edit to its tasks' text; resume --amend applies one
 
 ## `enum Command` › `run_id: String,`
 
@@ -308,6 +324,13 @@ return or tab becomes a space and any other control character its
 the line it starts is indented, so no text inside an error can start a
 line of its own.
 
+## `fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {`
+
+The one write of this file that returns its error. A standard stream
+reports a descriptor it cannot write (`EBADF`) as success, so this
+write, like every print here, says nothing of an offer such a stdout
+lost. The file's other prints are unchanged.
+
 ## `fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {`
 
 One construction point so `validate` and `run --dry-run` can never drift
@@ -369,6 +392,24 @@ A refusal to clobber is not something a retry fixes, and a script
 that cannot tell it from success would go on to run against a
 pools file that says something else entirely.
 
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if let Some(file) = edit_file {`
+
+With an edit file, the arm asks `amend::offer` for an offer, writes it
+to stdout through `print_offer`, and lets `apply_to` decide. If the
+write or its flush returns an error, the arm ends in that error,
+`printing the offer`, before `apply_to`, and nothing is appended or
+dispatched. If the file has problems, the offer has listed them, and
+the arm exits 1 before the resume is called; otherwise `apply_to`
+hands the resume the record, the `run_started` it was composed under
+and the run's full id. The resume offers the record to the run's fold
+under its lock. The binary never names the record's type: the offer is
+the only way it reaches the resume.
+
+The offer reads the file before the run, so an edit file it cannot read
+fails on that file and names no run.
+`resume_with_an_unreadable_amend_file_fails_on_that_file` holds the
+order.
+
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `status::follow(`
 
 History first, then live events: dropping a reader into the
@@ -386,8 +427,9 @@ common case is `upstroke answer <id>` and then just type.
 
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if !dry_run {`
 
-Applying an edit is not built: only the preview is, so `amend` without
-`--dry-run` refuses. It refuses first, before the arm reads the current
+`amend` itself applies nothing, so without `--dry-run` it refuses, and its
+refusal points to `upstroke resume <RUN_ID> --amend <FILE>`, still naming no
+run and no file. It refuses first, before the arm reads the current
 directory, the edit file or the run, so the refusal can say truthfully that
 nothing was read or written — and it names the flag that is built rather
 than the run or the file, which it never looked at.

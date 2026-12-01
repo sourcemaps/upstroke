@@ -189,11 +189,22 @@ The `plan_amended` record a resume offers its run's fold after its
 recovery and before its first step. `None`, which `new` sets, offers
 nothing.
 
-Crate-private, so no caller outside the crate hands a resume a record, and
-no command does yet. The record's id is its caller's: the resume offers the
-record as it was handed and never changes it.
+Crate-private, so a caller outside the crate hands a resume a record only
+through the amend module's `Offer::apply_to`, which
+`upstroke resume --amend` calls. The record's id is its caller's: the resume
+offers the record as it was handed and never changes it.
 
 For SemVer: a crate-private field ends struct-literal construction of
 `ResumeOptions` outside the crate, and a pattern there that names
 every field no longer compiles until it ends in `..`; `new` stays its
 constructor.
+
+## `pub struct ResumeOptions` › `pub(crate) composed_from: Option<crate::topology::events::RunStarted4>,`
+
+The `run_started` record of the log the amendment was composed from.
+`Offer::apply_to` sets it with the record; `None`, which `new` sets,
+says nothing of where a record came from. `TopologyRun::offer_amendment`
+refuses a record whose `composed_from` is not the `run_started` of the
+log the resume holds: `run_id` and `repo_root` are public and can change
+after `apply_to`, and a record's edits name tasks by their keys in one
+log.

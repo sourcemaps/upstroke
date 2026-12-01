@@ -29955,6 +29955,331 @@ fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
     drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
 }
 
+#[test]
+fn the_same_file_and_basis_offered_after_a_later_amendment_is_refused_and_another_basis_applies_it()
+{
+    use crate::topology::fold::AmendmentRefusal;
+
+    let f_marker = "AMENDED_HERON_FORMAT_631";
+    let g_marker = "AMENDED_PLOVER_FORMAT_742";
+    let first_basis = "The widget's task now names the format it is built in.";
+    let second_basis = "The widget's task names its format again, on a second ground.";
+    let section = |marker: &str| {
+        format!("## Implement the widget\n<!-- upstroke: id=t1 depends= -->\n{marker}\n")
+    };
+    let amendments = |events: &[serde_json::Value]| -> Vec<serde_json::Value> {
+        events
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .cloned()
+            .collect()
+    };
+    for shared in [true, false] {
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-rebased-{shared}"));
+        let f = tree.path().join("edit-f.md");
+        let g = tree.path().join("edit-g.md");
+        fs::write(&f, section(f_marker)).expect("the edit file F");
+        fs::write(&g, section(g_marker)).expect("the edit file G");
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            parked.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {parked:#?}"
+        );
+        let before = stub.built().len();
+        let [asked] = parked.questions.as_slice() else {
+            panic!("shared {shared}: one question: {parked:#?}");
+        };
+        let offered = |file: &Path, basis: &str| {
+            let mut resume = resume_options(&repo, &parked.run_id);
+            resume.private_root = None;
+            let offer = crate::amend::offer(&resume.repo_root, &resume.run_id, file)
+                .expect("the offer composes");
+            let applied = offer.apply_to(basis.to_owned(), &mut resume);
+            assert!(
+                matches!(applied, Ok(true)),
+                "shared {shared}: the offer applies: {applied:?}"
+            );
+            resume
+        };
+
+        until_released(&repo, &parked.run_id);
+        let resume = offered(&f, first_basis);
+        let again = resume_with(&resume, source).expect("F under the first basis parks");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        let events = log_events(&repo, &parked.run_id);
+        let resumed_at = events
+            .iter()
+            .rposition(|event| event["event"] == "run_resumed")
+            .expect("the resume's record");
+        let amended = events.get(resumed_at + 1).expect("a record after it");
+        assert_eq!(
+            amended["event"], "plan_amended",
+            "shared {shared}: the record after the last `run_resumed` is F's amendment: {amended}"
+        );
+        assert_eq!(
+            amendments(&events).len(),
+            1,
+            "shared {shared}: F's resume appended one `plan_amended`"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: F's resume built nothing"
+        );
+
+        until_released(&repo, &parked.run_id);
+        let resume = offered(&f, second_basis);
+        let refused = match resume_with(&resume, source) {
+            Ok(report) => {
+                panic!("shared {shared}: F under the second basis at once is refused: {report:#?}")
+            }
+            Err(error) => error.to_string(),
+        };
+        let reason = AmendmentRefusal::Unchanged { key: 0 }.to_string();
+        assert!(
+            refused.contains(&reason),
+            "shared {shared}: F under the second basis at once is refused for `{reason}`: {refused}"
+        );
+        assert_eq!(
+            amendments(&log_events(&repo, &parked.run_id)).len(),
+            1,
+            "shared {shared}: the unchanged offer appended no `plan_amended`"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the unchanged offer built nothing"
+        );
+
+        until_released(&repo, &parked.run_id);
+        let resume = offered(&g, first_basis);
+        let again = resume_with(&resume, source).expect("G under the first basis parks");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        let records = amendments(&log_events(&repo, &parked.run_id));
+        assert_eq!(
+            records.len(),
+            2,
+            "shared {shared}: G's resume appended a second `plan_amended`"
+        );
+
+        until_released(&repo, &parked.run_id);
+        let resume = offered(&f, first_basis);
+        let refused = match resume_with(&resume, source) {
+            Ok(report) => panic!("shared {shared}: F's second offer is refused: {report:#?}"),
+            Err(error) => error.to_string(),
+        };
+        let reason = AmendmentRefusal::AlreadyApplied.to_string();
+        assert!(
+            refused.contains(&reason),
+            "shared {shared}: F's second offer is refused for `{reason}`: {refused}"
+        );
+        let events = log_events(&repo, &parked.run_id);
+        assert_eq!(
+            amendments(&events).len(),
+            2,
+            "shared {shared}: the refused offer appended no `plan_amended`"
+        );
+        let last = events.last().expect("the log's last record");
+        assert_eq!(
+            last["event"], "run_resumed",
+            "shared {shared}: the log's last record is still `run_resumed`: {last}"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the refused offer built nothing"
+        );
+
+        until_released(&repo, &parked.run_id);
+        let resume = offered(&f, second_basis);
+        let again = resume_with(&resume, source).expect("F under the second basis parks");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        let records = amendments(&log_events(&repo, &parked.run_id));
+        let [first, _, third] = records.as_slice() else {
+            panic!("shared {shared}: three `plan_amended`: {records:?}");
+        };
+        assert_eq!(
+            third["data"]["basis"], second_basis,
+            "shared {shared}: the third amendment is under the second basis: {third}"
+        );
+        assert_ne!(
+            third["data"]["amendment"], first["data"]["amendment"],
+            "shared {shared}: the second basis gives F another id: {third}"
+        );
+
+        until_released(&repo, &parked.run_id);
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        let counted = stub.built().len();
+        let report = resume_with(&resume, source).expect("the resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+        let resumed = stub.built().split_off(counted);
+        let worker = resumed
+            .iter()
+            .find(|built| !built.reviewer)
+            .expect("a resumed worker");
+        assert!(
+            worker.prompt.contains(f_marker) && !worker.prompt.contains(g_marker),
+            "shared {shared}: the worker reads F's body and not G's:\n{}",
+            worker.prompt
+        );
+    }
+}
+
+#[test]
+fn an_amendment_composed_from_another_log_is_refused_before_it_is_appended() {
+    fn refusal(composed: &str, run: &str) -> String {
+        format!(
+            "this resume's amendment was composed from another log: its `run_started` record \
+             (run {composed:?}) is not this run's (run {run:?}), and an amendment's edits name \
+             tasks by their keys in the log it was composed from. The amendment was not \
+             appended and nothing was dispatched"
+        )
+    }
+
+    let (tree, repo) = temp_engine_repo("topology-amend-composed-from");
+    let stub = ObservedStub::new(2);
+    let source = BorrowedObserved(&stub);
+    let amendments = |run_id: &str| {
+        log_events(&repo, run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count()
+    };
+    let composed = |run_id: &str, name: &str, marker: &str| {
+        let file = tree.path().join(name);
+        fs::write(&file, format!("{WORKER_ONLY_PLAN}{marker}\n")).expect("the edit file");
+        let mut resume = resume_options(&repo, run_id);
+        resume.private_root = None;
+        let offer = crate::amend::offer(&resume.repo_root, &resume.run_id, &file)
+            .expect("the offer composes");
+        let applied = offer.apply_to(format!("The widget's task names {marker}."), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "the offer applies: {applied:?}"
+        );
+        resume
+    };
+
+    let a = run_with(&topology_options(&repo), &source).expect("run A parks");
+    assert_eq!(a.outcome(), RunOutcome::Parked, "{a:#?}");
+    until_released(&repo, &a.run_id);
+    let mut resume = composed(&a.run_id, "edit-a.md", "AMENDED_KESTREL_FORMAT_853");
+    let own = resume
+        .composed_from
+        .clone()
+        .expect("apply_to hands the record with its log's `run_started`");
+    assert_eq!(own.run_id, a.run_id, "the `run_started` handed is A's own");
+    let again = resume_with(&resume, &source).expect("A's amended resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &a.run_id);
+    assert_eq!(
+        amendments(&a.run_id),
+        1,
+        "A's resume appended its amendment"
+    );
+
+    seed(
+        &repo,
+        &format!("{WORKER_ONLY_PLAN}Reconcile the balances.\n"),
+        None,
+    );
+    let b = run_with(&topology_options(&repo), &source).expect("run B parks");
+    assert_eq!(b.outcome(), RunOutcome::Parked, "{b:#?}");
+    until_released(&repo, &b.run_id);
+
+    let built = stub.built().len();
+    resume.run_id = b.run_id.clone();
+    let refused = resume_with(&resume, &source)
+        .expect_err("A's amendment is refused by a resume of run B")
+        .to_string();
+    let expected = refusal(&a.run_id, &b.run_id);
+    assert!(
+        refused.contains(&expected),
+        "the refusal names both runs: {refused}"
+    );
+    let events = log_events(&repo, &b.run_id);
+    assert!(
+        events.iter().all(|event| event["event"] != "plan_amended"),
+        "B's log took no `plan_amended`"
+    );
+    let last = events.last().expect("B's log's last record");
+    assert_eq!(
+        last["event"], "run_resumed",
+        "B's last record is `run_resumed`: {last}"
+    );
+    assert_eq!(
+        stub.built().len(),
+        built,
+        "the refused resume of B built nothing"
+    );
+    until_released(&repo, &b.run_id);
+
+    let mut resume = composed(&a.run_id, "edit-a2.md", "AMENDED_KESTREL_FORMAT_854");
+    let mut digest = own.clone();
+    digest.registry_digest.push('0');
+    let mut renamed = own.clone();
+    renamed.run_id = b.run_id.clone();
+    for (started, named) in [(digest, &a.run_id), (renamed, &b.run_id)] {
+        resume.composed_from = Some(started);
+        let refused = resume_with(&resume, &source)
+            .expect_err("a record handed with another `run_started` is refused")
+            .to_string();
+        let expected = refusal(named, &a.run_id);
+        assert!(
+            refused.contains(&expected),
+            "the refusal names both runs: {refused}"
+        );
+        assert_eq!(
+            amendments(&a.run_id),
+            1,
+            "A's log still holds one `plan_amended`"
+        );
+        until_released(&repo, &a.run_id);
+    }
+
+    resume.composed_from = Some(own);
+    let again = resume_with(&resume, &source).expect("the record with A's own `run_started` parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &a.run_id);
+    assert_eq!(
+        amendments(&a.run_id),
+        2,
+        "A's log holds the second `plan_amended`"
+    );
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]

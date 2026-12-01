@@ -129,6 +129,7 @@ pub struct ResumeOptions {
     pub wait_on_block: Option<Duration>,
     pub budget_usd: Option<f64>,
     pub(crate) amendment: Option<crate::topology::events::PlanAmended>,
+    pub(crate) composed_from: Option<crate::topology::events::RunStarted4>,
 }
 
 impl ResumeOptions {
@@ -146,6 +147,7 @@ impl ResumeOptions {
             wait_on_block: None,
             budget_usd: None,
             amendment: None,
+            composed_from: None,
         }
     }
 }
