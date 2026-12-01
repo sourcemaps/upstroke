@@ -54,6 +54,11 @@ every refusal says what the task gets instead:
 | `min=wat` | unknown min tier; **no floor** | routing's own choice; no valid floor was supplied |
 | `kind=fix kind=docs` | repeated; the last applies | the last value, parseable or not; the earlier one is not parsed |
 
+Four rows give a plan's default: `id=`, `kind=wat`, `tier=wat` and
+`min=wat`. Read as an edit (`ReadAs::Edit`), a section takes none of them:
+the attribute stays unwritten, and its warning ends with what holds for an
+edit.
+
 A value's warning is about the value that applies: `min=wat min=frontier`
 warns that `min` is repeated and binds `frontier`, and never says no floor
 binds. A successful parse returns warnings in `Parsed::warnings`.
@@ -240,6 +245,15 @@ does not lie within `slice` on character boundaries: the caller keeps the
 slice whole and says so, since a body cut at the wrong bytes would hand the
 agent prose with a hole in it.
 
+## `pub(super) enum ReadAs {`
+
+Which reader an annotation is read for: a plan's (`Plan`, the default),
+where a refused value falls back to the plan's default, or an edit's
+(`Edit`), where the attribute stays unwritten. The plan reader passes
+`Plan` and the edit reader, `parse_edit_file`, passes `Edit`, both through
+`section_draft`; only the four value refusals above read it, to end their
+warnings with what holds for an edit.
+
 ## `#[derive(Default)]`
 
 ---------------------------------------------------------------------------
@@ -317,12 +331,13 @@ the attribute is absent.
 
 The attribute names the grammar knows, one table for parsing and naming.
 
-## `fn parse_annotation(body: &str, ctx: &str, warnings: &mut Vec<String>) -> Annotation {`
+## `fn parse_annotation(`
 
 Whitespace-separated `key=value` tokens. The module doc's table is the
-contract; each refusal below says what the task gets instead. Tokens are
-gathered first and the last value of each attribute is parsed afterwards,
-so a warning about a value is always about the value that applies.
+contract; each refusal below says what the task gets instead, or what
+holds for an edit. Tokens are gathered first and the last value of each
+attribute is parsed afterwards, so a warning about a value is always about
+the value that applies.
 
 ## `let mut values: Vec<(Key, &str)> = Vec::new();`
 
