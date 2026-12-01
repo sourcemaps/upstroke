@@ -17,8 +17,9 @@ The export reads only the named, non-live run's event log and `plan.normalized.j
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
 text, and appends and writes nothing. Applying an edit is not built: without `--dry-run` the
-command refuses before it reads anything. The file holds one `##` or `###` section per task, read
-by the plan reader's own section reader; a section's title, body, acceptance criteria and path
+command refuses before it reads anything. The file is read to its end, as `validate` reads a plan,
+so a file piped to the command is read in full. The file holds one `##` or `###` section per task,
+read by the plan reader's own section reader; a section's title, body, acceptance criteria and path
 hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
 is defaulted. Each section names its task with `id=`. A warning of the file's reader, a file with
 no section, a section whose `id=` is missing or empty, an id the run does not have, and a `kind`,
@@ -29,8 +30,10 @@ run's fold, at the log's committed lines, is
 offered one `plan_amended` record holding one edit per section, and the command prints its answer:
 `would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
 (§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and
-is reported as not checked. Control characters in the file's or the log's text are printed visibly.
-The exit code is 0 when the fold would admit the edit and 1 otherwise.
+is reported as not checked, with the command that resumes it: for a budget stop the run-end
+report's `upstroke resume <id> --budget <usd>`, otherwise `upstroke resume <id>`. Control
+characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
+would admit the edit and 1 otherwise.
 
 A command stopped by an error prints `error:` and the reason on stderr. The reason may span lines,
 as a failed plan validation's list does, and every line after the first is indented two spaces, so
