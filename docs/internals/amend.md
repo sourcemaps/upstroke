@@ -50,11 +50,14 @@ before anything else can be. Asking the fold about this log as it stands would o
 `RunIsOver`. That says nothing about the edit. The useful answer is what the fold would say
 after the resume, and giving it means folding what the resume would append first. That needs
 the fold's help, which is not built. So the command says the run is not checked and gives the
-command that resumes it. A run that finished complete or halted is terminal. The fold is asked
+command that resumes it. For a run stopped at its budget, that is the command the run-end
+report gives, `upstroke resume <id> --budget <usd>`, written by the report's own
+`RunReport::budget_resume_command`, so the two cannot drift; a parked run is given
+`upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
 about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
-`observe` and `util::read_file_bounded`, and through nothing else. It appends no record and
+`observe` and `std::fs::read`, and through nothing else. It appends no record and
 writes no file. It takes no lock of its own, but the observer's liveness probe
 (`rundir::is_running`) takes one on Unix: before and after each attempt at a stable read of the
 log, when the run's lock exists and no process holds it, the probe takes the exclusive side of
@@ -87,8 +90,11 @@ In order:
    Its unknown and ambiguous errors are returned as they are.
 2. Observe the run. A log that is not schema 4 is refused: `upstroke amend` reads schema-4
    runs only.
-3. Read the file. A read error is `UpstrokeError::Io`, and bytes that are not UTF-8 are a
-   refusal naming the file. Neither is a file problem, because there is no edit to judge.
+3. Read the file to its end with `std::fs::read`, the read `config::snapshot_file` makes of the
+   plan `validate` reads. It is not bounded by the length the file's metadata reports, so an
+   edit file piped to the command is read in full; as for a plan, nothing bounds a source that
+   never ends. A read error is `UpstrokeError::Io`, and bytes that are not UTF-8 are a refusal
+   naming the file. Neither is a file problem, because there is no edit to judge.
 4. Compose the edits against the observer's registry.
 
 Then the answer. Any file problem is the answer, and the fold is not asked. Otherwise a run
@@ -114,6 +120,7 @@ warning when the run is live. Then the answer:
   acceptance and path hints it changes.
 - **Refuse:** the fold's own text, then each edit.
 - **File problems:** each problem.
-- **Stopped:** why the run was not checked, and the resume command.
+- **Stopped:** why the run was not checked, and the command that resumes it: for a budget stop,
+  the run-end report's, from `RunReport::budget_resume_command`.
 
 Last, always, `nothing was appended or written`.
