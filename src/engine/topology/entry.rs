@@ -748,7 +748,15 @@ impl ResumeVerified {
         let run = TopologyRun::resumed(handle, inputs, ceiling)
             .with_spend_approval(config.ask_before.frontier_escalation_over_usd)
             .with_notifiers(notifiers);
-        finish(run, &driving, harness, warnings, opts.amendment.clone())
+        finish(
+            run,
+            &driving,
+            harness,
+            warnings,
+            opts.amendment
+                .clone()
+                .map(|record| (opts.composed_from.as_ref(), record)),
+        )
     }
 }
 
@@ -877,7 +885,7 @@ fn finish(
     driving: &Driving,
     harness: &Harness<'_>,
     mut warnings: Vec<String>,
-    amendment: Option<PlanAmended>,
+    amendment: Option<(Option<&RunStarted4>, PlanAmended)>,
 ) -> Result<RunReport, UpstrokeError> {
     let outcome = drive(&mut run, driving, harness, amendment)?;
     warnings.extend(run.warnings().iter().cloned());
@@ -897,7 +905,7 @@ fn drive(
     run: &mut TopologyRun,
     driving: &Driving,
     harness: &Harness<'_>,
-    amendment: Option<PlanAmended>,
+    amendment: Option<(Option<&RunStarted4>, PlanAmended)>,
 ) -> Result<RunOutcome, UpstrokeError> {
     let sleeper: &dyn Sleeper = harness.sleeper.unwrap_or(&RealSleeper);
     let default_answers = DeliveredFirst::new(
@@ -935,8 +943,8 @@ fn drive(
         halts_run: driving.halts_run,
     };
     let mut hooks = NoTopologyHooks::new();
-    if let Some(record) = amendment {
-        run.offer_amendment(record, &seams, &mut hooks)?;
+    if let Some((composed_from, record)) = amendment {
+        run.offer_amendment(composed_from, record, &seams, &mut hooks)?;
     }
     let mut progress = match harness.adapters.shared() {
         Some(adapters) => {

@@ -1781,10 +1781,24 @@ impl TopologyRun {
 
     pub(super) fn offer_amendment(
         &mut self,
+        composed_from: Option<&RunStarted4>,
         record: crate::topology::events::PlanAmended,
         seams: &RunSeams<'_>,
         hooks: &mut dyn TopologyHooks,
     ) -> Result<(), UpstrokeError> {
+        if let Some(composed) =
+            composed_from.filter(|composed| self.handle.fold.started() != Some(*composed))
+        {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "this resume's amendment was composed from another log: its `run_started` \
+                     record (run {:?}) is not this run's (run {:?}), and an amendment's edits \
+                     name tasks by their keys in the log it was composed from. The amendment \
+                     was not appended and nothing was dispatched",
+                    composed.run_id, self.identity.run_id
+                ),
+            });
+        }
         let _cleanup_scope = self.handle.cleanup_scope();
         self.emit(
             TopologyEventBody::PlanAmended { data: record },
