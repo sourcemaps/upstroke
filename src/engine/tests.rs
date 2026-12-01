@@ -29702,6 +29702,132 @@ fn an_applied_amendment_is_replayed_and_the_same_edit_offered_again_is_refused_a
     }
 }
 
+/// r158: a resume handed an amendment for a run whose log is not schema 4 refuses it before any
+/// lock, whether the log is legacy or its header cannot be probed, and changes none of its files.
+#[test]
+fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::registry::TaskKey;
+
+    let files_under = |root: &Path| {
+        let mut files = std::collections::BTreeMap::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).expect("a directory under the run") {
+                let path = entry.expect("an entry under the run").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    let bytes = fs::read(&path).expect("a file under the run");
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("a path under the run's directory")
+                        .to_path_buf();
+                    files.insert(relative, bytes);
+                }
+            }
+        }
+        files
+    };
+    let refused_as_not_schema_4 = |said: &str| {
+        said.contains("an amendment is a record of a schema-4 run's log")
+            && said.contains("Nothing was locked, appended or dispatched")
+    };
+    let record = PlanAmended {
+        amendment: AmendmentId("a-fedcba9876543210fedcba9876543210".to_owned()),
+        author: AmendmentAuthor::Human {
+            via: "resume --amend".to_owned(),
+        },
+        basis: "The run's first task is offered a new body.".to_owned(),
+        ops: vec![AmendOp::EditSpec {
+            key: TaskKey(0),
+            title: "Doomed".to_owned(),
+            body: "Make the widget in one named format.".to_owned(),
+            acceptance: vec!["The widget builds.".to_owned()],
+            path_hints: vec!["src/widget.rs".to_owned()],
+        }],
+    };
+
+    let (_tree, repo, run_id) = parked_run("amend-not-schema-4");
+    let source = fake(Effect::EditFile);
+    let public = rundir::public_dir(&repo, &run_id);
+    let legacy = fs::read_to_string(public.join("events.jsonl")).expect("the legacy log");
+    assert!(
+        legacy
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("\"schema\":3")),
+        "the parked run's log is schema 3"
+    );
+    let mut resume = resume_options(&repo, &run_id);
+    resume.amendment = Some(record.clone());
+    let before = files_under(&public);
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a schema-3 run is refused")
+        .to_string();
+    assert!(
+        refused_as_not_schema_4(&refused) && refused.contains(&run_id),
+        "a schema-3 run refuses the amendment: {refused}"
+    );
+    assert_eq!(
+        files_under(&public),
+        before,
+        "the refused resume changed a file of the schema-3 run"
+    );
+
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a schema-3 run is refused under a held lock")
+        .to_string();
+    drop(held);
+    assert!(
+        refused_as_not_schema_4(&refused) && !refused.contains("already driving worktree"),
+        "with the worktree lock held, the amendment's refusal came before any lock: {refused}"
+    );
+    assert_eq!(
+        files_under(&public),
+        before,
+        "the refused resume under a held lock changed a file of the schema-3 run"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+
+    let unprobed_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    let header = "{\"event\":\"run_started\",\"data\":[1,\"01ARZ3NDEKTSV4RRFFQ69G5FAV\"]}\n";
+    let unprobed = rundir::public_dir(&repo, unprobed_id);
+    fs::create_dir_all(&unprobed).expect("a run directory");
+    fs::write(unprobed.join("events.jsonl"), header).expect("a header the router cannot probe");
+    assert_eq!(
+        rundir::resolve_run_id(&repo, unprobed_id).expect("the resolver admits the id"),
+        unprobed_id,
+        "the resolver reads the log's first line as a committed run_started"
+    );
+    assert!(
+        crate::topology::schema::probe_header(header.as_bytes()).is_err(),
+        "the router's probe cannot read the log's header"
+    );
+    let before = files_under(&unprobed);
+    let mut resume = resume_options(&repo, unprobed_id);
+    resume.amendment = Some(record);
+    let held = WorktreeLock::acquire(&repo).expect("the held-lock control");
+    let refused = resume_with(&resume, &source)
+        .expect_err("an amendment for a log the router cannot probe is refused")
+        .to_string();
+    drop(held);
+    assert!(
+        refused_as_not_schema_4(&refused)
+            && refused.contains(unprobed_id)
+            && !refused.contains("already driving worktree")
+            && !refused.contains("never recorded a committed run_started"),
+        "with the worktree lock held, the amendment's refusal came before any lock: {refused}"
+    );
+    assert_eq!(
+        files_under(&unprobed),
+        before,
+        "the refused resume changed the log the router cannot probe"
+    );
+    drop(WorktreeLock::acquire(&repo).expect("no-leak check: no worktree lock is left held"));
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]
