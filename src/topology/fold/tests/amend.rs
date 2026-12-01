@@ -821,3 +821,29 @@ fn a_replay_checks_the_recorded_digest_before_an_amendment_applies() {
         "a `run_started` recording the amended digest is refused before the amendment applies"
     );
 }
+
+#[test]
+fn a_dispatch_refused_against_edited_hints_does_not_call_them_frozen() {
+    let base = sha("base");
+    let mut fold = started();
+    let mut log = vec![run_started_event()];
+    let old_region = dispatch(ALPHA, 0, &base);
+    accepts(&fold, &old_region);
+
+    let hints = edit(ALPHA, "alpha", &["src/moved/*.rs", "build.rs"]);
+    let amend = amendment("amend-hints", vec![hints]);
+    record(&mut fold, &mut log, amend);
+    let refused = refused_live_and_on_replay(&fold, &log, &old_region);
+    let FoldError::MalformedEntry { key, detail, .. } = &refused else {
+        panic!("the old region's dispatch is refused as a malformed entry: {refused:?}");
+    };
+    assert_eq!(*key, ALPHA.0, "the refusal names alpha's key");
+    assert!(
+        detail.contains("this entry's path hints derive"),
+        "the refusal speaks of this entry's path hints: {detail}"
+    );
+    assert!(
+        !detail.contains("frozen"),
+        "hints an amendment may have edited are not called frozen: {detail}"
+    );
+}

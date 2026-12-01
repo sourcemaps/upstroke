@@ -3018,7 +3018,7 @@ fn a_dispatch_that_records_a_region_the_hints_do_not_derive_is_refused() {
         };
         assert_eq!(*named, key.0, "{label}: the refusal names another task");
         assert!(
-            detail.contains("frozen path hints derive"),
+            detail.contains("this entry's path hints derive"),
             "{label}: the refusal does not say what it derived: {detail}"
         );
     }
