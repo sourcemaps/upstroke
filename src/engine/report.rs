@@ -133,6 +133,8 @@ pub struct RunReport {
     pub questions_in_log: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unattributed_cost_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub amendments: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -214,7 +216,7 @@ impl RunReport {
     ) -> Self {
         use crate::events::RunOutcome as Finished;
         use crate::topology::events::{
-            AttemptNumber, AttemptStarted4, GenerationId, TopologyEventBody,
+            AttemptNumber, AttemptStarted4, GenerationId, PlanAmended, TopologyEventBody,
         };
         use crate::topology::fold::TaskState as Topology;
         use crate::topology::registry::TaskKey;
@@ -224,6 +226,7 @@ impl RunReport {
         let mut starts: BTreeMap<(TaskKey, GenerationId, AttemptNumber), &AttemptStarted4> =
             BTreeMap::new();
         let mut exceeded = None;
+        let mut amended: Vec<&PlanAmended> = Vec::new();
         for event in events {
             match &event.body {
                 TopologyEventBody::TaskMerged { data } => {
@@ -264,6 +267,7 @@ impl RunReport {
                         .push(data.attempt.as_ref().clone());
                 }
                 TopologyEventBody::BudgetExceeded { data } => exceeded = Some(data),
+                TopologyEventBody::PlanAmended { data } => amended.push(data),
                 _ => {}
             }
         }
@@ -280,6 +284,16 @@ impl RunReport {
                     |entry| entry.display_id.as_str().to_owned(),
                 )
         };
+        let amendments = amended
+            .iter()
+            .map(|record| {
+                amendment_row(record, |key| {
+                    fold.registry()
+                        .and_then(|registry| registry.get(key))
+                        .map(|entry| entry.display_id.as_str())
+                })
+            })
+            .collect();
         let open: Vec<&crate::topology::fold::OpenQuestion> = fold
             .open_questions()
             .map(|questions| questions.values().collect())
@@ -482,8 +496,67 @@ impl RunReport {
             interrupted: outcome.is_none(),
             questions_in_log: true,
             unattributed_cost_incomplete: integration.unattributed_spend_unknown(),
+            amendments,
         }
     }
+}
+
+fn quoted(text: &str, max: usize) -> String {
+    let end = text
+        .char_indices()
+        .map(|(start, c)| start + c.len_utf8())
+        .take_while(|end| *end <= max)
+        .last()
+        .unwrap_or(0);
+    let kept = text.get(..end).unwrap_or_default();
+    let mut out = String::with_capacity(kept.len() + 2);
+    out.push('"');
+    for c in kept.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    if end < text.len() {
+        out.push('…');
+    }
+    out
+}
+
+fn amendment_row<'a>(
+    record: &crate::topology::events::PlanAmended,
+    name: impl Fn(crate::topology::registry::TaskKey) -> Option<&'a str>,
+) -> String {
+    use crate::topology::events::{AmendOp, AmendmentAuthor};
+
+    let via = match &record.author {
+        AmendmentAuthor::Human { via } => via,
+    };
+    let mut tasks = record
+        .ops
+        .iter()
+        .take(8)
+        .map(|op| match op {
+            AmendOp::EditSpec { key, .. } => {
+                name(*key).map_or_else(|| format!("k{}", key.0), |id| quoted(id, 64))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if record.ops.len() > 8 {
+        let _ = write!(tasks, ", and {} more", record.ops.len() - 8);
+    }
+    let mut row = format!(
+        "{} [human via {}] {tasks}",
+        quoted(&record.amendment.0, 64),
+        quoted(via, 40)
+    );
+    if !record.basis.is_empty() {
+        let _ = write!(row, " — {}", quoted(&record.basis, 120));
+    }
+    row
 }
 
 fn derived_blocked(
@@ -631,6 +704,7 @@ pub(super) fn build_report(header: ReportHeader<'_>, plan: &Plan, state: &RunSta
         interrupted,
         questions_in_log: false,
         unattributed_cost_incomplete: false,
+        amendments: Vec::new(),
     }
 }
 
@@ -938,6 +1012,7 @@ impl RunReport {
                 ));
             }
         }
+        self.push_amendments(&mut out);
         out.push(format_args!(
             "total: ${:.4}{} (api-equivalent)",
             self.total_cost_usd,
@@ -1101,6 +1176,23 @@ impl RunReport {
             ));
         }
         out.into_string()
+    }
+
+    #[must_use]
+    pub fn render_amendments(&self) -> String {
+        let mut out = util::terminal::TerminalLines::default();
+        self.push_amendments(&mut out);
+        out.into_string()
+    }
+
+    fn push_amendments(&self, out: &mut util::terminal::TerminalLines) {
+        if self.amendments.is_empty() {
+            return;
+        }
+        out.push(format_args!("amendments ({}):", self.amendments.len()));
+        for row in &self.amendments {
+            out.push(format_args!("  {row}"));
+        }
     }
 }
 

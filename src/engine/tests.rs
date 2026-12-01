@@ -9408,6 +9408,7 @@ fn empty_report() -> RunReport {
         interrupted: false,
         questions_in_log: false,
         unattributed_cost_incomplete: false,
+        amendments: Vec::new(),
     }
 }
 

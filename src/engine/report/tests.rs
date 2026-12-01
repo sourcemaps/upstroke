@@ -57,6 +57,7 @@ fn report() -> RunReport {
         interrupted: false,
         questions_in_log: false,
         unattributed_cost_incomplete: false,
+        amendments: Vec::new(),
     }
 }
 
@@ -568,4 +569,111 @@ fn a_committed_task_whose_review_spend_is_unknown_says_so_though_no_pass_is_on_r
     let rendered = unreviewed.render();
     assert!(rendered.contains("worker $0.0100)"), "{rendered}");
     assert!(!rendered.contains("+ review"), "{rendered}");
+}
+
+#[test]
+fn a_recorded_text_is_cut_on_a_character_boundary_and_quoted_untrimmed() {
+    assert_eq!(quoted("t1", 64), "\"t1\"");
+    assert_eq!(quoted(" a ", 64), "\" a \"");
+    assert_eq!(quoted(" ", 64), "\" \"");
+    assert_eq!(quoted("", 64), "\"\"");
+    assert_eq!(quoted("abcd", 4), "\"abcd\"");
+    assert_eq!(quoted("abcde", 4), "\"abcd\"…");
+    assert_eq!(quoted("abé", 3), "\"ab\"…");
+    assert_eq!(quoted("abé", 4), "\"abé\"");
+    assert_eq!(quoted("a\"b\\c", 64), "\"a\\\"b\\\\c\"");
+    assert_eq!(quoted("ab\"", 3), "\"ab\\\"\"");
+    assert_eq!(quoted("ab\"c", 3), "\"ab\\\"\"…");
+    assert_eq!(quoted("a\u{1b}b", 64), "\"a\u{1b}b\"");
+}
+
+#[test]
+fn an_amendment_row_names_what_its_record_holds() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::registry::TaskKey;
+
+    fn amended(id: &str, via: &str, basis: &str, keys: &[u32]) -> PlanAmended {
+        PlanAmended {
+            amendment: AmendmentId(id.to_owned()),
+            author: AmendmentAuthor::Human {
+                via: via.to_owned(),
+            },
+            basis: basis.to_owned(),
+            ops: keys
+                .iter()
+                .map(|key| AmendOp::EditSpec {
+                    key: TaskKey(*key),
+                    title: String::new(),
+                    body: String::new(),
+                    acceptance: Vec::new(),
+                    path_hints: Vec::new(),
+                })
+                .collect(),
+        }
+    }
+    let long64 = "n".repeat(64);
+    let long65 = "n".repeat(65);
+    let hostile_name = "name\u{1b}\u{7}\n\"y".to_owned();
+    let names: std::collections::BTreeMap<u32, String> = (0..=8)
+        .map(|key| (key, format!("t{}", key + 1)))
+        .chain([
+            (10, long64.clone()),
+            (11, long65.clone()),
+            (12, hostile_name.clone()),
+        ])
+        .collect();
+    let lookup = |key: TaskKey| names.get(&key.0).map(String::as_str);
+    let a3 = "a-33333333333333333333333333333333";
+    let a4 = "a-44444444444444444444444444444444";
+    let via = "resume --amend";
+    assert_eq!(
+        amendment_row(&amended(a3, via, "the paths moved", &[0, 1]), lookup),
+        "\"a-33333333333333333333333333333333\" [human via \"resume --amend\"] \"t1\", \"t2\" — \"the paths moved\""
+    );
+    assert_eq!(
+        amendment_row(&amended(a4, via, "", &[0]), lookup),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] \"t1\""
+    );
+    assert_eq!(
+        amendment_row(&amended(a4, via, "   ", &[0]), lookup),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] \"t1\" — \"   \""
+    );
+    assert_eq!(
+        amendment_row(&amended(a4, via, "", &[0, 1, 2, 3, 4, 5, 6, 7]), lookup),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] \"t1\", \"t2\", \"t3\", \"t4\", \"t5\", \"t6\", \"t7\", \"t8\""
+    );
+    assert_eq!(
+        amendment_row(&amended(a4, via, "", &[0, 1, 2, 3, 4, 5, 6, 7, 8]), lookup),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] \"t1\", \"t2\", \"t3\", \"t4\", \"t5\", \"t6\", \"t7\", \"t8\", and 1 more"
+    );
+    assert_eq!(
+        amendment_row(&amended(a4, via, "", &[9]), lookup),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] k9"
+    );
+    let id64 = format!("a-{}", "3".repeat(62));
+    let id65 = format!("a-{}", "3".repeat(63));
+    let via40 = "v".repeat(40);
+    let via41 = "v".repeat(41);
+    let basis120 = "b".repeat(120);
+    let basis121 = "b".repeat(121);
+    assert_eq!(
+        amendment_row(&amended(&id64, &via40, &basis120, &[10]), lookup),
+        format!("\"{id64}\" [human via \"{via40}\"] \"{long64}\" — \"{basis120}\"")
+    );
+    assert_eq!(
+        amendment_row(&amended(&id65, &via41, &basis121, &[11]), lookup),
+        format!("\"{id64}\"… [human via \"{via40}\"…] \"{long64}\"… — \"{basis120}\"…")
+    );
+    assert_eq!(
+        amendment_row(
+            &amended(
+                "a-\u{1b}[2J\u{7}\n\"id",
+                "via\u{1b}\u{7}\n\"x",
+                "basis\u{1b}\u{7}\n\"z",
+                &[12]
+            ),
+            lookup
+        ),
+        "\"a-\u{1b}[2J\u{7}\n\\\"id\" [human via \"via\u{1b}\u{7}\n\\\"x\"] \"name\u{1b}\u{7}\n\\\"y\" — \"basis\u{1b}\u{7}\n\\\"z\""
+    );
 }
