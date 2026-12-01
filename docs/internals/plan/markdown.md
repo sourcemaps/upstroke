@@ -101,8 +101,11 @@ The edit file's reader: a second entry over the plan reader's own section
 reader, `split_sections`, and draft builder, `section_draft`. A section of
 an edit file therefore reads exactly as the same section of a plan does,
 with the same warnings for an unknown, malformed or repeated attribute, a
-second annotation or an unterminated one. It stops before the assembler,
-so it raises none of the assembler's warnings.
+second annotation or an unterminated one. A warning about a value the
+reader refuses (an empty `id`, an unknown `kind`, `tier` or `min`) ends
+with what holds for an edit, where the plan reader's ends with its
+default. It stops before the assembler, so it raises none of the
+assembler's warnings.
 
 Nothing is defaulted. An edit file names tasks of a run that already
 exists, and a default would invent an id, a kind or a dependency the run

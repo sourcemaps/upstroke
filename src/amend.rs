@@ -194,7 +194,9 @@ fn compose(
     for section in file.sections {
         let title = &section.title;
         let Some(id) = section.written.id.as_deref() else {
-            problems.push(format!("section `{title}` names no task: it has no id="));
+            problems.push(format!(
+                "section `{title}` names no task: its id= is missing or empty"
+            ));
             continue;
         };
         let Some(entry) = registry.key_of(id).and_then(|key| registry.get(key)) else {
@@ -265,7 +267,7 @@ fn list<T: Display>(written: Option<&[String]>, run: &[T]) -> Option<(String, St
     if written_names == run_names {
         return None;
     }
-    Some((written.join(","), run.join(",")))
+    Some((format!("{written:?}"), format!("{run:?}")))
 }
 
 fn when_written(names: &[String]) -> Option<&[String]> {
@@ -796,7 +798,7 @@ mod tests {
             (
                 "unnamed.md",
                 "## Build the lexer\nTurn the source text into tokens.\n".to_owned(),
-                "section `Build the lexer` names no task: it has no id=".to_owned(),
+                "section `Build the lexer` names no task: its id= is missing or empty".to_owned(),
             ),
             ("unknown.md", PRINTER.to_owned(), not_a_task.to_owned()),
             (
@@ -817,17 +819,17 @@ mod tests {
             (
                 "depends.md",
                 lexer_writing("depends=checks"),
-                differs("depends", "checks", "parser"),
+                differs("depends", "[\"checks\"]", "[\"parser\"]"),
             ),
             (
                 "needs.md",
                 lexer_writing("needs=tokens"),
-                differs("needs", "tokens", "grammar"),
+                differs("needs", "[\"tokens\"]", "[\"grammar\"]"),
             ),
             (
                 "out.md",
                 lexer_writing("out=grammar"),
-                differs("out", "grammar", "tokens"),
+                differs("out", "[\"grammar\"]", "[\"tokens\"]"),
             ),
         ];
         for (name, text, problem) in &rows {
@@ -1021,11 +1023,88 @@ mod tests {
         assert!(!render.contains('\r'), "{render:?}");
         assert_eq!(render.lines().count(), 5, "{render:?}");
         let problems = [
-            "section `Build \\u{1b}[31mthe lexer` names no task: it has no id=",
+            "section `Build \\u{1b}[31mthe lexer` names no task: its id= is missing or empty",
             "section `Check the tokens`: id=\\u{1b}[2Jlexer is not a task of this run",
         ];
         let file = repo.join("escapes.md");
         assert_eq!(render, not_an_edit(&run, &file, &problems));
         assert!(!dry.admitted());
+    }
+
+    #[test]
+    fn a_differing_list_is_printed_name_by_name() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-lists");
+        let repo = tree.path();
+        let plan = "## Producer\n<!-- upstroke: id=a,b -->\n\n\
+                    ## Consumer\n<!-- upstroke: id=consumer -->\n";
+        let parsed = crate::plan::markdown::MarkdownPlanAdapter
+            .parse_with_warnings(plan)
+            .expect("a plan whose producer's id holds a comma parses");
+        let run = Schema4Run::started_with(repo, RUN, parsed.plan);
+
+        let rows = [
+            (
+                "two-names.md",
+                "## Changed consumer\n<!-- upstroke: id=consumer depends=a,b -->\n",
+                "section `Changed consumer` (task consumer): depends=[\"a\", \"b\"] differs from \
+                 the run's depends=[\"a,b\"]; an edit changes only title, body, acceptance and \
+                 path hints",
+            ),
+            (
+                "no-names.md",
+                "## Changed consumer\n<!-- upstroke: id=consumer depends= -->\n",
+                "section `Changed consumer` (task consumer): depends=[] differs from the run's \
+                 depends=[\"a,b\"]; an edit changes only title, body, acceptance and path hints",
+            ),
+            (
+                "escaped-name.md",
+                "## Changed consumer\n<!-- upstroke: id=consumer depends=q\"r\\s -->\n",
+                "section `Changed consumer` (task consumer): depends=[\"q\\\"r\\\\s\"] differs \
+                 from the run's depends=[\"a,b\"]; an edit changes only title, body, acceptance \
+                 and path hints",
+            ),
+        ];
+        for (name, text, problem) in rows {
+            let dry = dry_run_of(repo, name, &[text]);
+            assert_eq!(
+                dry.render(),
+                not_an_edit(&run, &repo.join(name), &[problem])
+            );
+            assert!(!dry.admitted(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_refused_value_is_reported_with_no_plan_default() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-refused-values");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let text = "## Fix the parser\n\
+                    <!-- upstroke: id= kind=mistyped tier=mistyped min=mistyped -->\n";
+        let dry = dry_run_of(repo, "mistyped.md", &[text]);
+        let render = dry.render();
+        let problems = [
+            "empty id in section `Fix the parser`; an edit derives no id from the title",
+            "unknown kind `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "unknown tier `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "unknown min tier `mistyped` in section `Fix the parser`; an edit changes only \
+             title, body, acceptance and path hints",
+            "section `Fix the parser` names no task: its id= is missing or empty",
+        ];
+        let file = repo.join("mistyped.md");
+        assert_eq!(render, not_an_edit(&run, &file, &problems));
+        assert!(!dry.admitted());
+        let plan_clauses = [
+            "the id is derived from the title",
+            "falling back to heuristics",
+            "ignored, routing chooses the tier",
+            "ignored, so no floor binds and the task may run at any tier",
+        ];
+        for clause in plan_clauses {
+            assert!(!render.contains(clause), "{clause}: {render}");
+        }
     }
 }

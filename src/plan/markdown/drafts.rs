@@ -5,7 +5,7 @@ use std::ops::Range;
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 
 use super::annotation::{
-    Annotation, AnnotationSink, HtmlAccumulator, OPEN, strip_spans, upstroke_body,
+    Annotation, AnnotationSink, HtmlAccumulator, OPEN, ReadAs, strip_spans, upstroke_body,
 };
 use super::hints::{collect_code_hint, collect_text_hints};
 use super::sections::{Section, is_acceptance_header, strip_trailing_colon};
@@ -20,7 +20,12 @@ pub(super) struct Draft {
     pub(super) annotation: Annotation,
 }
 
-pub(super) fn section_draft(raw: &str, section: &Section, warnings: &mut Vec<String>) -> Draft {
+pub(super) fn section_draft(
+    raw: &str,
+    section: &Section,
+    read_as: ReadAs,
+    warnings: &mut Vec<String>,
+) -> Draft {
     let ctx = format!("section `{}`", section.title);
     let mut draft = Draft {
         title: section.title.clone(),
@@ -33,7 +38,10 @@ pub(super) fn section_draft(raw: &str, section: &Section, warnings: &mut Vec<Str
         ));
         return draft;
     };
-    let mut sink = AnnotationSink::default();
+    let mut sink = AnnotationSink {
+        read_as,
+        ..AnnotationSink::default()
+    };
     for inline in &section.inline_annotations {
         sink.accept(inline, &ctx, warnings);
     }
