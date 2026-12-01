@@ -806,13 +806,17 @@ funnel asks the fold first, and a refusal ends the resume with the fold's own te
 appended for the record and nothing is dispatched, `run_resumed` stands with no `run_finished`, as
 after any interrupted incarnation, and the run is resumable as it stands. A log that is not
 schema 4, or whose header cannot be probed, refuses a resume handed a record before any lock;
-a run another process holds is refused at the worktree lock first, as any resume is; a finished
-run is refused by recovery, as any resume of it is. A crash before the append leaves the run
-holding no amendment, though recovery's own records stand; a torn append is discarded as any torn
-tail is, and the amendment is absent; after the append, every replay applies the record. An append
-that writes its line and then reports an error has applied the record all the same, and every
-replay applies it. A run whose halt was recorded before a crash can take the record and then
-closes halted with nothing dispatched. A repeat is refused: a record whose id is in the log is
+a run another process holds is refused as any resume of it is, at the worktree lock unless a check
+before the locks refuses first; a run that finished complete or halted is refused by recovery, as
+any resume of it is, and one that finished parked or at its budget resumes and its fold judges the
+record. A crash before the append leaves the run holding no amendment, though recovery's own
+records stand; a torn append is discarded as any torn tail is, and the amendment is absent; after
+the append, every replay applies the record. An append that writes its line and then reports an
+error ends the resume with nothing dispatched, and its error says what the log's proven prefix
+holds: the line present, and every replay applies the record; absent, and none does; or
+undetermined, when the prefix could not be proven, and then neither is asserted and the next resume
+proves one before it acts. A run whose halt was recorded before a crash can take the record and
+then closes halted with nothing dispatched. A repeat is refused: a record whose id is in the log is
 refused as already applied, and the amendment stands, so the run is resumed without one; a record
 under another id whose edits change nothing is refused as unchanged, and nothing of it is applied.
 
