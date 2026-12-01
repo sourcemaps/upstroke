@@ -801,6 +801,10 @@ impl RunReport {
         !self.questions_in_log
     }
 
+    pub(crate) fn budget_resume_command(run_id: &str) -> String {
+        format!("upstroke resume {run_id} --budget <usd>")
+    }
+
     pub fn render(&self) -> String {
         let mut out = util::terminal::TerminalLines::default();
         out.push(format_args!("run: {}", self.run_id));
@@ -979,8 +983,8 @@ impl RunReport {
                     self.branch
                 ));
                 out.push(format_args!(
-                    "    upstroke resume {} --budget <usd>",
-                    self.run_id
+                    "    {}",
+                    Self::budget_resume_command(&self.run_id)
                 ));
             }
             RunOutcome::Parked => {
