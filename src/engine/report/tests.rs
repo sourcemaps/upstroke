@@ -677,3 +677,116 @@ fn an_amendment_row_names_what_its_record_holds() {
         "\"a-\u{1b}[2J\u{7}\n\\\"id\" [human via \"via\u{1b}\u{7}\n\\\"x\"] \"name\u{1b}\u{7}\n\\\"y\" — \"basis\u{1b}\u{7}\n\\\"z\""
     );
 }
+
+#[test]
+fn a_schema_4_report_lists_each_amendment_of_its_log_in_order() {
+    use crate::engine::topology::settle::tests::{ALEPH, BET, dispatch, ev, started};
+    use crate::topology::events::{
+        AmendOp, AmendmentAuthor, AmendmentId, PlanAmended, TopologyEventBody,
+    };
+
+    let a3 = "a-33333333333333333333333333333333";
+    let a4 = "a-44444444444444444444444444444444";
+    let via = "resume --amend";
+    let edit = |key| AmendOp::EditSpec {
+        key,
+        title: String::new(),
+        body: String::new(),
+        acceptance: Vec::new(),
+        path_hints: Vec::new(),
+    };
+    let first = PlanAmended {
+        amendment: AmendmentId(a3.to_owned()),
+        author: AmendmentAuthor::Human {
+            via: via.to_owned(),
+        },
+        basis: "the paths moved".to_owned(),
+        ops: vec![edit(ALEPH), edit(BET)],
+    };
+    let second = PlanAmended {
+        amendment: AmendmentId(a4.to_owned()),
+        author: AmendmentAuthor::Human {
+            via: via.to_owned(),
+        },
+        basis: String::new(),
+        ops: vec![edit(ALEPH)],
+    };
+    let fold = started();
+    let events = vec![
+        dispatch(ALEPH, 1),
+        ev(TopologyEventBody::PlanAmended { data: first }),
+        dispatch(BET, 1),
+        ev(TopologyEventBody::PlanAmended { data: second }),
+    ];
+    let without = vec![dispatch(ALEPH, 1), dispatch(BET, 1)];
+    let report = RunReport::from_topology(&fold, &events, Vec::new());
+    let rows = vec![
+        "\"a-33333333333333333333333333333333\" [human via \"resume --amend\"] \"aleph\", \"bet\" — \"the paths moved\"".to_owned(),
+        "\"a-44444444444444444444444444444444\" [human via \"resume --amend\"] \"aleph\"".to_owned(),
+    ];
+    assert_eq!(report.amendments, rows);
+    let block = format!("amendments (2):\n  {}\n  {}\n", rows[0], rows[1]);
+    assert_eq!(report.render_amendments(), block);
+    let plain = RunReport::from_topology(&fold, &without, Vec::new()).render();
+    let (head, tail) = plain.split_once("\ntotal: ").expect("a total line");
+    assert_eq!(report.render(), format!("{head}\n{block}total: {tail}"));
+    assert!(
+        RunReport::from_topology(&fold, &[], Vec::new())
+            .render_amendments()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_report_with_no_amendment_prints_and_serializes_what_master_did() {
+    use crate::engine::topology::settle::tests::started;
+
+    let legacy = report();
+    let rendered = format!(
+        concat!(
+            "run: run-1\n",
+            "branch: upstroke/run-1 (return with: git switch -)\n",
+            "gates: check [from config]\n",
+            "  t1: committed abc123 — do the task [small ok] (1.0s, worker $0.0100 + review reviewer $0.0200)\n",
+            "open questions (1):\n",
+            "  q-1 [unblock] — need a decision\n",
+            "  payloads: .upstroke{sep}runs{sep}run-1{sep}questions\n",
+            "total: $0.0300 (api-equivalent)\n",
+            "run complete: 1 task(s) committed on upstroke/run-1\n",
+            "ledger:\n",
+            "  task  attempts  trail     worker   review   total\n",
+            "  t1    1         small ok  $0.0100  $0.0200  $0.0300\n",
+            "  total $0.0300 (api-equivalent; subscription spend is notional — §13)\n",
+            "  per-pool drain:\n",
+            "    worker-pool: 1 attempt(s), $0.0100\n",
+        ),
+        sep = std::path::MAIN_SEPARATOR_STR
+    );
+    assert_eq!(
+        format!("{}{}", legacy.render(), legacy.render_ledger()),
+        rendered
+    );
+    assert!(legacy.render_amendments().is_empty());
+    let json = r#"{"run_id":"run-1","branch":"upstroke/run-1","gates":["check"],"gates_from_config":true,"warnings":[],"tasks":[{"id":"t1","title":"do the task","model":"worker","status":{"status":"committed","sha":"abc123"},"duration":{"secs":1,"nanos":0},"cost_usd":0.01,"review_models":["reviewer"],"review_cost_usd":0.02,"review_cost_incomplete":false,"session_id":null,"attempts":[{"attempt":1,"tier":"small","model":"worker","pool":null,"resumed":false,"duration_ms":1000,"cost_usd":0.01,"reviews":[],"session_id":null,"usage":null,"failure":null}]}],"halted_at":null,"questions":[{"question":{"id":"q-1","kind":"unblock","affected_tasks":["t1"],"context":"need a decision","options":[]},"answer":null}],"budget_stop":null,"total_cost_usd":0.03,"pool_drain":[{"pool":"worker-pool","attempts":1,"cost_usd":0.01,"unpriced":0}],"running":false,"interrupted":false}"#;
+    assert_eq!(
+        serde_json::to_string(&legacy).expect("the legacy report serializes"),
+        json
+    );
+    let back: RunReport = serde_json::from_str(json).expect("master's JSON parses");
+    assert!(back.amendments.is_empty());
+    let topology = RunReport::from_topology(&started(), &[], Vec::new());
+    assert_eq!(
+        topology.render(),
+        concat!(
+            "run: 01SETTLE00000000000000000H\n",
+            "branch: upstroke/run-01SETTLE00000000000000000H\n",
+            "gates: fmt [derived]\n",
+            "  aleph: queued\n",
+            "  bet: queued\n",
+            "  gimel: queued\n",
+            "total: $0.0000 (api-equivalent)\n",
+            "run interrupted: 0 task(s) committed so far on upstroke/run-01SETTLE00000000000000000H\n",
+        )
+    );
+    assert!(topology.render_amendments().is_empty());
+}
