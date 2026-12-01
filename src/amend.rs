@@ -52,6 +52,7 @@ enum Answer {
     },
     Stopped {
         reason: &'static str,
+        resume: String,
     },
 }
 
@@ -64,7 +65,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             ),
         });
     };
-    let bytes = crate::util::read_file_bounded(file).map_err(|source| UpstrokeError::Io {
+    let bytes = std::fs::read(file).map_err(|source| UpstrokeError::Io {
         path: file.to_path_buf(),
         source,
     })?;
@@ -88,8 +89,21 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             },
         ),
         Ok((edits, ops)) => {
-            let answer = match observed.outcome().and_then(stopped_reason) {
-                Some(reason) => Answer::Stopped { reason },
+            let stopped = observed
+                .outcome()
+                .and_then(|outcome| stopped_reason(outcome).map(|reason| (reason, outcome)));
+            let answer = match stopped {
+                Some((reason, outcome)) => {
+                    let resume = match outcome {
+                        RunOutcome::BudgetExceeded => {
+                            crate::engine::RunReport::budget_resume_command(&id)
+                        }
+                        RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
+                            format!("upstroke resume {id}")
+                        }
+                    };
+                    Answer::Stopped { reason, resume }
+                }
                 None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
                     Err(error) => Answer::Refuse {
@@ -159,12 +173,12 @@ impl DryRun {
                     out.push(format_args!("  {problem}"));
                 }
             }
-            Answer::Stopped { reason } => {
+            Answer::Stopped { reason, resume } => {
                 let run = &self.run;
                 out.push(format_args!(
                     "not checked: run {run} is stopped ({reason}) and takes no record until it \
                      is resumed; this command does not yet say what it would admit then. Resume \
-                     it with: upstroke resume {run}"
+                     it with: {resume}"
                 ));
             }
         }
@@ -318,6 +332,8 @@ mod tests {
     const PARKED: &str = "01AMENDPARKED0000000000001";
 
     const HALTED: &str = "01AMENDHALTED0000000000001";
+
+    const BUDGET: &str = "01AMENDBUDGET0000000000001";
 
     const PARSER: &str = "## Shape the parser\n\
         <!-- upstroke: id=parser kind=design paths=src/parser out=grammar -->\n\
@@ -600,6 +616,25 @@ mod tests {
                 },
             }));
             run.finish(RunOutcome::Halted, Some(parser), 0);
+            run
+        }
+
+        fn budget_stopped(repo: &Path, run_id: &str) -> Self {
+            use crate::events::BudgetKind;
+            use crate::topology::events::BudgetExceeded4;
+
+            let mut run = Self::started(repo, run_id);
+            let epoch = run.fold.epoch().expect("a started run is in an epoch");
+            run.push(TopologyEvent::now(TopologyEventBody::BudgetExceeded {
+                data: BudgetExceeded4 {
+                    epoch,
+                    budget: BudgetKind::Run,
+                    limit_usd: 2.0,
+                    spent_usd: 2.5,
+                    key: None,
+                },
+            }));
+            run.finish(RunOutcome::BudgetExceeded, None, 0);
             run
         }
 
@@ -933,6 +968,24 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_stopped_run_names_the_resume_command_the_run_end_report_names() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-budget");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let budget = Schema4Run::budget_stopped(repo, BUDGET);
+        dry_run_of(repo, "edit.md", &[RETITLED_PARSER]);
+        let file = repo.join("edit.md");
+
+        let stopped = dry_run(repo, BUDGET, &file).expect("the budget-stopped run answers");
+        let render = stopped.render();
+        let line = "not checked: run 01AMENDBUDGET0000000000001 is stopped (at its budget) and takes no record until it is resumed; this command does not yet say what it would admit then. Resume it with: upstroke resume 01AMENDBUDGET0000000000001 --budget <usd>";
+        assert_eq!(render, expected_for(BUDGET, &budget, &[line]));
+        let command = crate::engine::RunReport::budget_resume_command(BUDGET);
+        assert!(render.contains(&command), "{command}: {render}");
+        assert!(!stopped.admitted());
+    }
+
+    #[test]
     fn a_dry_run_changes_nothing_on_disk() {
         let tree = crate::workspace_manager::fixture::scratch("amend-disk");
         let repo = tree.path();
@@ -1105,6 +1158,75 @@ mod tests {
         ];
         for clause in plan_clauses {
             assert!(!render.contains(clause), "{clause}: {render}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        let tree = crate::workspace_manager::fixture::scratch("amend-fifo");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let fifo = repo.join("piped.md");
+        crate::workspace_manager::fixture::make_fifo(&fifo);
+
+        let piped = fifo.clone();
+        let mut writer = Some(std::thread::spawn(move || {
+            crate::workspace_manager::fixture::write_file(
+                &piped,
+                [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
+            );
+        }));
+        let (sender, answers) = std::sync::mpsc::channel();
+        let repo = repo.to_path_buf();
+        // Never joined: a dry run blocked opening the fifo would hang the join.
+        std::thread::spawn(move || {
+            let answer = dry_run(&repo, RUN, &fifo)
+                .map(|dry| (dry.render(), dry.admitted()))
+                .map_err(|error| error.to_string());
+            // A send fails only after the test has failed and stopped waiting.
+            let _ = sender.send(answer);
+        });
+
+        // Catches a wedged end and never times a healthy exchange, which takes milliseconds.
+        let bound = std::time::Duration::from_secs(60);
+        let deadline = std::time::Instant::now() + bound;
+        let answer = loop {
+            match answers.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(answer) => break answer,
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("the dry run's thread ended without an answer")
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if let Some(finished) = writer.take_if(|handle| handle.is_finished()) {
+                assert!(
+                    finished.join().is_ok(),
+                    "the writer could not write the edit file into the fifo, so the dry run, \
+                     blocked opening it, cannot answer"
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the dry run did not answer within {bound:?}"
+            );
+        };
+        let (render, admitted) = answer.expect("the dry run answers");
+
+        let lines = [
+            "would admit: 2 edit(s)",
+            "  parser (task 0): title, body",
+            "  lexer (task 1): body, acceptance, path hints",
+        ];
+        assert_eq!(render, expected(&run, &lines));
+        assert!(admitted);
+        if let Some(writer) = writer {
+            assert!(
+                writer.join().is_ok(),
+                "the writer wrote the whole edit file into the fifo"
+            );
         }
     }
 }

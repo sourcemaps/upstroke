@@ -616,6 +616,15 @@ that sets `questions_in_log`, and every legacy one — `build_report`,
 own would change the serialized `RunReport` and every literal that spells it,
 for a fact the projection already carries.
 
+## `pub(crate) fn budget_resume_command(run_id: &str) -> String {`
+
+The command that continues a run stopped at its budget. `render` prints
+it on its own line under the stop, and `upstroke amend --dry-run` gives
+it for a run stopped at its budget, so both name one command and neither
+can drift from the other. `<usd>` stays a placeholder: the report does
+not know the next ceiling, and a value written here would be a claim
+about the operator's config.
+
 ## `pub fn render(&self) -> String {`
 
 Human-readable report with one sanitized payload per layout line.
