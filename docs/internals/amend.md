@@ -15,7 +15,10 @@ one question: would the run's fold admit an edit to its tasks' text, given as th
 of its log? The edit is a markdown file with one section per task to edit, each naming its
 task with `id=`, read by `plan::markdown::parse_edit_file`. The record asked about is one
 `plan_amended` holding one `edit_spec` op per section, in file order. Its other fields are
-fixed and are not judged: amendment `dry-run`, author `human` via `dry-run`, and an empty basis.
+fixed: amendment `dry-run`, author `human` via `dry-run`, and an empty basis. The author and the
+basis are not judged, but the id is, as every amendment's is: if the run's log already holds an
+applied amendment named `dry-run`, the fold refuses the record as `AlreadyApplied` before it
+reads an op.
 
 **It asks the fold and adds no rule of its own.** The fold's `plan_transition` is what decides
 at append time whether a `plan_amended` record is admitted (`EmptyId`, `KeyTwice`, `Unchanged`,
@@ -35,8 +38,10 @@ A differing list is printed as a list of quoted names, so a name that holds a co
 read as two.
 
 An attribute that is not written is not compared. The composer does not merge, reorder or
-drop sections: two sections naming one task are two ops, and the fold refuses them as
-`KeyTwice`.
+drop sections: two sections naming one task are two ops. The fold checks the ops in file order,
+each in full before the next, and answers with the first refusal it meets. So the second op for
+a task is refused as `KeyTwice` only if the fold refused nothing before it: if the task's first
+section changes nothing, the fold answers `Unchanged` on reaching it and stops there.
 
 **A stopped run is not checked.** Once a log records `run_finished`, the fold admits no record
 but `run_resumed` (`FoldError::RunIsOver`). A run that stopped parked on unanswered questions,
@@ -49,9 +54,13 @@ command that resumes it. A run that finished complete or halted is terminal. The
 about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
-`observe` and `util::read_file_bounded`, and through nothing else. It appends no record, writes
-no file and takes no lock. The observer's read is the stable reread `upstroke status` uses
-(`engine::topology::observe`), and a run another process holds is reported as live, because
+`observe` and `util::read_file_bounded`, and through nothing else. It appends no record and
+writes no file. It takes no lock of its own, but the observer's liveness probe
+(`rundir::is_running`) takes one on Unix: before and after each attempt at a stable read of the
+log, when the run's lock exists and no process holds it, the probe takes the exclusive side of
+the run's cleanup lock without waiting and releases it at once. The observer's read is the
+stable reread `upstroke status` uses (`engine::topology::observe`), and a run another process
+holds is reported as live, because
 its log may have grown since. The module's `#![forbid]` of `clippy::disallowed_methods`,
 `clippy::disallowed_types` and `clippy::disallowed_macros` is why this holds at compile time
 and does not depend on review. A write primitive, a process start or a print in this file
