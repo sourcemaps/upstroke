@@ -875,11 +875,13 @@ it edit none, so the offer is still made, and refused, there.
 
 Every offer carries the same id, `BODY_AMENDMENT`, and the fold applies
 an id once: after a path has accepted the edit, every later offer on it
-is refused as `AlreadyApplied`, so a path holds at most one amendment.
-An id per offer would let a path edit each task in turn, and every
-combination of edits would be states of its own; the fixed id keeps each
-seeded census small enough to close. The seeded members' sizes measured
-in these notes predate this offer.
+is refused, as `AlreadyApplied` while the run is taking records and as
+`RunIsOver` in a state where the run has finished, a check the fold
+makes first, so a path holds at most one amendment. An id per offer
+would let a path edit each task in turn, and every combination of edits
+would be states of its own; the fixed id keeps each seeded census small
+enough to close. The seeded members' sizes measured in these notes
+predate this offer.
 
 ## `mod tests` › `fn apply_seed_event(`
 
