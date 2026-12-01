@@ -113,3 +113,108 @@ Both are listed in that directory's `SHA256SUMS`.
 - The aggregate's log, as served, is `…/evidence/r168/pre-rerun/142493797201.api.log`, SHA-256
   `3c15374ef43011d031ec703a9f6e58b267466076fea814ffc6adb5eae62a787b`. Line 52 reads
   `TEST_WINDOWS_HOSTED_RESULT: cancelled`. Lines 46-51 give the other six gates, each `success`.
+
+## The same tree's passes
+
+The same checkout, `464de23`, passed this leg twice. It is the same commit, so it is the same tree.
+Each pass's log was served by the API and saved with ANSI escape sequences removed.
+
+**Run `46591889137` (`pull_request`), attempt 1, job `142451492464`.** This is the pull request's
+first CI run.
+
+- Runner `GitHub Actions 1000013964`, from 06:37:32Z to 06:44:51Z. All 9 steps `success`. The suite
+  step ran from 06:37:50Z to 06:44:25Z.
+- Log: `…/evidence/r168/pre-rerun/push-run-shard15-142451492464.plain.log`, SHA-256
+  `4d7a0028b1c354d9326fb0f93c544cf58999ebb02faa194413b7529c5d0aa0f7`.
+- Line 109: checkout `464de23`.
+- Line 364: `running 31 tests`.
+- Line 401: `test result: ok. 28 passed; 0 failed; 3 ignored; 0 measured; 3929 filtered out; finished in 235.04s`.
+- Line 403: `shard 15 of 22 reported 28 passing tests; its floor is 13`.
+- Lines 861 and 938: the two captures, each `ok`.
+- The longest report time is 142.209 s, for
+  `workspace_manager::tests::sampled_git_child_kills_every_residue_classified_and_recovered`
+  (line 399).
+- `engine::topology::coordinator::tests::interleaving::reduced_limits_and_adverse_completion_orders_reach_run_finished_within_the_step_bound`
+  printed "has been running for over 60 seconds" (line 380) and then `ok <123.271s>` (line 397).
+
+**Run `46598810113`, attempt 2, job `142501462521`.** This is the one re-run of this job by its id,
+under ruling r168, issued at 08:25:20Z.
+
+- Runner `GitHub Actions 1000014281`, from 08:25:25Z to 08:32:37Z. All 9 steps `success`. The suite
+  step ran from 08:25:46Z to 08:32:10Z.
+- Log: `…/evidence/r168/142501462521.plain.log`, SHA-256
+  `d536b2f2e7bd10e07e3482f1d538197b974fd8646717e2285da5789515d6fdd6`.
+- Line 109: checkout `464de23`.
+- Line 364: `running 31 tests`.
+- Line 399: `test result: ok. 28 passed; 0 failed; 3 ignored; 0 measured; 3929 filtered out; finished in 229.96s`.
+- Line 401: the same step line as the first pass.
+- Lines 859 and 936: the two captures, each `ok`.
+- The longest report time is 141.546 s, for the same test (line 397).
+- The bounded interleaving test printed "has been running for over 60 seconds" (line 382) and then
+  `ok <118.457s>` (line 395).
+- Its 31 test names and outcomes equal the first pass's.
+- The aggregate, job `142505275053`, reads `TEST_WINDOWS_HOSTED_RESULT: success` (line 52 of
+  `…/evidence/r168/142505275053.plain.log`, SHA-256
+  `765e61edd34e16620b1eaa5ad3afa268853b6c88b77d0285a81f1fbb0e45eb91`). The run concluded `success`.
+- The proof's record is `…/evidence/r168/r168-attempt-2.json`, SHA-256
+  `e9808f4cf28ff4752ef4405b25f64b026e8f6501e29020ba29a655a12fc58ef6`. That directory's
+  `R168-SHA256SUMS` lists it and the logs above.
+
+## What is and is not established
+
+- **Established:** the suite step began at 07:32:24Z and wrote no line to the log until GitHub
+  cancelled it at 08:09:56Z.
+- **Established:** GitHub ended the job 40 min 25 s after its start, under the time-limit
+  annotation. The capture steps were skipped, and the aggregate failed as the leg's dependent.
+- **Established:** the same commit passed this leg at 06:44Z and at 08:32Z. Each pass ran the same
+  31 tests, 28 passed and 3 ignored, with 6 min 35 s and 6 min 24 s of suite-step time.
+- **Established:** on this runner, the toolchain download between log lines 279 and 281 took 71 s.
+  In each pass the same lines took under 8 s.
+- **Not established:** whether the build ended.
+- **Not established:** whether any harness started, or whether any test ran.
+- **Not established:** which process, if any, was running when the limit came.
+- **Not established:** that any process was left at the clean-up. Line 437 names none.
+
+## What the log does not show
+
+- The build's output. The step sends it to files and prints it only for a failed build
+  (`ci.yml:778-780`).
+- Any harness's output. The step prints it only after the loop (`ci.yml:783`).
+- The processes alive at 08:09:56Z.
+- What the runner did between 07:32:24.97Z and 08:09:56.70Z.
+
+## Candidate readings
+
+- *Inferred, not established:* the build of the harnesses had not ended when the limit came.
+- *Inferred, not established:* one of shard 15's harnesses did not end.
+- *Inferred, not established:* the build and the harnesses were still advancing, at more than five
+  times the passing runs' pace.
+- *Inferred, not established:* the runner stopped running the step's processes.
+
+These readings are not exhaustive.
+
+## The rate
+
+Not established: the rate.
+
+## Other findings
+
+Ruling r168 reads this red as no sighting of either finding below (`decision.md:9`, citing
+`findings/PROCESS.md:906`): the log names no test, assertion or message. Line citations are to
+master `0b414313`; the three files are unchanged on `ee38957d`.
+
+- `CI-FLAKE-WINDOWS-INTERLEAVING-TIME-BOUNDS`
+  (`findings/P3_liveness_202611211601_two-interleaving-tests-ran-past-their-time-bounds-on-hosted-windows.md:14`,
+  `:39-44`) records
+  `reduced_limits_and_adverse_completion_orders_reach_run_finished_within_the_step_bound`, a test
+  this shard runs, as one of two tests that ran past their 120 s bounds on one hosted Windows leg.
+- `CI-WINDOWS-HOSTED-JOB-OUTLIVED-ITS-TESTS`
+  (`findings/P3_liveness_202611162300_a-windows-test-job-never-ended-after-its-tests-passed.md:60-61`)
+  records a hosted Windows job whose harnesses had all reported a pass. Its step then produced no
+  output for about 88 minutes, and the job's limit cancelled it.
+
+## What the change that takes this up should do
+
+Keep the leg's 40-minute limit and every test the leg runs, with no retry, skip or weaker assertion.
+
+Make observable, when a limit ends the leg, what the build and each harness had written by then.
