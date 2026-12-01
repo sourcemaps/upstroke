@@ -10,6 +10,9 @@ use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
+use crate::engine::ResumeOptions;
 use crate::engine::topology::observe::observe;
 use crate::error::UpstrokeError;
 use crate::events::RunOutcome;
@@ -22,6 +25,8 @@ use crate::topology::registry::{TaskEntry, TaskKey, TaskRegistry};
 use crate::util::terminal::TerminalLines;
 
 const DRY_RUN: &str = "dry-run";
+
+const AMENDMENT_DOMAIN: &[u8] = b"upstroke.plan_amended.amendment.v1\0";
 
 const NO_SECTION: &str =
     "the file has no section: each task to edit is a section of its own, naming its task with id=";
@@ -56,6 +61,15 @@ enum Answer {
     },
 }
 
+pub struct Offer {
+    run: String,
+    committed: usize,
+    log: PathBuf,
+    file: PathBuf,
+    edits: Vec<Edit>,
+    composed: Result<Vec<AmendOp>, Vec<String>>,
+}
+
 pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, UpstrokeError> {
     let id = rundir::resolve_run_id(repo_root, run)?;
     let Some(observed) = observe(repo_root, &id)? else {
@@ -65,16 +79,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             ),
         });
     };
-    let bytes = std::fs::read(file).map_err(|source| UpstrokeError::Io {
-        path: file.to_path_buf(),
-        source,
-    })?;
-    let text = String::from_utf8(bytes).map_err(|_| UpstrokeError::Refused {
-        message: format!(
-            "{} is not UTF-8 text, so it is not an edit file",
-            file.display()
-        ),
-    })?;
+    let text = read_edit_text(file)?;
     let Some(registry) = observed.registry() else {
         return Err(UpstrokeError::Refused {
             message: format!("run {id}'s log records no task registry"),
@@ -94,7 +99,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                 .and_then(|outcome| stopped_reason(outcome).map(|reason| (reason, outcome)));
             let answer = match stopped {
                 Some((reason, outcome)) => {
-                    let resume = match outcome {
+                    let command = match outcome {
                         RunOutcome::BudgetExceeded => {
                             crate::engine::RunReport::budget_resume_command(&id)
                         }
@@ -102,6 +107,7 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                             format!("upstroke resume {id}")
                         }
                     };
+                    let resume = format!("{command} --amend {}", file.display());
                     Answer::Stopped { reason, resume }
                 }
                 None => match observed.would_admit(&record(ops)) {
@@ -177,14 +183,133 @@ impl DryRun {
                 let run = &self.run;
                 out.push(format_args!(
                     "not checked: run {run} is stopped ({reason}) and takes no record until it \
-                     is resumed; this command does not yet say what it would admit then. Resume \
-                     it with: {resume}"
+                     is resumed. The resume that takes this file asks the fold itself, after its \
+                     recovery and before it dispatches anything: {resume}"
                 ));
             }
         }
         out.push(format_args!("nothing was appended or written"));
         out.into_string()
     }
+}
+
+pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, UpstrokeError> {
+    let text = read_edit_text(file)?;
+    let id = rundir::resolve_run_id(repo_root, run)?;
+    let Some(observed) = observe(repo_root, &id)? else {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "run {id} is not a schema-4 run, and `upstroke resume --amend` amends schema-4 \
+                 runs only. Nothing was locked, appended or dispatched"
+            ),
+        });
+    };
+    let Some(registry) = observed.registry() else {
+        return Err(UpstrokeError::Refused {
+            message: format!("run {id}'s log records no task registry"),
+        });
+    };
+    let (edits, composed) = match compose(parse_edit_file(&text), registry) {
+        Ok((edits, ops)) => (edits, Ok(ops)),
+        Err(problems) => (Vec::new(), Err(problems)),
+    };
+    Ok(Offer {
+        run: id,
+        committed: observed.events().len(),
+        log: observed.paths().events(),
+        file: file.to_path_buf(),
+        edits,
+        composed,
+    })
+}
+
+impl Offer {
+    #[must_use]
+    pub fn render(&self) -> String {
+        let mut out = TerminalLines::default();
+        out.push(format_args!(
+            "resume --amend: run {}, {} committed line(s) of {}",
+            self.run,
+            self.committed,
+            self.log.display()
+        ));
+        match &self.composed {
+            Err(problems) => {
+                out.push(format_args!(
+                    "not an edit this run can be asked about: {} problem(s) in {}",
+                    problems.len(),
+                    self.file.display()
+                ));
+                for problem in problems {
+                    out.push(format_args!("  {problem}"));
+                }
+                out.push(format_args!("nothing was locked, appended or dispatched"));
+            }
+            Ok(_) => {
+                out.push(format_args!(
+                    "offering {} edit(s) from {}:",
+                    self.edits.len(),
+                    self.file.display()
+                ));
+                for edit in &self.edits {
+                    out.push(format_args!(
+                        "  {} (task {}): {}",
+                        edit.display_id,
+                        edit.key,
+                        edit.changed.join(", ")
+                    ));
+                }
+                out.push(format_args!(
+                    "the resume offers them to the run's fold after its recovery and before it \
+                     dispatches anything; a refusal ends it there"
+                ));
+            }
+        }
+        out.into_string()
+    }
+
+    pub fn apply_to(self, basis: String, opts: &mut ResumeOptions) -> Result<bool, UpstrokeError> {
+        let Ok(ops) = self.composed else {
+            return Ok(false);
+        };
+        let amendment = amendment_id(&basis, &ops)?;
+        opts.run_id = self.run;
+        opts.amendment = Some(PlanAmended {
+            amendment,
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis,
+            ops,
+        });
+        Ok(true)
+    }
+}
+
+fn read_edit_text(file: &Path) -> Result<String, UpstrokeError> {
+    let bytes = std::fs::read(file).map_err(|source| UpstrokeError::Io {
+        path: file.to_path_buf(),
+        source,
+    })?;
+    String::from_utf8(bytes).map_err(|_| UpstrokeError::Refused {
+        message: format!(
+            "{} is not UTF-8 text, so it is not an edit file",
+            file.display()
+        ),
+    })
+}
+
+fn amendment_id(basis: &str, ops: &[AmendOp]) -> Result<AmendmentId, UpstrokeError> {
+    let bytes = serde_json::to_vec(&(basis, ops)).map_err(|error| UpstrokeError::Refused {
+        message: format!("the amendment could not be encoded for its id: {error}"),
+    })?;
+    let mut hasher = Sha256::new();
+    hasher.update(AMENDMENT_DOMAIN);
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut hex = format!("{digest:x}");
+    hex.truncate(32);
+    Ok(AmendmentId(format!("a-{hex}")))
 }
 
 fn stopped_reason(outcome: &RunOutcome) -> Option<&'static str> {
@@ -741,11 +866,12 @@ mod tests {
         text
     }
 
-    fn not_checked(run_id: &str, reason: &str) -> String {
+    fn not_checked(run_id: &str, reason: &str, file: &Path) -> String {
         format!(
             "not checked: run {run_id} is stopped ({reason}) and takes no record until it is \
-             resumed; this command does not yet say what it would admit then. Resume it with: \
-             upstroke resume {run_id}"
+             resumed. The resume that takes this file asks the fold itself, after its recovery \
+             and before it dispatches anything: upstroke resume {run_id} --amend {}",
+            file.display()
         )
     }
 
@@ -938,7 +1064,7 @@ mod tests {
 
         let stopped = dry_run(repo, PARKED, &file).expect("the parked run answers");
         let render = stopped.render();
-        let line = not_checked(PARKED, "parked on unanswered questions");
+        let line = not_checked(PARKED, "parked on unanswered questions", &file);
         assert_eq!(render, expected_for(PARKED, &parked, &[line.as_str()]));
         assert!(!render.contains("terminal"), "{render}");
         assert!(!stopped.admitted());
@@ -978,8 +1104,14 @@ mod tests {
 
         let stopped = dry_run(repo, BUDGET, &file).expect("the budget-stopped run answers");
         let render = stopped.render();
-        let line = "not checked: run 01AMENDBUDGET0000000000001 is stopped (at its budget) and takes no record until it is resumed; this command does not yet say what it would admit then. Resume it with: upstroke resume 01AMENDBUDGET0000000000001 --budget <usd>";
-        assert_eq!(render, expected_for(BUDGET, &budget, &[line]));
+        let line = format!(
+            "not checked: run 01AMENDBUDGET0000000000001 is stopped (at its budget) and takes no \
+             record until it is resumed. The resume that takes this file asks the fold itself, \
+             after its recovery and before it dispatches anything: upstroke resume \
+             01AMENDBUDGET0000000000001 --budget <usd> --amend {}",
+            file.display()
+        );
+        assert_eq!(render, expected_for(BUDGET, &budget, &[line.as_str()]));
         let command = crate::engine::RunReport::budget_resume_command(BUDGET);
         assert!(render.contains(&command), "{command}: {render}");
         assert!(!stopped.admitted());
@@ -1031,7 +1163,7 @@ mod tests {
         assert!(!reports.admitted());
 
         let stops = dry_run(repo, PARKED, &admit).expect("answer D");
-        let line = not_checked(PARKED, "parked on unanswered questions");
+        let line = not_checked(PARKED, "parked on unanswered questions", &admit);
         assert_eq!(
             stops.render(),
             expected_for(PARKED, &parked, &[line.as_str()])
@@ -1228,5 +1360,77 @@ mod tests {
                 "the writer wrote the whole edit file into the fifo"
             );
         }
+    }
+
+    #[test]
+    fn an_offer_holds_the_ops_a_dry_run_would_ask_about() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
+        );
+        let prefix = &RUN[..14];
+
+        let offered = offer(repo, prefix, &file).expect("the offer composes");
+
+        let lines = [
+            format!(
+                "resume --amend: run {RUN}, {} committed line(s) of {}",
+                run.committed,
+                run.path.display()
+            ),
+            format!("offering 2 edit(s) from {}:", file.display()),
+            "  parser (task 0): title, body".to_owned(),
+            "  lexer (task 1): body, acceptance, path hints".to_owned(),
+            "the resume offers them to the run's fold after its recovery and before it \
+             dispatches anything; a refusal ends it there"
+                .to_owned(),
+        ];
+        let mut expected = String::new();
+        for line in &lines {
+            expected.push_str(line);
+            expected.push('\n');
+        }
+        assert_eq!(offered.render(), expected);
+
+        let basis = "the parser gains its precedence table and the lexer its error token";
+        let mut opts = ResumeOptions::new(prefix.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to(basis.to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+        assert_eq!(opts.run_id, RUN);
+
+        let op = |key: TaskKey, text: &str| {
+            let mut sections = parse_edit_file(text).sections.into_iter();
+            let section = sections.next().expect("the constant is a section");
+            assert!(sections.next().is_none(), "{text}");
+            AmendOp::EditSpec {
+                key,
+                title: section.title,
+                body: section.body,
+                acceptance: section.acceptance,
+                path_hints: section.path_hints,
+            }
+        };
+        let ops = vec![
+            op(TaskKey(0), RETITLED_PARSER),
+            op(TaskKey(1), REACCEPTED_LEXER),
+        ];
+        let id = amendment_id(basis, &ops).expect("the expected ops encode");
+        let hex = id.0.strip_prefix("a-").expect("the id begins with a-");
+        assert_eq!(hex.len(), 32, "{id:?}");
+        assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id:?}");
+        assert_eq!(hex, hex.to_ascii_lowercase(), "{id:?}");
+        let amended = PlanAmended {
+            amendment: id,
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis: basis.to_owned(),
+            ops,
+        };
+        assert_eq!(opts.amendment, Some(amended));
     }
 }
