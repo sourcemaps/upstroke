@@ -82,6 +82,14 @@ resume and answer commands, and paths sanitize each assembled terminal line. New
 returns and tabs in recorded fields become spaces; other control characters become visible
 escapes. The renderer adds layout newlines after sanitation, including the separate resume
 command. Ledger widths measure sanitized cell text. Persisted JSON and event values stay intact.
+A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
+report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
+one line per record in log order, with its id, `human via` and how it reached the run, the tasks it
+edits, and its basis when it has one. Each of those texts is printed in double quotes as the log
+holds it, untrimmed, with a quote or backslash inside it escaped. It is cut to its first 64 bytes
+for the id and for each task's id, 40 for the `via` text and 120 for the basis, with `…` after the
+closing quote when it was cut, and eight tasks are named before `and N more`. A run with no such
+record prints nothing for them.
 `status --follow` first replays the run's history from the
 beginning and then prints each event as it arrives, **one line per event**: the record's own time
 of day with the zone the record wrote (`14:03:07Z`; a reader in UTC+2 sees the engine's clock,

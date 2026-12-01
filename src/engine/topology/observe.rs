@@ -243,6 +243,7 @@ impl Observed {
         }
         rendered.push_str(&warned.into_string());
         rendered.push_str(&accounting.render_ledger());
+        rendered.push_str(&accounting.render_amendments());
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "log: schema 4, {} committed line(s) in {}",

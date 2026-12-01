@@ -9408,6 +9408,7 @@ fn empty_report() -> RunReport {
         interrupted: false,
         questions_in_log: false,
         unattributed_cost_incomplete: false,
+        amendments: Vec::new(),
     }
 }
 
@@ -29692,6 +29693,140 @@ fn an_applied_amendment_is_replayed_and_the_same_edit_offered_again_is_refused_a
             worker.prompt.contains(marker),
             "shared {shared}: the worker reads the body the log replays:\n{}",
             worker.prompt
+        );
+    }
+}
+
+#[test]
+fn status_and_the_run_end_report_list_the_amendment_a_resume_appended() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+
+    let header = "amendments (1):";
+    let row = "  \"a-33333333333333333333333333333333\" [human via \"resume --amend\"] \"t1\" — \"The widget's task now names the format it is built in.\"";
+    let placed = |text: &str, earlier: &str, next: &str| {
+        let lines = text.lines().collect::<Vec<_>>();
+        let at = lines.iter().position(|line| *line == header);
+        lines.iter().filter(|line| **line == header).count() == 1
+            && lines.iter().filter(|line| **line == row).count() == 1
+            && at.is_some_and(|at| {
+                lines.get(at + 1) == Some(&row)
+                    && lines.get(at + 2).is_some_and(|line| line.starts_with(next))
+                    && lines.iter().take(at).any(|line| line.starts_with(earlier))
+            })
+    };
+    let duplicated =
+        format!("ledger:\n{header}\n{row}\nlog: schema 4, 17 committed lines\n{row}\n");
+    assert!(
+        !placed(&duplicated, "ledger:", "log: schema 4,"),
+        "duplicate row accepted"
+    );
+    for shared in [true, false] {
+        let (_tree, repo) = temp_engine_repo(&format!("topology-amend-listed-{shared}"));
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let parked = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            parked.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {parked:#?}"
+        );
+        until_released(&repo, &parked.run_id);
+        let status = crate::status::render(
+            &crate::status::load(&repo, Some(&parked.run_id)).expect("the parked run's status"),
+        );
+        assert!(
+            !status.lines().any(|line| line.starts_with("amendments")),
+            "shared {shared}: a run with no amendment lists none:\n{status}"
+        );
+
+        let observed = crate::engine::topology::observe::observe(&repo, &parked.run_id)
+            .expect("the parked run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let entry = registry.get(key).expect("t1's entry");
+        let record = PlanAmended {
+            amendment: AmendmentId("a-33333333333333333333333333333333".to_owned()),
+            author: AmendmentAuthor::Human {
+                via: "resume --amend".to_owned(),
+            },
+            basis: "The widget's task now names the format it is built in.".to_owned(),
+            ops: vec![AmendOp::EditSpec {
+                key,
+                title: entry.spec.title.clone(),
+                body: "Make the widget in the listed format.".to_owned(),
+                acceptance: entry.spec.acceptance.clone(),
+                path_hints: entry.spec.path_hints.clone(),
+            }],
+        };
+
+        let mut resume = resume_options(&repo, &parked.run_id);
+        resume.private_root = None;
+        resume.amendment = Some(record.clone());
+        let again = resume_with(&resume, source).expect("the amended resume parks again");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        let rendered = again.render();
+        assert!(
+            placed(&rendered, "run: ", "total:"),
+            "shared {shared}: the run-end report lists the amendment once, before its total:\n{rendered}"
+        );
+
+        until_released(&repo, &parked.run_id);
+        let status = crate::status::render(
+            &crate::status::load(&repo, Some(&parked.run_id)).expect("the amended run's status"),
+        );
+        assert!(
+            placed(&status, "ledger:", "log: schema 4,"),
+            "shared {shared}: status lists the amendment once, after the ledger:\n{status}"
+        );
+
+        resume.amendment = Some(record);
+        assert!(
+            resume_with(&resume, source).is_err(),
+            "shared {shared}: the same record offered again is refused"
+        );
+        until_released(&repo, &parked.run_id);
+        let status = crate::status::render(
+            &crate::status::load(&repo, Some(&parked.run_id))
+                .expect("the interrupted run's status"),
+        );
+        assert!(
+            status
+                .lines()
+                .any(|line| line.starts_with("state: interrupted")),
+            "shared {shared}: the refused resume leaves the run interrupted:\n{status}"
+        );
+        assert!(
+            placed(&status, "ledger:", "log: schema 4,"),
+            "shared {shared}: an interrupted run lists the amendment in the same place:\n{status}"
+        );
+
+        let public = crate::rundir::public_dir(&repo, &parked.run_id);
+        let bytes = std::fs::read(public.join(crate::rundir::EVENT_LOG)).expect("the run's log");
+        let running =
+            crate::engine::topology::observe::observe_bytes(&parked.run_id, &public, &bytes, true)
+                .expect("the log is observed as a running run's")
+                .render()
+                .expect("the running run renders");
+        assert!(
+            running
+                .lines()
+                .any(|line| line.starts_with("state: running now")),
+            "shared {shared}: the view is a running run's:\n{running}"
+        );
+        assert!(
+            placed(&running, "ledger:", "log: schema 4,"),
+            "shared {shared}: a running run lists the amendment in the same place:\n{running}"
         );
     }
 }
