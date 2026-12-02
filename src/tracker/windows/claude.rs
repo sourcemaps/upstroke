@@ -739,4 +739,304 @@ mod tests {
             Err(Reason::CliAnswerDatedAhead)
         );
     }
+
+    const WEEK_RESET: u64 = 1_796_644_800;
+
+    fn judged_with(name: &str, value: &str) -> Judged {
+        let output = camlclaude_with(name, value);
+        judge(&output, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read")
+    }
+
+    fn read_at(used_percent: &str, resets_at: Option<u64>) -> WindowState {
+        let used_percent = serde_json::from_str::<Number>(used_percent).expect("a JSON number");
+        WindowState::Read {
+            used_percent,
+            resets_at,
+        }
+    }
+
+    fn printed(state: &WindowState) -> String {
+        let WindowState::Read { used_percent, .. } = state else {
+            panic!("the window is not read: {state:?}");
+        };
+        used_percent.to_string()
+    }
+
+    fn model_entry(display_name: &str, utilization: &str) -> String {
+        let members = [
+            ("display_name", display_name),
+            ("utilization", utilization),
+            ("resets_at", "\"2026-12-07T12:00:00.354717+00:00\""),
+        ];
+        object(&owned(&members))
+    }
+
+    #[test]
+    fn each_window_is_judged_alone() {
+        let judged = judged_with("five_hour", &window("\"25\"", "null"));
+        assert_eq!(judged.windows.five_hour, WindowState::Unreadable);
+        assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
+        let fable = Window {
+            model: Model::Fable,
+            state: read_at("37", Some(WEEK_RESET)),
+        };
+        let models = ModelWindows::Read(vec![fable.clone()]);
+        assert_eq!(judged.model_windows, models);
+        let entries = [
+            model_entry("\"Fable\"", "37"),
+            model_entry("\"Opus\"", "100.5"),
+            model_entry("\"Sonnet\"", "12"),
+        ];
+        let list = format!("[{}]", entries.join(","));
+        let judged = judged_with("model_scoped", &list);
+        let opus = Window {
+            model: Model::Opus,
+            state: WindowState::Unreadable,
+        };
+        let sonnet = Window {
+            model: Model::Sonnet,
+            state: read_at("12", Some(WEEK_RESET)),
+        };
+        let models = ModelWindows::Read(vec![fable, opus, sonnet]);
+        assert_eq!(judged.model_windows, models);
+        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
+    }
+
+    #[test]
+    fn a_window_the_answer_does_not_hold_or_holds_as_null_is_absent_never_zero() {
+        let output = answer(&without(&camlclaude(), "five_hour"));
+        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read without five_hour");
+        assert_eq!(judged.windows.five_hour, WindowState::Absent);
+        assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
+        let judged = judged_with("seven_day", "null");
+        assert_eq!(judged.windows.week, WindowState::Absent);
+        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        let judged = judged_with("model_scoped", "[null]");
+        let unknown = Window {
+            model: Model::Unknown,
+            state: WindowState::Absent,
+        };
+        assert_eq!(judged.model_windows, ModelWindows::Read(vec![unknown]));
+    }
+
+    #[test]
+    fn an_idle_window_reads_zero_with_no_reset() {
+        let bare = String::from(r#"{"utilization":0}"#);
+        for value in [window("0", "null"), bare] {
+            let judged = judged_with("five_hour", &value);
+            assert_eq!(judged.windows.five_hour, read_at("0", None), "{value}");
+        }
+        let cl84 = answer(&cl84claude());
+        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        assert_eq!(judged.windows.five_hour, read_at("0", None));
+    }
+
+    #[test]
+    fn a_percentage_outside_zero_to_one_hundred_or_not_a_number_is_unreadable() {
+        let mut values = Vec::new();
+        for used in ["100.5", "-0.2", "\"25\"", "true", "null", "{}"] {
+            values.push(window(used, "null"));
+        }
+        values.push(String::from(r#"{"resets_at":null}"#));
+        for value in values {
+            let five_hour = judged_with("five_hour", &value).windows.five_hour;
+            assert_eq!(five_hour, WindowState::Unreadable, "{value}");
+        }
+        for used in ["0", "100", "25.25"] {
+            let judged = judged_with("five_hour", &window(used, "null"));
+            assert_eq!(judged.windows.five_hour, read_at(used, None));
+            assert_eq!(printed(&judged.windows.five_hour), used);
+        }
+    }
+
+    #[test]
+    fn a_reset_that_is_not_a_time_in_range_and_after_the_receipt_makes_the_window_unreadable() {
+        for reset in [
+            "1796220600",
+            "\"soon\"",
+            "\"2100-01-01T00:00:00Z\"",
+            "\"2019-12-31T23:59:59Z\"",
+            "\"2026-12-02T12:20:48Z\"",
+            "\"2026-12-02T12:20:47Z\"",
+            "true",
+        ] {
+            let value = window("70", reset);
+            let five_hour = judged_with("five_hour", &value).windows.five_hour;
+            assert_eq!(five_hour, WindowState::Unreadable, "{reset}");
+        }
+        let value = window("70", "\"2026-12-02T12:20:49Z\"");
+        let five_hour = judged_with("five_hour", &value).windows.five_hour;
+        assert_eq!(five_hour, read_at("70", Some(1_796_214_049)));
+    }
+
+    #[test]
+    fn a_reset_not_after_the_answers_own_time_makes_the_window_unreadable() {
+        let mut members = camlclaude();
+        let ahead = breakdown("\"2026-12-02T12:24:48Z\"");
+        set(&mut members, "seven_day_breakdown", &ahead);
+        for reset in ["\"2026-12-02T12:21:48Z\"", "\"2026-12-02T12:24:48Z\""] {
+            set(&mut members, "five_hour", &window("70", reset));
+            let output = answer(&members);
+            let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read 240 seconds ahead");
+            assert_eq!(judged.as_of, 1_796_214_288);
+            assert_eq!(judged.windows.five_hour, WindowState::Unreadable);
+        }
+        let after = window("70", "\"2026-12-02T12:24:49Z\"");
+        set(&mut members, "five_hour", &after);
+        let output = answer(&members);
+        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read 240 seconds ahead");
+        assert_eq!(judged.as_of, 1_796_214_288);
+        let expected = read_at("70", Some(1_796_214_289));
+        assert_eq!(judged.windows.five_hour, expected);
+    }
+
+    #[test]
+    fn an_unread_member_changes_nothing() {
+        let members = camlclaude();
+        assert_eq!(members.len(), 38);
+        let caml = answer(&members);
+        let expected = judge(&caml, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
+        let mut reordered = without(&members, "limits");
+        reordered.reverse();
+        assert_eq!(reordered.len(), 37);
+        let output = answer(&reordered);
+        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected.clone()));
+        let nested = String::from(r#"{"nested":[1,2,{"a":null}]}"#);
+        reordered.push((String::from("new_member"), nested));
+        let five_hour = swap_once(CAMLCLAUDE_FIVE_HOUR, "}", r#","new_field":"x"}"#);
+        let seven_day = swap_once(
+            CAMLCLAUDE_SEVEN_DAY,
+            "}",
+            r#","as_of":"2020-01-01T00:00:00Z"}"#,
+        );
+        let model_scoped = swap_once(CAMLCLAUDE_MODEL_SCOPED, "}", r#","model_id":"x"}"#);
+        set(&mut reordered, "five_hour", &five_hour);
+        set(&mut reordered, "seven_day", &seven_day);
+        set(&mut reordered, "model_scoped", &model_scoped);
+        let output = answer(&reordered);
+        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected));
+    }
+
+    #[test]
+    fn a_model_name_outside_the_four_is_unknown_and_its_text_is_not_kept() {
+        let named = [
+            ("\"Claude Opus\"", Model::Opus),
+            ("\"SONNET\"", Model::Sonnet),
+            ("\"claude haiku\"", Model::Haiku),
+            ("\"Fable\"", Model::Fable),
+            ("\"Mystery 9\"", Model::Unknown),
+            ("\"ClaudeOpus\"", Model::Unknown),
+            ("\"Opus 4\"", Model::Unknown),
+            ("5", Model::Unknown),
+        ];
+        let mut entries = Vec::new();
+        let mut expected = Vec::new();
+        for (name, model) in named {
+            entries.push(model_entry(name, "1"));
+            expected.push(Window {
+                model,
+                state: read_at("1", Some(WEEK_RESET)),
+            });
+        }
+        let unnamed = model_entry("null", "1");
+        entries.push(swap_once(&unnamed, r#""display_name":null,"#, ""));
+        expected.push(Window {
+            model: Model::Unknown,
+            state: read_at("1", Some(WEEK_RESET)),
+        });
+        let list = format!("[{}]", entries.join(","));
+        let judged = judged_with("model_scoped", &list);
+        assert_eq!(judged.model_windows, ModelWindows::Read(expected));
+        let text = format!("{judged:?}");
+        assert!(!text.contains("Mystery"), "{text}");
+        assert!(!text.contains("Opus 4"), "{text}");
+    }
+
+    #[test]
+    fn a_missing_model_list_is_absent_and_an_empty_one_read() {
+        let output = answer(&without(&camlclaude(), "model_scoped"));
+        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read without model_scoped");
+        assert_eq!(judged.model_windows, ModelWindows::Absent);
+        let null = judged_with("model_scoped", "null");
+        assert_eq!(null.model_windows, ModelWindows::Absent);
+        let empty = judged_with("model_scoped", "[]");
+        assert_eq!(empty.model_windows, ModelWindows::Read(Vec::new()));
+        for value in ["\"x\"", "{}"] {
+            let judged = judged_with("model_scoped", value);
+            assert_eq!(judged.model_windows, ModelWindows::Unreadable);
+        }
+    }
+
+    #[test]
+    fn sixteen_model_windows_are_listed_and_a_seventeenth_marks_the_list_truncated() {
+        assert_eq!(MAX_MODEL_WINDOWS, 16);
+        let entries: Vec<String> = (0..17)
+            .map(|used| model_entry("\"Fable\"", &used.to_string()))
+            .collect();
+        let expected: Vec<Window> = (0..16)
+            .map(|used| Window {
+                model: Model::Fable,
+                state: read_at(&used.to_string(), Some(WEEK_RESET)),
+            })
+            .collect();
+        let sixteen = format!("[{}]", entries[..16].join(","));
+        let judged = judged_with("model_scoped", &sixteen);
+        assert_eq!(judged.model_windows, ModelWindows::Read(expected.clone()));
+        let seventeen = format!("[{}]", entries.join(","));
+        let judged = judged_with("model_scoped", &seventeen);
+        assert_eq!(judged.model_windows, ModelWindows::Truncated(expected));
+    }
+
+    #[test]
+    fn the_captured_answers_read_as_the_numbers_shape_md_recorded() {
+        let caml = answer(&camlclaude());
+        let judged = judge(&caml, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
+        let fable = Window {
+            model: Model::Fable,
+            state: read_at("37", Some(WEEK_RESET)),
+        };
+        let expected = Judged {
+            as_of: 1_796_214_047,
+            windows: Windows {
+                five_hour: read_at("70", Some(1_796_220_600)),
+                week: read_at("74", Some(WEEK_RESET)),
+            },
+            model_windows: ModelWindows::Read(vec![fable]),
+        };
+        assert_eq!(judged, expected);
+        let ModelWindows::Read(listed) = &judged.model_windows else {
+            panic!("camlclaude's model windows are not read: {judged:?}");
+        };
+        let states = [
+            &judged.windows.five_hour,
+            &judged.windows.week,
+            &listed[0].state,
+        ];
+        assert_eq!(states.map(printed), ["70", "74", "37"]);
+        let cl84 = answer(&cl84claude());
+        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        let fable = Window {
+            model: Model::Fable,
+            state: read_at("100", Some(1_796_461_199)),
+        };
+        let expected = Judged {
+            as_of: 1_796_214_048,
+            windows: Windows {
+                five_hour: read_at("0", None),
+                week: read_at("99", Some(1_796_461_199)),
+            },
+            model_windows: ModelWindows::Read(vec![fable]),
+        };
+        assert_eq!(judged, expected);
+        let ModelWindows::Read(listed) = &judged.model_windows else {
+            panic!("cl84claude's model windows are not read: {judged:?}");
+        };
+        let states = [
+            &judged.windows.five_hour,
+            &judged.windows.week,
+            &listed[0].state,
+        ];
+        assert_eq!(states.map(printed), ["0", "99", "100"]);
+    }
 }
