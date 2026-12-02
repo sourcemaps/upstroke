@@ -35,7 +35,9 @@ is reported as not checked, with the command that resumes it: for a stop at the 
 run-end report's `upstroke resume <id> --budget <usd>`, otherwise, a stop at a task ceiling
 included, `upstroke resume <id>`, since `--budget` replaces the run ceiling alone; the answer names
 the resume that would take an edit file: that command with `--amend <file>` after it, `<file>`
-printed as written. No path is put into the command: a path is not shell text, and an edit read from
+printed as written. For a stop at a task ceiling the answer then adds the run-end report's note: a
+run ceiling given on an earlier command line is not kept, and setting `[budgets] run_usd` to that
+ceiling keeps it. No path is put into the command: a path is not shell text, and an edit read from
 a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
