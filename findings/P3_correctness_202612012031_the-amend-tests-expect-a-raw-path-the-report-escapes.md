@@ -7,7 +7,7 @@ pr: 458
 reviewed_sha: 9de2123df0648789c15a48fb2f02c1bbe2060645
 location: src/amend.rs:648
 provenance: introduced_by_feature
-first_bad: 9de2123df0648789c15a48fb2f02c1bbe2060645
+first_bad: 64b9a042ca10e0f24a88fc0c8622086e96cc3f7d
 guard: a test-only pull request
 ---
 

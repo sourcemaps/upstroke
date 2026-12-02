@@ -7,7 +7,7 @@ pr: 455
 reviewed_sha: dd943df3173b26e3459ef1874b502bd1568408d2
 location: findings/P3_correctness_202611220302_a-snapshot-removal-beside-a-tear-lost-its-registration-on-hosted-windows.md:11
 provenance: introduced_by_feature
-first_bad: dd943df3173b26e3459ef1874b502bd1568408d2
+first_bad: 187327ec93d8107b1e3d1fcadb05cc47a9ba210d
 guard: the change that next edits the tear finding's guard, or the findings pull request that deletes that file, whichever is first
 ---
 
