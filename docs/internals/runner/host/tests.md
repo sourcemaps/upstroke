@@ -1291,8 +1291,8 @@ against nothing.
 
 ## `fn every_production_invocation_identity_reaches_the_containment_points() {`
 
-The **identity** dimension, over the whole space production builds rather than the five the role
-grid carries (`worker`, `gate0`, `review_pass0`, and the two probes at ordinal 0). Every identity
+The **identity** test complements the role grid with one representative ordinal per class below.
+It uses `ReviewReask(0)`, `ReviewPass(2)`, `Gate(3)`, and agent probe ordinal 2. Every identity
 is a value `HostRunner::run` could key an observer selection on. Enumerated from `AttemptRole`'s
 variants and the call sites that build them:
 
