@@ -23,8 +23,10 @@ The document's times and figures, and how a reader uses them:
 
 - `as_of` is the one time the CLI's answer carries. It dates the answer as a whole: no window has a
   time of its own. `age_seconds` is `received_at` less `as_of`, never below 0: the answer's age when
-  upstroke received it, not when the document is printed or read. Above a few seconds, the answer
-  was one the CLI or its provider had kept.
+  upstroke received it, not when the document is printed or read. An age above a few seconds most
+  often means the answer was one the CLI or its provider had kept, but a slow first delivery ages an
+  answer too, and the age alone does not tell the two apart. The age is upstroke's clock at receipt
+  less the answer's own time, so it is only as true as the two clocks agree.
 - A percentage is the number read, printed in serde_json's form (`25.2500` prints `25.25`). It is
   never rounded, clamped or scaled.
 - A reader of the document uses a window only when its pool and the window are both `read`, and
@@ -171,7 +173,7 @@ optional feature.
 
 Every character whose code point is U+007F or above becomes, for each of its UTF-16 code units
 (`char::encode_utf16`), a backslash, `u` and four lowercase hexadecimal digits: U+00E9 becomes
-`é`, and U+1F600 becomes `😀`, high surrogate first. Every other character is kept
+`\u00e9`, and U+1F600 becomes `\ud83d\ude00`, high surrogate first. Every other character is kept
 as it is. DEL (U+007F), which serde_json writes unescaped, is escaped here. serde_json writes the
 document's structure in ASCII, so in its text such characters occur only inside strings, where an
 escape means the same character: the escaped text reads back as the same JSON.
