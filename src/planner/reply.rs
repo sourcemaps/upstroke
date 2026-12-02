@@ -9,10 +9,31 @@
 //! plan the reply holds or names every problem the first failing step found.
 
 use crate::ir::TaskKind;
-use crate::planner::{CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, OPEN, Problem, Rule};
+use crate::plan::markdown::checklist_lines;
+use crate::planner::{
+    CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, OPEN, Problem, Rule, refused_character, visible,
+};
 
-/// The most over-long lines the size step names one by one.
-const LISTED_LINES: usize = 5;
+/// The most problems of one kind a step names one by one; it counts the rest.
+const LISTED: usize = 5;
+/// The named character references the characters step refuses.
+const NAMED_REFERENCES: [&str; 3] = ["&NewLine;", "&lrm;", "&rlm;"];
+/// The most bytes of a character reference a problem quotes.
+const QUOTED_BYTES: usize = 32;
+
+/// What the characters step says after naming a refused character and its line.
+const CHARACTER_REFUSED: &str =
+    "no control, bidirectional or separator character is accepted but the line feed and the tab";
+
+/// What the characters step says after quoting a refused character reference.
+const REFERENCE_REFUSED: &str = concat!(
+    "which is not accepted: write no numeric character reference and none of &NewLine;, ",
+    "&lrm; and &rlm;",
+);
+
+/// What the sections step says after naming the line of a checklist item.
+const CHECKLIST_REFUSED: &str =
+    "is a checklist item ([ ] or [x] at the start of a list item); write the line without the box";
 
 /// A reply the judge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +53,8 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
     let reply = reply.replace("\r\n", "\n");
     let plan = markers(&reply)?;
     size(plan)?;
+    characters(plan)?;
+    sections(plan)?;
     Ok(Accepted {
         text: plan.to_owned(),
         tasks: Vec::new(),
@@ -86,27 +109,121 @@ fn size(plan: &str) -> Result<(), Vec<Problem>> {
             format!("the plan between the marker lines is {n} bytes; at most {most} are accepted");
         return Err(problems(Rule::Size, vec![text]));
     }
-    let mut texts = Vec::new();
-    let mut more = 0;
-    for (index, line) in plan.split('\n').enumerate() {
-        if line.len() <= MAX_LINE_BYTES {
-            continue;
-        }
-        if texts.len() == LISTED_LINES {
-            more += 1;
-            continue;
-        }
+    let long = plan
+        .split('\n')
+        .enumerate()
+        .filter(|(_, line)| line.len() > MAX_LINE_BYTES);
+    let texts = listed(long, "lines", |(index, line)| {
         let (n, bytes, most) = (index + 1, line.len(), MAX_LINE_BYTES);
-        let text = format!("line {n} of the plan is {bytes} bytes; at most {most} are accepted");
-        texts.push(text);
+        format!("line {n} of the plan is {bytes} bytes; at most {most} are accepted")
+    });
+    refusal(Rule::Size, texts)
+}
+
+/// Step 3, the characters: no character `refused_character` refuses, and no
+/// numeric character reference nor any of `NAMED_REFERENCES`, wherever it
+/// stands, code included. One forward scan finds both kinds; the first five of
+/// each are named, and the problems of both are returned together.
+fn characters(plan: &str) -> Result<(), Vec<Problem>> {
+    let (mut refused, mut references) = (Vec::new(), Vec::new());
+    let mut line = 1;
+    for (at, c) in plan.char_indices() {
+        if c == '\n' {
+            line += 1;
+        } else if refused_character(c) {
+            refused.push((line, c));
+        } else if let Some(reference) = refused_reference(&plan[at..]) {
+            references.push((line, reference));
+        }
     }
+    let mut texts = listed(refused, "characters", character_problem);
+    texts.extend(listed(references, "references", reference_problem));
+    refusal(Rule::Characters, texts)
+}
+
+/// The character reference `text` starts with, if the characters step refuses
+/// it: `&#`, one or more ASCII digits and `;`; `&#x` or `&#X`, one or more
+/// hexadecimal digits and `;`; or one of `NAMED_REFERENCES`. It reads no further
+/// than the reference's digits, so the scan that asks at each character stays
+/// linear in the plan's length.
+fn refused_reference(text: &str) -> Option<&str> {
+    for name in NAMED_REFERENCES {
+        if text.starts_with(name) {
+            return Some(name);
+        }
+    }
+    let (start, is_digit): (usize, fn(&u8) -> bool) = match text.as_bytes() {
+        [b'&', b'#', b'x' | b'X', ..] => (3, u8::is_ascii_hexdigit),
+        [b'&', b'#', ..] => (2, u8::is_ascii_digit),
+        _ => return None,
+    };
+    let end = start + text[start..].bytes().take_while(is_digit).count();
+    if end == start || text.as_bytes().get(end) != Some(&b';') {
+        return None;
+    }
+    text.get(..=end)
+}
+
+/// The characters step's problem for the refused character `c` on line `line`
+/// of the plan.
+fn character_problem((line, c): (usize, char)) -> String {
+    let code = u32::from(c);
+    format!("the plan holds U+{code:04X} at line {line}; {CHARACTER_REFUSED}")
+}
+
+/// The characters step's problem for the character reference `reference` on
+/// line `line` of the plan, quoted as written and cut to `QUOTED_BYTES`.
+fn reference_problem((line, reference): (usize, &str)) -> String {
+    let quoted = visible(reference.get(..QUOTED_BYTES).unwrap_or(reference));
+    let holds = format!("line {line} of the plan holds the character reference \"{quoted}\"");
+    format!("{holds}, {REFERENCE_REFUSED}")
+}
+
+/// Step 4, the shape of the sections: no line made only of `-` characters,
+/// which would underline the line above it into a heading, and no checklist
+/// item where the reader's parser finds one, the first five named; the problems
+/// of both are returned together.
+fn sections(plan: &str) -> Result<(), Vec<Problem>> {
+    let mut texts = Vec::new();
+    for (index, line) in plan.split('\n').enumerate() {
+        let dashes = line.trim_matches([' ', '\t']);
+        if !dashes.is_empty() && dashes.bytes().all(|byte| byte == b'-') {
+            let n = index + 1;
+            let text = format!("line {n} of the plan is made only of - characters");
+            texts.push(text);
+        }
+    }
+    texts.extend(listed(checklist_lines(plan), "lines", checklist_problem));
+    refusal(Rule::Sections, texts)
+}
+
+/// The sections step's problem for a checklist item on line `line` of the plan.
+fn checklist_problem(line: usize) -> String {
+    format!("line {line} of the plan {CHECKLIST_REFUSED}")
+}
+
+/// The texts `text` gives for the first `LISTED` of `items`, then, when any are
+/// left, one more that counts them: `and N more such <what>`.
+fn listed<T>(
+    items: impl IntoIterator<Item = T>,
+    what: &str,
+    text: impl FnMut(T) -> String,
+) -> Vec<String> {
+    let mut items = items.into_iter();
+    let mut texts: Vec<String> = items.by_ref().take(LISTED).map(text).collect();
+    let more = items.count();
     if more > 0 {
-        texts.push(format!("and {more} more such lines"));
+        texts.push(format!("and {more} more such {what}"));
     }
+    texts
+}
+
+/// Nothing when `texts` is empty, else each of them as a problem of `rule`.
+fn refusal(rule: Rule, texts: Vec<String>) -> Result<(), Vec<Problem>> {
     if texts.is_empty() {
         Ok(())
     } else {
-        Err(problems(Rule::Size, texts))
+        Err(problems(rule, texts))
     }
 }
 
@@ -156,6 +273,18 @@ mod tests {
     const TWO_CLOSES: &str =
         "the reply holds 2 lines that are exactly =====END UPSTROKE PLAN=====; one is accepted";
     const CLOSE_FIRST: &str = "the closing marker line comes before the opening one";
+    const NO_CONTROL: &str = concat!(
+        "no control, bidirectional or separator character is accepted but the line feed ",
+        "and the tab",
+    );
+    const NO_REFERENCE: &str = concat!(
+        "which is not accepted: write no numeric character reference and none of &NewLine;, ",
+        "&lrm; and &rlm;",
+    );
+    const NO_BOX: &str = concat!(
+        "is a checklist item ([ ] or [x] at the start of a list item); write the line without ",
+        "the box",
+    );
 
     /// `plan` between the two marker lines, with a line of prose above them
     /// and one below, each line ending with a line feed.
@@ -218,6 +347,34 @@ mod tests {
     /// 1,001 bytes.
     fn too_long(number: usize) -> String {
         format!("line {number} of the plan is 1001 bytes; at most 1000 are accepted")
+    }
+
+    /// `good_plan()` with its one `old` replaced by `new`, framed.
+    fn framed_with(old: &str, new: &str) -> String {
+        let plan = good_plan();
+        assert_eq!(plan.matches(old).count(), 1, "{old}");
+        framed(&plan.replace(old, new))
+    }
+
+    /// The characters step's problem for the character `U+<code>` on line `n`.
+    fn character_at(code: &str, n: usize) -> String {
+        format!("the plan holds U+{code} at line {n}; {NO_CONTROL}")
+    }
+
+    /// The characters step's problem for the character reference `r` on line
+    /// `n`.
+    fn reference_at(r: &str, n: usize) -> String {
+        format!("line {n} of the plan holds the character reference \"{r}\", {NO_REFERENCE}")
+    }
+
+    /// The sections step's problem for a line `n` made only of dashes.
+    fn dashes_at(n: usize) -> String {
+        format!("line {n} of the plan is made only of - characters")
+    }
+
+    /// The sections step's problem for a checklist item on line `n`.
+    fn boxed_at(n: usize) -> String {
+        format!("line {n} of the plan {NO_BOX}")
     }
 
     #[test]
@@ -296,5 +453,135 @@ mod tests {
         let accepted = judge(&reply).expect("the reply is accepted");
         assert_eq!(accepted.text, good_plan());
         assert!(!accepted.text.contains('\r'));
+    }
+
+    #[test]
+    fn a_control_bidirectional_or_separator_character_refuses_the_plan() {
+        let cases = [
+            ('\u{7}', "0007"),
+            ('\u{2028}', "2028"),
+            ('\u{202e}', "202E"),
+            ('\u{2066}', "2066"),
+        ];
+        for (c, code) in cases {
+            let reply = framed_with("Do the first thing.", &format!("Do the {c}first thing."));
+            refused(&reply, Rule::Characters, &character_at(code, 7));
+        }
+        let tab = framed_with("Do the first thing.", "Do the\tfirst thing.");
+        assert!(texts_of(Rule::Characters, &tab).is_empty());
+
+        let bells = framed_with("Do the first thing.", "\u{7}\n".repeat(7).trim_end());
+        let mut expected: Vec<String> = (7..12).map(|n| character_at("0007", n)).collect();
+        expected.push("and 2 more such characters".to_owned());
+        assert_eq!(texts_of(Rule::Characters, &bells), expected);
+    }
+
+    #[test]
+    fn a_numeric_character_reference_or_one_of_the_three_named_ones_refuses_the_plan_wherever_it_is()
+     {
+        let body = |r: &str| framed_with("Do the first thing.", &format!("Do the {r} thing."));
+        let references = [
+            "&#x202e;",
+            "&#X202E;",
+            "&#39;",
+            "&NewLine;",
+            "&lrm;",
+            "&rlm;",
+        ];
+        for r in references {
+            refused(&body(r), Rule::Characters, &reference_at(r, 7));
+        }
+        let heading = framed_with("## The first task", "## A&#10;B");
+        refused(&heading, Rule::Characters, &reference_at("&#10;", 5));
+        let title = framed_with("## The second task", "## Title&#x2028;");
+        refused(&title, Rule::Characters, &reference_at("&#x2028;", 12));
+        let criterion = framed_with("- the first thing is done", "- the &#x202e; thing is done");
+        refused(&criterion, Rule::Characters, &reference_at("&#x202e;", 10));
+        let assumption = framed_with("Assumptions: none", "Assumptions:\n- an &#x202e; here");
+        refused(&assumption, Rule::Characters, &reference_at("&#x202e;", 4));
+        let fenced = framed_with("Do the first thing.", "Do it.\n\n```\n&#x202e;\n```");
+        refused(&fenced, Rule::Characters, &reference_at("&#x202e;", 10));
+        let annotation = framed_with("id=first kind", "id=first&#45; kind");
+        refused(&annotation, Rule::Characters, &reference_at("&#45;", 6));
+
+        let accepted = [
+            "&amp;",
+            "&lt;",
+            "&Tab;",
+            "&#;",
+            "&#10 with no semicolon",
+            "let r = &value;",
+        ];
+        for fine in accepted {
+            let found = texts_of(Rule::Characters, &body(fine));
+            assert!(found.is_empty(), "{fine}: {found:?}");
+        }
+
+        let seven: String = (1..8).map(|n| format!("&#{n}; ")).collect();
+        let mut expected = Vec::new();
+        for n in 1..6 {
+            expected.push(reference_at(&format!("&#{n};"), 7));
+        }
+        expected.push("and 2 more such references".to_owned());
+        assert_eq!(texts_of(Rule::Characters, &body(&seven)), expected);
+
+        let long = format!("&#{};", "1".repeat(40));
+        let quoted = &long[..32];
+        refused(&body(&long), Rule::Characters, &reference_at(quoted, 7));
+
+        let both = body("\u{7} &#10;");
+        let expected = [character_at("0007", 7), reference_at("&#10;", 7)];
+        assert_eq!(texts_of(Rule::Characters, &both), expected);
+    }
+
+    #[test]
+    fn a_line_made_only_of_dashes_is_refused_so_no_heading_is_underlined() {
+        for dashes in ["---", "  -- ", "-", "\t-\t"] {
+            let reply = framed_with("Do the first thing.", &format!("Do it.\n{dashes}"));
+            refused(&reply, Rule::Sections, &dashes_at(8));
+        }
+        let all = framed_with("Do the first thing.", "Do it.\n---\n  -- \n-");
+        let expected = [dashes_at(8), dashes_at(9), dashes_at(10)];
+        assert_eq!(texts_of(Rule::Sections, &all), expected);
+        let words = framed_with("Do the first thing.", "Do it.\n-- and more");
+        assert!(texts_of(Rule::Sections, &words).is_empty());
+    }
+
+    #[test]
+    fn a_checklist_item_is_refused_wherever_the_readers_parser_finds_one() {
+        let after_task = framed(&format!("{}\n- [ ] another task\n", good_plan()));
+        refused(&after_task, Rule::Sections, &boxed_at(19));
+        let assumption = framed_with("Assumptions: none", "Assumptions:\n- [ ] boxed");
+        refused(&assumption, Rule::Sections, &boxed_at(4));
+        let criterion = framed_with("- the first thing is done", "- [x] it is done");
+        refused(&criterion, Rule::Sections, &boxed_at(10));
+
+        let boxes = "- [ ] one\n- [x] two\n- [X] three\n".repeat(3);
+        let mut expected: Vec<String> = (1..6).map(boxed_at).collect();
+        expected.push("and 4 more such lines".to_owned());
+        assert_eq!(texts_of(Rule::Sections, &framed(&boxes)), expected);
+
+        let fenced = framed_with("Do the first thing.", "Do it.\n\n```\n- [ ] in code\n```");
+        assert!(texts_of(Rule::Sections, &fenced).is_empty());
+
+        // A numbered list under a task's heading is that task's text, so the
+        // whole plan is accepted.
+        let lines = [
+            "Assumptions: none",
+            "",
+            "## The only task",
+            "<!-- upstroke: id=only kind=implement depends= -->",
+            "Do the only thing.",
+            "",
+            "Acceptance:",
+            "- the only thing is done",
+            "",
+            "1. step one",
+            "2. step two",
+            "",
+        ];
+        let numbered = framed(&lines.join("\n"));
+        assert!(texts_of(Rule::Sections, &numbered).is_empty());
+        assert!(judge(&numbered).is_ok(), "{:?}", judge(&numbered).err());
     }
 }
