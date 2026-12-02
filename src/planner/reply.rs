@@ -67,6 +67,13 @@ const ID_REFUSED: &str = concat!(
 const DECODED_REFUSED: &str =
     "once the reader has decoded it; write that text without the character reference";
 
+const CRITERION: &str = "acceptance criterion";
+
+const LINE_BREAK_REFUSED: &str = concat!(
+    "holds a line break in an acceptance criterion as the reader reads it; write each criterion ",
+    "as one line, with no code block in it",
+);
+
 /// A reply the judge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
@@ -411,15 +418,27 @@ fn judge_read(plan: &Plan) -> Vec<Problem> {
 /// decoded from character references: each character `refused_character`
 /// refuses, and each line feed, in a string of a task's fields.
 fn decoded(plan: &Plan) -> Vec<Problem> {
-    let mut texts = Vec::new();
+    let mut found = Vec::new();
     for (index, task) in plan.tasks.iter().enumerate() {
+        let n = index + 1;
+        let mut broken = false;
         for (field, text) in fields(task) {
             for c in text.chars().filter(|&c| c == '\n' || refused_character(c)) {
-                texts.push(decoded_problem(index + 1, field, c));
+                if c == '\n' && field == CRITERION {
+                    if !broken {
+                        found.push((Rule::Acceptance, line_break_problem(n)));
+                    }
+                    broken = true;
+                } else {
+                    found.push((Rule::Characters, decoded_problem(n, field, c)));
+                }
             }
         }
     }
-    problems(Rule::Characters, texts)
+    found
+        .into_iter()
+        .map(|(rule, text)| Problem { rule, text })
+        .collect()
 }
 
 /// Each string of the fields of `task` the reader built, with the name a
@@ -427,7 +446,7 @@ fn decoded(plan: &Plan) -> Vec<Problem> {
 fn fields(task: &Task) -> Vec<(&'static str, &str)> {
     let mut fields = vec![("id", task.id.as_str()), ("title", task.title.as_str())];
     for text in &task.acceptance {
-        fields.push(("acceptance criterion", text.as_str()));
+        fields.push((CRITERION, text.as_str()));
     }
     for text in &task.path_hints {
         fields.push(("path hint", text.as_str()));
@@ -449,6 +468,10 @@ fn fields(task: &Task) -> Vec<(&'static str, &str)> {
 fn decoded_problem(n: usize, field: &str, c: char) -> String {
     let code = u32::from(c);
     format!("task {n} holds U+{code:04X} in its {field} {DECODED_REFUSED}")
+}
+
+fn line_break_problem(n: usize) -> String {
+    format!("task {n} {LINE_BREAK_REFUSED}")
 }
 
 /// Step 10, the acceptance: each task the reader built with no acceptance
@@ -604,6 +627,10 @@ mod tests {
         "states an id that is not made only of the lower-case letters a to z, the digits and ",
         "the hyphen",
     );
+    const LINE_BREAK_TAIL: &str = concat!(
+        "holds a line break in an acceptance criterion as the reader reads it; write each ",
+        "criterion as one line, with no code block in it",
+    );
 
     /// `plan` between the two marker lines, with a line of prose above them
     /// and one below, each line ending with a line feed.
@@ -744,6 +771,14 @@ mod tests {
     /// `U+<code>` in the field `field` of task `n`.
     fn decoded_at(n: usize, code: &str, field: &str) -> String {
         format!("task {n} holds U+{code} in its {field} {DECODED_TAIL}")
+    }
+
+    fn line_break_in(n: usize) -> String {
+        format!("task {n} {LINE_BREAK_TAIL}")
+    }
+
+    fn told(rule: Rule, text: String) -> Problem {
+        Problem { rule, text }
     }
 
     /// The acceptance step's problem for the task `id`.
@@ -1206,11 +1241,11 @@ mod tests {
         plan.tasks[1].acceptance[0].push('\n');
         plan.tasks[1].path_hints.push("src/\u{2028}.rs".to_owned());
         let expected = vec![
-            decoded_at(1, "202E", "title"),
-            decoded_at(2, "000A", "acceptance criterion"),
-            decoded_at(2, "2028", "path hint"),
+            told(Rule::Characters, decoded_at(1, "202E", "title")),
+            told(Rule::Acceptance, line_break_in(2)),
+            told(Rule::Characters, decoded_at(2, "2028", "path hint")),
         ];
-        assert_eq!(judge_read(&plan), problems(Rule::Characters, expected));
+        assert_eq!(judge_read(&plan), expected);
 
         let mut plan = good.clone();
         let second = &mut plan.tasks[1];
@@ -1229,6 +1264,43 @@ mod tests {
         let mut tab = good;
         tab.tasks[0].title = "The\tfirst task".to_owned();
         assert_eq!(judge_read(&tab), Vec::<Problem>::new());
+    }
+
+    #[test]
+    fn a_code_block_in_a_criterion_is_a_line_break_under_the_acceptance_rule() {
+        let lines = [
+            "Assumptions: none",
+            "",
+            "## Check output",
+            "<!-- upstroke: id=a kind=test depends= -->",
+            "",
+            "Acceptance:",
+            "- Output matches:",
+            "",
+            "  ```text",
+            "  first",
+            "  second",
+            "  ```",
+            "",
+        ];
+        let reply = framed(&lines.join("\n"));
+        refused(&reply, Rule::Acceptance, &line_break_in(1));
+
+        let wrapped = framed_with("- the first thing is done", "- the first thing\n  is done");
+        assert!(judge(&wrapped).is_ok(), "{:?}", judge(&wrapped).err());
+
+        let mut plan = read_good_plan();
+        let first = &mut plan.tasks[0];
+        first.title.push('\n');
+        first.acceptance[0].push_str("\n\n\u{7}");
+        first.acceptance.push("one\ntwo".to_owned());
+        let bell = decoded_at(1, "0007", "acceptance criterion");
+        let expected = vec![
+            told(Rule::Characters, decoded_at(1, "000A", "title")),
+            told(Rule::Acceptance, line_break_in(1)),
+            told(Rule::Characters, bell),
+        ];
+        assert_eq!(judge_read(&plan), expected);
     }
 
     #[test]
