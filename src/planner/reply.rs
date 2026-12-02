@@ -1227,22 +1227,38 @@ mod tests {
         let wired = [task("a", " out=x"), task("b", "a needs=x")];
         let paths = "depends= paths=src/a.rs,src/b.rs -->";
         let steps = "Do these steps:\n\n1. Do one thing.\n2. Do another.";
+        let three = format!("Assumptions: none\n\n{}", two.concat());
+        let made = format!("Assumptions: none\n\n{}", wired.concat());
+        let hinted = good_plan().replace("depends= -->", paths);
+        let stepped = good_plan().replace("Do the first thing.", steps);
+        let unknown = good_plan().replace("depends= -->", "depends= wibble=1 -->");
+        let nowhere = good_plan().replace("depends= -->", "depends= needs=nowhere -->");
+        // Each text's name, the text, and whether it is one of the good plans.
+        // The last two are near misses the plan reader warns about.
         let plans = [
-            good_plan(),
-            assumed,
-            untitled,
-            format!("Assumptions: none\n\n{}", two.concat()),
-            format!("Assumptions: none\n\n{}", wired.concat()),
-            good_plan().replace("depends= -->", paths),
-            good_plan().replace("Do the first thing.", steps),
+            ("the good plan", good_plan(), true),
+            ("two assumptions", assumed, true),
+            ("no title", untitled, true),
+            ("a task on two others", three, true),
+            ("an artifact made and needed", made, true),
+            ("path hints", hinted, true),
+            ("numbered steps", stepped, true),
+            ("an unknown attribute", unknown, false),
+            ("an artifact no task makes", nowhere, false),
         ];
         let files = scratch("planner-accepted");
         let root = scratch("planner-config");
         let pools = files.path().join("pools.toml");
         write_file(&pools, b"# no pools\n");
-        for (n, plan) in plans.iter().enumerate() {
-            let found = judge(&framed(plan));
-            let accepted = found.unwrap_or_else(|problems| panic!("{plan}: {problems:?}"));
+        let mut analyzed = 0;
+        for (n, (name, plan, good)) in plans.into_iter().enumerate() {
+            let accepted = match judge(&framed(&plan)) {
+                Ok(accepted) => accepted,
+                Err(problems) => {
+                    assert!(!good, "{name} is refused: {problems:?}");
+                    continue;
+                }
+            };
             let plan_path = files.path().join(format!("plan-{n}.md"));
             write_file(&plan_path, accepted.text.as_bytes());
             let options = ValidateOptions {
@@ -1252,9 +1268,11 @@ mod tests {
                 pools_path: Some(pools.clone()),
                 engine_limits: EngineLimits::Topology,
             };
-            let analysis = analyze(&options).unwrap_or_else(|error| panic!("{plan}: {error}"));
+            analyzed += 1;
+            let analysis = analyze(&options).unwrap_or_else(|error| panic!("{name}: {error}"));
             let warnings = analysis.warnings;
-            assert!(warnings.is_empty(), "{plan}: {warnings:?}");
+            assert!(warnings.is_empty(), "{name}: {warnings:?}");
         }
+        assert_eq!(analyzed, 7, "the texts given to analyze");
     }
 }
