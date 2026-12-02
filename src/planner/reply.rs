@@ -793,6 +793,24 @@ mod tests {
         adapter.parse(&plan).expect("the good plan is read")
     }
 
+    fn every_step(plan: &str) -> Vec<Problem> {
+        let mut found = size(plan).err().unwrap_or_default();
+        found.extend(characters(plan).err().unwrap_or_default());
+        found.extend(sections(plan).err().unwrap_or_default());
+        found.extend(task_sections(plan).err().unwrap_or_default());
+        found.extend(above_first_task(plan).err().unwrap_or_default());
+        let edit = parse_edit_file(plan).sections;
+        found.extend(written(&edit).err().unwrap_or_default());
+        found.extend(read(plan).err().unwrap_or_default());
+        let parsed = crate::plan::detect(plan)
+            .and_then(|adapter| adapter.parse_with_warnings(plan))
+            .expect("the reader builds a plan");
+        found.extend(decoded(&parsed.plan));
+        found.extend(acceptance(&parsed.plan));
+        found.extend(graph(&parsed.plan));
+        found
+    }
+
     #[test]
     fn a_reply_with_one_plan_between_the_two_marker_lines_is_accepted() {
         let plan = good_plan();
@@ -1321,6 +1339,26 @@ mod tests {
     }
 
     #[test]
+    fn a_list_under_an_acceptance_line_that_is_no_paragraph_of_its_own_is_not_read() {
+        let apart = task("a", "");
+        let joined = apart.replace("Do a.\n\nAcceptance:", "Do a.\nAcceptance:");
+        let reply = framed_tasks(&[joined]);
+        refused(&reply, Rule::Acceptance, &no_criterion("a"));
+        let reply = framed_tasks(&[apart]);
+        assert!(judge(&reply).is_ok(), "{:?}", judge(&reply).err());
+
+        let sentence = Rule::Acceptance.tells();
+        let words = "leave a blank line above that line";
+        assert!(sentence.contains(words), "{sentence}");
+        let grammar = concat!(
+            "then a blank line, a line Acceptance: and a \"- \" line for each ",
+            "criterion.",
+        );
+        let prompt = crate::planner::request::prompt("b");
+        assert!(prompt.contains(grammar), "{prompt}");
+    }
+
+    #[test]
     fn a_repeated_id_an_unknown_dependency_a_cycle_and_a_needed_artifact_with_no_path_to_its_maker_are_the_graph_checks_own_problems()
      {
         let repeated = framed_tasks(&[task("a", ""), task("a", "")]);
@@ -1352,6 +1390,29 @@ mod tests {
     }
 
     #[test]
+    fn a_task_that_makes_and_needs_one_artifact_is_accepted_and_the_rule_excepts_it() {
+        let made = |id: &str| task(id, " out=x needs=x");
+        let own = framed_tasks(&[made("a")]);
+        let accepted = judge(&own).expect("a task may need what it makes");
+        let tasks = vec![("a".to_owned(), TaskKind::Implement)];
+        assert_eq!(accepted.tasks, tasks);
+
+        let itself = framed_tasks(&[task("a", "a out=x needs=x")]);
+        refused(&itself, Rule::Graph, "dependency cycle: a -> a");
+
+        let both = framed_tasks(&[made("a"), made("b")]);
+        let warning = concat!(
+            "task `b` needs artifact `x` produced by `a` but does not depend on it ",
+            "(directly or transitively)",
+        );
+        refused(&both, Rule::Graph, warning);
+
+        let sentence = Rule::Graph.tells();
+        let clause = "unless the task is itself that first task.";
+        assert!(sentence.ends_with(clause), "{sentence}");
+    }
+
+    #[test]
     fn every_rule_has_one_reply_that_breaks_it_alone() {
         let first = "Do the first thing.";
         let forty_one: Vec<String> = (0..41).map(|n| task(&format!("t{n}"), "")).collect();
@@ -1361,11 +1422,11 @@ mod tests {
                 Rule::Markers => format!("Prose.\n{OPEN}\n{}Prose.\n", good_plan()),
                 Rule::Size => framed(&format!("{}{}\n", good_plan(), "b".repeat(1_001))),
                 Rule::Characters => framed_with(first, "Do the \u{7}first thing."),
-                Rule::Sections => framed_with(first, "Do it.\n---"),
+                Rule::Sections => framed_with(first, "Do it.\n\n---"),
                 Rule::Preamble => framed(&format!("Some prose.\n{}", good_plan())),
                 Rule::Assumptions => framed_with("Assumptions: none\n\n", ""),
                 Rule::Count => framed_tasks(&forty_one),
-                Rule::Written => framed_with("kind=implement", "kind=wibble"),
+                Rule::Written => framed_with("kind=implement ", ""),
                 Rule::Reads => framed_with("depends= -->", "depends= wibble=1 -->"),
                 Rule::Acceptance => framed_with(criteria, ""),
                 Rule::Graph => framed_tasks(&[task("a", " out=x"), task("b", " needs=x")]),
@@ -1374,7 +1435,22 @@ mod tests {
             assert!(!found.is_empty(), "{rule:?}: the reply is accepted");
             let alone = found.iter().all(|problem| problem.rule == rule);
             assert!(alone, "{rule:?}: {found:?}");
+            if rule == Rule::Markers {
+                continue;
+            }
+            let plan = markers(&reply).expect("the reply holds one plan");
+            let every = every_step(plan);
+            let alone = every.iter().all(|problem| problem.rule == rule);
+            assert!(alone && !every.is_empty(), "{rule:?}: {every:?}");
         }
+    }
+
+    #[test]
+    fn a_reply_that_breaks_two_rules_is_told_of_the_earlier_step_alone() {
+        let tasks: Vec<String> = (0..41).map(|n| task(&format!("t{n}"), "")).collect();
+        refused(&framed(&tasks.concat()), Rule::Count, FORTY_ONE);
+        let forty = framed(&tasks[..40].concat());
+        refused(&forty, Rule::Assumptions, NO_ASSUMPTIONS_LINE);
     }
 
     #[test]
@@ -1419,10 +1495,12 @@ mod tests {
             task("third", "first,second"),
         ];
         let wired = [task("a", " out=x"), task("b", "a needs=x")];
+        let unwired = [task("a", " out=x"), task("b", " needs=x")];
         let paths = "depends= paths=src/a.rs,src/b.rs -->";
         let steps = "Do these steps:\n\n1. Do one thing.\n2. Do another.";
         let three = format!("Assumptions: none\n\n{}", two.concat());
         let made = format!("Assumptions: none\n\n{}", wired.concat());
+        let loose = format!("Assumptions: none\n\n{}", unwired.concat());
         let hinted = good_plan().replace("depends= -->", paths);
         let stepped = good_plan().replace("Do the first thing.", steps);
         let unknown = good_plan().replace("depends= -->", "depends= wibble=1 -->");
@@ -1437,6 +1515,7 @@ mod tests {
             ("an artifact made and needed", made, true),
             ("path hints", hinted, true),
             ("numbered steps", stepped, true),
+            ("an artifact needed with no path to its maker", loose, false),
             ("an unknown attribute", unknown, false),
             ("an artifact no task makes", nowhere, false),
         ];
