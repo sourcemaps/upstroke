@@ -437,7 +437,8 @@ The child half of [`the_base_of_a_process_environment_is_the_process_environment
 
 A subprocess rather than `set_var`: the suite is multi-threaded, and mutating this process's
 environment while another test reads it is the race `std::env::set_var` is `unsafe` for. The same
-shape `proc::tests::sigchld_reaper_host_helper` uses, for the same reason.
+subprocess pattern lets the caller set an environment variable for
+`agent::proc::termination::tests::sigchld_reaper_host_helper` in the child.
 
 ## `fn base_witness_helper()` › `let expected: Vec<(OsString, OsString)> = std::env::vars_os().collect();`
 
@@ -1212,13 +1213,12 @@ A second handle on the same recordings, for the runner to own.
 
 ## `fn the_role_grid_sends_the_shapes_production_sends() {`
 
-The grid's fixtures vary every independently meaningful field independently, and the counts say
-so: a grid that moved two fields together would prove only that *some* combination reaches the
-funnel.
+The grid varies role, agent binding, invocation identity, workspace, timeout, program, args and
+stdin while leaving `credential_profile` and the spec's `settings_file` unset.
 
 The field list is taken from the type. Of [`RunnerRequest`]'s fields and its `command`'s, this
 asserts nine: role, agent binding, invocation identity, workspace, timeout, and the spec's program,
-args, env and stdin. It does not vary `credential_profile` or the spec's `settings_file`. Each
+args, env and stdin. The assertion for `env` checks that it is empty for all five roles. Each
 asserted field is one an observer suppression in `HostRunner::run` could key on (an empty stdin,
 the program, the timeout), so each must take production's values here.
 
@@ -1292,8 +1292,8 @@ against nothing.
 
 ## `fn every_production_invocation_identity_reaches_the_containment_points() {`
 
-The **identity** dimension, over the whole space production builds rather than the five the role
-grid carries (`worker`, `gate0`, `review_pass0`, and the two probes at ordinal 0). Every identity
+The **identity** test complements the role grid with one representative ordinal per class below.
+It uses `ReviewReask(0)`, `ReviewPass(2)`, `Gate(3)`, and agent probe ordinal 2. Every identity
 is a value `HostRunner::run` could key an observer selection on. Enumerated from `AttemptRole`'s
 variants and the call sites that build them:
 
@@ -1566,8 +1566,8 @@ CLI has.
 
 ## `fn a_containment_proof_exists_only_where_containment_was_established() {` › `{`
 
-A refused establishment mints nothing. Only Windows can refuse; on Unix the step is the reaper and
-the isolated process group, and nothing can fail.
+A refused establishment mints nothing. On Unix the startup step does nothing and cannot fail. Each
+spawn starts a reaper and creates an isolated process group.
 
 ## `struct RefuseAmbientJoin {`
 

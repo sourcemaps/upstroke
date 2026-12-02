@@ -569,8 +569,8 @@ and nowhere else. The record's own encoding still separates them
 (`crate::runner::policy::canonical_bytes` writes `1:0;` for `None` and
 `1:1;0:;` for `Some("")`), because a record that acquired an empty digest by
 some other route — a hand-edited `owner.json`, a future runtime — must not
-silently equal one that has none. Both halves are asserted; see
-`tests::a_runtime_that_reports_no_digest_and_one_that_reports_an_empty_string_both_resolve_to_none`.
+silently equal one that has none. Both halves are asserted by
+`runner::container::resolve::tests::a_runtime_reporting_no_digest_and_one_reporting_an_empty_string_both_resolve_to_none`.
 
 ## `fn inspect_volumes(`
 

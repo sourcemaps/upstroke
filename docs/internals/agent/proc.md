@@ -214,8 +214,9 @@ beside the timeout and the output bound. When it answers yes while the child is
 still running, the loop ends the tree exactly as it ends a timed-out one —
 `terminate_supervised` on Unix (the reaper settles the group inside
 `Process.Terminate`'s hook phases), `kill_tree` on Windows (the private job) —
-drains with the kill grace, and returns the output with neither `timed_out` nor
-`output_limited` set. The funnel does not know what a stop *means*: the host
+and drains with the kill grace. Any returned output has `timed_out` unset.
+Collection sets `output_limited` if either drain reports overflow, even after
+the loop chose to stop. The funnel does not know what a stop *means*: the host
 Runner passes its call's cancellation as the predicate, and it is the Runner, not
 the funnel, that reports the invocation cancelled, from its own record that the
 predicate answered yes. It adds no primitive, no site and no new entry name: a
