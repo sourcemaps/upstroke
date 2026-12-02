@@ -3057,16 +3057,21 @@ mod tests {
      {
         let tree = review_tree("review-late-reply");
         let root = tree.path().to_path_buf();
-        let late = || Reply {
-            after: Duration::from_millis(200),
-            ..reply(OutcomeStatus::Completed, "yes")
+        let late = || reply(OutcomeStatus::Completed, "yes");
+        let budget = Duration::from_secs(60);
+        let elapsed = |helper: &Scripted| {
+            if helper.ran.lock().expect("the calls run").is_empty() {
+                Duration::ZERO
+            } else {
+                budget + Duration::from_secs(1)
+            }
         };
-        let budget = Duration::from_millis(50);
-        let refusal = "review pass did not return within its 0s wall-clock budget";
+        let refusal = "review pass did not return within its 60s wall-clock budget";
 
         let helper = scripted(vec![Call::Reply(late())]);
         let accept = Acceptance::CompletedWithinBudget;
-        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let clock = || elapsed(&helper);
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
         let outcome = asked.expect("a late reply is not an error");
         match outcome.result {
             Asked::Unavailable {
@@ -3078,9 +3083,16 @@ mod tests {
         }
         assert_eq!(outcome.invocations, 1);
         assert_eq!(judged, 0, "the judge was not asked");
+        assert_eq!(
+            *helper.timeouts.lock().expect("the timeouts asked"),
+            [budget],
+            "the clock read zero before the call, so the call had the whole budget"
+        );
 
         let helper = scripted(vec![Call::Reply(late())]);
-        let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+        let accept = Acceptance::AsReturned;
+        let clock = || elapsed(&helper);
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
         let outcome = asked.expect("as returned, a late reply is not an error");
         match outcome.result {
             Asked::Accepted(()) => {}
@@ -3504,5 +3516,43 @@ mod tests {
         }
         assert_eq!(outcome.invocations, 1);
         assert_eq!(judged, 1, "the judge read the reply once");
+    }
+
+    #[test]
+    fn a_transcript_write_that_outlasts_the_budget_cannot_make_a_returned_reply_late() {
+        let tree = review_tree("review-write-window");
+        let root = tree.path().to_path_buf();
+        let transcript = root.join("scripted-review.json");
+        let budget = Duration::from_secs(60);
+        let clock = || {
+            if transcript.is_file() {
+                budget + Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        };
+        let yes = Call::Reply(reply(OutcomeStatus::Completed, "yes"));
+        let helper = scripted(vec![yes]);
+        let accept = Acceptance::CompletedWithinBudget;
+        assert!(
+            !transcript.is_file(),
+            "before the call, the transcript is not a file"
+        );
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
+        let outcome = asked.expect("a reply whose write outlasts the budget is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the clock is read before the transcript write: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 1, "the judge read the reply once");
+        assert!(
+            transcript.is_file(),
+            "after the call, the transcript is a file"
+        );
+        assert!(
+            clock() > budget,
+            "after the write, the same clock reads past the budget"
+        );
     }
 }
