@@ -1566,8 +1566,8 @@ CLI has.
 
 ## `fn a_containment_proof_exists_only_where_containment_was_established() {` › `{`
 
-A refused establishment mints nothing. Only Windows can refuse; on Unix the step is the reaper and
-the isolated process group, and nothing can fail.
+A refused establishment mints nothing. On Unix the startup step does nothing and cannot fail. Each
+spawn starts a reaper and creates an isolated process group.
 
 ## `struct RefuseAmbientJoin {`
 
