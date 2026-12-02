@@ -23,8 +23,10 @@ guard: a fix of its own that quotes or refuses such an id wherever a command is 
 Witnessed on master `b6605ce7` by #458's lane: `status 'review copy'` on an interrupted run prints
 `    upstroke resume review copy`
 (`~/selfhost-amend-dryrun-20261130/evidence/triage-1/cli2/idspace-int-master.txt`, with
-`SHA256SUMS`); the quote-stripping form, an id ending `ZT'JR'` whose printed command reaches the
-canonical run through a shell, on #458's head and on master's `status`
+`SHA256SUMS`); the quote-stripping form, an id ending `ZT'JR'`, on #458's head and on master's
+`status`: the printed command, split into words by Python's `shlex.split`
+(`~/selfhost-amend-dryrun-20261130/triage-1/quoted-id-witness.py:44`), names the canonical id, and
+`resume` was not run
 (`~/selfhost-amend-dryrun-20261130/evidence/triage-3/quoted-id-witness.txt`). Raised by #458's
 first review pair at `ba9669fc`,
 `https://github.com/sourcemaps/upstroke/pull/458#issuecomment-7294588010` (frontier),
@@ -32,6 +34,11 @@ first review pair at `ba9669fc`,
 `https://github.com/sourcemaps/upstroke/pull/458#issuecomment-7294589097` (regression lens), and
 again by its second (row B). #458's ledger, merged with it as `39d97d6f`, carries it `deferred` as
 master's own.
+
+Read, not run: #458's second review pair gave a glob case from the source (regression lens,
+`~/selfhost-amend-dryrun-20261130/evidence/review-regression-9de2123.md:3`). With a parked run
+`trial*`, a second run `trial2` and a file `trial2` in the current directory, a shell expands the
+printed `upstroke resume trial*` to `upstroke resume trial2`, which names the other run.
 
 ## On master
 

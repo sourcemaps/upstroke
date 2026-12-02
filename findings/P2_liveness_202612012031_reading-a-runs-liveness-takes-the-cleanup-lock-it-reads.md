@@ -18,19 +18,23 @@ guard: a fix of its own in the liveness probe
 1. A run is idle: no process holds its lock.
 2. A reader asks whether the run is live: master's `status`, or `upstroke amend --dry-run`, through
    the same observer.
-3. The observer probes liveness twice, and each probe, finding the run's lock free, takes and
-   releases an exclusive `flock` on the run's `cleanup.lock`.
+3. The observer probes liveness twice, and each probe, finding the run's lock free and the run's
+   `cleanup.lock` present, able to be opened for reading and writing and held by no other process,
+   takes and releases an exclusive `flock` on it.
 4. A concurrent probe in that window reads the run as live, or a writer starting in it refuses
    (pair 2).
 
 Witnessed on master `b6605ce7` by #458's lane with `strace -f -yy -e trace=flock`: `status` on an
-idle run makes two `flock(LOCK_EX|LOCK_NB)` and two `flock(LOCK_UN)` calls on `cleanup.lock`, and
-#458's dry run the same (`~/selfhost-amend-dryrun-20261130/evidence/triage-1/cli/strace-master.txt`
+idle run, whose `cleanup.lock` existed, could be opened for reading and writing and was held by no
+other process, exits 0 after two `flock(LOCK_EX|LOCK_NB)` and two `flock(LOCK_UN)` calls on
+`cleanup.lock`, each returning 0, and #458's dry run makes the same four calls, each returning 0
+(`~/selfhost-amend-dryrun-20261130/evidence/triage-1/cli/strace-master.txt`
 and `strace-head.txt`, with `SHA256SUMS`). Raised by #458's first review pair at `ba9669fc`,
 `https://github.com/sourcemaps/upstroke/pull/458#issuecomment-7294588010` (frontier),
 `https://github.com/sourcemaps/upstroke/pull/458#issuecomment-7294588621` (its JSON verdict) and
 `https://github.com/sourcemaps/upstroke/pull/458#issuecomment-7294589097` (regression lens); the
-regression lens of the second pair added the refusing writer (its row C, at `9de2123d`). #458's
+regression lens of the second pair added the refusing writer (its row C, at `9de2123d`). Step 4 was
+read, not run. #458's
 ledger, merged with it as `39d97d6f`, carries it `deferred` as master's own.
 
 ## On master
