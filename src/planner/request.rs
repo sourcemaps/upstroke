@@ -6,17 +6,10 @@
     clippy::disallowed_macros
 )]
 
-//! The two texts the planner sends the agent it asks for a plan: the prompt,
-//! which fences the brief as data, states the rules and the plan grammar and
-//! shows a whole reply, and the re-ask, which names what was wrong with the
-//! last reply.
-
 use crate::ir::TaskKind;
 use crate::planner::{CLOSE, OPEN, Problem, Rule};
 
-/// The most problems a re-ask names one by one.
 const LISTED_PROBLEMS: usize = 20;
-/// The most bytes of one problem's text a re-ask shows.
 const PROBLEM_BYTES: usize = 200;
 
 const READ_ONLY: &str = concat!(
@@ -42,7 +35,6 @@ const RULES_FOLLOW: &str = concat!(
     "accepted.",
 );
 
-/// The lines of the plan grammar above the line that lists the kinds.
 const GRAMMAR_ABOVE_KINDS: [&str; 3] = [
     "The plan grammar:",
     concat!(
@@ -56,7 +48,6 @@ const GRAMMAR_ABOVE_KINDS: [&str; 3] = [
     ),
 ];
 
-/// The lines of the plan grammar below the line that lists the kinds.
 const GRAMMAR_BELOW_KINDS: [&str; 4] = [
     "- Separate several ids or paths with commas and no spaces, as in depends=first,second.",
     "- paths= names the files the task may change, if you know them.",
@@ -72,7 +63,6 @@ const GRAMMAR_BELOW_KINDS: [&str; 4] = [
 
 const EXAMPLE_FOLLOWS: &str = "This is an example of a whole reply:";
 
-/// The plan the prompt shows between the two marker lines as a whole reply.
 const EXAMPLE: &str = "\
 # Add a quiet flag to the export command
 
@@ -98,9 +88,6 @@ const REASK_OPENS: &str = "Your previous reply was not accepted as a plan:";
 const REASK_CLOSES: &str =
     "Reply again with the whole plan, between the two marker lines, with every rule kept.";
 
-/// The prompt that asks the agent for a plan for `brief`: what the agent may
-/// do, the brief fenced as data, the rules, the plan grammar and an example of
-/// a whole reply, separated by one empty line.
 pub fn prompt(brief: &str) -> String {
     let fence = crate::util::fence_for(brief);
     let brief_end = if brief.ends_with('\n') { "" } else { "\n" };
@@ -123,9 +110,6 @@ pub fn prompt(brief: &str) -> String {
     sections.join("\n")
 }
 
-/// The message that answers a reply the judge did not accept: the first twenty
-/// problems, each cut to at most 200 bytes, how many more there were, and the
-/// request to reply again.
 pub fn reask(problems: &[Problem]) -> String {
     let mut out = format!("{REASK_OPENS}\n");
     for problem in problems.iter().take(LISTED_PROBLEMS) {
@@ -140,7 +124,6 @@ pub fn reask(problems: &[Problem]) -> String {
     out
 }
 
-/// `texts`, each on a line of its own.
 fn lines(texts: &[&str]) -> String {
     let mut out = String::new();
     for text in texts {
@@ -150,8 +133,6 @@ fn lines(texts: &[&str]) -> String {
     out
 }
 
-/// The longest prefix of `text` of at most 200 bytes that ends on a character
-/// boundary.
 fn cut(text: &str) -> &str {
     (0..=text.len().min(PROBLEM_BYTES))
         .rev()

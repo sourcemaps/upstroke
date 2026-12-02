@@ -26,10 +26,19 @@ empty line between one part and the next:
    again.
 4. `RULES_FOLLOW`, then the eleven texts of `Rule::ALL` in order, one numbered
    line each, `1. ` to `11. `.
-5. The plan grammar: `GRAMMAR_ABOVE_KINDS`, the line that lists the kinds, and
-   `GRAMMAR_BELOW_KINDS`. The kinds are `TaskKind::ALL` in order, each written
-   through its `Display`, so a new kind joins the list with no change here.
+5. The plan grammar: `GRAMMAR_ABOVE_KINDS`, the lines above the line that lists
+   the kinds, then that line, then `GRAMMAR_BELOW_KINDS`, the lines below it.
+   The kinds are `TaskKind::ALL` in order, each written through its `Display`,
+   so a new kind joins the list with no change here.
 6. `EXAMPLE_FOLLOWS`, then the line `OPEN`, `EXAMPLE` and the line `CLOSE`.
+
+The grammar's task line asks for a blank line above the line `Acceptance:`, as
+rule 10 does. Its last words are
+`then a blank line, a line Acceptance: and a "- " line for each criterion.`, and
+`a_list_under_an_acceptance_line_that_is_no_paragraph_of_its_own_is_not_read`, a
+test of `crate::planner::reply`, holds the prompt to them. The annotation line
+names the four attributes, `id=<id> kind=<kind> depends=<ids> paths=<paths>`,
+and not what an id is made of, which rule 8 states.
 
 `the_prompt_states_every_rule_and_shows_both_marker_lines` holds each rule's
 text to one numbered line of the prompt, and `OPEN` and `CLOSE` each to one
@@ -71,15 +80,20 @@ the first. It ends with a line feed, so `CLOSE` follows on a line of its own.
 
 It is the shape the agent is most likely to copy, so it has to be a plan the
 judge accepts: an example that broke a rule would teach the agent to break it.
-The whole prompt is a reply the judge accepts. Rule 1 names the two marker lines
-in the middle of its sentence, so the only lines that are exactly `OPEN` and
+The whole prompt is a reply the judge accepts when no line of the brief, as it
+stands in its fence, is a marker line. Rule 1 names the two marker lines in the
+middle of its sentence, so the only lines that are then exactly `OPEN` and
 `CLOSE` are the ones around the example, and the judge cuts out the example and
-holds it to every step.
+holds it to every step. A brief that holds a marker line is shown whole in its
+fence all the same, so the prompt holds that line more than once and the judge's
+first step refuses it: the prompt is then no accepted reply. Only the agent's
+reply is judged.
 
-`the_example_the_prompt_shows_is_a_plan_the_judge_accepts` holds that: it gives
-`prompt("a brief")` to `crate::planner::reply::judge` and asserts the reply is
-accepted with two tasks and one assumption. A change to the example, the rules
-or the judge that would make them disagree fails it.
+`the_example_the_prompt_shows_is_a_plan_the_judge_accepts` gives
+`prompt("a brief")`, whose brief holds no marker line, to
+`crate::planner::reply::judge` and asserts the reply is accepted with two tasks
+and one assumption. A change to the example, the rules or the judge that would
+make them disagree fails it.
 
 ## `reask`
 
@@ -92,8 +106,12 @@ not its rule: the agent has the numbered rules from the prompt, and the text
 says what was wrong.
 
 `cut` cuts each text to at most 200 bytes (`PROBLEM_BYTES`): the longest prefix
-of at most 200 bytes that ends on a character boundary, so a cut never splits a
-character. `a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199
+of at most 200 bytes that the checked `get` gives, counting down from 200, or
+from the text's length when it is shorter, with no slice. It asks
+`text.get(..end)` for each `end` in turn and keeps the first prefix it gets:
+`get` gives none for an end inside a character, where a slice would panic, so a
+cut never splits a character, and it gives the empty text for 0, so a prefix is
+always found. `a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199
 ASCII bytes followed by `é` to the 199 bytes, and keeps a text of exactly 200
 bytes whole. `the_reask_names_each_problem_and_at_most_twenty` holds 3 problems
 to three lines and 25 to twenty lines and `- and 5 more`.
@@ -107,3 +125,10 @@ agent how many problems it was not shown. The cut counts bytes, as the judge's
 limits do, so the bound holds whatever characters a text holds. Cutting only
 drops characters from the end, so a cut text is still one line with no refused
 character in it.
+
+## `fn lines(texts: &[&str]) -> String {`
+
+`lines` returns `texts`, each on a line of its own: each text followed by a line
+feed, in the order given. `prompt` writes `GRAMMAR_ABOVE_KINDS` and
+`GRAMMAR_BELOW_KINDS` through it, the grammar's lines above and below the line
+that lists the kinds.
