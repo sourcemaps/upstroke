@@ -652,8 +652,10 @@ whose answer is neither accepted nor refused by the mode ends it
 `Asked::Unanswered`.
 
 Everything else that ends it is `Asked::Unavailable`, and a detail it writes
-itself is named by `ask.noun` or `ask.pass`. Only a cancelled or unresolved
-Runner call is an `AskError`.
+itself is named by `ask.noun` or `ask.pass`, with one exception: a reply whose
+status is not `Completed` keeps its own detail, and when that detail is empty
+or only white space, it becomes `no diagnostic output`, as in `run_review`
+before the move. Only a cancelled or unresolved Runner call is an `AskError`.
 
 The call used to be the body of `run_review`. It is a function of its own so
 that a second judge, the plan writer, can drive the same call and re-ask with
