@@ -542,53 +542,131 @@ work. The comparison is about identity; effort is not identity.
 
 A read-only profile bound to the same rung the reviewer is configured for.
 
-## `pub fn run_review(`
+## `struct Ask<'a> {`
 
-Run one review pass through `runner`.
+What one asked pass holds fixed across its two invocations: the adapter, the
+profile it runs under, the workspace, where the permission settings go and the
+stem they are written under, the two transcript paths (the answer's, then the
+re-ask's), the wall-clock budget and the instant it is measured from, the two
+names its own details use, and the acceptance mode.
 
-### Errors
+The caller builds every one of them. The details `ask_twice` writes itself
+begin with `noun` for a stage that failed and with `pass` for a budget or a
+capture it refused, so a review's details read as they always have and a second
+caller's carry its own names. It is not [`ReviewCx`], which also carries what
+only the review reads: the lens, the subject, the diff, the artifacts and the
+decisions.
 
-What makes the *evidence* unusable — an oversized or opaque diff — and a
-Runner error whose process fate is `Unresolved`. A reviewer that could not
-run, or that ran and is established gone, is [`ReviewResult::Unavailable`],
-not an error: the engine has to tell "the code is wrong" from "the judge
-was unavailable". A reviewer process the Runner cannot say is gone is
-neither: an unavailable verdict lets the caller settle a terminal that
-reclaims the snapshot the process may still be running in, so the Runner's
-own error is returned as it is (`crate::error::ProcessFate`).
+## `enum Judged<T> {`
 
-A **cancelled** Runner error is returned as it is too, whatever its fate: only
-PR11's coordinator cancels a review's process — a halt, a shutdown or an error
-that ends the command — and what follows is the coordinator's to decide, so an
-unavailable verdict with an outage cause would record something that did not
-happen (the working record's R-AB).
-`a_cancelled_review_process_propagates_instead_of_reporting_the_review_unavailable`
-holds it.
+The judge's reading of one answer: `Accepted` with the value its caller wants,
+or `Reask` with the text the re-ask sends. The judge, not `ask_twice`, decides
+what a usable answer is and what to say when it is not, so the review's verdict
+parse and its re-ask text stay the review's. A `Reask` from the re-ask's own
+answer sends nothing more: there is one re-ask.
 
-## `let full_prompt = materialize_prompt(cx)?;`
+## `enum Asked<T> {`
 
-Validate the complete evidence before permission files are written or an
-adapter can build/spawn a model command. An incomplete review is no
-review, so large tasks fail closed rather than losing early paths.
+How an asked pass ended. `Accepted` carries the judged value. `Unavailable` is
+a pass that got no answer the mode would take: a setup, process, transcript or
+parse failure, a spent budget, or a status or capture the mode refuses. Its
+fields are those of [`ReviewResult::Unavailable`], so the review maps it field
+for field. `Unanswered` is a pass whose re-ask the judge refused too, with
+nothing else ending it first. It carries nothing: what it means is the caller's
+to say, and the review makes it a failing verdict.
 
-## `let settings_path = match cx.adapter.materialize_permissions(`
+## `struct AskOutcome<T> {`
+
+What an asked pass returns: how it ended, what it cost and how far it got.
+`cost_usd`, `invocations`, `transcript` and `never_started` mean what they mean
+on [`ReviewOutcome`], which takes them as they are.
+
+Two counts are new. `started` counts the processes the Runner started: one that
+failed before it returned output counts here and not in `invocations`, and only
+a fate of `NeverStarted` leaves a process out. `cost_reports` counts the
+answers whose parsed outcome reported a cost. A caller can compare the two to
+tell whether `cost_usd` is the whole spend: it is when they are equal. The
+review reads neither.
+
+## `enum Acceptance {`
+
+Which replies the judge reads, and in what order `ask_twice` checks them.
+
+`AsReturned` is the review's order: the judge before the status. An accepted
+answer from a failed status is taken, as it always was, and a status other than
+`Completed` ends the pass unavailable only when the judge did not accept. It
+reads neither of the capture's marks, `timed_out` and `output_limited`, nor the
+clock when the call returns.
+
+`CompletedWithinBudget` is for a caller that must not judge a reply that did
+not complete. It reads the clock once, when the call returns, and before it
+asks the judge it refuses, in this order, a capture marked `timed_out` or one
+that returned past its budget (status `Timeout`), a status other than
+`Completed`, and a capture marked `output_limited` (status `AgentError`). A
+refused reply ends the pass unavailable, with no re-ask.
+
+`AskOutcome`, `Acceptance` and `AskError` are allowed dead code outside the
+tests, by `cfg_attr(not(test), allow(dead_code))`, until pull request 4, the
+plan writer, is their first production caller: until then nothing outside the
+tests builds `CompletedWithinBudget` or reads the cost and the counts the
+review leaves alone.
+
+A capture taken at the drain grace while a descendant still holds the pipe
+carries no mark (src/agent/proc.rs:430), so this mode judges it like any other:
+PR154-DRAIN-CAPTURE-TAKEN-AT-GRACE-NOT-SURFACED. That finding's guard binds a
+caller that needs complete output. This change adds none; the first production
+caller of the mode takes it up.
+
+## `struct AskError {`
+
+The error that ends an asked pass, with what the pass had spent by then. It is
+reached only when a cancelled or unresolved Runner call ends the function: the
+two Runner errors `run_review` returns as they are (see its Errors). It keeps
+the cost and the counts known then, `cost_usd`, `cost_reports` and `started`,
+with the call that ended it counted as started unless its fate is
+`NeverStarted`, so an error does not lose what was spent before it. The review
+keeps only `error`.
+
+## `fn ask_twice<T>(`
+
+The reviewer's call and its one re-ask, for any judge.
+
+It materializes the permission settings once, then runs at most two invocations
+through `runner`. The first sends `first` under `invocations.pass`. The re-ask
+sends the judge's text under `invocations.reask`, in the session the first
+reported, or after `first` again when there is none. Both share `ask.timeout`,
+measured from `ask.clock`, so the re-ask gets only what the first left, and an
+invocation with nothing left is not started. Each answer is written to its
+transcript before it is parsed, then judged as `ask.accept` allows. The first
+answer the judge accepts ends the pass. A re-ask whose answer is neither
+accepted nor refused by the mode ends it `Asked::Unanswered`.
+
+Everything else that ends it is `Asked::Unavailable`, and a detail it writes
+itself is named by `ask.noun` or `ask.pass`. Only a cancelled or unresolved
+Runner call is an `AskError`.
+
+The call used to be the body of `run_review`. It is a function of its own so
+that a second judge, the plan writer, can drive the same call and re-ask with
+its own names, judge and mode, rather than a copy of it that could drift.
+
+## `fn ask_twice<T>(` › `let settings_path = match ask.adapter.materialize_permissions(`
 
 Reviewers run nothing: no gate commands, no edit tools (§20).
 
-## `let prompt = match (invocation, &resume) {`
+## `fn ask_twice<T>(` › `let prompt = match (invocation, &resume) {`
 
 The re-ask only gets to be terse if the reviewer's context survives.
 Without a session to resume it has never seen the diff, and a
 verdict from an agent that read nothing is worthless — so re-send
 the whole prompt rather than asking it to invent an answer.
 
-## `gate_cmds: Vec::new(),`
+## `fn ask_twice<T>(` › `gate_cmds: Vec::new(),`
 
 Reviewers run nothing, so there is nothing to allow (§20). This
 is the same empty list handed to `materialize_permissions` above
 — an agent whose permissions ride on argv reads it from here.
 
-## `let request = crate::runner::review_request(`
+## `fn ask_twice<T>(` › `let request = crate::runner::review_request(`
 
 A reviewer is an agent CLI, so it is slotted and `host-v1` gives it
 its agent's credential location (`ExecutionRole::Review`). The
@@ -601,23 +679,13 @@ is delivery policy (a CLI that takes the prompt as an argument
 returns nothing here), and the spec is what carries those bytes to
 the child.
 
-## `if let Ok(outcome) = cx.adapter.parse(&output) {`
+## `fn ask_twice<T>(` › `if let Ok(outcome) = ask.adapter.parse(&output) {`
 
 The model may already have spent tokens. Parse only to retain
 any spend it reported; without a durable transcript its verdict
 cannot be accepted.
 
-## `let answer = outcome.detail.clone().unwrap_or_default();`
-
-A verdict is read even from a failed invocation — a reviewer that
-answered and then crashed still told us something.
-
-## `if outcome.status != OutcomeStatus::Completed {`
-
-The reviewer never ran properly: re-asking an exhausted pool or a
-hung process just spends again for the same result.
-
-## `let limit_message = (outcome.status == OutcomeStatus::RateLimited`
+## `fn ask_twice<T>(` › `let limit_message = (outcome.status == OutcomeStatus::RateLimited`
 
 Claude Code can exit 1 with a JSON result unrelated to the limit, such as
 `request failed`, and print the limit with its reset on stderr.
@@ -657,7 +725,56 @@ so it is kept, and the reset is 05:30.
 `a_reviewers_quota_limit_in_the_result_outranks_a_generic_limit_on_stderr_on_pool_exhausted`
 holds it.
 
-## `Ok(ReviewOutcome {`
+## `fn ask_twice<T>(` › `let answer = outcome.detail.clone().unwrap_or_default();`
+
+A verdict is read even from a failed invocation — a reviewer that
+answered and then crashed still told us something.
+
+## `fn ask_twice<T>(` › `if outcome.status != OutcomeStatus::Completed {`
+
+The reviewer never ran properly: re-asking an exhausted pool or a
+hung process just spends again for the same result.
+
+## `pub fn run_review(`
+
+Run one review pass through `runner`.
+
+### Errors
+
+What makes the *evidence* unusable — an oversized or opaque diff — and a
+Runner error whose process fate is `Unresolved`. A reviewer that could not
+run, or that ran and is established gone, is [`ReviewResult::Unavailable`],
+not an error: the engine has to tell "the code is wrong" from "the judge
+was unavailable". A reviewer process the Runner cannot say is gone is
+neither: an unavailable verdict lets the caller settle a terminal that
+reclaims the snapshot the process may still be running in, so the Runner's
+own error is returned as it is (`crate::error::ProcessFate`).
+
+A **cancelled** Runner error is returned as it is too, whatever its fate: only
+PR11's coordinator cancels a review's process — a halt, a shutdown or an error
+that ends the command — and what follows is the coordinator's to decide, so an
+unavailable verdict with an outage cause would record something that did not
+happen (the working record's R-AB).
+`a_cancelled_review_process_propagates_instead_of_reporting_the_review_unavailable`
+holds it.
+
+The review is the first caller of `ask_twice`. It passes `review` as `noun` and
+`review pass` as `pass`, its settings stem and two transcript names, the
+instant it takes after the evidence is checked, `Acceptance::AsReturned`, and a
+judge that is [`parse_verdict`] with `REASK_PROMPT` as its re-ask. It maps
+`Accepted` to `Judged`, `Unavailable` to its own `Unavailable`, field for
+field, and `Unanswered` to the failing verdict, and an `AskError` back to its
+`error`, so it returns what it returned before the call moved out of it.
+`the_review_keeps_each_stage_text_and_file_name_it_had` pins those texts and
+names.
+
+## `let full_prompt = materialize_prompt(cx)?;`
+
+Validate the complete evidence before permission files are written or an
+adapter can build/spawn a model command. An incomplete review is no
+review, so large tasks fail closed rather than losing early paths.
+
+## `pub fn run_review(` › `Asked::Unanswered => ReviewResult::Judged(Verdict {`
 
 §11.2: one re-ask, then it counts as a failure. The reviewer ran and
 answered — it just never answered in a shape that means anything — so
