@@ -1371,10 +1371,15 @@ mod tests {
         crate::workspace_manager::fixture::make_fifo(&fifo);
 
         let piped = fifo.clone();
+        // Twice a Linux pipe's default 64 KiB of line feeds, so the lexer's edit is past any
+        // first read of the fifo.
+        let padding = "\n".repeat(128 * 1024);
         let mut writer = Some(std::thread::spawn(move || {
             crate::workspace_manager::fixture::write_file(
                 &piped,
-                [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
+                [RETITLED_PARSER, padding.as_str(), REACCEPTED_LEXER]
+                    .concat()
+                    .as_bytes(),
             );
         }));
         let (sender, answers) = std::sync::mpsc::channel();
@@ -1421,6 +1426,14 @@ mod tests {
         assert_eq!(render, expected(&run, &lines));
         assert!(admitted);
         if let Some(writer) = writer {
+            while !writer.is_finished() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the writer did not finish writing the edit file into the fifo within \
+                     {bound:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             assert!(
                 writer.join().is_ok(),
                 "the writer wrote the whole edit file into the fifo"
