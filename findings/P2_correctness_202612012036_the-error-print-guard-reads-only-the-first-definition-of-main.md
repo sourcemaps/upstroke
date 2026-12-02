@@ -28,7 +28,9 @@ lens); the lane's runs in scratch worktrees,
 `~/selfhost-errline-20261201/evidence/review-f8d7636/repro/summary.txt` (with `SHA256SUMS` in its
 directory). #460's ledger, merged with it as `0b414313`, carries it `deferred`. The regression lens
 raised the same defect as `PR460-GUARD-SKIPS-PLATFORM-MAIN` (P3), which the ledger carries as this
-finding's alias; this file records both. Severity P2 is the frontier's grade.
+finding's alias; this file records both. The frontier graded it P2, which #460's ledger row keeps;
+ruling r167 adopted the regression lens's P3
+(`~/selfhost-rulings-20261113/r167-pr460-merge-decision/decision.md:24`).
 
 ## On master
 
