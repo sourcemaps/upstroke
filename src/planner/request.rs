@@ -1,3 +1,5 @@
+//! Extended notes: `docs/internals/planner/request.md`
+
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
