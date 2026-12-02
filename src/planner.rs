@@ -9,6 +9,8 @@
 //! rules the prompt states and the judge of the reply enforces, and the visible
 //! form in which a problem's text shows a character the judge refuses.
 
+pub mod request;
+
 /// The line that opens the plan in a reply.
 pub const OPEN: &str = "=====UPSTROKE PLAN=====";
 /// The line that closes the plan in a reply.
