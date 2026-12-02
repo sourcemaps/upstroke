@@ -1212,13 +1212,12 @@ A second handle on the same recordings, for the runner to own.
 
 ## `fn the_role_grid_sends_the_shapes_production_sends() {`
 
-The grid's fixtures vary every independently meaningful field independently, and the counts say
-so: a grid that moved two fields together would prove only that *some* combination reaches the
-funnel.
+The grid varies role, agent binding, invocation identity, workspace, timeout, program, args and
+stdin while leaving `credential_profile` and the spec's `settings_file` unset.
 
 The field list is taken from the type. Of [`RunnerRequest`]'s fields and its `command`'s, this
 asserts nine: role, agent binding, invocation identity, workspace, timeout, and the spec's program,
-args, env and stdin. It does not vary `credential_profile` or the spec's `settings_file`. Each
+args, env and stdin. The assertion for `env` checks that it is empty for all five roles. Each
 asserted field is one an observer suppression in `HostRunner::run` could key on (an empty stdin,
 the program, the timeout), so each must take production's values here.
 
