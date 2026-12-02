@@ -3372,4 +3372,125 @@ mod tests {
         let stems = helper.stems.lock().expect("the stems given");
         assert_eq!(*stems, ["pin-review"]);
     }
+
+    #[test]
+    fn completed_within_budget_does_not_ask_its_judge_about_a_capture_marked_timed_out_or_limited()
+    {
+        let tree = review_tree("review-marked-capture");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        for (timed_out, output_limited, status, refusal) in [
+            (
+                true,
+                false,
+                OutcomeStatus::Timeout,
+                "review pass did not return within its 60s wall-clock budget",
+            ),
+            (
+                false,
+                true,
+                OutcomeStatus::AgentError,
+                "review pass exceeded the stdout/stderr output limit",
+            ),
+        ] {
+            let marked = || Reply {
+                timed_out,
+                output_limited,
+                ..reply(OutcomeStatus::Completed, "yes")
+            };
+
+            let helper = scripted(vec![Call::Reply(marked())]);
+            let accept = Acceptance::CompletedWithinBudget;
+            let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+            let outcome = asked.expect("a marked capture is not an error");
+            match outcome.result {
+                Asked::Unavailable {
+                    status: refused,
+                    detail,
+                    limit_message: None,
+                } => assert_eq!((refused, detail.as_str()), (status, refusal)),
+                other => panic!("{refusal}: the marked capture is refused: {other:?}"),
+            }
+            assert_eq!(outcome.invocations, 1, "{refusal}");
+            assert_eq!(judged, 0, "{refusal}: the judge was not asked");
+
+            let helper = scripted(vec![Call::Reply(marked())]);
+            let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+            let outcome = asked.expect("as returned, a marked capture is not an error");
+            match outcome.result {
+                Asked::Accepted(()) => {}
+                other => panic!("{refusal}: as returned, the capture is judged: {other:?}"),
+            }
+            assert_eq!(outcome.invocations, 1, "{refusal}");
+            assert_eq!(judged, 1, "{refusal}: the judge read the capture once");
+        }
+    }
+
+    #[test]
+    fn the_budget_is_measured_from_the_callers_instant() {
+        let tree = review_tree("review-callers-instant");
+        let root = tree.path().to_path_buf();
+        let profile = profile_for("scripted", "test-model", "review", Effort::High);
+        let transcript = root.join("instant-review.json");
+        let reask_transcript = root.join("instant-review-reask.json");
+        let yes = Call::Reply(reply(OutcomeStatus::Completed, "yes"));
+        let helper = scripted(vec![yes]);
+        let clock = Instant::now()
+            .checked_sub(Duration::from_secs(8))
+            .expect("the monotonic clock reaches 8s back");
+        let ask = Ask {
+            adapter: &helper,
+            profile: &profile,
+            workspace: &root,
+            settings_dir: &root,
+            settings_stem: "instant-review",
+            transcripts: [&transcript, &reask_transcript],
+            timeout: Duration::from_secs(10),
+            clock,
+            noun: "review",
+            pass: "review pass",
+            accept: Acceptance::AsReturned,
+        };
+        let mut judged = 0;
+        let mut judge = |answer: &str| {
+            judged += 1;
+            if answer == "yes" {
+                Judged::Accepted(())
+            } else {
+                Judged::Reask("answer yes".to_owned())
+            }
+        };
+        let asked = ask_twice(&ask, &helper, &review_ids(), "first prompt", &mut judge);
+        let outcome = asked.expect("an accepted answer is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the caller's budget still had room: {other:?}"),
+        }
+        assert_eq!(judged, 1, "the judge read the answer once");
+        let timeouts = helper.timeouts.lock().expect("the timeouts asked");
+        assert!(timeouts[0] > Duration::ZERO, "{timeouts:?}");
+        assert!(timeouts[0] < Duration::from_secs(2), "{timeouts:?}");
+    }
+
+    #[test]
+    fn the_clock_is_read_when_the_call_returns_so_slow_parsing_cannot_make_a_reply_late() {
+        let tree = review_tree("review-slow-parse");
+        let root = tree.path().to_path_buf();
+        let slow = Reply {
+            after: Duration::ZERO,
+            parse_after: Duration::from_millis(3500),
+            ..reply(OutcomeStatus::Completed, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(slow)]);
+        let budget = Duration::from_secs(3);
+        let accept = Acceptance::CompletedWithinBudget;
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a slowly parsed reply is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the reply returned within its budget: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(judged, 1, "the judge read the reply once");
+    }
 }
