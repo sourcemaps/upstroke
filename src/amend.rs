@@ -102,7 +102,11 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
             let answer = match stopped {
                 Some((reason, outcome)) => Answer::Stopped {
                     reason,
-                    resume: resume_hint(&id, outcome),
+                    resume: resume_hint(
+                        &id,
+                        outcome,
+                        observed.budget_stop().map(|stop| stop.budget),
+                    ),
                 },
                 None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
@@ -124,9 +128,15 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
     })
 }
 
-fn resume_hint(id: &str, outcome: &RunOutcome) -> String {
+fn resume_hint(
+    id: &str,
+    outcome: &RunOutcome,
+    stopped_at: Option<crate::events::BudgetKind>,
+) -> String {
     let command = match outcome {
-        RunOutcome::BudgetExceeded => crate::engine::RunReport::budget_resume_command(id),
+        RunOutcome::BudgetExceeded => {
+            crate::engine::RunReport::budget_stop_resume_command(id, stopped_at)
+        }
         RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
             format!("upstroke resume {id}")
         }
@@ -455,6 +465,7 @@ fn record(ops: Vec<AmendOp>) -> TopologyEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::BudgetKind;
     use crate::plan::PlanAdapter;
     use crate::topology::fold::{AmendmentRefusal, FoldError};
 
@@ -465,6 +476,8 @@ mod tests {
     const HALTED: &str = "01AMENDHALTED0000000000001";
 
     const BUDGET: &str = "01AMENDBUDGET0000000000001";
+
+    const TASK_BUDGET: &str = "01AMENDTASKBUDGET000000001";
 
     const PARSER: &str = "## Shape the parser\n\
         <!-- upstroke: id=parser kind=design paths=src/parser out=grammar -->\n\
@@ -750,8 +763,7 @@ mod tests {
             run
         }
 
-        fn budget_stopped(repo: &Path, run_id: &str) -> Self {
-            use crate::events::BudgetKind;
+        fn budget_stopped(repo: &Path, run_id: &str, budget: BudgetKind) -> Self {
             use crate::topology::events::BudgetExceeded4;
 
             let mut run = Self::started(repo, run_id);
@@ -759,7 +771,7 @@ mod tests {
             run.push(TopologyEvent::now(TopologyEventBody::BudgetExceeded {
                 data: BudgetExceeded4 {
                     epoch,
-                    budget: BudgetKind::Run,
+                    budget,
                     limit_usd: 2.0,
                     spent_usd: 2.5,
                     key: None,
@@ -1128,7 +1140,7 @@ mod tests {
         let tree = crate::workspace_manager::fixture::scratch("amend-budget");
         let repo = tree.path();
         let _run = Schema4Run::started(repo, RUN);
-        let budget = Schema4Run::budget_stopped(repo, BUDGET);
+        let budget = Schema4Run::budget_stopped(repo, BUDGET, BudgetKind::Run);
         dry_run_of(repo, "edit.md", &[RETITLED_PARSER]);
         let file = repo.join("edit.md");
 
@@ -1142,6 +1154,32 @@ mod tests {
         assert_eq!(render, expected_for(BUDGET, &budget, &[line.as_str()]));
         let command = crate::engine::RunReport::budget_resume_command(BUDGET);
         assert!(render.contains(&command), "{command}: {render}");
+        assert!(!stopped.admitted());
+    }
+
+    #[test]
+    fn a_task_ceiling_stopped_run_is_given_the_resume_command_without_the_run_ceiling_flag() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-task-budget");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let budget = Schema4Run::budget_stopped(repo, TASK_BUDGET, BudgetKind::Task);
+        dry_run_of(repo, "edit.md", &[RETITLED_PARSER]);
+        let file = repo.join("edit.md");
+
+        let stopped = dry_run(repo, TASK_BUDGET, &file).expect("the budget-stopped run answers");
+        let render = stopped.render();
+        let line = "not checked: run 01AMENDTASKBUDGET000000001 is stopped (at its budget) and \
+                    takes no record until it is resumed. The resume that takes an edit file asks \
+                    the fold itself, after its recovery and before it dispatches anything: \
+                    upstroke resume 01AMENDTASKBUDGET000000001 --amend <file>"
+            .to_owned();
+        assert_eq!(render, expected_for(TASK_BUDGET, &budget, &[line.as_str()]));
+        let command = crate::engine::RunReport::budget_stop_resume_command(
+            TASK_BUDGET,
+            Some(BudgetKind::Task),
+        );
+        assert!(render.contains(&command), "{command}: {render}");
+        assert!(!render.contains("--budget"), "{render}");
         assert!(!stopped.admitted());
     }
 
