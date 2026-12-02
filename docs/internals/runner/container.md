@@ -1986,11 +1986,11 @@ reach" as "reached and refused" — makes `upstroke run` refuse to start at all
 on a machine that has no container work to do (`PR6-RECOV-005`).
 
 **Measured, not recalled.** Every entry was produced on this project's build
-box against `docker` 29.7.2 and is transcribed from that run's stderr; the
-command that produced each is beside it, and
-`tests::the_transcribed_unreachable_diagnostics_are_what_the_live_cli_prints`
-replays two of them through the real CLI so the table's oracle is the daemon
-rather than this list.
+box against `docker` 29.7.2 and is transcribed from that run's stderr.
+Each command appears beside its diagnostic. The test
+`runner::container::tests::real_docker_prints_the_transcribed_unreachable_diagnostics`
+checks that the CLI's diagnostics for an absent socket and, on Unix, a
+socket in an unreadable directory are classified as unreachable.
 
 | # | command | stderr |
 |---|---|---|

@@ -437,7 +437,8 @@ The child half of [`the_base_of_a_process_environment_is_the_process_environment
 
 A subprocess rather than `set_var`: the suite is multi-threaded, and mutating this process's
 environment while another test reads it is the race `std::env::set_var` is `unsafe` for. The same
-shape `proc::tests::sigchld_reaper_host_helper` uses, for the same reason.
+subprocess pattern lets the caller set an environment variable for
+`agent::proc::termination::tests::sigchld_reaper_host_helper` in the child.
 
 ## `fn base_witness_helper()` › `let expected: Vec<(OsString, OsString)> = std::env::vars_os().collect();`
 
