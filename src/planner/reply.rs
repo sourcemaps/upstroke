@@ -12,7 +12,9 @@
 
 use crate::error::UpstrokeError;
 use crate::ir::{Plan, Task, TaskKind};
-use crate::plan::markdown::{EditSection, checklist_lines, parse_edit_file, preamble};
+use crate::plan::markdown::{
+    EditSection, checklist_lines, parse_edit_file, preamble, text_item_lines,
+};
 use crate::planner::{
     CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, MAX_TASKS, OPEN, Problem, Rule, refused_character,
     visible,
@@ -54,6 +56,11 @@ const NO_ASSUMPTIONS: &str = "the plan states no assumptions above its first tas
 /// What the preamble step says when no `- ` line directly follows the line
 /// `Assumptions:`.
 const NO_ITEM: &str = "the Assumptions: line is followed by no \"- \" line";
+
+const ID_REFUSED: &str = concat!(
+    "states an id that is not made only of the lower-case letters a to z, the digits and ",
+    "the hyphen",
+);
 
 /// What the characters step on the read plan says after naming a character and
 /// the field of the task that holds it.
@@ -276,6 +283,7 @@ fn task_sections(plan: &str) -> Result<Vec<EditSection>, Vec<Problem>> {
 /// number of assumptions, or the problems of both rules together.
 fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
     let (mut titles, mut stated, mut assumptions) = (0, 0, 0);
+    let mut text_items = text_item_lines(plan).into_iter().peekable();
     // The `- ` lines read so far under the `Assumptions:` line just above.
     let mut list: Option<usize> = None;
     let mut unlisted = false;
@@ -284,11 +292,16 @@ fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
         if let Some(items) = list.as_mut() {
             if line.starts_with("- ") {
                 *items += 1;
-                assumptions += 1;
-                continue;
+                let n = index + 1;
+                while text_items.next_if(|&item| item < n).is_some() {}
+                if text_items.next_if_eq(&n).is_some() {
+                    assumptions += 1;
+                    continue;
+                }
+            } else {
+                unlisted |= *items == 0;
+                list = None;
             }
-            unlisted |= *items == 0;
-            list = None;
         }
         if line.trim_matches([' ', '\t']).is_empty() {
             continue;
@@ -342,6 +355,10 @@ fn written(sections: &[EditSection]) -> Result<(), Vec<Problem>> {
         if written.id.is_none() {
             texts.push(format!("section \"{title}\" states no id="));
         }
+        let id = written.id.as_deref().unwrap_or_default();
+        if !id.bytes().all(is_id_byte) {
+            texts.push(format!("section \"{title}\" {ID_REFUSED}"));
+        }
         if written.kind.is_none() {
             texts.push(format!(
                 "section \"{title}\" states no kind= the reader knows"
@@ -352,6 +369,10 @@ fn written(sections: &[EditSection]) -> Result<(), Vec<Problem>> {
         }
     }
     refusal(Rule::Written, texts)
+}
+
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
 }
 
 /// Step 8, the reads: the plan as the engine's reader parses it. Its error, and
@@ -579,6 +600,10 @@ mod tests {
     const FORTY_ONE: &str = "the plan has 41 tasks; at most 40 are accepted";
     const DECODED_TAIL: &str =
         "once the reader has decoded it; write that text without the character reference";
+    const ID_TAIL: &str = concat!(
+        "states an id that is not made only of the lower-case letters a to z, the digits and ",
+        "the hyphen",
+    );
 
     /// `plan` between the two marker lines, with a line of prose above them
     /// and one below, each line ending with a line feed.
@@ -692,6 +717,10 @@ mod tests {
     /// no `depends=`.
     fn no_depends(title: &str) -> String {
         format!("section \"{title}\" states no depends=")
+    }
+
+    fn bad_id(title: &str) -> String {
+        format!("section \"{title}\" {ID_TAIL}")
     }
 
     /// A whole task with the id `id` that depends on none, its annotation
@@ -1054,6 +1083,19 @@ mod tests {
     }
 
     #[test]
+    fn a_dash_line_under_assumptions_that_is_no_list_item_with_text_is_refused_and_not_counted() {
+        for line in ["- - -", "- [topic]: /notes"] {
+            let reply = framed_with("Assumptions: none", &format!("Assumptions:\n{line}"));
+            refused(&reply, Rule::Preamble, &neither_at(4));
+        }
+        let between = framed_with("Assumptions: none", "Assumptions:\n- a\n- - -\n- b");
+        refused(&between, Rule::Preamble, &neither_at(5));
+        let two = framed_with("Assumptions: none", "Assumptions:\n- a\n- b");
+        let accepted = judge(&two).expect("two plain items are accepted");
+        assert_eq!(accepted.assumptions, 2);
+    }
+
+    #[test]
     fn forty_tasks_are_accepted_and_forty_one_are_refused_before_the_plan_reader_is_asked() {
         let forty: String = (0..40).map(|n| task(&format!("t{n}"), "")).collect();
         let reply = framed(&format!("Assumptions: none\n\n{forty}"));
@@ -1110,6 +1152,35 @@ mod tests {
         let tab = untitled("The\tfirst task");
         refused(&tab, Rule::Written, &no_id("The<U+0009>first task"));
         assert_eq!(counts::take_reads(), 0);
+    }
+
+    #[test]
+    fn an_id_outside_the_alphabet_is_refused_before_the_plan_reader_is_asked() {
+        counts::take_reads();
+        for id in ["API_v2", "a_b", "Fix", "a.b"] {
+            let reply = framed_tasks(&[task(id, "")]);
+            refused(&reply, Rule::Written, &bad_id(&format!("Task {id}")));
+        }
+        let capital = framed_with("id=first kind=implement ", "id=First ");
+        let expected = vec![bad_id("The first task"), no_kind("The first task")];
+        assert_eq!(judge(&capital), Err(problems(Rule::Written, expected)));
+        assert_eq!(counts::take_reads(), 0);
+
+        let fine = framed_tasks(&[task("quiet-flag", ""), task("t40", "")]);
+        let accepted = judge(&fine).expect("the ids are accepted");
+        let tasks = vec![
+            ("quiet-flag".to_owned(), TaskKind::Implement),
+            ("t40".to_owned(), TaskKind::Implement),
+        ];
+        assert_eq!(accepted.tasks, tasks);
+
+        let comma = framed_tasks(&[task("a", ""), task("b", ",")]);
+        let accepted = judge(&comma).expect("depends=, is accepted");
+        let adapter = crate::plan::detect(&accepted.text).expect("the plan is markdown");
+        let plan = adapter.parse(&accepted.text).expect("the plan is read");
+        let second = &plan.tasks[1];
+        assert_eq!(second.id.as_str(), "b");
+        assert!(second.depends_on.is_empty(), "{:?}", second.depends_on);
     }
 
     #[test]

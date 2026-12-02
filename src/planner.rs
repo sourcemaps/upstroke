@@ -79,11 +79,11 @@ impl Rule {
                 "Above the first task write only a title line that starts with \"# \", if you want one, and the assumptions."
             }
             Rule::Assumptions => {
-                "Write the assumptions as a line that says Assumptions: followed by one \"- \" line for each assumption you made, or as the one line Assumptions: none."
+                "Write the assumptions as a line that says Assumptions: followed directly by one \"- \" line for each assumption you made, or as the one line Assumptions: none. Each \"- \" line must be a list item with text in it as the reader reads it: not a rule such as - - -, and not a link definition or a comment alone."
             }
             Rule::Count => "Write at least one task and at most 40.",
             Rule::Written => {
-                "Give every task an annotation, <!-- upstroke: ... -->, that states id=, kind= and depends=; for a task that depends on none, write depends= with nothing after it."
+                "Give every task an annotation, <!-- upstroke: ... -->, that states id=, kind= and depends=; for a task that depends on none, write depends= with no id after it. Write each id with only the lower-case letters a to z, the digits and the hyphen."
             }
             Rule::Reads => "Write only what the plan grammar below reads without a warning.",
             Rule::Acceptance => {
