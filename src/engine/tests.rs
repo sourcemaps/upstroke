@@ -7840,6 +7840,17 @@ fn a_task_budget_also_ends_the_run_and_says_which_ceiling_it_was() {
     let rendered = report.render();
     assert!(rendered.contains("task_usd"), "{rendered}");
     assert!(rendered.contains("upstroke resume"), "{rendered}");
+    assert!(
+        rendered.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            report.run_id
+        )),
+        "a legacy task stop is continued with the plain command:\n{rendered}"
+    );
+    assert!(
+        !rendered.lines().any(|line| line.starts_with("note:")),
+        "a legacy report prints no note:\n{rendered}"
+    );
 }
 
 #[test]
@@ -27189,11 +27200,32 @@ fn a_task_budget_stop_projects_the_task_it_names() {
     );
 }
 
-/// Every resume takes its run ceiling from its own `--budget`, or else from
-/// `[budgets] run_usd`, so a task-ceiling stop's plain resume drops a ceiling an
-/// earlier command line gave (A raised the config's 0.005 to 1.0, B lowered its
-/// 1.0 to 0.015). Followed whole (the note's step, then the command the dry run
-/// prints) the advice keeps that ceiling; the command alone does not.
+/// The `[[gates]]` table of a gate that fails once: while the task's output
+/// exists and `marker` does not, it creates `marker` and fails. The command
+/// names `marker` inside single quotes, each single quote in it written as
+/// `'\''`, and `toml::Value::String` renders the command into the TOML, so a
+/// quote in a scratch directory's path breaks neither the shell nor the TOML.
+#[cfg(unix)]
+fn fails_once_gate(marker: &Path) -> String {
+    let Some(path) = marker.to_str() else {
+        panic!("the gate's marker path is not UTF-8: {}", marker.display());
+    };
+    let quoted = path.replace('\'', r"'\''");
+    let cmd = toml::Value::String(format!(
+        "if [ -e agent-output.txt ] && [ ! -e '{quoted}' ]; then : > '{quoted}'; exit 1; fi"
+    ));
+    format!("[[gates]]\nname = \"fails-once\"\ncmd = {cmd}\n")
+}
+
+/// A schema-4 resume takes its run ceiling from its own `--budget`, or else
+/// from `[budgets] run_usd`, and the log does not record a ceiling a command
+/// line gave; a legacy resume does not read its own `--budget`. So on a
+/// schema-4 run the plain command a task-ceiling stop is given drops a run
+/// ceiling an earlier command line gave (A raised the config's 0.005 to 1.0, B
+/// lowered its 1.0 to 0.015). The operator raises `[budgets] task_usd`, the key
+/// the report names, and follows the command the dry run prints: giving
+/// `--budget` again, as the note says, keeps the ceiling; the command alone
+/// does not.
 #[cfg(unix)]
 #[test]
 fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() {
@@ -27205,13 +27237,11 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
         let (configured, given) = if raised { (0.005, 1.0) } else { (1.0, 0.015) };
         let (tree, repo) = temp_engine_repo("topology-run-override");
         let failed_once = tree.path().join("gate-failed-once");
+        let gate = fails_once_gate(&failed_once);
         let config = |run_usd: f64, task_usd: f64| {
             format!(
                 "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
-                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n\
-                 [[gates]]\nname = \"fails-once\"\ncmd = \"if [ -e agent-output.txt ] && \
-                 [ ! -e '{marker}' ]; then : > '{marker}'; exit 1; fi\"\n",
-                marker = failed_once.display()
+                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n{gate}"
             )
         };
         seed(
@@ -27235,8 +27265,9 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
                 Some(crate::events::BudgetKind::Run),
                 "{name}: the config's run ceiling stops the run first:\n{rendered}"
             );
+            let budgeted = format!("continue with:\n    upstroke resume {id} --budget <usd>\n");
             assert!(
-                rendered.contains("--budget <usd>")
+                rendered.contains(&budgeted)
                     && !rendered.lines().any(|line| line.starts_with("note:")),
                 "{name}: a run-ceiling stop names --budget and has no note:\n{rendered}"
             );
@@ -27252,11 +27283,29 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
             Some(crate::events::BudgetKind::Task),
             "{name}: the run stops at the task ceiling:\n{rendered}"
         );
+        let stop_line = rendered
+            .lines()
+            .find(|line| line.starts_with("run stopped at its budget:"))
+            .unwrap_or_else(|| panic!("{name}: the report has no stop line:\n{rendered}"));
+        assert!(
+            stop_line.contains("[budgets] task_usd"),
+            "{name}: the stop line names the task ceiling: {stop_line}"
+        );
         let continued = format!("continue with:\n    upstroke resume {id}\n{note}\n");
         assert!(
-            rendered.contains(&continued) && !rendered.contains("--budget"),
-            "{name}: the plain command, then the note, and no --budget:\n{rendered}"
+            rendered.contains(&continued),
+            "{name}: the plain command, then the note:\n{rendered}"
         );
+        let advice = rendered
+            .lines()
+            .skip_while(|line| !line.ends_with("continue with:"))
+            .take(3);
+        for line in advice {
+            assert!(
+                !line.contains("--budget"),
+                "{name}: no --budget in the report's advice: {line}"
+            );
+        }
         let edits = tree.path().join("amend edits");
         fs::create_dir(&edits).expect("the edit file's directory");
         let edit = edits.join("revised widget.md");
@@ -27269,12 +27318,21 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
         let checked = lines
             .find(|line| line.starts_with("not checked:"))
             .unwrap_or_else(|| panic!("{name}: the dry run is not checked:\n{dry}"));
-        assert!(
-            lines.next() == Some(note) && !dry.contains("--budget"),
-            "{name}: the note follows the `not checked:` line, and no --budget:\n{dry}"
+        let noted = lines
+            .next()
+            .unwrap_or_else(|| panic!("{name}: no line follows `not checked:`:\n{dry}"));
+        assert_eq!(
+            noted, note,
+            "{name}: the note follows the `not checked:` line:\n{dry}"
         );
-        let kept = if whole { given } else { configured };
-        fs::write(repo.join("upstroke.toml"), config(kept, 1.0)).expect("the operator's config");
+        for line in [checked, noted] {
+            assert!(
+                !line.contains("--budget"),
+                "{name}: no --budget in the dry run's advice: {line}"
+            );
+        }
+        fs::write(repo.join("upstroke.toml"), config(configured, 1.0))
+            .expect("the raised task ceiling");
         let command = checked
             .split_once("before it dispatches anything: ")
             .map(|(_, command)| command)
@@ -27311,6 +27369,9 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
             }
         }
         assert!(amended, "{name}: the command names --amend: {command}");
+        if whole {
+            follow.budget_usd = Some(given);
+        }
         let followed = resume_with(&follow, &source).expect("the followed resume ends");
         until_released(&repo, &id);
         let ended = followed.budget_stop.as_ref();
