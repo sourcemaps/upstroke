@@ -1,3 +1,5 @@
+//! Extended notes: `docs/internals/tracker/windows/claude.md`
+
 #![cfg_attr(
     not(test),
     expect(
