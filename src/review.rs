@@ -3602,4 +3602,87 @@ mod tests {
         assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
         assert_eq!(judged, 0, "the judge was not asked about the failure");
     }
+
+    #[test]
+    fn a_second_opinion_reask_sends_the_reask_text_exactly_and_writes_its_own_reask_transcript() {
+        let task = task();
+        let tree = review_tree("review-reask-pins");
+        let root = tree.path().to_path_buf();
+        let review_with = |helper: &Scripted, reviews_dir: &Path| {
+            let cx = ReviewCx {
+                adapter: helper,
+                profile: profile_for("scripted", "test-model", "review", Effort::High),
+                lens: Lens::SecondOpinion,
+                task: ReviewSubject::of(&task),
+                diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+                artifacts: &[],
+                decisions: &[],
+                workspace: &root,
+                settings_dir: &root,
+                reviews_dir,
+                stem: "pin".to_owned(),
+                timeout: Duration::from_secs(60),
+            };
+            run_review(&cx, helper, &review_ids()).expect("a review outcome")
+        };
+        let no = || Call::Reply(reply(OutcomeStatus::Completed, "no"));
+        let names = [
+            "pin-second-opinion-review.json",
+            "pin-second-opinion-review-reask.json",
+        ];
+
+        let plain = root.join("reviews-plain");
+        std::fs::create_dir(&plain).expect("a reviews directory without a session");
+        let helper = scripted(vec![no(), no()]);
+        let outcome = review_with(&helper, plain.as_path());
+        let built = helper.built.lock().expect("the built commands");
+        assert_eq!(built.len(), 2, "the pass and its one re-ask were built");
+        let first = &built[0].0;
+        assert_eq!(
+            built[1].0,
+            format!("{first}\n{REASK_PROMPT}"),
+            "without a session, the re-ask is the first prompt, a newline and the re-ask text"
+        );
+        assert_eq!(built[1].1, None, "without a session, nothing is resumed");
+        for name in names {
+            assert!(
+                plain.join(name).is_file(),
+                "without a session, {name} is a file in its reviews directory"
+            );
+        }
+        assert_eq!(
+            outcome.transcript,
+            plain.join(names[1]),
+            "without a session, the outcome's transcript is the re-ask's"
+        );
+        assert_eq!(
+            *helper.stems.lock().expect("the stems given"),
+            ["pin-second-opinion-review"],
+            "the settings stem carries the second opinion's suffix"
+        );
+
+        let resumed = root.join("reviews-session");
+        std::fs::create_dir(&resumed).expect("a reviews directory with a session");
+        let first_reply = Reply {
+            session: Some("pin-session"),
+            ..reply(OutcomeStatus::Completed, "no")
+        };
+        let helper = scripted(vec![Call::Reply(first_reply), no()]);
+        let outcome = review_with(&helper, resumed.as_path());
+        let built = helper.built.lock().expect("the built commands");
+        assert_eq!(
+            built[1].0, REASK_PROMPT,
+            "with a session, the re-ask is the re-ask text alone"
+        );
+        assert_eq!(
+            built[1].1.as_deref(),
+            Some("pin-session"),
+            "with a session, the re-ask resumes the first reply's session"
+        );
+        assert_eq!(
+            outcome.transcript,
+            resumed.join(names[1]),
+            "with a session, the outcome's transcript is the re-ask's"
+        );
+    }
 }
