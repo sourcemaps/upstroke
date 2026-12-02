@@ -1344,10 +1344,10 @@ create` (K2, regular review 4, finding 2). Sixty seconds is a bound on a
 daemon that has stopped answering, not a timing of one that answers: `docker
 stop` alone may take its ten-second grace before it kills, and a healthy
 daemon answers the rest in milliseconds. A question that reaches the bound is
-killed and reaped by the funnel and fails as unfinished unless `exec_streams`
-receives `docker logs` output with `output_limited` set. It then returns the
-captured streams with the limit flag set, even if the funnel set the flag
-during collection after setting `timed_out`.
+handled by the funnel's kill and reap path. If the funnel returns a
+`ProcessOutput` with `timed_out` set, the question fails as unfinished unless
+`exec_streams` sees `output_limited` set for `docker logs`. It returns the
+captured streams with that flag even if collection set it after `timed_out`.
 
 ## `impl DockerCli` › `pub fn new(trace: ContainerTrace) -> Self {`
 
