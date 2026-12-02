@@ -157,7 +157,7 @@ the command at `~/selfhost-docker-question-20261128/evidence/baseline-push1/matc
 
 | where | date | head | command |
 |---|---|---|---|
-| the build machine's pre-push baseline (load 1.68 when the try started) | 2026-12-01, the try starting at 07:55:28Z | `b767b740`, #462's corrections head, on `master` `800be136` | `cargo test --all-targets --all-features`, step 03 of the build machine's baseline, with `UPSTROKE_REQUIRE_DOCKER=1` |
+| the build machine's pre-push baseline (tactusbox, Linux x86_64, 32 cores; load 1.68 when the try started) | 2026-12-01, the try starting at 07:55:28Z | `b767b740`, #462's corrections head, on `master` `800be136` | `cargo test --all-targets --all-features`, step 03 of the build machine's baseline, with `UPSTROKE_REQUIRE_DOCKER=1` |
 
 The try's start and its failed step are the baseline's own record
 (`~/selfhost-amend-writer-20261130/evidence/baseline-push2-red1/baseline-b767b74.log`, lines 2 and

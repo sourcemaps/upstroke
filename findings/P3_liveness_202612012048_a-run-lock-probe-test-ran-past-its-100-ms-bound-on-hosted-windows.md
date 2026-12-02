@@ -74,8 +74,10 @@ returns true (`src/rundir/tests.rs:854`), and the twenty calls take less than 10
 ## What is established, and what is not
 
 - Established: on one hosted Windows leg the twenty probes took 109.7745 ms against a 100 ms bound.
-- Established: the same commit passed the same test on the same shard in its queue entry, 11 minutes
-  earlier, and again in the failed run's attempt 2, 20 minutes later.
+- Established: the same commit passed the same test on the same shard in its queue entry and again
+  in the failed run's attempt 2. The test's result line, line 1650 of each log, reads 08:50:59.93Z
+  in the queue entry, 09:01:52.73Z in the red and 09:29:12.13Z in attempt 2: 10 min 53 s before the
+  red's and 27 min 19 s after it. libtest prints a test's line when the test ends.
 - Established: #463's diff (`0b414313..830403f5`) changes three `.md` files and no code.
 - Not established: whether one probe or all twenty took the extra time.
 - Not established: why the leg's probes were slower than the bound.
