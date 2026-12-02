@@ -5,13 +5,6 @@
         reason = "the judge has no caller until the window reader starts the CLI"
     )
 )]
-#![cfg_attr(
-    test,
-    allow(
-        dead_code,
-        reason = "no test calls the judge until its test tasks land"
-    )
-)]
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -241,4 +234,509 @@ fn model_named(display_name: &str) -> Model {
 fn time_in_range(value: &Value) -> Option<u64> {
     let time = crate::capacity::usage::unix_from_rfc3339(value.as_str()?)?;
     (TIMES_FROM..TIMES_BEFORE).contains(&time).then_some(time)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CAMLCLAUDE_RECEIVED: u64 = 1_796_214_048;
+    const CL84CLAUDE_RECEIVED: u64 = 1_796_214_049;
+
+    const ANSWER_HEAD: &str = concat!(
+        r#"{"type":"control_response","response":{"subtype":"success","#,
+        r#""request_id":"usage-only","response":{"session":{"total_cost_usd":0,"#,
+        r#""total_api_duration_ms":0,"total_duration_ms":0,"total_lines_added":0,"#,
+        r#""total_lines_removed":0,"model_usage":{}},"subscription_type":"abc","#,
+        r#""rate_limits_available":true,"rate_limits":"#,
+    );
+
+    const ANSWER_TAIL: &str = r#","behaviors":null}}}"#;
+
+    const CAMLCLAUDE_FIVE_HOUR: &str = concat!(
+        r#"{"utilization":70,"utilization_precise":0.7,"#,
+        r#""resets_at":"2026-12-02T14:10:00.354557+00:00","#,
+        r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
+        r#""locked_reason":null}"#,
+    );
+
+    const CAMLCLAUDE_SEVEN_DAY: &str = concat!(
+        r#"{"utilization":74,"utilization_precise":0.74,"#,
+        r#""resets_at":"2026-12-07T12:00:00.354577+00:00","#,
+        r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
+        r#""locked_reason":null}"#,
+    );
+
+    const CAMLCLAUDE_EXTRA_USAGE: &str = concat!(
+        r#"{"is_enabled":false,"user_disabled":false,"spend_limit_reached":false,"#,
+        r#""credits_ever_enabled":false,"utilization":0,"monthly_limit":null,"#,
+        r#""used_credits":null,"decimal_places":null,"currency":null,"#,
+        r#""disabled_reason":null,"credits_can_pay":"no","daily":null,"weekly":null}"#,
+    );
+
+    const CAMLCLAUDE_LIMITS: &str = concat!(
+        r#"[{"kind":"session","group":"session","percent":70,"severity":"normal","#,
+        r#""resets_at":"2026-12-02T14:10:00.354557+00:00","scope":null,"is_active":true,"#,
+        r#""percent_precise":0.7},"#,
+        r#"{"kind":"weekly_all","group":"weekly","percent":74,"severity":"normal","#,
+        r#""resets_at":"2026-12-07T12:00:00.354577+00:00","scope":null,"is_active":true,"#,
+        r#""percent_precise":0.74},"#,
+        r#"{"kind":"weekly_scoped","group":"weekly","percent":37,"severity":"normal","#,
+        r#""resets_at":"2026-12-07T12:00:00.354717+00:00","#,
+        r#""scope":{"model":{"id":null,"display_name":"Fable"},"surface":null},"#,
+        r#""is_active":true,"percent_precise":0.37}]"#,
+    );
+
+    const CAMLCLAUDE_SPEND: &str = concat!(
+        r#"{"used":{"amount_minor":0,"currency":"USD","exponent":2},"#,
+        r#""limit":null,"percent":0,"severity":"normal","enabled":false,"#,
+        r#""disabled_reason":null,"cap":null,"balance":null,"auto_reload":null,"#,
+        r#""disclaimer":"text","can_purchase_credits":false,"can_toggle":false}"#,
+    );
+
+    const CAMLCLAUDE_SEVEN_DAY_BREAKDOWN: &str = concat!(
+        r#"{"as_of":"2026-12-02T12:20:47.412345+00:00","#,
+        r#""window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":["#,
+        r#"{"key":"a","display_name":"A","percent":1,"percent_of_limit":1},"#,
+        r#"{"key":"b","display_name":"B","percent":2,"percent_of_limit":2},"#,
+        r#"{"key":"c","display_name":"C","percent":3,"percent_of_limit":3},"#,
+        r#"{"key":"d","display_name":"D","percent":4,"percent_of_limit":4}]}"#,
+    );
+
+    const CAMLCLAUDE_WEEKLY_SCOPED_SHARES: &str = concat!(
+        r#"[{"limit_index":2,"used_percent_of_weekly":10,"#,
+        r#""allowance_percent_of_weekly":20}]"#,
+    );
+
+    const CAMLCLAUDE_MODEL_SCOPED: &str = concat!(
+        r#"[{"display_name":"Fable","utilization":37,"#,
+        r#""resets_at":"2026-12-07T12:00:00.354717+00:00"}]"#,
+    );
+
+    const CL84CLAUDE_FIVE_HOUR: &str = concat!(
+        r#"{"utilization":0,"utilization_precise":0.0,"resets_at":null,"#,
+        r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
+        r#""locked_reason":null}"#,
+    );
+
+    const CL84CLAUDE_SEVEN_DAY: &str = concat!(
+        r#"{"utilization":99,"utilization_precise":0.99,"#,
+        r#""resets_at":"2026-12-05T08:59:59.536141+00:00","#,
+        r#""limit_dollars":null,"used_dollars":null,"remaining_dollars":null,"#,
+        r#""locked_reason":null}"#,
+    );
+
+    const CL84CLAUDE_EXTRA_USAGE: &str = concat!(
+        r#"{"is_enabled":false,"user_disabled":false,"spend_limit_reached":false,"#,
+        r#""credits_ever_enabled":false,"utilization":null,"monthly_limit":null,"#,
+        r#""used_credits":null,"decimal_places":null,"currency":null,"#,
+        r#""disabled_reason":null,"credits_can_pay":"no","daily":null,"weekly":null}"#,
+    );
+
+    const CL84CLAUDE_LIMITS: &str = concat!(
+        r#"[{"kind":"session","group":"session","percent":0,"severity":"normal","#,
+        r#""resets_at":null,"scope":null,"is_active":true,"#,
+        r#""percent_precise":0.0},"#,
+        r#"{"kind":"weekly_all","group":"weekly","percent":99,"severity":"normal","#,
+        r#""resets_at":"2026-12-05T08:59:59.536141+00:00","scope":null,"is_active":true,"#,
+        r#""percent_precise":0.99},"#,
+        r#"{"kind":"weekly_scoped","group":"weekly","percent":100,"severity":"normal","#,
+        r#""resets_at":"2026-12-05T08:59:59.536301+00:00","#,
+        r#""scope":{"model":{"id":null,"display_name":"Fable"},"surface":null},"#,
+        r#""is_active":true,"percent_precise":1.0}]"#,
+    );
+
+    const CL84CLAUDE_SEVEN_DAY_BREAKDOWN: &str = concat!(
+        r#"{"as_of":"2026-12-02T12:20:48.612345+00:00","#,
+        r#""window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":["#,
+        r#"{"key":"a","display_name":"A","percent":1,"percent_of_limit":1},"#,
+        r#"{"key":"b","display_name":"B","percent":2,"percent_of_limit":2},"#,
+        r#"{"key":"c","display_name":"C","percent":3,"percent_of_limit":3},"#,
+        r#"{"key":"d","display_name":"D","percent":4,"percent_of_limit":4}]}"#,
+    );
+
+    const CL84CLAUDE_MODEL_SCOPED: &str = concat!(
+        r#"[{"display_name":"Fable","utilization":100,"#,
+        r#""resets_at":"2026-12-05T08:59:59.536301+00:00"}]"#,
+    );
+
+    fn owned(members: &[(&str, &str)]) -> Vec<(String, String)> {
+        members
+            .iter()
+            .map(|&(name, value)| (String::from(name), String::from(value)))
+            .collect()
+    }
+
+    fn camlclaude() -> Vec<(String, String)> {
+        let members = [
+            ("five_hour", CAMLCLAUDE_FIVE_HOUR),
+            ("seven_day", CAMLCLAUDE_SEVEN_DAY),
+            ("seven_day_oauth_apps", "null"),
+            ("seven_day_opus", "null"),
+            ("seven_day_sonnet", "null"),
+            ("seven_day_cowork", "null"),
+            ("seven_day_omelette", "null"),
+            ("tangelo", "null"),
+            ("iguana_necktie", "null"),
+            ("omelette_promotional", "null"),
+            ("nimbus_quill", "null"),
+            ("cinder_cove", "null"),
+            ("copper_kite", "null"),
+            ("brass_thimble", "null"),
+            ("harbor_lantern", "null"),
+            ("maple_sundial", "null"),
+            ("wattle_ember", "null"),
+            ("promo_credits", "null"),
+            ("amber_ladder", "null"),
+            ("granite_teacup", "null"),
+            ("amber_cistern", "null"),
+            ("amber_cistern_offer", "null"),
+            ("juniper_tide", "null"),
+            ("starry_waterfall", "null"),
+            ("amber_gauge", "null"),
+            ("pace", "null"),
+            ("indicator", "null"),
+            ("message_limit", "null"),
+            ("usage_scopes", "null"),
+            ("usage_credits_settings_path", "null"),
+            ("cedar_ember", "null"),
+            ("extra_usage", CAMLCLAUDE_EXTRA_USAGE),
+            ("limits", CAMLCLAUDE_LIMITS),
+            ("spend", CAMLCLAUDE_SPEND),
+            ("member_dashboard_available", "false"),
+            ("seven_day_breakdown", CAMLCLAUDE_SEVEN_DAY_BREAKDOWN),
+            ("weekly_scoped_shares", CAMLCLAUDE_WEEKLY_SCOPED_SHARES),
+            ("model_scoped", CAMLCLAUDE_MODEL_SCOPED),
+        ];
+        owned(&members)
+    }
+
+    fn cl84claude() -> Vec<(String, String)> {
+        let mut members = camlclaude();
+        let changed = [
+            ("five_hour", CL84CLAUDE_FIVE_HOUR),
+            ("seven_day", CL84CLAUDE_SEVEN_DAY),
+            ("extra_usage", CL84CLAUDE_EXTRA_USAGE),
+            ("limits", CL84CLAUDE_LIMITS),
+            ("seven_day_breakdown", CL84CLAUDE_SEVEN_DAY_BREAKDOWN),
+            ("model_scoped", CL84CLAUDE_MODEL_SCOPED),
+        ];
+        for (name, value) in changed {
+            set(&mut members, name, value);
+        }
+        members
+    }
+
+    fn object(members: &[(String, String)]) -> String {
+        let listed: Vec<String> = members
+            .iter()
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        format!("{{{}}}", listed.join(","))
+    }
+
+    fn answer(members: &[(String, String)]) -> String {
+        let rate_limits = object(members);
+        format!("{ANSWER_HEAD}{rate_limits}{ANSWER_TAIL}\n")
+    }
+
+    fn set(members: &mut Vec<(String, String)>, name: &str, value: &str) {
+        let Some(index) = members.iter().position(|(held, _)| held == name) else {
+            panic!("no member is named {name}");
+        };
+        members.remove(index);
+        members.insert(index, (String::from(name), String::from(value)));
+    }
+
+    fn without(members: &[(String, String)], name: &str) -> Vec<(String, String)> {
+        let Some(index) = members.iter().position(|(held, _)| held == name) else {
+            panic!("no member is named {name}");
+        };
+        let mut kept = members.to_vec();
+        kept.remove(index);
+        kept
+    }
+
+    fn window(utilization: &str, resets_at: &str) -> String {
+        let members = [
+            ("utilization", utilization),
+            ("utilization_precise", "0.5"),
+            ("resets_at", resets_at),
+            ("limit_dollars", "null"),
+            ("used_dollars", "null"),
+            ("remaining_dollars", "null"),
+            ("locked_reason", "null"),
+        ];
+        object(&owned(&members))
+    }
+
+    fn breakdown(as_of: &str) -> String {
+        let members = [
+            ("as_of", as_of),
+            ("window_started_at", "\"2026-11-30T12:00:00.000000+00:00\""),
+            ("rows", "[]"),
+        ];
+        object(&owned(&members))
+    }
+
+    fn swap_once(text: &str, from: &str, to: &str) -> String {
+        assert_eq!(text.matches(from).count(), 1, "{from} in {text}");
+        text.replace(from, to)
+    }
+
+    fn camlclaude_with(name: &str, value: &str) -> String {
+        let mut members = camlclaude();
+        set(&mut members, name, value);
+        answer(&members)
+    }
+
+    fn camlclaude_five_hour() -> WindowState {
+        WindowState::Read {
+            used_percent: Number::from(70_u64),
+            resets_at: Some(1_796_220_600),
+        }
+    }
+
+    #[test]
+    fn the_answer_is_the_one_control_response_that_carries_this_requests_id() {
+        let alone = answer(&camlclaude());
+        let other_request = swap_once(
+            &alone,
+            r#""request_id":"usage-only""#,
+            r#""request_id":"other""#,
+        );
+        let other_answer = swap_once(
+            &other_request,
+            r#""rate_limits_available":true"#,
+            r#""rate_limits_available":false"#,
+        );
+        let init = "{\"type\":\"system\",\"subtype\":\"init\"}\n";
+        let expected = judge(&alone, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
+        assert_eq!(expected.windows.five_hour, camlclaude_five_hour());
+        for output in [
+            format!("{other_answer}{init}{alone}"),
+            format!("{alone}{other_answer}{init}"),
+        ] {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected.clone()));
+        }
+    }
+
+    #[test]
+    fn two_responses_to_this_request_are_no_answer_whatever_their_subtypes() {
+        let success = answer(&camlclaude());
+        let error = swap_once(&success, r#""subtype":"success""#, r#""subtype":"error""#);
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in [
+            format!("{success}{success}"),
+            format!("{success}{error}"),
+            format!("{error}{success}"),
+        ] {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn a_response_that_is_not_a_success_is_no_answer() {
+        let success = answer(&camlclaude());
+        let error = swap_once(&success, r#""subtype":"success""#, r#""subtype":"error""#);
+        let missing = swap_once(&success, r#""subtype":"success","#, "");
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in [error, missing] {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_json_object_voids_the_read() {
+        let success = answer(&camlclaude());
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for line in ["not json", "[1]", "\"text\"", "{} {}", "{\"a\":1}x", ""] {
+            let output = format!("{line}\n{success}");
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn a_repeated_member_name_at_any_depth_voids_the_read() {
+        let in_envelope = swap_once(
+            &answer(&camlclaude()),
+            r#"{"type":"control_response","#,
+            r#"{"type":"control_response","type":"control_response","#,
+        );
+        let mut in_rate_limits = camlclaude();
+        in_rate_limits.push((String::from("five_hour"), window("70", "null")));
+        let in_window = camlclaude_with(
+            "five_hour",
+            r#"{"utilization":70,"utilization":71,"resets_at":null}"#,
+        );
+        let spend = swap_once(
+            CAMLCLAUDE_SPEND,
+            r#""currency":"USD""#,
+            r#""currency":"USD","currency":"USD""#,
+        );
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in [
+            in_envelope,
+            answer(&in_rate_limits),
+            in_window,
+            camlclaude_with("spend", &spend),
+        ] {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn a_number_no_float_can_hold_voids_the_read_wherever_it_is() {
+        let five_hour = swap_once(
+            CAMLCLAUDE_FIVE_HOUR,
+            r#""utilization_precise":0.7"#,
+            r#""utilization_precise":1e400"#,
+        );
+        let session = swap_once(
+            &answer(&camlclaude()),
+            r#""total_cost_usd":0"#,
+            r#""total_cost_usd":1e400"#,
+        );
+        let model_scoped = swap_once(
+            CAMLCLAUDE_MODEL_SCOPED,
+            r#""utilization":37"#,
+            r#""utilization":1e400"#,
+        );
+        let shares = swap_once(
+            CAMLCLAUDE_WEEKLY_SCOPED_SHARES,
+            r#""limit_index":2"#,
+            r#""limit_index":-1e400"#,
+        );
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in [
+            camlclaude_with("five_hour", &five_hour),
+            session,
+            camlclaude_with("model_scoped", &model_scoped),
+            camlclaude_with("weekly_scoped_shares", &shares),
+        ] {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn output_with_the_replacement_character_or_no_final_line_feed_is_no_answer() {
+        let success = answer(&camlclaude());
+        let unended = success.strip_suffix('\n').expect("ends in a line feed");
+        let replaced = swap_once(
+            &success,
+            r#""subscription_type":"abc""#,
+            "\"subscription_type\":\"a\u{fffd}c\"",
+        );
+        let note = "{\"type\":\"system\",\"note\":\"\u{fffd}\"}\n";
+        let noted = format!("{note}{success}");
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in [unended, replaced.as_str(), noted.as_str(), ""] {
+            assert_eq!(judge(output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_false_reports_windows_unavailable() {
+        let success = answer(&camlclaude());
+        let available = r#""rate_limits_available":true"#;
+        let unavailable = swap_once(&success, available, r#""rate_limits_available":false"#);
+        assert_eq!(
+            judge(&unavailable, CAMLCLAUDE_RECEIVED),
+            Err(Reason::CliReportsWindowsUnavailable)
+        );
+        let mut outputs = Vec::new();
+        for value in ["null", "\"true\"", "1"] {
+            let swapped = format!("\"rate_limits_available\":{value}");
+            outputs.push(swap_once(&success, available, &swapped));
+        }
+        let removed = swap_once(&success, r#""rate_limits_available":true,"#, "");
+        outputs.push(removed);
+        let array_payload = concat!(
+            r#"{"type":"control_response","response":{"subtype":"success","#,
+            r#""request_id":"usage-only","response":[]}}"#,
+            "\n",
+        );
+        let string_payload = swap_once(array_payload, r#""response":[]"#, r#""response":"x""#);
+        outputs.push(String::from(array_payload));
+        outputs.push(string_payload);
+        let rate_limits = object(&camlclaude());
+        let present = format!("\"rate_limits\":{rate_limits},\"behaviors\"");
+        for value in ["null", "[]"] {
+            let replaced = format!("\"rate_limits\":{value},\"behaviors\"");
+            outputs.push(swap_once(&success, &present, &replaced));
+        }
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for output in outputs {
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), unrecognised);
+        }
+    }
+
+    #[test]
+    fn a_reading_is_dated_by_the_answers_own_as_of() {
+        let caml = answer(&camlclaude());
+        for received in [CAMLCLAUDE_RECEIVED, CAMLCLAUDE_RECEIVED + 100] {
+            let judged = judge(&caml, received).expect("camlclaude's answer is read");
+            assert_eq!(judged.as_of, 1_796_214_047);
+        }
+        let cl84 = answer(&cl84claude());
+        let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
+        assert_eq!(judged.as_of, 1_796_214_048);
+    }
+
+    #[test]
+    fn an_answer_with_no_readable_as_of_is_undated() {
+        let no_as_of = r#"{"window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":[]}"#;
+        let mut breakdowns = vec![String::from(no_as_of)];
+        for as_of in [
+            "null",
+            "1796214047",
+            "\"1969-12-31T23:59:59Z\"",
+            "\"2019-12-31T23:59:59Z\"",
+            "\"2100-01-01T00:00:00Z\"",
+            "\"soon\"",
+        ] {
+            breakdowns.push(breakdown(as_of));
+        }
+        breakdowns.push(String::from("null"));
+        let mut outputs = Vec::new();
+        for value in breakdowns {
+            outputs.push(camlclaude_with("seven_day_breakdown", &value));
+        }
+        outputs.push(answer(&without(&camlclaude(), "seven_day_breakdown")));
+        for output in outputs {
+            assert_eq!(
+                judge(&output, CAMLCLAUDE_RECEIVED),
+                Err(Reason::CliAnswerUndated)
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_older_than_two_minutes_is_stale_and_keeps_no_figure() {
+        let oldest = breakdown("\"2026-12-02T12:18:48Z\"");
+        let output = camlclaude_with("seven_day_breakdown", &oldest);
+        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read at 120 seconds old");
+        assert_eq!(judged.as_of, 1_796_213_928);
+        assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
+        let stale = breakdown("\"2026-12-02T12:18:47Z\"");
+        let output = camlclaude_with("seven_day_breakdown", &stale);
+        assert_eq!(
+            judge(&output, CAMLCLAUDE_RECEIVED),
+            Err(Reason::CliAnswerStale)
+        );
+    }
+
+    #[test]
+    fn an_answer_dated_more_than_five_minutes_ahead_is_refused() {
+        let latest = breakdown("\"2026-12-02T12:25:48Z\"");
+        let output = camlclaude_with("seven_day_breakdown", &latest);
+        let judged = judge(&output, CAMLCLAUDE_RECEIVED).expect("read at 300 seconds ahead");
+        assert_eq!(judged.as_of, 1_796_214_348);
+        let ahead = breakdown("\"2026-12-02T12:25:49Z\"");
+        let output = camlclaude_with("seven_day_breakdown", &ahead);
+        assert_eq!(
+            judge(&output, CAMLCLAUDE_RECEIVED),
+            Err(Reason::CliAnswerDatedAhead)
+        );
+    }
 }
