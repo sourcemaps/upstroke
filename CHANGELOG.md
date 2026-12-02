@@ -19,10 +19,10 @@
 - The report `run` and `resume` print when a run stops at a task ceiling, and `upstroke status` of a
   legacy run so stopped, now give `upstroke resume <id>` rather than `upstroke resume <id> --budget
   <usd>`, which replaced the run ceiling and left the task ceiling that stopped the run; raise
-  `[budgets] task_usd` and resume. A note line under the command, there and in `upstroke amend
-  --dry-run`'s answer, says a run ceiling given on an earlier command line is not kept by that
-  resume, and to set `[budgets] run_usd` to it to keep it
-  (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`).
+  `[budgets] task_usd` and resume. For a schema-4 run, a note line under the command, there and in
+  `upstroke amend --dry-run`'s answer, says a run ceiling given on an earlier command line and a
+  config given to an earlier resume are not kept by that resume, and to give them again on that
+  command; a legacy run gets no note (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`).
 - `upstroke resume <run> --amend <file> [--basis <text>]` is new: before it dispatches anything, the
   resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
   ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
