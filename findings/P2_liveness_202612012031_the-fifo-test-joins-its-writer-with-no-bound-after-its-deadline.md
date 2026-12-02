@@ -31,7 +31,9 @@ review pair, `https://github.com/sourcemaps/upstroke/pull/465#issuecomment-73113
 and `https://github.com/sourcemaps/upstroke/pull/465#issuecomment-7311301729` (regression lens). The
 regression lens raised the same defect as `PR465-FIFO-WRITER-JOIN-UNBOUNDED-AFTER-EOF` (P3,
 `src/amend.rs:1225`), which #465's ledger, merged with it as `5bd9f5dd`, carries as this finding's
-alias; this file records both.
+alias; this file records both. The frontier graded it P2, which #465's ledger row keeps; ruling r174
+adopted the regression lens's P3
+(`~/selfhost-rulings-20261113/r174-pr465-merge-decision/decision.md:25`).
 
 ## On master
 
