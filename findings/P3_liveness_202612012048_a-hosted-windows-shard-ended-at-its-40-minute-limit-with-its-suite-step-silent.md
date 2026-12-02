@@ -37,20 +37,28 @@ and on master `ee38957d`.
 6. The aggregate `upstroke-ci` (job `142493797201`) fails on
    `TEST_WINDOWS_HOSTED_RESULT: cancelled`.
 
-The log names no test, no assertion and no failure message.
+The log names no test that ran or failed and no test's assertion. The only test names in it are
+shard 15's filters, echoed with the step's script (line 405), and its only error line is the
+cancellation at line 421.
 
 ## What the step asserts
 
-No test is named, so no test's assertion can be cited. The step, at the commit that ran, does the
+No test that ran is named, so no test's assertion can be cited. The step, at the commit that ran,
+does the
 following:
 
+- It first checks that Cargo's compiler, the `rustc` on `PATH` and `cargo` are all 1.97.1, and
+  throws otherwise (`:776-777`).
 - It builds every harness with
   `cargo test --all-targets --all-features --no-run --message-format=json-render-diagnostics` under
-  `Start-Process`, with the build's two streams sent to files in `RUNNER_TEMP` (`:778-779`). It
-  prints the build's errors only when the build fails (`:780`).
+  `Start-Process`, with the build's two streams sent to files in `RUNNER_TEMP` (`:778-779`). If
+  the build fails, it prints the build's stderr file and exits (`:780`); otherwise that file is
+  printed only after the loop (`:783`).
 - It runs each harness in turn under `Start-Process` with shard 15's filters (`:782`). That is 81
-  filters at `:629`, with the floor 13 at `:630`. Each harness's two streams go to files.
-- After the loop, it prints each harness's stderr and stdout. It then lists every process named
+  filters at `:629`, with the floor 13 at `:630`. Each harness's two streams go to files of its
+  own, which are then appended to the suite's stdout file and to the build's stderr file (`:782`).
+- After the loop, it prints the stderr file, which holds the build's stderr and each harness's, and
+  then each harness's stdout. It then lists every process named
   `upstroke*` that is still running and asks Windows to stop it (`:783`).
 - It fails on a harness's non-zero code (`:785`), on a process left running (`:786`), or on fewer
   passing tests than the floor (`:787-788`).
@@ -168,8 +176,9 @@ under ruling r168, issued at 08:25:20Z.
   annotation. The capture steps were skipped, and the aggregate failed as the leg's dependent.
 - **Established:** the same commit passed this leg at 06:44Z and at 08:32Z. Each pass ran the same
   31 tests, 28 passed and 3 ignored, with 6 min 35 s and 6 min 24 s of suite-step time.
-- **Established:** on this runner, the toolchain download between log lines 279 and 281 took 71 s.
-  In each pass the same lines took under 8 s.
+- **Established:** on this runner, 71 s passed between log line 279, which announces the
+  toolchain's download, and line 281, which reports it installed; the log does not split the
+  download from the install. In each pass the same two lines are under 8 s apart.
 - **Not established:** whether the build ended.
 - **Not established:** whether any harness started, or whether any test ran.
 - **Not established:** which process, if any, was running when the limit came.
@@ -177,8 +186,9 @@ under ruling r168, issued at 08:25:20Z.
 
 ## What the log does not show
 
-- The build's output. The step sends it to files and prints it only for a failed build
-  (`ci.yml:778-780`).
+- The build's output. The step sends both its streams to files. It prints the stderr file at once
+  only for a failed build (`ci.yml:780`), and otherwise only after the harness loop (`ci.yml:783`);
+  it never prints the build's JSON output.
 - Any harness's output. The step prints it only after the loop (`ci.yml:783`).
 - The processes alive at 08:09:56Z.
 - What the runner did between 07:32:24.97Z and 08:09:56.70Z.
@@ -187,8 +197,8 @@ under ruling r168, issued at 08:25:20Z.
 
 - *Inferred, not established:* the build of the harnesses had not ended when the limit came.
 - *Inferred, not established:* one of shard 15's harnesses did not end.
-- *Inferred, not established:* the build and the harnesses were still advancing, at more than five
-  times the passing runs' pace.
+- *Inferred, not established:* the build and the harnesses were still advancing, slowly: the step
+  had run more than five times as long as either pass's suite step (6 min 35 s and 6 min 24 s).
 - *Inferred, not established:* the runner stopped running the step's processes.
 
 These readings are not exhaustive.
@@ -200,7 +210,8 @@ Not established: the rate.
 ## Other findings
 
 Ruling r168 reads this red as no sighting of either finding below (`decision.md:9`, citing
-`findings/PROCESS.md:906`): the log names no test, assertion or message. Line citations are to
+`findings/PROCESS.md:906`): the log names no test that ran or failed and no assertion. Line
+citations are to
 master `0b414313`; the three files are unchanged on `ee38957d`.
 
 - `CI-FLAKE-WINDOWS-INTERLEAVING-TIME-BOUNDS`
@@ -212,6 +223,11 @@ master `0b414313`; the three files are unchanged on `ee38957d`.
   (`findings/P3_liveness_202611162300_a-windows-test-job-never-ended-after-its-tests-passed.md:60-61`)
   records a hosted Windows job whose harnesses had all reported a pass. Its step then produced no
   output for about 88 minutes, and the job's limit cancelled it.
+
+`PR322-RG2-QUEUE-WINDOWS-LANE-AT-ITS-TIMEOUT`
+(`findings/P3_liveness_202609260218_the-queue-windows-lane-runs-at-its-timeout.md:16-18`, on
+`ee38957d`) records that the hosted runner of `test (windows-latest)`, a lane with a 45-minute
+limit, had taken 28m14s and 35m29s on the suite, and 45m06s when it was cancelled.
 
 ## What the change that takes this up should do
 
