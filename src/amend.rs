@@ -59,6 +59,7 @@ enum Answer {
     Stopped {
         reason: &'static str,
         resume: String,
+        note: Option<&'static str>,
     },
 }
 
@@ -100,10 +101,20 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                 .outcome()
                 .and_then(|outcome| stopped_reason(outcome).map(|reason| (reason, outcome)));
             let answer = match stopped {
-                Some((reason, outcome)) => Answer::Stopped {
-                    reason,
-                    resume: resume_hint(&id, outcome),
-                },
+                Some((reason, outcome)) => {
+                    let stopped_at = observed.budget_stop().map(|stop| stop.budget);
+                    let note = match outcome {
+                        RunOutcome::BudgetExceeded => {
+                            crate::engine::RunReport::budget_stop_resume_note(stopped_at)
+                        }
+                        RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => None,
+                    };
+                    Answer::Stopped {
+                        reason,
+                        resume: resume_hint(&id, outcome, stopped_at),
+                        note,
+                    }
+                }
                 None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
                     Err(error) => Answer::Refuse {
@@ -124,9 +135,15 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
     })
 }
 
-fn resume_hint(id: &str, outcome: &RunOutcome) -> String {
+fn resume_hint(
+    id: &str,
+    outcome: &RunOutcome,
+    stopped_at: Option<crate::events::BudgetKind>,
+) -> String {
     let command = match outcome {
-        RunOutcome::BudgetExceeded => crate::engine::RunReport::budget_resume_command(id),
+        RunOutcome::BudgetExceeded => {
+            crate::engine::RunReport::budget_stop_resume_command(id, stopped_at)
+        }
         RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
             format!("upstroke resume {id}")
         }
@@ -183,13 +200,20 @@ impl DryRun {
                     out.push(format_args!("  {problem}"));
                 }
             }
-            Answer::Stopped { reason, resume } => {
+            Answer::Stopped {
+                reason,
+                resume,
+                note,
+            } => {
                 let run = &self.run;
                 out.push(format_args!(
                     "not checked: run {run} is stopped ({reason}) and takes no record until it \
                      is resumed. The resume that takes an edit file asks the fold itself, after \
                      its recovery and before it dispatches anything: {resume}"
                 ));
+                if let Some(note) = note {
+                    out.push(format_args!("{note}"));
+                }
             }
         }
         out.push(format_args!("nothing was appended or written"));
@@ -455,6 +479,7 @@ fn record(ops: Vec<AmendOp>) -> TopologyEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::BudgetKind;
     use crate::plan::PlanAdapter;
     use crate::topology::fold::{AmendmentRefusal, FoldError};
 
@@ -465,6 +490,8 @@ mod tests {
     const HALTED: &str = "01AMENDHALTED0000000000001";
 
     const BUDGET: &str = "01AMENDBUDGET0000000000001";
+
+    const TASK_BUDGET: &str = "01AMENDTASKBUDGET000000001";
 
     const PARSER: &str = "## Shape the parser\n\
         <!-- upstroke: id=parser kind=design paths=src/parser out=grammar -->\n\
@@ -750,8 +777,7 @@ mod tests {
             run
         }
 
-        fn budget_stopped(repo: &Path, run_id: &str) -> Self {
-            use crate::events::BudgetKind;
+        fn budget_stopped(repo: &Path, run_id: &str, budget: BudgetKind) -> Self {
             use crate::topology::events::BudgetExceeded4;
 
             let mut run = Self::started(repo, run_id);
@@ -759,7 +785,7 @@ mod tests {
             run.push(TopologyEvent::now(TopologyEventBody::BudgetExceeded {
                 data: BudgetExceeded4 {
                     epoch,
-                    budget: BudgetKind::Run,
+                    budget,
                     limit_usd: 2.0,
                     spent_usd: 2.5,
                     key: None,
@@ -1128,7 +1154,7 @@ mod tests {
         let tree = crate::workspace_manager::fixture::scratch("amend-budget");
         let repo = tree.path();
         let _run = Schema4Run::started(repo, RUN);
-        let budget = Schema4Run::budget_stopped(repo, BUDGET);
+        let budget = Schema4Run::budget_stopped(repo, BUDGET, BudgetKind::Run);
         dry_run_of(repo, "edit.md", &[RETITLED_PARSER]);
         let file = repo.join("edit.md");
 
@@ -1142,6 +1168,51 @@ mod tests {
         assert_eq!(render, expected_for(BUDGET, &budget, &[line.as_str()]));
         let command = crate::engine::RunReport::budget_resume_command(BUDGET);
         assert!(render.contains(&command), "{command}: {render}");
+        assert!(!stopped.admitted());
+    }
+
+    #[test]
+    fn a_task_ceiling_stopped_run_is_given_the_resume_command_without_the_run_ceiling_flag() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-task-budget");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let budget = Schema4Run::budget_stopped(repo, TASK_BUDGET, BudgetKind::Task);
+        dry_run_of(repo, "edit.md", &[RETITLED_PARSER]);
+        let file = repo.join("edit.md");
+
+        let stopped = dry_run(repo, TASK_BUDGET, &file).expect("the budget-stopped run answers");
+        let render = stopped.render();
+        let line = "not checked: run 01AMENDTASKBUDGET000000001 is stopped (at its budget) and \
+                    takes no record until it is resumed. The resume that takes an edit file asks \
+                    the fold itself, after its recovery and before it dispatches anything: \
+                    upstroke resume 01AMENDTASKBUDGET000000001 --amend <file>"
+            .to_owned();
+        let note = crate::engine::RunReport::budget_stop_resume_note(Some(BudgetKind::Task))
+            .expect("a stop at a task ceiling is given the note");
+        assert_eq!(
+            note,
+            "note: a run ceiling given on an earlier command line \
+             and a config given to an earlier resume are not kept by this resume; \
+             to keep them, give them again on this command"
+        );
+        assert_eq!(
+            render,
+            expected_for(TASK_BUDGET, &budget, &[line.as_str(), note])
+        );
+        let command = crate::engine::RunReport::budget_stop_resume_command(
+            TASK_BUDGET,
+            Some(BudgetKind::Task),
+        );
+        assert!(render.contains(&command), "{command}: {render}");
+        let mut lines = render.lines();
+        let not_checked_line = lines
+            .find(|text| text.starts_with("not checked:"))
+            .expect("a line starts with `not checked:`");
+        let note_line = lines.next().expect("a line follows `not checked:`");
+        assert_eq!(note_line, note, "the note follows `not checked:`");
+        for advice in [not_checked_line, note_line] {
+            assert!(!advice.contains("--budget"), "{advice}");
+        }
         assert!(!stopped.admitted());
     }
 
@@ -1325,69 +1396,122 @@ mod tests {
     #[test]
     fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
         use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+
+        // `REACCEPTED_LEXER` with its marker comment moved to the end, and no line feed after
+        // it. The marker alone names the task and its last byte closes it, so the edit cut
+        // short at any byte leaves no section that names the lexer.
+        const LEXER_MARKED_LAST: &str = "## Build the lexer\n\
+            Turn the source text into tokens.\n\
+            \n\
+            Acceptance:\n\
+            - every token carries its span\n\
+            - an unknown byte becomes an error token\n\
+            <!-- upstroke: id=lexer paths=src/lexer,src/span -->";
 
         let tree = crate::workspace_manager::fixture::scratch("amend-fifo");
         let repo = tree.path();
         let run = Schema4Run::started(repo, RUN);
-        let fifo = repo.join("piped.md");
-        crate::workspace_manager::fixture::make_fifo(&fifo);
-
-        let piped = fifo.clone();
-        let mut writer = Some(std::thread::spawn(move || {
-            crate::workspace_manager::fixture::write_file(
-                &piped,
-                [RETITLED_PARSER, REACCEPTED_LEXER].concat().as_bytes(),
-            );
-        }));
-        let (sender, answers) = std::sync::mpsc::channel();
-        let repo = repo.to_path_buf();
-        // Never joined: a dry run blocked opening the fifo would hang the join.
-        std::thread::spawn(move || {
-            let answer = dry_run(&repo, RUN, &fifo)
-                .map(|dry| (dry.render(), dry.admitted()))
-                .map_err(|error| error.to_string());
-            // A send fails only after the test has failed and stopped waiting.
-            let _ = sender.send(answer);
-        });
-
-        // Catches a wedged end and never times a healthy exchange, which takes milliseconds.
-        let bound = std::time::Duration::from_secs(60);
-        let deadline = std::time::Instant::now() + bound;
-        let answer = loop {
-            match answers.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(answer) => break answer,
-                Err(RecvTimeoutError::Disconnected) => {
-                    panic!("the dry run's thread ended without an answer")
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            if let Some(finished) = writer.take_if(|handle| handle.is_finished()) {
-                assert!(
-                    finished.join().is_ok(),
-                    "the writer could not write the edit file into the fifo, so the dry run, \
-                     blocked opening it, cannot answer"
-                );
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the dry run did not answer within {bound:?}"
-            );
-        };
-        let (render, admitted) = answer.expect("the dry run answers");
-
+        // 2 MiB of line feeds, twice Linux's `pipe-max-size` (1 MiB by default), the largest pipe
+        // buffer an unprivileged reader can set: no single read of the fifo can hold the whole
+        // edit, so a reader that stops after one read never reaches the lexer's marker.
+        let padding = "\n".repeat(2 * 1024 * 1024);
+        let bytes = [RETITLED_PARSER, padding.as_str(), LEXER_MARKED_LAST]
+            .concat()
+            .into_bytes();
+        let padded = RETITLED_PARSER.len() + padding.len();
         let lines = [
             "would admit: 2 edit(s)",
             "  parser (task 0): title, body",
             "  lexer (task 1): body, acceptance, path hints",
         ];
-        assert_eq!(render, expected(&run, &lines));
-        assert!(admitted);
-        if let Some(writer) = writer {
-            assert!(
-                writer.join().is_ok(),
-                "the writer wrote the whole edit file into the fifo"
-            );
+        let whole = expected(&run, &lines);
+        let control = repo.join("control.md");
+        let fifo = repo.join("piped.md");
+        crate::workspace_manager::fixture::make_fifo(&fifo);
+
+        // One deadline bounds everything from here on: the three controls, the fifo's dry run
+        // and its writer. It catches a wedged end, and a healthy run ends long before it.
+        let bound = Duration::from_secs(60);
+        let deadline = Instant::now() + bound;
+        let piped = fifo.clone();
+        let piped_bytes = bytes.clone();
+        let (wrote, writes) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            crate::workspace_manager::fixture::write_file(&piped, &piped_bytes);
+            // Sent before the thread ends, and so before its thread-local destructors run.
+            let _ = wrote.send(());
+        });
+        let (answered, answers) = std::sync::mpsc::channel();
+        let repo = repo.to_path_buf();
+        let reading = std::thread::spawn(move || {
+            // The controls come first, through an ordinary file at one path, while the writer
+            // waits for the fifo to be opened: the whole bytes give the answer the fifo must give,
+            // and the bytes cut short give another.
+            let render_of = |content: &[u8]| {
+                crate::workspace_manager::fixture::write_file(&control, content);
+                dry_run(&repo, RUN, &control)
+                    .expect("the dry run answers an ordinary file")
+                    .render()
+            };
+            let controls = [
+                render_of(&bytes),
+                render_of(&bytes[..bytes.len() - 1]),
+                render_of(&bytes[..padded]),
+            ];
+            let answer = dry_run(&repo, RUN, &fifo)
+                .map(|dry| (dry.render(), dry.admitted()))
+                .map_err(|error| error.to_string());
+            // A send fails only after the test has failed and stopped waiting.
+            let _ = answered.send((controls, answer));
+        });
+
+        // Both waits take turns in short slices under the one deadline, so a thread that ends
+        // without its message fails the test at once, with no wait for the other.
+        let slice = Duration::from_millis(10);
+        let mut reply = None;
+        let mut written = false;
+        loop {
+            if !written {
+                match writes.recv_timeout(slice) {
+                    Ok(()) => written = true,
+                    Err(RecvTimeoutError::Disconnected) => panic!(
+                        "the writer failed: its thread ended without its message, so \
+                         `write_file` did not write the whole edit file into the fifo"
+                    ),
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            if reply.is_none() {
+                match answers.recv_timeout(slice) {
+                    Ok(received) => reply = Some(received),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        panic!("the dry run's thread ended without an answer")
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                }
+            }
+            let missing = match (reply.is_some(), written) {
+                (true, true) => break,
+                (true, false) => "the writer did not finish writing the edit file into the fifo",
+                (false, true) => "the dry run did not answer",
+                (false, false) => "the dry run did not answer, and the writer did not finish",
+            };
+            assert!(Instant::now() < deadline, "{missing} within {bound:?}");
         }
+        let Some(([full, short, parser_only], answer)) = reply else {
+            unreachable!("the wait ends only once the dry run has answered")
+        };
+        assert_eq!(full, whole, "the whole bytes");
+        assert_ne!(short, whole, "the bytes without their last byte");
+        assert_ne!(parser_only, whole, "the bytes cut where the padding ends");
+        let (render, admitted) = answer.expect("the dry run answers");
+        assert_eq!(render, whole, "the fifo's render");
+        assert!(admitted);
+        // Neither thread is joined: a join also waits for a thread's thread-local destructors,
+        // and no deadline bounds that wait. Dropping a handle detaches its thread.
+        drop(writing);
+        drop(reading);
     }
 
     #[test]

@@ -53,13 +53,26 @@ the fold's help, which is not built. So the command says the run is not checked 
 resume that takes an edit file, which asks the fold itself after its recovery and before it
 dispatches anything: the command that resumes the run, with `--amend <file>` after it. `<file>` is
 printed as written and no path is put into the command: a path is not shell text, and an edit read
-from a pipe cannot be read again. `resume_hint` words the command from the run's id and its
-outcome, and is handed nothing else. For a
-run stopped at its budget, that is the command the run-end report gives,
-`upstroke resume <id> --budget <usd>`, written by the report's own
-`RunReport::budget_resume_command`, so the two cannot drift; a parked run is given
-`upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
-about it, and its `RunIsOver` refusal is the true answer.
+from a pipe cannot be read again. `resume_hint` words the command from the run's id, its
+outcome and the stop's recorded kind (`Observed::budget_stop`), and is handed nothing else. For a
+run stopped at its budget, that is the command the run-end report gives for the same stop,
+written by the report's own `RunReport::budget_stop_resume_command`, so the two cannot drift:
+`upstroke resume <id> --budget <usd>` for a stop at the run ceiling, and `upstroke resume <id>`,
+with no `--budget`, for a stop at a task ceiling or one whose kind is not recorded. A stop whose
+kind is not recorded is only that function's fallback for `None`, and the dry run never reaches
+it: it reads schema-4 runs only, whose fold ends a run at its budget only while a stop record of
+the current epoch stands. The fold admits `run_finished` only at the outcome it derives
+(`check_run_finished`), it derives `BudgetExceeded` only while that record stands
+(`budget_stop_is_current`), and a resume clears the stop and the finish together, so a run whose
+recorded outcome is `BudgetExceeded` always has a stop, and the stop records its kind. For a stop
+at a task ceiling, the note line follows the command, from the report's own
+`RunReport::budget_stop_resume_note`, as the run-end report prints it under the same command: a
+run ceiling given on an earlier command line and a config given to an earlier resume are not kept
+by this resume, and giving them again on the command keeps them. The dry run always prints it for
+a task-ceiling stop, since it reads schema-4 runs only, the only runs the run-end report prints it
+for. A parked run is given
+`upstroke resume <id>`, and no note. A run that finished complete or halted is terminal. The fold
+is asked about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
 `observe` and `std::fs::read`, and through nothing else. It appends no record and
@@ -127,8 +140,12 @@ warning when the run is live. Then the answer:
 - **File problems:** each problem.
 - **Stopped:** why the run was not checked, and the resume that takes an edit file, which asks the
   fold itself after its recovery and before it dispatches anything: the command that resumes the
-  run, for a budget stop the run-end report's, from `RunReport::budget_resume_command`, with
-  `--amend <file>` after it, printed as written.
+  run, for a budget stop the run-end report's for the same stop, from
+  `RunReport::budget_stop_resume_command` (`--budget <usd>` for the run ceiling, none for a task
+  ceiling), with `--amend <file>` after it, printed as written. For a task-ceiling stop the note
+  line always follows it, on a line of its own and not indented, from the report's own
+  `RunReport::budget_stop_resume_note`: the note the run-end report prints under the same command.
+  A run-ceiling stop and a parked run get no note.
 
 Last, always, `nothing was appended or written`.
 
