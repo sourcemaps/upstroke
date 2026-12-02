@@ -59,6 +59,7 @@ enum Answer {
     Stopped {
         reason: &'static str,
         resume: String,
+        note: Option<&'static str>,
     },
 }
 
@@ -100,14 +101,20 @@ pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, Upstr
                 .outcome()
                 .and_then(|outcome| stopped_reason(outcome).map(|reason| (reason, outcome)));
             let answer = match stopped {
-                Some((reason, outcome)) => Answer::Stopped {
-                    reason,
-                    resume: resume_hint(
-                        &id,
-                        outcome,
-                        observed.budget_stop().map(|stop| stop.budget),
-                    ),
-                },
+                Some((reason, outcome)) => {
+                    let stopped_at = observed.budget_stop().map(|stop| stop.budget);
+                    let note = match outcome {
+                        RunOutcome::BudgetExceeded => {
+                            crate::engine::RunReport::budget_stop_resume_note(stopped_at)
+                        }
+                        RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => None,
+                    };
+                    Answer::Stopped {
+                        reason,
+                        resume: resume_hint(&id, outcome, stopped_at),
+                        note,
+                    }
+                }
                 None => match observed.would_admit(&record(ops)) {
                     Ok(()) => Answer::Admit,
                     Err(error) => Answer::Refuse {
@@ -193,13 +200,20 @@ impl DryRun {
                     out.push(format_args!("  {problem}"));
                 }
             }
-            Answer::Stopped { reason, resume } => {
+            Answer::Stopped {
+                reason,
+                resume,
+                note,
+            } => {
                 let run = &self.run;
                 out.push(format_args!(
                     "not checked: run {run} is stopped ({reason}) and takes no record until it \
                      is resumed. The resume that takes an edit file asks the fold itself, after \
                      its recovery and before it dispatches anything: {resume}"
                 ));
+                if let Some(note) = note {
+                    out.push(format_args!("{note}"));
+                }
             }
         }
         out.push(format_args!("nothing was appended or written"));
@@ -1173,7 +1187,17 @@ mod tests {
                     the fold itself, after its recovery and before it dispatches anything: \
                     upstroke resume 01AMENDTASKBUDGET000000001 --amend <file>"
             .to_owned();
-        assert_eq!(render, expected_for(TASK_BUDGET, &budget, &[line.as_str()]));
+        let note = crate::engine::RunReport::budget_stop_resume_note(Some(BudgetKind::Task))
+            .expect("a stop at a task ceiling is given the note");
+        assert_eq!(
+            note,
+            "note: a run ceiling given on an earlier command line is not kept by this resume; to \
+             keep it, set [budgets] run_usd to that ceiling before resuming"
+        );
+        assert_eq!(
+            render,
+            expected_for(TASK_BUDGET, &budget, &[line.as_str(), note])
+        );
         let command = crate::engine::RunReport::budget_stop_resume_command(
             TASK_BUDGET,
             Some(BudgetKind::Task),
