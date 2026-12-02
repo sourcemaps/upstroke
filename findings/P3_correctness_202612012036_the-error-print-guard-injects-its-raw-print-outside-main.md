@@ -18,8 +18,9 @@ guard: the test-only change that bounds the injection's anchor to main's body
 1. An edit before `main` adds an `Err(error) =>` arm (a `?` in `containment::establish` written as
    a `match`).
 2. The test's injection replaces that first arm, not the one in `main`.
-3. The guard reports that a raw print in `main` went unseen, and the suite fails, 16 of 17, with
-   `main` unchanged; master's suite passes under the same edit.
+3. The guard reports that a raw print in `main` went unseen, and the suite fails, 16 passed and 1
+   failed, with `main` unchanged; master's suite, which has no such guard, passes under the same
+   edit, 13 passed.
 
 Reproduced by #460's lane (cases B-head and B-master). A false failure only: no output of the
 binary changes. Raised by #460's second review pair at `f8d76369`,
