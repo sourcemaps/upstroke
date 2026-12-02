@@ -311,4 +311,12 @@ mod tests {
         let kept = reask(&[problem(exact.clone())]);
         assert_eq!(kept.lines().nth(1), Some(format!("- {exact}").as_str()));
     }
+
+    #[test]
+    fn the_example_the_prompt_shows_is_a_plan_the_judge_accepts() {
+        let reply = prompt("a brief");
+        let accepted = crate::planner::reply::judge(&reply).expect("the example is accepted");
+        assert_eq!(accepted.tasks.len(), 2, "{:?}", accepted.tasks);
+        assert_eq!(accepted.assumptions, 1);
+    }
 }

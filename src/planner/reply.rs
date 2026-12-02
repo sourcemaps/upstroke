@@ -1154,4 +1154,105 @@ mod tests {
         let through = framed_tasks(&[maker, task("c", "a"), task("b", "c needs=x")]);
         assert!(judge(&through).is_ok(), "{:?}", judge(&through).err());
     }
+
+    #[test]
+    fn every_rule_has_one_reply_that_breaks_it_alone() {
+        let first = "Do the first thing.";
+        let forty_one: Vec<String> = (0..41).map(|n| task(&format!("t{n}"), "")).collect();
+        let criteria = "Acceptance:\n- the first thing is done\n\n";
+        for rule in Rule::ALL {
+            let reply = match rule {
+                Rule::Markers => format!("Prose.\n{OPEN}\n{}Prose.\n", good_plan()),
+                Rule::Size => framed(&format!("{}{}\n", good_plan(), "b".repeat(1_001))),
+                Rule::Characters => framed_with(first, "Do the \u{7}first thing."),
+                Rule::Sections => framed_with(first, "Do it.\n---"),
+                Rule::Preamble => framed(&format!("Some prose.\n{}", good_plan())),
+                Rule::Assumptions => framed_with("Assumptions: none\n\n", ""),
+                Rule::Count => framed_tasks(&forty_one),
+                Rule::Written => framed_with("kind=implement", "kind=wibble"),
+                Rule::Reads => framed_with("depends= -->", "depends= wibble=1 -->"),
+                Rule::Acceptance => framed_with(criteria, ""),
+                Rule::Graph => framed_tasks(&[task("a", " out=x"), task("b", " needs=x")]),
+            };
+            let found = judge(&reply).err().unwrap_or_default();
+            assert!(!found.is_empty(), "{rule:?}: the reply is accepted");
+            let alone = found.iter().all(|problem| problem.rule == rule);
+            assert!(alone, "{rule:?}: {found:?}");
+        }
+    }
+
+    #[test]
+    fn every_problem_is_one_line_of_visible_text_whatever_the_reply_held() {
+        let first = "Do the first thing.";
+        let body = |c: char| framed_with(first, &format!("Do the {c}first thing."));
+        let tabbed = good_plan().replace("## The first task", "## The\tfirst task");
+        let untitled = framed(&tabbed.replace("id=first ", ""));
+        let reference = framed_with("## The first task", "## A&#10;B");
+        let warned = framed_with("depends= -->", "depends= wibble=1 -->");
+        let cases = [
+            (untitled, "\"The<U+0009>first task\""),
+            (body('\u{1b}'), "U+001B"),
+            (body('\u{2028}'), "U+2028"),
+            (body('\u{202e}'), "U+202E"),
+            (reference, "\"&#10;\""),
+            (warned, "`wibble`"),
+        ];
+        let hidden = |c: char| c == '\n' || c == '\t' || refused_character(c);
+        for (reply, named) in cases {
+            let found = judge(&reply).err().unwrap_or_default();
+            assert!(!found.is_empty(), "{named}: the reply is accepted");
+            for problem in &found {
+                let text = &problem.text;
+                assert!(!text.chars().any(hidden), "{text:?}");
+                assert!(text.contains(named), "{text:?} does not name {named}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_accepted_plan_passes_validates_plan_and_graph_steps_with_no_warning() {
+        use crate::config::EngineLimits;
+        use crate::validate::{ValidateOptions, analyze};
+        use crate::workspace_manager::fixture::{scratch, write_file};
+
+        let assumed = good_plan().replace("Assumptions: none", "Assumptions:\n- a\n- b");
+        let untitled = good_plan().replace("# Two small tasks\n\n", "");
+        let two = [
+            task("first", ""),
+            task("second", ""),
+            task("third", "first,second"),
+        ];
+        let wired = [task("a", " out=x"), task("b", "a needs=x")];
+        let paths = "depends= paths=src/a.rs,src/b.rs -->";
+        let steps = "Do these steps:\n\n1. Do one thing.\n2. Do another.";
+        let plans = [
+            good_plan(),
+            assumed,
+            untitled,
+            format!("Assumptions: none\n\n{}", two.concat()),
+            format!("Assumptions: none\n\n{}", wired.concat()),
+            good_plan().replace("depends= -->", paths),
+            good_plan().replace("Do the first thing.", steps),
+        ];
+        let files = scratch("planner-accepted");
+        let root = scratch("planner-config");
+        let pools = files.path().join("pools.toml");
+        write_file(&pools, b"# no pools\n");
+        for (n, plan) in plans.iter().enumerate() {
+            let found = judge(&framed(plan));
+            let accepted = found.unwrap_or_else(|problems| panic!("{plan}: {problems:?}"));
+            let plan_path = files.path().join(format!("plan-{n}.md"));
+            write_file(&plan_path, accepted.text.as_bytes());
+            let options = ValidateOptions {
+                plan_path,
+                config_path: None,
+                config_root: root.path().to_path_buf(),
+                pools_path: Some(pools.clone()),
+                engine_limits: EngineLimits::Topology,
+            };
+            let analysis = analyze(&options).unwrap_or_else(|error| panic!("{plan}: {error}"));
+            let warnings = analysis.warnings;
+            assert!(warnings.is_empty(), "{plan}: {warnings:?}");
+        }
+    }
 }
