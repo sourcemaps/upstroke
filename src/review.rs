@@ -3555,4 +3555,51 @@ mod tests {
             "after the write, the same clock reads past the budget"
         );
     }
+
+    #[test]
+    fn completed_within_budget_refuses_a_timeout_before_a_failed_status_and_a_failed_status_before_the_output_limit()
+     {
+        let tree = review_tree("review-refusal-order");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::CompletedWithinBudget;
+        let refusal = "review pass did not return within its 60s wall-clock budget";
+
+        let marked = Reply {
+            timed_out: true,
+            output_limited: true,
+            ..reply(OutcomeStatus::AgentError, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(marked)]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a marked capture with a failed status is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::Timeout,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, refusal, "the budget's refusal, not the status's"),
+            other => panic!("a timeout is refused before a failed status: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 0, "the judge was not asked about the timeout");
+
+        let limited = Reply {
+            output_limited: true,
+            ..reply(OutcomeStatus::AgentError, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a limited capture with a failed status is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, "yes", "the outcome's own detail, not the limit's"),
+            other => panic!("a failed status is refused before the limit: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 0, "the judge was not asked about the failure");
+    }
 }
