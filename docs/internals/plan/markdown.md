@@ -166,8 +166,62 @@ A lone carriage return ends a line here as it does for the reader, since
 `parser_source` has turned it into a line feed; a CRLF counts once.
 
 It is one forward pass. The parser yields the markers in ascending
-offset order, so each marker's line is counted on from the previous
-marker's, never again from the start of the text, and the work stays
-linear in the text's length however many boxes it holds, as every scan
-the planner's judge makes of a reply must be. The judge refuses a plan
-with any line this returns.
+offset order, and `LineCounter`, the line counter below, walks the
+text's bytes on from the previous marker's offset to each marker's,
+never again from the start of the text and with no slice of it. So the
+work stays linear in the text's length however many boxes it holds, as
+every scan the planner's judge makes of a reply must be. The judge
+refuses a plan with any line this returns.
+
+## `pub fn text_item_lines(raw: &str) -> Vec<usize> {`
+
+The line, counted from 1, of every list item the plan reader's parser
+finds that holds text, in ascending order and each line once. An item
+holds text when an `Event::Text` or `Event::Code` with a character that
+is not white space lies inside it, at any depth, so an item whose only
+text is in an item nested in it holds text too. An item's line is the
+line where the parser starts it, at its `Event::Start(Tag::Item)`.
+
+Like `checklist_lines`, it is one forward pass of that parser over
+`parser_source`'s text with the reader's options, `md_options`, and its
+lines are those of the line counter below. It keeps a stack of the open
+items' lines and how many of them, from the outermost, are listed
+already. Text with a character that is not white space lists each open
+item not yet listed, outermost first, and an item's end takes it off the
+stack. Items are listed in the order the parser starts them, so their
+lines ascend; a line equal to the last one listed is skipped, which
+gives `- - nested`, two items that start on one line, its line once.
+
+The planner's judge counts an assumption only for such an item. The
+judge's step 6 gives this function the whole plan, whose first lines are
+the preamble, so the line numbers agree, and in the run of lines that
+start with a hyphen and a space directly under the `Assumptions:` line
+it counts a line only when this function lists it. Any other line above
+the first task that starts so gets the problem that it is neither a
+title line nor part of the assumptions. So a rule such as `- - -`, or an
+item that holds only a link definition, such as `- [topic]: /notes`, or
+only a comment, such as `- <!-- note -->`, is no assumption, though a
+test of the line would count it: the parser finds no item with text
+there, and the judge goes by the parser's reading.
+
+## `struct LineCounter<'a> {`
+
+The private line counter of `checklist_lines` and `text_item_lines`.
+Each of them makes one over the text it parses, `parser_source`'s, and
+asks it for the line at each box's offset, in the first, or at each
+item's start, in the second. The counter holds the text's bytes as an
+iterator, the offset it has reached and the line there; it starts at
+offset 0 on line 1. Asked for an offset ahead of the one reached, it
+walks the bytes between the two, adds the line feeds among them to its
+line, and takes that offset as reached. Asked for an offset at or behind
+the one reached, it walks nothing and counts no line. Either way it
+gives the line it has reached.
+
+So it walks the text's bytes forward once, however many offsets it is
+asked for; the parser gives both functions their offsets in document
+order, so each line is counted on from the last offset asked for, never
+again from the start of the text. Neither function slices the text: an
+offset is never used as an index into it, only to tell the counter how
+far to walk. The counter counts line feeds alone, so a lone carriage
+return, which `parser_source` has turned into a line feed, ends a line,
+and a CRLF counts once.

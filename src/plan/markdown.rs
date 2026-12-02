@@ -136,8 +136,6 @@ pub fn parse_edit_file(raw: &str) -> EditFile {
     }
 }
 
-/// The text above the first section's heading, as the reader finds that heading. The whole text
-/// when the reader finds no section.
 pub fn preamble(raw: &str) -> &str {
     let sections = split_sections(raw, &mut Vec::new());
     match sections.first() {
@@ -148,7 +146,6 @@ pub fn preamble(raw: &str) -> &str {
     }
 }
 
-/// The line, counted from 1, of every checklist box the reader's parser finds in the text.
 pub fn checklist_lines(raw: &str) -> Vec<usize> {
     let source = parser_source(raw);
     let mut counter = LineCounter::new(&source);
