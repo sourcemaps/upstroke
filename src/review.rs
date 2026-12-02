@@ -473,6 +473,8 @@ fn unavailable_after_error<T>(
     cost_usd: Option<f64>,
     invocations: u32,
     transcript: PathBuf,
+    started: u32,
+    cost_reports: u32,
 ) -> AskOutcome<T> {
     AskOutcome {
         result: Asked::Unavailable {
@@ -484,6 +486,8 @@ fn unavailable_after_error<T>(
         invocations,
         transcript,
         never_started: false,
+        started,
+        cost_reports,
     }
 }
 
@@ -498,6 +502,7 @@ struct Ask<'a> {
     clock: Instant,
     noun: &'a str,
     pass: &'a str,
+    accept: Acceptance,
 }
 
 enum Judged<T> {
@@ -516,6 +521,7 @@ enum Asked<T> {
     Unanswered,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 struct AskOutcome<T> {
     result: Asked<T>,
@@ -523,6 +529,24 @@ struct AskOutcome<T> {
     invocations: u32,
     transcript: PathBuf,
     never_started: bool,
+    started: u32,
+    cost_reports: u32,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+enum Acceptance {
+    AsReturned,
+    CompletedWithinBudget,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+struct AskError {
+    error: UpstrokeError,
+    cost_usd: Option<f64>,
+    cost_reports: u32,
+    started: u32,
 }
 
 fn ask_twice<T>(
@@ -531,7 +555,7 @@ fn ask_twice<T>(
     invocations: &ReviewInvocations,
     first: &str,
     judge: &mut dyn FnMut(&str) -> Judged<T>,
-) -> Result<AskOutcome<T>, UpstrokeError> {
+) -> Result<AskOutcome<T>, AskError> {
     let mut last_path = ask.transcripts[0].to_path_buf();
     let settings_path = match ask.adapter.materialize_permissions(
         ask.profile,
@@ -547,11 +571,15 @@ fn ask_twice<T>(
                 None,
                 0,
                 last_path,
+                0,
+                0,
             ));
         }
     };
 
     let mut cost = None;
+    let mut ran = 0;
+    let mut cost_reports = 0;
     let mut session = None;
     let mut reask = String::new();
     for invocation in 1..=2u32 {
@@ -578,6 +606,8 @@ fn ask_twice<T>(
                     cost,
                     invocation - 1,
                     last_path,
+                    ran,
+                    cost_reports,
                 ));
             }
         };
@@ -597,6 +627,8 @@ fn ask_twice<T>(
                 invocations: invocation - 1,
                 transcript: last_path,
                 never_started: false,
+                started: ran,
+                cost_reports,
             });
         }
         let request = crate::runner::review_request(
@@ -613,23 +645,41 @@ fn ask_twice<T>(
             },
         );
         let output = match runner.run_blocking(&request) {
-            Ok(output) => output,
+            Ok(output) => {
+                ran += 1;
+                output
+            }
             Err(error) if error.is_cancelled() || error.fate.is_unresolved() => {
-                return Err(error.into());
+                if !matches!(error.fate, crate::error::ProcessFate::NeverStarted) {
+                    ran += 1;
+                }
+                return Err(AskError {
+                    error: error.into(),
+                    cost_usd: cost,
+                    cost_reports,
+                    started: ran,
+                });
             }
             Err(error) => {
                 let never_started = matches!(error.fate, crate::error::ProcessFate::NeverStarted);
+                if !never_started {
+                    ran += 1;
+                }
                 let mut outcome = unavailable_after_error(
                     &format!("{} process failed", ask.noun),
                     error.into(),
                     cost,
                     invocation - 1,
                     last_path,
+                    ran,
+                    cost_reports,
                 );
                 outcome.never_started = never_started;
                 return Ok(outcome);
             }
         };
+        let returned =
+            matches!(ask.accept, Acceptance::CompletedWithinBudget).then(|| ask.clock.elapsed());
 
         last_path = if invocation == 1 {
             ask.transcripts[0].to_path_buf()
@@ -639,6 +689,9 @@ fn ask_twice<T>(
         if let Err(error) = util::write_text(&last_path, &output.stdout) {
             if let Ok(outcome) = ask.adapter.parse(&output) {
                 cost = add_cost(cost, outcome.cost_usd);
+                if outcome.cost_usd.is_some() {
+                    cost_reports += 1;
+                }
             }
             return Ok(unavailable_after_error(
                 &format!("{} transcript write failed", ask.noun),
@@ -646,6 +699,8 @@ fn ask_twice<T>(
                 cost,
                 invocation,
                 last_path,
+                ran,
+                cost_reports,
             ));
         }
 
@@ -658,26 +713,18 @@ fn ask_twice<T>(
                     cost,
                     invocation,
                     last_path,
+                    ran,
+                    cost_reports,
                 ));
             }
         };
         cost = add_cost(cost, outcome.cost_usd);
+        if outcome.cost_usd.is_some() {
+            cost_reports += 1;
+        }
         session = outcome.session_id.clone().or(session);
 
-        let answer = outcome.detail.clone().unwrap_or_default();
-        match judge(&answer) {
-            Judged::Accepted(value) => {
-                return Ok(AskOutcome {
-                    result: Asked::Accepted(value),
-                    cost_usd: cost,
-                    invocations: invocation,
-                    transcript: last_path,
-                    never_started: false,
-                });
-            }
-            Judged::Reask(text) => reask = text,
-        }
-        if outcome.status != OutcomeStatus::Completed {
+        let unavailable = |outcome: crate::ir::Outcome| {
             let limit_message = (outcome.status == OutcomeStatus::RateLimited)
                 .then(|| {
                     let texts = [Some(&output.stderr), outcome.detail.as_ref()];
@@ -689,20 +736,93 @@ fn ask_twice<T>(
                         .cloned()
                 })
                 .flatten();
-            return Ok(AskOutcome {
-                result: Asked::Unavailable {
-                    status: outcome.status,
-                    detail: outcome
-                        .detail
-                        .filter(|d| !d.trim().is_empty())
-                        .unwrap_or_else(|| "no diagnostic output".to_owned()),
-                    limit_message,
-                },
-                cost_usd: cost,
-                invocations: invocation,
-                transcript: last_path,
-                never_started: false,
-            });
+            Asked::Unavailable {
+                status: outcome.status,
+                detail: outcome
+                    .detail
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| "no diagnostic output".to_owned()),
+                limit_message,
+            }
+        };
+        let answer = outcome.detail.clone().unwrap_or_default();
+        match ask.accept {
+            Acceptance::AsReturned => {
+                match judge(&answer) {
+                    Judged::Accepted(value) => {
+                        return Ok(AskOutcome {
+                            result: Asked::Accepted(value),
+                            cost_usd: cost,
+                            invocations: invocation,
+                            transcript: last_path,
+                            never_started: false,
+                            started: ran,
+                            cost_reports,
+                        });
+                    }
+                    Judged::Reask(text) => reask = text,
+                }
+                if outcome.status != OutcomeStatus::Completed {
+                    return Ok(AskOutcome {
+                        result: unavailable(outcome),
+                        cost_usd: cost,
+                        invocations: invocation,
+                        transcript: last_path,
+                        never_started: false,
+                        started: ran,
+                        cost_reports,
+                    });
+                }
+            }
+            Acceptance::CompletedWithinBudget => {
+                let late = returned.is_some_and(|elapsed| elapsed > ask.timeout);
+                let refused = if output.timed_out || late {
+                    Some(Asked::Unavailable {
+                        status: OutcomeStatus::Timeout,
+                        detail: format!(
+                            "{} did not return within its {}s wall-clock budget",
+                            ask.pass,
+                            ask.timeout.as_secs()
+                        ),
+                        limit_message: None,
+                    })
+                } else if outcome.status != OutcomeStatus::Completed {
+                    Some(unavailable(outcome))
+                } else if output.output_limited {
+                    Some(Asked::Unavailable {
+                        status: OutcomeStatus::AgentError,
+                        detail: format!("{} exceeded the stdout/stderr output limit", ask.pass),
+                        limit_message: None,
+                    })
+                } else {
+                    None
+                };
+                if let Some(result) = refused {
+                    return Ok(AskOutcome {
+                        result,
+                        cost_usd: cost,
+                        invocations: invocation,
+                        transcript: last_path,
+                        never_started: false,
+                        started: ran,
+                        cost_reports,
+                    });
+                }
+                match judge(&answer) {
+                    Judged::Accepted(value) => {
+                        return Ok(AskOutcome {
+                            result: Asked::Accepted(value),
+                            cost_usd: cost,
+                            invocations: invocation,
+                            transcript: last_path,
+                            never_started: false,
+                            started: ran,
+                            cost_reports,
+                        });
+                    }
+                    Judged::Reask(text) => reask = text,
+                }
+            }
         }
     }
 
@@ -712,6 +832,8 @@ fn ask_twice<T>(
         invocations: 2,
         transcript: last_path,
         never_started: false,
+        started: ran,
+        cost_reports,
     })
 }
 
@@ -741,12 +863,14 @@ pub fn run_review(
         clock: started,
         noun: "review",
         pass: "review pass",
+        accept: Acceptance::AsReturned,
     };
     let mut judge = |answer: &str| match parse_verdict(answer) {
         Some(verdict) => Judged::Accepted(verdict),
         None => Judged::Reask(REASK_PROMPT.to_owned()),
     };
-    let asked = ask_twice(&ask, runner, invocations, &full_prompt, &mut judge)?;
+    let asked =
+        ask_twice(&ask, runner, invocations, &full_prompt, &mut judge).map_err(|e| e.error)?;
     let result = match asked.result {
         Asked::Accepted(verdict) => ReviewResult::Judged(verdict),
         Asked::Unavailable {
@@ -2664,5 +2788,348 @@ mod tests {
             [0_usize, 1, 2].into_iter().collect(),
             "the grid does not reach all three arities, so the invariance is untested at one of them"
         );
+    }
+
+    struct Reply {
+        status: OutcomeStatus,
+        detail: &'static str,
+        cost_usd: Option<f64>,
+        session: Option<&'static str>,
+        after: Duration,
+        timed_out: bool,
+        output_limited: bool,
+        parse_after: Duration,
+    }
+
+    fn reply(status: OutcomeStatus, detail: &'static str) -> Reply {
+        Reply {
+            status,
+            detail,
+            cost_usd: None,
+            session: None,
+            after: Duration::ZERO,
+            timed_out: false,
+            output_limited: false,
+            parse_after: Duration::ZERO,
+        }
+    }
+
+    enum Call {
+        Reply(Reply),
+        Fails(crate::error::ProcessFate),
+    }
+
+    struct Scripted {
+        calls: Vec<Call>,
+        built: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        ran: std::sync::Mutex<Vec<String>>,
+        timeouts: std::sync::Mutex<Vec<Duration>>,
+    }
+
+    fn scripted(calls: Vec<Call>) -> Scripted {
+        Scripted {
+            calls,
+            built: std::sync::Mutex::new(Vec::new()),
+            ran: std::sync::Mutex::new(Vec::new()),
+            timeouts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    impl AgentAdapter for Scripted {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn probe(&self, _runner: &dyn Runner) -> Result<crate::agent::Caps, UpstrokeError> {
+            panic!("a scripted reviewer is not probed")
+        }
+
+        fn build(&self, run: &TaskRun) -> Result<crate::runner::CommandSpec, UpstrokeError> {
+            self.built
+                .lock()
+                .expect("the built commands")
+                .push((run.prompt.clone(), run.resume_session.clone()));
+            Ok(crate::runner::CommandSpec::new("scripted-reviewer"))
+        }
+
+        fn parse(
+            &self,
+            out: &crate::agent::ProcessOutput,
+        ) -> Result<crate::ir::Outcome, UpstrokeError> {
+            let index: usize = out.stdout.parse().expect("a call index");
+            let Some(Call::Reply(reply)) = self.calls.get(index) else {
+                panic!("call {index} has no scripted reply")
+            };
+            std::thread::sleep(reply.parse_after);
+            Ok(crate::ir::Outcome {
+                status: reply.status,
+                diff: String::new(),
+                detail: Some(reply.detail.to_owned()),
+                session_id: reply.session.map(str::to_owned),
+                usage: None,
+                cost_usd: reply.cost_usd,
+                transcript_path: PathBuf::new(),
+                duration: out.duration,
+            })
+        }
+    }
+
+    impl crate::runner::contract::tests::InlineRunner for Scripted {
+        fn run_inline(
+            &self,
+            request: &RunnerRequest,
+        ) -> Result<crate::agent::ProcessOutput, crate::runner::RunnerError> {
+            let mut ran = self.ran.lock().expect("the calls run");
+            let index = ran.len();
+            ran.push(request.invocation.render());
+            drop(ran);
+            self.timeouts
+                .lock()
+                .expect("the timeouts asked")
+                .push(request.timeout);
+            match self.calls.get(index) {
+                Some(Call::Reply(reply)) => {
+                    std::thread::sleep(reply.after);
+                    Ok(crate::agent::ProcessOutput {
+                        code: Some(0),
+                        stdout: index.to_string(),
+                        stderr: String::new(),
+                        duration: reply.after,
+                        timed_out: reply.timed_out,
+                        output_limited: reply.output_limited,
+                    })
+                }
+                Some(Call::Fails(fate)) => Err(crate::runner::RunnerError::new(
+                    &request.invocation,
+                    *fate,
+                    UpstrokeError::Agent {
+                        message: "scripted runner failure".to_owned(),
+                    },
+                )),
+                None => panic!("no call {index} was scripted"),
+            }
+        }
+    }
+
+    fn ask_scripted(
+        helper: &Scripted,
+        root: &Path,
+        timeout: Duration,
+        accept: Acceptance,
+    ) -> (Result<AskOutcome<()>, AskError>, u32) {
+        let profile = profile_for("scripted", "test-model", "review", Effort::High);
+        let transcript = root.join("scripted-review.json");
+        let reask_transcript = root.join("scripted-review-reask.json");
+        let ask = Ask {
+            adapter: helper,
+            profile: &profile,
+            workspace: root,
+            settings_dir: root,
+            settings_stem: "scripted-review",
+            transcripts: [&transcript, &reask_transcript],
+            timeout,
+            clock: Instant::now(),
+            noun: "review",
+            pass: "review pass",
+            accept,
+        };
+        let mut judged = 0;
+        let mut judge = |answer: &str| {
+            judged += 1;
+            if answer == "yes" {
+                Judged::Accepted(())
+            } else {
+                Judged::Reask("answer yes".to_owned())
+            }
+        };
+        let asked = ask_twice(&ask, helper, &review_ids(), "first prompt", &mut judge);
+        (asked, judged)
+    }
+
+    #[test]
+    fn as_returned_takes_an_accepted_answer_from_a_failed_status_as_master_did() {
+        let tree = review_tree("review-as-returned");
+        let root = tree.path().to_path_buf();
+        let limited = Reply {
+            cost_usd: Some(0.25),
+            ..reply(OutcomeStatus::RateLimited, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let budget = Duration::from_secs(60);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+        let outcome = asked.expect("an accepted answer is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the judge's acceptance stands: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(judged, 1, "the judge read the answer once");
+
+        let task = task();
+        let fenced = "```json\n{\"pass\": true, \"reasons\": [], \"required_changes\": []}\n```";
+        let passing = Call::Reply(reply(OutcomeStatus::RateLimited, fenced));
+        let helper = scripted(vec![passing]);
+        let cx = ReviewCx {
+            adapter: &helper,
+            profile: profile_for("scripted", "test-model", "review", Effort::High),
+            lens: Lens::Acceptance,
+            task: ReviewSubject::of(&task),
+            diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+            artifacts: &[],
+            decisions: &[],
+            workspace: &root,
+            settings_dir: &root,
+            reviews_dir: &root,
+            stem: "as-returned".to_owned(),
+            timeout: budget,
+        };
+        let outcome = run_review(&cx, &helper, &review_ids()).expect("a judged review");
+        match outcome.result {
+            ReviewResult::Judged(verdict) => assert!(verdict.pass, "{verdict:?}"),
+            other => panic!("the verdict stands despite the status: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+    }
+
+    #[test]
+    fn completed_within_budget_does_not_ask_its_judge_about_a_reply_that_did_not_complete() {
+        let tree = review_tree("review-not-completed");
+        let root = tree.path().to_path_buf();
+        let limited = Reply {
+            cost_usd: Some(0.25),
+            ..reply(OutcomeStatus::RateLimited, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::CompletedWithinBudget;
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a reply that did not complete is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::RateLimited,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, "yes"),
+            other => panic!("the reply's own status stands: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(outcome.started, 1);
+        assert_eq!(outcome.cost_reports, 1);
+        assert_eq!(judged, 0, "the judge was not asked");
+    }
+
+    #[test]
+    fn completed_within_budget_refuses_a_reply_that_returned_after_the_budget_and_as_returned_takes_it()
+     {
+        let tree = review_tree("review-late-reply");
+        let root = tree.path().to_path_buf();
+        let late = || Reply {
+            after: Duration::from_millis(200),
+            ..reply(OutcomeStatus::Completed, "yes")
+        };
+        let budget = Duration::from_millis(50);
+        let refusal = "review pass did not return within its 0s wall-clock budget";
+
+        let helper = scripted(vec![Call::Reply(late())]);
+        let accept = Acceptance::CompletedWithinBudget;
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a late reply is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::Timeout,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, refusal),
+            other => panic!("a reply past the budget is refused: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(judged, 0, "the judge was not asked");
+
+        let helper = scripted(vec![Call::Reply(late())]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+        let outcome = asked.expect("as returned, a late reply is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("as returned, the late reply is judged: {other:?}"),
+        }
+        assert_eq!(judged, 1, "the judge read the late reply");
+    }
+
+    #[test]
+    fn started_counts_a_call_that_ran_and_whose_output_was_lost_and_an_error_keeps_the_first_calls_cost()
+     {
+        use crate::error::ProcessFate;
+
+        let tree = review_tree("review-started");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::AsReturned;
+        let first = || {
+            Call::Reply(Reply {
+                cost_usd: Some(0.25),
+                session: Some("s-1"),
+                ..reply(OutcomeStatus::Completed, "no")
+            })
+        };
+
+        let gone = scripted(vec![Call::Fails(ProcessFate::Gone)]);
+        let (asked, _) = ask_scripted(&gone, &root, budget, accept);
+        let outcome = asked.expect("(a) a call whose output was lost is unavailable");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert!(detail.starts_with("review process failed: "), "{detail}"),
+            other => panic!("(a) unexpected result: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 0);
+        assert_eq!(outcome.started, 1, "(a) the call ran");
+        assert!(!outcome.never_started);
+
+        let unresolved = scripted(vec![first(), Call::Fails(ProcessFate::Unresolved)]);
+        let (asked, _) = ask_scripted(&unresolved, &root, budget, accept);
+        let failed = asked.expect_err("(b) a call that may still run is the caller's error");
+        assert!(
+            matches!(
+                failed.error,
+                UpstrokeError::Runner {
+                    fate: ProcessFate::Unresolved,
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(failed.started, 2);
+        assert_eq!(failed.cost_usd, Some(0.25), "(b) the first call's cost");
+        assert_eq!(failed.cost_reports, 1);
+
+        let second = Call::Reply(reply(OutcomeStatus::Completed, "no"));
+        let unanswered = scripted(vec![first(), second]);
+        let (asked, _) = ask_scripted(&unanswered, &root, budget, accept);
+        let outcome = asked.expect("(c) two refused answers are not an error");
+        assert!(matches!(outcome.result, Asked::Unanswered), "{outcome:?}");
+        assert_eq!(outcome.invocations, 2);
+        assert_eq!(outcome.started, 2);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(outcome.cost_reports, 1);
+
+        let never = scripted(vec![first(), Call::Fails(ProcessFate::NeverStarted)]);
+        let (asked, _) = ask_scripted(&never, &root, budget, accept);
+        let outcome = asked.expect("(d) a call that never started is unavailable");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert!(detail.starts_with("review process failed: "), "{detail}"),
+            other => panic!("(d) unexpected result: {other:?}"),
+        }
+        assert!(outcome.never_started);
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.started, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
     }
 }
