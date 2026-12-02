@@ -8,7 +8,7 @@ reviewed_sha: 9de2123df0648789c15a48fb2f02c1bbe2060645
 location: src/plan/markdown.rs:112
 provenance: pre_existing
 first_bad:
-guard: filed as master's own
+guard: the next change to the edit reader or the assembler, which moves each owned hint into the list instead of copying it; no test pins the cost
 ---
 
 # The edit reader copies each body hint it owns

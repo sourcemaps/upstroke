@@ -8,7 +8,7 @@ reviewed_sha: 934c5afddcb0f4c8305d489bbcf7e7edf4eec953
 location: docs/internals/export.md:107
 provenance: introduced_by_feature
 first_bad:
-guard: the next change to these notes, which says what each plan read detects; no test pins the sentence
+guard: the next change to these notes, which says what each plan read detects; #459's ledger set the next findings pull request, #469, as its latest, and #469 only files it; no test pins the sentence
 ---
 
 # The export notes say any change to a frozen plan ends an amended export
