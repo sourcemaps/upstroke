@@ -8,12 +8,14 @@
 //! states, one step for each, in the prompt's order, and either accepts the
 //! plan the reply holds or names every problem the first failing step found.
 
-use crate::ir::TaskKind;
+use crate::error::UpstrokeError;
+use crate::ir::{Plan, Task, TaskKind};
 use crate::plan::markdown::{EditSection, checklist_lines, parse_edit_file, preamble};
 use crate::planner::{
     CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, MAX_TASKS, OPEN, Problem, Rule, refused_character,
     visible,
 };
+use crate::validate::graph::check_graph;
 
 /// The most problems of one kind a step names one by one; it counts the rest.
 const LISTED: usize = 5;
@@ -23,6 +25,8 @@ const NAMED_REFERENCES: [&str; 3] = ["&NewLine;", "&lrm;", "&rlm;"];
 const QUOTED_BYTES: usize = 32;
 /// The most bytes of a section's title a problem quotes.
 const TITLE_BYTES: usize = 64;
+/// The most bytes of a task's id a problem quotes.
+const ID_BYTES: usize = 64;
 
 /// What the characters step says after naming a refused character and its line.
 const CHARACTER_REFUSED: &str =
@@ -49,6 +53,11 @@ const NO_ASSUMPTIONS: &str = "the plan states no assumptions above its first tas
 /// `Assumptions:`.
 const NO_ITEM: &str = "the Assumptions: line is followed by no \"- \" line";
 
+/// What the characters step on the read plan says after naming a character and
+/// the field of the task that holds it.
+const DECODED_REFUSED: &str =
+    "once the reader has decoded it; write that text without the character reference";
+
 /// A reply the judge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
@@ -71,7 +80,17 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
     sections(plan)?;
     let edit = task_sections(plan)?;
     let assumptions = above_first_task(plan)?;
-    let tasks = written(&edit)?;
+    written(&edit)?;
+    let parsed = read(plan)?;
+    let found = judge_read(&parsed);
+    if !found.is_empty() {
+        return Err(found);
+    }
+    let tasks = parsed
+        .tasks
+        .iter()
+        .map(|task| (task.id.as_str().to_owned(), task.kind))
+        .collect();
     Ok(Accepted {
         text: plan.to_owned(),
         tasks,
@@ -298,10 +317,9 @@ fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
 }
 
 /// Step 7, what each section states: an id, a kind the reader knows and
-/// `depends=`, each problem naming the section by its title. The id and kind
-/// of each task, in the plan's order.
-fn written(sections: &[EditSection]) -> Result<Vec<(String, TaskKind)>, Vec<Problem>> {
-    let (mut texts, mut tasks) = (Vec::new(), Vec::new());
+/// `depends=`, each problem naming the section by its title.
+fn written(sections: &[EditSection]) -> Result<(), Vec<Problem>> {
+    let mut texts = Vec::new();
     for section in sections {
         let written = &section.written;
         let title = visible(&section.title);
@@ -317,12 +335,113 @@ fn written(sections: &[EditSection]) -> Result<Vec<(String, TaskKind)>, Vec<Prob
         if written.depends.is_none() {
             texts.push(format!("section \"{title}\" states no depends="));
         }
-        if let (Some(id), Some(kind)) = (&written.id, written.kind) {
-            tasks.push((id.clone(), kind));
+    }
+    refusal(Rule::Written, texts)
+}
+
+/// Step 8, the reads: the plan as the engine's reader parses it. Its error, and
+/// each of its warnings, is a problem.
+fn read(plan: &str) -> Result<Plan, Vec<Problem>> {
+    reads::call();
+    let reader = crate::plan::detect(plan);
+    let (parsed, warnings) = match reader.and_then(|adapter| adapter.parse_with_warnings(plan)) {
+        Ok(parsed) => (parsed.plan, parsed.warnings),
+        Err(error) => return Err(problems(Rule::Reads, vec![said(&error.to_string())])),
+    };
+    let texts = warnings.iter().map(String::as_str).map(said).collect();
+    refusal(Rule::Reads, texts)?;
+    Ok(parsed)
+}
+
+/// The reads step's problem for `text`, which the plan reader said.
+fn said(text: &str) -> String {
+    format!("the plan reader says: {}", visible(text))
+}
+
+/// Steps 9 to 11, on the plan as the reader built it: the problems of the first
+/// of them that finds any, or none.
+fn judge_read(plan: &Plan) -> Vec<Problem> {
+    let steps: [fn(&Plan) -> Vec<Problem>; 3] = [decoded, acceptance, graph];
+    for step in steps {
+        let found = step(plan);
+        if !found.is_empty() {
+            return found;
         }
     }
-    refusal(Rule::Written, texts)?;
-    Ok(tasks)
+    Vec::new()
+}
+
+/// Step 9, the characters of the fields the reader built, which it may have
+/// decoded from character references: each character `refused_character`
+/// refuses, and each line feed, in a string of a task's fields.
+fn decoded(plan: &Plan) -> Vec<Problem> {
+    let mut texts = Vec::new();
+    for (index, task) in plan.tasks.iter().enumerate() {
+        for (field, text) in fields(task) {
+            for c in text.chars().filter(|&c| c == '\n' || refused_character(c)) {
+                texts.push(decoded_problem(index + 1, field, c));
+            }
+        }
+    }
+    problems(Rule::Characters, texts)
+}
+
+/// Each string of the fields of `task` the reader built, with the name a
+/// problem gives its field, in the order the characters step reads them.
+fn fields(task: &Task) -> Vec<(&'static str, &str)> {
+    let mut fields = vec![("id", task.id.as_str()), ("title", task.title.as_str())];
+    for text in &task.acceptance {
+        fields.push(("acceptance criterion", text.as_str()));
+    }
+    for text in &task.path_hints {
+        fields.push(("path hint", text.as_str()));
+    }
+    for id in &task.depends_on {
+        fields.push(("dependency", id.as_str()));
+    }
+    for id in &task.artifacts_in {
+        fields.push(("needed artifact", id.as_str()));
+    }
+    for id in &task.artifacts_out {
+        fields.push(("made artifact", id.as_str()));
+    }
+    fields
+}
+
+/// The characters step's problem for the character `c` in the field `field`
+/// of task `n` of the read plan.
+fn decoded_problem(n: usize, field: &str, c: char) -> String {
+    let code = u32::from(c);
+    format!("task {n} holds U+{code:04X} in its {field} {DECODED_REFUSED}")
+}
+
+/// Step 10, the acceptance: each task the reader built with no acceptance
+/// criterion, named by its id cut to `ID_BYTES`.
+fn acceptance(plan: &Plan) -> Vec<Problem> {
+    let mut texts = Vec::new();
+    for task in &plan.tasks {
+        if task.acceptance.is_empty() {
+            let id = visible(task.id.as_str());
+            let id = cut(&id, ID_BYTES);
+            texts.push(format!("task \"{id}\" has no acceptance criterion"));
+        }
+    }
+    problems(Rule::Acceptance, texts)
+}
+
+/// Step 11, the graph: the validator's own check of the read plan. Each line
+/// of its validation error, the text of any other error, and each warning it
+/// adds is a problem.
+fn graph(plan: &Plan) -> Vec<Problem> {
+    let mut warnings = Vec::new();
+    let mut texts = match check_graph(plan, &mut warnings) {
+        Ok(()) => Vec::new(),
+        Err(UpstrokeError::Validation(errors)) => errors.0,
+        Err(error) => vec![error.to_string()],
+    };
+    texts.extend(warnings);
+    let texts = texts.iter().map(String::as_str).map(visible).collect();
+    problems(Rule::Graph, texts)
 }
 
 /// The longest prefix of `text` of at most `most` bytes that ends on a
@@ -395,6 +514,13 @@ mod scanned {
     }
 }
 
+/// The count of the plan reader's calls, kept in tests only.
+#[cfg(not(test))]
+mod reads {
+    /// Counts one call of the plan reader: nothing outside tests.
+    pub(super) fn call() {}
+}
+
 /// The count of the plan reader's calls on this thread, kept in tests only: no
 /// step before the reader's own may ask it.
 #[cfg(test)]
@@ -403,6 +529,11 @@ mod reads {
 
     thread_local! {
         static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Counts one call of the plan reader.
+    pub(super) fn call() {
+        CALLS.set(CALLS.get() + 1);
     }
 
     /// The calls counted since the last call, setting the count back to 0.
@@ -443,6 +574,8 @@ mod tests {
         "the plan holds 2 Assumptions: lines above its first task; one is read";
     const NO_DASH_LINE: &str = "the Assumptions: line is followed by no \"- \" line";
     const FORTY_ONE: &str = "the plan has 41 tasks; at most 40 are accepted";
+    const DECODED_TAIL: &str =
+        "once the reader has decoded it; write that text without the character reference";
 
     /// `plan` between the two marker lines, with a line of prose above them
     /// and one below, each line ending with a line feed.
@@ -563,6 +696,34 @@ mod tests {
     fn task(id: &str, extra: &str) -> String {
         let annotation = format!("<!-- upstroke: id={id} kind=implement depends={extra} -->");
         format!("## Task {id}\n{annotation}\nDo {id}.\n\nAcceptance:\n- {id} is done\n\n")
+    }
+
+    /// `tasks` below the line `Assumptions: none`, framed.
+    fn framed_tasks(tasks: &[String]) -> String {
+        framed(&format!("Assumptions: none\n\n{}", tasks.concat()))
+    }
+
+    /// The reads step's problem for the reader's own `text`.
+    fn reader_says(text: &str) -> String {
+        format!("the plan reader says: {text}")
+    }
+
+    /// The characters step's problem on the read plan for the character
+    /// `U+<code>` in the field `field` of task `n`.
+    fn decoded_at(n: usize, code: &str, field: &str) -> String {
+        format!("task {n} holds U+{code} in its {field} {DECODED_TAIL}")
+    }
+
+    /// The acceptance step's problem for the task `id`.
+    fn no_criterion(id: &str) -> String {
+        format!("task \"{id}\" has no acceptance criterion")
+    }
+
+    /// `good_plan()` as the plan reader reads it.
+    fn read_good_plan() -> Plan {
+        let plan = good_plan();
+        let adapter = crate::plan::detect(&plan).expect("the good plan is markdown");
+        adapter.parse(&plan).expect("the good plan is read")
     }
 
     #[test]
@@ -896,5 +1057,101 @@ mod tests {
         let tab = untitled("The\tfirst task");
         refused(&tab, Rule::Written, &no_id("The<U+0009>first task"));
         assert_eq!(reads::take(), 0);
+    }
+
+    #[test]
+    fn a_warning_of_the_plan_reader_refuses_the_plan() {
+        let unknown = framed_with("depends= -->", "depends= wibble=1 -->");
+        let said = "unknown annotation attribute `wibble` in section `The first task`; ignored";
+        reads::take();
+        refused(&unknown, Rule::Reads, &reader_says(said));
+        assert_eq!(reads::take(), 1);
+
+        let nowhere = framed_with("depends= -->", "depends= needs=nowhere -->");
+        let said = "task `first` needs artifact `nowhere` that no task produces";
+        refused(&nowhere, Rule::Reads, &reader_says(said));
+    }
+
+    #[test]
+    fn a_refused_character_or_a_line_feed_in_a_field_the_reader_built_is_refused() {
+        let good = read_good_plan();
+        assert_eq!(judge_read(&good), Vec::<Problem>::new());
+
+        let mut plan = good.clone();
+        plan.tasks[0].title.push('\u{202e}');
+        plan.tasks[1].acceptance[0].push('\n');
+        plan.tasks[1].path_hints.push("src/\u{2028}.rs".to_owned());
+        let expected = vec![
+            decoded_at(1, "202E", "title"),
+            decoded_at(2, "000A", "acceptance criterion"),
+            decoded_at(2, "2028", "path hint"),
+        ];
+        assert_eq!(judge_read(&plan), problems(Rule::Characters, expected));
+
+        let mut plan = good.clone();
+        let second = &mut plan.tasks[1];
+        second.id.0.push('\u{7}');
+        second.depends_on[0].0.push('\u{2066}');
+        second.artifacts_in.push("in\u{61c}".into());
+        second.artifacts_out.push("out\u{200e}".into());
+        let expected = vec![
+            decoded_at(2, "0007", "id"),
+            decoded_at(2, "2066", "dependency"),
+            decoded_at(2, "061C", "needed artifact"),
+            decoded_at(2, "200E", "made artifact"),
+        ];
+        assert_eq!(judge_read(&plan), problems(Rule::Characters, expected));
+
+        let mut tab = good;
+        tab.tasks[0].title = "The\tfirst task".to_owned();
+        assert_eq!(judge_read(&tab), Vec::<Problem>::new());
+    }
+
+    #[test]
+    fn a_task_with_no_acceptance_criterion_is_refused_by_id() {
+        let bare = |id: &str| {
+            let annotation = format!("<!-- upstroke: id={id} kind=implement depends= -->");
+            format!("## Task {id}\n{annotation}\nDo {id}.\n\n")
+        };
+        let reply = framed_tasks(&[bare("one"), task("two", ""), bare("three")]);
+        let expected = vec![no_criterion("one"), no_criterion("three")];
+        assert_eq!(judge(&reply), Err(problems(Rule::Acceptance, expected)));
+
+        let mut long = read_good_plan();
+        long.tasks[0].id = crate::ir::TaskId("i".repeat(100));
+        long.tasks[0].acceptance.clear();
+        let expected = vec![no_criterion(&"i".repeat(64))];
+        assert_eq!(judge_read(&long), problems(Rule::Acceptance, expected));
+    }
+
+    #[test]
+    fn a_repeated_id_an_unknown_dependency_a_cycle_and_a_needed_artifact_with_no_path_to_its_maker_are_the_graph_checks_own_problems()
+     {
+        let repeated = framed_tasks(&[task("a", ""), task("a", "")]);
+        let text = "duplicate task id `a` (2 tasks share it)";
+        refused(&repeated, Rule::Graph, text);
+        let unknown = framed_tasks(&[task("a", "ghost")]);
+        let text = "task `a` depends on unknown id `ghost`";
+        refused(&unknown, Rule::Graph, text);
+        let cycle = framed_tasks(&[task("a", "b"), task("b", "a")]);
+        refused(&cycle, Rule::Graph, "dependency cycle: a -> b -> a");
+
+        let maker = task("a", " out=x");
+        let unwired = framed_tasks(&[maker.clone(), task("b", " needs=x")]);
+        let warning = concat!(
+            "task `b` needs artifact `x` produced by `a` but does not depend on it ",
+            "(directly or transitively)",
+        );
+        refused(&unwired, Rule::Graph, warning);
+
+        let direct = framed_tasks(&[maker.clone(), task("b", "a needs=x")]);
+        let accepted = judge(&direct).expect("b depends on a");
+        let tasks = vec![
+            ("a".to_owned(), TaskKind::Implement),
+            ("b".to_owned(), TaskKind::Implement),
+        ];
+        assert_eq!(accepted.tasks, tasks);
+        let through = framed_tasks(&[maker, task("c", "a"), task("b", "c needs=x")]);
+        assert!(judge(&through).is_ok(), "{:?}", judge(&through).err());
     }
 }
