@@ -8,7 +8,7 @@ mod sections;
 
 use std::borrow::Cow;
 
-use pulldown_cmark::{Event, Options, Parser};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use super::{Parsed, PlanAdapter};
 use crate::error::UpstrokeError;
@@ -151,18 +151,66 @@ pub fn preamble(raw: &str) -> &str {
 /// The line, counted from 1, of every checklist box the reader's parser finds in the text.
 pub fn checklist_lines(raw: &str) -> Vec<usize> {
     let source = parser_source(raw);
+    let mut counter = LineCounter::new(&source);
     let mut lines = Vec::new();
-    let mut line = 1;
-    let mut counted = 0;
     for (event, range) in Parser::new_ext(&source, md_options()).into_offset_iter() {
         if let Event::TaskListMarker(_) = event {
-            let between = &source.as_bytes()[counted..range.start];
-            line += between.iter().filter(|byte| **byte == b'\n').count();
-            counted = range.start;
-            lines.push(line);
+            lines.push(counter.line_at(range.start));
         }
     }
     lines
+}
+
+pub fn text_item_lines(raw: &str) -> Vec<usize> {
+    let source = parser_source(raw);
+    let mut counter = LineCounter::new(&source);
+    let mut open = Vec::new();
+    let mut listed: usize = 0;
+    let mut lines = Vec::new();
+    for (event, range) in Parser::new_ext(&source, md_options()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::Item) => open.push(counter.line_at(range.start)),
+            Event::End(TagEnd::Item) => {
+                open.pop();
+                listed = listed.min(open.len());
+            }
+            Event::Text(text) | Event::Code(text) if !text.trim().is_empty() => {
+                for line in open.iter().skip(listed) {
+                    if lines.last() != Some(line) {
+                        lines.push(*line);
+                    }
+                }
+                listed = open.len();
+            }
+            _ => {}
+        }
+    }
+    lines
+}
+
+struct LineCounter<'a> {
+    bytes: std::str::Bytes<'a>,
+    reached: usize,
+    line: usize,
+}
+
+impl<'a> LineCounter<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            bytes: source.bytes(),
+            reached: 0,
+            line: 1,
+        }
+    }
+
+    fn line_at(&mut self, offset: usize) -> usize {
+        if let Some(step) = offset.checked_sub(self.reached) {
+            let walked = self.bytes.by_ref().take(step);
+            self.line += walked.filter(|byte| *byte == b'\n').count();
+            self.reached = offset;
+        }
+        self.line
+    }
 }
 
 fn md_options() -> Options {
@@ -816,5 +864,60 @@ mod tests {
 - [y] h
 ";
         assert_eq!(checklist_lines(raw), [1, 2, 3, 5, 7]);
+    }
+
+    #[test]
+    fn text_item_lines_are_the_list_items_the_readers_parser_finds_with_text_in_them() {
+        for raw in [
+            "- a\n",
+            "- `code`\n",
+            "- - nested\n",
+            "1. numbered\n",
+            "> - quoted\n",
+        ] {
+            assert_eq!(text_item_lines(raw), [1], "{raw:?}");
+        }
+        for raw in [
+            "- - -\n",
+            "- * * *\n",
+            "- [topic]: /notes\n",
+            "- <!-- note -->\n",
+            "```\n- x\n```\n",
+        ] {
+            let lines = text_item_lines(raw);
+            assert!(lines.is_empty(), "{raw:?}: {lines:?}");
+        }
+
+        let raw = "\
+Intro.
+
+- a
+- `code`
+
+Between.
+
+- - -
+
+- * * *
+
+- [topic]: /notes
+
+- <!-- note -->
+
+```
+- x
+```
+
+1. numbered
+
+> - quoted
+
+- - nested
+- * * *
+  - deep
+
+End.
+";
+        assert_eq!(text_item_lines(raw), [3, 4, 20, 22, 24, 25, 26]);
     }
 }
