@@ -20,9 +20,11 @@ guard: the next change to these notes, which says a read error ends the attempt 
 3. The attempt ends with the error before the second probe, where the notes say the probe runs
    before and after each attempt at a stable read.
 
-Witnessed by #463's lane on its head under `strace`: one exclusive try and one release on the
-cleanup lock, then `events.jsonl` not found and no further try (`witness-head-2.log` in
-`~/selfhost-amend-docs-20261201/evidence/triage-1`). Raised by #463's review pair at `9e761bea`,
+Steps 2 and 3 were witnessed by #463's lane on its head under `strace`: one exclusive try and one
+release on the cleanup lock, then `events.jsonl` not found and no further try (`witness-head-2.log`
+in `~/selfhost-amend-docs-20261201/evidence/triage-1`). Step 1 was read, not run: the witness
+creates only `run.lock` and `cleanup.lock` and calls the stable read on an `events.jsonl` that does
+not exist (`witness-head.diff:50-53` there). Raised by #463's review pair at `9e761bea`,
 `https://github.com/sourcemaps/upstroke/pull/463#issuecomment-7303894766` and
 `https://github.com/sourcemaps/upstroke/pull/463#issuecomment-7303895199` and
 `https://github.com/sourcemaps/upstroke/pull/463#issuecomment-7303896106` (frontier, its JSON
@@ -42,4 +44,6 @@ with `?` between its two probes (`:104-107`).
 
 Say that a read error ends the attempt before the second probe. The lane's proposed text: "... takes
 one on Unix: before each attempt at a stable read of the log, and after it when both reads succeed,
-..." It is a notes change only.
+..." That text keeps the claim that the probe takes the lock on Unix, which
+`PR463-CLEANUP-LOCK-ACQUISITION` corrects in the same sentence (`docs/internals/amend.md:61-64` at
+`ee38957d`), so the two corrections must be one notes change. It is a notes change only.

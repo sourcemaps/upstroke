@@ -17,7 +17,8 @@ guard: the next change to these notes, which says the probe tries the cleanup lo
 
 1. A run's lock is free while a surviving child holds the cleanup lock shared, or the cleanup lock
    file is read-only.
-2. The probe's exclusive try on the cleanup lock fails without waiting.
+2. With the cleanup lock held shared, the probe's exclusive try on it fails without waiting; with
+   the file read-only, the probe's open for reading and writing fails and it tries no lock.
 3. The probe reports the run live and holds no lock, where the notes say it takes the exclusive
    side of the cleanup lock.
 
@@ -38,13 +39,15 @@ sentence only.
 ## On master
 
 At `ee38957d`, `docs/internals/amend.md:61-64` says the probe "takes the exclusive side of the run's
-cleanup lock without waiting and releases it at once"; `is_held` (`src/rundir.rs:2825`) answers
-true without taking it when another process holds it or the file cannot be opened for writing.
+cleanup lock without waiting and releases it at once"; `is_held` (`src/rundir.rs:2825`) answers true
+without taking it when another process holds it, or when the file exists and cannot be opened for
+reading and writing, in which case it tries no lock (`:2827-2833`); a missing file answers false.
 
 ## What the change that takes this up should do
 
 Say that the probe tries the cleanup lock and can fail to take it. The lane's proposed text: "...
 when the run's lock exists and no process holds it, the probe tries the exclusive side of the run's
 cleanup lock without waiting and releases it at once if it took it; a cleanup lock another process
-holds, even shared, or one it cannot open for writing, reads as a live run and is not taken."
+holds, even shared, or an existing one it cannot open for reading and writing, reads as a live run
+and is not taken; a missing one reads as no live run."
 It is a notes change only.
