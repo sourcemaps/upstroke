@@ -11,7 +11,7 @@ first_bad:
 guard: a recurrence on any hosted macOS leg, or the change that makes this test's failure report what of the isolated tree was alive and when the marker was written
 ---
 
-# A terminal quit left the agent tree alive, by the test's marker, on a hosted macOS runner
+# A terminal quit's test found the worker's marker 1.3 s after the helper exited, on a hosted macOS runner
 
 Recorded under ruling r160 step 2. Log line numbers are those of the stripped logs named below.
 
@@ -55,7 +55,10 @@ ANSI escape sequences and the leading timestamps removed, SHA-256
 `c538f6ed2ecfce6482a5a99bc255c773a643c97cdec7493bc2fbe40453978bc4`; and the response as served,
 beside it as `job-142248489870.raw.log`, SHA-256
 `11b2e7c5afc95d0aceb2b3c279a9ba129e187962e5fe9ce306701734da2a1774`. Both are listed in that
-directory's `SHA256SUMS`.
+directory's `SHA256SUMS`. With only its ANSI escape sequences removed and its timestamps kept, as
+`findings/PROCESS.md` section 10 hashes a job log, the response is
+`~/selfhost-findings-20261201/evidence/ansi-only/job-142248489870.ansi-removed.log`, SHA-256
+`296d6e68d39ee3d8d1bed0a7690a4ad49569a6b7810d3e35d1cea82f14fb8db7`, with the same line numbers.
 
 **Facts by line:**
 
@@ -91,12 +94,18 @@ The run's two re-runs of its failed jobs checked out the same commit, `5cbfe684`
   another test, `kill_tree_settles_the_whole_unix_group_before_it_returns` (line 675), recorded as
   a sighting in `PR281-MACOS-KILL-TREE-SETTLE-ONLY-THE-DIRECT-CHILD`'s file. Log:
   `~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-2/job-142285691720.stripped.log`,
-  SHA-256 `52bc269f37aee4ef8aa5dd31e55884ea87ddd1c34807bf90465e80e49a821527`.
+  SHA-256 `52bc269f37aee4ef8aa5dd31e55884ea87ddd1c34807bf90465e80e49a821527`; with only its ANSI
+  escape sequences removed,
+  `~/selfhost-findings-20261201/evidence/ansi-only/job-142285691720.ansi-removed.log`, SHA-256
+  `43df7feb8d285e5db9a6281b6a9d48fee8914c0f74f8ce22728e030ba0a9ad9e`.
 - Attempt 3, under ruling r160 continuation 2: job `142296066374`, 2026-12-01 00:30:45Z to
   00:41:03Z, `success`; line 682 the test `... ok`; line 2984
   `test result: ok. 2442 passed; 0 failed; 107 ignored; 0 measured; 1740 filtered out; finished in 335.11s`.
   Log: `~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-3/job-142296066374.stripped.log`,
-  SHA-256 `a8e0b9938538ee254c6a0746bd96d24acb6f40600c5c5ad155a354b4a35ccba7`.
+  SHA-256 `a8e0b9938538ee254c6a0746bd96d24acb6f40600c5c5ad155a354b4a35ccba7`; with only its ANSI
+  escape sequences removed,
+  `~/selfhost-findings-20261201/evidence/ansi-only/job-142296066374.ansi-removed.log`, SHA-256
+  `cbd4336611a2c1bc8d5b2956b37d4cf52c4b97b0f7cbc577697617bdd56955ab`.
 
 ## What is established, and what is not
 

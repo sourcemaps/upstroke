@@ -292,7 +292,11 @@ this paragraph:
   from `actions/jobs/142285691720/logs` with ANSI escape sequences and the leading timestamps
   removed, SHA-256 `52bc269f37aee4ef8aa5dd31e55884ea87ddd1c34807bf90465e80e49a821527`; the response
   as served is beside it as `job-142285691720.raw.log`, SHA-256
-  `2b59e68c42389d5efe45f1d7a8b4e058b1b1d6d958a004f57bac9885c35064e0`. Line 107:
+  `2b59e68c42389d5efe45f1d7a8b4e058b1b1d6d958a004f57bac9885c35064e0`. With only its ANSI escape
+  sequences removed and its timestamps kept, as `findings/PROCESS.md` section 10 hashes a job log,
+  it is `~/selfhost-findings-20261201/evidence/ansi-only/job-142285691720.ansi-removed.log`, SHA-256
+  `43df7feb8d285e5db9a6281b6a9d48fee8914c0f74f8ce22728e030ba0a9ad9e`, with the same line numbers.
+  Line 107:
   `HEAD is now at 5cbfe68 Merge 9995462283e6daefd6b387a634409297374fb8e2 into b6605ce76f9a5c174ee5de1bc68723d884a57eae`,
   GitHub's merge of the head into `master` `b6605ce7`. Line 675:
   `test agent::proc::tests::kill_tree_settles_the_whole_unix_group_before_it_returns ... FAILED`,
@@ -319,14 +323,20 @@ this paragraph:
   test `... ok`. That job failed on another test, recorded as
   `CI-FLAKE-MACOS-TERMINAL-QUIT-LEFT-THE-AGENT-TREE-ALIVE`. Log:
   `~/selfhost-lane-c-docs-20261130/evidence/ci-red-46532055504/job-142248489870.stripped.log`,
-  SHA-256 `c538f6ed2ecfce6482a5a99bc255c773a643c97cdec7493bc2fbe40453978bc4`.
+  SHA-256 `c538f6ed2ecfce6482a5a99bc255c773a643c97cdec7493bc2fbe40453978bc4`; with only its ANSI
+  escape sequences removed,
+  `~/selfhost-findings-20261201/evidence/ansi-only/job-142248489870.ansi-removed.log`, SHA-256
+  `296d6e68d39ee3d8d1bed0a7690a4ad49569a6b7810d3e35d1cea82f14fb8db7`.
 - Attempt 3, a re-run of attempt 2's failed jobs under ruling r160 continuation 2, job
   `142296066374`, 00:30:45Z to 00:41:03Z, on image version `20261123.0526.1` (line 18); line 658 the
   test `... ok`; line 2984
   `test result: ok. 2442 passed; 0 failed; 107 ignored; 0 measured; 1740 filtered out; finished in 335.11s`.
   Log:
   `~/selfhost-lane-c-docs-20261130/evidence/r160-rerun/attempt-3/job-142296066374.stripped.log`,
-  SHA-256 `a8e0b9938538ee254c6a0746bd96d24acb6f40600c5c5ad155a354b4a35ccba7`.
+  SHA-256 `a8e0b9938538ee254c6a0746bd96d24acb6f40600c5c5ad155a354b4a35ccba7`; with only its ANSI
+  escape sequences removed,
+  `~/selfhost-findings-20261201/evidence/ansi-only/job-142296066374.ansi-removed.log`, SHA-256
+  `cbd4336611a2c1bc8d5b2956b37d4cf52c4b97b0f7cbc577697617bdd56955ab`.
 
 - **Established:** the same assertion failed once more on hosted macOS, on a change with no file
   under `src/`, and the same checkout passed it in the run's attempt 1, before, and in its attempt
