@@ -27008,7 +27008,7 @@ fn a_task_budget_stop_projects_the_task_it_names() {
         Some(
             format!(
                 "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
-                 [budgets]\nrun_usd = 1.0\ntask_usd = 0.01\n\n\
+                 [budgets]\ntask_usd = 0.01\n\n\
                  [[gates]]\nname = \"fails-once\"\n\
                  cmd = \"if [ -e agent-output.txt ] && [ ! -e '{}' ]; then : > '{}'; exit 1; fi\"\n",
                 failed_once.display(),
@@ -27186,6 +27186,156 @@ fn a_task_budget_stop_projects_the_task_it_names() {
     assert_eq!(
         amendments, 1,
         "the followed command appended one `plan_amended`"
+    );
+}
+
+/// Every resume takes its run ceiling from its own `--budget`, or else from
+/// `[budgets] run_usd`, so a task-ceiling stop's plain resume drops a ceiling an
+/// earlier command line gave (A raised the config's 0.005 to 1.0, B lowered its
+/// 1.0 to 0.015). Followed whole (the note's step, then the command the dry run
+/// prints) the advice keeps that ceiling; the command alone does not.
+#[cfg(unix)]
+#[test]
+fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() {
+    let note = "note: a run ceiling given on an earlier command line is not kept by this \
+                resume; to keep it, set [budgets] run_usd to that ceiling before resuming";
+    let scenario = |name: &str, whole: bool| {
+        let raised = name.starts_with('A');
+        let (configured, given) = if raised { (0.005, 1.0) } else { (1.0, 0.015) };
+        let (tree, repo) = temp_engine_repo("topology-run-override");
+        let failed_once = tree.path().join("gate-failed-once");
+        let config = |run_usd: f64, task_usd: f64| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
+                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n\
+                 [[gates]]\nname = \"fails-once\"\ncmd = \"if [ -e agent-output.txt ] && \
+                 [ ! -e '{marker}' ]; then : > '{marker}'; exit 1; fi\"\n",
+                marker = failed_once.display()
+            )
+        };
+        seed(
+            &repo,
+            "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n\
+             Make it.\n\n## Implement the gadget\n\
+             <!-- upstroke: id=t2 kind=implement depends=t1 -->\nMake it fit.\n",
+            Some(config(configured, 0.01).as_str()),
+        );
+        let stub = std::sync::Arc::new(TopologyStub::new(TOPOLOGY_STUB_EDIT, 0));
+        let source = SharedTopologyStubs(stub);
+        let mut start = topology_options(&repo);
+        start.budget_usd = (!raised).then_some(given);
+        let mut stopped = run_with(&start, &source).expect("the run ends");
+        let id = stopped.run_id.clone();
+        until_released(&repo, &id);
+        if raised {
+            let rendered = stopped.render();
+            assert_eq!(
+                stopped.budget_stop.as_ref().map(|stop| stop.budget),
+                Some(crate::events::BudgetKind::Run),
+                "{name}: the config's run ceiling stops the run first:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("--budget <usd>")
+                    && !rendered.lines().any(|line| line.starts_with("note:")),
+                "{name}: a run-ceiling stop names --budget and has no note:\n{rendered}"
+            );
+            let mut raise = resume_options(&repo, &id);
+            raise.private_root = None;
+            raise.budget_usd = Some(given);
+            stopped = resume_with(&raise, &source).expect("the resume ends");
+            until_released(&repo, &id);
+        }
+        let rendered = stopped.render();
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Task),
+            "{name}: the run stops at the task ceiling:\n{rendered}"
+        );
+        let continued = format!("continue with:\n    upstroke resume {id}\n{note}\n");
+        assert!(
+            rendered.contains(&continued) && !rendered.contains("--budget"),
+            "{name}: the plain command, then the note, and no --budget:\n{rendered}"
+        );
+        let edits = tree.path().join("amend edits");
+        fs::create_dir(&edits).expect("the edit file's directory");
+        let edit = edits.join("revised widget.md");
+        let text = "## Revised widget\n<!-- upstroke: id=t1 -->\nRevised text.\n";
+        fs::write(&edit, text).expect("the edit file");
+        let dry = crate::amend::dry_run(&repo, &id, &edit)
+            .expect("the dry run answers")
+            .render();
+        let mut lines = dry.lines();
+        let checked = lines
+            .find(|line| line.starts_with("not checked:"))
+            .unwrap_or_else(|| panic!("{name}: the dry run is not checked:\n{dry}"));
+        assert!(
+            lines.next() == Some(note) && !dry.contains("--budget"),
+            "{name}: the note follows the `not checked:` line, and no --budget:\n{dry}"
+        );
+        let kept = if whole { given } else { configured };
+        fs::write(repo.join("upstroke.toml"), config(kept, 1.0)).expect("the operator's config");
+        let command = checked
+            .split_once("before it dispatches anything: ")
+            .map(|(_, command)| command)
+            .unwrap_or_else(|| panic!("{name}: the dry run prints no command:\n{dry}"));
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let [program, verb, named, rest @ ..] = words.as_slice() else {
+            panic!("{name}: the printed command names a program, a verb and a run: {command}");
+        };
+        assert_eq!(
+            [*program, *verb, *named],
+            ["upstroke", "resume", id.as_str()],
+            "{name}: the printed command resumes this run: {command}"
+        );
+        let mut follow = resume_options(&repo, &id);
+        follow.private_root = None;
+        let mut amended = false;
+        for pair in rest.chunks(2) {
+            match pair {
+                ["--amend", "<file>"] => {
+                    let offer = crate::amend::offer(&follow.repo_root, &follow.run_id, &edit)
+                        .expect("the offer composes");
+                    let applied = offer.apply_to(
+                        "The widget's task is revised after its task ceiling stopped the run."
+                            .to_owned(),
+                        &mut follow,
+                    );
+                    assert!(
+                        matches!(applied, Ok(true)),
+                        "{name}: the offer applies: {applied:?}"
+                    );
+                    amended = true;
+                }
+                other => panic!("{name}: a word not followed: {other:?} in {command}"),
+            }
+        }
+        assert!(amended, "{name}: the command names --amend: {command}");
+        let followed = resume_with(&follow, &source).expect("the followed resume ends");
+        until_released(&repo, &id);
+        let ended = followed.budget_stop.as_ref();
+        let ended = ended.map(|stop| (stop.budget, stop.limit_usd));
+        (followed.outcome(), ended, committed(&followed, "t2"))
+    };
+    let run_stop = |limit_usd: f64| Some((crate::events::BudgetKind::Run, limit_usd));
+    assert_eq!(
+        scenario("A, advice followed whole", true),
+        (RunOutcome::Complete, None, true),
+        "A, advice followed whole: the run completes and t2 is committed"
+    );
+    assert_eq!(
+        scenario("B, advice followed whole", true),
+        (RunOutcome::BudgetExceeded, run_stop(0.015), false),
+        "B, advice followed whole: the 0.015 run ceiling stops the run and t2 is not committed"
+    );
+    assert_eq!(
+        scenario("A, the printed command alone", false),
+        (RunOutcome::BudgetExceeded, run_stop(0.005), false),
+        "A, the printed command alone: the config's 0.005 run ceiling stops the run again"
+    );
+    assert_eq!(
+        scenario("B, the printed command alone", false),
+        (RunOutcome::Complete, None, true),
+        "B, the printed command alone: the run completes, past the 0.015 the operator chose"
     );
 }
 
