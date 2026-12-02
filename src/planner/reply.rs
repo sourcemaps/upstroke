@@ -75,15 +75,14 @@ pub struct Accepted {
 /// Holds `reply` to the rules, one step after another: the plan it holds, or
 /// every problem the first step that finds any found, each with its rule.
 pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
-    let reply = reply.replace("\r\n", "\n");
-    let plan = markers(&reply)?;
-    size(plan)?;
-    characters(plan)?;
-    sections(plan)?;
-    let edit = task_sections(plan)?;
-    let assumptions = above_first_task(plan)?;
+    let plan = markers(reply)?;
+    let plan = size(plan)?;
+    characters(&plan)?;
+    sections(&plan)?;
+    let edit = task_sections(&plan)?;
+    let assumptions = above_first_task(&plan)?;
     written(&edit)?;
-    let parsed = read(plan)?;
+    let parsed = read(&plan)?;
     let found = judge_read(&parsed);
     if !found.is_empty() {
         return Err(found);
@@ -94,7 +93,7 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
         .map(|task| (task.id.as_str().to_owned(), task.kind))
         .collect();
     Ok(Accepted {
-        text: plan.to_owned(),
+        text: plan,
         tasks,
         assumptions,
     })
@@ -108,8 +107,11 @@ fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
     let (mut plan_start, mut plan_end) = (0, 0);
     let mut start = 0;
     for line in reply.split_inclusive('\n') {
-        scanned::visit();
-        let text = line.strip_suffix('\n').unwrap_or(line);
+        counts::line();
+        let text = match line.strip_suffix('\n') {
+            Some(ended) => ended.strip_suffix('\r').unwrap_or(ended),
+            None => line,
+        };
         if text == OPEN {
             opens += 1;
             plan_start = start + line.len();
@@ -131,22 +133,24 @@ fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
     if !texts.is_empty() {
         return Err(problems(Rule::Markers, texts));
     }
-    if plan_end < plan_start {
+    let Some(plan) = reply.get(plan_start..plan_end) else {
         let text = "the closing marker line comes before the opening one";
         return Err(problems(Rule::Markers, vec![text.to_owned()]));
-    }
-    Ok(&reply[plan_start..plan_end])
+    };
+    Ok(plan)
 }
 
 /// Step 2, the size: the plan is at most `MAX_PLAN_BYTES` bytes, and no line of
 /// it is over `MAX_LINE_BYTES`; the first five longer lines are named.
-fn size(plan: &str) -> Result<(), Vec<Problem>> {
-    if plan.len() > MAX_PLAN_BYTES {
-        let (n, most) = (plan.len(), MAX_PLAN_BYTES);
+fn size(plan: &str) -> Result<String, Vec<Problem>> {
+    let n = plan.len() - plan.matches("\r\n").count();
+    if n > MAX_PLAN_BYTES {
+        let most = MAX_PLAN_BYTES;
         let text =
             format!("the plan between the marker lines is {n} bytes; at most {most} are accepted");
         return Err(problems(Rule::Size, vec![text]));
     }
+    let plan = fold(plan);
     let long = plan
         .split('\n')
         .enumerate()
@@ -155,7 +159,13 @@ fn size(plan: &str) -> Result<(), Vec<Problem>> {
         let (n, bytes, most) = (index + 1, line.len(), MAX_LINE_BYTES);
         format!("line {n} of the plan is {bytes} bytes; at most {most} are accepted")
     });
-    refusal(Rule::Size, texts)
+    refusal(Rule::Size, texts)?;
+    Ok(plan)
+}
+
+fn fold(plan: &str) -> String {
+    counts::folded(plan.len());
+    plan.replace("\r\n", "\n")
 }
 
 /// Step 3, the characters: no character `refused_character` refuses, and no
@@ -165,12 +175,15 @@ fn size(plan: &str) -> Result<(), Vec<Problem>> {
 fn characters(plan: &str) -> Result<(), Vec<Problem>> {
     let (mut refused, mut references) = (Vec::new(), Vec::new());
     let mut line = 1;
-    for (at, c) in plan.char_indices() {
+    let mut chars = plan.chars();
+    loop {
+        let rest = chars.as_str();
+        let Some(c) = chars.next() else { break };
         if c == '\n' {
             line += 1;
         } else if refused_character(c) {
             refused.push((line, c));
-        } else if let Some(reference) = refused_reference(&plan[at..]) {
+        } else if let Some(reference) = refused_reference(rest) {
             references.push((line, reference));
         }
     }
@@ -190,16 +203,16 @@ fn refused_reference(text: &str) -> Option<&str> {
             return Some(name);
         }
     }
-    let (start, is_digit): (usize, fn(&u8) -> bool) = match text.as_bytes() {
-        [b'&', b'#', b'x' | b'X', ..] => (3, u8::is_ascii_hexdigit),
-        [b'&', b'#', ..] => (2, u8::is_ascii_digit),
+    let (start, rest, is_digit): (usize, &[u8], fn(&u8) -> bool) = match text.as_bytes() {
+        [b'&', b'#', b'x' | b'X', rest @ ..] => (3, rest, u8::is_ascii_hexdigit),
+        [b'&', b'#', rest @ ..] => (2, rest, u8::is_ascii_digit),
         _ => return None,
     };
-    let end = start + text[start..].bytes().take_while(is_digit).count();
-    if end == start || text.as_bytes().get(end) != Some(&b';') {
+    let digits = rest.iter().copied().take_while(is_digit).count();
+    if digits == 0 || rest.get(digits) != Some(&b';') {
         return None;
     }
-    text.get(..=end)
+    text.get(..=start + digits)
 }
 
 /// The characters step's problem for the refused character `c` on line `line`
@@ -344,7 +357,7 @@ fn written(sections: &[EditSection]) -> Result<(), Vec<Problem>> {
 /// Step 8, the reads: the plan as the engine's reader parses it. Its error, and
 /// each of its warnings, is a problem.
 fn read(plan: &str) -> Result<Plan, Vec<Problem>> {
-    reads::call();
+    counts::read();
     let reader = crate::plan::detect(plan);
     let (parsed, warnings) = match reader.and_then(|adapter| adapter.parse_with_warnings(plan)) {
         Ok(parsed) => (parsed.plan, parsed.warnings),
@@ -449,11 +462,10 @@ fn graph(plan: &Plan) -> Vec<Problem> {
 /// The longest prefix of `text` of at most `most` bytes that ends on a
 /// character boundary.
 fn cut(text: &str, most: usize) -> &str {
-    let mut end = text.len().min(most);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    (0..=text.len().min(most))
+        .rev()
+        .find_map(|end| text.get(..end))
+        .unwrap_or_default()
 }
 
 /// The texts `text` gives for the first `LISTED` of `items`, then, when any are
@@ -489,58 +501,47 @@ fn problems(rule: Rule, texts: Vec<String>) -> Vec<Problem> {
         .collect()
 }
 
-/// The count of the lines the marker scan visits, kept in tests only.
 #[cfg(not(test))]
-mod scanned {
-    /// Counts one line the marker scan visited: nothing outside tests.
-    pub(super) fn visit() {}
+mod counts {
+    pub(super) fn line() {}
+
+    pub(super) fn read() {}
+
+    pub(super) fn folded(_bytes: usize) {}
 }
 
-/// The count of the lines the marker scan visits on this thread.
 #[cfg(test)]
-mod scanned {
+mod counts {
     use std::cell::Cell;
 
     thread_local! {
         static LINES: Cell<usize> = const { Cell::new(0) };
+        static READS: Cell<usize> = const { Cell::new(0) };
+        static FOLDED: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// Counts one line the marker scan visited.
-    pub(super) fn visit() {
+    pub(super) fn line() {
         LINES.set(LINES.get() + 1);
     }
 
-    /// The lines counted since the last call, setting the count back to 0.
-    pub(super) fn take() -> usize {
+    pub(super) fn read() {
+        READS.set(READS.get() + 1);
+    }
+
+    pub(super) fn folded(bytes: usize) {
+        FOLDED.set(FOLDED.get() + bytes);
+    }
+
+    pub(super) fn take_lines() -> usize {
         LINES.replace(0)
     }
-}
 
-/// The count of the plan reader's calls, kept in tests only.
-#[cfg(not(test))]
-mod reads {
-    /// Counts one call of the plan reader: nothing outside tests.
-    pub(super) fn call() {}
-}
-
-/// The count of the plan reader's calls on this thread, kept in tests only: no
-/// step before the reader's own may ask it.
-#[cfg(test)]
-mod reads {
-    use std::cell::Cell;
-
-    thread_local! {
-        static CALLS: Cell<usize> = const { Cell::new(0) };
+    pub(super) fn take_reads() -> usize {
+        READS.replace(0)
     }
 
-    /// Counts one call of the plan reader.
-    pub(super) fn call() {
-        CALLS.set(CALLS.get() + 1);
-    }
-
-    /// The calls counted since the last call, setting the count back to 0.
-    pub(super) fn take() -> usize {
-        CALLS.replace(0)
+    pub(super) fn take_folded() -> usize {
+        FOLDED.replace(0)
     }
 }
 
@@ -765,9 +766,9 @@ mod tests {
         let fences = "```\n".repeat(1_048_576 / 4);
         let reply = format!("{fences}{}", framed(&good_plan()));
         assert!(reply.len() >= 1_048_576);
-        scanned::take();
+        counts::take_lines();
         assert!(judge(&reply).is_ok());
-        assert_eq!(scanned::take(), reply.lines().count());
+        assert_eq!(counts::take_lines(), reply.lines().count());
     }
 
     #[test]
@@ -804,6 +805,56 @@ mod tests {
         let accepted = judge(&reply).expect("the reply is accepted");
         assert_eq!(accepted.text, good_plan());
         assert!(!accepted.text.contains('\r'));
+    }
+
+    #[test]
+    fn a_carriage_return_ends_a_marker_line_only_with_its_line_feed() {
+        let plan = good_plan();
+        let crlf = framed(&plan).replace('\n', "\r\n");
+        let accepted = judge(&crlf).expect("the reply is accepted");
+        assert_eq!(accepted.text, plan);
+        assert!(!accepted.text.contains('\r'));
+
+        let body = plan.replace('\n', "\r\n");
+        let two_returns = format!("Prose.\r\n{OPEN}\r\r\n{body}{CLOSE}\r\nProse.\r\n");
+        refused(&two_returns, Rule::Markers, NO_OPEN);
+        let no_line_feed = format!("Prose.\r\n{OPEN}\r\n{body}{CLOSE}\r");
+        refused(&no_line_feed, Rule::Markers, NO_CLOSE);
+    }
+
+    #[test]
+    fn a_crlf_plan_is_measured_after_its_line_ends_are_folded() {
+        let mut plan = good_plan();
+        let filler = format!("{}\n", "a".repeat(99));
+        while plan.len() < MAX_PLAN_BYTES {
+            plan.push_str(&filler);
+        }
+        plan.truncate(MAX_PLAN_BYTES - 1);
+        plan.push('\n');
+        let crlf = plan.replace('\n', "\r\n");
+        assert!(crlf.len() > MAX_PLAN_BYTES);
+        let folded = size(&crlf).expect("the plan is 65536 bytes once folded");
+        assert_eq!(folded, plan);
+        assert_eq!(folded.len(), 65_536);
+
+        let over = format!("{crlf}a");
+        counts::take_folded();
+        let text = "the plan between the marker lines is 65537 bytes; at most 65536 are accepted";
+        let expected = problems(Rule::Size, vec![text.to_owned()]);
+        assert_eq!(size(&over), Err(expected));
+        assert_eq!(counts::take_folded(), 0);
+    }
+
+    #[test]
+    fn the_text_outside_the_marker_lines_is_never_copied() {
+        let prose = "Prose.\r\n".repeat(1_048_576 / 8 + 1);
+        assert!(prose.len() > 1_048_576);
+        let plan = good_plan().replace('\n', "\r\n");
+        let reply = format!("{prose}{OPEN}\r\n{plan}{CLOSE}\r\n{prose}");
+        counts::take_folded();
+        let accepted = judge(&reply).expect("the reply is accepted");
+        assert_eq!(accepted.text, good_plan());
+        assert_eq!(counts::take_folded(), plan.len());
     }
 
     #[test]
@@ -1012,9 +1063,9 @@ mod tests {
 
         let unknown = task("t40", " wibble=1");
         let reply = framed(&format!("Assumptions: none\n\n{forty}{unknown}"));
-        reads::take();
+        counts::take_reads();
         refused(&reply, Rule::Count, FORTY_ONE);
-        assert_eq!(reads::take(), 0);
+        assert_eq!(counts::take_reads(), 0);
     }
 
     #[test]
@@ -1035,16 +1086,16 @@ mod tests {
             no_kind("Without a kind"),
             no_depends("Without depends"),
         ];
-        reads::take();
+        counts::take_reads();
         assert_eq!(judge(&reply), Err(problems(Rule::Written, expected)));
-        assert_eq!(reads::take(), 0);
+        assert_eq!(counts::take_reads(), 0);
 
         let empty_id = framed_with("id=first kind", "id= kind");
         refused(&empty_id, Rule::Written, &no_id("The first task"));
-        assert_eq!(reads::take(), 0);
+        assert_eq!(counts::take_reads(), 0);
         let wibble = framed_with("kind=implement", "kind=wibble");
         refused(&wibble, Rule::Written, &no_kind("The first task"));
-        assert_eq!(reads::take(), 0);
+        assert_eq!(counts::take_reads(), 0);
 
         let untitled = |title: &str| {
             let plan = good_plan().replace("The first task", title);
@@ -1058,16 +1109,16 @@ mod tests {
         refused(&untitled(&accented), Rule::Written, &no_id(&kept));
         let tab = untitled("The\tfirst task");
         refused(&tab, Rule::Written, &no_id("The<U+0009>first task"));
-        assert_eq!(reads::take(), 0);
+        assert_eq!(counts::take_reads(), 0);
     }
 
     #[test]
     fn a_warning_of_the_plan_reader_refuses_the_plan() {
         let unknown = framed_with("depends= -->", "depends= wibble=1 -->");
         let said = "unknown annotation attribute `wibble` in section `The first task`; ignored";
-        reads::take();
+        counts::take_reads();
         refused(&unknown, Rule::Reads, &reader_says(said));
-        assert_eq!(reads::take(), 1);
+        assert_eq!(counts::take_reads(), 1);
 
         let nowhere = framed_with("depends= -->", "depends= needs=nowhere -->");
         let said = "task `first` needs artifact `nowhere` that no task produces";
