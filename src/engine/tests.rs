@@ -27401,6 +27401,129 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
     );
 }
 
+/// A schema-4 run records the config it was started with, and a plain resume
+/// reads that one; a config given to an earlier resume with `--config` is not
+/// recorded, so the plain command a task-ceiling stop is given drops it. In
+/// case 1 that config raised the run ceiling; in case 2 it was given with
+/// `--budget`. The operator raises `[budgets] task_usd` in that config alone:
+/// giving the earlier flags again, as the note says, keeps them; the command
+/// alone does not.
+#[cfg(unix)]
+#[test]
+fn a_config_given_to_an_earlier_resume_is_kept_by_giving_it_again() {
+    let note = "note: a run ceiling given on an earlier command line \
+                and a config given to an earlier resume are not kept by this resume; \
+                to keep them, give them again on this command";
+    let case = |name: &str, ceilings: Option<(f64, f64)>, followed: bool| {
+        let (tree, repo) = temp_engine_repo("topology-resume-config");
+        let gate = fails_once_gate(&tree.path().join("gate-failed-once"));
+        let config = |run_usd: f64, task_usd: f64| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
+                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n{gate}"
+            )
+        };
+        let (run_usd, task_usd) = if ceilings.is_some() {
+            (1.0, 1.0)
+        } else {
+            (0.005, 0.01)
+        };
+        seed(
+            &repo,
+            "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n\
+             Make it.\n\n## Implement the gadget\n\
+             <!-- upstroke: id=t2 kind=implement depends=t1 -->\nMake it fit.\n",
+            Some(config(run_usd, task_usd).as_str()),
+        );
+        let stub = std::sync::Arc::new(TopologyStub::new(TOPOLOGY_STUB_EDIT, 0));
+        let source = SharedTopologyStubs(stub);
+        let mut start = topology_options(&repo);
+        start.budget_usd = ceilings.map(|(run, _)| run);
+        let first = run_with(&start, &source).expect("the run ends");
+        let id = first.run_id.clone();
+        until_released(&repo, &id);
+        assert_eq!(
+            first.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Run),
+            "{name}: the run ceiling stops the run first:\n{}",
+            first.render()
+        );
+        let second = tree.path().join("resume.toml");
+        fs::write(&second, config(1.0, 0.01)).expect("the second config");
+        let resumed = ceilings.map(|(_, resume)| resume);
+        let mut earlier = resume_options(&repo, &id);
+        earlier.private_root = None;
+        earlier.config_path = Some(second.clone());
+        earlier.budget_usd = resumed;
+        let stopped = resume_with(&earlier, &source).expect("the earlier resume ends");
+        until_released(&repo, &id);
+        let rendered = stopped.render();
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Task),
+            "{name}: the earlier resume stops at the task ceiling:\n{rendered}"
+        );
+        let stop_line = rendered
+            .lines()
+            .find(|line| line.starts_with("run stopped at its budget:"))
+            .unwrap_or_else(|| panic!("{name}: the report has no stop line:\n{rendered}"));
+        assert!(
+            stop_line.contains("[budgets] task_usd"),
+            "{name}: the stop line names the task ceiling: {stop_line}"
+        );
+        let continued = format!("continue with:\n    upstroke resume {id}\n{note}\n");
+        assert!(
+            rendered.contains(&continued),
+            "{name}: the plain command, then the note:\n{rendered}"
+        );
+        fs::write(&second, config(1.0, 1.0)).expect("the raised task ceiling");
+        let command = rendered
+            .lines()
+            .skip_while(|line| !line.ends_with("continue with:"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name}: no line follows `continue with:`"));
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(
+            words,
+            ["upstroke", "resume", id.as_str()],
+            "{name}: the printed command is this run's plain resume: {command}"
+        );
+        let mut follow = resume_options(&repo, &id);
+        follow.private_root = None;
+        if followed {
+            follow.config_path = Some(second);
+            follow.budget_usd = resumed;
+        }
+        let ended = resume_with(&follow, &source).expect("the last resume ends");
+        until_released(&repo, &id);
+        let stop = ended.budget_stop.as_ref();
+        let stop = stop.map(|stop| (stop.budget, stop.limit_usd));
+        (ended.outcome(), stop, committed(&ended, "t2"))
+    };
+    let run_stop = |limit_usd: f64| Some((crate::events::BudgetKind::Run, limit_usd));
+    let ceilings = Some((0.005, 0.015));
+    assert_eq!(
+        case("case 1, followed", None, true),
+        (RunOutcome::Complete, None, true),
+        "case 1, followed: --config again; the run completes and t2 is committed"
+    );
+    assert_eq!(
+        case("case 2, followed", ceilings, true),
+        (RunOutcome::BudgetExceeded, run_stop(0.015), false),
+        "case 2, followed: --config and --budget again; a run stop at 0.015, t2 not committed"
+    );
+    assert_eq!(
+        case("case 1, alone", None, false),
+        (RunOutcome::BudgetExceeded, run_stop(0.005), false),
+        "case 1, alone: the recorded config's 0.005 run ceiling stops the run, t2 not committed"
+    );
+    assert_eq!(
+        case("case 2, alone", ceilings, false),
+        (RunOutcome::Complete, None, true),
+        "case 2, alone: the run completes past the 0.015 the operator chose, t2 committed"
+    );
+}
+
 fn recorded_case_fold(repo: &Path, run_id: &str) -> (String, bool) {
     let line = fs::read_to_string(rundir::public_dir(repo, run_id).join("events.jsonl"))
         .expect("the run's event log")
