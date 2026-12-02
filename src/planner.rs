@@ -87,10 +87,10 @@ impl Rule {
             }
             Rule::Reads => "Write only what the plan grammar below reads without a warning.",
             Rule::Acceptance => {
-                "Give every task at least one acceptance criterion the reader reads: a list under a line that says Acceptance: is read as one."
+                "Give every task at least one acceptance criterion the reader reads, each of them one line as the reader reads it. A list is read as a task's criteria when it comes directly after a line that says Acceptance: and that line is a paragraph of its own, so leave a blank line above that line; a code block inside a criterion can make it more than one line, so write none there."
             }
             Rule::Graph => {
-                "Use each id once, name only this plan's ids in depends=, make no cycle, and make a task that needs= an artifact depend, directly or through others, on the first task whose out= names it."
+                "Use each id once, name only this plan's ids in depends=, make no cycle, and make a task that needs= an artifact depend, directly or through others, on the first task whose out= names it, unless the task is itself that first task."
             }
         }
     }

@@ -47,12 +47,12 @@ const GRAMMAR_ABOVE_KINDS: [&str; 3] = [
     "The plan grammar:",
     concat!(
         "- A task is a section: a heading line that starts with \"## \", then its annotation ",
-        "on the next line, then what the task is to do, then a line Acceptance: and a \"- \" ",
-        "line for each criterion.",
+        "on the next line, then what the task is to do, then a blank line, a line Acceptance: ",
+        "and a \"- \" line for each criterion.",
     ),
     concat!(
         "- The annotation is one HTML comment: <!-- upstroke: id=<id> kind=<kind> ",
-        "depends=<ids> paths=<paths> -->. An id is lower-case letters, digits and hyphens.",
+        "depends=<ids> paths=<paths> -->.",
     ),
 ];
 
@@ -153,11 +153,10 @@ fn lines(texts: &[&str]) -> String {
 /// The longest prefix of `text` of at most 200 bytes that ends on a character
 /// boundary.
 fn cut(text: &str) -> &str {
-    let mut end = text.len().min(PROBLEM_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    &text[..end]
+    (0..=text.len().min(PROBLEM_BYTES))
+        .rev()
+        .find_map(|end| text.get(..end))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
