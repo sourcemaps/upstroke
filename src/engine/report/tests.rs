@@ -196,10 +196,16 @@ fn report_layout_keeps_the_budget_resume_command_on_its_own_line() {
         "{rendered:?}"
     );
     assert!(rendered.starts_with("run: run-1\nbranch: upstroke/run-1 (return with: git switch -)\ngates: check [from config]\n"), "{rendered:?}");
+    assert!(
+        !rendered.lines().any(|line| line.starts_with("note:")),
+        "a run-ceiling stop's command is given no note: {rendered:?}"
+    );
 }
 
 #[test]
 fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
+    let note = "note: a run ceiling given on an earlier command line is not kept by this resume; \
+                to keep it, set [budgets] run_usd to that ceiling before resuming";
     let mut report = report();
     report.budget_stop = Some(events::BudgetExceeded {
         budget: events::BudgetKind::Task,
@@ -208,11 +214,18 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
         task: "t1".to_owned(),
     });
     let rendered = report.render();
-    assert!(
-        rendered.contains("continue with:\n    upstroke resume run-1\n"),
-        "{rendered:?}"
-    );
+    let continued = format!("continue with:\n    upstroke resume run-1\n{note}\n");
+    assert!(rendered.contains(&continued), "{rendered:?}");
     assert!(!rendered.contains("--budget"), "{rendered:?}");
+    assert_eq!(
+        RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task)),
+        Some(note)
+    );
+    assert_eq!(RunReport::budget_stop_resume_note(None), Some(note));
+    assert_eq!(
+        RunReport::budget_stop_resume_note(Some(events::BudgetKind::Run)),
+        None
+    );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Run)),
         "upstroke resume run-1 --budget <usd>"

@@ -887,6 +887,18 @@ impl RunReport {
         }
     }
 
+    pub(crate) fn budget_stop_resume_note(
+        stopped_at: Option<events::BudgetKind>,
+    ) -> Option<&'static str> {
+        match stopped_at {
+            Some(events::BudgetKind::Run) => None,
+            Some(events::BudgetKind::Task) | None => Some(
+                "note: a run ceiling given on an earlier command line is not kept by this resume; \
+                 to keep it, set [budgets] run_usd to that ceiling before resuming",
+            ),
+        }
+    }
+
     pub fn render(&self) -> String {
         let mut out = util::terminal::TerminalLines::default();
         out.push(format_args!("run: {}", self.run_id));
@@ -1065,13 +1077,14 @@ impl RunReport {
                     "{stopped}. Committed tasks are on {}; raise the ceiling and continue with:",
                     self.branch
                 ));
+                let kind = self.budget_stop.as_ref().map(|stop| stop.budget);
                 out.push(format_args!(
                     "    {}",
-                    Self::budget_stop_resume_command(
-                        &self.run_id,
-                        self.budget_stop.as_ref().map(|stop| stop.budget)
-                    )
+                    Self::budget_stop_resume_command(&self.run_id, kind)
                 ));
+                if let Some(note) = Self::budget_stop_resume_note(kind) {
+                    out.push(format_args!("{note}"));
+                }
             }
             RunOutcome::Parked => {
                 out.push(format_args!(
