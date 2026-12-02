@@ -6,29 +6,16 @@
     clippy::disallowed_macros
 )]
 
-//! The contract between the planner and the agent it will ask for a plan: the
-//! two marker lines the plan goes between, the limits the plan is held to, the
-//! rules the prompt states and the judge of the reply enforces, and the visible
-//! form in which a problem's text shows a character the judge refuses.
-
 pub mod reply;
 pub mod request;
 
-/// The line that opens the plan in a reply.
 pub const OPEN: &str = "=====UPSTROKE PLAN=====";
-/// The line that closes the plan in a reply.
 pub const CLOSE: &str = "=====END UPSTROKE PLAN=====";
-/// The most bytes the plan between the two marker lines may hold.
 pub const MAX_PLAN_BYTES: usize = 65_536;
-/// The most bytes one line of the plan may hold.
 pub const MAX_LINE_BYTES: usize = 1_000;
-/// The most tasks a plan may hold.
 pub const MAX_TASKS: usize = 40;
-/// The most bytes a brief may hold.
 pub const MAX_BRIEF_BYTES: usize = 65_536;
 
-/// A rule the prompt states and the judge holds a reply to, in the order the
-/// prompt lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
     Markers,
@@ -45,7 +32,6 @@ pub enum Rule {
 }
 
 impl Rule {
-    /// Every rule, in the order the prompt lists them.
     pub const ALL: [Rule; 11] = [
         Rule::Markers,
         Rule::Size,
@@ -60,7 +46,6 @@ impl Rule {
         Rule::Graph,
     ];
 
-    /// The rule as the prompt tells it to the agent: one line, ending with `.`.
     pub fn tells(self) -> &'static str {
         match self {
             Rule::Markers => {
@@ -96,16 +81,12 @@ impl Rule {
     }
 }
 
-/// One problem the judge found in a reply; `text` is one line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
     pub rule: Rule,
     pub text: String,
 }
 
-/// Whether the judge refuses `c` in a plan: a control character other than the
-/// line feed and the tab, a line or paragraph separator, or a bidirectional
-/// control.
 pub fn refused_character(c: char) -> bool {
     match c {
         '\n' | '\t' => false,
@@ -115,8 +96,6 @@ pub fn refused_character(c: char) -> bool {
     }
 }
 
-/// `text` with every refused character, line feed and tab spelled out as
-/// `<U+XXXX>`, so that a problem's text stays one line a person can read.
 pub fn visible(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
