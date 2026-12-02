@@ -2819,11 +2819,16 @@ mod tests {
         Fails(crate::error::ProcessFate),
     }
 
+    struct RunnerCall {
+        invocation: String,
+        timeout: Duration,
+        stdin: Vec<u8>,
+    }
+
     struct Scripted {
         calls: Vec<Call>,
         built: std::sync::Mutex<Vec<(String, Option<String>)>>,
-        ran: std::sync::Mutex<Vec<String>>,
-        timeouts: std::sync::Mutex<Vec<Duration>>,
+        ran: std::sync::Mutex<Vec<RunnerCall>>,
         fails_at: Option<ScriptedStage>,
         stems: std::sync::Mutex<Vec<String>>,
     }
@@ -2833,7 +2838,6 @@ mod tests {
             calls,
             built: std::sync::Mutex::new(Vec::new()),
             ran: std::sync::Mutex::new(Vec::new()),
-            timeouts: std::sync::Mutex::new(Vec::new()),
             fails_at: None,
             stems: std::sync::Mutex::new(Vec::new()),
         }
@@ -2902,12 +2906,12 @@ mod tests {
         ) -> Result<crate::agent::ProcessOutput, crate::runner::RunnerError> {
             let mut ran = self.ran.lock().expect("the calls run");
             let index = ran.len();
-            ran.push(request.invocation.render());
+            ran.push(RunnerCall {
+                invocation: request.invocation.render(),
+                timeout: request.timeout,
+                stdin: request.command.stdin.clone(),
+            });
             drop(ran);
-            self.timeouts
-                .lock()
-                .expect("the timeouts asked")
-                .push(request.timeout);
             match self.calls.get(index) {
                 Some(Call::Reply(reply)) => {
                     std::thread::sleep(reply.after);
@@ -3084,7 +3088,7 @@ mod tests {
         assert_eq!(outcome.invocations, 1);
         assert_eq!(judged, 0, "the judge was not asked");
         assert_eq!(
-            *helper.timeouts.lock().expect("the timeouts asked"),
+            helper.timeouts(),
             [budget],
             "the clock read zero before the call, so the call had the whole budget"
         );
@@ -3193,6 +3197,15 @@ mod tests {
             }
             Ok(())
         }
+
+        fn timeouts(&self) -> Vec<Duration> {
+            self.ran
+                .lock()
+                .expect("the calls run")
+                .iter()
+                .map(|call| call.timeout)
+                .collect()
+        }
     }
 
     #[test]
@@ -3247,7 +3260,13 @@ mod tests {
                 "{session:?}"
             );
             assert_eq!(
-                *helper.ran.lock().expect("the calls run"),
+                helper
+                    .ran
+                    .lock()
+                    .expect("the calls run")
+                    .iter()
+                    .map(|call| call.invocation.as_str())
+                    .collect::<Vec<_>>(),
                 ["k0.g0.a1.review_pass0.o0", "k0.g0.a1.review_reask0.o0"],
                 "{session:?}"
             );
@@ -3491,7 +3510,7 @@ mod tests {
             other => panic!("the caller's budget still had room: {other:?}"),
         }
         assert_eq!(judged, 1, "the judge read the answer once");
-        let timeouts = helper.timeouts.lock().expect("the timeouts asked");
+        let timeouts = helper.timeouts();
         assert!(timeouts[0] > Duration::ZERO, "{timeouts:?}");
         assert!(timeouts[0] < Duration::from_secs(2), "{timeouts:?}");
     }
@@ -3605,6 +3624,14 @@ mod tests {
 
     #[test]
     fn a_second_opinion_reask_sends_the_reask_text_exactly_and_writes_its_own_reask_transcript() {
+        const REASK_TEXT: &str = "Your previous answer did not contain a parseable verdict. \
+            Reply with NOTHING except a single fenced JSON block, replacing every placeholder:\n\
+            \n\
+            ```json\n\
+            {\"pass\": <true or false>, \"reasons\": [<why>], \"required_changes\": \
+            [<what must change>], \"needs_human\": <true or false>}\n\
+            ```\n";
+
         let task = task();
         let tree = review_tree("review-reask-pins");
         let root = tree.path().to_path_buf();
@@ -3640,10 +3667,21 @@ mod tests {
         let first = &built[0].0;
         assert_eq!(
             built[1].0,
-            format!("{first}\n{REASK_PROMPT}"),
+            format!("{first}\n{REASK_TEXT}"),
             "without a session, the re-ask is the first prompt, a newline and the re-ask text"
         );
         assert_eq!(built[1].1, None, "without a session, nothing is resumed");
+        let ran = helper.ran.lock().expect("the calls run");
+        assert_eq!(ran.len(), 2, "without a session, two calls ran");
+        for (i, call) in ran.iter().enumerate() {
+            let prompt = built[i].0.as_bytes();
+            assert!(
+                call.stdin == prompt,
+                "without a session, call {i}'s stdin has {} bytes, its prompt {}",
+                call.stdin.len(),
+                prompt.len()
+            );
+        }
         for name in names {
             assert!(
                 plain.join(name).is_file(),
@@ -3671,7 +3709,7 @@ mod tests {
         let outcome = review_with(&helper, resumed.as_path());
         let built = helper.built.lock().expect("the built commands");
         assert_eq!(
-            built[1].0, REASK_PROMPT,
+            built[1].0, REASK_TEXT,
             "with a session, the re-ask is the re-ask text alone"
         );
         assert_eq!(
@@ -3679,6 +3717,17 @@ mod tests {
             Some("pin-session"),
             "with a session, the re-ask resumes the first reply's session"
         );
+        let ran = helper.ran.lock().expect("the calls run");
+        assert_eq!(ran.len(), 2, "with a session, two calls ran");
+        for (i, call) in ran.iter().enumerate() {
+            let prompt = built[i].0.as_bytes();
+            assert!(
+                call.stdin == prompt,
+                "with a session, call {i}'s stdin has {} bytes, its prompt {}",
+                call.stdin.len(),
+                prompt.len()
+            );
+        }
         assert_eq!(
             outcome.transcript,
             resumed.join(names[1]),
