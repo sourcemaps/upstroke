@@ -8,6 +8,8 @@ use serde::Serialize;
 
 use crate::util::rfc3339_utc;
 
+mod claude;
+
 pub const SCHEMA: u64 = 1;
 
 #[derive(Debug, Clone, PartialEq)]
