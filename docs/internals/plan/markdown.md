@@ -120,3 +120,12 @@ so. `plan::detect` is not asked either: it chooses a plan's adapter, and
 an edit file has one reader. So a section whose heading is underlined
 with `---` is read here as in a plan, even alone in a file that
 `plan::detect` would refuse.
+
+## `.map_or(raw, |above| above.trim_end_matches(' ')),`
+
+The reader's heading span starts at the `#`, or at a setext heading's
+first character, after the up to three spaces its line may be indented
+by. Those spaces are part of the heading's line, not of the text above
+it, so they are trimmed and the preamble ends where that line begins.
+The offset is one into the source the reader parsed, and it is valid in
+`raw` as well: `parser_source` turns a lone CR into an LF byte for byte.
