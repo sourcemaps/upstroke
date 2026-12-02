@@ -296,6 +296,11 @@ mod tests {
         r#""disclaimer":"text","can_purchase_credits":false,"can_toggle":false}"#,
     );
 
+    // The two answers in these tests, camlclaude's and cl84claude's, are rebuilt from the record of
+    // two answers captured on 2026-12-02. The record kept `seven_day_breakdown.as_of` only as a
+    // string of 32 characters, so this constant's `as_of` and `CL84CLAUDE_SEVEN_DAY_BREAKDOWN`'s
+    // are reconstructed: the tests that use them show the recorded figures and resets are read, not
+    // that the judge took the dates those answers carried.
     const CAMLCLAUDE_SEVEN_DAY_BREAKDOWN: &str = concat!(
         r#"{"as_of":"2026-12-02T12:20:47.412345+00:00","#,
         r#""window_started_at":"2026-11-30T12:00:00.000000+00:00","rows":["#,
@@ -515,11 +520,12 @@ mod tests {
         let init = "{\"type\":\"system\",\"subtype\":\"init\"}\n";
         let expected = judge(&alone, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
         assert_eq!(expected.windows.five_hour, camlclaude_five_hour());
+        let expected = Ok(expected);
         for output in [
             format!("{other_answer}{init}{alone}"),
             format!("{alone}{other_answer}{init}"),
         ] {
-            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected.clone()));
+            assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
         }
     }
 
@@ -902,8 +908,9 @@ mod tests {
         let mut reordered = without(&members, "limits");
         reordered.reverse();
         assert_eq!(reordered.len(), 37);
+        let expected = Ok(expected);
         let output = answer(&reordered);
-        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected.clone()));
+        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
         let nested = String::from(r#"{"nested":[1,2,{"a":null}]}"#);
         reordered.push((String::from("new_member"), nested));
         let five_hour = swap_once(CAMLCLAUDE_FIVE_HOUR, "}", r#","new_field":"x"}"#);
@@ -917,7 +924,7 @@ mod tests {
         set(&mut reordered, "seven_day", &seven_day);
         set(&mut reordered, "model_scoped", &model_scoped);
         let output = answer(&reordered);
-        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), Ok(expected));
+        assert_eq!(judge(&output, CAMLCLAUDE_RECEIVED), expected);
     }
 
     #[test]
