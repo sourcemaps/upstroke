@@ -648,12 +648,33 @@ for a fact the projection already carries.
 
 ## `pub(crate) fn budget_resume_command(run_id: &str) -> String {`
 
-The command that continues a run stopped at its budget. `render` prints
-it on its own line under the stop, and `upstroke amend --dry-run` gives
-it for a run stopped at its budget, so both name one command and neither
-can drift from the other. `<usd>` stays a placeholder: the report does
-not know the next ceiling, and a value written here would be a claim
-about the operator's config.
+The command for a run stopped at its run ceiling:
+`upstroke resume <id> --budget <usd>`, which replaces the ceiling that
+stopped it. `budget_stop_resume_command`, below, gives it for that stop
+and for no other. `<usd>` stays a placeholder: the report does not know
+the next ceiling, and a value written here would be a claim about the
+operator's config.
+
+## `pub(crate) fn budget_stop_resume_command(`
+
+The command that continues a run stopped at a budget, chosen by the
+ceiling the stop records. A stop at the run ceiling is given
+`budget_resume_command`'s `upstroke resume <id> --budget <usd>`. A stop at
+a task ceiling, or one whose kind is not recorded, is given
+`upstroke resume <id>`, with no `--budget`.
+
+`--budget` replaces only the run ceiling: `effective_budgets`, in the
+preflight module, takes `run_usd` from the flag and `task_usd` from the
+config, and a resume reads `[budgets] task_usd` again from the config.
+Following `--budget <usd>` after a task stop would set a run ceiling and
+leave the task ceiling that stopped the run where it was
+(`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`). A stop whose kind is not
+recorded is not assumed to be the run's.
+
+`render` prints its answer on its own line under the stop, and
+`upstroke amend --dry-run` builds its hint for a run stopped at its budget
+from it (`amend`'s `resume_hint`, with `--amend <file>` after it), so the
+two name one command for each stop and neither can drift from the other.
 
 ## `pub fn render(&self) -> String {`
 

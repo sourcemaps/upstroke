@@ -53,12 +53,13 @@ the fold's help, which is not built. So the command says the run is not checked 
 resume that takes an edit file, which asks the fold itself after its recovery and before it
 dispatches anything: the command that resumes the run, with `--amend <file>` after it. `<file>` is
 printed as written and no path is put into the command: a path is not shell text, and an edit read
-from a pipe cannot be read again. `resume_hint` words the command from the run's id and its
-outcome, and is handed nothing else. For a
-run stopped at its budget, that is the command the run-end report gives,
-`upstroke resume <id> --budget <usd>`, written by the report's own
-`RunReport::budget_resume_command`, so the two cannot drift; a parked run is given
-`upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
+from a pipe cannot be read again. `resume_hint` words the command from the run's id, its
+outcome and the stop's recorded kind (`Observed::budget_stop`), and is handed nothing else. For a
+run stopped at its budget, that is the command the run-end report gives for the same stop,
+written by the report's own `RunReport::budget_stop_resume_command`, so the two cannot drift:
+`upstroke resume <id> --budget <usd>` for a stop at the run ceiling, and `upstroke resume <id>`,
+with no `--budget`, for a stop at a task ceiling or one whose kind is not recorded. A parked run
+is given `upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
 about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
@@ -127,8 +128,9 @@ warning when the run is live. Then the answer:
 - **File problems:** each problem.
 - **Stopped:** why the run was not checked, and the resume that takes an edit file, which asks the
   fold itself after its recovery and before it dispatches anything: the command that resumes the
-  run, for a budget stop the run-end report's, from `RunReport::budget_resume_command`, with
-  `--amend <file>` after it, printed as written.
+  run, for a budget stop the run-end report's for the same stop, from
+  `RunReport::budget_stop_resume_command` (`--budget <usd>` for the run ceiling, none for a task
+  ceiling), with `--amend <file>` after it, printed as written.
 
 Last, always, `nothing was appended or written`.
 
