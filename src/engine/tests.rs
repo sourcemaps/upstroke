@@ -27008,7 +27008,7 @@ fn a_task_budget_stop_projects_the_task_it_names() {
         Some(
             format!(
                 "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
-                 [budgets]\ntask_usd = 0.01\n\n\
+                 [budgets]\nrun_usd = 1.0\ntask_usd = 0.01\n\n\
                  [[gates]]\nname = \"fails-once\"\n\
                  cmd = \"if [ -e agent-output.txt ] && [ ! -e '{}' ]; then : > '{}'; exit 1; fi\"\n",
                 failed_once.display(),
@@ -27080,6 +27080,112 @@ fn a_task_budget_stop_projects_the_task_it_names() {
             .sum::<usize>(),
         settled_attempts(&events),
         "every attempt the log settles is in the report: {report:#?}"
+    );
+
+    let rendered = report.render();
+    assert!(
+        rendered.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            report.run_id
+        )),
+        "the report continues a task stop with a plain resume:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("--budget"),
+        "the report names no run ceiling flag for a task stop:\n{rendered}"
+    );
+
+    let edits = tree.path().join("amend edits");
+    fs::create_dir(&edits).expect("the edit file's directory");
+    let edit = edits.join("revised widget.md");
+    fs::write(
+        &edit,
+        "## Revised widget\n<!-- upstroke: id=t1 -->\nRevised text.\n",
+    )
+    .expect("the edit file");
+
+    until_released(&repo, &report.run_id);
+    let mut raised = resume_options(&repo, &report.run_id);
+    raised.private_root = None;
+    raised.budget_usd = Some(1.0);
+    let again = resume_with(&raised, &source).expect("the resume under a raised run ceiling ends");
+    assert_eq!(
+        again
+            .budget_stop
+            .as_ref()
+            .map(|stop| (stop.budget, stop.limit_usd)),
+        Some((crate::events::BudgetKind::Task, 0.01)),
+        "a raised run ceiling does not lift the task ceiling: {again:#?}"
+    );
+
+    until_released(&repo, &report.run_id);
+    let config = repo.join("upstroke.toml");
+    let configured = fs::read_to_string(&config).expect("the repository's config");
+    let raised_task = configured.replace("task_usd = 0.01", "task_usd = 0.015");
+    assert_ne!(
+        raised_task, configured,
+        "the config sets the task ceiling: {configured}"
+    );
+    fs::write(&config, raised_task).expect("the raised task ceiling");
+
+    let dry = crate::amend::dry_run(&repo, &report.run_id, &edit)
+        .expect("the dry run answers")
+        .render();
+    let command = dry
+        .lines()
+        .find_map(|line| line.split_once("before it dispatches anything: "))
+        .map(|(_, command)| command)
+        .unwrap_or_else(|| panic!("the dry run prints a command to continue with:\n{dry}"));
+
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let [program, verb, named, rest @ ..] = words.as_slice() else {
+        panic!("the printed command names a program, a verb and a run: {command}");
+    };
+    assert_eq!(
+        [*program, *verb, *named],
+        ["upstroke", "resume", report.run_id.as_str()],
+        "the printed command resumes this run: {command}"
+    );
+    let mut follow = resume_options(&repo, &report.run_id);
+    follow.private_root = None;
+    let mut amended = false;
+    for pair in rest.chunks(2) {
+        match pair {
+            ["--budget", "<usd>"] => follow.budget_usd = Some(0.015),
+            ["--amend", "<file>"] => {
+                let offer = crate::amend::offer(&follow.repo_root, &follow.run_id, &edit)
+                    .expect("the offer composes");
+                let applied = offer.apply_to(
+                    "The widget's task is revised after its task ceiling stopped the run."
+                        .to_owned(),
+                    &mut follow,
+                );
+                assert!(
+                    matches!(applied, Ok(true)),
+                    "the offer applies: {applied:?}"
+                );
+                amended = true;
+            }
+            other => panic!("a word this test does not follow: {other:?} in {command}"),
+        }
+    }
+    assert!(amended, "the printed command names --amend: {command}");
+
+    let followed = resume_with(&follow, &source).expect("the followed command's resume ends");
+    until_released(&repo, &report.run_id);
+    assert_eq!(
+        followed.outcome(),
+        RunOutcome::Complete,
+        "the run completes when the printed command is followed: {command}, stop={:?}",
+        followed.budget_stop
+    );
+    let amendments = log_events(&repo, &report.run_id)
+        .iter()
+        .filter(|event| event["event"] == "plan_amended")
+        .count();
+    assert_eq!(
+        amendments, 1,
+        "the followed command appended one `plan_amended`"
     );
 }
 
