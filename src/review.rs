@@ -499,7 +499,7 @@ struct Ask<'a> {
     settings_stem: &'a str,
     transcripts: [&'a Path; 2],
     timeout: Duration,
-    clock: Instant,
+    clock: &'a dyn Fn() -> Duration,
     noun: &'a str,
     pass: &'a str,
     accept: Acceptance,
@@ -611,7 +611,7 @@ fn ask_twice<T>(
                 ));
             }
         };
-        let remaining = ask.timeout.saturating_sub(ask.clock.elapsed());
+        let remaining = ask.timeout.saturating_sub((ask.clock)());
         if remaining.is_zero() {
             return Ok(AskOutcome {
                 result: Asked::Unavailable {
@@ -679,7 +679,7 @@ fn ask_twice<T>(
             }
         };
         let returned =
-            matches!(ask.accept, Acceptance::CompletedWithinBudget).then(|| ask.clock.elapsed());
+            matches!(ask.accept, Acceptance::CompletedWithinBudget).then(|| (ask.clock)());
 
         last_path = if invocation == 1 {
             ask.transcripts[0].to_path_buf()
@@ -860,7 +860,7 @@ pub fn run_review(
         settings_stem: &settings_stem,
         transcripts: [&transcript, &reask_transcript],
         timeout: cx.timeout,
-        clock: started,
+        clock: &|| started.elapsed(),
         noun: "review",
         pass: "review pass",
         accept: Acceptance::AsReturned,
@@ -2938,6 +2938,17 @@ mod tests {
         timeout: Duration,
         accept: Acceptance,
     ) -> (Result<AskOutcome<()>, AskError>, u32) {
+        let started = Instant::now();
+        ask_scripted_on(helper, root, timeout, accept, &|| started.elapsed())
+    }
+
+    fn ask_scripted_on(
+        helper: &Scripted,
+        root: &Path,
+        timeout: Duration,
+        accept: Acceptance,
+        clock: &dyn Fn() -> Duration,
+    ) -> (Result<AskOutcome<()>, AskError>, u32) {
         let profile = profile_for("scripted", "test-model", "review", Effort::High);
         let transcript = root.join("scripted-review.json");
         let reask_transcript = root.join("scripted-review-reask.json");
@@ -2949,7 +2960,7 @@ mod tests {
             settings_stem: "scripted-review",
             transcripts: [&transcript, &reask_transcript],
             timeout,
-            clock: Instant::now(),
+            clock,
             noun: "review",
             pass: "review pass",
             accept,
@@ -3189,6 +3200,7 @@ mod tests {
             };
             let yes = reply(OutcomeStatus::Completed, "yes");
             let helper = scripted(vec![Call::Reply(first), Call::Reply(yes)]);
+            let started = Instant::now();
             let ask = Ask {
                 adapter: &helper,
                 profile: &profile,
@@ -3197,7 +3209,7 @@ mod tests {
                 settings_stem: "judge-review",
                 transcripts: [&transcript, &reask_transcript],
                 timeout: Duration::from_secs(60),
-                clock: Instant::now(),
+                clock: &|| started.elapsed(),
                 noun: "review",
                 pass: "review pass",
                 accept: Acceptance::AsReturned,
@@ -3446,7 +3458,7 @@ mod tests {
             settings_stem: "instant-review",
             transcripts: [&transcript, &reask_transcript],
             timeout: Duration::from_secs(10),
-            clock,
+            clock: &|| clock.elapsed(),
             noun: "review",
             pass: "review pass",
             accept: Acceptance::AsReturned,
