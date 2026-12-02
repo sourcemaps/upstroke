@@ -27,6 +27,15 @@ the heading block to the start of the next `##`/`###` heading.
 Every upstroke annotation written inline on the heading line itself,
 in order; the sink takes the first and warns for the rest.
 
+## `pub(super) heading_start: usize,`
+
+Byte offset of the section's heading in the text the reader parsed:
+where the heading's span starts, at its `#` or at a setext heading's
+first character, after any indentation. The section before ends at the
+same offset. The offset holds in the raw text as well, which is where
+`super::preamble` cuts it: `parser_source` replaces each lone carriage
+return with a line feed byte for byte, so no byte moves.
+
 ## `struct HeadingScan {`
 
 Heading state while scanning: accumulated title text, the heading block

@@ -121,6 +121,28 @@ an edit file has one reader. So a section whose heading is underlined
 with `---` is read here as in a plan, even alone in a file that
 `plan::detect` would refuse.
 
+## `pub fn preamble(raw: &str) -> &str {`
+
+The text above the first section's heading, where that heading is the
+one the plan reader finds: the first section `split_sections` returns,
+the section reader the plan reader and `parse_edit_file` share. It is
+not a scan of raw lines for the first that starts with `## `, which
+would put the first task where the reader does not. A heading indented
+by up to three spaces is still a heading, so it ends the preamble. A
+`##` line inside a fenced block is code, and one in a blockquote or a
+list item is quoted material, so neither ends it. An `Acceptance`,
+`Done when` or `Success criteria` heading labels the criteria of the
+section above rather than opening one, so it is not a section: above the
+first section it stays in the preamble, which runs on to the next
+heading.
+
+When the reader finds no section, the preamble is the whole text. The
+section reader's warnings are dropped here; the plan reader raises the
+same ones when it reads the text.
+
+The planner's judge checks the lines above the first task through this
+function, so the judge and the reader agree on where that task begins.
+
 ## `.map_or(raw, |above| above.trim_end_matches(' ')),`
 
 The reader's heading span starts at the `#`, or at a setext heading's
@@ -129,3 +151,23 @@ by. Those spaces are part of the heading's line, not of the text above
 it, so they are trimmed and the preamble ends where that line begins.
 The offset is one into the source the reader parsed, and it is valid in
 `raw` as well: `parser_source` turns a lone CR into an LF byte for byte.
+
+## `pub fn checklist_lines(raw: &str) -> Vec<usize> {`
+
+The line, counted from 1, of every checklist box the plan reader's
+parser marks. It runs that parser over `parser_source`'s text with the
+reader's options and keeps each `TaskListMarker` event; it does not test
+lines for `- [ ]`. So it agrees with the reader: a box in a quoted item,
+a nested item or a numbered item is marked, `[x]` and `[X]` as well as
+`[ ]`; a box inside a fenced or indented code block is not, and neither
+is `[y]`.
+
+A lone carriage return ends a line here as it does for the reader, since
+`parser_source` has turned it into a line feed; a CRLF counts once.
+
+It is one forward pass. The parser yields the markers in ascending
+offset order, so each marker's line is counted on from the previous
+marker's, never again from the start of the text, and the work stays
+linear in the text's length however many boxes it holds, as every scan
+the planner's judge makes of a reply must be. The judge refuses a plan
+with any line this returns.
