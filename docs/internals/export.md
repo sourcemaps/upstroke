@@ -104,9 +104,10 @@ amendment begins, once for each amendment an attempt precedes with no other
 amendment between them, and never otherwise; one such prefix observation is
 held at a time, released before the next is made, so the export holds up to
 two observations where an unamended log needs one. Each prefix observation
-re-reads the frozen plan and checks its digest, so a frozen plan removed or
-changed while an amended run is being exported ends that export in an error;
-it never exports another plan's text.
+re-reads the frozen plan and checks its digest against the recorded value. A
+read failure, including a missing plan, or a digest mismatch ends the export
+in an error. Changes after the last plan read escape detection. Any frozen
+plan text in a row comes from bytes with the recorded digest.
 
 ## `fn build_row_4(`
 
