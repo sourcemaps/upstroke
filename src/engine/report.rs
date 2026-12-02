@@ -877,6 +877,16 @@ impl RunReport {
         format!("upstroke resume {run_id} --budget <usd>")
     }
 
+    pub(crate) fn budget_stop_resume_command(
+        run_id: &str,
+        stopped_at: Option<events::BudgetKind>,
+    ) -> String {
+        match stopped_at {
+            Some(events::BudgetKind::Run) => Self::budget_resume_command(run_id),
+            Some(events::BudgetKind::Task) | None => format!("upstroke resume {run_id}"),
+        }
+    }
+
     pub fn render(&self) -> String {
         let mut out = util::terminal::TerminalLines::default();
         out.push(format_args!("run: {}", self.run_id));
@@ -1057,7 +1067,10 @@ impl RunReport {
                 ));
                 out.push(format_args!(
                     "    {}",
-                    Self::budget_resume_command(&self.run_id)
+                    Self::budget_stop_resume_command(
+                        &self.run_id,
+                        self.budget_stop.as_ref().map(|stop| stop.budget)
+                    )
                 ));
             }
             RunOutcome::Parked => {
