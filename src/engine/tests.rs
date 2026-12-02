@@ -27197,8 +27197,9 @@ fn a_task_budget_stop_projects_the_task_it_names() {
 #[cfg(unix)]
 #[test]
 fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() {
-    let note = "note: a run ceiling given on an earlier command line is not kept by this \
-                resume; to keep it, set [budgets] run_usd to that ceiling before resuming";
+    let note = "note: a run ceiling given on an earlier command line \
+                and a config given to an earlier resume are not kept by this resume; \
+                to keep them, give them again on this command";
     let scenario = |name: &str, whole: bool| {
         let raised = name.starts_with('A');
         let (configured, given) = if raised { (0.005, 1.0) } else { (1.0, 0.015) };
