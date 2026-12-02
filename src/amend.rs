@@ -1204,7 +1204,15 @@ mod tests {
             Some(BudgetKind::Task),
         );
         assert!(render.contains(&command), "{command}: {render}");
-        assert!(!render.contains("--budget"), "{render}");
+        let mut lines = render.lines();
+        let not_checked_line = lines
+            .find(|text| text.starts_with("not checked:"))
+            .expect("a line starts with `not checked:`");
+        let note_line = lines.next().expect("a line follows `not checked:`");
+        assert_eq!(note_line, note, "the note follows `not checked:`");
+        for advice in [not_checked_line, note_line] {
+            assert!(!advice.contains("--budget"), "{advice}");
+        }
         assert!(!stopped.admitted());
     }
 
