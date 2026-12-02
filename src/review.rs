@@ -467,15 +467,15 @@ pub fn profile_for(agent: &str, model: &str, name: &str, effort: Effort) -> Work
     }
 }
 
-fn unavailable_after_error(
+fn unavailable_after_error<T>(
     stage: &str,
     error: UpstrokeError,
     cost_usd: Option<f64>,
     invocations: u32,
     transcript: PathBuf,
-) -> ReviewOutcome {
-    ReviewOutcome {
-        result: ReviewResult::Unavailable {
+) -> AskOutcome<T> {
+    AskOutcome {
+        result: Asked::Unavailable {
             status: OutcomeStatus::AgentError,
             detail: format!("{stage}: {error}"),
             limit_message: None,
@@ -487,27 +487,62 @@ fn unavailable_after_error(
     }
 }
 
-pub fn run_review(
-    cx: &ReviewCx<'_>,
+struct Ask<'a> {
+    adapter: &'a dyn AgentAdapter,
+    profile: &'a WorkerProfile,
+    workspace: &'a Path,
+    settings_dir: &'a Path,
+    settings_stem: &'a str,
+    transcripts: [&'a Path; 2],
+    timeout: Duration,
+    clock: Instant,
+    noun: &'a str,
+    pass: &'a str,
+}
+
+enum Judged<T> {
+    Accepted(T),
+    Reask(String),
+}
+
+#[derive(Debug)]
+enum Asked<T> {
+    Accepted(T),
+    Unavailable {
+        status: OutcomeStatus,
+        detail: String,
+        limit_message: Option<String>,
+    },
+    Unanswered,
+}
+
+#[derive(Debug)]
+struct AskOutcome<T> {
+    result: Asked<T>,
+    cost_usd: Option<f64>,
+    invocations: u32,
+    transcript: PathBuf,
+    never_started: bool,
+}
+
+fn ask_twice<T>(
+    ask: &Ask<'_>,
     runner: &dyn Runner,
     invocations: &ReviewInvocations,
-) -> Result<ReviewOutcome, UpstrokeError> {
-    let full_prompt = materialize_prompt(cx)?;
-    let started = Instant::now();
-    let reviews_dir = cx.reviews_dir;
-    let suffix = cx.lens.file_suffix();
-    let transcript = reviews_dir.join(format!("{}{suffix}-review.json", cx.stem));
-    let mut last_path = transcript.clone();
-    let settings_path = match cx.adapter.materialize_permissions(
-        &cx.profile,
+    first: &str,
+    judge: &mut dyn FnMut(&str) -> Judged<T>,
+) -> Result<AskOutcome<T>, UpstrokeError> {
+    let mut last_path = ask.transcripts[0].to_path_buf();
+    let settings_path = match ask.adapter.materialize_permissions(
+        ask.profile,
         &[],
-        cx.settings_dir,
-        &format!("{}{suffix}-review", cx.stem),
+        ask.settings_dir,
+        ask.settings_stem,
     ) {
         Ok(path) => path,
         Err(error) => {
             return Ok(unavailable_after_error(
-                "review permission setup failed",
+                &format!("{} permission setup failed", ask.noun),
                 error,
                 None,
                 0,
@@ -518,26 +553,27 @@ pub fn run_review(
 
     let mut cost = None;
     let mut session = None;
+    let mut reask = String::new();
     for invocation in 1..=2u32 {
         let resume = (invocation > 1).then(|| session.clone()).flatten();
         let prompt = match (invocation, &resume) {
-            (1, _) => full_prompt.clone(),
-            (_, Some(_)) => REASK_PROMPT.to_owned(),
-            (_, None) => format!("{full_prompt}\n{REASK_PROMPT}"),
+            (1, _) => first.to_owned(),
+            (_, Some(_)) => reask.clone(),
+            (_, None) => format!("{first}\n{reask}"),
         };
         let task_run = TaskRun {
             prompt,
-            profile: cx.profile.clone(),
-            workspace: cx.workspace.to_path_buf(),
+            profile: ask.profile.clone(),
+            workspace: ask.workspace.to_path_buf(),
             gate_cmds: Vec::new(),
             resume_session: resume,
             settings_path: settings_path.clone(),
         };
-        let command = match cx.adapter.build(&task_run) {
+        let command = match ask.adapter.build(&task_run) {
             Ok(command) => command,
             Err(error) => {
                 return Ok(unavailable_after_error(
-                    "review command setup failed",
+                    &format!("{} command setup failed", ask.noun),
                     error,
                     cost,
                     invocation - 1,
@@ -545,14 +581,15 @@ pub fn run_review(
                 ));
             }
         };
-        let remaining = cx.timeout.saturating_sub(started.elapsed());
+        let remaining = ask.timeout.saturating_sub(ask.clock.elapsed());
         if remaining.is_zero() {
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Unavailable {
+            return Ok(AskOutcome {
+                result: Asked::Unavailable {
                     status: OutcomeStatus::Timeout,
                     detail: format!(
-                        "review pass exhausted its {}s wall-clock budget before invocation {invocation}",
-                        cx.timeout.as_secs()
+                        "{} exhausted its {}s wall-clock budget before invocation {invocation}",
+                        ask.pass,
+                        ask.timeout.as_secs()
                     ),
                     limit_message: None,
                 },
@@ -564,10 +601,10 @@ pub fn run_review(
         }
         let request = crate::runner::review_request(
             command
-                .stdin(cx.adapter.stdin_payload(&task_run).as_bytes().to_vec())
+                .stdin(ask.adapter.stdin_payload(&task_run).as_bytes().to_vec())
                 .settings_file(task_run.settings_path.clone()),
             task_run.workspace.clone(),
-            AgentId::new(cx.adapter.id()),
+            AgentId::new(ask.adapter.id()),
             remaining,
             if invocation == 1 {
                 invocations.pass.clone()
@@ -583,7 +620,7 @@ pub fn run_review(
             Err(error) => {
                 let never_started = matches!(error.fate, crate::error::ProcessFate::NeverStarted);
                 let mut outcome = unavailable_after_error(
-                    "review process failed",
+                    &format!("{} process failed", ask.noun),
                     error.into(),
                     cost,
                     invocation - 1,
@@ -595,16 +632,16 @@ pub fn run_review(
         };
 
         last_path = if invocation == 1 {
-            transcript.clone()
+            ask.transcripts[0].to_path_buf()
         } else {
-            reviews_dir.join(format!("{}{suffix}-review-reask.json", cx.stem))
+            ask.transcripts[1].to_path_buf()
         };
         if let Err(error) = util::write_text(&last_path, &output.stdout) {
-            if let Ok(outcome) = cx.adapter.parse(&output) {
+            if let Ok(outcome) = ask.adapter.parse(&output) {
                 cost = add_cost(cost, outcome.cost_usd);
             }
             return Ok(unavailable_after_error(
-                "review transcript write failed",
+                &format!("{} transcript write failed", ask.noun),
                 error,
                 cost,
                 invocation,
@@ -612,11 +649,11 @@ pub fn run_review(
             ));
         }
 
-        let outcome = match cx.adapter.parse(&output) {
+        let outcome = match ask.adapter.parse(&output) {
             Ok(outcome) => outcome,
             Err(error) => {
                 return Ok(unavailable_after_error(
-                    "review response parsing failed",
+                    &format!("{} response parsing failed", ask.noun),
                     error,
                     cost,
                     invocation,
@@ -628,14 +665,17 @@ pub fn run_review(
         session = outcome.session_id.clone().or(session);
 
         let answer = outcome.detail.clone().unwrap_or_default();
-        if let Some(verdict) = parse_verdict(&answer) {
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Judged(verdict),
-                cost_usd: cost,
-                invocations: invocation,
-                transcript: last_path,
-                never_started: false,
-            });
+        match judge(&answer) {
+            Judged::Accepted(value) => {
+                return Ok(AskOutcome {
+                    result: Asked::Accepted(value),
+                    cost_usd: cost,
+                    invocations: invocation,
+                    transcript: last_path,
+                    never_started: false,
+                });
+            }
+            Judged::Reask(text) => reask = text,
         }
         if outcome.status != OutcomeStatus::Completed {
             let limit_message = (outcome.status == OutcomeStatus::RateLimited)
@@ -649,8 +689,8 @@ pub fn run_review(
                         .cloned()
                 })
                 .flatten();
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Unavailable {
+            return Ok(AskOutcome {
+                result: Asked::Unavailable {
                     status: outcome.status,
                     detail: outcome
                         .detail
@@ -666,8 +706,59 @@ pub fn run_review(
         }
     }
 
-    Ok(ReviewOutcome {
-        result: ReviewResult::Judged(Verdict {
+    Ok(AskOutcome {
+        result: Asked::Unanswered,
+        cost_usd: cost,
+        invocations: 2,
+        transcript: last_path,
+        never_started: false,
+    })
+}
+
+pub fn run_review(
+    cx: &ReviewCx<'_>,
+    runner: &dyn Runner,
+    invocations: &ReviewInvocations,
+) -> Result<ReviewOutcome, UpstrokeError> {
+    let full_prompt = materialize_prompt(cx)?;
+    let started = Instant::now();
+    let suffix = cx.lens.file_suffix();
+    let transcript = cx
+        .reviews_dir
+        .join(format!("{}{suffix}-review.json", cx.stem));
+    let reask_transcript = cx
+        .reviews_dir
+        .join(format!("{}{suffix}-review-reask.json", cx.stem));
+    let settings_stem = format!("{}{suffix}-review", cx.stem);
+    let ask = Ask {
+        adapter: cx.adapter,
+        profile: &cx.profile,
+        workspace: cx.workspace,
+        settings_dir: cx.settings_dir,
+        settings_stem: &settings_stem,
+        transcripts: [&transcript, &reask_transcript],
+        timeout: cx.timeout,
+        clock: started,
+        noun: "review",
+        pass: "review pass",
+    };
+    let mut judge = |answer: &str| match parse_verdict(answer) {
+        Some(verdict) => Judged::Accepted(verdict),
+        None => Judged::Reask(REASK_PROMPT.to_owned()),
+    };
+    let asked = ask_twice(&ask, runner, invocations, &full_prompt, &mut judge)?;
+    let result = match asked.result {
+        Asked::Accepted(verdict) => ReviewResult::Judged(verdict),
+        Asked::Unavailable {
+            status,
+            detail,
+            limit_message,
+        } => ReviewResult::Unavailable {
+            status,
+            detail,
+            limit_message,
+        },
+        Asked::Unanswered => ReviewResult::Judged(Verdict {
             pass: false,
             reasons: vec![
                 "reviewer did not return a parseable JSON verdict after a re-ask".to_owned(),
@@ -675,10 +766,13 @@ pub fn run_review(
             required_changes: Vec::new(),
             needs_human: false,
         }),
-        cost_usd: cost,
-        invocations: 2,
-        transcript: last_path,
-        never_started: false,
+    };
+    Ok(ReviewOutcome {
+        result,
+        cost_usd: asked.cost_usd,
+        invocations: asked.invocations,
+        transcript: asked.transcript,
+        never_started: asked.never_started,
     })
 }
 
