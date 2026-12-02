@@ -550,8 +550,6 @@ mod tests {
         "criterion as one line, with no code block in it",
     );
 
-    /// `plan` between the two marker lines, with a line of prose above them
-    /// and one below, each line ending with a line feed.
     fn framed(plan: &str) -> String {
         let end = if plan.is_empty() || plan.ends_with('\n') {
             ""
@@ -561,7 +559,6 @@ mod tests {
         format!("Here is the plan.\n{OPEN}\n{plan}{end}{CLOSE}\nThat is all.\n")
     }
 
-    /// A small whole plan that every step of the judge accepts.
     fn good_plan() -> String {
         let lines = [
             "# Two small tasks",
@@ -586,8 +583,6 @@ mod tests {
         lines.join("\n")
     }
 
-    /// The texts of the problems that carry `rule` when the judge refuses
-    /// `reply`, and none when it accepts it.
     fn texts_of(rule: Rule, reply: &str) -> Vec<String> {
         let problems = judge(reply).err().unwrap_or_default();
         problems
@@ -597,8 +592,6 @@ mod tests {
             .collect()
     }
 
-    /// Asserts that the judge refuses `reply` with the one problem `text`, of
-    /// `rule`.
     fn refused(reply: &str, rule: Rule, text: &str) {
         let problem = Problem {
             rule,
@@ -607,59 +600,44 @@ mod tests {
         assert_eq!(judge(reply), Err(vec![problem]));
     }
 
-    /// The size step's problem for line `number` of the plan when it holds
-    /// 1,001 bytes.
     fn too_long(number: usize) -> String {
         format!("line {number} of the plan is 1001 bytes; at most 1000 are accepted")
     }
 
-    /// `good_plan()` with its one `old` replaced by `new`, framed.
     fn framed_with(old: &str, new: &str) -> String {
         let plan = good_plan();
         assert_eq!(plan.matches(old).count(), 1, "{old}");
         framed(&plan.replace(old, new))
     }
 
-    /// The characters step's problem for the character `U+<code>` on line `n`.
     fn character_at(code: &str, n: usize) -> String {
         format!("the plan holds U+{code} at line {n}; {NO_CONTROL}")
     }
 
-    /// The characters step's problem for the character reference `r` on line
-    /// `n`.
     fn reference_at(r: &str, n: usize) -> String {
         format!("line {n} of the plan holds the character reference \"{r}\", {NO_REFERENCE}")
     }
 
-    /// The sections step's problem for a line `n` made only of dashes.
     fn dashes_at(n: usize) -> String {
         format!("line {n} of the plan is made only of - characters")
     }
 
-    /// The sections step's problem for a checklist item on line `n`.
     fn boxed_at(n: usize) -> String {
         format!("line {n} of the plan {NO_BOX}")
     }
 
-    /// The preamble step's problem for line `n`, above the first task.
     fn neither_at(n: usize) -> String {
         format!("line {n}, above the first task, {NEITHER_LINE}")
     }
 
-    /// The written step's problem for the section titled `title` that states
-    /// no id.
     fn no_id(title: &str) -> String {
         format!("section \"{title}\" states no id=")
     }
 
-    /// The written step's problem for the section titled `title` that states
-    /// no kind the reader knows.
     fn no_kind(title: &str) -> String {
         format!("section \"{title}\" states no kind= the reader knows")
     }
 
-    /// The written step's problem for the section titled `title` that states
-    /// no `depends=`.
     fn no_depends(title: &str) -> String {
         format!("section \"{title}\" states no depends=")
     }
@@ -668,25 +646,19 @@ mod tests {
         format!("section \"{title}\" {ID_TAIL}")
     }
 
-    /// A whole task with the id `id` that depends on none, its annotation
-    /// ending with `extra`.
     fn task(id: &str, extra: &str) -> String {
         let annotation = format!("<!-- upstroke: id={id} kind=implement depends={extra} -->");
         format!("## Task {id}\n{annotation}\nDo {id}.\n\nAcceptance:\n- {id} is done\n\n")
     }
 
-    /// `tasks` below the line `Assumptions: none`, framed.
     fn framed_tasks(tasks: &[String]) -> String {
         framed(&format!("Assumptions: none\n\n{}", tasks.concat()))
     }
 
-    /// The reads step's problem for the reader's own `text`.
     fn reader_says(text: &str) -> String {
         format!("the plan reader says: {text}")
     }
 
-    /// The characters step's problem on the read plan for the character
-    /// `U+<code>` in the field `field` of task `n`.
     fn decoded_at(n: usize, code: &str, field: &str) -> String {
         format!("task {n} holds U+{code} in its {field} {DECODED_TAIL}")
     }
@@ -699,12 +671,10 @@ mod tests {
         Problem { rule, text }
     }
 
-    /// The acceptance step's problem for the task `id`.
     fn no_criterion(id: &str) -> String {
         format!("task \"{id}\" has no acceptance criterion")
     }
 
-    /// `good_plan()` as the plan reader reads it.
     fn read_good_plan() -> Plan {
         let plan = good_plan();
         let adapter = crate::plan::detect(&plan).expect("the good plan is markdown");
@@ -745,8 +715,6 @@ mod tests {
         refused(&no_open, Rule::Markers, NO_OPEN);
         let no_close = format!("Prose.\n{OPEN}\n{plan}Prose.\n");
         refused(&no_close, Rule::Markers, NO_CLOSE);
-        // The first opening line is followed by the prose, the second by the
-        // plan: taking the first would accept a plan that holds a marker line.
         let two_opens = format!("{OPEN}\n{}", framed(&plan));
         refused(&two_opens, Rule::Markers, TWO_OPENS);
         let two_closes = format!("{}{CLOSE}\n", framed(&plan));
@@ -966,8 +934,6 @@ mod tests {
         let fenced = framed_with("Do the first thing.", "Do it.\n\n```\n- [ ] in code\n```");
         assert!(texts_of(Rule::Sections, &fenced).is_empty());
 
-        // A numbered list under a task's heading is that task's text, so the
-        // whole plan is accepted.
         let lines = [
             "Assumptions: none",
             "",
@@ -1023,8 +989,6 @@ mod tests {
         ];
         assert_eq!(accepted.tasks, tasks);
 
-        // A line scan that takes the first unindented heading for the first
-        // task would read the assumptions inside the indented one as above it.
         let inside = good_plan()
             .replace("Assumptions: none\n\n", "")
             .replace("## The first task", "   ## The first task")
@@ -1423,8 +1387,6 @@ mod tests {
         let stepped = good_plan().replace("Do the first thing.", steps);
         let unknown = good_plan().replace("depends= -->", "depends= wibble=1 -->");
         let nowhere = good_plan().replace("depends= -->", "depends= needs=nowhere -->");
-        // Each text's name, the text, and whether it is one of the good plans.
-        // The last two are near misses the plan reader warns about.
         let plans = [
             ("the good plan", good_plan(), true),
             ("two assumptions", assumed, true),

@@ -30,12 +30,21 @@ steps run in this order:
    text is the line without its line feed and without one `\r` directly before
    that line feed, and a last line with no line feed keeps its `\r`. A code
    fence exempts no line.
+   `a_carriage_return_ends_a_marker_line_only_with_its_line_feed` holds how a
+   marker line ends: a reply that ends every line with `\r\n` is accepted, its
+   text ending lines with line feeds alone, and a reply whose opening marker is
+   followed by `\r\r\n`, or whose closing marker is followed by a `\r` that ends
+   it, is refused as holding no such line.
 2. `size`, `Rule::Size`: the plan is measured as its length less one byte for
    each `\r\n` in it, the length it will have once folded. A plan over
    `MAX_PLAN_BYTES` gets that one problem and is not copied. Any other plan is
    folded, each `\r\n` turned into `\n` in a copy of the plan alone, and no line
    of the folded plan may be longer than `MAX_LINE_BYTES`. Every later step, and
    `Accepted`, uses the folded plan.
+   `a_crlf_plan_is_measured_after_its_line_ends_are_folded` hands the step a
+   plan that ends its lines with `\r\n` and is 65,536 bytes once folded, and
+   longer as given: the step returns it folded. With one byte more it returns
+   the one problem, naming 65537 bytes, and gives the fold nothing.
 3. `characters`, `Rule::Characters`: no character `refused_character` refuses,
    and no numeric character reference nor any of `NAMED_REFERENCES`, anywhere in
    the text, code included, both found in one forward scan.
@@ -53,10 +62,18 @@ steps run in this order:
    `crate::plan::markdown::text_item_lines` returns for the plan; any other is
    refused as neither a title line nor part of the assumptions, and the next
    such line is read the same way. The count is `Accepted`'s `assumptions`.
+   `a_dash_line_under_assumptions_that_is_no_list_item_with_text_is_refused_and_not_counted`
+   refuses `- - -` and `- [topic]: /notes` alone under `Assumptions:`, and
+   `- - -` between two items, each time with the one problem for its line, and
+   counts two plain items.
 7. `written`, `Rule::Written`: each section states an id, a kind the reader
    knows and `depends=`, as the edit file reads them, and its id holds no byte
    outside the lower-case letters `a` to `z`, the digits and the hyphen. Each
    problem names the section by its title.
+   `an_id_outside_the_alphabet_is_refused_before_the_plan_reader_is_asked`
+   refuses the ids `API_v2`, `a_b`, `Fix` and `a.b`, accepts `quiet-flag` and
+   `t40`, and accepts a task that states `depends=,`, which the reader reads as
+   no dependency: step 7 checks only that `depends=` is stated.
 8. `read`, `Rule::Reads`: the engine's plan reader parses the plan, and its
    error and each of its warnings is a problem.
 9. `decoded`: no string of a task's fields, as the reader built them, holds a
@@ -66,6 +83,12 @@ steps run in this order:
    included, and a line feed in any other field keep `Rule::Characters`.
 10. `acceptance`, `Rule::Acceptance`: every task the reader built has an
     acceptance criterion, and a task with none is named by its id.
+    `a_list_under_an_acceptance_line_that_is_no_paragraph_of_its_own_is_not_read`
+    holds a task whose line `Acceptance:` follows its line of text directly to
+    this step's one problem, which names it by its id: the reader reads no
+    criterion for it. With a blank line above `Acceptance:` the task is
+    accepted. The test also finds that sentence 10 and the prompt's grammar both
+    ask for that blank line.
 11. `graph`, `Rule::Graph`: the validator's own `check_graph` of the read plan:
     each line of its validation error, the text of any other error, and each
     warning it adds.
@@ -78,12 +101,29 @@ items are named five at most (`LISTED`), through `listed`, and the rest are
 counted in one more problem, such as `and 2 more such lines`. The two halves of
 steps 3 and 4, and the two rules of steps 6 and 9, are returned together.
 
+`a_reply_that_breaks_two_rules_is_told_of_the_earlier_step_alone` holds that a
+reply is told only of the first step it fails: a reply of 41 tasks with no
+assumptions line is told of the count alone, at step 5, though the same reply
+cut to 40 tasks is told of the missing assumptions line, at step 6.
+
 Steps 9 to 11 are one private function, `judge_read`, over the `Plan` the reader
 built, so a test can hand them a plan no reply produces; it returns the problems
 of the first of the three that finds any.
 
 `every_rule_has_one_reply_that_breaks_it_alone` holds each rule to its step: for
-each rule, one reply that breaks it alone gets problems of that rule only.
+each rule, `judge` refuses one reply that breaks it with problems of that rule
+only. As `judge` stops at the first step that finds a problem, that alone would
+not show that the reply breaks no rule a later step holds, so for every rule but
+Markers the test also runs every step on the reply without stopping, through its
+helper `every_step`, and finds at least one problem, every one of them of that
+rule. Steps 2 to 8 run on the text between the marker lines as step 1 returns
+it, the written step on the sections `parse_edit_file` finds there, and steps 9
+to 11 on the plan the reader builds from that text through `crate::plan::detect`
+and `parse_with_warnings`, whether it warns or not. The Markers reply holds no
+closing line, and so no plan; `judge` alone is asked of it. The Written reply
+states no `kind=` at all: with `kind=wibble` the plan reader would warn too, at
+step 8, and the reply would break two rules. The Sections reply's line of dashes
+stands below a blank line, so that it underlines no line into a heading.
 
 ## Why the order bounds the work
 
@@ -94,6 +134,8 @@ the plan, the size step holds it to 64 KiB, measured before it is copied, and
 each line to 1,000 bytes.
 `the_marker_scan_visits_each_line_of_a_megabyte_of_fences_once` counts the lines
 it visits in a reply of over a megabyte: one visit for each.
+`the_text_outside_the_marker_lines_is_never_copied` holds that only the plan is
+copied, with over a megabyte of prose on each side of it.
 
 The plan reader, in step 8, runs only on at most 40 sections that each state an
 id. Steps 5 and 7 make that so with the edit file's reading, which counts the
@@ -219,6 +261,16 @@ feed in a criterion, U+2028 in a path hint and a refused character in each other
 field, and finds each named with its task and field, the line feed under the
 acceptance rule; a tab in a title gives no problem.
 
+`a_code_block_in_a_criterion_is_a_line_break_under_the_acceptance_rule` frames a
+plan whose one task's one criterion is a list item holding a fenced code block
+of two lines, and finds the one problem of `Rule::Acceptance` for task 1; a
+criterion wrapped over two lines, a list item and a line that continues it, is
+accepted. Handed a read plan whose first task has a line feed in its title, two
+line feeds and a bell in its criterion, and a second criterion with a line feed,
+`judge_read` names the title's line feed and the bell under `Rule::Characters`,
+and the three line feeds in the criteria as one problem of `Rule::Acceptance`,
+between the two.
+
 ## Checklist items and numbered lists
 
 Step 4's second half asks `checklist_lines`, beside the reader in
@@ -270,6 +322,12 @@ warning. Sentence 11 now says so in its last words, "unless the task is itself
 that first task". A second task that also states `out=x needs=x` is not the
 recorded producer of `x`, and gets the warning unless it depends on the first.
 
+`a_task_that_makes_and_needs_one_artifact_is_accepted_and_the_rule_excepts_it`
+holds the self case: a task `a` alone that states `out=x needs=x` and an empty
+`depends=` is accepted; with `depends=a`, its own id, it is refused with the
+graph check's `dependency cycle: a -> a`; a second such task `b` that does not
+depend on `a` gets the warning; and sentence 11 ends with those last words.
+
 ## What an accepted plan is
 
 An accepted plan is one `validate`'s plan and graph steps accept with no
@@ -287,9 +345,15 @@ judge's, and the claim is about those two steps only.
 it for seven plans the judge accepts: the small good plan; the same with two
 assumptions; with no title; three tasks, the third with two dependencies; `out=`
 and `needs=` wired through `depends=`; `paths=`; and a numbered list of steps in
-a task. It writes each accepted text to a file and gives it to `analyze` with no
-configuration file and a pools file that names no pool, and asserts `Ok` with no
-warning.
+a task. Its list also holds three near misses, which the judge refuses for a
+warning: the graph check's, for a task that needs an artifact and does not
+depend on the task that makes it, and the plan reader's, for an unknown
+attribute and for a `needs=` of an artifact no task makes. It writes each
+accepted text to a file and gives it to `analyze` with no configuration file and
+a pools file that names no pool, and asserts `Ok` with no warning. The texts
+given to `analyze` must number exactly seven, so a judge that let a near miss
+through, as one that dropped the plan reader's warnings or the graph check's
+would, fails the test.
 
 ## `const QUOTED_BYTES: usize = 32;`
 
@@ -415,3 +479,143 @@ problem of `rule`, as the error a step returns.
 ## `fn problems(rule: Rule, texts: Vec<String>) -> Vec<Problem> {`
 
 `problems` makes each of `texts`, in order, a problem of `rule`.
+
+## `fn framed(plan: &str) -> String {`
+
+`framed`, in the tests, puts `plan` between the two marker lines, with a line of
+prose above them, `Here is the plan.`, and one below, `That is all.`, each line
+ending with a line feed. A line feed is added after a `plan` that is not empty
+and does not end with one, so the closing marker stands on a line of its own.
+
+## `fn good_plan() -> String {`
+
+`good_plan` is a small whole plan that every step of the judge accepts: the
+title line `# Two small tasks`, the line `Assumptions: none`, and two tasks,
+`first`, of kind `implement`, and `second`, of kind `test`, which depends on
+`first`. Each task has one line of text and, below a blank line, `Acceptance:`
+and one criterion. The plan ends with a line feed.
+
+## `fn texts_of(rule: Rule, reply: &str) -> Vec<String> {`
+
+`texts_of` gives the texts of the problems of `rule`, in order, when `judge`
+refuses `reply`, and no text when it accepts it. It gives no text either when
+`judge` refuses the reply at a step whose problems are of other rules.
+
+## `fn refused(reply: &str, rule: Rule, text: &str) {`
+
+`refused` asserts that `judge` refuses `reply` with one problem and no other:
+`text`, of `rule`.
+
+## `fn too_long(number: usize) -> String {`
+
+`too_long` is the size step's problem for line `number` of the plan when that
+line holds 1,001 bytes, one more than `MAX_LINE_BYTES`.
+
+## `fn framed_with(old: &str, new: &str) -> String {`
+
+`framed_with` is `good_plan()` with `old` replaced by `new`, framed. It asserts
+first that `old` occurs in the good plan exactly once, so that a change to
+`good_plan` cannot leave a test changing another part of it, or none, unseen.
+
+## `fn character_at(code: &str, n: usize) -> String {`
+
+`character_at` is the characters step's problem for the character `U+<code>` on
+line `n` of the plan, `code` written as the problem writes it, such as `0007`.
+
+## `fn reference_at(r: &str, n: usize) -> String {`
+
+`reference_at` is the characters step's problem for the character reference `r`
+on line `n` of the plan, `r` being what the problem quotes.
+
+## `fn dashes_at(n: usize) -> String {`
+
+`dashes_at` is the sections step's problem for line `n` of the plan when it is
+made only of `-` characters.
+
+## `fn boxed_at(n: usize) -> String {`
+
+`boxed_at` is the sections step's problem for a checklist item on line `n` of
+the plan.
+
+## `fn neither_at(n: usize) -> String {`
+
+`neither_at` is step 6's problem, of `Rule::Preamble`, for line `n` of the plan,
+above the first task, that is neither a title line nor part of the assumptions.
+
+## `fn no_id(title: &str) -> String {`
+
+`no_id` is the written step's problem for the section titled `title` that states
+no id, an empty `id=` included.
+
+## `fn no_kind(title: &str) -> String {`
+
+`no_kind` is the written step's problem for the section titled `title` that
+states no kind the reader knows.
+
+## `fn no_depends(title: &str) -> String {`
+
+`no_depends` is the written step's problem for the section titled `title` that
+states no `depends=`.
+
+## `fn task(id: &str, extra: &str) -> String {`
+
+`task` is a whole task with the id `id`: the heading `## Task <id>`, an
+annotation that states `id=<id>`, `kind=implement` and `depends=` with `extra`
+directly after it, the line `Do <id>.`, a blank line, `Acceptance:` and the one
+criterion `<id> is done`, then a blank line, so tasks can be joined one after
+another. What `extra` holds before its first space is the value of `depends=`:
+the task depends on none when `extra` is empty or starts with a space, as in
+`task("a", " out=x")`, and on `a` in `task("b", "a needs=x")`.
+
+## `fn framed_tasks(tasks: &[String]) -> String {`
+
+`framed_tasks` is the reply that holds the line `Assumptions: none`, a blank
+line and `tasks` one after another, framed. Its plan has no title line.
+
+## `fn reader_says(text: &str) -> String {`
+
+`reader_says` is the reads step's problem for the plan reader's own `text`.
+
+## `fn decoded_at(n: usize, code: &str, field: &str) -> String {`
+
+`decoded_at` is step 9's problem, of `Rule::Characters`, for the character
+`U+<code>` in the field `field` of task `n` of the read plan, the field named as
+`fields` names it.
+
+## `fn no_criterion(id: &str) -> String {`
+
+`no_criterion` is the acceptance step's problem for the task `id`, which has no
+acceptance criterion.
+
+## `fn read_good_plan() -> Plan {`
+
+`read_good_plan` is `good_plan()` as the plan reader reads it, through
+`crate::plan::detect` and the adapter's `parse`: the `Plan` that tests change by
+hand into plans no reply produces, for `judge_read`.
+
+## `let two_opens = format!("{OPEN}\n{}", framed(&plan));`
+
+In `no_opening_line_two_openings_and_a_closing_line_first_are_each_refused`,
+the reply with two opening lines is `framed` with one more opening line above
+it. The first opening line is followed by the prose, the second by the plan:
+taking the first would accept a plan that holds a marker line. Step 1 takes
+neither and refuses the reply with the count of its opening lines.
+
+## `let inside = good_plan()`
+
+In `the_first_task_is_where_the_reader_puts_it`, `inside` is the good plan with
+its assumptions line moved into its first task, above `Do the first thing.`,
+and that task's heading indented by three spaces. The reader reads an indented
+heading as one, and step 6 takes the text above the first task from `preamble`,
+which finds the first section as the reader does, so the plan states no
+assumptions above its first task and is refused with `NO_ASSUMPTIONS`. A line
+scan that took the first unindented heading for the first task would read the
+assumptions inside the indented one as above it.
+
+## `let plans = [`
+
+In `an_accepted_plan_passes_validates_plan_and_graph_steps_with_no_warning`,
+each entry of `plans` is a text's name, the text, and whether it is one of the
+good plans. The seven good plans come first, then the three near misses, which
+the judge must refuse: first the one the graph check warns about, then the two
+the plan reader warns about.
