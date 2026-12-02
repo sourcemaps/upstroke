@@ -661,7 +661,9 @@ The command that continues a run stopped at a budget, chosen by the
 ceiling the stop records. A stop at the run ceiling is given
 `budget_resume_command`'s `upstroke resume <id> --budget <usd>`. A stop at
 a task ceiling, or one whose kind is not recorded, is given
-`upstroke resume <id>`, with no `--budget`.
+`upstroke resume <id>`, with no `--budget`. A stop with no recorded kind is
+only this formatter's fallback for `None`: neither of its callers reaches
+it (below).
 
 `--budget` replaces only the run ceiling: `effective_budgets`, in the
 preflight module, takes `run_usd` from the flag and `task_usd` from the
@@ -675,6 +677,55 @@ recorded is not assumed to be the run's.
 `upstroke amend --dry-run` builds its hint for a run stopped at its budget
 from it (`amend`'s `resume_hint`, with `--amend <file>` after it), so the
 two name one command for each stop and neither can drift from the other.
+
+Neither caller passes `None`. `render` reaches its budget branch only when
+`outcome()` returns `BudgetExceeded`, which it does only when `budget_stop`
+holds a folded stop record: `build_report` copies the replayed state's, and
+`from_topology` builds it from the fold's. A stop record names the kind of
+its ceiling (its `budget` is a `BudgetKind`, not an `Option`), so the kind
+`render` passes is never `None`. The dry run reads schema-4 runs only, and
+gives this command only to a run its fold holds finished at
+`BudgetExceeded` (`Observed::outcome`). The fold admits `run_finished` only
+at the outcome it derives (`check_run_finished`), and derives
+`BudgetExceeded` only while a stop record of the current epoch stands
+(`budget_stop_is_current`); a resume clears the stop and the finish
+together. So the stop the dry run reads (`Observed::budget_stop`) is that
+record's, and names its kind.
+
+## `pub(crate) fn budget_stop_resume_note(`
+
+The note printed under a plain budget resume command. It is chosen by the
+stop's recorded kind with the same arms as the command: `Some(Task)`, and
+the `None` fallback no caller reaches (above), give the note; `Some(Run)`
+gives none. So the note goes with every plain budget resume command and
+never with the `--budget` one.
+
+Every resume takes its run ceiling from its own `--budget`, or else from
+`[budgets] run_usd`: `effective_budgets`, in the preflight module, and
+`ceiling_of`, in the topology entry module, both take `run_usd` from the
+flag and else from the config. The log records no ceiling a command line
+gave: no `run_started` or `run_resumed` record carries one, legacy or
+schema 4, and a resume reads none back. So the plain command a task-ceiling
+stop is given cannot carry a run ceiling an earlier command line gave.
+Followed alone, it resumes under `[budgets] run_usd`, or under no run
+ceiling when the config sets none. That can stop the run at once at a
+lower ceiling the operator had raised, or let it spend past a lower one the
+operator had chosen (`PR472-TASK-STOP-HINT-DROPS-RUN-OVERRIDE`). The note
+under it says that such a ceiling is not kept by this resume, and how to
+keep it: set `[budgets] run_usd` to that ceiling before resuming. A stop at
+the run ceiling needs no note: its `--budget <usd>` gives the next run
+ceiling itself.
+
+The note names no flag, so a task stop's advice names `--budget` nowhere:
+not in the command, for the reason given above, and not in the line under
+it. `render` prints it on its own line, not indented, directly under the
+indented command. The run-end report and the amend dry run print the same
+note for the same stop: `amend`'s `dry_run` takes it from this function,
+and its render prints it after its `not checked:` line. So does
+`upstroke status` on a schema-1..3 run, which prints this same render. A
+schema-4 `status` prints the topology report (`TopologyReport::render`)
+instead, which names the stop's ceiling and gives no resume command, so it
+prints no note either.
 
 ## `pub fn render(&self) -> String {`
 
@@ -756,6 +807,10 @@ the fallback is unreachable — and it says so rather than
 naming a plausible ceiling. A specific, checkable, false
 claim about the operator's own config is the worst thing to
 print here.
+
+For the same reason the kind this branch hands
+`budget_stop_resume_command` and `budget_stop_resume_note`
+is never `None`.
 
 ## `pub fn render_ledger(&self) -> String {`
 

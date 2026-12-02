@@ -58,9 +58,19 @@ outcome and the stop's recorded kind (`Observed::budget_stop`), and is handed no
 run stopped at its budget, that is the command the run-end report gives for the same stop,
 written by the report's own `RunReport::budget_stop_resume_command`, so the two cannot drift:
 `upstroke resume <id> --budget <usd>` for a stop at the run ceiling, and `upstroke resume <id>`,
-with no `--budget`, for a stop at a task ceiling or one whose kind is not recorded. A parked run
-is given `upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
-about it, and its `RunIsOver` refusal is the true answer.
+with no `--budget`, for a stop at a task ceiling or one whose kind is not recorded. A stop whose
+kind is not recorded is only that function's fallback for `None`, and the dry run never reaches
+it: it reads schema-4 runs only, whose fold ends a run at its budget only while a stop record of
+the current epoch stands. The fold admits `run_finished` only at the outcome it derives
+(`check_run_finished`), it derives `BudgetExceeded` only while that record stands
+(`budget_stop_is_current`), and a resume clears the stop and the finish together, so a run whose
+recorded outcome is `BudgetExceeded` always has a stop, and the stop records its kind. For a stop
+at a task ceiling, the note line follows the command, from the report's own
+`RunReport::budget_stop_resume_note`, as the run-end report prints it under the same command: a
+run ceiling given on an earlier command line is not kept by this resume, and setting
+`[budgets] run_usd` to that ceiling before resuming keeps it. A parked run is given
+`upstroke resume <id>`, and no note. A run that finished complete or halted is terminal. The fold
+is asked about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
 `observe` and `std::fs::read`, and through nothing else. It appends no record and
@@ -130,7 +140,10 @@ warning when the run is live. Then the answer:
   fold itself after its recovery and before it dispatches anything: the command that resumes the
   run, for a budget stop the run-end report's for the same stop, from
   `RunReport::budget_stop_resume_command` (`--budget <usd>` for the run ceiling, none for a task
-  ceiling), with `--amend <file>` after it, printed as written.
+  ceiling), with `--amend <file>` after it, printed as written. For a task-ceiling stop the note
+  line follows it, on a line of its own and not indented, from the report's own
+  `RunReport::budget_stop_resume_note`: the note the run-end report prints under the same command.
+  A run-ceiling stop and a parked run get no note.
 
 Last, always, `nothing was appended or written`.
 
