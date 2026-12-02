@@ -697,32 +697,57 @@ record's, and names its kind.
 The note printed under a plain budget resume command. It is chosen by the
 stop's recorded kind with the same arms as the command: `Some(Task)`, and
 the `None` fallback no caller reaches (above), give the note; `Some(Run)`
-gives none. So the note goes with every plain budget resume command and
-never with the `--budget` one.
+gives none. So the note goes with every plain budget resume command a
+schema-4 run is given, and never with the `--budget` one.
 
-Every resume takes its run ceiling from its own `--budget`, or else from
-`[budgets] run_usd`: `effective_budgets`, in the preflight module, and
-`ceiling_of`, in the topology entry module, both take `run_usd` from the
-flag and else from the config. The log records no ceiling a command line
-gave: no `run_started` or `run_resumed` record carries one, legacy or
-schema 4, and a resume reads none back. So the plain command a task-ceiling
-stop is given cannot carry a run ceiling an earlier command line gave.
-Followed alone, it resumes under `[budgets] run_usd`, or under no run
-ceiling when the config sets none. That can stop the run at once at a
-lower ceiling the operator had raised, or let it spend past a lower one the
-operator had chosen (`PR472-TASK-STOP-HINT-DROPS-RUN-OVERRIDE`). The note
-under it says that such a ceiling is not kept by this resume, and how to
-keep it: set `[budgets] run_usd` to that ceiling before resuming. A stop at
-the run ceiling needs no note: its `--budget <usd>` gives the next run
-ceiling itself.
+Its text is `note: a run ceiling given on an earlier command line and a
+config given to an earlier resume are not kept by this resume; to keep
+them, give them again on this command`. It holds on a schema-4 run, whose
+resume takes its run ceiling from its own `--budget`, or else from
+`[budgets] run_usd` of its config: `ceiling_of`, in the topology entry
+module, takes `run_usd` from the flag and else from the config. Its config
+is its own `--config`, or else the config recorded when the run started:
+the config selection there takes the resume's `--config` first, and else
+the `config_path` that `run_started` records. The log records neither a run
+ceiling a command line gave nor a config an earlier resume was given: no
+`run_started` or `run_resumed` record carries a ceiling, legacy or schema
+4, and no `run_resumed` record carries a config path. So the plain command
+a task-ceiling stop is given drops both, and giving them again on the
+command keeps them. Followed alone, it resumes under `[budgets] run_usd` of
+the config the run started with, or under no run ceiling when that config
+sets none. That can stop the run at once at a lower ceiling the operator
+had raised, or let it spend past a lower one the operator had chosen
+(`PR472-TASK-STOP-HINT-DROPS-RUN-OVERRIDE`). A stop at the run ceiling
+needs no note: its `--budget <usd>` gives the next run ceiling itself.
+
+A legacy run (log schema 1 to 3) gets no note, because the note's remedy
+does not hold there: a legacy resume does not read its own `--budget`. It
+builds the run's options from its own (`resume_harness_inner_on`, in the
+engine's resume module) and copies into them the config path (its own
+`--config`, or else the recorded one), the pools path and the other
+options, and not the budget. So `effective_budgets`, in the preflight
+module, never sees the flag, and the run ceiling is `[budgets] run_usd` of
+that config, or none when it sets none, whatever `--budget` the command
+gave. `render` prints the note only when `questions_in_log` is true, the
+field `switched_the_checkout` reads, and only `from_topology`, the
+projection of a schema-4 run, sets it true; the legacy builder,
+`build_report`, sets it false. So a legacy run's task-ceiling stop gets the
+plain command, and no note. That a legacy resume reads no `--budget`, a
+run-ceiling stop's `--budget <usd>` included, is filed as
+`PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`.
 
 The note names no flag, so a task stop's advice names `--budget` nowhere:
 not in the command, for the reason given above, and not in the line under
-it. `render` prints it on its own line, not indented, directly under the
-indented command. The run-end report and the amend dry run print the same
-note for the same stop: `amend`'s `dry_run` takes it from this function,
-and its render prints it after its `not checked:` line. So does
-`upstroke status` on a schema-1..3 run, which prints this same render. A
+it. Nor does following it edit a file. The earlier note's step, setting
+`[budgets] run_usd` to the earlier ceiling before resuming, was dropped
+because it edited a tracked config every run in the repository reads, a
+legacy resume's cleanup discards that edit, and it missed a config given to
+an earlier resume. `render` prints it on its own line, not indented,
+directly under the indented command. The run-end report and the amend dry
+run print the same note for the same stop: `amend`'s `dry_run` takes it
+from this function, and its render prints it after its `not checked:` line.
+`upstroke status` on a schema-1..3 run prints this same render of a report
+the legacy builder makes, so it gives the plain command and no note. A
 schema-4 `status` prints the topology report (`TopologyReport::render`)
 instead, which names the stop's ceiling and gives no resume command, so it
 prints no note either.

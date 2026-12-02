@@ -67,8 +67,10 @@ the current epoch stands. The fold admits `run_finished` only at the outcome it 
 recorded outcome is `BudgetExceeded` always has a stop, and the stop records its kind. For a stop
 at a task ceiling, the note line follows the command, from the report's own
 `RunReport::budget_stop_resume_note`, as the run-end report prints it under the same command: a
-run ceiling given on an earlier command line is not kept by this resume, and setting
-`[budgets] run_usd` to that ceiling before resuming keeps it. A parked run is given
+run ceiling given on an earlier command line and a config given to an earlier resume are not kept
+by this resume, and giving them again on the command keeps them. The dry run always prints it for
+a task-ceiling stop, since it reads schema-4 runs only, the only runs the run-end report prints it
+for. A parked run is given
 `upstroke resume <id>`, and no note. A run that finished complete or halted is terminal. The fold
 is asked about it, and its `RunIsOver` refusal is the true answer.
 
@@ -141,7 +143,7 @@ warning when the run is live. Then the answer:
   run, for a budget stop the run-end report's for the same stop, from
   `RunReport::budget_stop_resume_command` (`--budget <usd>` for the run ceiling, none for a task
   ceiling), with `--amend <file>` after it, printed as written. For a task-ceiling stop the note
-  line follows it, on a line of its own and not indented, from the report's own
+  line always follows it, on a line of its own and not indented, from the report's own
   `RunReport::budget_stop_resume_note`: the note the run-end report prints under the same command.
   A run-ceiling stop and a parked run get no note.
 
