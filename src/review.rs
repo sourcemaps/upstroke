@@ -3095,7 +3095,13 @@ mod tests {
 
         let helper = scripted(vec![Call::Reply(late())]);
         let accept = Acceptance::AsReturned;
-        let clock = || elapsed(&helper);
+        let clock = || {
+            assert!(
+                helper.ran.lock().expect("the calls run").is_empty(),
+                "AsReturned read the clock after the call"
+            );
+            elapsed(&helper)
+        };
         let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
         let outcome = asked.expect("as returned, a late reply is not an error");
         match outcome.result {
@@ -3215,17 +3221,22 @@ mod tests {
         let profile = profile_for("scripted", "test-model", "review", Effort::High);
         let transcript = root.join("judge-review.json");
         let reask_transcript = root.join("judge-review-reask.json");
-        for (session, reasked) in [
-            (Some("s-1"), "second judge: answer yes"),
-            (None, "first prompt\nsecond judge: answer yes"),
+        for (accept, session) in [
+            (Acceptance::AsReturned, Some("s-1")),
+            (Acceptance::AsReturned, None),
+            (Acceptance::CompletedWithinBudget, Some("s-1")),
+            (Acceptance::CompletedWithinBudget, None),
         ] {
+            let reasked = match session {
+                Some(_) => "second judge: answer yes",
+                None => "first prompt\nsecond judge: answer yes",
+            };
             let first = Reply {
                 session,
                 ..reply(OutcomeStatus::Completed, "no")
             };
             let yes = reply(OutcomeStatus::Completed, "yes");
             let helper = scripted(vec![Call::Reply(first), Call::Reply(yes)]);
-            let started = Instant::now();
             let ask = Ask {
                 adapter: &helper,
                 profile: &profile,
@@ -3234,30 +3245,36 @@ mod tests {
                 settings_stem: "judge-review",
                 transcripts: [&transcript, &reask_transcript],
                 timeout: Duration::from_secs(60),
-                clock: &|| started.elapsed(),
+                clock: &|| {
+                    if helper.ran.lock().expect("the calls run").is_empty() {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(10)
+                    }
+                },
                 noun: "review",
                 pass: "review pass",
-                accept: Acceptance::AsReturned,
+                accept,
             };
             let mut judge = |answer: &str| match answer {
                 "yes" => Judged::Accepted(()),
                 "no" => Judged::Reask("second judge: answer yes".to_owned()),
-                other => panic!("the second judge read {other:?}"),
+                other => panic!("{accept:?} {session:?}: the second judge read {other:?}"),
             };
             let outcome = ask_twice(&ask, &helper, &review_ids(), "first prompt", &mut judge)
                 .expect("the second judge's acceptance is not an error");
             match outcome.result {
                 Asked::Accepted(()) => {}
-                other => panic!("{session:?}: the second judge accepts yes: {other:?}"),
+                other => panic!("{accept:?} {session:?}: the second judge accepts yes: {other:?}"),
             }
-            assert_eq!(outcome.invocations, 2, "{session:?}");
+            assert_eq!(outcome.invocations, 2, "{accept:?} {session:?}");
             assert_eq!(
                 *helper.built.lock().expect("the built commands"),
                 [
                     ("first prompt".to_owned(), None),
                     (reasked.to_owned(), session.map(str::to_owned)),
                 ],
-                "{session:?}"
+                "{accept:?} {session:?}"
             );
             assert_eq!(
                 helper
@@ -3268,7 +3285,12 @@ mod tests {
                     .map(|call| call.invocation.as_str())
                     .collect::<Vec<_>>(),
                 ["k0.g0.a1.review_pass0.o0", "k0.g0.a1.review_reask0.o0"],
-                "{session:?}"
+                "{accept:?} {session:?}"
+            );
+            assert_eq!(
+                helper.timeouts(),
+                [Duration::from_secs(60), Duration::from_secs(50)],
+                "{accept:?} {session:?}: the re-ask gets what the first call left"
             );
         }
     }
@@ -3478,9 +3500,6 @@ mod tests {
         let reask_transcript = root.join("instant-review-reask.json");
         let yes = Call::Reply(reply(OutcomeStatus::Completed, "yes"));
         let helper = scripted(vec![yes]);
-        let clock = Instant::now()
-            .checked_sub(Duration::from_secs(8))
-            .expect("the monotonic clock reaches 8s back");
         let ask = Ask {
             adapter: &helper,
             profile: &profile,
@@ -3489,7 +3508,7 @@ mod tests {
             settings_stem: "instant-review",
             transcripts: [&transcript, &reask_transcript],
             timeout: Duration::from_secs(10),
-            clock: &|| clock.elapsed(),
+            clock: &|| Duration::from_secs(8),
             noun: "review",
             pass: "review pass",
             accept: Acceptance::AsReturned,
@@ -3510,9 +3529,11 @@ mod tests {
             other => panic!("the caller's budget still had room: {other:?}"),
         }
         assert_eq!(judged, 1, "the judge read the answer once");
-        let timeouts = helper.timeouts();
-        assert!(timeouts[0] > Duration::ZERO, "{timeouts:?}");
-        assert!(timeouts[0] < Duration::from_secs(2), "{timeouts:?}");
+        assert_eq!(
+            helper.timeouts(),
+            [Duration::from_secs(2)],
+            "the call had two seconds: the ten-second budget less the caller's eight"
+        );
     }
 
     #[test]
@@ -3527,7 +3548,9 @@ mod tests {
         let helper = scripted(vec![Call::Reply(slow)]);
         let budget = Duration::from_secs(3);
         let accept = Acceptance::CompletedWithinBudget;
-        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let start = std::cell::OnceCell::new();
+        let clock = || start.get_or_init(Instant::now).elapsed();
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
         let outcome = asked.expect("a slowly parsed reply is not an error");
         match outcome.result {
             Asked::Accepted(()) => {}
