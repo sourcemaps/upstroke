@@ -16,9 +16,11 @@ guard: a fix of its own that prints each warning through the same escaping as th
 ## Failure sequence
 
 1. The repository's path holds a control character, and a run's log has a torn tail.
-2. `upstroke export` collects a warning that names the log by `events_path.display()`.
+2. `upstroke export-decisions <run-id>` collects a warning that names the log by
+   `events_path.display()`.
 3. The command prints it as `warning: {warning}` with no escaping, so the character reaches the
-   terminal raw; the `error:` line escapes the same path.
+   terminal raw; at `ee38957d` the `error:` line escapes the same path, while at `800be136` it
+   printed the error raw as well (`src/main.rs:251` there).
 
 Recorded by ruling r163's continuation 1
 (`~/selfhost-rulings-20261113/r163-terminal-controls-fix-approach/decision-c1.md`, under "Cost and
