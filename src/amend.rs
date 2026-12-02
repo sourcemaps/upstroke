@@ -1387,82 +1387,99 @@ mod tests {
     #[test]
     fn an_edit_file_piped_through_a_fifo_is_read_to_its_end() {
         use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+
+        // `REACCEPTED_LEXER` with its marker comment moved to the end, and no line feed after
+        // it. The marker alone names the task and its last byte closes it, so the edit cut
+        // short at any byte leaves no section that names the lexer.
+        const LEXER_MARKED_LAST: &str = "## Build the lexer\n\
+            Turn the source text into tokens.\n\
+            \n\
+            Acceptance:\n\
+            - every token carries its span\n\
+            - an unknown byte becomes an error token\n\
+            <!-- upstroke: id=lexer paths=src/lexer,src/span -->";
 
         let tree = crate::workspace_manager::fixture::scratch("amend-fifo");
         let repo = tree.path();
         let run = Schema4Run::started(repo, RUN);
-        let fifo = repo.join("piped.md");
-        crate::workspace_manager::fixture::make_fifo(&fifo);
-
-        let piped = fifo.clone();
         // Twice a Linux pipe's default 64 KiB of line feeds, so the lexer's edit is past any
         // first read of the fifo.
         let padding = "\n".repeat(128 * 1024);
-        let mut writer = Some(std::thread::spawn(move || {
-            crate::workspace_manager::fixture::write_file(
-                &piped,
-                [RETITLED_PARSER, padding.as_str(), REACCEPTED_LEXER]
-                    .concat()
-                    .as_bytes(),
-            );
-        }));
-        let (sender, answers) = std::sync::mpsc::channel();
-        let repo = repo.to_path_buf();
-        // Never joined: a dry run blocked opening the fifo would hang the join.
-        std::thread::spawn(move || {
-            let answer = dry_run(&repo, RUN, &fifo)
-                .map(|dry| (dry.render(), dry.admitted()))
-                .map_err(|error| error.to_string());
-            // A send fails only after the test has failed and stopped waiting.
-            let _ = sender.send(answer);
-        });
-
-        // Catches a wedged end and never times a healthy exchange, which takes milliseconds.
-        let bound = std::time::Duration::from_secs(60);
-        let deadline = std::time::Instant::now() + bound;
-        let answer = loop {
-            match answers.recv_timeout(std::time::Duration::from_millis(100)) {
-                Ok(answer) => break answer,
-                Err(RecvTimeoutError::Disconnected) => {
-                    panic!("the dry run's thread ended without an answer")
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-            }
-            if let Some(finished) = writer.take_if(|handle| handle.is_finished()) {
-                assert!(
-                    finished.join().is_ok(),
-                    "the writer could not write the edit file into the fifo, so the dry run, \
-                     blocked opening it, cannot answer"
-                );
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the dry run did not answer within {bound:?}"
-            );
-        };
-        let (render, admitted) = answer.expect("the dry run answers");
-
+        let bytes = [RETITLED_PARSER, padding.as_str(), LEXER_MARKED_LAST]
+            .concat()
+            .into_bytes();
+        let padded = RETITLED_PARSER.len() + padding.len();
         let lines = [
             "would admit: 2 edit(s)",
             "  parser (task 0): title, body",
             "  lexer (task 1): body, acceptance, path hints",
         ];
-        assert_eq!(render, expected(&run, &lines));
-        assert!(admitted);
-        if let Some(writer) = writer {
-            while !writer.is_finished() {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "the writer did not finish writing the edit file into the fifo within \
-                     {bound:?}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
+        let whole = expected(&run, &lines);
+
+        // The controls, through an ordinary file at one path: the whole bytes give the answer
+        // the fifo must give, and the bytes cut short give another.
+        let control = repo.join("control.md");
+        let render_of = |written: &[u8]| {
+            crate::workspace_manager::fixture::write_file(&control, written);
+            dry_run(repo, RUN, &control)
+                .expect("the dry run answers an ordinary file")
+                .render()
+        };
+        assert_eq!(render_of(&bytes), whole, "the whole bytes");
+        let short = render_of(&bytes[..bytes.len() - 1]);
+        assert_ne!(short, whole, "the bytes without their last byte");
+        let parser_only = render_of(&bytes[..padded]);
+        assert_ne!(parser_only, whole, "the bytes cut where the padding ends");
+
+        let fifo = repo.join("piped.md");
+        crate::workspace_manager::fixture::make_fifo(&fifo);
+        let piped = fifo.clone();
+        let (wrote, writes) = std::sync::mpsc::channel();
+        let writing = std::thread::spawn(move || {
+            crate::workspace_manager::fixture::write_file(&piped, &bytes);
+            // Sent before the thread ends, and so before its thread-local destructors run.
+            let _ = wrote.send(());
+        });
+        let (answered, answers) = std::sync::mpsc::channel();
+        let repo = repo.to_path_buf();
+        let reading = std::thread::spawn(move || {
+            let answer = dry_run(&repo, RUN, &fifo)
+                .map(|dry| (dry.render(), dry.admitted()))
+                .map_err(|error| error.to_string());
+            // A send fails only after the test has failed and stopped waiting.
+            let _ = answered.send(answer);
+        });
+
+        // One deadline bounds both waits. It catches a wedged end and never times a healthy
+        // exchange, which takes milliseconds.
+        let bound = Duration::from_secs(60);
+        let deadline = Instant::now() + bound;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let answer = match answers.recv_timeout(remaining()) {
+            Ok(answer) => answer,
+            Err(RecvTimeoutError::Disconnected) => {
+                panic!("the dry run's thread ended without an answer")
             }
-            assert!(
-                writer.join().is_ok(),
-                "the writer wrote the whole edit file into the fifo"
-            );
+            Err(RecvTimeoutError::Timeout) => panic!("the dry run did not answer in {bound:?}"),
+        };
+        let (render, admitted) = answer.expect("the dry run answers");
+        assert_eq!(render, whole, "the fifo's render");
+        assert!(admitted);
+        match writes.recv_timeout(remaining()) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => panic!(
+                "the writer failed: its thread ended without its message, so `write_file` did \
+                 not write the whole edit file into the fifo"
+            ),
+            Err(RecvTimeoutError::Timeout) => panic!(
+                "the writer did not finish writing the edit file into the fifo within {bound:?}"
+            ),
         }
+        // Neither thread is joined: a join also waits for a thread's thread-local destructors,
+        // and no deadline bounds that wait. Dropping a handle detaches its thread.
+        drop(writing);
+        drop(reading);
     }
 
     #[test]
