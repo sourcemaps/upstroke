@@ -47,6 +47,7 @@ use crate::error::UpstrokeError;
 
 pub mod provider;
 pub mod transport;
+pub mod windows;
 
 pub use self::provider::Secret;
 pub use self::transport::{CurlTransport, UsageTransport};
