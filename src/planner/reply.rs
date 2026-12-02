@@ -9,9 +9,10 @@
 //! plan the reply holds or names every problem the first failing step found.
 
 use crate::ir::TaskKind;
-use crate::plan::markdown::checklist_lines;
+use crate::plan::markdown::{EditSection, checklist_lines, parse_edit_file, preamble};
 use crate::planner::{
-    CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, OPEN, Problem, Rule, refused_character, visible,
+    CLOSE, MAX_LINE_BYTES, MAX_PLAN_BYTES, MAX_TASKS, OPEN, Problem, Rule, refused_character,
+    visible,
 };
 
 /// The most problems of one kind a step names one by one; it counts the rest.
@@ -20,6 +21,8 @@ const LISTED: usize = 5;
 const NAMED_REFERENCES: [&str; 3] = ["&NewLine;", "&lrm;", "&rlm;"];
 /// The most bytes of a character reference a problem quotes.
 const QUOTED_BYTES: usize = 32;
+/// The most bytes of a section's title a problem quotes.
+const TITLE_BYTES: usize = 64;
 
 /// What the characters step says after naming a refused character and its line.
 const CHARACTER_REFUSED: &str =
@@ -34,6 +37,17 @@ const REFERENCE_REFUSED: &str = concat!(
 /// What the sections step says after naming the line of a checklist item.
 const CHECKLIST_REFUSED: &str =
     "is a checklist item ([ ] or [x] at the start of a list item); write the line without the box";
+
+/// What the preamble step says after naming a line above the first task.
+const NEITHER: &str = "is neither a title line nor part of the assumptions";
+
+/// What the preamble step says when no line above the first task states the
+/// assumptions.
+const NO_ASSUMPTIONS: &str = "the plan states no assumptions above its first task";
+
+/// What the preamble step says when no `- ` line directly follows the line
+/// `Assumptions:`.
+const NO_ITEM: &str = "the Assumptions: line is followed by no \"- \" line";
 
 /// A reply the judge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,10 +69,13 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
     size(plan)?;
     characters(plan)?;
     sections(plan)?;
+    let edit = task_sections(plan)?;
+    let assumptions = above_first_task(plan)?;
+    let tasks = written(&edit)?;
     Ok(Accepted {
         text: plan.to_owned(),
-        tasks: Vec::new(),
-        assumptions: 0,
+        tasks,
+        assumptions,
     })
 }
 
@@ -202,6 +219,122 @@ fn checklist_problem(line: usize) -> String {
     format!("line {line} of the plan {CHECKLIST_REFUSED}")
 }
 
+/// Step 5, the sections as the reader finds them in the edit file: at least
+/// one, and at most `MAX_TASKS`. The edit file's warnings are not reported.
+fn task_sections(plan: &str) -> Result<Vec<EditSection>, Vec<Problem>> {
+    let sections = parse_edit_file(plan).sections;
+    if sections.is_empty() {
+        let text = "the plan has no section headed ## or ###";
+        return Err(problems(Rule::Sections, vec![text.to_owned()]));
+    }
+    if sections.len() > MAX_TASKS {
+        let (n, most) = (sections.len(), MAX_TASKS);
+        let text = format!("the plan has {n} tasks; at most {most} are accepted");
+        return Err(problems(Rule::Count, vec![text]));
+    }
+    Ok(sections)
+}
+
+/// Step 6, the text above the first task as `preamble` finds it: each line
+/// blank, a title line, the line `Assumptions: none`, or the line
+/// `Assumptions:` followed directly by the `- ` lines that are the
+/// assumptions. One title line at most and one assumptions line exactly. The
+/// number of assumptions, or the problems of both rules together.
+fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
+    let (mut titles, mut stated, mut assumptions) = (0, 0, 0);
+    // The `- ` lines read so far under the `Assumptions:` line just above.
+    let mut list: Option<usize> = None;
+    let mut unlisted = false;
+    let mut texts = Vec::new();
+    for (index, line) in preamble(plan).split('\n').enumerate() {
+        if let Some(items) = list.as_mut() {
+            if line.starts_with("- ") {
+                *items += 1;
+                assumptions += 1;
+                continue;
+            }
+            unlisted |= *items == 0;
+            list = None;
+        }
+        if line.trim_matches([' ', '\t']).is_empty() {
+            continue;
+        }
+        if line.starts_with("# ") {
+            titles += 1;
+        } else if line == "Assumptions: none" {
+            stated += 1;
+        } else if line == "Assumptions:" {
+            stated += 1;
+            list = Some(0);
+        } else {
+            let n = index + 1;
+            texts.push(format!("line {n}, above the first task, {NEITHER}"));
+        }
+    }
+    unlisted |= list == Some(0);
+    if titles > 1 {
+        texts.push(format!(
+            "the plan has {titles} title lines above its first task; at most one is accepted"
+        ));
+    }
+    let mut said = Vec::new();
+    if stated == 0 {
+        said.push(NO_ASSUMPTIONS.to_owned());
+    } else if stated > 1 {
+        said.push(format!(
+            "the plan holds {stated} Assumptions: lines above its first task; one is read"
+        ));
+    }
+    if unlisted {
+        said.push(NO_ITEM.to_owned());
+    }
+    let mut found = problems(Rule::Preamble, texts);
+    found.extend(problems(Rule::Assumptions, said));
+    if found.is_empty() {
+        Ok(assumptions)
+    } else {
+        Err(found)
+    }
+}
+
+/// Step 7, what each section states: an id, a kind the reader knows and
+/// `depends=`, each problem naming the section by its title. The id and kind
+/// of each task, in the plan's order.
+fn written(sections: &[EditSection]) -> Result<Vec<(String, TaskKind)>, Vec<Problem>> {
+    let (mut texts, mut tasks) = (Vec::new(), Vec::new());
+    for section in sections {
+        let written = &section.written;
+        let title = visible(&section.title);
+        let title = cut(&title, TITLE_BYTES);
+        if written.id.is_none() {
+            texts.push(format!("section \"{title}\" states no id="));
+        }
+        if written.kind.is_none() {
+            texts.push(format!(
+                "section \"{title}\" states no kind= the reader knows"
+            ));
+        }
+        if written.depends.is_none() {
+            texts.push(format!("section \"{title}\" states no depends="));
+        }
+        if let (Some(id), Some(kind)) = (&written.id, written.kind) {
+            tasks.push((id.clone(), kind));
+        }
+    }
+    refusal(Rule::Written, texts)?;
+    Ok(tasks)
+}
+
+/// The longest prefix of `text` of at most `most` bytes that ends on a
+/// character boundary.
+fn cut(text: &str, most: usize) -> &str {
+    let mut end = text.len().min(most);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// The texts `text` gives for the first `LISTED` of `items`, then, when any are
 /// left, one more that counts them: `and N more such <what>`.
 fn listed<T>(
@@ -262,6 +395,22 @@ mod scanned {
     }
 }
 
+/// The count of the plan reader's calls on this thread, kept in tests only: no
+/// step before the reader's own may ask it.
+#[cfg(test)]
+mod reads {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The calls counted since the last call, setting the count back to 0.
+    pub(super) fn take() -> usize {
+        CALLS.replace(0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +434,15 @@ mod tests {
         "is a checklist item ([ ] or [x] at the start of a list item); write the line without ",
         "the box",
     );
+    const NO_SECTION: &str = "the plan has no section headed ## or ###";
+    const NEITHER_LINE: &str = "is neither a title line nor part of the assumptions";
+    const TWO_TITLES: &str =
+        "the plan has 2 title lines above its first task; at most one is accepted";
+    const NO_ASSUMPTIONS_LINE: &str = "the plan states no assumptions above its first task";
+    const TWO_ASSUMPTIONS_LINES: &str =
+        "the plan holds 2 Assumptions: lines above its first task; one is read";
+    const NO_DASH_LINE: &str = "the Assumptions: line is followed by no \"- \" line";
+    const FORTY_ONE: &str = "the plan has 41 tasks; at most 40 are accepted";
 
     /// `plan` between the two marker lines, with a line of prose above them
     /// and one below, each line ending with a line feed.
@@ -375,6 +533,36 @@ mod tests {
     /// The sections step's problem for a checklist item on line `n`.
     fn boxed_at(n: usize) -> String {
         format!("line {n} of the plan {NO_BOX}")
+    }
+
+    /// The preamble step's problem for line `n`, above the first task.
+    fn neither_at(n: usize) -> String {
+        format!("line {n}, above the first task, {NEITHER_LINE}")
+    }
+
+    /// The written step's problem for the section titled `title` that states
+    /// no id.
+    fn no_id(title: &str) -> String {
+        format!("section \"{title}\" states no id=")
+    }
+
+    /// The written step's problem for the section titled `title` that states
+    /// no kind the reader knows.
+    fn no_kind(title: &str) -> String {
+        format!("section \"{title}\" states no kind= the reader knows")
+    }
+
+    /// The written step's problem for the section titled `title` that states
+    /// no `depends=`.
+    fn no_depends(title: &str) -> String {
+        format!("section \"{title}\" states no depends=")
+    }
+
+    /// A whole task with the id `id` that depends on none, its annotation
+    /// ending with `extra`.
+    fn task(id: &str, extra: &str) -> String {
+        let annotation = format!("<!-- upstroke: id={id} kind=implement depends={extra} -->");
+        format!("## Task {id}\n{annotation}\nDo {id}.\n\nAcceptance:\n- {id} is done\n\n")
     }
 
     #[test]
@@ -583,5 +771,130 @@ mod tests {
         let numbered = framed(&lines.join("\n"));
         assert!(texts_of(Rule::Sections, &numbered).is_empty());
         assert!(judge(&numbered).is_ok(), "{:?}", judge(&numbered).err());
+    }
+
+    #[test]
+    fn a_numbered_plan_has_no_section_and_is_refused() {
+        let plan = "Assumptions: none\n\n1. Do the first thing.\n2. Test the first thing.\n";
+        refused(&framed(plan), Rule::Sections, NO_SECTION);
+    }
+
+    #[test]
+    fn a_line_above_the_first_task_that_is_neither_title_nor_assumptions_is_refused() {
+        let title = "# Two small tasks\n";
+        let below_title = |lines: &str| framed_with(title, &format!("{title}{lines}\n"));
+        let lines = [
+            "1. Do it all.",
+            "This plan does two things.",
+            "<!-- a note -->",
+            "- a plain item",
+        ];
+        for line in lines {
+            refused(&below_title(line), Rule::Preamble, &neither_at(2));
+        }
+        let fence = problems(Rule::Preamble, vec![neither_at(2), neither_at(3)]);
+        assert_eq!(judge(&below_title("```\n```")), Err(fence));
+        let item = framed_with("Assumptions: none\n", "Assumptions: none\n- an item\n");
+        refused(&item, Rule::Preamble, &neither_at(4));
+        refused(&below_title("# Again"), Rule::Preamble, TWO_TITLES);
+    }
+
+    #[test]
+    fn the_first_task_is_where_the_reader_puts_it() {
+        let indented = framed_with("## The first task", "   ## The first task");
+        let accepted = judge(&indented).expect("the indented heading is a task");
+        let tasks = vec![
+            ("first".to_owned(), TaskKind::Implement),
+            ("second".to_owned(), TaskKind::Test),
+        ];
+        assert_eq!(accepted.tasks, tasks);
+
+        // A line scan that takes the first unindented heading for the first
+        // task would read the assumptions inside the indented one as above it.
+        let inside = good_plan()
+            .replace("Assumptions: none\n\n", "")
+            .replace("## The first task", "   ## The first task")
+            .replace("Do the first", "Assumptions: none\nDo the first");
+        refused(&framed(&inside), Rule::Assumptions, NO_ASSUMPTIONS_LINE);
+    }
+
+    #[test]
+    fn a_plan_with_no_assumptions_line_is_refused_and_assumptions_none_counts_zero() {
+        let unstated = framed_with("Assumptions: none\n\n", "");
+        refused(&unstated, Rule::Assumptions, NO_ASSUMPTIONS_LINE);
+        let none = judge(&framed(&good_plan())).expect("the good plan is accepted");
+        assert_eq!(none.assumptions, 0);
+        let three = framed_with("Assumptions: none", "Assumptions:\n- a\n- b\n- c");
+        let accepted = judge(&three).expect("three assumptions are accepted");
+        assert_eq!(accepted.assumptions, 3);
+        let unlisted = framed_with("Assumptions: none", "Assumptions:");
+        refused(&unlisted, Rule::Assumptions, NO_DASH_LINE);
+
+        let two_lines = "Assumptions: none\nAssumptions:\n- a";
+        let two = framed_with("Assumptions: none", two_lines);
+        refused(&two, Rule::Assumptions, TWO_ASSUMPTIONS_LINES);
+        let apart = framed_with("Assumptions: none", "Assumptions:\n\n- a");
+        let mut expected = problems(Rule::Preamble, vec![neither_at(5)]);
+        expected.extend(problems(Rule::Assumptions, vec![NO_DASH_LINE.to_owned()]));
+        assert_eq!(judge(&apart), Err(expected));
+    }
+
+    #[test]
+    fn forty_tasks_are_accepted_and_forty_one_are_refused_before_the_plan_reader_is_asked() {
+        let forty: String = (0..40).map(|n| task(&format!("t{n}"), "")).collect();
+        let reply = framed(&format!("Assumptions: none\n\n{forty}"));
+        assert!(texts_of(Rule::Count, &reply).is_empty());
+        let accepted = judge(&reply).expect("forty tasks are accepted");
+        assert_eq!(accepted.tasks.len(), 40);
+
+        let unknown = task("t40", " wibble=1");
+        let reply = framed(&format!("Assumptions: none\n\n{forty}{unknown}"));
+        reads::take();
+        refused(&reply, Rule::Count, FORTY_ONE);
+        assert_eq!(reads::take(), 0);
+    }
+
+    #[test]
+    fn a_section_that_states_no_id_kind_or_depends_is_refused_by_name_before_the_plan_reader_is_asked()
+     {
+        let section = |title: &str, annotation: &str| {
+            let comment = format!("<!-- upstroke: {annotation} -->");
+            format!("## {title}\n{comment}\nDo it.\n\nAcceptance:\n- it is done\n\n")
+        };
+        let parts = [
+            section("Without an id", "kind=implement depends="),
+            section("Without a kind", "id=second depends="),
+            section("Without depends", "id=third kind=test"),
+        ];
+        let reply = framed(&format!("Assumptions: none\n\n{}", parts.concat()));
+        let expected = vec![
+            no_id("Without an id"),
+            no_kind("Without a kind"),
+            no_depends("Without depends"),
+        ];
+        reads::take();
+        assert_eq!(judge(&reply), Err(problems(Rule::Written, expected)));
+        assert_eq!(reads::take(), 0);
+
+        let empty_id = framed_with("id=first kind", "id= kind");
+        refused(&empty_id, Rule::Written, &no_id("The first task"));
+        assert_eq!(reads::take(), 0);
+        let wibble = framed_with("kind=implement", "kind=wibble");
+        refused(&wibble, Rule::Written, &no_kind("The first task"));
+        assert_eq!(reads::take(), 0);
+
+        let untitled = |title: &str| {
+            let plan = good_plan().replace("The first task", title);
+            framed(&plan.replace("id=first ", ""))
+        };
+        let long = "t".repeat(100);
+        refused(&untitled(&long), Rule::Written, &no_id(&long[..64]));
+        let accented = format!("{}é{}", "a".repeat(63), "b".repeat(35));
+        assert_eq!(accented.len(), 100);
+        let kept = "a".repeat(63);
+        refused(&untitled(&accented), Rule::Written, &no_id(&kept));
+        let tab = untitled("The\tfirst task");
+        refused(&tab, Rule::Written, &no_id("The<U+0009>first task"));
+        assert_eq!(reads::take(), 0);
     }
 }
