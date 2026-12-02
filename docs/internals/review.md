@@ -547,8 +547,9 @@ A read-only profile bound to the same rung the reviewer is configured for.
 What one asked pass holds fixed across its two invocations: the adapter, the
 profile it runs under, the workspace, where the permission settings go and the
 stem they are written under, the two transcript paths (the answer's, then the
-re-ask's), the wall-clock budget and the instant it is measured from, the two
-names its own details use, and the acceptance mode.
+re-ask's), the wall-clock budget and `clock`, the caller's reading of the time
+since the budget began, the two names its own details use, and the acceptance
+mode.
 
 The caller builds every one of them. The details `ask_twice` writes itself
 begin with `noun` for a stage that failed and with `pass` for a budget or a
@@ -581,12 +582,14 @@ What an asked pass returns: how it ended, what it cost and how far it got.
 `cost_usd`, `invocations`, `transcript` and `never_started` mean what they mean
 on [`ReviewOutcome`], which takes them as they are.
 
-Two counts are new. `started` counts the processes the Runner started: one that
-failed before it returned output counts here and not in `invocations`, and only
-a fate of `NeverStarted` leaves a process out. `cost_reports` counts the
-answers whose parsed outcome reported a cost. A caller can compare the two to
-tell whether `cost_usd` is the whole spend: it is when they are equal. The
-review reads neither.
+Two counts are new. `started` counts the Runner calls that started a process or
+may have: every call except one that failed with a fate of `NeverStarted`. A
+call that failed before it returned output counts here and not in
+`invocations`. It is not a count of confirmed launches: the container Runner
+reports `Gone` also when the runtime refused to start the workload, and that
+call counts. `cost_reports` counts the answers whose parsed outcome reported a
+cost. A caller can compare the two to tell whether `cost_usd` is the whole
+spend: it is when they are equal. The review reads neither.
 
 ## `enum Acceptance {`
 
@@ -599,11 +602,12 @@ reads neither of the capture's marks, `timed_out` and `output_limited`, nor the
 clock when the call returns.
 
 `CompletedWithinBudget` is for a caller that must not judge a reply that did
-not complete. It reads the clock once, when the call returns, and before it
-asks the judge it refuses, in this order, a capture marked `timed_out` or one
-that returned past its budget (status `Timeout`), a status other than
-`Completed`, and a capture marked `output_limited` (status `AgentError`). A
-refused reply ends the pass unavailable, with no re-ask.
+not complete. It reads the clock once, when the call returns and before the
+answer is written to its transcript, so a slow write cannot make a reply late.
+Before it asks the judge it refuses, in this order, a capture marked
+`timed_out` or one that returned past its budget (status `Timeout`), a status
+other than `Completed`, and a capture marked `output_limited` (status
+`AgentError`). A refused reply ends the pass unavailable, with no re-ask.
 
 `AskOutcome`, `Acceptance` and `AskError` are allowed dead code outside the
 tests, by `cfg_attr(not(test), allow(dead_code))`, until pull request 4, the
@@ -635,11 +639,17 @@ It materializes the permission settings once, then runs at most two invocations
 through `runner`. The first sends `first` under `invocations.pass`. The re-ask
 sends the judge's text under `invocations.reask`, in the session the first
 reported, or after `first` again when there is none. Both share `ask.timeout`,
-measured from `ask.clock`, so the re-ask gets only what the first left, and an
-invocation with nothing left is not started. Each answer is written to its
-transcript before it is parsed, then judged as `ask.accept` allows. The first
-answer the judge accepts ends the pass. A re-ask whose answer is neither
-accepted nor refused by the mode ends it `Asked::Unanswered`.
+measured by `ask.clock`, the caller's reading of the time since the budget
+began, so the re-ask gets only what the first left. What is left is read once
+for each invocation, after its command is built and before its input is
+prepared, and becomes the request's timeout. An invocation with nothing left at
+that read is not started. The time spent after the read, preparing the input
+and the request, is not read again. So a call can run past the budget, and
+under `CompletedWithinBudget` a reply that returns past it is refused as late.
+Each answer is written to its transcript before it is parsed, then judged as
+`ask.accept` allows. The first answer the judge accepts ends the pass. A re-ask
+whose answer is neither accepted nor refused by the mode ends it
+`Asked::Unanswered`.
 
 Everything else that ends it is `Asked::Unavailable`, and a detail it writes
 itself is named by `ask.noun` or `ask.pass`. Only a cancelled or unresolved
@@ -759,12 +769,13 @@ happen (the working record's R-AB).
 holds it.
 
 The review is the first caller of `ask_twice`. It passes `review` as `noun` and
-`review pass` as `pass`, its settings stem and two transcript names, the
-instant it takes after the evidence is checked, `Acceptance::AsReturned`, and a
-judge that is [`parse_verdict`] with `REASK_PROMPT` as its re-ask. It maps
-`Accepted` to `Judged`, `Unavailable` to its own `Unavailable`, field for
-field, and `Unanswered` to the failing verdict, and an `AskError` back to its
-`error`, so it returns what it returned before the call moved out of it.
+`review pass` as `pass`, its settings stem and two transcript names, a `clock`
+that reads the time since the instant it takes after the evidence is checked,
+`Acceptance::AsReturned`, and a judge that is [`parse_verdict`] with
+`REASK_PROMPT` as its re-ask. It maps `Accepted` to `Judged`, `Unavailable` to
+its own `Unavailable`, field for field, and `Unanswered` to the failing
+verdict, and an `AskError` back to its `error`, so it returns what it returned
+before the call moved out of it.
 `the_review_keeps_each_stage_text_and_file_name_it_had` pins those texts and
 names.
 
