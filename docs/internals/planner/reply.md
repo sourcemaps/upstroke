@@ -5,11 +5,13 @@ Extended notes for [`src/planner/reply.rs`](../../../src/planner/reply.rs).
 ## Module
 
 `crate::planner::reply` is the judge of the agent's reply. `judge` takes the
-whole reply and either accepts the plan it holds, as an `Accepted`, or names
-every problem the first failing step found, each with the `Rule` it breaks. The
-steps hold the reply to the rules the prompt states, in the prompt's order, so a
-problem's rule is the numbered line of the prompt the reply did not keep.
-Outside its tests nothing here calls an agent or reads or writes a file.
+whole reply and either accepts the plan it holds, as an `Accepted`, or returns
+the problems of the first step that finds any, each with the `Rule` it breaks. A
+problem's rule is the numbered line of the prompt the reply did not keep. The
+steps take the rules in the prompt's order and leave it twice: the task count
+(rule 7) is taken in step 5, before step 6 holds the reply to rules 5 and 6; and
+step 9 checks rule 3 again, on the fields the reader built, and rule 10's one
+line. Outside its tests nothing here calls an agent or reads or writes a file.
 
 `Accepted` holds the plan's text, its lines ended by line feeds alone; the id
 and kind of each task, in the plan's order; and how many assumptions the plan
@@ -17,17 +19,26 @@ states.
 
 ## `judge` and its eleven steps
 
-`judge` turns each `\r\n` into `\n`, then runs eleven steps, each a private
-function, in this order:
+`judge` runs eleven steps, each a private function. The marker scan of step 1
+reads the reply as given and copies none of it, a `\r` directly before a line
+feed ending a line with it, and the later steps work on the plan alone. The
+steps run in this order:
 
 1. `markers`, `Rule::Markers`: the plan is the text strictly between the one
    line that is exactly `OPEN` and the one line after it that is exactly
-   `CLOSE`. A code fence exempts no line.
-2. `size`, `Rule::Size`: the plan is at most `MAX_PLAN_BYTES`, and no line of it
-   is longer than `MAX_LINE_BYTES`.
+   `CLOSE`, borrowed from the reply. The scan visits each line once: a line's
+   text is the line without its line feed and without one `\r` directly before
+   that line feed, and a last line with no line feed keeps its `\r`. A code
+   fence exempts no line.
+2. `size`, `Rule::Size`: the plan is measured as its length less one byte for
+   each `\r\n` in it, the length it will have once folded. A plan over
+   `MAX_PLAN_BYTES` gets that one problem and is not copied. Any other plan is
+   folded, each `\r\n` turned into `\n` in a copy of the plan alone, and no line
+   of the folded plan may be longer than `MAX_LINE_BYTES`. Every later step, and
+   `Accepted`, uses the folded plan.
 3. `characters`, `Rule::Characters`: no character `refused_character` refuses,
    and no numeric character reference nor any of `NAMED_REFERENCES`, anywhere in
-   the text, code included.
+   the text, code included, both found in one forward scan.
 4. `sections`, `Rule::Sections`: no line made only of `-` characters, which
    would underline the line above it into a heading, and no checklist item.
 5. `task_sections`: the edit file's reading of the plan, `parse_edit_file`,
@@ -35,25 +46,37 @@ function, in this order:
    (`Rule::Count`).
 6. `above_first_task`, `Rule::Preamble` and `Rule::Assumptions`: above the first
    task, as `preamble` finds it, only blank lines, one title line at most, and
-   the assumptions stated exactly once.
+   the assumptions stated exactly once, as the line `Assumptions: none` or as
+   the line `Assumptions:` followed directly by lines that start with a hyphen
+   and a space. Such a line counts as an assumption only when it is a list item
+   with text as the reader's parser reads it, one of the lines
+   `crate::plan::markdown::text_item_lines` returns for the plan; any other is
+   refused as neither a title line nor part of the assumptions, and the next
+   such line is read the same way. The count is `Accepted`'s `assumptions`.
 7. `written`, `Rule::Written`: each section states an id, a kind the reader
-   knows and `depends=`, as the edit file reads them.
+   knows and `depends=`, as the edit file reads them, and its id holds no byte
+   outside the lower-case letters `a` to `z`, the digits and the hyphen. Each
+   problem names the section by its title.
 8. `read`, `Rule::Reads`: the engine's plan reader parses the plan, and its
    error and each of its warnings is a problem.
-9. `decoded`, `Rule::Characters`: no string of a task's fields, as the reader
-   built them, holds a refused character or a line feed.
+9. `decoded`: no string of a task's fields, as the reader built them, holds a
+   refused character or a line feed. A line feed in an acceptance criterion is
+   told as one problem of `Rule::Acceptance` for the task, however many line
+   feeds its criteria hold; a refused character in any field, a criterion
+   included, and a line feed in any other field keep `Rule::Characters`.
 10. `acceptance`, `Rule::Acceptance`: every task the reader built has an
-    acceptance criterion.
+    acceptance criterion, and a task with none is named by its id.
 11. `graph`, `Rule::Graph`: the validator's own `check_graph` of the read plan:
-    each line of its validation error, and each warning it adds.
+    each line of its validation error, the text of any other error, and each
+    warning it adds.
 
 Each step stops at its own problems: a step that finds any returns every one it
 found, and no later step runs. A reply is told all that is wrong at the first
 step it fails, and nothing a later step would say of text an earlier step has
 not passed. Long lines, refused characters, character references and checklist
-items are named five at most (`LISTED`), and the rest are counted in one more
-problem, such as `and 2 more such lines`. The two halves of steps 3 and 4, and
-the two rules of step 6, are returned together.
+items are named five at most (`LISTED`), through `listed`, and the rest are
+counted in one more problem, such as `and 2 more such lines`. The two halves of
+steps 3 and 4, and the two rules of steps 6 and 9, are returned together.
 
 Steps 9 to 11 are one private function, `judge_read`, over the `Plan` the reader
 built, so a test can hand them a plan no reply produces; it returns the problems
@@ -66,8 +89,9 @@ each rule, one reply that breaks it alone gets problems of that rule only.
 
 The steps that need no parser come first, and each later step works only on what
 the earlier ones let through. The marker scan visits each line of the reply
-once, however long the reply is, and the size step holds the plan to 64 KiB and
-each line to 1,000 bytes before any parser sees it.
+once, however long the reply is, and copies none of it. Before any parser sees
+the plan, the size step holds it to 64 KiB, measured before it is copied, and
+each line to 1,000 bytes.
 `the_marker_scan_visits_each_line_of_a_megabyte_of_fences_once` counts the lines
 it visits in a reply of over a megabyte: one visit for each.
 
@@ -80,11 +104,12 @@ that share a title its work grows with the cube of their number, and a plan of
 64 KiB has room for thousands of `## a` headings. The reader is asked only once
 every section states an id, so no slug is allocated.
 
-Two tests hold the order through a count of the plan reader's calls, kept in
-tests only, which is 0 after each refusal:
+Three tests hold the order through a count of the plan reader's calls, kept in
+tests only by `counts` (below), which is 0 after each refusal:
 
 - `forty_tasks_are_accepted_and_forty_one_are_refused_before_the_plan_reader_is_asked`
 - `a_section_that_states_no_id_kind_or_depends_is_refused_by_name_before_the_plan_reader_is_asked`
+- `an_id_outside_the_alphabet_is_refused_before_the_plan_reader_is_asked`
 
 The reader's warnings stay under about 41 MB. Each warning about an annotation
 quotes its section's title, and each malformed token of an annotation gives one;
@@ -98,6 +123,38 @@ gives a title of 1,194 bytes, and one such section whose annotations hold 31,936
 malformed tokens, on 64 lines within both limits, gives about 40.6 MB of
 warnings. Step 5's reading goes through the same section and annotation code, so
 the warnings it drops are bounded the same way.
+
+That arithmetic measures text, the bytes of the plan reader's own warnings,
+which step 8 reports, and not the memory they take. A `String` may reserve about
+twice its length (measured once: 1,272 long, 2,484 reserved), and step 8 holds
+the reader's warnings while it builds a problem from each, so about three times
+the text is held for a moment, of the order of 120 MB.
+
+## The two halves of `counts`
+
+`counts` is two modules of one name, the last items of the file before
+`mod tests`. The `#[cfg(not(test))]` half holds three empty functions, `line`,
+`read` and `folded`, so a build that is not a test counts nothing. The
+`#[cfg(test)]` half holds the same three functions and three thread-local
+counters they add to: `line` counts the lines the marker step visits, one call
+for each; `read` the calls of the plan reader, one at the start of step 8; and
+`folded` the bytes given to the fold, the length of the plan as given, which
+step 2 folds only once it has measured it. The test half also has `take_lines`,
+`take_reads` and `take_folded`, which each return their count and reset it to 0.
+
+They exist so a test can hold how the judge works, not only what it returns:
+that the reply is scanned once, that no step before the reader's asks it, and
+that only the plan is copied.
+`the_marker_scan_visits_each_line_of_a_megabyte_of_fences_once` finds one visit
+for each line of a reply of over a megabyte. The three tests listed above find
+no call of the plan reader after a refusal before step 8, and
+`a_warning_of_the_plan_reader_refuses_the_plan` finds one after a refusal at
+step 8. `a_crlf_plan_is_measured_after_its_line_ends_are_folded` finds nothing
+given to the fold when step 2 refuses a plan over the limit, and
+`the_text_outside_the_marker_lines_is_never_copied` finds the fold given the
+plan's bytes alone, with over a megabyte of prose around it. The counters are
+thread-local, so tests that run at the same time on other threads do not add to
+one another's counts.
 
 ## The edit file's warnings are not reported
 
@@ -129,8 +186,10 @@ fields alone would miss both. Nothing a plan needs is lost: a character a plan
 may hold can be written as itself, and a plan about character references
 describes them in words.
 
-`refused_reference` reads no further than a reference's digits, so the one
-forward scan that asks it at each character stays linear in the plan's length.
+`refused_reference`, asked at a character, gives the refused reference that
+starts there, if any, and reads no further than a numeric reference's digits and
+the byte after them, so the one forward scan that asks it at each character
+stays linear in the plan's length.
 `&amp;`, `&lt;`, `&Tab;`, `&#;`, `&#10` with no `;` and `let r = &value;` are
 not refused. Both lists are held by
 `a_numeric_character_reference_or_one_of_the_three_named_ones_refuses_the_plan_wherever_it_is`,
@@ -145,18 +204,20 @@ was known when the list was written. The parser's own table was not read for it.
 Step 9 is the guard that does not rest on the list. It reads every string of
 every task's fields after the reader has decoded them, and refuses each refused
 character and each line feed it finds, however it got there. A named reference
-the list lacks that decodes to such a character in a title or a criterion is
-refused there, so a reply refused at step 9 is the sign that a name belongs on
-the list. A body is kept as written and holds no decoded character: step 3's
-first half has read every character of it. Step 9 does not refuse the tab: a tab
-in a heading line reaches the title as written, and refusing it would refuse a
-reply that kept every rule.
+the list lacks that decodes to a refused character in a title or a criterion is
+refused there, so a refused character at step 9 is the sign that a name belongs
+on the list. A line break is no such sign: a line feed in a criterion makes it a
+criterion of more than one line, as a code block inside its list item does, and
+step 9 tells it under the acceptance rule. A body is kept as written and holds
+no decoded character: step 3's first half has read every character of it. Step 9
+does not refuse the tab: a tab in a heading line reaches the title as written,
+and refusing it would refuse a reply that kept every rule.
 
 `a_refused_character_or_a_line_feed_in_a_field_the_reader_built_is_refused`
 hands `judge_read` a read plan changed by hand, with U+202E in a title, a line
 feed in a criterion, U+2028 in a path hint and a refused character in each other
-field, and finds each named with its task and field; a tab in a title gives no
-problem.
+field, and finds each named with its task and field, the line feed under the
+acceptance rule; a tab in a title gives no problem.
 
 ## Checklist items and numbered lists
 
@@ -200,6 +261,15 @@ the re-ask tells the agent which task to depend on, though no `out=` in its plan
 names that task. A `needs=` of an artifact no task makes is the plan reader's own
 warning, at step 8.
 
+The graph check gives no warning in the self case, as the design of plan
+ingestion has it (`design/09_design_plan_ingestion.md`): "A task that `needs` an
+artifact it is itself recorded as producing is not warned about." The reader
+records one producer for each artifact an `out=` names, the first such task, so
+a task whose annotation states `out=x needs=x` and an empty `depends=` gets no
+warning. Sentence 11 now says so in its last words, "unless the task is itself
+that first task". A second task that also states `out=x needs=x` is not the
+recorded producer of `x`, and gets the warning unless it depends on the first.
+
 ## What an accepted plan is
 
 An accepted plan is one `validate`'s plan and graph steps accept with no
@@ -220,3 +290,128 @@ and `needs=` wired through `depends=`; `paths=`; and a numbered list of steps in
 a task. It writes each accepted text to a file and gives it to `analyze` with no
 configuration file and a pools file that names no pool, and asserts `Ok` with no
 warning.
+
+## `const QUOTED_BYTES: usize = 32;`
+
+`QUOTED_BYTES` is the most bytes of a character reference a problem quotes. A
+numeric reference may have any number of digits, so step 3 quotes at most the
+first 32 bytes of each refused reference; every byte of one is ASCII, so the cut
+falls between characters.
+
+## `const TITLE_BYTES: usize = 64;`
+
+`TITLE_BYTES` is the most bytes of a section's title a problem quotes. Step 7
+names each section by its title, spelled out through `visible` and then cut to
+at most 64 bytes by `cut`, on a character boundary.
+
+## `const ID_BYTES: usize = 64;`
+
+`ID_BYTES` is the most bytes of a task's id a problem quotes. Step 10 names each
+task with no acceptance criterion by its id, spelled out through `visible` and
+cut by `cut` to at most 64 bytes.
+
+## `const CHARACTER_REFUSED: &str =`
+
+`CHARACTER_REFUSED` is what step 3 says after naming a refused character and its
+line: that no control, bidirectional or separator character is accepted but the
+line feed and the tab.
+
+## `const REFERENCE_REFUSED: &str = concat!(`
+
+`REFERENCE_REFUSED` is what step 3 says after quoting a refused character
+reference: that it is not accepted, and to write no numeric character reference
+and none of `&NewLine;`, `&lrm;` and `&rlm;`.
+
+## `const CHECKLIST_REFUSED: &str =`
+
+`CHECKLIST_REFUSED` is what step 4 says after naming the line of a checklist
+item: that it is a checklist item, `[ ]` or `[x]` at the start of a list item,
+and to write the line without the box.
+
+## `const NEITHER: &str = "is neither a title line nor part of the assumptions";`
+
+`NEITHER` is what step 6 says after naming a line above the first task: each
+line there that is neither blank, a title line, the line `Assumptions:` or
+`Assumptions: none`, nor an assumption step 6 counts.
+
+## `const NO_ASSUMPTIONS: &str = "the plan states no assumptions above its first task";`
+
+`NO_ASSUMPTIONS` is what step 6 says when no line above the first task is
+`Assumptions:` or `Assumptions: none`.
+
+## `const NO_ITEM: &str = "the Assumptions: line is followed by no \"- \" line";`
+
+`NO_ITEM` is what step 6 says when no line that starts with a hyphen and a space
+directly follows the line `Assumptions:`. A line step 6 refuses as no list item
+with text still follows it, so `- - -` alone under `Assumptions:` gets the
+problem for its line and not this one.
+
+## `const DECODED_REFUSED: &str =`
+
+`DECODED_REFUSED` is what step 9 says under `Rule::Characters` after naming a
+refused character, or a line feed outside a criterion, and the field of the task
+that holds it: that the field holds it once the reader has decoded it, and to
+write that text without the character reference.
+
+## `fn character_problem((line, c): (usize, char)) -> String {`
+
+`character_problem` is step 3's problem for the refused character `c` on line
+`line` of the plan. It names the character by its code point, `U+` and four
+upper-case hexadecimal digits or more, and the line, then says
+`CHARACTER_REFUSED`.
+
+## `fn reference_problem((line, reference): (usize, &str)) -> String {`
+
+`reference_problem` is step 3's problem for the character reference `reference`
+on line `line` of the plan. It quotes the reference as written, cut to
+`QUOTED_BYTES` and spelled out through `visible`, then says `REFERENCE_REFUSED`.
+
+## `fn checklist_problem(line: usize) -> String {`
+
+`checklist_problem` is step 4's problem for a checklist item on line `line` of
+the plan: it names the line, then says `CHECKLIST_REFUSED`.
+
+## `let mut list: Option<usize> = None;`
+
+In `above_first_task`, `list` is the number of lines that start with a hyphen
+and a space read so far under the line `Assumptions:` just above, refused ones
+included. It is `Some(0)` on that line and `None` again from the first line that
+does not start with a hyphen and a space; if `list` is still `Some(0)` there, or
+when the text above the first task ends, step 6 says `NO_ITEM`.
+
+## `fn said(text: &str) -> String {`
+
+`said` is step 8's problem for a text the plan reader said, its error or one of
+its warnings: the words `the plan reader says:` and the text through `visible`.
+
+## `fn fields(task: &Task) -> Vec<(&'static str, &str)> {`
+
+`fields` gives each string of the fields of `task` the reader built, with the
+name a problem gives its field, in the order step 9 reads them: the id, `id`;
+the title, `title`; each acceptance criterion, `acceptance criterion`
+(`CRITERION`); each path hint, `path hint`; each dependency, `dependency`; each
+artifact the task needs, `needed artifact`; and each it makes, `made artifact`.
+
+## `fn decoded_problem(n: usize, field: &str, c: char) -> String {`
+
+`decoded_problem` is step 9's problem, of `Rule::Characters`, for the character
+`c` in the field `field` of task `n` of the read plan, tasks counted from 1: it
+names the task, the character by its code point and the field, then says
+`DECODED_REFUSED`.
+
+## `fn cut(text: &str, most: usize) -> &str {`
+
+`cut` returns the longest prefix of `text` of at most `most` bytes that ends on
+a character boundary. It asks `text.get(..end)` for each `end` from the smaller
+of `most` and the text's length down to 0, and keeps the first prefix it gets:
+`get` gives none for an end inside a character, and the empty text for 0, so a
+cut never splits a character and always finds a prefix, with no slice.
+
+## `fn refusal(rule: Rule, texts: Vec<String>) -> Result<(), Vec<Problem>> {`
+
+`refusal` gives nothing when `texts` is empty, and otherwise each of them as a
+problem of `rule`, as the error a step returns.
+
+## `fn problems(rule: Rule, texts: Vec<String>) -> Vec<Problem> {`
+
+`problems` makes each of `texts`, in order, a problem of `rule`.

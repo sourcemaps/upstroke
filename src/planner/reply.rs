@@ -6,10 +6,6 @@
     clippy::disallowed_macros
 )]
 
-//! The judge of the agent's reply: it holds the reply to the rules the prompt
-//! states, one step for each, in the prompt's order, and either accepts the
-//! plan the reply holds or names every problem the first failing step found.
-
 use crate::error::UpstrokeError;
 use crate::ir::{Plan, Task, TaskKind};
 use crate::plan::markdown::{
@@ -21,40 +17,27 @@ use crate::planner::{
 };
 use crate::validate::graph::check_graph;
 
-/// The most problems of one kind a step names one by one; it counts the rest.
 const LISTED: usize = 5;
-/// The named character references the characters step refuses.
 const NAMED_REFERENCES: [&str; 3] = ["&NewLine;", "&lrm;", "&rlm;"];
-/// The most bytes of a character reference a problem quotes.
 const QUOTED_BYTES: usize = 32;
-/// The most bytes of a section's title a problem quotes.
 const TITLE_BYTES: usize = 64;
-/// The most bytes of a task's id a problem quotes.
 const ID_BYTES: usize = 64;
 
-/// What the characters step says after naming a refused character and its line.
 const CHARACTER_REFUSED: &str =
     "no control, bidirectional or separator character is accepted but the line feed and the tab";
 
-/// What the characters step says after quoting a refused character reference.
 const REFERENCE_REFUSED: &str = concat!(
     "which is not accepted: write no numeric character reference and none of &NewLine;, ",
     "&lrm; and &rlm;",
 );
 
-/// What the sections step says after naming the line of a checklist item.
 const CHECKLIST_REFUSED: &str =
     "is a checklist item ([ ] or [x] at the start of a list item); write the line without the box";
 
-/// What the preamble step says after naming a line above the first task.
 const NEITHER: &str = "is neither a title line nor part of the assumptions";
 
-/// What the preamble step says when no line above the first task states the
-/// assumptions.
 const NO_ASSUMPTIONS: &str = "the plan states no assumptions above its first task";
 
-/// What the preamble step says when no `- ` line directly follows the line
-/// `Assumptions:`.
 const NO_ITEM: &str = "the Assumptions: line is followed by no \"- \" line";
 
 const ID_REFUSED: &str = concat!(
@@ -62,8 +45,6 @@ const ID_REFUSED: &str = concat!(
     "the hyphen",
 );
 
-/// What the characters step on the read plan says after naming a character and
-/// the field of the task that holds it.
 const DECODED_REFUSED: &str =
     "once the reader has decoded it; write that text without the character reference";
 
@@ -74,20 +55,13 @@ const LINE_BREAK_REFUSED: &str = concat!(
     "as one line, with no code block in it",
 );
 
-/// A reply the judge accepted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Accepted {
-    /// The plan: the text strictly between the two marker lines, its lines
-    /// ended by line feeds alone.
     pub text: String,
-    /// The id and kind of each task, in the plan's order.
     pub tasks: Vec<(String, TaskKind)>,
-    /// How many assumptions the plan states.
     pub assumptions: usize,
 }
 
-/// Holds `reply` to the rules, one step after another: the plan it holds, or
-/// every problem the first step that finds any found, each with its rule.
 pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
     let plan = markers(reply)?;
     let plan = size(plan)?;
@@ -113,9 +87,6 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
     })
 }
 
-/// Step 1, the marker lines: the plan, which is the text strictly between the
-/// one line that is exactly `OPEN` and the one line after it that is exactly
-/// `CLOSE`. A code fence exempts no line.
 fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
     let (mut opens, mut closes) = (0, 0);
     let (mut plan_start, mut plan_end) = (0, 0);
@@ -154,8 +125,6 @@ fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
     Ok(plan)
 }
 
-/// Step 2, the size: the plan is at most `MAX_PLAN_BYTES` bytes, and no line of
-/// it is over `MAX_LINE_BYTES`; the first five longer lines are named.
 fn size(plan: &str) -> Result<String, Vec<Problem>> {
     let n = plan.len() - plan.matches("\r\n").count();
     if n > MAX_PLAN_BYTES {
@@ -182,10 +151,6 @@ fn fold(plan: &str) -> String {
     plan.replace("\r\n", "\n")
 }
 
-/// Step 3, the characters: no character `refused_character` refuses, and no
-/// numeric character reference nor any of `NAMED_REFERENCES`, wherever it
-/// stands, code included. One forward scan finds both kinds; the first five of
-/// each are named, and the problems of both are returned together.
 fn characters(plan: &str) -> Result<(), Vec<Problem>> {
     let (mut refused, mut references) = (Vec::new(), Vec::new());
     let mut line = 1;
@@ -206,11 +171,6 @@ fn characters(plan: &str) -> Result<(), Vec<Problem>> {
     refusal(Rule::Characters, texts)
 }
 
-/// The character reference `text` starts with, if the characters step refuses
-/// it: `&#`, one or more ASCII digits and `;`; `&#x` or `&#X`, one or more
-/// hexadecimal digits and `;`; or one of `NAMED_REFERENCES`. It reads no further
-/// than the reference's digits, so the scan that asks at each character stays
-/// linear in the plan's length.
 fn refused_reference(text: &str) -> Option<&str> {
     for name in NAMED_REFERENCES {
         if text.starts_with(name) {
@@ -229,25 +189,17 @@ fn refused_reference(text: &str) -> Option<&str> {
     text.get(..=start + digits)
 }
 
-/// The characters step's problem for the refused character `c` on line `line`
-/// of the plan.
 fn character_problem((line, c): (usize, char)) -> String {
     let code = u32::from(c);
     format!("the plan holds U+{code:04X} at line {line}; {CHARACTER_REFUSED}")
 }
 
-/// The characters step's problem for the character reference `reference` on
-/// line `line` of the plan, quoted as written and cut to `QUOTED_BYTES`.
 fn reference_problem((line, reference): (usize, &str)) -> String {
     let quoted = visible(reference.get(..QUOTED_BYTES).unwrap_or(reference));
     let holds = format!("line {line} of the plan holds the character reference \"{quoted}\"");
     format!("{holds}, {REFERENCE_REFUSED}")
 }
 
-/// Step 4, the shape of the sections: no line made only of `-` characters,
-/// which would underline the line above it into a heading, and no checklist
-/// item where the reader's parser finds one, the first five named; the problems
-/// of both are returned together.
 fn sections(plan: &str) -> Result<(), Vec<Problem>> {
     let mut texts = Vec::new();
     for (index, line) in plan.split('\n').enumerate() {
@@ -262,13 +214,10 @@ fn sections(plan: &str) -> Result<(), Vec<Problem>> {
     refusal(Rule::Sections, texts)
 }
 
-/// The sections step's problem for a checklist item on line `line` of the plan.
 fn checklist_problem(line: usize) -> String {
     format!("line {line} of the plan {CHECKLIST_REFUSED}")
 }
 
-/// Step 5, the sections as the reader finds them in the edit file: at least
-/// one, and at most `MAX_TASKS`. The edit file's warnings are not reported.
 fn task_sections(plan: &str) -> Result<Vec<EditSection>, Vec<Problem>> {
     let sections = parse_edit_file(plan).sections;
     if sections.is_empty() {
@@ -283,15 +232,9 @@ fn task_sections(plan: &str) -> Result<Vec<EditSection>, Vec<Problem>> {
     Ok(sections)
 }
 
-/// Step 6, the text above the first task as `preamble` finds it: each line
-/// blank, a title line, the line `Assumptions: none`, or the line
-/// `Assumptions:` followed directly by the `- ` lines that are the
-/// assumptions. One title line at most and one assumptions line exactly. The
-/// number of assumptions, or the problems of both rules together.
 fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
     let (mut titles, mut stated, mut assumptions) = (0, 0, 0);
     let mut text_items = text_item_lines(plan).into_iter().peekable();
-    // The `- ` lines read so far under the `Assumptions:` line just above.
     let mut list: Option<usize> = None;
     let mut unlisted = false;
     let mut texts = Vec::new();
@@ -351,8 +294,6 @@ fn above_first_task(plan: &str) -> Result<usize, Vec<Problem>> {
     }
 }
 
-/// Step 7, what each section states: an id, a kind the reader knows and
-/// `depends=`, each problem naming the section by its title.
 fn written(sections: &[EditSection]) -> Result<(), Vec<Problem>> {
     let mut texts = Vec::new();
     for section in sections {
@@ -382,8 +323,6 @@ fn is_id_byte(byte: u8) -> bool {
     byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
 }
 
-/// Step 8, the reads: the plan as the engine's reader parses it. Its error, and
-/// each of its warnings, is a problem.
 fn read(plan: &str) -> Result<Plan, Vec<Problem>> {
     counts::read();
     let reader = crate::plan::detect(plan);
@@ -396,13 +335,10 @@ fn read(plan: &str) -> Result<Plan, Vec<Problem>> {
     Ok(parsed)
 }
 
-/// The reads step's problem for `text`, which the plan reader said.
 fn said(text: &str) -> String {
     format!("the plan reader says: {}", visible(text))
 }
 
-/// Steps 9 to 11, on the plan as the reader built it: the problems of the first
-/// of them that finds any, or none.
 fn judge_read(plan: &Plan) -> Vec<Problem> {
     let steps: [fn(&Plan) -> Vec<Problem>; 3] = [decoded, acceptance, graph];
     for step in steps {
@@ -414,9 +350,6 @@ fn judge_read(plan: &Plan) -> Vec<Problem> {
     Vec::new()
 }
 
-/// Step 9, the characters of the fields the reader built, which it may have
-/// decoded from character references: each character `refused_character`
-/// refuses, and each line feed, in a string of a task's fields.
 fn decoded(plan: &Plan) -> Vec<Problem> {
     let mut found = Vec::new();
     for (index, task) in plan.tasks.iter().enumerate() {
@@ -441,8 +374,6 @@ fn decoded(plan: &Plan) -> Vec<Problem> {
         .collect()
 }
 
-/// Each string of the fields of `task` the reader built, with the name a
-/// problem gives its field, in the order the characters step reads them.
 fn fields(task: &Task) -> Vec<(&'static str, &str)> {
     let mut fields = vec![("id", task.id.as_str()), ("title", task.title.as_str())];
     for text in &task.acceptance {
@@ -463,8 +394,6 @@ fn fields(task: &Task) -> Vec<(&'static str, &str)> {
     fields
 }
 
-/// The characters step's problem for the character `c` in the field `field`
-/// of task `n` of the read plan.
 fn decoded_problem(n: usize, field: &str, c: char) -> String {
     let code = u32::from(c);
     format!("task {n} holds U+{code:04X} in its {field} {DECODED_REFUSED}")
@@ -474,8 +403,6 @@ fn line_break_problem(n: usize) -> String {
     format!("task {n} {LINE_BREAK_REFUSED}")
 }
 
-/// Step 10, the acceptance: each task the reader built with no acceptance
-/// criterion, named by its id cut to `ID_BYTES`.
 fn acceptance(plan: &Plan) -> Vec<Problem> {
     let mut texts = Vec::new();
     for task in &plan.tasks {
@@ -488,9 +415,6 @@ fn acceptance(plan: &Plan) -> Vec<Problem> {
     problems(Rule::Acceptance, texts)
 }
 
-/// Step 11, the graph: the validator's own check of the read plan. Each line
-/// of its validation error, the text of any other error, and each warning it
-/// adds is a problem.
 fn graph(plan: &Plan) -> Vec<Problem> {
     let mut warnings = Vec::new();
     let mut texts = match check_graph(plan, &mut warnings) {
@@ -503,8 +427,6 @@ fn graph(plan: &Plan) -> Vec<Problem> {
     problems(Rule::Graph, texts)
 }
 
-/// The longest prefix of `text` of at most `most` bytes that ends on a
-/// character boundary.
 fn cut(text: &str, most: usize) -> &str {
     (0..=text.len().min(most))
         .rev()
@@ -512,8 +434,6 @@ fn cut(text: &str, most: usize) -> &str {
         .unwrap_or_default()
 }
 
-/// The texts `text` gives for the first `LISTED` of `items`, then, when any are
-/// left, one more that counts them: `and N more such <what>`.
 fn listed<T>(
     items: impl IntoIterator<Item = T>,
     what: &str,
@@ -528,7 +448,6 @@ fn listed<T>(
     texts
 }
 
-/// Nothing when `texts` is empty, else each of them as a problem of `rule`.
 fn refusal(rule: Rule, texts: Vec<String>) -> Result<(), Vec<Problem>> {
     if texts.is_empty() {
         Ok(())
@@ -537,7 +456,6 @@ fn refusal(rule: Rule, texts: Vec<String>) -> Result<(), Vec<Problem>> {
     }
 }
 
-/// Each of `texts` as a problem of `rule`.
 fn problems(rule: Rule, texts: Vec<String>) -> Vec<Problem> {
     texts
         .into_iter()
