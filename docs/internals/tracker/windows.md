@@ -101,9 +101,11 @@ The reader, `read`, gives the first thirteen:
 - `not-a-subscription-pool`: the pool is not a subscription-window pool, so it has no windows.
 - `no-window-reader-for-agent`: the pool's agent has no window reader; the reader reads Claude Code
   pools only.
-- `override-variable-set`: a variable named `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` is
-  present in upstroke's environment, whatever its value, so no pool is asked.
-- `profile-not-absolute`: the pool's `profile` is not an absolute path.
+- `override-variable-set`: a variable named `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` is present in upstroke's environment, whatever its value, so no
+  pool is asked.
+- `profile-not-absolute`: the pool's `profile` is not an absolute path, or a pool with no profile
+  inherits a `CLAUDE_CONFIG_DIR` that is not empty and not absolute.
 - `profile-missing`: the pool's `profile` is not found.
 - `profile-not-a-directory`: the pool's `profile` is not a directory.
 - `profile-unreadable`: inspecting the pool's `profile` failed for another reason.
@@ -192,11 +194,11 @@ and `now`, the clock. It does this, in this order:
 1. `asked_at` is `now()`, called first.
 2. Three facts come from the snapshot alone. A whole name is matched by `case.same_key`, and a
    prefix on the name's first bytes (`OsStr::as_encoded_bytes`), compared exactly, or with ASCII
-   case ignored under `KeyCase::Insensitive`. The override: a name `CLAUDE_CODE_OAUTH_TOKEN` or
-   `ANTHROPIC_API_KEY` is present, whatever its value. The inherited directory: the value of the
-   first entry named `CLAUDE_CONFIG_DIR`, as a `PathBuf`, if there is one. The stripped environment:
-   the snapshot less every entry whose name begins `CLAUDE` or `ANTHROPIC`, in its order. No other
-   environment is read.
+   case ignored under `KeyCase::Insensitive`. The override: a name `CLAUDE_CODE_OAUTH_TOKEN`,
+   `ANTHROPIC_API_KEY` or `CLAUDE_SECURESTORAGE_CONFIG_DIR` is present, whatever its value. The
+   inherited directory: the value of the first entry named `CLAUDE_CONFIG_DIR`, as a `PathBuf`, if
+   there is one. The stripped environment: the snapshot less every entry whose name begins `CLAUDE`
+   or `ANTHROPIC`, in its order. No other environment is read.
 3. Each pool, in order, gives one `PoolReading`: `pool` and `agent` as the pool names them, and an
    account and a state by the first check that holds. A pool whose kind is not
    `PoolKind::SubscriptionWindow` has no account and is not asked, `not-a-subscription-pool`; else
@@ -206,13 +208,15 @@ and `now`, the clock. It does this, in this order:
    `override-variable-set`, profile or not. Then a profile is checked: `PathBuf::from` it is not
    absolute, `profile-not-absolute`; `std::fs::metadata` of it fails with `ErrorKind::NotFound`,
    `profile-missing`, or fails otherwise, `profile-unreadable`; it is not a directory,
-   `profile-not-a-directory`. `metadata` follows a link, so a link to a directory passes.
+   `profile-not-a-directory`. `metadata` follows a link, so a link to a directory passes. A pool
+   with no profile whose inherited directory is not empty and not absolute is not asked,
+   `profile-not-absolute`; an empty one passes.
 4. A pool that passes is on an account, whose key is its directory: its profile's `PathBuf`; for a
    pool with no profile, the inherited directory; or none when there is neither, which is one
-   account too. Keys are compared by `PathBuf`'s `==`, component by component, and nothing is
-   resolved: no path is canonicalised, no link followed and no `..` taken out. The first 16 distinct
-   keys, in the order their first pool comes, are asked, each once; a pool on a seventeenth or later
-   is not asked, `too-many-accounts`.
+   account too. Keys are compared by their text as the CLI is given it (`OsStr` equality), and
+   nothing is resolved: no path is canonicalised, no link followed and no `..` taken out. The first
+   16 distinct keys, in the order their first pool comes, are asked, each once; a pool on a
+   seventeenth or later is not asked, `too-many-accounts`.
 5. When some key is to be asked, `start` is called once, with the stripped environment, and what it
    returns is the runner for every key; when none is, `start` is never called and no runner is
    built. The command's `start` is `host_runner`:
@@ -243,7 +247,8 @@ Nothing the CLI wrote to standard error, no error's text and nothing of its stan
 the judge keeps reaches the document.
 
 The one failure ends the whole read. A runner's error whose fate is `Unresolved` says the runner
-could not establish that every process of the start has ended. `read` then returns at once, with no
+could not establish that the start's process group has ended. The host runner does not follow a
+helper that leaves the group (`docs/internals/agent/proc.md`). `read` then returns at once, with no
 document, and no later key is asked: `UpstrokeError::Refused` with this message, `<name>` being the
 name of the key's first pool as the document prints it, its JSON string escaped above ASCII by
 `escape_above_ascii`:
@@ -255,17 +260,23 @@ the window reader started Claude Code for pool <name> and could not establish th
 `read_windows`, in `src/tracker.rs`, is the reader's entry. It loads the configuration as the
 capacity report does (`crate::config::load_for_report`) and escapes each of the loader's warnings
 above ASCII by `escape_above_ascii`, as the document is escaped. When the configuration cannot be
-loaded, it returns the loader's error carrying those warnings (`UpstrokeError::with_warnings`), and
-reads no environment and builds no runner. Else it takes one snapshot of the environment, calling
-`environment` once, and calls `read` with the configuration's pools, the snapshot,
-`KeyCase::current()`, `build` and the clock: `now`, or `crate::util::unix_seconds_now` when that is
-`None`. It hands back `WindowsRead { document, warnings }`, and the error `read` returns carries the
-same warnings. `upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
+loaded, it returns the loader's error with the warnings the loader gave back
+(`UpstrokeError::with_warnings`), and reads no environment and builds no runner. When the
+configuration is refused, only the refusal is printed: the loader gives back no warning with a
+refusal, so an earlier pool's warning is not shown until the refusal is fixed. Else it takes one
+snapshot of the environment, calling `environment` once, and calls `read` with the configuration's
+pools, the snapshot, `KeyCase::current()`, `build` and the clock: `now`, or
+`crate::util::unix_seconds_now` when that is `None`. It hands back
+`WindowsRead { document, warnings }`, and the error `read` returns carries the same warnings.
+`upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
 `tracker::windows::host_runner` and `None`, and gives what it gets to `print_windows`.
 
 The reader's limits:
 
 - Claude Code only: a pool of another agent is listed, `no-window-reader-for-agent`, and not asked.
+- Only those three names stop a read. Claude Code lists further variables as credentials or as
+  choosing one, and others choose a provider (design 13 names them); none of them stops a read, and
+  under one a reading can be of another login than a worker's (`PR475-OVERRIDE-CHECK-NAMES-THREE`).
 - The reader cannot tell whether its request reached the provider, only how old the answer says it
   is: its figures carry no time of their own.
 - The answer is unique over the output the runner captured: the runner does not say whether the
@@ -279,8 +290,10 @@ The reader's limits:
   and preparing the pipes before the start and collecting the streams after it add time.
 - The profile checks are checks, not guards: what a directory changed after them reads as is
   whatever the CLI then does.
-- Two spellings of one directory are two accounts, each asked: a trailing separator makes none, a
-  `..` component or a link does.
+- Accounts are told apart by the directory's text, so two spellings of one directory are asked
+  twice. On macOS Claude Code names its keychain entry from that text (2.1.334, 2.1.335; not run
+  here), so two spellings can hold two logins. Pre-flight compares paths
+  (`src/engine/topology/preflight.rs:71-72`).
 - At most 16 accounts are asked.
 - An account whose answer carries no `as_of` cannot be read: it is `cli-answer-undated`.
 - The CLI, as on any start, rewrites its own settings file in the profile and keeps a backup,
