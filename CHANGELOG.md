@@ -4,7 +4,14 @@
 
 - `upstroke capacity --windows` is new: it asks each Claude Code subscription pool's own CLI for its
   five-hour, weekly and per-model windows and prints them as one JSON document. It calls no model,
-  stores nothing and reads no credential store; nothing routes on it.
+  stores nothing and reads no credential store; nothing routes on it. A pool is asked only on the
+  host runner: when the configuration names the container runner, each Claude Code subscription pool
+  reads `not-asked` (`runner-is-container`). A pool with no profile is not asked when the inherited
+  `CLAUDE_CONFIG_DIR` is empty or relative (`profile-not-absolute`, unless an earlier reason
+  applies). The command reads the configuration with a fresh run's loader and stops on what that
+  loader refuses, printing the refusal alone; beyond the profile's own checks it does not make a
+  run's pre-flight checks, it does not read a resumed run's recorded runner, and with `--pools`
+  naming a file in another directory it reads the machine-level settings beside that file.
 - `upstroke status`, and the report `run` and `resume` print when they end, now list the
   `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
   it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
