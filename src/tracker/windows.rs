@@ -300,6 +300,18 @@ pub(super) fn escape_above_ascii(text: &str) -> String {
     escaped
 }
 
+pub(super) fn escape_warning(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\0'..='\u{1f}' => escaped.push_str(&format!("\\u{:04x}", u32::from(character))),
+            _ => escaped.push(character),
+        }
+    }
+    escape_above_ascii(&escaped)
+}
+
 pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
     HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
 }
@@ -1708,5 +1720,46 @@ mod tests {
              document was printed"
         );
         assert_eq!(refused.to_string(), expected);
+    }
+
+    #[test]
+    fn a_warning_doubles_each_backslash_so_an_escape_and_its_literal_text_differ() {
+        let accented = escape_warning("[pools.\u{e9}]");
+        assert_eq!(accented, "[pools.\\u00e9]");
+        let literal = escape_warning("[pools.\\u00e9]");
+        assert_eq!(literal, "[pools.\\\\u00e9]");
+        assert_ne!(accented, literal, "an escape and its literal text collide");
+    }
+
+    #[test]
+    fn a_warning_holds_printable_ascii_only_so_one_line_changes_nothing() {
+        let mut cases: Vec<(String, String)> = ('\0'..='\u{1f}')
+            .chain(['\u{7f}'])
+            .map(|character| {
+                let escaped = format!("a\\u{:04x}b", u32::from(character));
+                (format!("a{character}b"), escaped)
+            })
+            .collect();
+        for (text, escaped) in [
+            ("a\tb", "a\\u0009b"),
+            ("a\u{7}b", "a\\u0007b"),
+            ("a\u{1b}b", "a\\u001bb"),
+            ("a\u{7f}b", "a\\u007fb"),
+            ("a\u{202e}b", "a\\u202eb"),
+            ("a\u{1f600}b", "a\\ud83d\\ude00b"),
+            ("a b", "a b"),
+        ] {
+            cases.push((text.to_owned(), escaped.to_owned()));
+        }
+        for (text, expected) in &cases {
+            let escaped = escape_warning(text);
+            assert_eq!(&escaped, expected, "{text:?}");
+            assert!(
+                escaped.bytes().all(|byte| (0x20..=0x7e).contains(&byte)),
+                "{text:?} escapes to a byte outside 0x20 to 0x7e: {escaped:?}"
+            );
+            let line = crate::util::terminal::one_line(escaped.clone());
+            assert_eq!(line, escaped, "one_line changed the escape of {text:?}");
+        }
     }
 }

@@ -322,7 +322,7 @@ pub fn read_windows<R: Runner>(
     );
     let warnings: Vec<String> = warnings
         .iter()
-        .map(|warning| windows::escape_above_ascii(warning))
+        .map(|warning| windows::escape_warning(warning))
         .collect();
     let config = loaded?;
     let snapshot = environment();
@@ -2169,7 +2169,7 @@ profiel = \"/nowhere\"
         assert_eq!(config.pools.len(), 1, "{warnings:?}");
         warnings
             .iter()
-            .map(|warning| windows::escape_above_ascii(warning))
+            .map(|warning| windows::escape_warning(warning))
             .collect()
     }
 
@@ -2504,5 +2504,72 @@ profiel = \"/nowhere\"
             "the environment was read before the pools file"
         );
         assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_gives_two_names_that_differ_by_an_escape_two_different_warnings() {
+        let pools = "\
+[pools.\"\u{e9}\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+
+[pools.'\\u00e9']
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+";
+        let machine = Machine::new("tracker-windows-escape-collision", pools);
+        let read = read_windows(
+            &windows_options(&machine),
+            || holding("ANTHROPIC_API_KEY"),
+            |_| Unresolving::default(),
+            Some(&|| NOON),
+        )
+        .expect("a misspelled key is a warning, not a refusal");
+        let named: Vec<&String> = read
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("profiel"))
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", read.warnings);
+        assert_ne!(named[0], named[1], "two pools print the same warning");
+    }
+
+    #[test]
+    fn read_windows_gives_names_that_differ_by_a_tab_and_a_space_two_different_printed_lines() {
+        let pools = "\
+[pools.\"a\\tb\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+
+[pools.\"a b\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+";
+        let machine = Machine::new("tracker-windows-tab-collision", pools);
+        let read = read_windows(
+            &windows_options(&machine),
+            || holding("ANTHROPIC_API_KEY"),
+            |_| Unresolving::default(),
+            Some(&|| NOON),
+        )
+        .expect("a misspelled key is a warning, not a refusal");
+        let named: Vec<&String> = read
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("profiel"))
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", read.warnings);
+        let mut lines = Vec::new();
+        for warning in named {
+            let unprinted = format!("warning: {warning}");
+            let line = crate::util::terminal::one_line(unprinted.clone());
+            assert_eq!(line, unprinted, "print_windows changes the warning");
+            lines.push(line);
+        }
+        assert_ne!(lines[0], lines[1], "two pools print the same line");
     }
 }

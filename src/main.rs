@@ -1752,6 +1752,25 @@ mod tests {
         assert!(printed.is_empty(), "the document went out first");
     }
 
+    #[test]
+    fn print_windows_writes_an_escaped_warning_byte_for_byte() {
+        let warning = r"[pools.a\u0009b] [pools.c\\d]";
+        assert_eq!(warning.chars().count(), 29);
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![warning.to_owned()],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        print_windows(&mut out, &mut err, &read).expect("an in-memory writer takes it all");
+        assert_eq!(err, format!("warning: {warning}\n").as_bytes());
+        let document = read.document.render_json().expect("renders");
+        assert_eq!(out, document.as_bytes());
+    }
+
     fn capacity_arm(source: &str) -> Option<String> {
         let code = upstroke::effects::production_code(source);
         let head = "Command::Capacity {\n";
