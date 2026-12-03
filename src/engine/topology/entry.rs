@@ -39,7 +39,7 @@ use crate::topology::events::{
 };
 use crate::topology::fold::FrozenInputs;
 use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
-use crate::topology::registry::TaskRegistry;
+use crate::topology::registry::{TaskEntry, TaskRegistry};
 use crate::topology::schema::{
     MAX_READABLE_SCHEMA, ReaderSelection, TOPOLOGY_SCHEMA, probe_header, select_for_schema,
 };
@@ -753,9 +753,13 @@ impl ResumeVerified {
             &driving,
             harness,
             warnings,
-            opts.amendment
-                .clone()
-                .map(|record| (opts.composed_from.as_ref(), record)),
+            opts.amendment.clone().map(|record| {
+                (
+                    opts.composed_from.as_ref(),
+                    opts.composed_over.as_deref(),
+                    record,
+                )
+            }),
         )
     }
 }
@@ -880,12 +884,18 @@ struct Driving {
     slots: SlotLimits,
 }
 
+type HandedAmendment<'a> = (
+    Option<&'a RunStarted4>,
+    Option<&'a [TaskEntry]>,
+    PlanAmended,
+);
+
 fn finish(
     mut run: TopologyRun,
     driving: &Driving,
     harness: &Harness<'_>,
     mut warnings: Vec<String>,
-    amendment: Option<(Option<&RunStarted4>, PlanAmended)>,
+    amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunReport, UpstrokeError> {
     let outcome = drive(&mut run, driving, harness, amendment)?;
     warnings.extend(run.warnings().iter().cloned());
@@ -905,7 +915,7 @@ fn drive(
     run: &mut TopologyRun,
     driving: &Driving,
     harness: &Harness<'_>,
-    amendment: Option<(Option<&RunStarted4>, PlanAmended)>,
+    amendment: Option<HandedAmendment<'_>>,
 ) -> Result<RunOutcome, UpstrokeError> {
     let sleeper: &dyn Sleeper = harness.sleeper.unwrap_or(&RealSleeper);
     let default_answers = DeliveredFirst::new(
@@ -943,8 +953,8 @@ fn drive(
         halts_run: driving.halts_run,
     };
     let mut hooks = NoTopologyHooks::new();
-    if let Some((composed_from, record)) = amendment {
-        run.offer_amendment(composed_from, record, &seams, &mut hooks)?;
+    if let Some((composed_from, composed_over, record)) = amendment {
+        run.offer_amendment(composed_from, composed_over, record, &seams, &mut hooks)?;
     }
     let mut progress = match harness.adapters.shared() {
         Some(adapters) => {

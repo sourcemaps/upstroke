@@ -208,3 +208,24 @@ refuses a record whose `composed_from` is not the `run_started` of the
 log the resume holds: `run_id` and `repo_root` are public and can change
 after `apply_to`, and a record's edits name tasks by their keys in one
 log.
+
+## `pub struct ResumeOptions` › `pub(crate) composed_over: Option<Vec<crate::topology::registry::TaskEntry>>,`
+
+The registry entries the amendment was composed over: the entry of each task
+the offer edits, as the offer read it from the log, one per task in the order
+the offer first mentions it. `Offer::apply_to` sets it with the record and
+`composed_from`; `None`, which `new` sets, says nothing of what a record was
+composed over, and the record is offered without this check.
+`TopologyRun::offer_amendment` refuses a record, after `composed_from`'s
+check and before the append, when the log's entry at one of these keys is not
+equal to the entry read: a record's edits name tasks by their keys and
+replace a task's text whole, so it is not appended over an entry the offer
+did not read. A key the log has not registered is left to the fold.
+
+## `impl std::fmt::Debug for ResumeOptions` › `fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {`
+
+Prints every field as a derived `Debug` would, except `composed_over`,
+which it prints as the keys of the entries the offer read. Those entries
+hold each edited task's title, body, acceptance and path hints as the run
+held them, the text the edit replaces, and options are a value a caller
+logs.

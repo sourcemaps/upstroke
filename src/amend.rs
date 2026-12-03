@@ -71,6 +71,7 @@ pub struct Offer {
     file: PathBuf,
     edits: Vec<Edit>,
     composed: Result<Vec<AmendOp>, Vec<String>>,
+    read: Vec<TaskEntry>,
 }
 
 pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, UpstrokeError> {
@@ -237,9 +238,17 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
             message: format!("run {id}'s log records no task registry"),
         });
     };
-    let (edits, composed) = match compose(parse_edit_file(&text), registry) {
-        Ok((edits, ops)) => (edits, Ok(ops)),
-        Err(problems) => (Vec::new(), Err(problems)),
+    let (edits, composed, read) = match compose(parse_edit_file(&text), registry) {
+        Ok((edits, ops)) => {
+            let mut read: Vec<TaskEntry> = Vec::new();
+            for AmendOp::EditSpec { key, .. } in &ops {
+                if read.iter().all(|entry| entry.key != *key) {
+                    read.extend(registry.get(*key).cloned());
+                }
+            }
+            (edits, Ok(ops), read)
+        }
+        Err(problems) => (Vec::new(), Err(problems), Vec::new()),
     };
     Ok(Offer {
         run: id,
@@ -249,6 +258,7 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
         file: file.to_path_buf(),
         edits,
         composed,
+        read,
     })
 }
 
@@ -289,7 +299,8 @@ impl Offer {
                     ));
                 }
                 out.push(format_args!(
-                    "the resume offers them to the run's fold after its recovery and before it \
+                    "the resume checks that each task is still as this offer read it, then \
+                     offers the edits to the run's fold, after its recovery and before it \
                      dispatches anything; a refusal ends it there"
                 ));
             }
@@ -304,6 +315,7 @@ impl Offer {
         let amendment = amendment_id(&basis, &ops)?;
         opts.run_id = self.run;
         opts.composed_from = Some(self.started);
+        opts.composed_over = Some(self.read);
         opts.amendment = Some(PlanAmended {
             amendment,
             author: AmendmentAuthor::Human {
@@ -395,8 +407,8 @@ fn attribute_problems(section: &EditSection, entry: &TaskEntry) -> Vec<String> {
     let written = &section.written;
     let spec = &entry.spec;
     let depends = written.depends.as_deref();
-    let needs = when_written(&written.needs);
-    let out = when_written(&written.out);
+    let needs = written.needs.as_deref();
+    let out = written.out.as_deref();
     let differing = [
         ("kind", scalar(written.kind, Some(spec.kind))),
         ("tier", scalar(written.tier, spec.suggested_tier)),
@@ -437,10 +449,6 @@ fn list<T: Display>(written: Option<&[String]>, run: &[T]) -> Option<(String, St
         return None;
     }
     Some((format!("{written:?}"), format!("{run:?}")))
-}
-
-fn when_written(names: &[String]) -> Option<&[String]> {
-    (!names.is_empty()).then_some(names)
 }
 
 fn edit(section: &EditSection, entry: &TaskEntry) -> Edit {
@@ -1359,6 +1367,54 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_reports_a_needs_or_an_out_written_empty_over_a_tasks_names() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-empty-lists");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let rows = [
+            (
+                "needs.md",
+                lexer_writing("needs="),
+                differs("needs", "[]", "[\"grammar\"]"),
+            ),
+            (
+                "out.md",
+                lexer_writing("out="),
+                differs("out", "[]", "[\"tokens\"]"),
+            ),
+        ];
+        for (name, text, problem) in &rows {
+            let dry = dry_run_of(repo, name, &[text.as_str()]);
+            assert_eq!(
+                dry.render(),
+                not_an_edit(&run, &repo.join(name), &[problem.as_str()]),
+                "{name}"
+            );
+            assert!(!dry.admitted(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_written_empty_list_matches_a_task_with_no_names_there() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-empty-matches");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let written = REWORDED_DOCS.replacen("id=docs", "id=docs needs= out=", 1);
+        let parsed = parse_edit_file(&written);
+        let [section] = parsed.sections.as_slice() else {
+            panic!("the edit is one section: {written}");
+        };
+        assert_eq!(section.written.needs, Some(Vec::new()), "{written}");
+        assert_eq!(section.written.out, Some(Vec::new()), "{written}");
+
+        let dry = dry_run_of(repo, "empty.md", &[written.as_str()]);
+        let lines = ["would admit: 1 edit(s)", "  docs (task 2): body"];
+        assert_eq!(dry.render(), expected(&run, &lines));
+        assert!(dry.admitted());
+    }
+
+    #[test]
     fn a_refused_value_is_reported_with_no_plan_default() {
         let tree = crate::workspace_manager::fixture::scratch("amend-refused-values");
         let repo = tree.path();
@@ -1537,8 +1593,9 @@ mod tests {
             format!("offering 2 edit(s) from {}:", file.display()),
             "  parser (task 0): title, body".to_owned(),
             "  lexer (task 1): body, acceptance, path hints".to_owned(),
-            "the resume offers them to the run's fold after its recovery and before it \
-             dispatches anything; a refusal ends it there"
+            "the resume checks that each task is still as this offer read it, then offers the \
+             edits to the run's fold, after its recovery and before it dispatches anything; a \
+             refusal ends it there"
                 .to_owned(),
         ];
         let mut expected = String::new();
@@ -1589,6 +1646,101 @@ mod tests {
             .started()
             .expect("the started run's fold holds its run_started");
         assert_eq!(opts.composed_from.as_ref(), Some(started));
+    }
+
+    #[test]
+    fn an_offer_hands_a_resume_each_task_it_edits_as_read_in_order_of_first_mention() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-read");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [REACCEPTED_LEXER, RETITLED_PARSER].concat().as_bytes(),
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to("the lexer, then the parser".to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let observed = observe(repo, RUN)
+            .expect("the run is observed")
+            .expect("the run is a schema-4 run");
+        let registry = observed.registry().expect("the run records its registry");
+        let entry = |id: &str| {
+            registry
+                .key_of(id)
+                .and_then(|key| registry.get(key))
+                .cloned()
+                .expect("the fixture's plan names the task")
+        };
+        assert_eq!(
+            opts.composed_over,
+            Some(vec![entry("lexer"), entry("parser")])
+        );
+    }
+
+    #[test]
+    fn the_debug_of_applied_options_names_the_tasks_read_and_not_their_replaced_text() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-options-debug");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            b"## Build the lexer\n<!-- upstroke: id=lexer -->\nReplacement.\n",
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to(String::new(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let debug = format!("{opts:?}");
+        assert!(debug.contains("Replacement."), "{debug}");
+        assert!(
+            !debug.contains("Turn the source text into tokens."),
+            "{debug}"
+        );
+        assert!(debug.contains("composed_over: Some([TaskKey("), "{debug}");
+    }
+
+    #[test]
+    fn an_offer_reads_a_task_once_however_many_sections_name_it() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-read-once");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [REWORDED_DOCS, REPHRASED_DOCS].concat().as_bytes(),
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to("the docs, worded twice".to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let observed = observe(repo, RUN)
+            .expect("the run is observed")
+            .expect("the run is a schema-4 run");
+        let registry = observed.registry().expect("the run records its registry");
+        let docs = registry
+            .key_of("docs")
+            .and_then(|key| registry.get(key))
+            .cloned()
+            .expect("the fixture's plan names the docs task");
+        let Some(amended) = &opts.amendment else {
+            panic!("the offer of two sections sets no amendment");
+        };
+        let keys: Vec<TaskKey> = amended
+            .ops
+            .iter()
+            .map(|AmendOp::EditSpec { key, .. }| *key)
+            .collect();
+        assert_eq!(keys, [docs.key, docs.key], "{amended:?}");
+        assert_eq!(opts.composed_over, Some(vec![docs]));
     }
 
     #[test]

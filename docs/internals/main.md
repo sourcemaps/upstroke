@@ -400,10 +400,14 @@ write or its flush returns an error, the arm ends in that error,
 `printing the offer`, before `apply_to`, and nothing is appended or
 dispatched. If the file has problems, the offer has listed them, and
 the arm exits 1 before the resume is called; otherwise `apply_to`
-hands the resume the record, the `run_started` it was composed under
-and the run's full id. The resume offers the record to the run's fold
-under its lock. The binary never names the record's type: the offer is
-the only way it reaches the resume.
+hands the resume the record, the `run_started` it was composed under,
+the registry entries the offer read for the tasks it edits and the
+run's full id. The resume refuses the record itself, appending and
+dispatching nothing, when it was composed from another log or when a
+task it edits is not, in the log it holds, the task the offer read;
+otherwise it offers the record to the run's fold under its lock. The
+binary never names the record's type: the offer is the only way it
+reaches the resume.
 
 The offer reads the file before the run, so an edit file it cannot read
 fails on that file and names no run.
