@@ -54,6 +54,7 @@ On Windows, Codex can review but not implement.
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
 | `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
 | `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
+| `upstroke capacity --windows` | Asks each Claude Code subscription pool's own CLI for its usage windows and prints them as JSON in place of the report; stores nothing. |
 | `upstroke run plan.md --budget 15` | Runs for real on a `upstroke/run-<id>` branch; needs a clean working tree. |
 | `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
 | `upstroke answer <question-id>` | Answers a question that parked a task. |
@@ -109,6 +110,8 @@ cmd = "cargo test"
   `upstroke capacity --refresh` reads the documented billing endpoint of each pool you opted in,
   through `curl`, with a key from an environment variable you name
   ([design/13](design/13_design_capacity_engine.md)).
+  `upstroke capacity --windows` makes none of its own: it starts each Claude Code pool's own CLI,
+  which asks its provider.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**
