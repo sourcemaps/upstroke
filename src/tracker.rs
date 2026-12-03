@@ -2287,6 +2287,18 @@ profiel = \"/nowhere\"
         assert_eq!(builds.get(), 0, "the override keeps the CLI unasked");
         assert_escaped(&read.warnings);
         assert_eq!(read.warnings, escaped_warnings(&machine));
+        assert_eq!(read.document.pools.len(), 1, "{:?}", read.document.pools);
+        assert_eq!(
+            read.document.pools[0].account,
+            Some(windows::Account::Default),
+            "the misspelled key is no profile"
+        );
+        let printed = read.document.render_json().expect("the document prints");
+        let value = serde_json::from_str::<serde_json::Value>(&printed)
+            .expect("the printed document is JSON");
+        let pools = value["pools"].as_array().expect("an array of pools");
+        assert_eq!(pools.len(), 1, "{printed}");
+        assert_eq!(pools[0]["account"], "default", "{printed}");
     }
 
     #[test]

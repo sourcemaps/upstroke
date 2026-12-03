@@ -1043,14 +1043,25 @@ mod tests {
 
     #[test]
     fn each_account_is_asked_once_and_pools_on_one_directory_share_the_reading() {
-        let pools = profiled(&["src", "docs", "src"]);
-        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
-        let document = asked.result.expect("the three pools are read");
+        let src = directory(&["src"]);
+        let mut pools = profiled(&["src", "docs", "src"]);
+        pools.push(claude_pool("default", None));
+        let inherited = [("CLAUDE_CONFIG_DIR", src.as_str())];
+        let asked = ask_with(&pools, &inherited, KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("the four pools are read");
         let expected = under(&["src", "docs"]);
         assert_eq!(credential_profiles(&asked.requests), expected);
-        let expected = [ASKED_AT + 1, ASKED_AT + 2, ASKED_AT + 1];
+        let expected = [ASKED_AT + 1, ASKED_AT + 2, ASKED_AT + 1, ASKED_AT + 1];
         assert_eq!(received(&document), expected);
         assert_eq!(document.pools[0].state, document.pools[2].state);
+        assert_eq!(document.pools[0].state, document.pools[3].state);
+        let expected = [
+            Some(Account::Profile),
+            Some(Account::Profile),
+            Some(Account::Profile),
+            Some(Account::Default),
+        ];
+        assert_eq!(accounts(&document), expected);
         assert_eq!(document.asked_at, ASKED_AT);
     }
 
@@ -1518,7 +1529,7 @@ mod tests {
 
     #[test]
     fn the_unresolved_failure_names_the_pool_as_the_document_prints_it() {
-        let name = "a\"b\nc\u{202e}d";
+        let name = "a\"b\nc\u{202e}d\u{2028}e";
         let src = directory(&["src"]);
         let docs = directory(&["docs"]);
         let pools = [
@@ -1540,7 +1551,7 @@ mod tests {
         assert!(matches!(refused, UpstrokeError::Refused { .. }));
         let json = serde_json::Value::String(String::from(name)).to_string();
         let shown = escape_above_ascii(&json);
-        assert_eq!(shown, r#""a\"b\nc\u202ed""#);
+        assert_eq!(shown, r#""a\"b\nc\u202ed\u2028e""#);
         let expected = format!(
             "the window reader started Claude Code for pool {shown} and could not establish \
              that every process of that start has ended; one may still be running. No \
