@@ -417,14 +417,18 @@ standard output. Each write is a `write_all` and each failure an error
 with its context, so a warning that standard error refuses stops it
 before the document. The warnings come escaped from `read_windows`.
 
-The command exits 0 once the whole document is written and flushed,
-whatever each pool's state. It exits 1, through `main`'s `error:` line,
-when the configuration cannot be read, when a CLI the reader started
-could not be shown to have ended (the reader then gives back no
-document), or when standard output refuses the document; what reached
-standard output by then is not a document. A standard output whose
-descriptor is closed is no refusal: as for `print_offer`, the stream
-reports `EBADF` as success, and the exit is 0.
+The command exits 0 when every write of the document and the flush
+reported success, whatever each pool's state. It exits 1, through
+`main`'s `error:` line, when the configuration cannot be read, when a
+CLI the reader started could not be shown to have ended (the reader then
+gives back no document), or when a write of the document or the flush
+reports an error; standard output may then hold nothing, a part of the
+document or all of it but its last byte, and none of it is to be used.
+Exit 0 does not show that a document was delivered: a standard output
+that is closed, or open for reading only, reports no error (as for
+`print_offer`, Rust's standard output takes a bad descriptor, `EBADF`,
+as written; seen on Linux), and the command then exits 0 having written
+nothing.
 
 `print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails`
 holds the printing: through writers that take one byte a call, standard
@@ -434,10 +438,14 @@ fails and when a warning's write fails, the last with nothing on
 standard output.
 
 `the_capacity_arm_reads_windows_only_under_the_windows_flag` holds the
-arm, read from the production code: one `if windows {`, holding before
-its `return Ok(ExitCode::SUCCESS);` the one `tracker::read_windows(` and
-the one `print_windows(…)?`, and neither the flag rebound nor the
-printing's result dropped. It refuses each of four planted faults.
+arm, read from the production code: its text from `Command::Capacity {`
+through `if windows {` is the five bindings in order, `} => {`, the
+`repo_root` line and `if windows {`; one `if windows {` holds before its
+`return Ok(ExitCode::SUCCESS);` the one `tracker::read_windows(` and the
+one `print_windows(…)?`, with neither the flag rebound nor the
+printing's result dropped; and that block's closing brace is followed
+directly by `if refresh {`, before the arm's one `tracker::refresh(`. It
+refuses each of seven planted faults.
 `capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope` and
 `no_command_but_capacity_takes_windows` hold the flag's parse: the
 conflicts, and no other command takes it.
