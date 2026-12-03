@@ -6,8 +6,18 @@
     clippy::disallowed_macros
 )]
 
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::time::Duration;
+
 use serde::Serialize;
 
+use crate::agent::ProcessOutput;
+use crate::capacity::{Pool, PoolKind};
+use crate::error::{ProcessFate, UpstrokeError};
+use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
+use crate::runner::{Runner, RunnerRequest};
 use crate::util::rfc3339_utc;
 
 mod claude;
@@ -284,6 +294,202 @@ fn escape_above_ascii(text: &str) -> String {
         }
     }
     escaped
+}
+
+pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
+    HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
+}
+
+pub fn read<R: Runner>(
+    pools: &[Pool],
+    environment: Vec<(OsString, OsString)>,
+    case: KeyCase,
+    start: impl FnOnce(Vec<(OsString, OsString)>) -> R,
+    now: &dyn Fn() -> u64,
+) -> Result<Document, UpstrokeError> {
+    let asked_at = now();
+    let overridden = environment.iter().any(|(name, _)| {
+        ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+            .into_iter()
+            .any(|key| case.same_key(name, OsStr::new(key)))
+    });
+    let inherited = environment
+        .iter()
+        .find(|(name, _)| case.same_key(name, OsStr::new("CLAUDE_CONFIG_DIR")))
+        .map(|(_, value)| PathBuf::from(value));
+    let stripped: Vec<(OsString, OsString)> = environment
+        .into_iter()
+        .filter(|(name, _)| !claude_or_anthropic(case, name))
+        .collect();
+    let mut keys = Vec::new();
+    let mut slots = Vec::new();
+    let mut readings = Vec::new();
+    for pool in pools {
+        let (account, key) = placed(pool, overridden, inherited.as_ref());
+        let slot = key.and_then(|key| slot_of(&mut keys, key, &pool.name));
+        readings.push(PoolReading {
+            pool: pool.name.clone(),
+            agent: pool.agent.clone(),
+            account,
+            state: match slot {
+                Ok(_) => PoolState::Unavailable(Reason::CliNotStarted),
+                Err(reason) => PoolState::NotAsked(reason),
+            },
+        });
+        slots.push(slot.ok());
+    }
+    if !keys.is_empty() {
+        let runner = start(stripped);
+        for (position, (directory, name)) in keys.iter().enumerate() {
+            let state = ask(&runner, position, directory.as_ref(), name, now)?;
+            for (reading, slot) in readings.iter_mut().zip(&slots) {
+                if *slot == Some(position) {
+                    reading.state = state.clone();
+                }
+            }
+        }
+    }
+    Ok(Document {
+        asked_at,
+        pools: readings,
+    })
+}
+
+fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    ["CLAUDE", "ANTHROPIC"].into_iter().any(|prefix| {
+        let Some(head) = bytes.get(..prefix.len()) else {
+            return false;
+        };
+        match case {
+            KeyCase::Sensitive => head == prefix.as_bytes(),
+            KeyCase::Insensitive => head.eq_ignore_ascii_case(prefix.as_bytes()),
+        }
+    })
+}
+
+fn placed(
+    pool: &Pool,
+    overridden: bool,
+    inherited: Option<&PathBuf>,
+) -> (Option<Account>, Result<Option<PathBuf>, Reason>) {
+    if pool.kind != PoolKind::SubscriptionWindow {
+        return (None, Err(Reason::NotASubscriptionPool));
+    }
+    if pool.agent != crate::agent::claude::ADAPTER_ID {
+        return (None, Err(Reason::NoWindowReaderForAgent));
+    }
+    match pool.profile.as_deref() {
+        Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
+        None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
+        None => (Some(Account::Default), Ok(inherited.cloned())),
+    }
+}
+
+fn profile_key(profile: &str, overridden: bool) -> Result<Option<PathBuf>, Reason> {
+    if overridden {
+        return Err(Reason::OverrideVariableSet);
+    }
+    let directory = PathBuf::from(profile);
+    if !directory.is_absolute() {
+        return Err(Reason::ProfileNotAbsolute);
+    }
+    match std::fs::metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(directory)),
+        Ok(_) => Err(Reason::ProfileNotADirectory),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(Reason::ProfileMissing),
+        Err(_) => Err(Reason::ProfileUnreadable),
+    }
+}
+
+fn slot_of<'a>(
+    keys: &mut Vec<(Option<PathBuf>, &'a str)>,
+    key: Option<PathBuf>,
+    name: &'a str,
+) -> Result<usize, Reason> {
+    if let Some(position) = keys.iter().position(|(known, _)| *known == key) {
+        return Ok(position);
+    }
+    if keys.len() >= 16 {
+        return Err(Reason::TooManyAccounts);
+    }
+    let position = keys.len();
+    keys.push((key, name));
+    Ok(position)
+}
+
+fn ask<R: Runner>(
+    runner: &R,
+    position: usize,
+    directory: Option<&PathBuf>,
+    name: &str,
+    now: &dyn Fn() -> u64,
+) -> Result<PoolState, UpstrokeError> {
+    let Some(request) = request_for(position, directory) else {
+        return Ok(PoolState::Unavailable(Reason::CliNotStarted));
+    };
+    let answer = runner.run_blocking(&request);
+    let received = now();
+    match answer {
+        Ok(output) => Ok(state_of(&output, received)),
+        Err(error) => match error.fate {
+            ProcessFate::Unresolved => Err(unresolved(name)),
+            ProcessFate::NeverStarted => Ok(PoolState::Unavailable(Reason::CliNotStarted)),
+            ProcessFate::Gone => Ok(PoolState::Unavailable(Reason::CliOutputLost)),
+        },
+    }
+}
+
+fn request_for(position: usize, directory: Option<&PathBuf>) -> Option<RunnerRequest> {
+    let arguments: Vec<String> = claude::ARGUMENTS.into_iter().map(String::from).collect();
+    let command = crate::agent::bin::Invocation::named(crate::agent::claude::CLI)
+        .spec(&arguments)
+        .ok()?
+        .stdin(claude::REQUEST);
+    let ordinal = u32::try_from(position).ok()?;
+    let request = crate::agent::probe_request(
+        crate::agent::claude::ADAPTER_ID,
+        command,
+        ordinal,
+        Duration::from_secs(20),
+    )
+    .ok()?;
+    match directory {
+        Some(directory) => Some(request.with_credential_profile(directory.clone())),
+        None => Some(request),
+    }
+}
+
+fn state_of(output: &ProcessOutput, received: u64) -> PoolState {
+    if output.timed_out {
+        return PoolState::Unavailable(Reason::CliTimedOut);
+    }
+    if output.output_limited || output.stdout.len() > super::transport::MAX_BODY_BYTES {
+        return PoolState::Unavailable(Reason::CliOutputTooLarge);
+    }
+    if output.code != Some(0) {
+        return PoolState::Unavailable(Reason::CliFailed);
+    }
+    match claude::judge(&output.stdout, received) {
+        Ok(judged) => PoolState::Read(Reading {
+            received_at: received,
+            as_of: judged.as_of,
+            windows: judged.windows,
+            model_windows: judged.model_windows,
+        }),
+        Err(reason) => PoolState::Unavailable(reason),
+    }
+}
+
+fn unresolved(name: &str) -> UpstrokeError {
+    let name = escape_above_ascii(&serde_json::Value::String(name.to_owned()).to_string());
+    UpstrokeError::Refused {
+        message: format!(
+            "the window reader started Claude Code for pool {name} and could not establish \
+             that every process of that start has ended; one may still be running. No \
+             document was printed"
+        ),
+    }
 }
 
 #[cfg(test)]

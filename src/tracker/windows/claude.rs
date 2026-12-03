@@ -1,12 +1,5 @@
 //! Extended notes: `docs/internals/tracker/windows/claude.md`
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the judge has no caller until the window reader starts the CLI"
-    )
-)]
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -26,6 +19,27 @@ pub(crate) const MAX_ANSWER_LEAD: u64 = 300;
 pub(crate) const MAX_MODEL_WINDOWS: usize = 16;
 pub(crate) const TIMES_FROM: u64 = 1_577_836_800;
 pub(crate) const TIMES_BEFORE: u64 = 4_102_444_800;
+
+pub(crate) const ARGUMENTS: [&str; 12] = [
+    "-p",
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--tools",
+    "",
+    "--setting-sources",
+    "",
+];
+
+pub(crate) const REQUEST: &str = concat!(
+    r#"{"type":"control_request","request_id":"usage-only","#,
+    r#""request":{"subtype":"get_usage","skip_behaviors":true}}"#,
+    "\n",
+);
 
 struct StrictValue(Value);
 
