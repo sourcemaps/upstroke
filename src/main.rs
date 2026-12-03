@@ -1601,4 +1601,70 @@ mod tests {
             assert!(!prints_through_print_offer(&injected), "{what} went unseen");
         }
     }
+
+    #[test]
+    fn capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope() {
+        let asked = Cli::try_parse_from([
+            "upstroke",
+            "capacity",
+            "--windows",
+            "--config",
+            "repo.toml",
+            "--pools",
+            "pools.toml",
+        ])
+        .expect("parse")
+        .command;
+        let Command::Capacity {
+            config,
+            pools,
+            refresh: false,
+            windows: true,
+            scope: None,
+        } = asked
+        else {
+            panic!("`capacity --windows` did not parse as that");
+        };
+        assert_eq!(config, Some(PathBuf::from("repo.toml")));
+        assert_eq!(pools, Some(PathBuf::from("pools.toml")));
+
+        for argv in [
+            vec!["upstroke", "capacity", "--windows", "--refresh"],
+            vec!["upstroke", "capacity", "--windows", "--scope", "repo"],
+        ] {
+            let Err(refused) = Cli::try_parse_from(&argv) else {
+                panic!("{argv:?} parsed: --windows takes neither flag");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?} was refused, but not as a conflict"
+            );
+        }
+    }
+
+    #[test]
+    fn no_command_but_capacity_takes_windows() {
+        let others: Vec<&[&str]> = DISPATCH
+            .iter()
+            .filter(|(name, _, _)| *name != "capacity")
+            .map(|(_, argv, _)| *argv)
+            .collect();
+        assert_eq!(others.len(), 8, "every subcommand but capacity");
+        for argv in others {
+            assert!(
+                Cli::try_parse_from(argv).is_ok(),
+                "{argv:?} must parse without the flag"
+            );
+            let flagged: Vec<&str> = argv.iter().copied().chain(["--windows"]).collect();
+            let Err(refused) = Cli::try_parse_from(&flagged) else {
+                panic!("{flagged:?} parsed: only capacity takes --windows");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flagged:?} was refused, but not for the flag"
+            );
+        }
+    }
 }
