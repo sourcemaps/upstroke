@@ -314,7 +314,7 @@ pub fn read_windows<R: Runner>(
     now: Option<&dyn Fn() -> u64>,
 ) -> Result<WindowsRead, UpstrokeError> {
     let mut warnings = Vec::new();
-    let loaded = crate::config::load_for_report(
+    let loaded = crate::config::load(
         opts.config_path.as_deref(),
         &opts.repo_root,
         opts.pools_path.as_deref(),
@@ -324,10 +324,7 @@ pub fn read_windows<R: Runner>(
         .iter()
         .map(|warning| windows::escape_above_ascii(warning))
         .collect();
-    let config = match loaded {
-        Ok(config) => config,
-        Err(error) => return Err(error.with_warnings(warnings)),
-    };
+    let config = loaded?;
     let snapshot = environment();
     let clock = now.unwrap_or(&crate::util::unix_seconds_now);
     match windows::read(&config.pools, snapshot, KeyCase::current(), build, clock) {
@@ -2155,7 +2152,7 @@ profiel = \"/nowhere\"
     fn escaped_warnings(machine: &Machine) -> Vec<String> {
         let options = windows_options(machine);
         let mut warnings = Vec::new();
-        let config = crate::config::load_for_report(
+        let config = crate::config::load(
             None,
             &options.repo_root,
             options.pools_path.as_deref(),
@@ -2323,5 +2320,97 @@ profiel = \"/nowhere\"
         );
         assert_escaped(&warned.warnings);
         assert_eq!(warned.warnings, escaped_warnings(&machine));
+    }
+
+    #[test]
+    fn read_windows_refuses_settings_the_runs_loader_refuses_and_reads_nothing_else() {
+        let machine = Machine::new(
+            "tracker-windows-refused-settings",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n\
+             credential_volumes = { claude-code = \"worker-b\" }\n[engine]\nmax_paralel = 2\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let refused = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect_err("a run refuses an unknown key in [engine], and so does the reader");
+        assert!(
+            matches!(refused, UpstrokeError::Config { .. }),
+            "the refusal is the settings' own, as a run would give it"
+        );
+        assert!(
+            refused.to_string().contains("max_paralel"),
+            "the refusal is of the misspelled key, not of anything else in the settings"
+        );
+        assert_eq!(
+            environment_reads.get(),
+            0,
+            "the environment was read under settings a run refuses"
+        );
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_gives_a_refusal_alone_and_not_the_warnings_gathered_before_it() {
+        let key = format!("github_pat_{}", "Z".repeat(54));
+        let pools = format!(
+            "[pools.first]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n\
+             {key} = 1\n[pools.second]\nkind = \"nonsense\"\nagent = \"claude-code\"\n"
+        );
+        let machine = Machine::new("tracker-windows-refusal-alone", &pools);
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let refused = read_windows(
+            &windows_options(&machine),
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect_err("a pool of an unknown kind is refused");
+        assert!(
+            matches!(refused, UpstrokeError::Config { .. }),
+            "the refusal comes back bare, with no warning wrapped around it"
+        );
+        let text = refused.to_string();
+        assert!(
+            !text.contains(&key),
+            "the refusal carries the unknown key's warning, which names the key whole"
+        );
+        assert!(
+            !text.contains("warnings:"),
+            "the refusal carries the warnings gathered before it"
+        );
+        assert_eq!(
+            environment_reads.get(),
+            0,
+            "the environment was read before the pools file"
+        );
+        assert_eq!(builds.get(), 0, "a runner was built");
     }
 }
