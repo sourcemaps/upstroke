@@ -1667,4 +1667,168 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails()
+     {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![
+                "unknown key profiel".to_owned(),
+                "line one\nline two".to_owned(),
+            ],
+        };
+        let warning_lines = "warning: unknown key profiel\nwarning: line one line two\n";
+        let document = read.document.render_json().expect("renders");
+
+        let mut out = OneByte(Vec::new());
+        let mut err = OneByte(Vec::new());
+        print_windows(&mut out, &mut err, &read).expect("one byte a call takes it all");
+        assert_eq!(err.0, warning_lines.as_bytes());
+        assert_eq!(out.0, document.as_bytes());
+
+        for on_flush in [false, true] {
+            let mut taken: Vec<u8> = Vec::new();
+            let error = print_windows(&mut Fails { on_flush }, &mut taken, &read)
+                .expect_err("a document that cannot be printed is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the window document: the reader went away",
+                "on_flush {on_flush}"
+            );
+            assert_eq!(taken, warning_lines.as_bytes(), "on_flush {on_flush}");
+        }
+
+        let mut printed: Vec<u8> = Vec::new();
+        let error = print_windows(&mut printed, &mut Fails { on_flush: false }, &read)
+            .expect_err("a warning that cannot be printed is an error");
+        assert_eq!(
+            error_text(&error),
+            "error: printing the window reader's warnings: the reader went away"
+        );
+        assert!(printed.is_empty(), "the document went out first");
+    }
+
+    fn capacity_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let head = "Command::Capacity {\n";
+        for (start, _) in code.match_indices(head) {
+            let rest = code.get(start + head.len()..)?;
+            if rest.lines().next().map(str::trim) == Some("config,") {
+                let end = start + code.get(start..)?.find("Command::Validate {")?;
+                return code.get(start..end).map(str::to_owned);
+            }
+        }
+        None
+    }
+
+    fn windows_block(arm: &str) -> Option<&str> {
+        let after = arm.get(arm.find("if windows {")?..)?;
+        after.get(..after.find("return Ok(ExitCode::SUCCESS);")?)
+    }
+
+    fn reads_windows_only_under_the_flag(source: &str) -> bool {
+        let read = "tracker::read_windows(";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        capacity_arm(source).is_some_and(|arm| {
+            let block = windows_block(&arm).unwrap_or_default();
+            arm.matches("if windows {").count() == 1
+                && arm.matches(read).count() == 1
+                && arm.matches(print).count() == 1
+                && block.contains(read)
+                && block.contains(print)
+                && !arm.contains("let windows")
+                && !arm.contains("let _ = print_windows(")
+        })
+    }
+
+    #[test]
+    fn the_capacity_arm_reads_windows_only_under_the_windows_flag() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            reads_windows_only_under_the_flag(&source),
+            "the capacity arm reads the windows other than under its flag alone"
+        );
+
+        let block = "            if windows {\n";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let arm_start = "            windows,\n            scope,\n        } => {\n";
+        let lifted = source.replacen(
+            "            if windows {\n                let read = tracker::read_windows(",
+            "            let read = tracker::read_windows(",
+            1,
+        );
+        assert_ne!(lifted, source, "the read was not lifted out of the block");
+        let moved = lifted.replacen(
+            "                )?;\n                print_windows(",
+            "                )?;\n            if windows {\n                print_windows(",
+            1,
+        );
+        assert_ne!(moved, lifted, "the block was not reopened after the read");
+        let doubled = source.replacen(block, &format!("{block}            }}\n{block}"), 1);
+        let rebinding = format!("{arm_start}            let windows = true;\n");
+        let rebound = source.replacen(arm_start, &rebinding, 1);
+        let ignored = source.replacen(print, &format!("let _ = {print}"), 1);
+        for (injected, what) in [
+            (moved, "the read made before the flag is tested"),
+            (doubled, "a second if windows block"),
+            (rebound, "the flag rebound at the arm's start"),
+            (ignored, "the printing's result ignored"),
+        ] {
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !reads_windows_only_under_the_flag(&injected),
+                "{what} went unseen"
+            );
+        }
+    }
 }
