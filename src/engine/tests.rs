@@ -30273,6 +30273,73 @@ fn status_and_the_run_end_report_list_the_amendment_a_resume_appended() {
 }
 
 #[test]
+fn an_edit_file_writing_empty_artifact_lists_over_a_tasks_lists_is_a_file_problem_and_hands_a_resume_nothing()
+ {
+    let (tree, repo) = temp_engine_repo("topology-amend-empty-lists");
+    seed(
+        &repo,
+        "## Produce\n<!-- upstroke: id=t1 depends= out=contract -->\nProduce the contract.\n\n\
+         ## Consume\n<!-- upstroke: id=t2 depends=t1 needs=contract out=report -->\nOld body.\n",
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+    let file = tree.path().join("edit-empty.md");
+    let edit = "## Consume\n<!-- upstroke: id=t2 needs= out= -->\nNew body.\n";
+    fs::write(&file, edit).expect("the edit file");
+    let public = crate::rundir::public_dir(&repo, &run.run_id);
+    let log = public.join(crate::rundir::EVENT_LOG);
+    let before = fs::read(&log).expect("the run's log");
+    assert!(!before.is_empty(), "the parked run's log holds its records");
+
+    let offer = crate::amend::offer(&repo, &run.run_id, &file).expect("the offer answers");
+    let render = offer.render();
+    let problem = |name: &str, recorded: &str| {
+        format!(
+            "  section `Consume` (task t2): {name}=[] differs from the run's {name}={recorded}; \
+             an edit changes only title, body, acceptance and path hints"
+        )
+    };
+    let lines = [
+        format!(
+            "not an edit this run can be asked about: 2 problem(s) in {}",
+            file.display()
+        ),
+        problem("needs", "[\"contract\"]"),
+        problem("out", "[\"report\"]"),
+        "nothing was appended or dispatched".to_owned(),
+    ];
+    let expected: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let said: Vec<&str> = render.lines().collect();
+    assert!(render.starts_with("resume --amend: run "), "{render}");
+    assert_eq!(
+        said.get(1..),
+        Some(expected.as_slice()),
+        "the offer reports both lists written empty as file problems:\n{render}"
+    );
+
+    let mut opts = resume_options(&repo, &run.run_id);
+    let run_id = opts.run_id.clone();
+    let applied = offer.apply_to(String::new(), &mut opts);
+    assert!(
+        matches!(applied, Ok(false)),
+        "the offer hands the resume nothing: {applied:?}"
+    );
+    assert_eq!(opts.amendment, None, "no amendment is handed");
+    assert_eq!(opts.composed_from, None, "no `run_started` is handed");
+    assert_eq!(opts.composed_over, None, "no read task is handed");
+    assert_eq!(opts.run_id, run_id, "the run id is unchanged");
+    assert_eq!(
+        fs::read(&log).expect("the run's log"),
+        before,
+        "the offer wrote the run's log"
+    );
+}
+
+#[test]
 fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
     use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
     use crate::topology::registry::TaskKey;

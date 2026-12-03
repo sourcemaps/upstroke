@@ -1367,6 +1367,54 @@ mod tests {
     }
 
     #[test]
+    fn a_dry_run_reports_a_needs_or_an_out_written_empty_over_a_tasks_names() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-empty-lists");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+
+        let rows = [
+            (
+                "needs.md",
+                lexer_writing("needs="),
+                differs("needs", "[]", "[\"grammar\"]"),
+            ),
+            (
+                "out.md",
+                lexer_writing("out="),
+                differs("out", "[]", "[\"tokens\"]"),
+            ),
+        ];
+        for (name, text, problem) in &rows {
+            let dry = dry_run_of(repo, name, &[text.as_str()]);
+            assert_eq!(
+                dry.render(),
+                not_an_edit(&run, &repo.join(name), &[problem.as_str()]),
+                "{name}"
+            );
+            assert!(!dry.admitted(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_written_empty_list_matches_a_task_with_no_names_there() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-empty-matches");
+        let repo = tree.path();
+        let run = Schema4Run::started(repo, RUN);
+        let written = REWORDED_DOCS.replacen("id=docs", "id=docs needs= out=", 1);
+        let parsed = parse_edit_file(&written);
+        let [section] = parsed.sections.as_slice() else {
+            panic!("the edit is one section: {written}");
+        };
+        assert_eq!(section.written.needs, Some(Vec::new()), "{written}");
+        assert_eq!(section.written.out, Some(Vec::new()), "{written}");
+
+        let dry = dry_run_of(repo, "empty.md", &[written.as_str()]);
+        let lines = ["would admit: 1 edit(s)", "  docs (task 2): body"];
+        assert_eq!(dry.render(), expected(&run, &lines));
+        assert!(dry.admitted());
+    }
+
+    #[test]
     fn a_refused_value_is_reported_with_no_plan_default() {
         let tree = crate::workspace_manager::fixture::scratch("amend-refused-values");
         let repo = tree.path();
