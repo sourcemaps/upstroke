@@ -1638,6 +1638,43 @@ mod tests {
     }
 
     #[test]
+    fn an_offer_reads_a_task_once_however_many_sections_name_it() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-read-once");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [REWORDED_DOCS, REPHRASED_DOCS].concat().as_bytes(),
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to("the docs, worded twice".to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let observed = observe(repo, RUN)
+            .expect("the run is observed")
+            .expect("the run is a schema-4 run");
+        let registry = observed.registry().expect("the run records its registry");
+        let docs = registry
+            .key_of("docs")
+            .and_then(|key| registry.get(key))
+            .cloned()
+            .expect("the fixture's plan names the docs task");
+        let Some(amended) = &opts.amendment else {
+            panic!("the offer of two sections sets no amendment");
+        };
+        let keys: Vec<TaskKey> = amended
+            .ops
+            .iter()
+            .map(|AmendOp::EditSpec { key, .. }| *key)
+            .collect();
+        assert_eq!(keys, [docs.key, docs.key], "{amended:?}");
+        assert_eq!(opts.composed_over, Some(vec![docs]));
+    }
+
+    #[test]
     fn an_offer_with_file_problems_lists_them_and_holds_no_request() {
         let tree = crate::workspace_manager::fixture::scratch("amend-offer-problems");
         let repo = tree.path();
