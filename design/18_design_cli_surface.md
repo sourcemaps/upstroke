@@ -96,19 +96,26 @@ is no daemon.
 
 With `--windows`, the command prints no report. It asks each Claude Code subscription pool's own
 CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
-warning the configuration gave goes to standard error first. The document lists every pool of the
-pools file, in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was
-not read. The command exits 0 once the whole document is written and flushed, whatever each pool's
-state. It exits 1, with an `error:` line on standard error, when the configuration cannot be read,
-when a CLI it started could not be shown to have ended, or when standard output refuses the
-document, and what reached standard output then is not a document; if standard error refuses that
-line too, the command panics, as every command does then. A reader uses a document only from exit 0
-and `schema` 1, and a window only when its pool and the window are both `read`. It judges a
-figure's age from `as_of` against its own clock (`age_seconds` is `received_at` less `as_of`, never
-below 0: the time the CLI took to finish and be collected, any difference between the provider's
-clock and this machine's, and the age of a copy the CLI answered from all count in it, and it does
-not say which), treats a window whose `resets_at` has passed as reset, and reads standard error: a
-configuration warning there can mean a pool was asked under another account than its file intended.
+warning the configuration gave goes to standard error first. When the configuration is refused,
+only the refusal is printed: the loader gives back no warning with a refusal, so an earlier pool's
+warning is not shown until the refusal is fixed. The document lists every pool of the pools file,
+in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was not read. The
+command exits 0 when every write of the document and the flush reported success, whatever each
+pool's state. It exits 1, with an `error:` line on standard error, when the configuration cannot be
+read, when a CLI it started could not be shown to have ended, or when a write of the document or
+the flush reports an error; standard output may then hold nothing, a part of the document or all of
+it but its last byte, and none of it is to be used. Exit 0 does not show that a document was
+delivered: a standard output that is closed, or open for reading only, reports no error (Rust's
+standard output takes a bad descriptor as written; seen on Linux), and the command then exits 0
+having written nothing. If standard error refuses that line too, the command panics, as every
+command does then. A reader uses a document only when the exit is 0 and standard output holds one
+whole JSON document of `schema` 1, and a window only when its pool and the window are both `read`.
+It judges a figure's age from `as_of` against its own clock (`age_seconds` is `received_at` less
+`as_of`, never below 0: the time the CLI took to finish and be collected, any difference between
+the provider's clock and this machine's, and the age of a copy the CLI answered from all count in
+it, and it does not say which), treats a window whose `resets_at` has passed as reset, and reads
+standard error: a configuration warning there can mean a pool was asked under another account than
+its file intended.
 
 **`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
 subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under

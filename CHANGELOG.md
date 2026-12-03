@@ -4,7 +4,7 @@
 
 - `upstroke capacity --windows` is new: it asks each Claude Code subscription pool's own CLI for its
   five-hour, weekly and per-model windows and prints them as one JSON document. It calls no model,
-  stores nothing and holds no credential; nothing routes on it.
+  stores nothing and reads no credential store; nothing routes on it.
 - `upstroke status`, and the report `run` and `resume` print when they end, now list the
   `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
   it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
