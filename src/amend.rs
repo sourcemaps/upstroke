@@ -1682,6 +1682,31 @@ mod tests {
     }
 
     #[test]
+    fn the_debug_of_applied_options_names_the_tasks_read_and_not_their_replaced_text() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-options-debug");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            b"## Build the lexer\n<!-- upstroke: id=lexer -->\nReplacement.\n",
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to(String::new(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let debug = format!("{opts:?}");
+        assert!(debug.contains("Replacement."), "{debug}");
+        assert!(
+            !debug.contains("Turn the source text into tokens."),
+            "{debug}"
+        );
+        assert!(debug.contains("composed_over: Some([TaskKey("), "{debug}");
+    }
+
+    #[test]
     fn an_offer_reads_a_task_once_however_many_sections_name_it() {
         let tree = crate::workspace_manager::fixture::scratch("amend-offer-read-once");
         let repo = tree.path();

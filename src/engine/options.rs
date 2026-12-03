@@ -115,7 +115,7 @@ impl<'a> Harness<'a> {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResumeOptions {
     pub run_id: String,
     pub repo_root: PathBuf,
@@ -151,5 +151,32 @@ impl ResumeOptions {
             composed_from: None,
             composed_over: None,
         }
+    }
+}
+
+impl std::fmt::Debug for ResumeOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResumeOptions")
+            .field("run_id", &self.run_id)
+            .field("repo_root", &self.repo_root)
+            .field("config_path", &self.config_path)
+            .field("pools_path", &self.pools_path)
+            .field("interaction", &self.interaction)
+            .field("attempt_timeout", &self.attempt_timeout)
+            .field("defer_backoff", &self.defer_backoff)
+            .field("max_defers", &self.max_defers)
+            .field("private_root", &self.private_root)
+            .field("wait_on_block", &self.wait_on_block)
+            .field("budget_usd", &self.budget_usd)
+            .field("amendment", &self.amendment)
+            .field("composed_from", &self.composed_from)
+            .field(
+                "composed_over",
+                &self
+                    .composed_over
+                    .as_ref()
+                    .map(|read| read.iter().map(|entry| entry.key).collect::<Vec<_>>()),
+            )
+            .finish()
     }
 }
