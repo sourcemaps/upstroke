@@ -53,7 +53,7 @@ A pool is in one of three states, and only a read pool carries a reading:
 
 A pool that is unavailable or not asked carries its reason and nothing else: its `received_at`,
 `as_of`, `age_seconds` and `model_windows` print null and its `windows` an empty array. The types
-do not tie a reason to a state: either variant holds any of the eighteen.
+do not tie a reason to a state: either variant holds any of the nineteen.
 
 ## `pub struct Reading {`
 
@@ -92,20 +92,23 @@ text, so a model name outside the four does not reach the document.
 
 ## `pub enum Reason {`
 
-Why a pool was not read. `Reason::ALL` lists the eighteen in the order declared, and `Reason::code`
+Why a pool was not read. `Reason::ALL` lists the nineteen in the order declared, and `Reason::code`
 gives each its printed code; no two codes are alike. The code prints as the pool's `reason`, which
 is null for a read pool.
 
-The reader, `read`, gives the first thirteen:
+The reader, `read`, gives the first fourteen:
 
 - `not-a-subscription-pool`: the pool is not a subscription-window pool, so it has no windows.
 - `no-window-reader-for-agent`: the pool's agent has no window reader; the reader reads Claude Code
   pools only.
+- `runner-is-container`: the configuration names the container runner, whose workers are given a
+  credential volume or an empty login location, not a directory the reader can ask on this host; no
+  Claude Code subscription pool is asked, whatever its profile or the environment.
 - `override-variable-set`: a variable named `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or
   `CLAUDE_SECURESTORAGE_CONFIG_DIR` is present in upstroke's environment, whatever its value, so no
   pool is asked.
 - `profile-not-absolute`: the pool's `profile` is not an absolute path, or a pool with no profile
-  inherits a `CLAUDE_CONFIG_DIR` that is not empty and not absolute.
+  inherits a `CLAUDE_CONFIG_DIR` that is not absolute, an empty one included.
 - `profile-missing`: the pool's `profile` is not found.
 - `profile-not-a-directory`: the pool's `profile` is not a directory.
 - `profile-unreadable`: inspecting the pool's `profile` failed for another reason.
@@ -182,14 +185,25 @@ as it is. DEL (U+007F), which serde_json writes unescaped, is escaped here. serd
 document's structure in ASCII, so in its text such characters occur only inside strings, where an
 escape means the same character: the escaped text reads back as the same JSON.
 
+## `fn escape_warning(text: &str) -> String {`
+
+The text a warning prints as. Each backslash is doubled, and each character below U+0020 becomes a
+backslash, `u` and four lowercase hexadecimal digits; then `escape_above_ascii` escapes U+007F and
+above. The result holds U+0020 to U+007E only, so `crate::util::terminal::one_line` returns it
+unchanged. It is one-to-one: reading the result from its start, each backslash begins either a
+doubled backslash or `u` and four digits (a character above U+FFFF takes two such escapes, one for
+each UTF-16 unit), so two different warnings never print as the same line. It is not the document's
+spelling of a name: the document writes `"` as `\"` and a line feed as `\n`.
+
 ## `pub(crate) fn read<R: Runner>(`
 
 The reader. For each account the Claude Code subscription pools use, it starts Claude Code's CLI
 once, as an agent probe through one runner, writes it one line, its own usage request, and gives the
-answer to the judge. Its arguments are the pools; one snapshot of the environment, as name and value
-pairs; `case`, how names are matched (the command passes `KeyCase::current()`: exactly, or on
-Windows with ASCII case ignored, as the host runner matches them); `start`, which builds the runner;
-and `now`, the clock. It does this, in this order:
+answer to the judge. Its arguments are the pools; `runner`, the kind of runner the configuration
+names (`RunnerKind`); one snapshot of the environment, as name and value pairs; `case`, how names
+are matched (the command passes `KeyCase::current()`: exactly, or on Windows with ASCII case
+ignored, as the host runner matches them); `start`, which builds the runner; and `now`, the clock.
+It does this, in this order:
 
 1. `asked_at` is `now()`, called first.
 2. Three facts come from the snapshot alone. A whole name is matched by `case.same_key`, and a
@@ -204,13 +218,14 @@ and `now`, the clock. It does this, in this order:
    `PoolKind::SubscriptionWindow` has no account and is not asked, `not-a-subscription-pool`; else
    one whose agent is not `claude-code` (`crate::agent::claude::ADAPTER_ID`) has no account and is
    not asked, `no-window-reader-for-agent`. Every other pool's account is `Account::Profile` when it
-   names a `profile` and `Account::Default` when not, and the override makes it not asked,
-   `override-variable-set`, profile or not. Then a profile is checked: `PathBuf::from` it is not
-   absolute, `profile-not-absolute`; `std::fs::metadata` of it fails with `ErrorKind::NotFound`,
-   `profile-missing`, or fails otherwise, `profile-unreadable`; it is not a directory,
-   `profile-not-a-directory`. `metadata` follows a link, so a link to a directory passes. A pool
-   with no profile whose inherited directory is not empty and not absolute is not asked,
-   `profile-not-absolute`; an empty one passes.
+   names a `profile` and `Account::Default` when not. Under the container runner (`runner` is
+   `RunnerKind::Container`) it is not asked, `runner-is-container`, profile or not, whatever the
+   environment holds; else the override makes it not asked, `override-variable-set`, profile or not.
+   Then a profile is checked: `PathBuf::from` it is not absolute, `profile-not-absolute`;
+   `std::fs::metadata` of it fails with `ErrorKind::NotFound`, `profile-missing`, or fails
+   otherwise, `profile-unreadable`; it is not a directory, `profile-not-a-directory`. `metadata`
+   follows a link, so a link to a directory passes. A pool with no profile whose inherited directory
+   is not absolute, an empty one included, is not asked, `profile-not-absolute`.
 4. A pool that passes is on an account, whose key is its directory: its profile's `PathBuf`; for a
    pool with no profile, the inherited directory; or none when there is neither, which is one
    account too. Keys are compared by their text as the CLI is given it (`OsStr` equality), and
@@ -257,16 +272,17 @@ name of the key's first pool as the document prints it, its JSON string escaped 
 the window reader started Claude Code for pool <name> and could not establish that every process of that start has ended; one may still be running. No document was printed
 ```
 
-`read_windows`, in `src/tracker.rs`, is the reader's entry. It loads the configuration as the
-capacity report does (`crate::config::load_for_report`) and escapes each of the loader's warnings
-above ASCII by `escape_above_ascii`, as the document is escaped. When the configuration cannot be
-loaded, it returns the loader's error with the warnings the loader gave back
-(`UpstrokeError::with_warnings`), and reads no environment and builds no runner. When the
-configuration is refused, only the refusal is printed: the loader gives back no warning with a
-refusal, so an earlier pool's warning is not shown until the refusal is fixed. Else it takes one
-snapshot of the environment, calling `environment` once, and calls `read` with the configuration's
-pools, the snapshot, `KeyCase::current()`, `build` and the clock: `now`, or
-`crate::util::unix_seconds_now` when that is `None`. It hands back
+`read_windows`, in `src/tracker.rs`, is the reader's entry. It loads the configuration with the
+loader a fresh run uses (`crate::config::load`), not as the capacity report does: the report's
+loader, when it would refuse the settings, reads them again keeping only `[capacity]` and
+`[routing.strategy]` (with the pools file), which leaves `[runner]` out, and the runner decides
+whether any pool is asked. It escapes each of the loader's warnings with `escape_warning`. When the
+configuration cannot be loaded or is refused, it returns the loader's error alone: the warnings
+gathered before the refusal are not given back (CW-05), because the unknown-key warning names the
+key whole; it reads no environment and builds no runner. Else it takes one snapshot of the
+environment, calling `environment` once, and calls `read` with the configuration's pools, its
+runner's kind (`config.runner.kind`), the snapshot, `KeyCase::current()`, `build` and the clock:
+`now`, or `crate::util::unix_seconds_now` when that is `None`. It hands back
 `WindowsRead { document, warnings }`, and the error `read` returns carries the same warnings.
 `upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
 `tracker::windows::host_runner` and `None`, and gives what it gets to `print_windows`.
@@ -274,6 +290,17 @@ pools, the snapshot, `KeyCase::current()`, `build` and the clock: `now`, or
 The reader's limits:
 
 - Claude Code only: a pool of another agent is listed, `no-window-reader-for-agent`, and not asked.
+- Host runner only: under the container runner no Claude Code subscription pool is asked
+  (`runner-is-container`); asking inside the container is not built.
+- The runner is the one the files name now: a run's pre-flight checks are not made, beyond the
+  profile's own (absolute, an existing directory); a resumed schema-4 run keeps the runner its log
+  records; and `--pools` naming a file in another directory reads the machine-level settings beside
+  that file.
+- An `error:` line is not escaped as a warning is: it goes through `one_line` as every command's
+  does, so a character above ASCII that is not a control character (Unicode's Cc), U+202E included,
+  prints as it is; a refusal of settings is now such a line where the report's loader gave a
+  warning.
+- `Reason` and the length of `Reason::ALL` are public and unreleased; a new reason changes both.
 - Only those three names stop a read. Claude Code lists further variables as credentials or as
   choosing one, and others choose a provider (design 13 names them); none of them stops a read, and
   under one a reading can be of another login than a worker's (`PR475-OVERRIDE-CHECK-NAMES-THREE`).
