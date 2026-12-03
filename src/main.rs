@@ -1770,18 +1770,53 @@ mod tests {
         after.get(..after.find("return Ok(ExitCode::SUCCESS);")?)
     }
 
+    fn windows_block_close(arm: &str) -> Option<usize> {
+        let flag = "if windows {";
+        let open = arm.find(flag)? + flag.len() - 1;
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (at, byte) in arm.bytes().enumerate().skip(open) {
+            if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+        }
+        close
+    }
+
     fn reads_windows_only_under_the_flag(source: &str) -> bool {
         let read = "tracker::read_windows(";
         let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let flag = "if windows {";
+        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
+        let refresh = "tracker::refresh(";
         capacity_arm(source).is_some_and(|arm| {
             let block = windows_block(&arm).unwrap_or_default();
-            arm.matches("if windows {").count() == 1
+            let through_the_flag = arm
+                .find(flag)
+                .and_then(|at| arm.get(..at + flag.len()))
+                .unwrap_or_default();
+            let after_the_block = windows_block_close(&arm)
+                .and_then(|close| arm.get(close + 1..))
+                .unwrap_or_default()
+                .trim_start();
+            let refresh_flag = arm.len() - after_the_block.len();
+            arm.matches(flag).count() == 1
                 && arm.matches(read).count() == 1
                 && arm.matches(print).count() == 1
                 && block.contains(read)
                 && block.contains(print)
                 && !arm.contains("let windows")
                 && !arm.contains("let _ = print_windows(")
+                && through_the_flag.lines().map(str::trim).eq(head.lines())
+                && after_the_block.starts_with("if refresh {")
+                && arm.matches(refresh).count() == 1
+                && arm.find(refresh).is_some_and(|at| at > refresh_flag)
         })
     }
 
@@ -1818,11 +1853,30 @@ mod tests {
         let rebinding = format!("{arm_start}            let windows = true;\n");
         let rebound = source.replacen(arm_start, &rebinding, 1);
         let ignored = source.replacen(print, &format!("let _ = {print}"), 1);
+        let swap = "            let (refresh, windows) = (windows, refresh);\n";
+        let swapped = source.replacen(block, &format!("{swap}{block}"), 1);
+        assert_ne!(swapped, source, "the swap was not planted");
+        let crossed = source.replacen(
+            "            refresh,\n            windows,\n",
+            "            refresh: windows,\n            windows: refresh,\n",
+            1,
+        );
+        assert_ne!(crossed, source, "the crossed bindings were not planted");
+        let refresh_block = "            if refresh {\n";
+        let forced = source.replacen(
+            refresh_block,
+            &format!("            let refresh = true;\n{refresh_block}"),
+            1,
+        );
+        assert_ne!(forced, source, "the forced refresh was not planted");
         for (injected, what) in [
             (moved, "the read made before the flag is tested"),
             (doubled, "a second if windows block"),
             (rebound, "the flag rebound at the arm's start"),
             (ignored, "the printing's result ignored"),
+            (swapped, "the flags swapped after the repo_root line"),
+            (crossed, "the pattern binding each flag to the other"),
+            (forced, "refresh set between the windows block and its test"),
         ] {
             assert_ne!(injected, source, "nothing was injected for {what}");
             assert!(
