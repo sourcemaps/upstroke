@@ -30721,6 +30721,140 @@ fn an_amendment_composed_from_another_log_is_refused_before_it_is_appended() {
     );
 }
 
+#[test]
+fn an_offer_composed_before_a_later_amendment_of_its_task_is_refused_with_no_amendment_appended() {
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 0's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let count = |events: &[serde_json::Value], name: &str| {
+        events.iter().filter(|event| event["event"] == name).count()
+    };
+    for shared in [true, false] {
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-read-{shared}"));
+        seed(&repo, &section("Original title", "Original body."), None);
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let run = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            run.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {run:#?}"
+        );
+        let [asked] = run.questions.as_slice() else {
+            panic!("shared {shared}: one question: {run:#?}");
+        };
+        until_released(&repo, &run.run_id);
+        let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+            let mut resume = resume_options(&repo, &run.run_id);
+            resume.private_root = None;
+            let applied = offer.apply_to(basis.to_owned(), &mut resume);
+            assert!(
+                matches!(applied, Ok(true)),
+                "shared {shared}: the offer applies: {applied:?}"
+            );
+            resume
+        };
+
+        let a = tree.path().join("edit-a.md");
+        fs::write(&a, section("New title", "Original body.")).expect("the edit file A");
+        let held = crate::amend::offer(&repo, &run.run_id, &a).expect("A's offer composes");
+        let render = held.render();
+        assert!(
+            render.lines().any(|line| line == "  t1 (task 0): title"),
+            "shared {shared}: A's offer lists its title edit of t1:\n{render}"
+        );
+
+        let b = tree.path().join("edit-b.md");
+        fs::write(&b, section("Original title", "New body.")).expect("the edit file B");
+        let offered = crate::amend::offer(&repo, &run.run_id, &b).expect("B's offer composes");
+        let resume = resume_offering(offered, "The widget's task gains a new body.");
+        let again = resume_with(&resume, source).expect("B's resume parks");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        until_released(&repo, &run.run_id);
+
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+
+        let resume = resume_offering(held, "The widget's task gains a new title.");
+        let before = stub.built().len();
+        let refused = match resume_with(&resume, source) {
+            Ok(report) => panic!(
+                "the held offer is refused, as it read t1 before B's amendment: shared \
+                 {shared}: {report:#?}"
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains(refusal),
+            "shared {shared}: the held offer is refused over task 0: {refused}"
+        );
+        let events = log_events(&repo, &run.run_id);
+        assert_eq!(
+            count(&events, "plan_amended"),
+            1,
+            "shared {shared}: the log holds B's `plan_amended` alone"
+        );
+        assert_eq!(
+            count(&events, "question_answered"),
+            0,
+            "shared {shared}: the refused resume consumed no answer"
+        );
+        let last = events.last().expect("the log's last record");
+        assert_eq!(
+            last["event"], "run_resumed",
+            "shared {shared}: the log's last record is `run_resumed`: {last}"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the refused resume built nothing"
+        );
+        until_released(&repo, &run.run_id);
+
+        let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+            .expect("the run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let spec = &registry.get(key).expect("t1's entry").spec;
+        assert_eq!(
+            spec.title, "Original title",
+            "shared {shared}: t1 keeps its title"
+        );
+        assert_eq!(spec.body, "New body.", "shared {shared}: t1 holds B's body");
+
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let report = resume_with(&resume, source).expect("the plain resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]

@@ -71,6 +71,7 @@ pub struct Offer {
     file: PathBuf,
     edits: Vec<Edit>,
     composed: Result<Vec<AmendOp>, Vec<String>>,
+    read: Vec<TaskEntry>,
 }
 
 pub fn dry_run(repo_root: &Path, run: &str, file: &Path) -> Result<DryRun, UpstrokeError> {
@@ -237,9 +238,17 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
             message: format!("run {id}'s log records no task registry"),
         });
     };
-    let (edits, composed) = match compose(parse_edit_file(&text), registry) {
-        Ok((edits, ops)) => (edits, Ok(ops)),
-        Err(problems) => (Vec::new(), Err(problems)),
+    let (edits, composed, read) = match compose(parse_edit_file(&text), registry) {
+        Ok((edits, ops)) => {
+            let mut read: Vec<TaskEntry> = Vec::new();
+            for AmendOp::EditSpec { key, .. } in &ops {
+                if read.iter().all(|entry| entry.key != *key) {
+                    read.extend(registry.get(*key).cloned());
+                }
+            }
+            (edits, Ok(ops), read)
+        }
+        Err(problems) => (Vec::new(), Err(problems), Vec::new()),
     };
     Ok(Offer {
         run: id,
@@ -249,6 +258,7 @@ pub fn offer(repo_root: &Path, run: &str, file: &Path) -> Result<Offer, Upstroke
         file: file.to_path_buf(),
         edits,
         composed,
+        read,
     })
 }
 
@@ -289,7 +299,8 @@ impl Offer {
                     ));
                 }
                 out.push(format_args!(
-                    "the resume offers them to the run's fold after its recovery and before it \
+                    "the resume checks that each task is still as this offer read it, then \
+                     offers the edits to the run's fold, after its recovery and before it \
                      dispatches anything; a refusal ends it there"
                 ));
             }
@@ -304,6 +315,7 @@ impl Offer {
         let amendment = amendment_id(&basis, &ops)?;
         opts.run_id = self.run;
         opts.composed_from = Some(self.started);
+        opts.composed_over = Some(self.read);
         opts.amendment = Some(PlanAmended {
             amendment,
             author: AmendmentAuthor::Human {
@@ -1537,8 +1549,9 @@ mod tests {
             format!("offering 2 edit(s) from {}:", file.display()),
             "  parser (task 0): title, body".to_owned(),
             "  lexer (task 1): body, acceptance, path hints".to_owned(),
-            "the resume offers them to the run's fold after its recovery and before it \
-             dispatches anything; a refusal ends it there"
+            "the resume checks that each task is still as this offer read it, then offers the \
+             edits to the run's fold, after its recovery and before it dispatches anything; a \
+             refusal ends it there"
                 .to_owned(),
         ];
         let mut expected = String::new();
@@ -1589,6 +1602,39 @@ mod tests {
             .started()
             .expect("the started run's fold holds its run_started");
         assert_eq!(opts.composed_from.as_ref(), Some(started));
+    }
+
+    #[test]
+    fn an_offer_hands_a_resume_each_task_it_edits_as_read_in_order_of_first_mention() {
+        let tree = crate::workspace_manager::fixture::scratch("amend-offer-read");
+        let repo = tree.path();
+        let _run = Schema4Run::started(repo, RUN);
+        let file = repo.join("offer.md");
+        crate::workspace_manager::fixture::write_file(
+            &file,
+            [REACCEPTED_LEXER, RETITLED_PARSER].concat().as_bytes(),
+        );
+
+        let offered = offer(repo, RUN, &file).expect("the offer composes");
+        let mut opts = ResumeOptions::new(RUN.to_owned(), repo.to_path_buf());
+        let applied = offered.apply_to("the lexer, then the parser".to_owned(), &mut opts);
+        assert!(matches!(applied, Ok(true)), "{applied:?}");
+
+        let observed = observe(repo, RUN)
+            .expect("the run is observed")
+            .expect("the run is a schema-4 run");
+        let registry = observed.registry().expect("the run records its registry");
+        let entry = |id: &str| {
+            registry
+                .key_of(id)
+                .and_then(|key| registry.get(key))
+                .cloned()
+                .expect("the fixture's plan names the task")
+        };
+        assert_eq!(
+            opts.composed_over,
+            Some(vec![entry("lexer"), entry("parser")])
+        );
     }
 
     #[test]
