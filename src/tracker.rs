@@ -39,11 +39,14 @@
 #![allow(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::capacity::usage::{self, UsageReport, UsageWindow};
 use crate::capacity::{MAX_TOKEN_ENV_CHARS, Pool, UsageProvider};
 use crate::error::UpstrokeError;
+use crate::runner::Runner;
+use crate::runner::host::KeyCase;
 
 pub mod provider;
 pub mod transport;
@@ -60,6 +63,19 @@ pub struct RefreshOptions {
     pub repo_root: PathBuf,
     /// The moment the reports are dated. `None` reads the clock.
     pub now_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowsOptions {
+    pub config_path: Option<PathBuf>,
+    pub pools_path: Option<PathBuf>,
+    pub repo_root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowsRead {
+    pub document: windows::Document,
+    pub warnings: Vec<String>,
 }
 
 /// What became of one pool's refresh.
@@ -287,6 +303,35 @@ fn publish_with(
         return Err(unpublished.with_cleanup(removed));
     }
     Ok(destination)
+}
+
+pub fn read_windows<R: Runner>(
+    opts: &WindowsOptions,
+    environment: impl FnOnce() -> Vec<(OsString, OsString)>,
+    build: impl FnOnce(Vec<(OsString, OsString)>) -> R,
+    now: Option<&dyn Fn() -> u64>,
+) -> Result<WindowsRead, UpstrokeError> {
+    let mut warnings = Vec::new();
+    let loaded = crate::config::load_for_report(
+        opts.config_path.as_deref(),
+        &opts.repo_root,
+        opts.pools_path.as_deref(),
+        &mut warnings,
+    );
+    let warnings: Vec<String> = warnings
+        .iter()
+        .map(|warning| windows::escape_above_ascii(warning))
+        .collect();
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => return Err(error.with_warnings(warnings)),
+    };
+    let snapshot = environment();
+    let clock = now.unwrap_or(&crate::util::unix_seconds_now);
+    match windows::read(&config.pools, snapshot, KeyCase::current(), build, clock) {
+        Ok(document) => Ok(WindowsRead { document, warnings }),
+        Err(error) => Err(error.with_warnings(warnings)),
+    }
 }
 
 impl RefreshReport {

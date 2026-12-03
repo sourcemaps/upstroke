@@ -281,7 +281,7 @@ impl<'a> From<&'a PoolReading> for PrintedPool<'a> {
     }
 }
 
-fn escape_above_ascii(text: &str) -> String {
+pub(super) fn escape_above_ascii(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if u32::from(character) < 0x7f {
@@ -300,7 +300,7 @@ pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
     HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
 }
 
-pub fn read<R: Runner>(
+pub(crate) fn read<R: Runner>(
     pools: &[Pool],
     environment: Vec<(OsString, OsString)>,
     case: KeyCase,
