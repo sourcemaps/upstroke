@@ -309,9 +309,13 @@ pub(crate) fn read<R: Runner>(
 ) -> Result<Document, UpstrokeError> {
     let asked_at = now();
     let overridden = environment.iter().any(|(name, _)| {
-        ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
-            .into_iter()
-            .any(|key| case.same_key(name, OsStr::new(key)))
+        [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        ]
+        .into_iter()
+        .any(|key| case.same_key(name, OsStr::new(key)))
     });
     let inherited = environment
         .iter()
@@ -379,9 +383,12 @@ fn placed(
     if pool.agent != crate::agent::claude::ADAPTER_ID {
         return (None, Err(Reason::NoWindowReaderForAgent));
     }
+    let relative = inherited
+        .is_some_and(|directory| !directory.as_os_str().is_empty() && !directory.is_absolute());
     match pool.profile.as_deref() {
         Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
         None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
+        None if relative => (Some(Account::Default), Err(Reason::ProfileNotAbsolute)),
         None => (Some(Account::Default), Ok(inherited.cloned())),
     }
 }
@@ -407,7 +414,11 @@ fn slot_of<'a>(
     key: Option<PathBuf>,
     name: &'a str,
 ) -> Result<usize, Reason> {
-    if let Some(position) = keys.iter().position(|(known, _)| *known == key) {
+    let text = key.as_deref().map(std::path::Path::as_os_str);
+    let found = keys
+        .iter()
+        .position(|(known, _)| known.as_deref().map(std::path::Path::as_os_str) == text);
+    if let Some(position) = found {
         return Ok(position);
     }
     if keys.len() >= 16 {
@@ -1137,15 +1148,25 @@ mod tests {
             ),
             pool("default", ADAPTER_ID, Some(Account::Default), overridden),
         ];
-        for name in ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY"] {
-            for value in ["set", ""] {
-                let variables = [(name, value)];
-                let asked = ask_with(&pools, &variables, KeyCase::Sensitive, Vec::new(), 1);
-                let document = asked.result.expect("the read succeeds");
-                assert_eq!(document.pools, expected, "{name}={value}");
-                assert!(asked.started.is_empty(), "{name}={value}");
-                assert!(asked.requests.is_empty(), "{name}={value}");
-            }
+        let cases = [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "set", KeyCase::Sensitive),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "", KeyCase::Sensitive),
+            ("ANTHROPIC_API_KEY", "set", KeyCase::Sensitive),
+            ("ANTHROPIC_API_KEY", "", KeyCase::Sensitive),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "set", KeyCase::Sensitive),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "", KeyCase::Sensitive),
+            ("claude_code_oauth_token", "", KeyCase::Insensitive),
+            ("anthropic_api_key", "", KeyCase::Insensitive),
+            ("claude_securestorage_config_dir", "", KeyCase::Insensitive),
+        ];
+        for (name, value, case) in cases {
+            let variables = [(name, value)];
+            let asked = ask_with(&pools, &variables, case, answered(2), 1);
+            let document = asked.result.expect("the read succeeds");
+            let label = format!("{name}={value:?} under {case:?}");
+            assert_eq!(document.pools, expected, "{label}");
+            assert!(asked.started.is_empty(), "{label}");
+            assert!(asked.requests.is_empty(), "{label}");
         }
     }
 
@@ -1308,30 +1329,58 @@ mod tests {
     }
 
     #[test]
-    fn profiles_are_one_account_when_their_paths_are_equal_and_two_when_they_differ() {
+    fn profiles_are_one_account_only_when_their_text_is_equal() {
+        let ask_two = |first: &str, second: &str| {
+            let pools = [
+                claude_pool("first", Some(first)),
+                claude_pool("second", Some(second)),
+            ];
+            let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
+            let document = asked.result.expect("the pools are read");
+            let texts: Vec<OsString> = credential_profiles(&asked.requests)
+                .into_iter()
+                .map(|profile| profile.expect("each request names a directory"))
+                .map(PathBuf::into_os_string)
+                .collect();
+            (texts, received(&document))
+        };
         let src = directory(&["src"]);
+        let (texts, times) = ask_two(&src, &src);
+        assert_eq!(texts, [src.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1; 2]);
         let separated = format!("{src}{MAIN_SEPARATOR}");
-        let pools = [
-            claude_pool("plain", Some(src.as_str())),
-            claude_pool("separated", Some(separated.as_str())),
-        ];
-        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(1), 1);
-        let document = asked.result.expect("the pools are read");
-        assert_eq!(credential_profiles(&asked.requests), under(&["src"]));
-        assert_eq!(received(&document), [ASKED_AT + 1; 2]);
+        let (texts, times) = ask_two(&src, &separated);
+        assert_eq!(texts, [src.as_str(), separated.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1, ASKED_AT + 2]);
         let around = directory(&["docs", "..", "src"]);
-        let pools = [
-            claude_pool("around", Some(around.as_str())),
-            claude_pool("plain", Some(src.as_str())),
-        ];
-        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
-        let document = asked.result.expect("the pools are read");
-        let expected = [
-            Some(PathBuf::from(around.as_str())),
-            Some(PathBuf::from(src.as_str())),
-        ];
+        let (texts, times) = ask_two(&around, &src);
+        assert_eq!(texts, [around.as_str(), src.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1, ASKED_AT + 2]);
+    }
+
+    #[test]
+    fn a_pool_with_no_profile_is_not_asked_under_an_inherited_directory_that_is_not_absolute() {
+        let pools = [claude_pool("default", None)];
+        let relative = [("CLAUDE_CONFIG_DIR", "src")];
+        let asked = ask_with(&pools, &relative, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let not_absolute = PoolState::NotAsked(Reason::ProfileNotAbsolute);
+        let expected = pool("default", ADAPTER_ID, Some(Account::Default), not_absolute);
+        assert_eq!(document.pools, [expected]);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+        let docs = directory(&["docs"]);
+        let absolute = [("CLAUDE_CONFIG_DIR", docs.as_str())];
+        let asked = ask_with(&pools, &absolute, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(credential_profiles(&asked.requests), under(&["docs"]));
+        let empty = [("CLAUDE_CONFIG_DIR", "")];
+        let asked = ask_with(&pools, &empty, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        let expected = [Some(PathBuf::from(""))];
         assert_eq!(credential_profiles(&asked.requests), expected);
-        assert_eq!(received(&document), [ASKED_AT + 1, ASKED_AT + 2]);
     }
 
     #[test]
