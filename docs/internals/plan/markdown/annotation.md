@@ -317,11 +317,19 @@ the attribute is absent.
 
 ## `pub(super) needs: Option<Vec<String>>,`
 
-`needs=`: artifacts consumed, comma-separated.
+`needs=`: artifacts consumed, comma-separated. `Some(vec![])` means
+`needs=` — explicitly no artifacts consumed. `None` means the attribute
+is absent. The plan reader makes no artifact of either; an edit compares
+only a written list with the run's, so `needs=` over a task that
+consumes artifacts is a file problem.
 
 ## `pub(super) out: Option<Vec<String>>,`
 
-`out=`: artifacts produced, comma-separated.
+`out=`: artifacts produced, comma-separated. `Some(vec![])` means `out=`
+— explicitly no artifacts produced. `None` means the attribute is
+absent. The plan reader makes no artifact of either; an edit compares
+only a written list with the run's, so `out=` over a task that produces
+artifacts is a file problem.
 
 ## `pub(super) paths: Vec<String>,`
 
