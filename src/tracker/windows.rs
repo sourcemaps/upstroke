@@ -860,7 +860,7 @@ mod tests {
 
     struct Recorded {
         requests: Arc<Mutex<Vec<RunnerRequest>>>,
-        outcomes: Arc<Mutex<VecDeque<Result<ProcessOutput, RunnerError>>>>,
+        outcomes: Mutex<VecDeque<Result<ProcessOutput, RunnerError>>>,
         clock: Arc<AtomicU64>,
         step: u64,
     }
@@ -988,7 +988,7 @@ mod tests {
         let clock = Arc::new(AtomicU64::new(ASKED_AT));
         let runner = Recorded {
             requests: Arc::clone(&requests),
-            outcomes: Arc::new(Mutex::new(VecDeque::from(outcomes))),
+            outcomes: Mutex::new(VecDeque::from(outcomes)),
             clock: Arc::clone(&clock),
             step,
         };
@@ -1522,6 +1522,9 @@ mod tests {
         assert_eq!(command.args, claude::ARGUMENTS);
         assert!(command.env.is_empty());
         assert_eq!(command.stdin, claude::REQUEST.as_bytes());
+        let whole_line = b"{\"type\":\"control_request\",\"request_id\":\"usage-only\",\
+                           \"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n";
+        assert_eq!(command.stdin, whole_line);
         assert!(command.settings_file.is_none());
         assert_eq!(request.timeout, Duration::from_secs(20));
         let line = claude::REQUEST.strip_suffix('\n');
@@ -1574,6 +1577,22 @@ mod tests {
         let document = asked.result.expect("both pools are read");
         assert_eq!(document.asked_at, ASKED_AT);
         assert_eq!(received(&document), [ASKED_AT + 5, ASKED_AT + 10]);
+    }
+
+    #[test]
+    fn an_answer_600_seconds_ahead_is_refused_at_once_and_read_600_seconds_later_with_age_0() {
+        let cached = output(Some(0), &answer(ASKED_AT + 600));
+        let ahead = PoolState::Unavailable(Reason::CliAnswerDatedAhead);
+        assert_eq!(state_of(&cached, ASKED_AT), ahead);
+        let later = state_of(&cached, ASKED_AT + 600);
+        let PoolState::Read(got) = &later else {
+            panic!("the answer is not read 600 seconds later: {later:?}");
+        };
+        assert_eq!(got.received_at, ASKED_AT + 600);
+        assert_eq!(got.as_of, ASKED_AT + 600);
+        let printed = pool("cached", ADAPTER_ID, Some(Account::Profile), later);
+        let value = read_back(vec![printed]);
+        assert_eq!(value["pools"][0]["age_seconds"], 0);
     }
 
     #[test]
