@@ -10,6 +10,7 @@ upstroke status [<run-id>] [--follow]
 upstroke answer <question-id> [--option N | --text "..."]
 upstroke amend <run-id> <file> --dry-run              # whether the run would admit an edit to its tasks' text; appends and writes nothing
 upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, resets, active strategy effect
+upstroke capacity --windows [--config <path>] [--pools <path>]
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
 ```
 
@@ -80,16 +81,34 @@ from every run on the machine (§13), or from this repository's alone with `--sc
 `[capacity] scope = "repo"`, the flag outranking the setting, and whatever provider reports the
 capacity tracker stored. It prints one `scope:` line saying which, from how many runs and
 repositories. It also probes each agent's CLI for its sign-in, which is why probing lives here
-and not in `validate`. **`--refresh` is the capacity tracker** (§13) and the only flag of any
-command that reaches a network: before the report, it asks the usage endpoint of each pool that
+and not in `validate`. `--refresh` and `--windows` are the capacity tracker (§13) and the only
+flags of any command that cause a network request: with `--refresh`, before the report, it asks
+the usage endpoint of each pool that
 names a `usage_provider` (§17), through `curl`, and prints one line per such pool — `stored`
 with what was reported, `skipped` with what was missing (no `usage_token_env`, a variable that
 is not set, no account), or `failed` with the provider's status or `curl`'s own error — and then
 the report, which now reads what was stored. A refresh that stores nothing is not an error: the
 command exits `0` once the report is printed, and each pool's line is where its outcome is.
-Without `--refresh` the command asks no provider, and no other command ever does. To keep the
+Without `--refresh` the command asks no provider, and without `--windows` it asks no CLI for its
+windows; no other command does either. To keep the
 reports current, schedule `upstroke capacity --refresh` with the machine's own scheduler; there
 is no daemon.
+
+With `--windows`, the command prints no report. It asks each Claude Code subscription pool's own
+CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
+warning the configuration gave goes to standard error first. The document lists every pool of the
+pools file, in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was
+not read. The command exits 0 once the whole document is written and flushed, whatever each pool's
+state. It exits 1, with an `error:` line on standard error, when the configuration cannot be read,
+when a CLI it started could not be shown to have ended, or when standard output refuses the
+document, and what reached standard output then is not a document; if standard error refuses that
+line too, the command panics, as every command does then. A reader uses a document only from exit 0
+and `schema` 1, and a window only when its pool and the window are both `read`. It judges a
+figure's age from `as_of` against its own clock (`age_seconds` is `received_at` less `as_of`, never
+below 0: the time the CLI took to finish and be collected, any difference between the provider's
+clock and this machine's, and the age of a copy the CLI answered from all count in it, and it does
+not say which), treats a window whose `resets_at` has passed as reset, and reads standard error: a
+configuration warning there can mean a pool was asked under another account than its file intended.
 
 **`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
 subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under
