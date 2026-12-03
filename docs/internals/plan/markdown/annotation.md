@@ -325,11 +325,13 @@ consumes artifacts is a file problem.
 
 ## `pub(super) out: Option<Vec<String>>,`
 
-`out=`: artifacts produced, comma-separated. `Some(vec![])` means `out=`
-— explicitly no artifacts produced. `None` means the attribute is
-absent. The plan reader makes no artifact of either; an edit compares
-only a written list with the run's, so `out=` over a task that produces
-artifacts is a file problem.
+`out=`: artifacts produced, comma-separated. `Some(vec![])` means `out=`,
+no artifacts written; `None` means the attribute is absent. The plan
+reader reads the two alike: neither names an artifact, and when no task of
+the plan names one, the first design task produces `conventions-brief`
+whichever it wrote (`collect_artifacts`). An edit compares only a written
+list with the run's, so `out=` over a task that produces artifacts,
+`conventions-brief` among them, is a file problem.
 
 ## `pub(super) paths: Vec<String>,`
 

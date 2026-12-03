@@ -51,8 +51,9 @@ offers one `plan_amended` record to the run's fold after its recovery and before
 anything, under its locks. Before that, the resume itself refuses the record when a task it edits
 is not, in the log it holds, the task the offer read: the same recorded entry, with the title,
 body, acceptance and path hints the offer's list was compared with. The command reads the file and
-the run again each time it is run, so it meets this only when another resume amended the task in
-between; a caller that holds an offer meets it whenever the log it resumes differs there. A new
+the run again each time it is run, so it meets this only when the log's entry at a task it edits
+changed between that read and the resume's lock, however the log came to differ; a caller that
+holds an offer meets it whenever the log it resumes differs there. A new
 offer of the edit, one read from a pipe supplied again, reads the run as it stands. A refusal of
 the offer, the resume's own or the fold's, ends the resume with its reason, the amendment not
 appended and nothing dispatched, `run_resumed` standing, and the run resumable as it stands. The

@@ -223,9 +223,12 @@ also sets `opts.composed_from` to the `run_started` record of the log the offer 
 
 The `amendment`, `composed_from` and `composed_over` fields of `ResumeOptions` are `pub(crate)`,
 so `apply_to` is the only way a caller outside the crate hands a resume a record, and it always
-hands the three together. The resume offers the record only if `composed_from` is the
-`run_started` of the log it holds (`TopologyRun::offer_amendment`), so options aimed at another run or another repository
-after `apply_to` amend nothing.
+hands the three together. The resume offers the record only if `composed_from` is the `run_started`
+of the log it holds and no entry in `composed_over` differs from that log's entry at its key
+(`TopologyRun::offer_amendment`). So options aimed at another run after `apply_to` amend nothing,
+and options aimed at a copy of the same run, in this repository or another, amend that copy when
+its `run_started` and the entries the offer read are its own: the checks compare records and
+entries, not where a log is.
 
 ## `fn amendment_id(basis: &str, ops: &[AmendOp]) -> Result<AmendmentId, UpstrokeError> {`
 
