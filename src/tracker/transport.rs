@@ -1,5 +1,5 @@
-//! The tracker's one way out of the machine: `curl`, as a subprocess, through
-//! the Runner (DESIGN.md §4.2, §13).
+//! The tracker's way to a provider's usage endpoint: `curl`, as a subprocess,
+//! through the Runner (DESIGN.md §4.2, §13).
 //!
 //! upstroke links no HTTP client. The engine never speaks HTTP, and the
 //! tracker, which may, does it the way the engine does everything else that

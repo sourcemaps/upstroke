@@ -1,11 +1,13 @@
 //! The capacity tracker: the one part of upstroke that speaks HTTP, and the
 //! reason it is not the engine (DESIGN.md §4.2, §13).
 //!
-//! **What it is.** `upstroke capacity --refresh`. For each pool that names a
-//! `usage_provider`, it asks that provider's documented usage endpoint how
-//! much the account has drawn, and stores the answer under the machine
-//! directory (`~/.upstroke/capacity/usage/`). Nothing else: it dispatches no
-//! agent, runs no gate, owns no git and writes no event log.
+//! **What it is.** Two flags of `upstroke capacity`. With `--refresh`, for
+//! each pool that names a `usage_provider`, it asks that provider's documented
+//! usage endpoint how much the account has drawn, and stores the answer under
+//! the machine directory (`~/.upstroke/capacity/usage/`). With `--windows`,
+//! for each Claude Code subscription pool, it asks that pool's own CLI for its
+//! usage windows ([`read_windows`]) and stores nothing. Nothing else: it
+//! dispatches no agent, runs no gate, owns no git and writes no event log.
 //!
 //! **What it is not.** The engine. `run` and `resume` never call this module,
 //! never start its transport, and never wait on a provider: they read the
