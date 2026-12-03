@@ -383,8 +383,7 @@ fn placed(
     if pool.agent != crate::agent::claude::ADAPTER_ID {
         return (None, Err(Reason::NoWindowReaderForAgent));
     }
-    let relative = inherited
-        .is_some_and(|directory| !directory.as_os_str().is_empty() && !directory.is_absolute());
+    let relative = inherited.is_some_and(|directory| !directory.is_absolute());
     match pool.profile.as_deref() {
         Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
         None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
@@ -1377,10 +1376,12 @@ mod tests {
         assert_eq!(credential_profiles(&asked.requests), under(&["docs"]));
         let empty = [("CLAUDE_CONFIG_DIR", "")];
         let asked = ask_with(&pools, &empty, KeyCase::Sensitive, answered(1), 1);
-        let document = asked.result.expect("the pool is read");
-        assert_eq!(received(&document), [ASKED_AT + 1]);
-        let expected = [Some(PathBuf::from(""))];
-        assert_eq!(credential_profiles(&asked.requests), expected);
+        let document = asked.result.expect("the read succeeds");
+        let not_absolute = PoolState::NotAsked(Reason::ProfileNotAbsolute);
+        let expected = pool("default", ADAPTER_ID, Some(Account::Default), not_absolute);
+        assert_eq!(document.pools, [expected]);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
     }
 
     #[test]
