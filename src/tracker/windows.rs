@@ -1281,9 +1281,23 @@ mod tests {
 
     #[test]
     fn a_profile_that_is_relative_missing_not_a_directory_or_unreadable_is_not_asked() {
+        let parent =
+            std::path::absolute(std::env::temp_dir()).expect("the temporary directory is absolute");
+        let tag = "windows-missing-profile";
+        let tree = match crate::rundir::scratch_tree::acquire(&parent, tag) {
+            Ok(tree) => tree,
+            Err(refusal) => panic!(
+                "a scratch tree for `{tag}` under {}: {refusal:?}",
+                parent.display()
+            ),
+        };
+        let missing = tree.path().join("no-such-profile");
+        let missing_text = missing
+            .to_str()
+            .expect("the temporary directory's path is Unicode: set TMPDIR to a Unicode path");
         let profiles = [
             String::from("src"),
-            directory(&["no-such-profile"]),
+            String::from(missing_text),
             directory(&["Cargo.toml"]),
             directory(&["a\0b"]),
         ];
@@ -1303,6 +1317,8 @@ mod tests {
         assert_eq!(accounts(&document), [Some(Account::Profile); 4]);
         assert!(asked.started.is_empty());
         assert!(asked.requests.is_empty());
+        assert!(missing.starts_with(tree.path()));
+        drop(tree);
     }
 
     #[test]
