@@ -109,9 +109,9 @@ cmd = "cargo test"
 - **A run makes no network request of its own.** One command does, and only when asked:
   `upstroke capacity --refresh` reads the documented billing endpoint of each pool you opted in,
   through `curl`, with a key from an environment variable you name
-  ([design/13](design/13_design_capacity_engine.md)).
-  `upstroke capacity --windows` makes none of its own: it starts each Claude Code pool's own CLI,
-  which asks its provider.
+  ([design/13](design/13_design_capacity_engine.md)). `upstroke capacity --windows` makes none of
+  its own: it starts Claude Code's own CLI for the subscription pools it asks, which asks its
+  provider.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**

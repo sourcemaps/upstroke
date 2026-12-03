@@ -89,18 +89,18 @@ from every run on the machine (§13), or from this repository's alone with `--sc
 `[capacity] scope = "repo"`, the flag outranking the setting, and whatever provider reports the
 capacity tracker stored. It prints one `scope:` line saying which, from how many runs and
 repositories. It also probes each agent's CLI for its sign-in, which is why probing lives here
-and not in `validate`. `--refresh` and `--windows` are the capacity tracker (§13) and the only
-flags of any command that cause a network request: with `--refresh`, before the report, it asks
-the usage endpoint of each pool that
-names a `usage_provider` (§17), through `curl`, and prints one line per such pool — `stored`
-with what was reported, `skipped` with what was missing (no `usage_token_env`, a variable that
-is not set, no account), or `failed` with the provider's status or `curl`'s own error — and then
-the report, which now reads what was stored. A refresh that stores nothing is not an error: the
-command exits `0` once the report is printed, and each pool's line is where its outcome is.
-Without `--refresh` the command asks no provider, and without `--windows` it asks no CLI for its
-windows; no other command does either. To keep the
-reports current, schedule `upstroke capacity --refresh` with the machine's own scheduler; there
-is no daemon.
+and not in `validate`. `--refresh` and `--windows` are the capacity tracker (§13). `--refresh`
+is the only flag of any command with which upstroke makes a network request of its own; a
+request made under `--windows` is made by a Claude Code it starts, as an agent's requests in a
+run are the agent's (§4). With `--refresh`, before the report, it asks the usage endpoint of
+each pool that names a `usage_provider` (§17), through `curl`, and prints one line per such pool
+— `stored` with what was reported, `skipped` with what was missing (no `usage_token_env`, a
+variable that is not set, no account), or `failed` with the provider's status or `curl`'s own
+error — and then the report, which now reads what was stored. A refresh that stores nothing is
+not an error: the command exits `0` once the report is printed, and each pool's line is where
+its outcome is. Without `--refresh` the command asks no provider, and without `--windows` it
+asks no CLI for its windows; no other command does either. To keep the reports current, schedule
+`upstroke capacity --refresh` with the machine's own scheduler; there is no daemon.
 
 With `--windows`, the command prints no report. It asks each Claude Code subscription pool's own
 CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
