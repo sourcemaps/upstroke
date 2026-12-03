@@ -11,8 +11,10 @@ history. Search each backticked heading fragment separately in the source.
 
 The window reader's document: one JSON document of every pool's reading of its usage windows. This
 module holds the document's types, its printed text and the reasons a pool is not read, and nothing
-that asks a CLI or prints. Pull request 2 adds the command, `upstroke capacity --windows`, and the
-reader that fills the document.
+that prints. It also holds the reader that fills the document, `read`, which starts Claude Code's
+CLI through a runner, and `host_runner`, which builds the command's runner. The command,
+`upstroke capacity --windows`, calls the reader through `read_windows` in `src/tracker.rs` and
+prints the document.
 
 The private child module `claude`, declared here, is the judge of Claude Code's usage answer. The
 file forbids Clippy's three governed lints, `disallowed_methods`, `disallowed_types` and
@@ -94,14 +96,16 @@ Why a pool was not read. `Reason::ALL` lists the eighteen in the order declared,
 gives each its printed code; no two codes are alike. The code prints as the pool's `reason`, which
 is null for a read pool.
 
-The reader of pull request 2 will give the first thirteen:
+The reader, `read`, gives the first thirteen:
 
 - `not-a-subscription-pool`: the pool is not a subscription-window pool, so it has no windows.
-- `no-window-reader-for-agent`: the pool's agent has no window reader; pull request 2 reads Claude
-  Code pools only.
-- `override-variable-set`: a variable named `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` is
-  present in upstroke's environment, whatever its value, so no pool is asked.
-- `profile-not-absolute`: the pool's `profile` is not an absolute path.
+- `no-window-reader-for-agent`: the pool's agent has no window reader; the reader reads Claude Code
+  pools only.
+- `override-variable-set`: a variable named `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` or
+  `CLAUDE_SECURESTORAGE_CONFIG_DIR` is present in upstroke's environment, whatever its value, so no
+  pool is asked.
+- `profile-not-absolute`: the pool's `profile` is not an absolute path, or a pool with no profile
+  inherits a `CLAUDE_CONFIG_DIR` that is not empty and not absolute.
 - `profile-missing`: the pool's `profile` is not found.
 - `profile-not-a-directory`: the pool's `profile` is not a directory.
 - `profile-unreadable`: inspecting the pool's `profile` failed for another reason.
@@ -177,3 +181,124 @@ Every character whose code point is U+007F or above becomes, for each of its UTF
 as it is. DEL (U+007F), which serde_json writes unescaped, is escaped here. serde_json writes the
 document's structure in ASCII, so in its text such characters occur only inside strings, where an
 escape means the same character: the escaped text reads back as the same JSON.
+
+## `pub(crate) fn read<R: Runner>(`
+
+The reader. For each account the Claude Code subscription pools use, it starts Claude Code's CLI
+once, as an agent probe through one runner, writes it one line, its own usage request, and gives the
+answer to the judge. Its arguments are the pools; one snapshot of the environment, as name and value
+pairs; `case`, how names are matched (the command passes `KeyCase::current()`: exactly, or on
+Windows with ASCII case ignored, as the host runner matches them); `start`, which builds the runner;
+and `now`, the clock. It does this, in this order:
+
+1. `asked_at` is `now()`, called first.
+2. Three facts come from the snapshot alone. A whole name is matched by `case.same_key`, and a
+   prefix on the name's first bytes (`OsStr::as_encoded_bytes`), compared exactly, or with ASCII
+   case ignored under `KeyCase::Insensitive`. The override: a name `CLAUDE_CODE_OAUTH_TOKEN`,
+   `ANTHROPIC_API_KEY` or `CLAUDE_SECURESTORAGE_CONFIG_DIR` is present, whatever its value. The
+   inherited directory: the value of the first entry named `CLAUDE_CONFIG_DIR`, as a `PathBuf`, if
+   there is one. The stripped environment: the snapshot less every entry whose name begins `CLAUDE`
+   or `ANTHROPIC`, in its order. No other environment is read.
+3. Each pool, in order, gives one `PoolReading`: `pool` and `agent` as the pool names them, and an
+   account and a state by the first check that holds. A pool whose kind is not
+   `PoolKind::SubscriptionWindow` has no account and is not asked, `not-a-subscription-pool`; else
+   one whose agent is not `claude-code` (`crate::agent::claude::ADAPTER_ID`) has no account and is
+   not asked, `no-window-reader-for-agent`. Every other pool's account is `Account::Profile` when it
+   names a `profile` and `Account::Default` when not, and the override makes it not asked,
+   `override-variable-set`, profile or not. Then a profile is checked: `PathBuf::from` it is not
+   absolute, `profile-not-absolute`; `std::fs::metadata` of it fails with `ErrorKind::NotFound`,
+   `profile-missing`, or fails otherwise, `profile-unreadable`; it is not a directory,
+   `profile-not-a-directory`. `metadata` follows a link, so a link to a directory passes. A pool
+   with no profile whose inherited directory is not empty and not absolute is not asked,
+   `profile-not-absolute`; an empty one passes.
+4. A pool that passes is on an account, whose key is its directory: its profile's `PathBuf`; for a
+   pool with no profile, the inherited directory; or none when there is neither, which is one
+   account too. Keys are compared by their text as the CLI is given it (`OsStr` equality), and
+   nothing is resolved: no path is canonicalised, no link followed and no `..` taken out. The first
+   16 distinct keys, in the order their first pool comes, are asked, each once; a pool on a
+   seventeenth or later is not asked, `too-many-accounts`.
+5. When some key is to be asked, `start` is called once, with the stripped environment, and what it
+   returns is the runner for every key; when none is, `start` is never called and no runner is
+   built. The command's `start` is `host_runner`:
+   `HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))`, a
+   host runner whose children's environment it composes from the stripped snapshot, not from
+   upstroke's own.
+6. Each key is asked in turn. For the key at position `i`, from 0, the command is
+   `crate::agent::bin::Invocation::named(crate::agent::claude::CLI)`, the program `claude`, with
+   `claude::ARGUMENTS` as its arguments and `claude::REQUEST` written to its standard input. The
+   request is `crate::agent::probe_request` of the agent `claude-code`, that command, the ordinal
+   `i`, which gives each key's request its own invocation identity, and a timeout of 20 seconds;
+   when the key is a directory, `with_credential_profile` adds it, and the host runner gives it to
+   the CLI as `CLAUDE_CONFIG_DIR`. If the command, the ordinal (`u32::try_from(i)`) or the request
+   cannot be made, the key is `cli-not-started` and the next key goes on. Else `run_blocking` runs
+   the request, and `now()`, called as soon as it returns, is the key's `received`.
+7. The key's state is the first of these that holds, and every pool on the key gets it. A runner's
+   error whose fate is `ProcessFate::Unresolved` is the one failure, below; one whose fate is
+   `NeverStarted` is `cli-not-started`, and `Gone` is `cli-output-lost`. Output that `timed_out` is
+   `cli-timed-out`; output that is `output_limited`, or whose standard output is longer than
+   `MAX_BODY_BYTES` (one MiB) in bytes, is `cli-output-too-large`; an exit `code` other than
+   `Some(0)`, no code included, is `cli-failed`. Otherwise the judge decides,
+   `claude::judge(&output.stdout, received)`: `PoolState::Read` with a `Reading` of `received` and
+   the `Judged`'s `as_of`, `windows` and `model_windows`, or `PoolState::Unavailable` with the
+   judge's reason. One key's state never stops the next key's read, but for the one failure.
+8. `read` returns `Ok` with the document: `asked_at` and every pool's reading, in the pools' order.
+
+Nothing the CLI wrote to standard error, no error's text and nothing of its standard output but what
+the judge keeps reaches the document.
+
+The one failure ends the whole read. A runner's error whose fate is `Unresolved` says the runner
+could not establish that the start's process group has ended. The host runner does not follow a
+helper that leaves the group (`docs/internals/agent/proc.md`). `read` then returns at once, with no
+document, and no later key is asked: `UpstrokeError::Refused` with this message, `<name>` being the
+name of the key's first pool as the document prints it, its JSON string escaped above ASCII by
+`escape_above_ascii`:
+
+```
+the window reader started Claude Code for pool <name> and could not establish that every process of that start has ended; one may still be running. No document was printed
+```
+
+`read_windows`, in `src/tracker.rs`, is the reader's entry. It loads the configuration as the
+capacity report does (`crate::config::load_for_report`) and escapes each of the loader's warnings
+above ASCII by `escape_above_ascii`, as the document is escaped. When the configuration cannot be
+loaded, it returns the loader's error with the warnings the loader gave back
+(`UpstrokeError::with_warnings`), and reads no environment and builds no runner. When the
+configuration is refused, only the refusal is printed: the loader gives back no warning with a
+refusal, so an earlier pool's warning is not shown until the refusal is fixed. Else it takes one
+snapshot of the environment, calling `environment` once, and calls `read` with the configuration's
+pools, the snapshot, `KeyCase::current()`, `build` and the clock: `now`, or
+`crate::util::unix_seconds_now` when that is `None`. It hands back
+`WindowsRead { document, warnings }`, and the error `read` returns carries the same warnings.
+`upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
+`tracker::windows::host_runner` and `None`, and gives what it gets to `print_windows`.
+
+The reader's limits:
+
+- Claude Code only: a pool of another agent is listed, `no-window-reader-for-agent`, and not asked.
+- Only those three names stop a read. Claude Code lists further variables as credentials or as
+  choosing one, and others choose a provider (design 13 names them); none of them stops a read, and
+  under one a reading can be of another login than a worker's (`PR475-OVERRIDE-CHECK-NAMES-THREE`).
+- The reader cannot tell whether its request reached the provider, only how old the answer says it
+  is: its figures carry no time of their own.
+- The answer is unique over the output the runner captured: the runner does not say whether the
+  stream ended, and a process that outlives the CLI is cut off after the runner's grace.
+- One line that is not a JSON object, a repeated name, or a number no float holds voids the read.
+- `100.00000000000000001` reads as 100.
+- `limits` is not read.
+- The 20 seconds is the runner's deadline, counted from just before the process is created (on
+  Windows the time to place it in its job comes out of it). It is not a bound on the call: a CLI
+  that ends just after the deadline, before the runner's next check, reads as ended and is judged,
+  and preparing the pipes before the start and collecting the streams after it add time.
+- The profile checks are checks, not guards: what a directory changed after them reads as is
+  whatever the CLI then does.
+- Accounts are told apart by the directory's text, so two spellings of one directory are asked
+  twice. On macOS Claude Code names its keychain entry from that text (2.1.334, 2.1.335; not run
+  here), so two spellings can hold two logins. Pre-flight compares paths
+  (`src/engine/topology/preflight.rs:71-72`).
+- At most 16 accounts are asked.
+- An account whose answer carries no `as_of` cannot be read: it is `cli-answer-undated`.
+- The CLI, as on any start, rewrites its own settings file in the profile and keeps a backup,
+  refreshes a model list, and writes a telemetry file when it cannot reach its provider; no
+  credentials file was seen to change (2.1.334, 2026-12-02), and whether such a start renews a login
+  was not observed (`design/13_design_capacity_engine.md`).
+- The three facts and the CLI's environment come from one snapshot. `HostRunner::new()` also reads
+  the process environment itself, and that copy is replaced (`host.rs:172`).

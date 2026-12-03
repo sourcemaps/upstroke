@@ -69,10 +69,15 @@ enum Command {
         #[arg(long)]
         pools: Option<PathBuf>,
         #[arg(
-            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do"
+            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do"
         )]
         #[arg(long)]
         refresh: bool,
+        #[arg(
+            help = "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each"
+        )]
+        #[arg(long, conflicts_with_all = ["refresh", "scope"])]
+        windows: bool,
         #[arg(
             help = "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone"
         )]
@@ -284,6 +289,26 @@ fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
     out.flush().context("printing the offer")
 }
 
+fn print_windows(
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    read: &tracker::WindowsRead,
+) -> anyhow::Result<()> {
+    for warning in &read.warnings {
+        let mut line = one_line(format!("warning: {warning}"));
+        line.push('\n');
+        err.write_all(line.as_bytes())
+            .context("printing the window reader's warnings")?;
+    }
+    let text = read
+        .document
+        .render_json()
+        .context("rendering the window document")?;
+    out.write_all(text.as_bytes())
+        .context("printing the window document")?;
+    out.flush().context("printing the window document")
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -332,9 +357,24 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             pools,
             refresh,
+            windows,
             scope,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
+            if windows {
+                let read = tracker::read_windows(
+                    &tracker::WindowsOptions {
+                        config_path: config,
+                        pools_path: pools,
+                        repo_root,
+                    },
+                    || std::env::vars_os().collect(),
+                    tracker::windows::host_runner,
+                    None,
+                )?;
+                print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             if refresh {
                 let runner = upstroke::runner::host::HostRunner::new();
                 let refreshed = tracker::refresh(
@@ -618,7 +658,8 @@ mod tests {
                 &[
                     "Repo config path (default: ./upstroke.toml, optional)",
                     "Pools file path (default: ~/.upstroke/pools.toml)",
-                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do",
+                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do",
+                    "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each",
                     "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
                 ],
             ),
@@ -802,6 +843,7 @@ mod tests {
                 plain,
                 Command::Capacity {
                     refresh: false,
+                    windows: false,
                     scope: None,
                     ..
                 }
@@ -814,6 +856,7 @@ mod tests {
             .command;
         let Command::Capacity {
             refresh: true,
+            windows: false,
             scope: Some(scope),
             ..
         } = asked
@@ -848,8 +891,8 @@ mod tests {
         ] {
             assert!(
                 Cli::try_parse_from(&argv).is_err(),
-                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and nothing else \
-                 (DESIGN.md §4.2, §13)"
+                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and \
+                 `capacity --windows` and nothing else (DESIGN.md §4.2, §13)"
             );
         }
     }
@@ -1556,6 +1599,290 @@ mod tests {
             let injected = source.replacen(line, replacement, 1);
             assert_ne!(injected, source, "nothing was injected");
             assert!(!prints_through_print_offer(&injected), "{what} went unseen");
+        }
+    }
+
+    #[test]
+    fn capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope() {
+        let asked = Cli::try_parse_from([
+            "upstroke",
+            "capacity",
+            "--windows",
+            "--config",
+            "repo.toml",
+            "--pools",
+            "pools.toml",
+        ])
+        .expect("parse")
+        .command;
+        let Command::Capacity {
+            config,
+            pools,
+            refresh: false,
+            windows: true,
+            scope: None,
+        } = asked
+        else {
+            panic!("`capacity --windows` did not parse as that");
+        };
+        assert_eq!(config, Some(PathBuf::from("repo.toml")));
+        assert_eq!(pools, Some(PathBuf::from("pools.toml")));
+
+        for argv in [
+            vec!["upstroke", "capacity", "--windows", "--refresh"],
+            vec!["upstroke", "capacity", "--windows", "--scope", "repo"],
+        ] {
+            let Err(refused) = Cli::try_parse_from(&argv) else {
+                panic!("{argv:?} parsed: --windows takes neither flag");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?} was refused, but not as a conflict"
+            );
+        }
+    }
+
+    #[test]
+    fn no_command_but_capacity_takes_windows() {
+        let others: Vec<&[&str]> = DISPATCH
+            .iter()
+            .filter(|(name, _, _)| *name != "capacity")
+            .map(|(_, argv, _)| *argv)
+            .collect();
+        assert_eq!(others.len(), 8, "every subcommand but capacity");
+        for argv in others {
+            assert!(
+                Cli::try_parse_from(argv).is_ok(),
+                "{argv:?} must parse without the flag"
+            );
+            let flagged: Vec<&str> = argv.iter().copied().chain(["--windows"]).collect();
+            let Err(refused) = Cli::try_parse_from(&flagged) else {
+                panic!("{flagged:?} parsed: only capacity takes --windows");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flagged:?} was refused, but not for the flag"
+            );
+        }
+    }
+
+    #[test]
+    fn print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails()
+     {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![
+                "unknown key profiel".to_owned(),
+                "line one\nline two".to_owned(),
+            ],
+        };
+        let warning_lines = "warning: unknown key profiel\nwarning: line one line two\n";
+        let document = read.document.render_json().expect("renders");
+
+        let mut out = OneByte(Vec::new());
+        let mut err = OneByte(Vec::new());
+        print_windows(&mut out, &mut err, &read).expect("one byte a call takes it all");
+        assert_eq!(err.0, warning_lines.as_bytes());
+        assert_eq!(out.0, document.as_bytes());
+
+        for on_flush in [false, true] {
+            let mut taken: Vec<u8> = Vec::new();
+            let error = print_windows(&mut Fails { on_flush }, &mut taken, &read)
+                .expect_err("a document that cannot be printed is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the window document: the reader went away",
+                "on_flush {on_flush}"
+            );
+            assert_eq!(taken, warning_lines.as_bytes(), "on_flush {on_flush}");
+        }
+
+        let mut printed: Vec<u8> = Vec::new();
+        let error = print_windows(&mut printed, &mut Fails { on_flush: false }, &read)
+            .expect_err("a warning that cannot be printed is an error");
+        assert_eq!(
+            error_text(&error),
+            "error: printing the window reader's warnings: the reader went away"
+        );
+        assert!(printed.is_empty(), "the document went out first");
+    }
+
+    fn capacity_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let head = "Command::Capacity {\n";
+        for (start, _) in code.match_indices(head) {
+            let rest = code.get(start + head.len()..)?;
+            if rest.lines().next().map(str::trim) == Some("config,") {
+                let end = start + code.get(start..)?.find("Command::Validate {")?;
+                return code.get(start..end).map(str::to_owned);
+            }
+        }
+        None
+    }
+
+    fn windows_block(arm: &str) -> Option<&str> {
+        let after = arm.get(arm.find("if windows {")?..)?;
+        after.get(..after.find("return Ok(ExitCode::SUCCESS);")?)
+    }
+
+    fn windows_block_close(arm: &str) -> Option<usize> {
+        let flag = "if windows {";
+        let open = arm.find(flag)? + flag.len() - 1;
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (at, byte) in arm.bytes().enumerate().skip(open) {
+            if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+        }
+        close
+    }
+
+    fn reads_windows_only_under_the_flag(source: &str) -> bool {
+        let read = "tracker::read_windows(";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let flag = "if windows {";
+        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
+        let refresh = "tracker::refresh(";
+        capacity_arm(source).is_some_and(|arm| {
+            let block = windows_block(&arm).unwrap_or_default();
+            let through_the_flag = arm
+                .find(flag)
+                .and_then(|at| arm.get(..at + flag.len()))
+                .unwrap_or_default();
+            let after_the_block = windows_block_close(&arm)
+                .and_then(|close| arm.get(close + 1..))
+                .unwrap_or_default()
+                .trim_start();
+            let refresh_flag = arm.len() - after_the_block.len();
+            arm.matches(flag).count() == 1
+                && arm.matches(read).count() == 1
+                && arm.matches(print).count() == 1
+                && block.contains(read)
+                && block.contains(print)
+                && !arm.contains("let windows")
+                && !arm.contains("let _ = print_windows(")
+                && through_the_flag.lines().map(str::trim).eq(head.lines())
+                && after_the_block.starts_with("if refresh {")
+                && arm.matches(refresh).count() == 1
+                && arm.find(refresh).is_some_and(|at| at > refresh_flag)
+        })
+    }
+
+    #[test]
+    fn the_capacity_arm_reads_windows_only_under_the_windows_flag() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            reads_windows_only_under_the_flag(&source),
+            "the capacity arm reads the windows other than under its flag alone"
+        );
+
+        let block = "            if windows {\n";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let arm_start = "            windows,\n            scope,\n        } => {\n";
+        let lifted = source.replacen(
+            "            if windows {\n                let read = tracker::read_windows(",
+            "            let read = tracker::read_windows(",
+            1,
+        );
+        assert_ne!(lifted, source, "the read was not lifted out of the block");
+        let moved = lifted.replacen(
+            "                )?;\n                print_windows(",
+            "                )?;\n            if windows {\n                print_windows(",
+            1,
+        );
+        assert_ne!(moved, lifted, "the block was not reopened after the read");
+        let doubled = source.replacen(block, &format!("{block}            }}\n{block}"), 1);
+        let rebinding = format!("{arm_start}            let windows = true;\n");
+        let rebound = source.replacen(arm_start, &rebinding, 1);
+        let ignored = source.replacen(print, &format!("let _ = {print}"), 1);
+        let swap = "            let (refresh, windows) = (windows, refresh);\n";
+        let swapped = source.replacen(block, &format!("{swap}{block}"), 1);
+        assert_ne!(swapped, source, "the swap was not planted");
+        let crossed = source.replacen(
+            "            refresh,\n            windows,\n",
+            "            refresh: windows,\n            windows: refresh,\n",
+            1,
+        );
+        assert_ne!(crossed, source, "the crossed bindings were not planted");
+        let refresh_block = "            if refresh {\n";
+        let forced = source.replacen(
+            refresh_block,
+            &format!("            let refresh = true;\n{refresh_block}"),
+            1,
+        );
+        assert_ne!(forced, source, "the forced refresh was not planted");
+        for (injected, what) in [
+            (moved, "the read made before the flag is tested"),
+            (doubled, "a second if windows block"),
+            (rebound, "the flag rebound at the arm's start"),
+            (ignored, "the printing's result ignored"),
+            (swapped, "the flags swapped after the repo_root line"),
+            (crossed, "the pattern binding each flag to the other"),
+            (forced, "refresh set between the windows block and its test"),
+        ] {
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !reads_windows_only_under_the_flag(&injected),
+                "{what} went unseen"
+            );
         }
     }
 }

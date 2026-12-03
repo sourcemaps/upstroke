@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- `upstroke capacity --windows` is new: it asks each Claude Code subscription pool's own CLI for its
+  five-hour, weekly and per-model windows and prints them as one JSON document. It calls no model,
+  stores nothing and reads no credential store; nothing routes on it.
 - `upstroke status`, and the report `run` and `resume` print when they end, now list the
   `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
   it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
@@ -39,7 +42,8 @@
   Only an attempt that passed, in a run of any schema, clears another run's rate limit on its pool,
   and only when its worker finished after that limit was met.
 - `upstroke capacity --refresh` is new: the capacity tracker, asking each pool's `usage_provider`
-  for this month's draw (`usage_token_env`, `usage_account`); no other command reaches a network.
+  for this month's draw (`usage_token_env`, `usage_account`); no other command makes a network
+  request of its own.
 - Settings now have a machine level: `~/.upstroke/upstroke.toml`, beside the pools file, is read
   beneath every repository's own; with no such file, a repository is read exactly as before.
 - `upstroke capacity` and `validate` now show the usage-limit signals and spend of a schema-4 run

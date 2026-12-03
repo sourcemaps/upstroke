@@ -6,8 +6,18 @@
     clippy::disallowed_macros
 )]
 
+use std::ffi::{OsStr, OsString};
+use std::io::ErrorKind;
+use std::path::PathBuf;
+use std::time::Duration;
+
 use serde::Serialize;
 
+use crate::agent::ProcessOutput;
+use crate::capacity::{Pool, PoolKind};
+use crate::error::{ProcessFate, UpstrokeError};
+use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
+use crate::runner::{Runner, RunnerRequest};
 use crate::util::rfc3339_utc;
 
 mod claude;
@@ -271,7 +281,7 @@ impl<'a> From<&'a PoolReading> for PrintedPool<'a> {
     }
 }
 
-fn escape_above_ascii(text: &str) -> String {
+pub(super) fn escape_above_ascii(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
         if u32::from(character) < 0x7f {
@@ -284,6 +294,213 @@ fn escape_above_ascii(text: &str) -> String {
         }
     }
     escaped
+}
+
+pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
+    HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
+}
+
+pub(crate) fn read<R: Runner>(
+    pools: &[Pool],
+    environment: Vec<(OsString, OsString)>,
+    case: KeyCase,
+    start: impl FnOnce(Vec<(OsString, OsString)>) -> R,
+    now: &dyn Fn() -> u64,
+) -> Result<Document, UpstrokeError> {
+    let asked_at = now();
+    let overridden = environment.iter().any(|(name, _)| {
+        [
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        ]
+        .into_iter()
+        .any(|key| case.same_key(name, OsStr::new(key)))
+    });
+    let inherited = environment
+        .iter()
+        .find(|(name, _)| case.same_key(name, OsStr::new("CLAUDE_CONFIG_DIR")))
+        .map(|(_, value)| PathBuf::from(value));
+    let stripped: Vec<(OsString, OsString)> = environment
+        .into_iter()
+        .filter(|(name, _)| !claude_or_anthropic(case, name))
+        .collect();
+    let mut keys = Vec::new();
+    let mut slots = Vec::new();
+    let mut readings = Vec::new();
+    for pool in pools {
+        let (account, key) = placed(pool, overridden, inherited.as_ref());
+        let slot = key.and_then(|key| slot_of(&mut keys, key, &pool.name));
+        readings.push(PoolReading {
+            pool: pool.name.clone(),
+            agent: pool.agent.clone(),
+            account,
+            state: match slot {
+                Ok(_) => PoolState::Unavailable(Reason::CliNotStarted),
+                Err(reason) => PoolState::NotAsked(reason),
+            },
+        });
+        slots.push(slot.ok());
+    }
+    if !keys.is_empty() {
+        let runner = start(stripped);
+        for (position, (directory, name)) in keys.iter().enumerate() {
+            let state = ask(&runner, position, directory.as_ref(), name, now)?;
+            for (reading, slot) in readings.iter_mut().zip(&slots) {
+                if *slot == Some(position) {
+                    reading.state = state.clone();
+                }
+            }
+        }
+    }
+    Ok(Document {
+        asked_at,
+        pools: readings,
+    })
+}
+
+fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    ["CLAUDE", "ANTHROPIC"].into_iter().any(|prefix| {
+        let Some(head) = bytes.get(..prefix.len()) else {
+            return false;
+        };
+        match case {
+            KeyCase::Sensitive => head == prefix.as_bytes(),
+            KeyCase::Insensitive => head.eq_ignore_ascii_case(prefix.as_bytes()),
+        }
+    })
+}
+
+fn placed(
+    pool: &Pool,
+    overridden: bool,
+    inherited: Option<&PathBuf>,
+) -> (Option<Account>, Result<Option<PathBuf>, Reason>) {
+    if pool.kind != PoolKind::SubscriptionWindow {
+        return (None, Err(Reason::NotASubscriptionPool));
+    }
+    if pool.agent != crate::agent::claude::ADAPTER_ID {
+        return (None, Err(Reason::NoWindowReaderForAgent));
+    }
+    let relative = inherited
+        .is_some_and(|directory| !directory.as_os_str().is_empty() && !directory.is_absolute());
+    match pool.profile.as_deref() {
+        Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
+        None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
+        None if relative => (Some(Account::Default), Err(Reason::ProfileNotAbsolute)),
+        None => (Some(Account::Default), Ok(inherited.cloned())),
+    }
+}
+
+fn profile_key(profile: &str, overridden: bool) -> Result<Option<PathBuf>, Reason> {
+    if overridden {
+        return Err(Reason::OverrideVariableSet);
+    }
+    let directory = PathBuf::from(profile);
+    if !directory.is_absolute() {
+        return Err(Reason::ProfileNotAbsolute);
+    }
+    match std::fs::metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(directory)),
+        Ok(_) => Err(Reason::ProfileNotADirectory),
+        Err(error) if error.kind() == ErrorKind::NotFound => Err(Reason::ProfileMissing),
+        Err(_) => Err(Reason::ProfileUnreadable),
+    }
+}
+
+fn slot_of<'a>(
+    keys: &mut Vec<(Option<PathBuf>, &'a str)>,
+    key: Option<PathBuf>,
+    name: &'a str,
+) -> Result<usize, Reason> {
+    let text = key.as_deref().map(std::path::Path::as_os_str);
+    let found = keys
+        .iter()
+        .position(|(known, _)| known.as_deref().map(std::path::Path::as_os_str) == text);
+    if let Some(position) = found {
+        return Ok(position);
+    }
+    if keys.len() >= 16 {
+        return Err(Reason::TooManyAccounts);
+    }
+    let position = keys.len();
+    keys.push((key, name));
+    Ok(position)
+}
+
+fn ask<R: Runner>(
+    runner: &R,
+    position: usize,
+    directory: Option<&PathBuf>,
+    name: &str,
+    now: &dyn Fn() -> u64,
+) -> Result<PoolState, UpstrokeError> {
+    let Some(request) = request_for(position, directory) else {
+        return Ok(PoolState::Unavailable(Reason::CliNotStarted));
+    };
+    let answer = runner.run_blocking(&request);
+    let received = now();
+    match answer {
+        Ok(output) => Ok(state_of(&output, received)),
+        Err(error) => match error.fate {
+            ProcessFate::Unresolved => Err(unresolved(name)),
+            ProcessFate::NeverStarted => Ok(PoolState::Unavailable(Reason::CliNotStarted)),
+            ProcessFate::Gone => Ok(PoolState::Unavailable(Reason::CliOutputLost)),
+        },
+    }
+}
+
+fn request_for(position: usize, directory: Option<&PathBuf>) -> Option<RunnerRequest> {
+    let arguments: Vec<String> = claude::ARGUMENTS.into_iter().map(String::from).collect();
+    let command = crate::agent::bin::Invocation::named(crate::agent::claude::CLI)
+        .spec(&arguments)
+        .ok()?
+        .stdin(claude::REQUEST);
+    let ordinal = u32::try_from(position).ok()?;
+    let request = crate::agent::probe_request(
+        crate::agent::claude::ADAPTER_ID,
+        command,
+        ordinal,
+        Duration::from_secs(20),
+    )
+    .ok()?;
+    match directory {
+        Some(directory) => Some(request.with_credential_profile(directory.clone())),
+        None => Some(request),
+    }
+}
+
+fn state_of(output: &ProcessOutput, received: u64) -> PoolState {
+    if output.timed_out {
+        return PoolState::Unavailable(Reason::CliTimedOut);
+    }
+    if output.output_limited || output.stdout.len() > super::transport::MAX_BODY_BYTES {
+        return PoolState::Unavailable(Reason::CliOutputTooLarge);
+    }
+    if output.code != Some(0) {
+        return PoolState::Unavailable(Reason::CliFailed);
+    }
+    match claude::judge(&output.stdout, received) {
+        Ok(judged) => PoolState::Read(Reading {
+            received_at: received,
+            as_of: judged.as_of,
+            windows: judged.windows,
+            model_windows: judged.model_windows,
+        }),
+        Err(reason) => PoolState::Unavailable(reason),
+    }
+}
+
+fn unresolved(name: &str) -> UpstrokeError {
+    let name = escape_above_ascii(&serde_json::Value::String(name.to_owned()).to_string());
+    UpstrokeError::Refused {
+        message: format!(
+            "the window reader started Claude Code for pool {name} and could not establish \
+             that every process of that start has ended; one may still be running. No \
+             document was printed"
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -619,5 +836,795 @@ mod tests {
         assert_eq!(windows[2]["used_percent"].as_f64(), Some(25.25));
         assert_eq!(windows[3]["used_percent"].as_u64(), None);
         assert_eq!(windows[3]["used_percent"].as_f64(), Some(70.0));
+    }
+
+    use std::collections::{BTreeSet, VecDeque};
+    use std::path::MAIN_SEPARATOR;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex, PoisonError};
+
+    use crate::agent::claude::ADAPTER_ID;
+    use crate::runner::{AgentId, RunFuture, RunnerCall, RunnerError};
+
+    const SENTINEL: &str = "HOST-ROLES-GET-EVERY-AMBIENT-CREDENTIAL";
+
+    const CHECKED: [(&str, &str); 7] = [
+        ("PATH", "/sentinel/bin"),
+        ("CODEX_HOME", "/sentinel/codex"),
+        ("OPENAI_API_KEY", SENTINEL),
+        ("CLAUDE_CONFIG_DIR", "/sentinel/claude"),
+        ("CLAUDE_TRACE", "1"),
+        ("CLAUDEX", "1"),
+        ("ANTHROPIC_BASE_URL", "https://sentinel.example"),
+    ];
+
+    struct Recorded {
+        requests: Arc<Mutex<Vec<RunnerRequest>>>,
+        outcomes: Mutex<VecDeque<Result<ProcessOutput, RunnerError>>>,
+        clock: Arc<AtomicU64>,
+        step: u64,
+    }
+
+    impl Runner for Recorded {
+        fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
+            Box::pin(async move {
+                self.requests
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(request.clone());
+                self.clock.fetch_add(self.step, Ordering::SeqCst);
+                self.outcomes
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .pop_front()
+                    .expect("an outcome is left for each request")
+            })
+        }
+    }
+
+    struct Asked {
+        result: Result<Document, UpstrokeError>,
+        started: Vec<Vec<(OsString, OsString)>>,
+        requests: Vec<RunnerRequest>,
+    }
+
+    fn claude_pool(name: &str, profile: Option<&str>) -> Pool {
+        Pool {
+            name: String::from(name),
+            kind: PoolKind::SubscriptionWindow,
+            agent: String::from(ADAPTER_ID),
+            window: Some(Duration::from_secs(5 * 3_600)),
+            weekly: true,
+            sources: Vec::new(),
+            safety_margin: crate::capacity::DEFAULT_SAFETY_MARGIN,
+            reserve: crate::capacity::DEFAULT_RESERVE,
+            monthly_allowance: crate::capacity::Allowance::Auto,
+            endpoint: None,
+            profile: profile.map(String::from),
+            usage: None,
+            usable: true,
+        }
+    }
+
+    fn output(code: Option<i32>, stdout: &str) -> ProcessOutput {
+        ProcessOutput {
+            code,
+            stdout: String::from(stdout),
+            stderr: String::new(),
+            duration: Duration::ZERO,
+            timed_out: false,
+            output_limited: false,
+        }
+    }
+
+    fn answer(as_of: u64) -> String {
+        let five_hour = json!({"utilization": 70, "resets_at": rfc3339_utc(as_of + 3_600)});
+        let week = json!({"utilization": 74, "resets_at": rfc3339_utc(as_of + 604_800)});
+        let line = json!({
+            "type": "control_response",
+            "response": {
+                "subtype": "success",
+                "request_id": claude::REQUEST_ID,
+                "response": {
+                    "rate_limits_available": true,
+                    "rate_limits": {
+                        "five_hour": five_hour,
+                        "seven_day": week,
+                        "seven_day_breakdown": {"as_of": rfc3339_utc(as_of)}
+                    }
+                }
+            }
+        });
+        format!("{line}\n")
+    }
+
+    fn directory(parts: &[&str]) -> String {
+        let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        for part in parts {
+            path.push(part);
+        }
+        let text = path.into_os_string().into_string();
+        text.expect("the manifest directory is Unicode")
+    }
+
+    fn environment(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|&(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect()
+    }
+
+    fn answered(count: usize) -> Vec<Result<ProcessOutput, RunnerError>> {
+        (0..count)
+            .map(|_| Ok(output(Some(0), &answer(ASKED_AT))))
+            .collect()
+    }
+
+    fn profiled(parts: &[&str]) -> Vec<Pool> {
+        let mut pools = Vec::new();
+        for (index, &part) in parts.iter().enumerate() {
+            let name = format!("pool-{index}");
+            let profile = directory(&[part]);
+            pools.push(claude_pool(&name, Some(profile.as_str())));
+        }
+        pools
+    }
+
+    fn under(parts: &[&str]) -> Vec<Option<PathBuf>> {
+        parts
+            .iter()
+            .map(|&part| Some(PathBuf::from(directory(&[part]))))
+            .collect()
+    }
+
+    fn ask_with(
+        pools: &[Pool],
+        variables: &[(&str, &str)],
+        case: KeyCase,
+        outcomes: Vec<Result<ProcessOutput, RunnerError>>,
+        step: u64,
+    ) -> Asked {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(AtomicU64::new(ASKED_AT));
+        let runner = Recorded {
+            requests: Arc::clone(&requests),
+            outcomes: Mutex::new(VecDeque::from(outcomes)),
+            clock: Arc::clone(&clock),
+            step,
+        };
+        let mut started = Vec::new();
+        let start = |given: Vec<(OsString, OsString)>| {
+            started.push(given);
+            runner
+        };
+        let now = || clock.load(Ordering::SeqCst);
+        let result = read(pools, environment(variables), case, start, &now);
+        let seen = requests
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        Asked {
+            result,
+            started,
+            requests: seen,
+        }
+    }
+
+    fn received_at(reading: &PoolReading) -> u64 {
+        let PoolState::Read(got) = &reading.state else {
+            panic!("pool {} is not read: {:?}", reading.pool, reading.state);
+        };
+        got.received_at
+    }
+
+    fn received(document: &Document) -> Vec<u64> {
+        document.pools.iter().map(received_at).collect()
+    }
+
+    fn states(document: &Document) -> Vec<PoolState> {
+        document
+            .pools
+            .iter()
+            .map(|reading| reading.state.clone())
+            .collect()
+    }
+
+    fn accounts(document: &Document) -> Vec<Option<Account>> {
+        document
+            .pools
+            .iter()
+            .map(|reading| reading.account)
+            .collect()
+    }
+
+    fn credential_profiles(requests: &[RunnerRequest]) -> Vec<Option<PathBuf>> {
+        requests
+            .iter()
+            .map(|request| request.credential_profile.clone())
+            .collect()
+    }
+
+    fn values_of(pairs: &[(OsString, OsString)], name: &str) -> Vec<OsString> {
+        pairs
+            .iter()
+            .filter(|(held, _)| held == name)
+            .map(|(_, value)| value.clone())
+            .collect()
+    }
+
+    #[test]
+    fn each_account_is_asked_once_and_pools_on_one_directory_share_the_reading() {
+        let src = directory(&["src"]);
+        let mut pools = profiled(&["src", "docs", "src"]);
+        pools.push(claude_pool("default", None));
+        let inherited = [("CLAUDE_CONFIG_DIR", src.as_str())];
+        let asked = ask_with(&pools, &inherited, KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("the four pools are read");
+        let expected = under(&["src", "docs"]);
+        assert_eq!(credential_profiles(&asked.requests), expected);
+        let expected = [ASKED_AT + 1, ASKED_AT + 2, ASKED_AT + 1, ASKED_AT + 1];
+        assert_eq!(received(&document), expected);
+        assert_eq!(document.pools[0].state, document.pools[2].state);
+        assert_eq!(document.pools[0].state, document.pools[3].state);
+        let expected = [
+            Some(Account::Profile),
+            Some(Account::Profile),
+            Some(Account::Profile),
+            Some(Account::Default),
+        ];
+        assert_eq!(accounts(&document), expected);
+        assert_eq!(document.asked_at, ASKED_AT);
+    }
+
+    #[test]
+    fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none()
+    {
+        let src = directory(&["src"]);
+        let docs = directory(&["docs"]);
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("default", None),
+        ];
+        let inherited = [("CLAUDE_CONFIG_DIR", docs.as_str())];
+        let asked = ask_with(&pools, &inherited, KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(received(&document), [ASKED_AT + 1, ASKED_AT + 2]);
+        let expected = under(&["src", "docs"]);
+        assert_eq!(credential_profiles(&asked.requests), expected);
+        let agent = Some(AgentId::new(ADAPTER_ID));
+        for request in &asked.requests {
+            assert_eq!(request.agent, agent);
+        }
+        let expected = [Some(Account::Profile), Some(Account::Default)];
+        assert_eq!(accounts(&document), expected);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(received(&document), [ASKED_AT + 1, ASKED_AT + 2]);
+        let expected = [Some(PathBuf::from(src.as_str())), None];
+        assert_eq!(credential_profiles(&asked.requests), expected);
+    }
+
+    #[test]
+    fn each_accounts_request_has_its_own_invocation_identity() {
+        let pools = profiled(&["src", "docs", "design"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(3), 1);
+        let document = asked.result.expect("the three pools are read");
+        let expected = [ASKED_AT + 1, ASKED_AT + 2, ASKED_AT + 3];
+        assert_eq!(received(&document), expected);
+        assert_eq!(asked.requests.len(), 3);
+        let identities: BTreeSet<_> = asked
+            .requests
+            .iter()
+            .map(|request| &request.invocation)
+            .collect();
+        assert_eq!(identities.len(), 3);
+    }
+
+    #[test]
+    fn each_accounts_request_carries_its_own_directory() {
+        let pools = profiled(&["src", "docs", "src", "design"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(3), 1);
+        let document = asked.result.expect("the four pools are read");
+        let expected = under(&["src", "docs", "design"]);
+        assert_eq!(credential_profiles(&asked.requests), expected);
+        let expected = [ASKED_AT + 1, ASKED_AT + 2, ASKED_AT + 1, ASKED_AT + 3];
+        assert_eq!(received(&document), expected);
+    }
+
+    #[test]
+    fn no_pool_is_asked_and_no_runner_is_built_while_an_override_variable_is_present() {
+        let src = directory(&["src"]);
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("default", None),
+        ];
+        let overridden = PoolState::NotAsked(Reason::OverrideVariableSet);
+        let expected = [
+            pool(
+                "profiled",
+                ADAPTER_ID,
+                Some(Account::Profile),
+                overridden.clone(),
+            ),
+            pool("default", ADAPTER_ID, Some(Account::Default), overridden),
+        ];
+        let cases = [
+            ("CLAUDE_CODE_OAUTH_TOKEN", "set", KeyCase::Sensitive),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "", KeyCase::Sensitive),
+            ("ANTHROPIC_API_KEY", "set", KeyCase::Sensitive),
+            ("ANTHROPIC_API_KEY", "", KeyCase::Sensitive),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "set", KeyCase::Sensitive),
+            ("CLAUDE_SECURESTORAGE_CONFIG_DIR", "", KeyCase::Sensitive),
+            ("claude_code_oauth_token", "", KeyCase::Insensitive),
+            ("anthropic_api_key", "", KeyCase::Insensitive),
+            ("claude_securestorage_config_dir", "", KeyCase::Insensitive),
+        ];
+        for (name, value, case) in cases {
+            let variables = [(name, value)];
+            let asked = ask_with(&pools, &variables, case, answered(2), 1);
+            let document = asked.result.expect("the read succeeds");
+            let label = format!("{name}={value:?} under {case:?}");
+            assert_eq!(document.pools, expected, "{label}");
+            assert!(asked.started.is_empty(), "{label}");
+            assert!(asked.requests.is_empty(), "{label}");
+        }
+    }
+
+    #[test]
+    fn the_runner_is_built_on_the_checked_snapshot_less_every_claude_and_anthropic_name() {
+        let src = directory(&["src"]);
+        let pools = [claude_pool("profiled", Some(src.as_str()))];
+        let asked = ask_with(&pools, &CHECKED, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(asked.started, [environment(&CHECKED[..3])]);
+    }
+
+    #[test]
+    fn what_the_host_runner_composes_for_the_cli_holds_no_claude_or_anthropic_name_but_its_directory()
+     {
+        let src = directory(&["src"]);
+        let pools = [claude_pool("profiled", Some(src.as_str()))];
+        let asked = ask_with(&pools, &CHECKED, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(asked.started.len(), 1);
+        assert_eq!(asked.requests.len(), 1);
+        let request = &asked.requests[0];
+        let runner = host_runner(asked.started[0].clone());
+        let role = &request.role;
+        let agent = request.agent.as_ref();
+        let profile = request.credential_profile.as_deref();
+        let composed = runner.environment().compose(role, agent, profile, &[]);
+        let composed = composed.expect("the host runner composes the environment");
+        let names: Vec<String> = composed
+            .iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("CLAUDE") || name.starts_with("ANTHROPIC"))
+            .collect();
+        assert_eq!(names, ["CLAUDE_CONFIG_DIR"]);
+        let config = values_of(&composed, "CLAUDE_CONFIG_DIR");
+        assert_eq!(config, [OsString::from(src.as_str())]);
+        let path = values_of(&composed, "PATH");
+        assert_eq!(path, [OsString::from("/sentinel/bin")]);
+        let key = values_of(&composed, "OPENAI_API_KEY");
+        assert_eq!(key, [OsString::from(SENTINEL)]);
+        assert!(values_of(&composed, "CODEX_HOME").is_empty());
+    }
+
+    #[test]
+    fn variable_names_are_matched_as_the_host_runner_matches_them() {
+        let docs = directory(&["docs"]);
+        let pools = [claude_pool("default", None)];
+        let token = ("claude_code_oauth_token", "set");
+        let lower = [
+            ("PATH", "/sentinel/bin"),
+            ("anthropic_base_url", "https://sentinel.example"),
+            ("claude_trace", "1"),
+            ("claude_config_dir", docs.as_str()),
+        ];
+        let overridden = [token, lower[0]];
+        let asked = ask_with(&pools, &overridden, KeyCase::Insensitive, Vec::new(), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [PoolState::NotAsked(Reason::OverrideVariableSet)];
+        assert_eq!(states(&document), expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+        let asked = ask_with(&pools, &lower, KeyCase::Insensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(asked.started, [environment(&lower[..1])]);
+        let expected = [Some(PathBuf::from(docs.as_str()))];
+        assert_eq!(credential_profiles(&asked.requests), expected);
+        let sensitive = [token, lower[0], lower[1], lower[2], lower[3]];
+        let asked = ask_with(&pools, &sensitive, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(asked.started, [environment(&sensitive)]);
+        assert_eq!(credential_profiles(&asked.requests), [None::<PathBuf>]);
+    }
+
+    #[test]
+    fn a_profile_that_is_relative_missing_not_a_directory_or_unreadable_is_not_asked() {
+        let profiles = [
+            String::from("src"),
+            directory(&["no-such-profile"]),
+            directory(&["Cargo.toml"]),
+            directory(&["a\0b"]),
+        ];
+        let pools: Vec<Pool> = profiles
+            .iter()
+            .map(|profile| claude_pool("profiled", Some(profile.as_str())))
+            .collect();
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, Vec::new(), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            PoolState::NotAsked(Reason::ProfileNotAbsolute),
+            PoolState::NotAsked(Reason::ProfileMissing),
+            PoolState::NotAsked(Reason::ProfileNotADirectory),
+            PoolState::NotAsked(Reason::ProfileUnreadable),
+        ];
+        assert_eq!(states(&document), expected);
+        assert_eq!(accounts(&document), [Some(Account::Profile); 4]);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn a_pool_that_is_not_a_claude_code_subscription_is_listed_and_not_asked() {
+        let src = directory(&["src"]);
+        let credits = Pool {
+            kind: PoolKind::Credits,
+            ..claude_pool("credits", Some(src.as_str()))
+        };
+        let codex = Pool {
+            agent: String::from("codex"),
+            ..claude_pool("codex-window", Some(src.as_str()))
+        };
+        let pools = [credits, codex];
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, Vec::new(), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            pool(
+                "credits",
+                ADAPTER_ID,
+                None,
+                PoolState::NotAsked(Reason::NotASubscriptionPool),
+            ),
+            pool(
+                "codex-window",
+                "codex",
+                None,
+                PoolState::NotAsked(Reason::NoWindowReaderForAgent),
+            ),
+        ];
+        assert_eq!(document.pools, expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn the_seventeenth_account_is_not_asked() {
+        let mut parts = vec!["src"];
+        let mut pools = Vec::new();
+        for index in 0..17 {
+            let name = format!("pool-{index}");
+            let profile = directory(&parts);
+            pools.push(claude_pool(&name, Some(profile.as_str())));
+            parts.extend(["..", "src"]);
+        }
+        let first = directory(&["src"]);
+        pools.push(claude_pool("again", Some(first.as_str())));
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(16), 1);
+        let document = asked.result.expect("the read succeeds");
+        assert_eq!(asked.requests.len(), 16);
+        let expected: Vec<u64> = (1..=16).map(|step| ASKED_AT + step).collect();
+        let sixteen: Vec<u64> = document.pools[..16].iter().map(received_at).collect();
+        assert_eq!(sixteen, expected);
+        let seventeenth = &document.pools[16];
+        assert_eq!(seventeenth.account, Some(Account::Profile));
+        let too_many = PoolState::NotAsked(Reason::TooManyAccounts);
+        assert_eq!(seventeenth.state, too_many);
+        assert_eq!(document.pools[17].state, document.pools[0].state);
+    }
+
+    #[test]
+    fn profiles_are_one_account_only_when_their_text_is_equal() {
+        let ask_two = |first: &str, second: &str| {
+            let pools = [
+                claude_pool("first", Some(first)),
+                claude_pool("second", Some(second)),
+            ];
+            let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
+            let document = asked.result.expect("the pools are read");
+            let texts: Vec<OsString> = credential_profiles(&asked.requests)
+                .into_iter()
+                .map(|profile| profile.expect("each request names a directory"))
+                .map(PathBuf::into_os_string)
+                .collect();
+            (texts, received(&document))
+        };
+        let src = directory(&["src"]);
+        let (texts, times) = ask_two(&src, &src);
+        assert_eq!(texts, [src.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1; 2]);
+        let separated = format!("{src}{MAIN_SEPARATOR}");
+        let (texts, times) = ask_two(&src, &separated);
+        assert_eq!(texts, [src.as_str(), separated.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1, ASKED_AT + 2]);
+        let around = directory(&["docs", "..", "src"]);
+        let (texts, times) = ask_two(&around, &src);
+        assert_eq!(texts, [around.as_str(), src.as_str()]);
+        assert_eq!(times, [ASKED_AT + 1, ASKED_AT + 2]);
+    }
+
+    #[test]
+    fn a_pool_with_no_profile_is_not_asked_under_an_inherited_directory_that_is_not_absolute() {
+        let pools = [claude_pool("default", None)];
+        let relative = [("CLAUDE_CONFIG_DIR", "src")];
+        let asked = ask_with(&pools, &relative, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let not_absolute = PoolState::NotAsked(Reason::ProfileNotAbsolute);
+        let expected = pool("default", ADAPTER_ID, Some(Account::Default), not_absolute);
+        assert_eq!(document.pools, [expected]);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+        let docs = directory(&["docs"]);
+        let absolute = [("CLAUDE_CONFIG_DIR", docs.as_str())];
+        let asked = ask_with(&pools, &absolute, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(credential_profiles(&asked.requests), under(&["docs"]));
+        let empty = [("CLAUDE_CONFIG_DIR", "")];
+        let asked = ask_with(&pools, &empty, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        let expected = [Some(PathBuf::from(""))];
+        assert_eq!(credential_profiles(&asked.requests), expected);
+    }
+
+    #[test]
+    fn a_timeout_and_a_failed_exit_each_have_their_own_reason() {
+        let text = answer(ASKED_AT);
+        let timed_out = |code: Option<i32>| ProcessOutput {
+            timed_out: true,
+            ..output(code, &text)
+        };
+        let outcomes = vec![
+            Ok(timed_out(Some(0))),
+            Ok(timed_out(None)),
+            Ok(output(Some(1), &text)),
+            Ok(output(None, &text)),
+        ];
+        let pools = profiled(&["src", "docs", "design", "effects"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            PoolState::Unavailable(Reason::CliTimedOut),
+            PoolState::Unavailable(Reason::CliTimedOut),
+            PoolState::Unavailable(Reason::CliFailed),
+            PoolState::Unavailable(Reason::CliFailed),
+        ];
+        assert_eq!(states(&document), expected);
+        assert_eq!(asked.requests.len(), 4);
+    }
+
+    #[test]
+    fn output_the_runner_limited_is_too_large_whatever_its_size() {
+        let text = answer(ASKED_AT);
+        let limited = |code: Option<i32>| ProcessOutput {
+            output_limited: true,
+            ..output(code, &text)
+        };
+        let outcomes = vec![Ok(limited(Some(0))), Ok(limited(None))];
+        let pools = profiled(&["src", "docs"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        let too_large = PoolState::Unavailable(Reason::CliOutputTooLarge);
+        assert_eq!(states(&document), [too_large.clone(), too_large]);
+    }
+
+    #[test]
+    fn output_over_the_body_limit_is_too_large_though_the_runner_did_not_limit_it() {
+        let limit = crate::tracker::transport::MAX_BODY_BYTES;
+        let over = format!("\u{e9}{}", "a".repeat(limit - 1));
+        assert_eq!(over.len(), limit + 1);
+        assert_eq!(over.chars().count(), limit);
+        let exact = "a".repeat(limit);
+        assert_eq!(exact.len(), limit);
+        let outcomes = vec![Ok(output(Some(0), &over)), Ok(output(Some(0), &exact))];
+        let pools = profiled(&["src", "docs"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        let too_large = PoolState::Unavailable(Reason::CliOutputTooLarge);
+        assert_eq!(document.pools[0].state, too_large);
+        assert_ne!(document.pools[1].state, too_large);
+    }
+
+    #[test]
+    fn a_runner_error_is_read_by_its_fate() {
+        let target = crate::runner::ProbeTarget::Agent(AgentId::new(ADAPTER_ID));
+        let invocation = crate::runner::InvocationId::probe(target, 0);
+        let invocation = invocation.expect("a probe identity");
+        let failed = |fate: ProcessFate| -> Result<ProcessOutput, RunnerError> {
+            let source = UpstrokeError::Refused {
+                message: String::from("the runner could not run the CLI"),
+            };
+            Err(RunnerError::new(&invocation, fate, source))
+        };
+        let never_started = failed(ProcessFate::NeverStarted);
+        let gone = failed(ProcessFate::Gone);
+        let outcomes = vec![never_started, gone];
+        let pools = profiled(&["src", "docs"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            PoolState::Unavailable(Reason::CliNotStarted),
+            PoolState::Unavailable(Reason::CliOutputLost),
+        ];
+        assert_eq!(states(&document), expected);
+        assert_eq!(asked.requests.len(), 2);
+    }
+
+    #[test]
+    fn one_accounts_failure_does_not_stop_the_next_accounts_read() {
+        let target = crate::runner::ProbeTarget::Agent(AgentId::new(ADAPTER_ID));
+        let invocation = crate::runner::InvocationId::probe(target, 0);
+        let invocation = invocation.expect("a probe identity");
+        let source = UpstrokeError::Refused {
+            message: String::from("the CLI did not start"),
+        };
+        let never_started = RunnerError::new(&invocation, ProcessFate::NeverStarted, source);
+        let timed_out = ProcessOutput {
+            timed_out: true,
+            ..output(Some(0), &answer(ASKED_AT))
+        };
+        let fresh = output(Some(0), &answer(ASKED_AT));
+        let outcomes = vec![Err(never_started), Ok(timed_out), Ok(fresh)];
+        let pools = profiled(&["src", "docs", "design"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        assert_eq!(asked.requests.len(), 3);
+        let not_started = PoolState::Unavailable(Reason::CliNotStarted);
+        assert_eq!(document.pools[0].state, not_started);
+        let too_slow = PoolState::Unavailable(Reason::CliTimedOut);
+        assert_eq!(document.pools[1].state, too_slow);
+        assert_eq!(received_at(&document.pools[2]), ASKED_AT + 3);
+    }
+
+    #[test]
+    fn the_request_is_the_adapters_program_with_one_fixed_line_no_prompt_no_tool_and_no_settings() {
+        let pools = profiled(&["src"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the pool is read");
+        assert_eq!(received(&document), [ASKED_AT + 1]);
+        assert_eq!(asked.requests.len(), 1);
+        let request = &asked.requests[0];
+        let cli = crate::agent::bin::Invocation::named(crate::agent::claude::CLI);
+        let spec = cli.spec(&[]).expect("the program resolves");
+        let arguments = [
+            "-p",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--setting-sources",
+            "",
+        ];
+        assert_eq!(claude::ARGUMENTS, arguments);
+        let command = &request.command;
+        assert_eq!(command.program, spec.program);
+        assert_eq!(command.args, claude::ARGUMENTS);
+        assert!(command.env.is_empty());
+        assert_eq!(command.stdin, claude::REQUEST.as_bytes());
+        let whole_line = b"{\"type\":\"control_request\",\"request_id\":\"usage-only\",\
+                           \"request\":{\"subtype\":\"get_usage\",\"skip_behaviors\":true}}\n";
+        assert_eq!(command.stdin, whole_line);
+        assert!(command.settings_file.is_none());
+        assert_eq!(request.timeout, Duration::from_secs(20));
+        let line = claude::REQUEST.strip_suffix('\n');
+        let line = line.expect("the request ends with a line feed");
+        assert!(!line.contains('\n'), "{line}");
+        let value: serde_json::Value = serde_json::from_str(line).expect("the line is JSON");
+        assert!(value.is_object(), "{value}");
+        assert_eq!(value["request_id"], claude::REQUEST_ID);
+        assert_eq!(value["request"]["subtype"], "get_usage");
+    }
+
+    #[test]
+    fn nothing_the_cli_or_the_runner_wrote_reaches_the_document() {
+        let sentinels = [
+            "SENTINEL-ON-THE-CLIS-STANDARD-ERROR",
+            "SENTINEL-ON-THE-CLIS-STANDARD-OUTPUT",
+            "SENTINEL-IN-THE-RUNNERS-ERROR",
+        ];
+        let target = crate::runner::ProbeTarget::Agent(AgentId::new(ADAPTER_ID));
+        let invocation = crate::runner::InvocationId::probe(target, 0);
+        let invocation = invocation.expect("a probe identity");
+        let fresh = ProcessOutput {
+            stderr: String::from(sentinels[0]),
+            ..output(Some(0), &answer(ASKED_AT))
+        };
+        let failed = output(Some(1), sentinels[1]);
+        let source = UpstrokeError::Refused {
+            message: String::from(sentinels[2]),
+        };
+        let gone = RunnerError::new(&invocation, ProcessFate::Gone, source);
+        let outcomes = vec![Ok(fresh), Ok(failed), Err(gone)];
+        let pools = profiled(&["src", "docs", "design"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        assert_eq!(received_at(&document.pools[0]), ASKED_AT + 1);
+        let exited = PoolState::Unavailable(Reason::CliFailed);
+        assert_eq!(document.pools[1].state, exited);
+        let lost = PoolState::Unavailable(Reason::CliOutputLost);
+        assert_eq!(document.pools[2].state, lost);
+        let text = document.render_json().expect("the document prints");
+        for sentinel in sentinels {
+            assert!(!text.contains(sentinel), "{sentinel}: {text}");
+        }
+    }
+
+    #[test]
+    fn received_at_is_read_after_each_accounts_own_call() {
+        let pools = profiled(&["src", "docs"]);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 5);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(document.asked_at, ASKED_AT);
+        assert_eq!(received(&document), [ASKED_AT + 5, ASKED_AT + 10]);
+    }
+
+    #[test]
+    fn an_answer_600_seconds_ahead_is_refused_at_once_and_read_600_seconds_later_with_age_0() {
+        let cached = output(Some(0), &answer(ASKED_AT + 600));
+        let ahead = PoolState::Unavailable(Reason::CliAnswerDatedAhead);
+        assert_eq!(state_of(&cached, ASKED_AT), ahead);
+        let later = state_of(&cached, ASKED_AT + 600);
+        let PoolState::Read(got) = &later else {
+            panic!("the answer is not read 600 seconds later: {later:?}");
+        };
+        assert_eq!(got.received_at, ASKED_AT + 600);
+        assert_eq!(got.as_of, ASKED_AT + 600);
+        let printed = pool("cached", ADAPTER_ID, Some(Account::Profile), later);
+        let value = read_back(vec![printed]);
+        assert_eq!(value["pools"][0]["age_seconds"], 0);
+    }
+
+    #[test]
+    fn the_unresolved_failure_names_the_pool_as_the_document_prints_it() {
+        let name = "a\"b\nc\u{202e}d\u{2028}e";
+        let src = directory(&["src"]);
+        let docs = directory(&["docs"]);
+        let pools = [
+            claude_pool(name, Some(src.as_str())),
+            claude_pool("next", Some(docs.as_str())),
+        ];
+        let target = crate::runner::ProbeTarget::Agent(AgentId::new(ADAPTER_ID));
+        let invocation = crate::runner::InvocationId::probe(target, 0);
+        let invocation = invocation.expect("a probe identity");
+        let source = UpstrokeError::Refused {
+            message: String::from("the runner could not tell whether the CLI ended"),
+        };
+        let undecided = RunnerError::new(&invocation, ProcessFate::Unresolved, source);
+        let fresh = output(Some(0), &answer(ASKED_AT));
+        let outcomes = vec![Err(undecided), Ok(fresh)];
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        assert_eq!(asked.requests.len(), 1);
+        let refused = asked.result.expect_err("the read is refused");
+        assert!(matches!(refused, UpstrokeError::Refused { .. }));
+        let json = serde_json::Value::String(String::from(name)).to_string();
+        let shown = escape_above_ascii(&json);
+        assert_eq!(shown, r#""a\"b\nc\u202ed\u2028e""#);
+        let expected = format!(
+            "the window reader started Claude Code for pool {shown} and could not establish \
+             that every process of that start has ended; one may still be running. No \
+             document was printed"
+        );
+        assert_eq!(refused.to_string(), expected);
     }
 }

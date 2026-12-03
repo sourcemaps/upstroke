@@ -1,11 +1,13 @@
 //! The capacity tracker: the one part of upstroke that speaks HTTP, and the
 //! reason it is not the engine (DESIGN.md §4.2, §13).
 //!
-//! **What it is.** `upstroke capacity --refresh`. For each pool that names a
-//! `usage_provider`, it asks that provider's documented usage endpoint how
-//! much the account has drawn, and stores the answer under the machine
-//! directory (`~/.upstroke/capacity/usage/`). Nothing else: it dispatches no
-//! agent, runs no gate, owns no git and writes no event log.
+//! **What it is.** Two flags of `upstroke capacity`. With `--refresh`, for
+//! each pool that names a `usage_provider`, it asks that provider's documented
+//! usage endpoint how much the account has drawn, and stores the answer under
+//! the machine directory (`~/.upstroke/capacity/usage/`). With `--windows`,
+//! for each Claude Code subscription pool, it asks that pool's own CLI for its
+//! usage windows ([`read_windows`]) and stores nothing. Nothing else: it
+//! dispatches no agent, runs no gate, owns no git and writes no event log.
 //!
 //! **What it is not.** The engine. `run` and `resume` never call this module,
 //! never start its transport, and never wait on a provider: they read the
@@ -39,11 +41,14 @@
 #![allow(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::capacity::usage::{self, UsageReport, UsageWindow};
 use crate::capacity::{MAX_TOKEN_ENV_CHARS, Pool, UsageProvider};
 use crate::error::UpstrokeError;
+use crate::runner::Runner;
+use crate::runner::host::KeyCase;
 
 pub mod provider;
 pub mod transport;
@@ -60,6 +65,19 @@ pub struct RefreshOptions {
     pub repo_root: PathBuf,
     /// The moment the reports are dated. `None` reads the clock.
     pub now_unix: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WindowsOptions {
+    pub config_path: Option<PathBuf>,
+    pub pools_path: Option<PathBuf>,
+    pub repo_root: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowsRead {
+    pub document: windows::Document,
+    pub warnings: Vec<String>,
 }
 
 /// What became of one pool's refresh.
@@ -287,6 +305,35 @@ fn publish_with(
         return Err(unpublished.with_cleanup(removed));
     }
     Ok(destination)
+}
+
+pub fn read_windows<R: Runner>(
+    opts: &WindowsOptions,
+    environment: impl FnOnce() -> Vec<(OsString, OsString)>,
+    build: impl FnOnce(Vec<(OsString, OsString)>) -> R,
+    now: Option<&dyn Fn() -> u64>,
+) -> Result<WindowsRead, UpstrokeError> {
+    let mut warnings = Vec::new();
+    let loaded = crate::config::load_for_report(
+        opts.config_path.as_deref(),
+        &opts.repo_root,
+        opts.pools_path.as_deref(),
+        &mut warnings,
+    );
+    let warnings: Vec<String> = warnings
+        .iter()
+        .map(|warning| windows::escape_above_ascii(warning))
+        .collect();
+    let config = match loaded {
+        Ok(config) => config,
+        Err(error) => return Err(error.with_warnings(warnings)),
+    };
+    let snapshot = environment();
+    let clock = now.unwrap_or(&crate::util::unix_seconds_now);
+    match windows::read(&config.pools, snapshot, KeyCase::current(), build, clock) {
+        Ok(document) => Ok(WindowsRead { document, warnings }),
+        Err(error) => Err(error.with_warnings(warnings)),
+    }
 }
 
 impl RefreshReport {
@@ -2070,5 +2117,211 @@ agent = \"claude-code\"
             reaches_the_tracker(&planted),
             vec!["src/engine/planted.rs", "src/engine/aliased.rs"]
         );
+    }
+
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::agent::ProcessOutput;
+    use crate::error::ProcessFate;
+    use crate::runner::{RunFuture, RunnerCall, RunnerError, RunnerRequest};
+
+    /// A Claude Code subscription pool named with U+202E and U+2028 whose
+    /// `profile` is misspelled: the configuration loads it and warns of the
+    /// key, naming the pool.
+    const MISSPELLED: &str = "\
+[pools.\"claude\u{202e}max\u{2028}\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/nowhere\"
+";
+
+    /// The window reader's options for the pools file `machine` wrote.
+    fn windows_options(machine: &Machine) -> WindowsOptions {
+        WindowsOptions {
+            config_path: None,
+            pools_path: Some(machine.tree.path().join("pools.toml")),
+            repo_root: machine.tree.path().join("no-repository-here"),
+        }
+    }
+
+    /// An environment holding `name` alone, whatever its value.
+    fn holding(name: &str) -> Vec<(OsString, OsString)> {
+        vec![(OsString::from(name), OsString::from("set"))]
+    }
+
+    /// The configuration's warnings for the pools file `machine` wrote, each
+    /// escaped as the window reader escapes them.
+    fn escaped_warnings(machine: &Machine) -> Vec<String> {
+        let options = windows_options(machine);
+        let mut warnings = Vec::new();
+        let config = crate::config::load_for_report(
+            None,
+            &options.repo_root,
+            options.pools_path.as_deref(),
+            &mut warnings,
+        )
+        .expect("the pools load");
+        assert_eq!(config.pools.len(), 1, "{warnings:?}");
+        warnings
+            .iter()
+            .map(|warning| windows::escape_above_ascii(warning))
+            .collect()
+    }
+
+    /// Holds of `MISSPELLED`'s warnings as the window reader hands them back:
+    /// there are some, none holds a character above U+007E, and one names the
+    /// misspelled key.
+    fn assert_escaped(warnings: &[String]) {
+        assert!(
+            !warnings.is_empty(),
+            "the configuration's warnings were dropped"
+        );
+        for warning in warnings {
+            assert!(
+                warning.chars().all(|character| character <= '\u{7e}'),
+                "a warning is handed back unescaped: {warning:?}"
+            );
+        }
+        assert!(
+            warnings.iter().any(|text| text.contains("profiel")),
+            "no warning names the misspelled key: {warnings:?}"
+        );
+    }
+
+    /// A runner whose every run ends in an error of fate `Unresolved`. It
+    /// counts its runs where the test reads them after the reader drops it.
+    #[derive(Default)]
+    struct Unresolving {
+        runs: std::sync::Arc<AtomicUsize>,
+    }
+
+    impl Runner for Unresolving {
+        fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
+            self.runs.fetch_add(1, Ordering::SeqCst);
+            let source = UpstrokeError::Refused {
+                message: "a process of it may still be running".to_owned(),
+            };
+            let failed = RunnerError::new(&request.invocation, ProcessFate::Unresolved, source);
+            Box::pin(async move { Err::<ProcessOutput, _>(failed) })
+        }
+    }
+
+    #[test]
+    fn read_windows_builds_no_runner_while_an_override_variable_is_present() {
+        let machine = Machine::new(
+            "tracker-windows-override",
+            "[pools.claude-max]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let read = read_windows(
+            &windows_options(&machine),
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("ANTHROPIC_API_KEY")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect("the override refuses nothing");
+        assert_eq!(builds.get(), 0, "a runner was built before the check");
+        assert_eq!(environment_reads.get(), 1);
+        let expected = windows::PoolReading {
+            pool: "claude-max".to_owned(),
+            agent: "claude-code".to_owned(),
+            account: Some(windows::Account::Default),
+            state: windows::PoolState::NotAsked(windows::Reason::OverrideVariableSet),
+        };
+        assert_eq!(read.document.asked_at, NOON);
+        assert_eq!(read.document.pools, [expected]);
+    }
+
+    #[test]
+    fn read_windows_fails_when_the_pools_file_cannot_be_read_and_asks_nothing() {
+        let machine = Machine::new("tracker-windows-not-toml", "this is not TOML\n");
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let refused = read_windows(
+            &windows_options(&machine),
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect_err("a pools file that is not TOML is refused");
+        assert!(
+            matches!(refused, UpstrokeError::Config { .. }),
+            "the refusal is the pools file's: {refused}"
+        );
+        assert_eq!(
+            environment_reads.get(),
+            0,
+            "the environment was read before the pools file"
+        );
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_hands_back_the_configurations_warnings() {
+        let machine = Machine::new("tracker-windows-warnings", MISSPELLED);
+        let builds = Cell::new(0);
+        let read = read_windows(
+            &windows_options(&machine),
+            || holding("ANTHROPIC_API_KEY"),
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect("a misspelled key is a warning, not a refusal");
+        assert_eq!(builds.get(), 0, "the override keeps the CLI unasked");
+        assert_escaped(&read.warnings);
+        assert_eq!(read.warnings, escaped_warnings(&machine));
+        assert_eq!(read.document.pools.len(), 1, "{:?}", read.document.pools);
+        assert_eq!(
+            read.document.pools[0].account,
+            Some(windows::Account::Default),
+            "the misspelled key is no profile"
+        );
+        let printed = read.document.render_json().expect("the document prints");
+        let value = serde_json::from_str::<serde_json::Value>(&printed)
+            .expect("the printed document is JSON");
+        let pools = value["pools"].as_array().expect("an array of pools");
+        assert_eq!(pools.len(), 1, "{printed}");
+        assert_eq!(pools[0]["account"], "default", "{printed}");
+    }
+
+    #[test]
+    fn read_windows_keeps_the_configurations_warnings_when_it_fails() {
+        let machine = Machine::new("tracker-windows-warnings-kept", MISSPELLED);
+        let runner = Unresolving::default();
+        let runs = std::sync::Arc::clone(&runner.runs);
+        let refused = read_windows(
+            &windows_options(&machine),
+            || holding("PATH"),
+            |_| runner,
+            Some(&|| NOON),
+        )
+        .expect_err("an unresolved run fails the read");
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "{refused}");
+        let UpstrokeError::WithWarnings(warned) = &refused else {
+            panic!("the failure lost the configuration's warnings: {refused}");
+        };
+        assert!(
+            matches!(warned.error.as_ref(), UpstrokeError::Refused { .. }),
+            "{refused}"
+        );
+        assert_escaped(&warned.warnings);
+        assert_eq!(warned.warnings, escaped_warnings(&machine));
     }
 }

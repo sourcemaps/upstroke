@@ -2569,6 +2569,23 @@ fn charge_allowance(&mut self) {}
                  asserts the exact bytes and the empty environment overlay",
             ),
             (
+                "src/tracker/windows.rs",
+                1,
+                0,
+                0,
+                "the window reader's usage request to Claude Code's own CLI: \
+                 `CommandSpec::stdin` carries `claude::REQUEST`, one constant \
+                 line, so no pool, path, variable or answer reaches it. It is \
+                 a spec field, on a probe-role request that \
+                 `capacity --windows` hands to a host Runner of its own. No \
+                 run's Runner and no container ever carries it, so no role \
+                 grid varies it; what holds its shape is \
+                 `tracker::windows::tests::the_request_is_the_adapters_program_with_one_fixed_line_no_prompt_no_tool_and_no_settings`, \
+                 which drives the reader over a recording Runner and asserts \
+                 the program, the arguments, the empty environment overlay, \
+                 those bytes on standard input and no settings file",
+            ),
+            (
                 "src/workspace.rs",
                 1,
                 8,
