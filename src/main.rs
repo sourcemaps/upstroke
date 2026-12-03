@@ -69,10 +69,15 @@ enum Command {
         #[arg(long)]
         pools: Option<PathBuf>,
         #[arg(
-            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do"
+            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do"
         )]
         #[arg(long)]
         refresh: bool,
+        #[arg(
+            help = "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each"
+        )]
+        #[arg(long, conflicts_with_all = ["refresh", "scope"])]
+        windows: bool,
         #[arg(
             help = "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone"
         )]
@@ -284,6 +289,26 @@ fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
     out.flush().context("printing the offer")
 }
 
+fn print_windows(
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    read: &tracker::WindowsRead,
+) -> anyhow::Result<()> {
+    for warning in &read.warnings {
+        let mut line = one_line(format!("warning: {warning}"));
+        line.push('\n');
+        err.write_all(line.as_bytes())
+            .context("printing the window reader's warnings")?;
+    }
+    let text = read
+        .document
+        .render_json()
+        .context("rendering the window document")?;
+    out.write_all(text.as_bytes())
+        .context("printing the window document")?;
+    out.flush().context("printing the window document")
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -332,9 +357,24 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             pools,
             refresh,
+            windows,
             scope,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
+            if windows {
+                let read = tracker::read_windows(
+                    &tracker::WindowsOptions {
+                        config_path: config,
+                        pools_path: pools,
+                        repo_root,
+                    },
+                    || std::env::vars_os().collect(),
+                    tracker::windows::host_runner,
+                    None,
+                )?;
+                print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             if refresh {
                 let runner = upstroke::runner::host::HostRunner::new();
                 let refreshed = tracker::refresh(
@@ -618,7 +658,8 @@ mod tests {
                 &[
                     "Repo config path (default: ./upstroke.toml, optional)",
                     "Pools file path (default: ~/.upstroke/pools.toml)",
-                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do",
+                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do",
+                    "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each",
                     "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
                 ],
             ),
@@ -802,6 +843,7 @@ mod tests {
                 plain,
                 Command::Capacity {
                     refresh: false,
+                    windows: false,
                     scope: None,
                     ..
                 }
@@ -814,6 +856,7 @@ mod tests {
             .command;
         let Command::Capacity {
             refresh: true,
+            windows: false,
             scope: Some(scope),
             ..
         } = asked
@@ -848,8 +891,8 @@ mod tests {
         ] {
             assert!(
                 Cli::try_parse_from(&argv).is_err(),
-                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and nothing else \
-                 (DESIGN.md §4.2, §13)"
+                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and \
+                 `capacity --windows` and nothing else (DESIGN.md §4.2, §13)"
             );
         }
     }
