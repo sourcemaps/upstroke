@@ -327,7 +327,14 @@ pub fn read_windows<R: Runner>(
     let config = loaded?;
     let snapshot = environment();
     let clock = now.unwrap_or(&crate::util::unix_seconds_now);
-    match windows::read(&config.pools, snapshot, KeyCase::current(), build, clock) {
+    match windows::read(
+        &config.pools,
+        config.runner.kind,
+        snapshot,
+        KeyCase::current(),
+        build,
+        clock,
+    ) {
         Ok(document) => Ok(WindowsRead { document, warnings }),
         Err(error) => Err(error.with_warnings(warnings)),
     }
@@ -2367,6 +2374,91 @@ profiel = \"/nowhere\"
             0,
             "the environment was read under settings a run refuses"
         );
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_asks_no_pool_under_a_container_runner() {
+        let machine = Machine::new(
+            "tracker-windows-container",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n\
+             credential_volumes = { claude-code = \"worker-b\" }\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let read = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect("a container runner refuses nothing");
+        let expected = windows::PoolReading {
+            pool: "worker".to_owned(),
+            agent: "claude-code".to_owned(),
+            account: Some(windows::Account::Default),
+            state: windows::PoolState::NotAsked(windows::Reason::RunnerIsContainer),
+        };
+        assert_eq!(read.document.pools, [expected]);
+        assert_eq!(environment_reads.get(), 1);
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_asks_no_pool_under_a_container_runner_with_no_credential_volume() {
+        let machine = Machine::new(
+            "tracker-windows-container-no-volume",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let read = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving::default()
+            },
+            Some(&|| NOON),
+        )
+        .expect("a container runner with no credential volume refuses nothing");
+        let expected = windows::PoolReading {
+            pool: "worker".to_owned(),
+            agent: "claude-code".to_owned(),
+            account: Some(windows::Account::Default),
+            state: windows::PoolState::NotAsked(windows::Reason::RunnerIsContainer),
+        };
+        assert_eq!(read.document.pools, [expected]);
+        assert_eq!(environment_reads.get(), 1);
         assert_eq!(builds.get(), 0, "a runner was built");
     }
 

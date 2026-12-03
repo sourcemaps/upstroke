@@ -18,6 +18,7 @@ use crate::capacity::{Pool, PoolKind};
 use crate::error::{ProcessFate, UpstrokeError};
 use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
 use crate::runner::{Runner, RunnerRequest};
+use crate::topology::events::RunnerKind;
 use crate::util::rfc3339_utc;
 
 mod claude;
@@ -102,6 +103,7 @@ pub enum Model {
 pub enum Reason {
     NotASubscriptionPool,
     NoWindowReaderForAgent,
+    RunnerIsContainer,
     OverrideVariableSet,
     ProfileNotAbsolute,
     ProfileMissing,
@@ -133,9 +135,10 @@ impl Model {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 18] = [
+    pub const ALL: [Reason; 19] = [
         Reason::NotASubscriptionPool,
         Reason::NoWindowReaderForAgent,
+        Reason::RunnerIsContainer,
         Reason::OverrideVariableSet,
         Reason::ProfileNotAbsolute,
         Reason::ProfileMissing,
@@ -158,6 +161,7 @@ impl Reason {
         match self {
             Reason::NotASubscriptionPool => "not-a-subscription-pool",
             Reason::NoWindowReaderForAgent => "no-window-reader-for-agent",
+            Reason::RunnerIsContainer => "runner-is-container",
             Reason::OverrideVariableSet => "override-variable-set",
             Reason::ProfileNotAbsolute => "profile-not-absolute",
             Reason::ProfileMissing => "profile-missing",
@@ -302,6 +306,7 @@ pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
 
 pub(crate) fn read<R: Runner>(
     pools: &[Pool],
+    runner: RunnerKind,
     environment: Vec<(OsString, OsString)>,
     case: KeyCase,
     start: impl FnOnce(Vec<(OsString, OsString)>) -> R,
@@ -329,7 +334,7 @@ pub(crate) fn read<R: Runner>(
     let mut slots = Vec::new();
     let mut readings = Vec::new();
     for pool in pools {
-        let (account, key) = placed(pool, overridden, inherited.as_ref());
+        let (account, key) = placed(pool, runner, overridden, inherited.as_ref());
         let slot = key.and_then(|key| slot_of(&mut keys, key, &pool.name));
         readings.push(PoolReading {
             pool: pool.name.clone(),
@@ -374,6 +379,7 @@ fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
 
 fn placed(
     pool: &Pool,
+    runner: RunnerKind,
     overridden: bool,
     inherited: Option<&PathBuf>,
 ) -> (Option<Account>, Result<Option<PathBuf>, Reason>) {
@@ -382,6 +388,13 @@ fn placed(
     }
     if pool.agent != crate::agent::claude::ADAPTER_ID {
         return (None, Err(Reason::NoWindowReaderForAgent));
+    }
+    if runner == RunnerKind::Container {
+        let account = match pool.profile {
+            Some(_) => Account::Profile,
+            None => Account::Default,
+        };
+        return (Some(account), Err(Reason::RunnerIsContainer));
     }
     let relative = inherited.is_some_and(|directory| !directory.is_absolute());
     match pool.profile.as_deref() {
@@ -735,10 +748,11 @@ mod tests {
     }
 
     #[test]
-    fn the_eighteen_reason_codes_are_these_in_this_order_and_no_two_alike() {
+    fn the_nineteen_reason_codes_are_these_in_this_order_and_no_two_alike() {
         let codes = [
             "not-a-subscription-pool",
             "no-window-reader-for-agent",
+            "runner-is-container",
             "override-variable-set",
             "profile-not-absolute",
             "profile-missing",
@@ -759,7 +773,7 @@ mod tests {
         let printed = Reason::ALL.map(Reason::code);
         assert_eq!(printed, codes);
         let distinct = printed.iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(distinct.len(), 18);
+        assert_eq!(distinct.len(), 19);
         for (reason, code) in Reason::ALL.into_iter().zip(codes) {
             let state = PoolState::NotAsked(reason);
             let value = read_back(vec![pool("p", "claude-code", None, state)]);
@@ -983,9 +997,20 @@ mod tests {
         outcomes: Vec<Result<ProcessOutput, RunnerError>>,
         step: u64,
     ) -> Asked {
+        ask_under(RunnerKind::Host, pools, variables, case, outcomes, step)
+    }
+
+    fn ask_under(
+        runner: RunnerKind,
+        pools: &[Pool],
+        variables: &[(&str, &str)],
+        case: KeyCase,
+        outcomes: Vec<Result<ProcessOutput, RunnerError>>,
+        step: u64,
+    ) -> Asked {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let clock = Arc::new(AtomicU64::new(ASKED_AT));
-        let runner = Recorded {
+        let recorded = Recorded {
             requests: Arc::clone(&requests),
             outcomes: Mutex::new(VecDeque::from(outcomes)),
             clock: Arc::clone(&clock),
@@ -994,10 +1019,10 @@ mod tests {
         let mut started = Vec::new();
         let start = |given: Vec<(OsString, OsString)>| {
             started.push(given);
-            runner
+            recorded
         };
         let now = || clock.load(Ordering::SeqCst);
-        let result = read(pools, environment(variables), case, start, &now);
+        let result = read(pools, runner, environment(variables), case, start, &now);
         let seen = requests
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1297,6 +1322,62 @@ mod tests {
                 PoolState::NotAsked(Reason::NoWindowReaderForAgent),
             ),
         ];
+        assert_eq!(document.pools, expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn under_a_container_runner_no_claude_code_pool_is_asked_and_no_runner_is_built() {
+        let src = directory(&["src"]);
+        let credits = Pool {
+            kind: PoolKind::Credits,
+            ..claude_pool("credits", Some(src.as_str()))
+        };
+        let codex = Pool {
+            agent: String::from("codex"),
+            ..claude_pool("codex-window", Some(src.as_str()))
+        };
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("default", None),
+            credits,
+            codex,
+        ];
+        let keys = [("ANTHROPIC_API_KEY", "set")];
+        let container = RunnerKind::Container;
+        let asked = ask_under(container, &pools, &keys, KeyCase::Sensitive, Vec::new(), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            PoolState::NotAsked(Reason::RunnerIsContainer),
+            PoolState::NotAsked(Reason::RunnerIsContainer),
+            PoolState::NotAsked(Reason::NotASubscriptionPool),
+            PoolState::NotAsked(Reason::NoWindowReaderForAgent),
+        ];
+        assert_eq!(states(&document), expected);
+        let expected = [Some(Account::Profile), Some(Account::Default), None, None];
+        assert_eq!(accounts(&document), expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn under_a_container_runner_a_profiled_pool_with_no_override_is_not_asked() {
+        let src = directory(&["src"]);
+        let unreadable = directory(&["a\0b"]);
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("relative", Some("src")),
+            claude_pool("unreadable", Some(unreadable.as_str())),
+        ];
+        let container = RunnerKind::Container;
+        let asked = ask_under(container, &pools, &[], KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let not_asked = PoolState::NotAsked(Reason::RunnerIsContainer);
+        let expected: Vec<PoolReading> = ["profiled", "relative", "unreadable"]
+            .into_iter()
+            .map(|name| pool(name, ADAPTER_ID, Some(Account::Profile), not_asked.clone()))
+            .collect();
         assert_eq!(document.pools, expected);
         assert!(asked.started.is_empty());
         assert!(asked.requests.is_empty());
