@@ -10,18 +10,20 @@ history. Search each backticked heading fragment separately in the source.
 ## Module
 
 The judge of the one answer Claude Code's CLI gives to its own usage request: the answer whose
-`request_id` is `REQUEST_ID`, `"usage-only"`. Nothing in this pull request sends the request, and
-nothing outside the file's tests calls the judge. Pull request 2 adds the request, the call and the
-caller, and then deletes the file's `expect(dead_code)` attribute. Outside tests that attribute
-expects the `dead_code` lint to fire in the file: once the judge is called and nothing in the file
-is dead, the expectation is unmet, and the warning that says so fails the build under the gates'
+`request_id` is `REQUEST_ID`, `"usage-only"`. The reader, `read` in `src/tracker/windows.rs`, sends
+the request and calls the judge, through `ask` and `state_of`. The file carries no
+`expect(dead_code)` attribute. It carried one while nothing outside its tests called the judge,
+expecting the `dead_code` lint to fire in the file outside tests; the attribute was deleted when the
+request, the call and the caller were added. Once the judge is called and nothing in the file is
+dead, the expectation is unmet, and the warning that says so fails the build under the gates'
 `-D warnings`.
 
-The file holds the id of the answer it judges, `REQUEST_ID`; the strict reader of the CLI's output,
-`StrictValue` and `read_lines`; and the judge of the answer, `judge`, which returns a `Judged`, with
-its helpers `is_string`, `judge_window`, `model_of`, `model_named` and `time_in_range`, and the
-constants `MAX_ANSWER_AGE`, `MAX_ANSWER_LEAD`, `MAX_MODEL_WINDOWS`, `TIMES_FROM` and `TIMES_BEFORE`.
-`Judged`, its fields, `judge` and the six constants are `pub(crate)`; everything else is private.
+The file holds the id of the answer it judges, `REQUEST_ID`; the request, `ARGUMENTS` and `REQUEST`;
+the strict reader of the CLI's output, `StrictValue` and `read_lines`; and the judge of the answer,
+`judge`, which returns a `Judged`, with its helpers `is_string`, `judge_window`, `model_of`,
+`model_named` and `time_in_range`, and the constants `MAX_ANSWER_AGE`, `MAX_ANSWER_LEAD`,
+`MAX_MODEL_WINDOWS`, `TIMES_FROM` and `TIMES_BEFORE`. `Judged`, its fields, `judge`, `ARGUMENTS`,
+`REQUEST` and the six other constants are `pub(crate)`; everything else is private.
 The file forbids Clippy's three governed lints, `disallowed_methods`, `disallowed_types` and
 `disallowed_macros`, at file level, so no method, type or macro the repository's Clippy
 configuration disallows can appear in it.
@@ -50,6 +52,15 @@ receipt, and `MAX_ANSWER_LEAD`, 300, the most after. `MAX_MODEL_WINDOWS`, 16, is
 windows kept from one answer. A time the judge reads must be from `TIMES_FROM`,
 2020-01-01T00:00:00Z, up to but not including `TIMES_BEFORE`, 2100-01-01T00:00:00Z, both in Unix
 seconds. All six are `pub(crate)`.
+
+## `pub(crate) const ARGUMENTS: [&str; 12] = [`
+
+The request, which `read` in `src/tracker/windows.rs` sends. `ARGUMENTS` starts `claude` in print
+mode (`-p`) with stream-JSON input and output, `--verbose`, no session persistence, a strict MCP
+configuration naming none (`--strict-mcp-config` and no `--mcp-config`), no tools (`--tools` with an
+empty value) and no setting sources (`--setting-sources` with an empty value); `REQUEST` is the one
+line written to it, a `control_request` of subtype `get_usage` with `skip_behaviors` and the request
+id `REQUEST_ID`, and no prompt is sent.
 
 ## `struct StrictValue(Value);`
 
