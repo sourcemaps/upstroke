@@ -25,9 +25,9 @@ read by the plan reader's own section reader; a section's title, body, acceptanc
 hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
 is defaulted. Each section names its task with `id=`. A warning of the file's reader, a file with
 no section, a section whose `id=` is missing or empty, an id the run does not have, and a `kind`,
-`tier`, `min`, `depends`, `needs` or `out` written with a value other than the run's are each
-reported, and with any of them the fold is not asked. A differing `depends`, `needs` or `out` is
-printed as a list of quoted names, so a name that holds a comma does not read as two. Otherwise the
+`tier`, `min`, `depends`, `needs` or `out` written with a value other than the run's, an empty
+list where the run has names included, are each reported, and with any of them the fold is not
+asked. A differing `depends`, `needs` or `out` is printed as a list of quoted names, so a name that holds a comma does not read as two. Otherwise the
 run's fold, at the log's committed lines, is
 offered one `plan_amended` record holding one edit per section, and the command prints its answer:
 `would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
@@ -49,17 +49,25 @@ the resume takes its locks and composes the edits as the dry run does. A file pr
 and the command exits 1 with nothing appended or dispatched. Otherwise it prints what it offers,
 and the resume
 offers one `plan_amended` record to the run's fold after its recovery and before it dispatches
-anything, under its locks. A refusal ends the resume with the fold's reason and nothing dispatched,
-`run_resumed` standing, and the run resumable as it stands. The record's author is a human via
-`resume --amend` and its basis the `--basis` text, empty without it. An amendment's id is derived
-from its basis and its edits, so the same basis and edits are applied to a run once. Offered again
-to a run that still resumes, they are refused as already applied, whatever was amended in between;
-a run that has completed or halted refuses the resume itself, as it refuses any. Under a different
-`--basis` the same edits are a new amendment, and the fold judges it as any other: it is admitted
-only if every edit changes its task's text as it then stands. A file with other text is a new
-amendment and replaces the tasks' text
-whole, which is the operator's act. The dry run asks under its own fixed id and does not report an
-amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
+anything, under its locks. Before that, the resume itself refuses the record when a task it edits
+is not, in the log it holds, the task the offer read: the same recorded entry, with the title,
+body, acceptance and path hints the offer's list was compared with. The command reads the file and
+the run again each time it is run, so it meets this only when the log's entry at a task it edits
+changed between that read and the resume's lock, however the log came to differ; a caller that
+holds an offer meets it whenever the log it resumes differs there. A new
+offer of the edit, one read from a pipe supplied again, reads the run as it stands. A refusal of
+the offer, the resume's own or the fold's, ends the resume with its reason, the amendment not
+appended and nothing dispatched, `run_resumed` standing, and the run resumable as it stands. The
+record's author is a human via `resume --amend` and its basis the `--basis` text, empty without
+it. An amendment's id is derived from its basis and its edits, so the same basis and edits are
+applied to a run once. Offered again to a run that still resumes, they are refused, whatever was
+amended in between: as already applied when the fold is reached, or first by the resume's own
+refusal above; a run that has completed or halted refuses the resume itself, as it refuses any.
+Under a different `--basis` the same edits are a new amendment, and the fold judges it as any
+other: it is admitted only if every edit changes its task's text as it then stands. A file with
+other text is a new amendment and replaces the tasks' text whole, which is the operator's act, and
+its offer lists every value it changes. The dry run asks under its own fixed id and does not report
+an amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
 `--amend`. `Unchanged`: nothing of this offer was applied. Remove or correct that task's section and
 offer again. A run another process holds is refused at its lock, as any resume is, so a run in
 progress cannot be amended yet.

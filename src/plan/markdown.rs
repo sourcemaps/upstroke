@@ -80,8 +80,8 @@ pub struct WrittenAttributes {
     pub depends: Option<Vec<String>>,
     pub tier: Option<Tier>,
     pub min: Option<Tier>,
-    pub needs: Vec<String>,
-    pub out: Vec<String>,
+    pub needs: Option<Vec<String>>,
+    pub out: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -627,8 +627,8 @@ mod tests {
             depends: None,
             tier: None,
             min: None,
-            needs: Vec::new(),
-            out: Vec::new(),
+            needs: None,
+            out: None,
         };
         let edit = parse_edit_file(raw);
         assert_eq!(edit.sections.len(), 2);
@@ -649,14 +649,65 @@ mod tests {
                 depends: Some(vec!["api".to_owned(), "store".to_owned()]),
                 tier: Some(Tier::Frontier),
                 min: Some(Tier::Mid),
-                needs: vec!["contract".to_owned()],
-                out: vec!["notes".to_owned()],
+                needs: Some(vec!["contract".to_owned()]),
+                out: Some(vec!["notes".to_owned()]),
             }
         );
         assert_eq!(
             section.path_hints,
             ["src/codec/**", "src/api.rs", "src/codec/mod.rs"]
         );
+    }
+
+    #[test]
+    fn a_written_empty_needs_or_out_is_kept_apart_from_an_absent_one() {
+        let empty: Option<Vec<String>> = Some(Vec::new());
+        for (written, needs, out) in [
+            ("needs=", empty.clone(), None),
+            ("out=", None, empty.clone()),
+            ("needs= out=", empty.clone(), empty.clone()),
+            ("", None, None),
+        ] {
+            let raw =
+                format!("## Rework the codec\n<!-- upstroke: id=codec {written} -->\nTouch it.\n");
+            let edit = parse_edit_file(&raw);
+            assert!(edit.warnings.is_empty(), "{raw:?}: {:?}", edit.warnings);
+            assert_eq!(edit.sections.len(), 1, "{raw:?}");
+            let section = &edit.sections[0];
+            assert_eq!(section.written.needs, needs, "{raw:?}");
+            assert_eq!(section.written.out, out, "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn a_plan_writing_needs_or_out_empty_reads_as_one_writing_neither() {
+        let plan = |written: &str| {
+            parse(&format!(
+                "## Sketch the codec\n<!-- upstroke: id=sketch kind=design{written} -->\nSketch it.\n\n## Build the codec\n<!-- upstroke: id=build -->\nBuild it.\n"
+            ))
+        };
+        let neither = plan("");
+        let empty = plan(" needs= out=");
+        assert_eq!(neither.plan.tasks.len(), 2);
+        assert_eq!(empty.plan.tasks.len(), 2);
+        for (from_empty, from_neither) in empty.plan.tasks.iter().zip(&neither.plan.tasks) {
+            assert_eq!(from_empty.id, from_neither.id);
+            assert_eq!(from_empty.artifacts_in, from_neither.artifacts_in);
+            assert_eq!(from_empty.artifacts_out, from_neither.artifacts_out);
+        }
+        assert_eq!(
+            serde_json::to_value(&empty.plan.tasks).expect("tasks serialize"),
+            serde_json::to_value(&neither.plan.tasks).expect("tasks serialize")
+        );
+        assert_eq!(neither.plan.tasks[0].kind, TaskKind::Design);
+        assert!(neither.plan.tasks[0].artifacts_in.is_empty());
+        assert_eq!(
+            neither.plan.tasks[0].artifacts_out,
+            [ArtifactId::from("conventions-brief")]
+        );
+        assert!(neither.plan.tasks[1].artifacts_in.is_empty());
+        assert!(neither.plan.tasks[1].artifacts_out.is_empty());
+        assert_eq!(empty.warnings, neither.warnings);
     }
 
     #[test]

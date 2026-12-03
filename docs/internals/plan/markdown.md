@@ -75,12 +75,14 @@ Deeper heading form inside a section arms too.
 What one edit section's annotation wrote, held exactly as the private
 `Annotation` of the `annotation` child holds it, less its `paths`, which
 become the head of the section's path hints. An attribute that was not
-written is `None`, and a list that was not written is an empty list, as
-the reader holds it: an unwritten `needs` or `out` reads the same as one
-written empty. `depends` alone keeps the difference, because the plan
-reader needs it: unwritten is `None`, and `depends=` written empty is
-`Some` of an empty list. A value the reader refuses, an empty `id` or an
-unknown kind or tier, is `None` as well, with the reader's warning.
+written is `None`, the three lists included: `depends`, `needs` and `out`
+each keep an unwritten list apart from one written empty, so unwritten is
+`None`, and `depends=`, `needs=` or `out=` written empty is `Some` of an
+empty list. The edit composer compares each written list with the run's,
+so a list written empty over a task that has names there is a file
+problem, while an unwritten one is not compared. A value the reader
+refuses, an empty `id` or an unknown kind or tier, is `None` as well, with
+the reader's warning.
 
 ## `pub struct EditSection {`
 

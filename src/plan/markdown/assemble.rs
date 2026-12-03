@@ -45,11 +45,13 @@ pub(super) fn assemble(drafts: Vec<Draft>) -> Vec<Task> {
             artifacts_in: ann
                 .needs
                 .iter()
+                .flatten()
                 .map(|s| ArtifactId::from(s.as_str()))
                 .collect(),
             artifacts_out: ann
                 .out
                 .iter()
+                .flatten()
                 .map(|s| ArtifactId::from(s.as_str()))
                 .collect(),
         };

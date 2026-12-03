@@ -30,6 +30,12 @@
   resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
   ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
   run.
+- `upstroke resume --amend` now refuses, with no amendment appended and nothing dispatched, an edit
+  whose offer read a task the run no longer holds as read; the offer's last printed line says the
+  resume checks this (`PR466-OFFER-OMITS-INTERVENING-FIELD-CHANGES`).
+- An edit file's `needs=` or `out=` written empty over a task that has names there is now a file
+  problem, in `upstroke amend --dry-run` and `upstroke resume --amend` alike
+  (`PR466-EMPTY-ARTIFACT-LISTS-ARE-IGNORED`).
 - The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text.
 - Capacity is now tracked for the machine rather than for a repository; `[capacity] scope = "repo"`
   or `upstroke capacity --scope repo` folds only this repository. Nothing routes on any of this yet.
