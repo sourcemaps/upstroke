@@ -70,7 +70,8 @@ Pools file path (default: ~/.upstroke/pools.toml)
 ## `enum Command` › `refresh: bool,`
 
 First ask each pool's usage_provider over HTTPS (through curl) and store what
-it reports. Only this flag reaches a network; run and resume never do
+it reports. Only this flag and --windows cause a network request; run and
+resume never do
 
 This is the capacity tracker (DESIGN.md §13), and the arm below is its one
 caller: `upstroke::tracker::refresh` is on the effect denylist, this file's
@@ -80,6 +81,14 @@ production file names the module. The arm supplies the two things the tracker
 is deliberately not given the means to reach for itself: a host Runner to
 start `curl` through, and the one read of the process environment, for the
 variable a pool names in `usage_token_env`.
+
+## `enum Command` › `windows: bool,`
+
+Ask each Claude Code subscription pool's own CLI for its usage windows and
+print them as JSON in place of the report. No prompt is sent and upstroke
+stores nothing. A pool's reading is of the login its profile directory held
+when the answer was made, and the answer carries one time for all its figures
+(as_of), not a time for each
 
 ## `enum Command` › `scope: Option<Scope>,`
 
@@ -326,10 +335,10 @@ line of its own.
 
 ## `fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {`
 
-The one write of this file that returns its error. A standard stream
-reports a descriptor it cannot write (`EBADF`) as success, so this
-write, like every print here, says nothing of an offer such a stdout
-lost. The file's other prints are unchanged.
+One of the file's two writes that return their error; the other is
+`print_windows`. A standard stream reports a descriptor it cannot write
+(`EBADF`) as success, so this write, like every print here, says nothing
+of an offer such a stdout lost. The file's other prints are unchanged.
 
 ## `fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {`
 
@@ -391,6 +400,47 @@ ordering between the two is testable rather than merely written down.
 A refusal to clobber is not something a retry fixes, and a script
 that cannot tell it from success would go on to run against a
 pools file that says something else entirely.
+
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if windows {`
+
+With `--windows` the arm calls `tracker::read_windows` with the two
+paths, one snapshot of the process environment and
+`tracker::windows::host_runner` to build its runner, hands what it read
+to `print_windows`, and returns success: no report is printed. The flag
+conflicts with `--refresh` and `--scope`, and the block returns before
+the refresh and the report.
+
+`print_windows` writes, in order: each warning the configuration gave,
+as the line `warning: <warning>` through `one_line`, to standard error;
+the document's `render_json` text to standard output; then a flush of
+standard output. Each write is a `write_all` and each failure an error
+with its context, so a warning that standard error refuses stops it
+before the document. The warnings come escaped from `read_windows`.
+
+The command exits 0 once the whole document is written and flushed,
+whatever each pool's state. It exits 1, through `main`'s `error:` line,
+when the configuration cannot be read, when a CLI the reader started
+could not be shown to have ended (the reader then gives back no
+document), or when standard output refuses the document; what reached
+standard output by then is not a document. A standard output whose
+descriptor is closed is no refusal: as for `print_offer`, the stream
+reports `EBADF` as success, and the exit is 0.
+
+`print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails`
+holds the printing: through writers that take one byte a call, standard
+error gets exactly the two warnings' lines and standard output exactly
+the document, and the call fails when the document's write or flush
+fails and when a warning's write fails, the last with nothing on
+standard output.
+
+`the_capacity_arm_reads_windows_only_under_the_windows_flag` holds the
+arm, read from the production code: one `if windows {`, holding before
+its `return Ok(ExitCode::SUCCESS);` the one `tracker::read_windows(` and
+the one `print_windows(…)?`, and neither the flag rebound nor the
+printing's result dropped. It refuses each of four planted faults.
+`capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope` and
+`no_command_but_capacity_takes_windows` hold the flag's parse: the
+conflicts, and no other command takes it.
 
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if let Some(file) = edit_file {`
 
@@ -507,9 +557,11 @@ installed agent CLIs through the adapter probes in `connect::run_with` and
 `capacity::report`; neither
 drives a run, so neither is the "coordinator" whose ambient job INV-18
 names. Since 2026-11-23 `capacity --refresh` also starts `curl`, once per
-pool that names a usage provider, through the same host Runner: it is the
-same command, so the count stands at two, and it is the only child any
-command starts in order to reach a network.
+pool that names a usage provider, through the same host Runner, and since
+2026-12 `capacity --windows` starts Claude Code, at most once per account
+the Claude Code subscription pools use, through a host Runner too: it is the
+same command, so the count stands at two, and the two flags' children are
+the only ones any command starts in order to reach a network.
 
 ## `mod tests` › `fn a_write_command_refuses_before_any_effect_when_containment_fails() {`
 
