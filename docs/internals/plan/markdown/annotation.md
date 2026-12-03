@@ -315,11 +315,11 @@ the attribute is absent.
 
 `min=`: the binding floor. `route` never runs the task below it.
 
-## `pub(super) needs: Vec<String>,`
+## `pub(super) needs: Option<Vec<String>>,`
 
 `needs=`: artifacts consumed, comma-separated.
 
-## `pub(super) out: Vec<String>,`
+## `pub(super) out: Option<Vec<String>>,`
 
 `out=`: artifacts produced, comma-separated.
 

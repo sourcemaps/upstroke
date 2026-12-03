@@ -407,8 +407,8 @@ fn attribute_problems(section: &EditSection, entry: &TaskEntry) -> Vec<String> {
     let written = &section.written;
     let spec = &entry.spec;
     let depends = written.depends.as_deref();
-    let needs = when_written(&written.needs);
-    let out = when_written(&written.out);
+    let needs = written.needs.as_deref();
+    let out = written.out.as_deref();
     let differing = [
         ("kind", scalar(written.kind, Some(spec.kind))),
         ("tier", scalar(written.tier, spec.suggested_tier)),
@@ -449,10 +449,6 @@ fn list<T: Display>(written: Option<&[String]>, run: &[T]) -> Option<(String, St
         return None;
     }
     Some((format!("{written:?}"), format!("{run:?}")))
-}
-
-fn when_written(names: &[String]) -> Option<&[String]> {
-    (!names.is_empty()).then_some(names)
 }
 
 fn edit(section: &EditSection, entry: &TaskEntry) -> Edit {
