@@ -866,7 +866,7 @@ mod tests {
     use std::collections::{BTreeSet, VecDeque};
     use std::path::MAIN_SEPARATOR;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Mutex, PoisonError};
 
     use crate::agent::claude::ADAPTER_ID;
     use crate::runner::{AgentId, RunFuture, RunnerCall, RunnerError};
@@ -883,14 +883,14 @@ mod tests {
         ("ANTHROPIC_BASE_URL", "https://sentinel.example"),
     ];
 
-    struct Recorded {
-        requests: Arc<Mutex<Vec<RunnerRequest>>>,
+    struct Recorded<'a> {
+        requests: &'a Mutex<Vec<RunnerRequest>>,
         outcomes: Mutex<VecDeque<Result<ProcessOutput, RunnerError>>>,
-        clock: Arc<AtomicU64>,
+        clock: &'a AtomicU64,
         step: u64,
     }
 
-    impl Runner for Recorded {
+    impl Runner for Recorded<'_> {
         fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
             Box::pin(async move {
                 self.requests
@@ -1020,12 +1020,12 @@ mod tests {
         outcomes: Vec<Result<ProcessOutput, RunnerError>>,
         step: u64,
     ) -> Asked {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let clock = Arc::new(AtomicU64::new(ASKED_AT));
+        let requests = Mutex::new(Vec::new());
+        let clock = AtomicU64::new(ASKED_AT);
         let recorded = Recorded {
-            requests: Arc::clone(&requests),
+            requests: &requests,
             outcomes: Mutex::new(VecDeque::from(outcomes)),
-            clock: Arc::clone(&clock),
+            clock: &clock,
             step,
         };
         let mut started = Vec::new();
@@ -1036,9 +1036,8 @@ mod tests {
         let now = || clock.load(Ordering::SeqCst);
         let result = read(pools, runner, environment(variables), case, start, &now);
         let seen = requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         Asked {
             result,
             started,

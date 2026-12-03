@@ -2194,13 +2194,13 @@ profiel = \"/nowhere\"
     }
 
     /// A runner whose every run ends in an error of fate `Unresolved`. It
-    /// counts its runs where the test reads them after the reader drops it.
-    #[derive(Default)]
-    struct Unresolving {
-        runs: std::sync::Arc<AtomicUsize>,
+    /// counts its runs on a counter the test lends it, which the test reads
+    /// after the reader drops the runner.
+    struct Unresolving<'a> {
+        runs: &'a AtomicUsize,
     }
 
-    impl Runner for Unresolving {
+    impl Runner for Unresolving<'_> {
         fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let source = UpstrokeError::Refused {
@@ -2219,6 +2219,7 @@ profiel = \"/nowhere\"
         );
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || {
@@ -2227,7 +2228,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2249,6 +2250,7 @@ profiel = \"/nowhere\"
         let machine = Machine::new("tracker-windows-not-toml", "this is not TOML\n");
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &windows_options(&machine),
             || {
@@ -2257,7 +2259,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2278,12 +2280,13 @@ profiel = \"/nowhere\"
     fn read_windows_hands_back_the_configurations_warnings() {
         let machine = Machine::new("tracker-windows-warnings", MISSPELLED);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || holding("ANTHROPIC_API_KEY"),
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2308,12 +2311,11 @@ profiel = \"/nowhere\"
     #[test]
     fn read_windows_keeps_the_configurations_warnings_when_it_fails() {
         let machine = Machine::new("tracker-windows-warnings-kept", MISSPELLED);
-        let runner = Unresolving::default();
-        let runs = std::sync::Arc::clone(&runner.runs);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &windows_options(&machine),
             || holding("PATH"),
-            |_| runner,
+            |_| Unresolving { runs: &runs },
             Some(&|| NOON),
         )
         .expect_err("an unresolved run fails the read");
@@ -2348,6 +2350,7 @@ profiel = \"/nowhere\"
         };
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &options,
             || {
@@ -2356,7 +2359,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2396,6 +2399,7 @@ profiel = \"/nowhere\"
         };
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &options,
             || {
@@ -2404,7 +2408,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2438,6 +2442,7 @@ profiel = \"/nowhere\"
         };
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &options,
             || {
@@ -2446,7 +2451,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2472,6 +2477,7 @@ profiel = \"/nowhere\"
         let machine = Machine::new("tracker-windows-refusal-alone", &pools);
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &windows_options(&machine),
             || {
@@ -2480,7 +2486,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2520,10 +2526,11 @@ agent = \"claude-code\"
 profiel = \"/intended\"
 ";
         let machine = Machine::new("tracker-windows-escape-collision", pools);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || holding("ANTHROPIC_API_KEY"),
-            |_| Unresolving::default(),
+            |_| Unresolving { runs: &runs },
             Some(&|| NOON),
         )
         .expect("a misspelled key is a warning, not a refusal");
@@ -2550,10 +2557,11 @@ agent = \"claude-code\"
 profiel = \"/intended\"
 ";
         let machine = Machine::new("tracker-windows-tab-collision", pools);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || holding("ANTHROPIC_API_KEY"),
-            |_| Unresolving::default(),
+            |_| Unresolving { runs: &runs },
             Some(&|| NOON),
         )
         .expect("a misspelled key is a warning, not a refusal");
