@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- An unknown configuration key is no longer printed whole when it is longer than 64 characters: the
+  warning for an unknown key in a pool of the pools file, the refusals of an unknown key in
+  `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, and the warning for an unknown `[routing]`
+  kind name it as `<redacted: N characters>`, as the refusals the TOML parser makes already did. A
+  shorter key is still named whole.
 - `upstroke capacity --windows` is new: it asks each Claude Code subscription pool's own CLI for its
   five-hour, weekly and per-model windows and prints them as one JSON document. It calls no model,
   stores nothing and reads no credential store; nothing routes on it. A pool is asked only on the
