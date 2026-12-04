@@ -373,9 +373,10 @@ fn redact_quoted(message: &str) -> String {
         };
         if let Some(end) = end {
             let rest = characters.as_str();
-            quoted.push_str(&rest[..end]);
+            let (key, after) = rest.split_at_checked(end).unwrap_or((rest, ""));
+            quoted.push_str(key);
             closed = true;
-            characters = rest[end + 1..].chars();
+            characters = after.strip_prefix('`').unwrap_or(after).chars();
         } else {
             while let Some(inner) = characters.next() {
                 if inner == quote {
