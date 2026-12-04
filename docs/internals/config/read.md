@@ -285,22 +285,6 @@ like any other run; neither the parser nor serde writes one, and a run is not
 let through for want of its closing quote. N counts what the message shows
 between the delimiters, escapes included.
 
-A backtick run that opens straight after `unknown field`, `unknown variant`,
-`duplicate key`, `dotted key` or `in table` and a space (`KEY_LEADS`) holds a
-key, a variant or a table's dotted name, and a quoted TOML key may hold a
-backtick, which serde and the parser do not escape. So that run does not end at
-the next backtick: `key_end` ends it by what stands before it. After `unknown
-field` or `unknown variant` it ends at the backtick that begins the last
-occurrence, in the rest of the message, of a comma and `expected` or a comma and
-`there are no` (`KEY_CLOSERS`); what serde writes after that is its own list.
-After `duplicate key`, unless the message ends with `in document root`, it ends
-at the first backtick that `in table` and a second backtick follow, and the
-table's name, the file's text as the key is, runs to the message's last
-backtick. A name that holds that separator cannot be told from a key and a
-table's name, so its first part is measured as the key and all the rest as the
-table's name. Every other such run, and one with none of those texts after it,
-ends at the message's last backtick.
-
 ## `fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {`
 
 The longest a run may be where it stands, and what it leaves for the next
@@ -325,10 +309,14 @@ through it: the warning for an unknown key in a pool, the refusals of an
 unknown key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]` in
 `super::parse`, and the warning for an unknown `[routing]` kind in `super`. The
 note naming the settings a machine-level file supplies (`super::layers`) names
-each key of its dotted paths through it too. A
-credential pasted as a key is then withheld wherever the key is named, as the
-refusals that `toml` itself makes withhold it. A value, and a pool's or a
-gate's name, are not keys this names.
+each key of its dotted paths through it too.
+The refusal of a `[runner.credential_volumes]` entry names its agent id
+through it as well. A refusal that `toml` or serde writes does not pass
+through it: `redact_quoted` measures that message's quoted runs and ends a
+backticked name at the next backtick, so a name that holds a backtick is
+measured in pieces. A dotted spelling is several keys, each measured alone, so
+the note shows a path of keys of 64 characters or fewer whole, whatever its
+joined length. A value, and a pool's or a gate's name, are not keys this names.
 
 ## `fn absent(tag: &str, required: bool) -> FileSnapshot {`
 

@@ -814,11 +814,14 @@ interpreted. With one, three things happen in an order that is the design:
    a `[[gates]]` entry, whose array the merge replaces whole. Those passes'
    warnings are never shown; if either cannot be made, or gives a different
    number of warnings, nothing is dropped.
-   Each comparison pass reads a copy of its table, `machine_table` taken before
-   the merge consumes the machine file's table and `merged_table` before the
-   conversion consumes the merged one, and is given a copy of its file's path:
-   reading a table into the raw settings consumes it, and `interpret` takes its
-   path by value, so a second reading needs its own of each.
+   Each comparison pass reads what its shown pass read: the machine file's text,
+   parsed again, and a copy of the merged table (`merged_table`, taken before
+   the conversion consumes it). Read from the machine file's table, a date would
+   be a string and a shape the text reading accepts could be refused, and the
+   two passes would not warn alike. They run only when both shown passes warned,
+   since otherwise nothing can be dropped. The machine pass is given a copy of
+   its file's path, which the swap reads after it; the merged pass takes the
+   repository's path itself.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.
