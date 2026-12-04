@@ -281,12 +281,13 @@ loader, when it would refuse the settings, reads them again keeping only `[capac
 whether any pool is asked. It escapes each of the loader's warnings with `escape_warning`. When the
 configuration cannot be loaded or is refused, it returns the loader's error alone: the warnings
 gathered before the refusal are not given back (CW-05), because the unknown-key warning names the
-key whole; it reads no environment and builds no runner. Else it takes one snapshot of the
-environment, calling `environment` once, and calls `read` with the configuration's pools, its
-runner's kind (`config.runner.kind`), the snapshot, `KeyCase::current()`, `build` and the clock:
-`now`, or `crate::util::unix_seconds_now` when that is `None`. It hands back
-`WindowsRead { document, warnings }`, and the error `read` returns carries the same warnings.
-`upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
+key whole; it takes no snapshot of the environment (it does not call `environment`) and builds no
+runner; the loader may already have read `HOME`, to find the machine-level settings when `--pools`
+is not given. Else it takes one snapshot of the environment, calling `environment` once, and calls
+`read` with the configuration's pools, its runner's kind (`config.runner.kind`), the snapshot,
+`KeyCase::current()`, `build` and the clock: `now`, or `crate::util::unix_seconds_now` when that is
+`None`. It hands back `WindowsRead { document, warnings }`, and the error `read` returns carries the
+same warnings. `upstroke capacity --windows` passes it `|| std::env::vars_os().collect()`,
 `tracker::windows::host_runner` and `None`, and gives what it gets to `print_windows`.
 
 The reader's limits:
