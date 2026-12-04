@@ -106,31 +106,33 @@ With `--windows`, the command prints no report. It asks each Claude Code subscri
 CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
 warning the configuration gave goes to standard error first, one line each, with each backslash
 doubled and each control character and each character above U+007E written as `\uXXXX` (one for
-each UTF-16 unit), so that two different warnings never print as the same line. The configuration
-is read by the loader a fresh schema-4 run uses, not as the report reads it: what that loader
-refuses is refused here, because the runner is read from it (§13 says what this does not cover).
-When the configuration is refused, only the refusal is printed, as the `error:` line: no warning
-gathered before it is printed with it, so an earlier pool's warning is not shown until the refusal
-is fixed (CW-05). It is printed as an `error:` reason is (above): a line feed inside it starts an
-indented line, where the report's reading printed the same refusal as one warning line. The
-document lists every pool of the pools file, in order, as `read`, `unavailable` or `not-asked`,
-with the reason for each that was not read. The reasons are codes, and the set can grow while
-`schema` stays 1: a reader goes by `state`. The command exits 0 when every write of the document
-and the flush reported success, whatever each pool's state. It exits 1, with an `error:` line on
-standard error, when the configuration cannot be read or is refused, when a CLI it started could
-not be shown to have ended, or when a write of the document or the flush reports an error; standard
-output may then hold nothing, a part of the document or all of it but its last byte, and none of it
-is to be used. Exit 0 does not show that a document was delivered: a standard output that is
-closed, or open for reading only, reports no error (Rust's standard output takes a bad descriptor
-as written; seen on Linux), and the command then exits 0 having written nothing. If standard error
-refuses that line too, the command panics, as every command does then. A reader uses a document
-only when the exit is 0 and standard output holds one whole JSON document of `schema` 1, and a
-window only when its pool and the window are both `read`. It judges a figure's age from `as_of`
-against its own clock (`age_seconds` is `received_at` less `as_of`, never below 0: the time the CLI
-took to finish and be collected, any difference between the provider's clock and this machine's,
-and the age of a copy the CLI answered from all count in it, and it does not say which), treats a
-window whose `resets_at` has passed as reset, and reads standard error: a configuration warning
-there can mean a pool was asked under another account than its file intended.
+each UTF-16 unit), so that two different warnings never print as the same line. That keeps two
+different texts apart, not two pools: the loader writes a pool's name and its agent's name into one
+text, and two pools can give the same one. The configuration is read by the loader a fresh schema-4
+run uses, not as the report reads it: what that loader refuses is refused here, because the runner
+is read from it (§13 says what this does not cover). When the configuration is refused, only the
+refusal is printed, as the `error:` line: no warning gathered before it is printed with it, so an
+earlier pool's warning is not shown until the refusal is fixed (CW-05). It is printed as an
+`error:` reason is (above): a line feed inside it starts an indented line, where the report's
+reading printed the same refusal as one warning line. The document lists every pool of the pools
+file, in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was not
+read. The reasons are codes, and the set can grow while `schema` stays 1: a reader goes by `state`.
+The command exits 0 when every write of the document and the flush reported success, whatever each
+pool's state. It exits 1, with an `error:` line on standard error, when the configuration cannot be
+read or is refused, when a CLI it started could not be shown to have ended, or when a write of the
+document or the flush reports an error; standard output may then hold nothing, a part of the
+document or all of it but its last byte, and none of it is to be used. Exit 0 does not show that a
+document was delivered: a standard output that is closed, or open for reading only, reports no
+error (Rust's standard output takes a bad descriptor as written; seen on Linux), and the command
+then exits 0 having written nothing. If standard error refuses that line too, the command panics,
+as every command does then. A reader uses a document only when the exit is 0 and standard output
+holds one whole JSON document of `schema` 1, and a window only when its pool and the window are
+both `read`. It judges a figure's age from `as_of` against its own clock (`age_seconds` is
+`received_at` less `as_of`, never below 0: the time the CLI took to finish and be collected, any
+difference between the provider's clock and this machine's, and the age of a copy the CLI answered
+from all count in it, and it does not say which), treats a window whose `resets_at` has passed as
+reset, and reads standard error: a configuration warning there can mean a pool was asked under
+another account than its file intended.
 
 **`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
 subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under

@@ -192,8 +192,10 @@ backslash, `u` and four lowercase hexadecimal digits; then `escape_above_ascii` 
 above. The result holds U+0020 to U+007E only, so `crate::util::terminal::one_line` returns it
 unchanged. It is one-to-one: reading the result from its start, each backslash begins either a
 doubled backslash or `u` and four digits (a character above U+FFFF takes two such escapes, one for
-each UTF-16 unit), so two different warnings never print as the same line. It is not the document's
-spelling of a name: the document writes `"` as `\"` and a line feed as `\n`.
+each UTF-16 unit), so two different warnings never print as the same line. Two pools can still give
+the same warning: the loader writes a pool's name and its agent's name into one text, and different
+names can make the same text. It is not the document's spelling of a name: the document writes `"`
+as `\"` and a line feed as `\n`.
 
 ## `pub(crate) fn read<R: Runner>(`
 
