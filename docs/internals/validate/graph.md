@@ -23,6 +23,12 @@ or a refusal, never an index, an `unwrap_or` or an `unreachable!`, and the
 second attribute below is what makes that a build error rather than a
 reading.
 
+`check_graph` is visible to the crate, not only to `super`, so that the
+planner's judge in `crate::planner::reply` applies the same check `analyze`
+does to the plan it reads from a reply. There, a warning the check adds
+refuses the reply, where `analyze` only reports it. Its behaviour is
+unchanged; only its visibility changed.
+
 **The denial is restored rather than inherited.** `super` carries
 `#![allow(clippy::disallowed_methods)]` because `write_normalized_json`
 writes the normalized plan with `fs::write`, and a module-level allow reaches

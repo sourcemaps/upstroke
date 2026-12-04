@@ -11,6 +11,7 @@ pub(super) struct Section {
     pub(super) title: String,
     pub(super) content: Range<usize>,
     pub(super) inline_annotations: Vec<String>,
+    pub(super) heading_start: usize,
 }
 
 struct HeadingScan {
@@ -72,6 +73,7 @@ pub(super) fn split_sections(raw: &str, warnings: &mut Vec<String>) -> Vec<Secti
                         title,
                         content: scan.span.end..raw.len(),
                         inline_annotations: scan.annotations,
+                        heading_start: scan.span.start,
                     });
                 }
             }
