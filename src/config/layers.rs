@@ -27,6 +27,7 @@
 
 use std::path::Path;
 
+use super::bounded_name;
 use crate::error::UpstrokeError;
 
 /// `over` laid on `base`: tables merge, everything else replaces.
@@ -47,8 +48,10 @@ pub(super) fn merge(mut base: toml::Table, over: toml::Table) -> toml::Table {
 /// `over` leaves alone, in `base`'s own (sorted) order.
 ///
 /// This is what the loader reports, so an operator reading a run's warnings
-/// can see which of its settings came from outside the repository. An array
-/// is one leaf, because it is replaced as one.
+/// can see which of its settings came from outside the repository. Each key in
+/// a path is named as `bounded_name` names it, so a key past 64 characters, a
+/// credential pasted as a routing kind say, is shown by its length alone. An
+/// array is one leaf, because it is replaced as one.
 pub(super) fn supplied(base: &toml::Table, over: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
     collect(base, Some(over), "", &mut out);
@@ -57,10 +60,11 @@ pub(super) fn supplied(base: &toml::Table, over: &toml::Table) -> Vec<String> {
 
 fn collect(base: &toml::Table, over: Option<&toml::Table>, prefix: &str, out: &mut Vec<String>) {
     for (key, value) in base {
+        let shown = bounded_name(key);
         let path = if prefix.is_empty() {
-            key.clone()
+            shown
         } else {
-            format!("{prefix}.{key}")
+            format!("{prefix}.{shown}")
         };
         match (value, over.and_then(|over| over.get(key))) {
             (toml::Value::Table(beneath), None) => collect(beneath, None, &path, out),
@@ -214,6 +218,28 @@ mod tests {
         );
         assert!(supplied(&machine, &machine).is_empty());
         assert!(supplied(&toml::Table::new(), &repo).is_empty());
+    }
+
+    #[test]
+    fn supplied_names_a_key_past_sixty_four_characters_by_its_length_alone() {
+        let named = format!("github_pat_{}", "Z".repeat(53));
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let machine = table(&format!(
+            "[routing]\n{named} = {{ chain = [\"small\"] }}\n{pasted} = {{ chain = [\"small\"] }}\n"
+        ));
+        let shown = supplied(&machine, &toml::Table::new());
+        assert!(
+            shown
+                == vec![
+                    format!("routing.{named}.chain"),
+                    "routing.<redacted: 65 characters>.chain".to_owned(),
+                ],
+            "a key of 64 characters is named whole and a longer one by its length alone"
+        );
+        assert!(
+            !shown.iter().any(|path| path.contains(&pasted)),
+            "a key past 64 characters must not be repeated"
+        );
     }
 
     #[test]
