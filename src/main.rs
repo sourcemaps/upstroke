@@ -69,12 +69,12 @@ enum Command {
         #[arg(long)]
         pools: Option<PathBuf>,
         #[arg(
-            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do"
+            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code it starts, as an agent's requests in a run are the agent's"
         )]
         #[arg(long)]
         refresh: bool,
         #[arg(
-            help = "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each"
+            help = "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each"
         )]
         #[arg(long, conflicts_with_all = ["refresh", "scope"])]
         windows: bool,
@@ -658,8 +658,8 @@ mod tests {
                 &[
                     "Repo config path (default: ./upstroke.toml, optional)",
                     "Pools file path (default: ~/.upstroke/pools.toml)",
-                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag and --windows cause a network request; run and resume never do",
-                    "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each",
+                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code it starts, as an agent's requests in a run are the agent's",
+                    "Ask each Claude Code subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its profile directory held when the answer was made, and the answer carries one time for all its figures (as_of), not a time for each",
                     "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
                 ],
             ),
@@ -732,6 +732,19 @@ mod tests {
                         "{name} {flag} must explain {meaning:?}: {help}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_capacity_help_no_longer_says_that_run_and_resume_make_no_request() {
+        for flag in ["-h", "--help"] {
+            let help = rendered_cli_help(&["upstroke", "capacity", flag]);
+            for retired in ["run and resume never do", "cause a network request"] {
+                assert!(
+                    !help.contains(retired),
+                    "capacity {flag} must not say {retired:?}: {help}"
+                );
             }
         }
     }
@@ -1750,6 +1763,25 @@ mod tests {
             "error: printing the window reader's warnings: the reader went away"
         );
         assert!(printed.is_empty(), "the document went out first");
+    }
+
+    #[test]
+    fn print_windows_writes_an_escaped_warning_byte_for_byte() {
+        let warning = r"[pools.a\u0009b] [pools.c\\d]";
+        assert_eq!(warning.chars().count(), 29);
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![warning.to_owned()],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        print_windows(&mut out, &mut err, &read).expect("an in-memory writer takes it all");
+        assert_eq!(err, format!("warning: {warning}\n").as_bytes());
+        let document = read.document.render_json().expect("renders");
+        assert_eq!(out, document.as_bytes());
     }
 
     fn capacity_arm(source: &str) -> Option<String> {

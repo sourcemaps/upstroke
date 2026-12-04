@@ -314,7 +314,7 @@ pub fn read_windows<R: Runner>(
     now: Option<&dyn Fn() -> u64>,
 ) -> Result<WindowsRead, UpstrokeError> {
     let mut warnings = Vec::new();
-    let loaded = crate::config::load_for_report(
+    let loaded = crate::config::load(
         opts.config_path.as_deref(),
         &opts.repo_root,
         opts.pools_path.as_deref(),
@@ -322,15 +322,19 @@ pub fn read_windows<R: Runner>(
     );
     let warnings: Vec<String> = warnings
         .iter()
-        .map(|warning| windows::escape_above_ascii(warning))
+        .map(|warning| windows::escape_warning(warning))
         .collect();
-    let config = match loaded {
-        Ok(config) => config,
-        Err(error) => return Err(error.with_warnings(warnings)),
-    };
+    let config = loaded?;
     let snapshot = environment();
     let clock = now.unwrap_or(&crate::util::unix_seconds_now);
-    match windows::read(&config.pools, snapshot, KeyCase::current(), build, clock) {
+    match windows::read(
+        &config.pools,
+        config.runner.kind,
+        snapshot,
+        KeyCase::current(),
+        build,
+        clock,
+    ) {
         Ok(document) => Ok(WindowsRead { document, warnings }),
         Err(error) => Err(error.with_warnings(warnings)),
     }
@@ -2155,7 +2159,7 @@ profiel = \"/nowhere\"
     fn escaped_warnings(machine: &Machine) -> Vec<String> {
         let options = windows_options(machine);
         let mut warnings = Vec::new();
-        let config = crate::config::load_for_report(
+        let config = crate::config::load(
             None,
             &options.repo_root,
             options.pools_path.as_deref(),
@@ -2165,7 +2169,7 @@ profiel = \"/nowhere\"
         assert_eq!(config.pools.len(), 1, "{warnings:?}");
         warnings
             .iter()
-            .map(|warning| windows::escape_above_ascii(warning))
+            .map(|warning| windows::escape_warning(warning))
             .collect()
     }
 
@@ -2190,13 +2194,13 @@ profiel = \"/nowhere\"
     }
 
     /// A runner whose every run ends in an error of fate `Unresolved`. It
-    /// counts its runs where the test reads them after the reader drops it.
-    #[derive(Default)]
-    struct Unresolving {
-        runs: std::sync::Arc<AtomicUsize>,
+    /// counts its runs on a counter the test lends it, which the test reads
+    /// after the reader drops the runner.
+    struct Unresolving<'a> {
+        runs: &'a AtomicUsize,
     }
 
-    impl Runner for Unresolving {
+    impl Runner for Unresolving<'_> {
         fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
             self.runs.fetch_add(1, Ordering::SeqCst);
             let source = UpstrokeError::Refused {
@@ -2215,6 +2219,7 @@ profiel = \"/nowhere\"
         );
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || {
@@ -2223,7 +2228,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2245,6 +2250,7 @@ profiel = \"/nowhere\"
         let machine = Machine::new("tracker-windows-not-toml", "this is not TOML\n");
         let environment_reads = Cell::new(0);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &windows_options(&machine),
             || {
@@ -2253,7 +2259,7 @@ profiel = \"/nowhere\"
             },
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2274,12 +2280,13 @@ profiel = \"/nowhere\"
     fn read_windows_hands_back_the_configurations_warnings() {
         let machine = Machine::new("tracker-windows-warnings", MISSPELLED);
         let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
         let read = read_windows(
             &windows_options(&machine),
             || holding("ANTHROPIC_API_KEY"),
             |_| {
                 builds.set(builds.get() + 1);
-                Unresolving::default()
+                Unresolving { runs: &runs }
             },
             Some(&|| NOON),
         )
@@ -2304,12 +2311,11 @@ profiel = \"/nowhere\"
     #[test]
     fn read_windows_keeps_the_configurations_warnings_when_it_fails() {
         let machine = Machine::new("tracker-windows-warnings-kept", MISSPELLED);
-        let runner = Unresolving::default();
-        let runs = std::sync::Arc::clone(&runner.runs);
+        let runs = AtomicUsize::new(0);
         let refused = read_windows(
             &windows_options(&machine),
             || holding("PATH"),
-            |_| runner,
+            |_| Unresolving { runs: &runs },
             Some(&|| NOON),
         )
         .expect_err("an unresolved run fails the read");
@@ -2323,5 +2329,255 @@ profiel = \"/nowhere\"
         );
         assert_escaped(&warned.warnings);
         assert_eq!(warned.warnings, escaped_warnings(&machine));
+    }
+
+    #[test]
+    fn read_windows_refuses_settings_the_runs_loader_refuses_and_reads_nothing_else() {
+        let machine = Machine::new(
+            "tracker-windows-refused-settings",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n\
+             credential_volumes = { claude-code = \"worker-b\" }\n[engine]\nmax_paralel = 2\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
+        let refused = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving { runs: &runs }
+            },
+            Some(&|| NOON),
+        )
+        .expect_err("a run refuses an unknown key in [engine], and so does the reader");
+        assert!(
+            matches!(refused, UpstrokeError::Config { .. }),
+            "the refusal is the settings' own, as a run would give it"
+        );
+        assert!(
+            refused.to_string().contains("max_paralel"),
+            "the refusal is of the misspelled key, not of anything else in the settings"
+        );
+        assert_eq!(
+            environment_reads.get(),
+            0,
+            "the environment was read under settings a run refuses"
+        );
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_asks_no_pool_under_a_container_runner() {
+        let machine = Machine::new(
+            "tracker-windows-container",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n\
+             credential_volumes = { claude-code = \"worker-b\" }\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
+        let read = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving { runs: &runs }
+            },
+            Some(&|| NOON),
+        )
+        .expect("a container runner refuses nothing");
+        let expected = windows::PoolReading {
+            pool: "worker".to_owned(),
+            agent: "claude-code".to_owned(),
+            account: Some(windows::Account::Default),
+            state: windows::PoolState::NotAsked(windows::Reason::RunnerIsContainer),
+        };
+        assert_eq!(read.document.pools, [expected]);
+        assert_eq!(environment_reads.get(), 1);
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_asks_no_pool_under_a_container_runner_with_no_credential_volume() {
+        let machine = Machine::new(
+            "tracker-windows-container-no-volume",
+            "[pools.worker]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        );
+        let repo_config = machine.tree.path().join("repo.toml");
+        std::fs::write(
+            &repo_config,
+            "[runner]\nkind = \"container\"\nimage = \"fixture:local\"\n",
+        )
+        .expect("the repository config");
+        let options = WindowsOptions {
+            config_path: Some(repo_config),
+            ..windows_options(&machine)
+        };
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
+        let read = read_windows(
+            &options,
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving { runs: &runs }
+            },
+            Some(&|| NOON),
+        )
+        .expect("a container runner with no credential volume refuses nothing");
+        let expected = windows::PoolReading {
+            pool: "worker".to_owned(),
+            agent: "claude-code".to_owned(),
+            account: Some(windows::Account::Default),
+            state: windows::PoolState::NotAsked(windows::Reason::RunnerIsContainer),
+        };
+        assert_eq!(read.document.pools, [expected]);
+        assert_eq!(environment_reads.get(), 1);
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_gives_a_refusal_alone_and_not_the_warnings_gathered_before_it() {
+        let key = format!("github_pat_{}", "Z".repeat(54));
+        let pools = format!(
+            "[pools.first]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n\
+             {key} = 1\n[pools.second]\nkind = \"nonsense\"\nagent = \"claude-code\"\n"
+        );
+        let machine = Machine::new("tracker-windows-refusal-alone", &pools);
+        let environment_reads = Cell::new(0);
+        let builds = Cell::new(0);
+        let runs = AtomicUsize::new(0);
+        let refused = read_windows(
+            &windows_options(&machine),
+            || {
+                environment_reads.set(environment_reads.get() + 1);
+                holding("PATH")
+            },
+            |_| {
+                builds.set(builds.get() + 1);
+                Unresolving { runs: &runs }
+            },
+            Some(&|| NOON),
+        )
+        .expect_err("a pool of an unknown kind is refused");
+        assert!(
+            matches!(refused, UpstrokeError::Config { .. }),
+            "the refusal comes back bare, with no warning wrapped around it"
+        );
+        let text = refused.to_string();
+        assert!(
+            !text.contains(&key),
+            "the refusal carries the unknown key's warning, which names the key whole"
+        );
+        assert!(
+            !text.contains("warnings:"),
+            "the refusal carries the warnings gathered before it"
+        );
+        assert_eq!(
+            environment_reads.get(),
+            0,
+            "the environment was read before the pools file"
+        );
+        assert_eq!(builds.get(), 0, "a runner was built");
+    }
+
+    #[test]
+    fn read_windows_gives_two_names_that_differ_by_an_escape_two_different_warnings() {
+        let pools = "\
+[pools.\"\u{e9}\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+
+[pools.'\\u00e9']
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+";
+        let machine = Machine::new("tracker-windows-escape-collision", pools);
+        let runs = AtomicUsize::new(0);
+        let read = read_windows(
+            &windows_options(&machine),
+            || holding("ANTHROPIC_API_KEY"),
+            |_| Unresolving { runs: &runs },
+            Some(&|| NOON),
+        )
+        .expect("a misspelled key is a warning, not a refusal");
+        let named: Vec<&String> = read
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("profiel"))
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", read.warnings);
+        assert_ne!(named[0], named[1], "two pools print the same warning");
+    }
+
+    #[test]
+    fn read_windows_gives_names_that_differ_by_a_tab_and_a_space_two_different_printed_lines() {
+        let pools = "\
+[pools.\"a\\tb\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+
+[pools.\"a b\"]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profiel = \"/intended\"
+";
+        let machine = Machine::new("tracker-windows-tab-collision", pools);
+        let runs = AtomicUsize::new(0);
+        let read = read_windows(
+            &windows_options(&machine),
+            || holding("ANTHROPIC_API_KEY"),
+            |_| Unresolving { runs: &runs },
+            Some(&|| NOON),
+        )
+        .expect("a misspelled key is a warning, not a refusal");
+        let named: Vec<&String> = read
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains("profiel"))
+            .collect();
+        assert_eq!(named.len(), 2, "{:?}", read.warnings);
+        let mut lines = Vec::new();
+        for warning in named {
+            let unprinted = format!("warning: {warning}");
+            let line = crate::util::terminal::one_line(unprinted.clone());
+            assert_eq!(line, unprinted, "print_windows changes the warning");
+            lines.push(line);
+        }
+        assert_ne!(lines[0], lines[1], "two pools print the same line");
     }
 }

@@ -18,6 +18,7 @@ use crate::capacity::{Pool, PoolKind};
 use crate::error::{ProcessFate, UpstrokeError};
 use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
 use crate::runner::{Runner, RunnerRequest};
+use crate::topology::events::RunnerKind;
 use crate::util::rfc3339_utc;
 
 mod claude;
@@ -102,6 +103,7 @@ pub enum Model {
 pub enum Reason {
     NotASubscriptionPool,
     NoWindowReaderForAgent,
+    RunnerIsContainer,
     OverrideVariableSet,
     ProfileNotAbsolute,
     ProfileMissing,
@@ -133,9 +135,10 @@ impl Model {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 18] = [
+    pub const ALL: [Reason; 19] = [
         Reason::NotASubscriptionPool,
         Reason::NoWindowReaderForAgent,
+        Reason::RunnerIsContainer,
         Reason::OverrideVariableSet,
         Reason::ProfileNotAbsolute,
         Reason::ProfileMissing,
@@ -158,6 +161,7 @@ impl Reason {
         match self {
             Reason::NotASubscriptionPool => "not-a-subscription-pool",
             Reason::NoWindowReaderForAgent => "no-window-reader-for-agent",
+            Reason::RunnerIsContainer => "runner-is-container",
             Reason::OverrideVariableSet => "override-variable-set",
             Reason::ProfileNotAbsolute => "profile-not-absolute",
             Reason::ProfileMissing => "profile-missing",
@@ -296,12 +300,25 @@ pub(super) fn escape_above_ascii(text: &str) -> String {
     escaped
 }
 
+pub(super) fn escape_warning(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => escaped.push_str("\\\\"),
+            '\0'..='\u{1f}' => escaped.push_str(&format!("\\u{:04x}", u32::from(character))),
+            _ => escaped.push(character),
+        }
+    }
+    escape_above_ascii(&escaped)
+}
+
 pub fn host_runner(base: Vec<(OsString, OsString)>) -> HostRunner {
     HostRunner::new().with_environment(HostEnvironment::with_base(base, KeyCase::current()))
 }
 
 pub(crate) fn read<R: Runner>(
     pools: &[Pool],
+    runner: RunnerKind,
     environment: Vec<(OsString, OsString)>,
     case: KeyCase,
     start: impl FnOnce(Vec<(OsString, OsString)>) -> R,
@@ -329,7 +346,7 @@ pub(crate) fn read<R: Runner>(
     let mut slots = Vec::new();
     let mut readings = Vec::new();
     for pool in pools {
-        let (account, key) = placed(pool, overridden, inherited.as_ref());
+        let (account, key) = placed(pool, runner, overridden, inherited.as_ref());
         let slot = key.and_then(|key| slot_of(&mut keys, key, &pool.name));
         readings.push(PoolReading {
             pool: pool.name.clone(),
@@ -374,6 +391,7 @@ fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
 
 fn placed(
     pool: &Pool,
+    runner: RunnerKind,
     overridden: bool,
     inherited: Option<&PathBuf>,
 ) -> (Option<Account>, Result<Option<PathBuf>, Reason>) {
@@ -383,8 +401,14 @@ fn placed(
     if pool.agent != crate::agent::claude::ADAPTER_ID {
         return (None, Err(Reason::NoWindowReaderForAgent));
     }
-    let relative = inherited
-        .is_some_and(|directory| !directory.as_os_str().is_empty() && !directory.is_absolute());
+    if runner == RunnerKind::Container {
+        let account = match pool.profile {
+            Some(_) => Account::Profile,
+            None => Account::Default,
+        };
+        return (Some(account), Err(Reason::RunnerIsContainer));
+    }
+    let relative = inherited.is_some_and(|directory| !directory.is_absolute());
     match pool.profile.as_deref() {
         Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
         None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
@@ -736,10 +760,11 @@ mod tests {
     }
 
     #[test]
-    fn the_eighteen_reason_codes_are_these_in_this_order_and_no_two_alike() {
+    fn the_nineteen_reason_codes_are_these_in_this_order_and_no_two_alike() {
         let codes = [
             "not-a-subscription-pool",
             "no-window-reader-for-agent",
+            "runner-is-container",
             "override-variable-set",
             "profile-not-absolute",
             "profile-missing",
@@ -760,7 +785,7 @@ mod tests {
         let printed = Reason::ALL.map(Reason::code);
         assert_eq!(printed, codes);
         let distinct = printed.iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(distinct.len(), 18);
+        assert_eq!(distinct.len(), 19);
         for (reason, code) in Reason::ALL.into_iter().zip(codes) {
             let state = PoolState::NotAsked(reason);
             let value = read_back(vec![pool("p", "claude-code", None, state)]);
@@ -841,7 +866,7 @@ mod tests {
     use std::collections::{BTreeSet, VecDeque};
     use std::path::MAIN_SEPARATOR;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Mutex, PoisonError};
 
     use crate::agent::claude::ADAPTER_ID;
     use crate::runner::{AgentId, RunFuture, RunnerCall, RunnerError};
@@ -858,14 +883,14 @@ mod tests {
         ("ANTHROPIC_BASE_URL", "https://sentinel.example"),
     ];
 
-    struct Recorded {
-        requests: Arc<Mutex<Vec<RunnerRequest>>>,
+    struct Recorded<'a> {
+        requests: &'a Mutex<Vec<RunnerRequest>>,
         outcomes: Mutex<VecDeque<Result<ProcessOutput, RunnerError>>>,
-        clock: Arc<AtomicU64>,
+        clock: &'a AtomicU64,
         step: u64,
     }
 
-    impl Runner for Recorded {
+    impl Runner for Recorded<'_> {
         fn run<'a>(&'a self, request: &'a RunnerRequest, _call: RunnerCall<'a>) -> RunFuture<'a> {
             Box::pin(async move {
                 self.requests
@@ -984,25 +1009,35 @@ mod tests {
         outcomes: Vec<Result<ProcessOutput, RunnerError>>,
         step: u64,
     ) -> Asked {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let clock = Arc::new(AtomicU64::new(ASKED_AT));
-        let runner = Recorded {
-            requests: Arc::clone(&requests),
+        ask_under(RunnerKind::Host, pools, variables, case, outcomes, step)
+    }
+
+    fn ask_under(
+        runner: RunnerKind,
+        pools: &[Pool],
+        variables: &[(&str, &str)],
+        case: KeyCase,
+        outcomes: Vec<Result<ProcessOutput, RunnerError>>,
+        step: u64,
+    ) -> Asked {
+        let requests = Mutex::new(Vec::new());
+        let clock = AtomicU64::new(ASKED_AT);
+        let recorded = Recorded {
+            requests: &requests,
             outcomes: Mutex::new(VecDeque::from(outcomes)),
-            clock: Arc::clone(&clock),
+            clock: &clock,
             step,
         };
         let mut started = Vec::new();
         let start = |given: Vec<(OsString, OsString)>| {
             started.push(given);
-            runner
+            recorded
         };
         let now = || clock.load(Ordering::SeqCst);
-        let result = read(pools, environment(variables), case, start, &now);
+        let result = read(pools, runner, environment(variables), case, start, &now);
         let seen = requests
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
         Asked {
             result,
             started,
@@ -1246,9 +1281,31 @@ mod tests {
 
     #[test]
     fn a_profile_that_is_relative_missing_not_a_directory_or_unreadable_is_not_asked() {
+        let temporary =
+            std::path::absolute(std::env::temp_dir()).expect("the temporary directory is absolute");
+        let nearest = temporary
+            .ancestors()
+            .find(|ancestor| ancestor.to_str().is_some())
+            .expect("an absolute path's root is Unicode");
+        let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let tag = "windows-missing-profile";
+        let acquired = crate::rundir::scratch_tree::acquire(nearest, tag)
+            .or_else(|_| crate::rundir::scratch_tree::acquire(&checkout, tag));
+        let tree = match acquired {
+            Ok(tree) => tree,
+            Err(refusal) => panic!(
+                "a scratch tree for `{tag}` under {} or {}: {refusal:?}",
+                nearest.display(),
+                checkout.display()
+            ),
+        };
+        let missing = tree.path().join("no-such-profile");
+        let missing_text = missing
+            .to_str()
+            .expect("a Unicode parent and an ASCII name make a Unicode path");
         let profiles = [
             String::from("src"),
-            directory(&["no-such-profile"]),
+            String::from(missing_text),
             directory(&["Cargo.toml"]),
             directory(&["a\0b"]),
         ];
@@ -1268,6 +1325,8 @@ mod tests {
         assert_eq!(accounts(&document), [Some(Account::Profile); 4]);
         assert!(asked.started.is_empty());
         assert!(asked.requests.is_empty());
+        assert!(missing.starts_with(tree.path()));
+        drop(tree);
     }
 
     #[test]
@@ -1298,6 +1357,62 @@ mod tests {
                 PoolState::NotAsked(Reason::NoWindowReaderForAgent),
             ),
         ];
+        assert_eq!(document.pools, expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn under_a_container_runner_no_claude_code_pool_is_asked_and_no_runner_is_built() {
+        let src = directory(&["src"]);
+        let credits = Pool {
+            kind: PoolKind::Credits,
+            ..claude_pool("credits", Some(src.as_str()))
+        };
+        let codex = Pool {
+            agent: String::from("codex"),
+            ..claude_pool("codex-window", Some(src.as_str()))
+        };
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("default", None),
+            credits,
+            codex,
+        ];
+        let keys = [("ANTHROPIC_API_KEY", "set")];
+        let container = RunnerKind::Container;
+        let asked = ask_under(container, &pools, &keys, KeyCase::Sensitive, Vec::new(), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = [
+            PoolState::NotAsked(Reason::RunnerIsContainer),
+            PoolState::NotAsked(Reason::RunnerIsContainer),
+            PoolState::NotAsked(Reason::NotASubscriptionPool),
+            PoolState::NotAsked(Reason::NoWindowReaderForAgent),
+        ];
+        assert_eq!(states(&document), expected);
+        let expected = [Some(Account::Profile), Some(Account::Default), None, None];
+        assert_eq!(accounts(&document), expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+    }
+
+    #[test]
+    fn under_a_container_runner_a_profiled_pool_with_no_override_is_not_asked() {
+        let src = directory(&["src"]);
+        let unreadable = directory(&["a\0b"]);
+        let pools = [
+            claude_pool("profiled", Some(src.as_str())),
+            claude_pool("relative", Some("src")),
+            claude_pool("unreadable", Some(unreadable.as_str())),
+        ];
+        let container = RunnerKind::Container;
+        let asked = ask_under(container, &pools, &[], KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let not_asked = PoolState::NotAsked(Reason::RunnerIsContainer);
+        let expected: Vec<PoolReading> = ["profiled", "relative", "unreadable"]
+            .into_iter()
+            .map(|name| pool(name, ADAPTER_ID, Some(Account::Profile), not_asked.clone()))
+            .collect();
         assert_eq!(document.pools, expected);
         assert!(asked.started.is_empty());
         assert!(asked.requests.is_empty());
@@ -1377,10 +1492,12 @@ mod tests {
         assert_eq!(credential_profiles(&asked.requests), under(&["docs"]));
         let empty = [("CLAUDE_CONFIG_DIR", "")];
         let asked = ask_with(&pools, &empty, KeyCase::Sensitive, answered(1), 1);
-        let document = asked.result.expect("the pool is read");
-        assert_eq!(received(&document), [ASKED_AT + 1]);
-        let expected = [Some(PathBuf::from(""))];
-        assert_eq!(credential_profiles(&asked.requests), expected);
+        let document = asked.result.expect("the read succeeds");
+        let not_absolute = PoolState::NotAsked(Reason::ProfileNotAbsolute);
+        let expected = pool("default", ADAPTER_ID, Some(Account::Default), not_absolute);
+        assert_eq!(document.pools, [expected]);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
     }
 
     #[test]
@@ -1626,5 +1743,46 @@ mod tests {
              document was printed"
         );
         assert_eq!(refused.to_string(), expected);
+    }
+
+    #[test]
+    fn a_warning_doubles_each_backslash_so_an_escape_and_its_literal_text_differ() {
+        let accented = escape_warning("[pools.\u{e9}]");
+        assert_eq!(accented, "[pools.\\u00e9]");
+        let literal = escape_warning("[pools.\\u00e9]");
+        assert_eq!(literal, "[pools.\\\\u00e9]");
+        assert_ne!(accented, literal, "an escape and its literal text collide");
+    }
+
+    #[test]
+    fn a_warning_holds_printable_ascii_only_so_one_line_changes_nothing() {
+        let mut cases: Vec<(String, String)> = ('\0'..='\u{1f}')
+            .chain(['\u{7f}'])
+            .map(|character| {
+                let escaped = format!("a\\u{:04x}b", u32::from(character));
+                (format!("a{character}b"), escaped)
+            })
+            .collect();
+        for (text, escaped) in [
+            ("a\tb", "a\\u0009b"),
+            ("a\u{7}b", "a\\u0007b"),
+            ("a\u{1b}b", "a\\u001bb"),
+            ("a\u{7f}b", "a\\u007fb"),
+            ("a\u{202e}b", "a\\u202eb"),
+            ("a\u{1f600}b", "a\\ud83d\\ude00b"),
+            ("a b", "a b"),
+        ] {
+            cases.push((text.to_owned(), escaped.to_owned()));
+        }
+        for (text, expected) in &cases {
+            let escaped = escape_warning(text);
+            assert_eq!(&escaped, expected, "{text:?}");
+            assert!(
+                escaped.bytes().all(|byte| (0x20..=0x7e).contains(&byte)),
+                "{text:?} escapes to a byte outside 0x20 to 0x7e: {escaped:?}"
+            );
+            let line = crate::util::terminal::one_line(escaped.clone());
+            assert_eq!(line, escaped, "one_line changed the escape of {text:?}");
+        }
     }
 }

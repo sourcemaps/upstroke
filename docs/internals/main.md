@@ -70,8 +70,9 @@ Pools file path (default: ~/.upstroke/pools.toml)
 ## `enum Command` › `refresh: bool,`
 
 First ask each pool's usage_provider over HTTPS (through curl) and store what
-it reports. Only this flag and --windows cause a network request; run and
-resume never do
+it reports. Its requests are the only network requests upstroke makes of its
+own; a request made under --windows is made by the Claude Code it starts, as
+an agent's requests in a run are the agent's
 
 This is the capacity tracker (DESIGN.md §13), and the arm below is its one
 caller: `upstroke::tracker::refresh` is on the effect denylist, this file's
@@ -86,9 +87,10 @@ variable a pool names in `usage_token_env`.
 
 Ask each Claude Code subscription pool's own CLI for its usage windows and
 print them as JSON in place of the report. No prompt is sent and upstroke
-stores nothing. A pool's reading is of the login its profile directory held
-when the answer was made, and the answer carries one time for all its figures
-(as_of), not a time for each
+stores nothing. A pool that is not asked carries the reason, and under a
+container runner none is asked. A pool's reading is of the login its profile
+directory held when the answer was made, and the answer carries one time for
+all its figures (as_of), not a time for each
 
 ## `enum Command` › `scope: Option<Scope>,`
 
@@ -572,8 +574,10 @@ names. Since 2026-11-23 `capacity --refresh` also starts `curl`, once per
 pool that names a usage provider, through the same host Runner, and since
 2026-12 `capacity --windows` starts Claude Code, at most once per account
 the Claude Code subscription pools use, through a host Runner too: it is the
-same command, so the count stands at two, and the two flags' children are
-the only ones any command starts in order to reach a network.
+same command, so the count stands at two. upstroke's own network requests
+are the ones `curl` makes under `--refresh`; a request made under
+`--windows` is made by the Claude Code it starts, as an agent's requests in
+a run are the agent's.
 
 ## `mod tests` › `fn a_write_command_refuses_before_any_effect_when_containment_fails() {`
 
