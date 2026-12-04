@@ -287,8 +287,9 @@ loader, when it would refuse the settings, reads them again keeping only `[capac
 `[routing.strategy]` (with the pools file), which leaves `[runner]` out, and the runner decides
 whether any pool is asked. It escapes each of the loader's warnings with `escape_warning`. When the
 configuration cannot be loaded or is refused, it returns the loader's error alone: the warnings
-gathered before the refusal are not given back (CW-05), because the unknown-key warning names the
-key whole; it takes no snapshot of the environment (it does not call `environment`) and builds no
+gathered before the refusal are not given back (CW-05), a rule decided when the unknown-key warning
+named the key whole, which it now does only up to 64 characters; the rule stands; it takes no
+snapshot of the environment (it does not call `environment`) and builds no
 runner; the loader may already have read `HOME`, to find the machine-level settings when `--pools`
 is not given. Else it takes one snapshot of the environment, calling `environment` once, and calls
 `read` with the configuration's pools, its runner's kind (`config.runner.kind`), the snapshot,

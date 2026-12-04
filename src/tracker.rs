@@ -2496,9 +2496,10 @@ profiel = \"/nowhere\"
             "the refusal comes back bare, with no warning wrapped around it"
         );
         let text = refused.to_string();
+        assert!(!text.contains(&key), "the refusal names the unknown key");
         assert!(
-            !text.contains(&key),
-            "the refusal carries the unknown key's warning, which names the key whole"
+            !text.contains("unknown key"),
+            "the refusal carries the first pool's unknown-key warning"
         );
         assert!(
             !text.contains("warnings:"),

@@ -235,7 +235,8 @@ fn parse_pool(
 
     for key in raw.unknown.keys() {
         warnings.push(format!(
-            "unknown key `{key}` in [pools.{name}] in {} (ignored)",
+            "unknown key `{}` in [pools.{name}] in {} (ignored)",
+            bounded_name(key),
             path.display()
         ));
     }
@@ -403,6 +404,15 @@ fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {
         Previous::Other
     };
     (longest, next)
+}
+
+pub(super) fn bounded_name(name: &str) -> String {
+    let count = name.chars().count();
+    if count > LONGEST_QUOTED_NAME {
+        format!("<redacted: {count} characters>")
+    } else {
+        name.to_owned()
+    }
 }
 
 #[cfg(test)]
@@ -724,6 +734,38 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_pool_key_is_named_to_sixty_four_characters_and_redacted_past_them() {
+        let path = Path::new("pools.toml");
+        let mut warnings = Vec::new();
+        let named = format!("github_pat_{}", "Z".repeat(53));
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        parse_pool(
+            "p",
+            pool_value(&format!(
+                "kind = \"credits\"\nagent = \"claude-code\"\n{named} = 1\n{pasted} = 1\n"
+            )),
+            path,
+            &any_adapter,
+            &mut warnings,
+        )
+        .expect("an unknown key is a warning, not a refusal");
+        assert!(warnings.len() == 2, "each unknown key must warn once");
+        assert!(
+            warnings[0] == format!("unknown key `{named}` in [pools.p] in pools.toml (ignored)"),
+            "a key of 64 characters must be named in full"
+        );
+        assert!(
+            warnings[1]
+                == "unknown key `<redacted: 65 characters>` in [pools.p] in pools.toml (ignored)",
+            "a key past 64 characters must be redacted to its length"
+        );
+        assert!(
+            !warnings.iter().any(|warning| warning.contains(&pasted)),
+            "a key past 64 characters must not be repeated"
+        );
+    }
+
+    #[test]
     fn unquoted_pasted_token_is_not_echoed_by_configuration_error() {
         use crate::config::{CapturedConfig, EngineLimits, load_captured};
 
@@ -950,6 +992,29 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_quoted(message), expected, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_duplicate_key_refusal_ends_each_run_at_the_next_backtick() {
+        let long = "c".repeat(48);
+        let short = "c".repeat(20);
+        let cases = [
+            (
+                format!("duplicate key `a`b`{long}` in table `d`"),
+                "duplicate key `a`b`<redacted: 48 characters>` in table `d`".to_owned(),
+            ),
+            (
+                format!("duplicate key `\"a`b`{short}\"` in table `pools`"),
+                "duplicate key `\"a`b`<redacted: 21 characters>` in table `pools`".to_owned(),
+            ),
+            (
+                "duplicate key `x` in table ` in table `pools.p`".to_owned(),
+                "duplicate key `x` in table ` in table `pools.p`".to_owned(),
+            ),
+        ];
+        for (message, expected) in cases {
+            assert_eq!(redact_quoted(&message), expected, "{message:?}");
         }
     }
 }
