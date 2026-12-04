@@ -302,6 +302,7 @@ pub(super) fn parse_gates(
     repo_path: &Path,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
+    key_name: fn(&str) -> String,
 ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
     let reading = match limits {
         EngineLimits::Fresh | EngineLimits::Topology | EngineLimits::SequentialResume => {
@@ -345,12 +346,7 @@ pub(super) fn parse_gates(
                 continue;
             }
         };
-        let unknown: Vec<String> = g
-            .unknown
-            .keys()
-            .map(String::as_str)
-            .map(bounded_name)
-            .collect();
+        let unknown: Vec<String> = g.unknown.keys().map(String::as_str).map(key_name).collect();
 
         let (name, cmd) = match (g.name, g.cmd) {
             (Some(name), Some(cmd)) => (name, cmd),
@@ -730,6 +726,15 @@ pub(super) fn parse_interaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_gates(
+        raw: Option<toml::Value>,
+        repo_path: &Path,
+        limits: EngineLimits,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
+        super::parse_gates(raw, repo_path, limits, warnings, bounded_name)
+    }
 
     fn section(body: &str) -> toml::Value {
         toml::from_str(body).expect("the fixture is valid TOML")
