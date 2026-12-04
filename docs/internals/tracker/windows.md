@@ -296,6 +296,13 @@ The reader's limits:
   profile's own (absolute, an existing directory); a resumed schema-4 run keeps the runner its log
   records; and `--pools` naming a file in another directory reads the machine-level settings beside
   that file.
+- A directory is taken as it is written. A pool with no profile and no inherited directory is asked,
+  and Claude Code looks for its login under `HOME`, which is not checked: a relative `HOME` names
+  one directory for the reader and another for a worker, which starts in its task's own directory
+  (`PR477-RELATIVE-HOME-DEFAULT-LOGIN`). An absolute profile or inherited directory that reaches its
+  directory through a link whose target depends on the process that follows it, such as one through
+  the link Linux keeps to each process's own working directory, passes the checks, and the reader
+  can find another login there than a worker does (`PR477-PROCESS-RELATIVE-PROFILE`).
 - An `error:` line is not escaped as a warning is: it goes through `one_line` as every command's
   does, so a character above ASCII that is not a control character (Unicode's Cc), U+202E included,
   prints as it is; a refusal of settings is now such a line where the report's loader gave a
