@@ -107,7 +107,7 @@ what it can say is a warning.
 - `agent` with no adapter in this build → **warn**, pool kept and marked
   unusable. §17's own example ships `[pools.local] agent = "aider"`, so
   erroring would brick anyone who copied the documented file.
-- unknown keys → **warn**, by name.
+- unknown keys → **warn**, by name; a name past 64 characters as `<redacted: N characters>` (see `bounded_name`).
 
 An **explicit** `--pools` path that does not exist is an error, the way an
 explicit `--config` is in [`read_repo_config`]: a path someone typed and
@@ -298,6 +298,19 @@ compared whole there, not by its ending,
 so an `expected` anywhere else — the parser's ``expected `.`, `]` ``, serde's
 `expected a sequence` — starts no list, and a run after it is measured as a
 value.
+
+## `pub(super) fn bounded_name(name: &str) -> String {`
+
+The same bound for a key the loader names itself rather than through `toml`'s
+message. A key is returned whole up to `LONGEST_QUOTED_NAME` characters and
+past that as `<redacted: N characters>`, N its character count, the form
+`redact_quoted` gives. Every message that names an unknown key takes the key
+through it: the warning for an unknown key in a pool, the refusals of an
+unknown key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]` in
+`super::parse`, and the warning for an unknown `[routing]` kind in `super`. A
+credential pasted as a key is then withheld wherever the key is named, as the
+refusals that `toml` itself makes withhold it. A value, and a pool's or a
+gate's name, are not keys this names.
 
 ## `fn absent(tag: &str, required: bool) -> FileSnapshot {`
 
