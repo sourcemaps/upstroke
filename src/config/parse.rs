@@ -128,8 +128,9 @@ pub(super) fn read_runner(
             return Err(config_error(
                 repo_path,
                 format!(
-                    "[runner] credential_volumes entry `{agent}` = `{volume}`: both the agent id \
-                     and the volume name must be non-empty"
+                    "[runner] credential_volumes entry `{}` = `{volume}`: both the agent id \
+                     and the volume name must be non-empty",
+                    bounded_name(agent)
                 ),
             ));
         }
@@ -1569,6 +1570,39 @@ mod tests {
         assert!(
             kept.contains(&format!("`{whole}`")),
             "[runner]: a key of 64 characters must be named whole"
+        );
+    }
+
+    #[test]
+    fn a_credential_volumes_key_past_sixty_four_characters_is_redacted() {
+        let runner = |agent: &str| {
+            format!(
+                "kind = \"container\"\nimage = \"example.invalid/agent:1\"\n\
+                 [credential_volumes]\n\"{agent}\" = \"\"\n"
+            )
+        };
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let said = refused(
+            read_runner(Some(section(&runner(&pasted))), path()),
+            "[runner.credential_volumes]",
+        );
+        assert!(
+            said.contains("`<redacted: 65 characters>`"),
+            "an agent id past 64 characters must be redacted to its length"
+        );
+        assert!(
+            !said.contains(&pasted),
+            "an agent id past 64 characters must not be repeated"
+        );
+
+        let whole = format!("github_pat_{}", "Z".repeat(53));
+        let kept = refused(
+            read_runner(Some(section(&runner(&whole))), path()),
+            "[runner.credential_volumes]",
+        );
+        assert!(
+            kept.contains(&format!("`{whole}`")),
+            "an agent id of 64 characters must be named whole"
         );
     }
 }
