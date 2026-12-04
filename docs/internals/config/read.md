@@ -285,6 +285,18 @@ like any other run; neither the parser nor serde writes one, and a run is not
 let through for want of its closing quote. N counts what the message shows
 between the delimiters, escapes included.
 
+A backtick run that opens straight after `unknown field`, `unknown variant`,
+`duplicate key`, `dotted key` or `in table` and a space (`KEY_LEADS`) holds a
+key, a variant or a table's dotted name, and a quoted TOML key may hold a
+backtick, which serde and the parser do not escape. So that run does not end at
+the next backtick: it ends at the backtick that begins the last occurrence, in
+the rest of the message, of the text serde and the parser write after such a
+name (`KEY_CLOSERS`, through `key_end`): a comma and `expected`, a comma and
+`there are no`, `in table`, `in document root` or `attempted to extend`, each
+straight after a backtick; failing those, at the message's last backtick.
+Ending later than the name only redacts more; ending inside it lets the rest of
+the name out unmeasured.
+
 ## `fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {`
 
 The longest a run may be where it stands, and what it leaves for the next
@@ -307,7 +319,9 @@ past that as `<redacted: N characters>`, N its character count, the form
 `redact_quoted` gives. Every message that names an unknown key takes the key
 through it: the warning for an unknown key in a pool, the refusals of an
 unknown key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]` in
-`super::parse`, and the warning for an unknown `[routing]` kind in `super`. A
+`super::parse`, and the warning for an unknown `[routing]` kind in `super`. The
+note naming the settings a machine-level file supplies (`super::layers`) names
+each key of its dotted paths through it too. A
 credential pasted as a key is then withheld wherever the key is named, as the
 refusals that `toml` itself makes withhold it. A value, and a pool's or a
 gate's name, are not keys this names.
