@@ -13,7 +13,7 @@ use super::{
     DEFAULT_WAIT_ON_BLOCK, Duration, Effort, EngineLimits, EngineSettings, GateConfig,
     InteractionMode, InteractionSettings, OnTaskFailure, Path, RUNNER_KEYS, RawEngine, RawGate,
     RawInteraction, RawRunner, RunnerKind, RunnerMount, RunnerSelection, ShellKind, UpstrokeError,
-    check_budget, toml_error_message,
+    bounded_name, check_budget, toml_error_message,
 };
 
 fn config_error(repo_path: &Path, message: String) -> UpstrokeError {
@@ -44,7 +44,12 @@ pub(super) fn read_runner(
     })?;
 
     if !runner.unknown.is_empty() {
-        let keys: Vec<&str> = runner.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = runner
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -262,7 +267,12 @@ pub(super) fn parse_capacity(
         )
     })?;
     if !capacity.unknown.is_empty() {
-        let keys: Vec<&str> = capacity.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = capacity
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -335,7 +345,12 @@ pub(super) fn parse_gates(
                 continue;
             }
         };
-        let unknown: Vec<&str> = g.unknown.keys().map(String::as_str).collect();
+        let unknown: Vec<String> = g
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
 
         let (name, cmd) = match (g.name, g.cmd) {
             (Some(name), Some(cmd)) => (name, cmd),
@@ -511,7 +526,12 @@ pub(super) fn parse_engine(
         )
     })?;
     if !engine.unknown.is_empty() {
-        let keys: Vec<&str> = engine.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = engine
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -1461,5 +1481,89 @@ mod tests {
             );
             assert!(warnings.is_empty(), "{limits:?}: {warnings:?}");
         }
+    }
+
+    #[test]
+    fn an_unknown_key_past_sixty_four_characters_is_redacted_in_every_section() {
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let redacted = "`<redacted: 65 characters>`";
+        let line = format!("{pasted} = 1\n");
+        let host = format!("kind = \"host\"\n{line}");
+        let gate = "[[gates]]\nname = \"check\"\n";
+        let no_cmd = format!("{gate}{line}");
+        let with_cmd = format!("{gate}cmd = \"cargo check\"\n{line}");
+
+        let runner = refused(read_runner(Some(section(&host)), path()), "[runner]");
+        let capacity = refused(parse_capacity(Some(section(&line)), path()), "[capacity]");
+        let mut warnings = Vec::new();
+        let missing = refused(
+            parse_gates(
+                section(&no_cmd).get("gates").cloned(),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[[gates]] without `cmd`",
+        );
+        let unknown = refused(
+            parse_gates(
+                section(&with_cmd).get("gates").cloned(),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[[gates]] with `cmd`",
+        );
+        let mut compared = Vec::new();
+        let resumed = parse_gates(
+            section(&with_cmd).get("gates").cloned(),
+            path(),
+            EngineLimits::SequentialResumeWithRecordedGates,
+            &mut compared,
+        );
+        assert!(
+            resumed.is_ok(),
+            "[[gates]] on a resume that compares: the key must be announced, not refused"
+        );
+        assert!(
+            compared.len() == 1,
+            "[[gates]] on a resume that compares: the key must be announced once"
+        );
+        let warned = compared.concat();
+        let engine = refused(
+            parse_engine(
+                Some(section(&line)),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[engine]",
+        );
+
+        for (reading, said) in [
+            ("[runner]", &runner),
+            ("[capacity]", &capacity),
+            ("[[gates]] without `cmd`", &missing),
+            ("[[gates]] with `cmd`", &unknown),
+            ("[[gates]] on a resume that compares", &warned),
+            ("[engine]", &engine),
+        ] {
+            assert!(
+                said.contains(redacted),
+                "{reading}: a key past 64 characters must be redacted to its length"
+            );
+            assert!(
+                !said.contains(&pasted),
+                "{reading}: a key past 64 characters must not be repeated"
+            );
+        }
+
+        let whole = format!("github_pat_{}", "Z".repeat(53));
+        let at_bound = format!("kind = \"host\"\n{whole} = 1\n");
+        let kept = refused(read_runner(Some(section(&at_bound)), path()), "[runner]");
+        assert!(
+            kept.contains(&format!("`{whole}`")),
+            "[runner]: a key of 64 characters must be named whole"
+        );
     }
 }

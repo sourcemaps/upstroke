@@ -763,7 +763,8 @@ fn interpret(
                     continue;
                 }
                 warnings.push(format!(
-                    "unknown routing kind `{key}` in {} (ignored)",
+                    "unknown routing kind `{}` in {} (ignored)",
+                    bounded_name(&key),
                     repo_path.display()
                 ));
                 continue;
@@ -1170,7 +1171,8 @@ pub const MACHINE_SETTINGS: &str = "upstroke.toml";
 
 mod read;
 use self::read::{
-    read_machine_settings, read_pools, read_repo_config, settings_table, toml_error_message,
+    bounded_name, read_machine_settings, read_pools, read_repo_config, settings_table,
+    toml_error_message,
 };
 
 fn discovered_pools_path() -> Option<PathBuf> {
@@ -3446,6 +3448,27 @@ credential_volumes = { claude-code = "creds-cc" }
         assert!(
             repo[0].contains(&layers.repo_file().display().to_string()),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_routing_kind_past_sixty_four_characters_is_redacted_in_its_warning() {
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let repo = format!("[routing]\n{pasted} = {{ chain = [\"small\"] }}\n");
+        let layers = Layers::new("config-layers-long-routing-kind", None, Some(&repo));
+        let mut warnings = Vec::new();
+        assert!(
+            layers.load(&mut warnings).is_ok(),
+            "[routing]: an unknown routing kind must load with a warning"
+        );
+        let redacted = "unknown routing kind `<redacted: 65 characters>`";
+        assert!(
+            warnings.iter().any(|warning| warning.contains(redacted)),
+            "[routing]: a kind past 64 characters must be redacted to its length"
+        );
+        assert!(
+            !warnings.iter().any(|warning| warning.contains(&pasted)),
+            "[routing]: a kind past 64 characters must not be repeated"
         );
     }
 
