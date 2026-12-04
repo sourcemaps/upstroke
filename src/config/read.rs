@@ -330,6 +330,22 @@ const NAME_FOLLOWS: [&str; 5] = [
 
 const LIST_FOLLOWS: [&str; 2] = ["unknown field ", "unknown variant "];
 
+const KEY_LEADS: [&str; 5] = [
+    "unknown field ",
+    "unknown variant ",
+    "duplicate key ",
+    "dotted key ",
+    " in table ",
+];
+
+const KEY_CLOSERS: [&str; 5] = [
+    "`, expected",
+    "`, there are no",
+    "` in table ",
+    "` in document root",
+    "` attempted to extend",
+];
+
 #[derive(Clone, Copy)]
 enum Previous {
     Other,
@@ -350,15 +366,27 @@ fn redact_quoted(message: &str) -> String {
         let quote = character;
         let mut quoted = String::new();
         let mut closed = false;
-        while let Some(inner) = characters.next() {
-            if inner == quote {
-                closed = true;
-                break;
-            }
-            quoted.push(inner);
-            if quote == '"' && inner == '\\' {
-                if let Some(escaped) = characters.next() {
-                    quoted.push(escaped);
+        let end = if quote == '`' && KEY_LEADS.iter().any(|lead| plain.ends_with(lead)) {
+            key_end(characters.as_str())
+        } else {
+            None
+        };
+        if let Some(end) = end {
+            let rest = characters.as_str();
+            quoted.push_str(&rest[..end]);
+            closed = true;
+            characters = rest[end + 1..].chars();
+        } else {
+            while let Some(inner) = characters.next() {
+                if inner == quote {
+                    closed = true;
+                    break;
+                }
+                quoted.push(inner);
+                if quote == '"' && inner == '\\' {
+                    if let Some(escaped) = characters.next() {
+                        quoted.push(escaped);
+                    }
                 }
             }
         }
@@ -379,6 +407,14 @@ fn redact_quoted(message: &str) -> String {
     }
     out.push_str(&plain);
     out
+}
+
+fn key_end(rest: &str) -> Option<usize> {
+    KEY_CLOSERS
+        .iter()
+        .filter_map(|closer| rest.rfind(closer))
+        .max()
+        .or_else(|| rest.rfind('`'))
 }
 
 fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {
@@ -992,6 +1028,88 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_quoted(message), expected, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_backtick_inside_a_key_or_variant_does_not_end_its_run() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let crafted = format!("{}`, expected {}", "a".repeat(20), "b".repeat(40));
+        let table = format!("pools.{}`{}", "c".repeat(8), "d".repeat(8));
+        let cases = [
+            (
+                format!("unknown field `{key}`, expected `run_usd` or `task_usd`"),
+                "unknown field `<redacted: 65 characters>`, expected `run_usd` or `task_usd`",
+            ),
+            (
+                format!("unknown field `{crafted}`, expected `run_usd` or `task_usd`"),
+                "unknown field `<redacted: 72 characters>`, expected `run_usd` or `task_usd`",
+            ),
+            (
+                format!("unknown field `{key}`, there are no fields"),
+                "unknown field `<redacted: 65 characters>`, there are no fields",
+            ),
+            (
+                format!("duplicate key `{key}` in table `pools.p`"),
+                "duplicate key `<redacted: 65 characters>` in table `pools.p`",
+            ),
+            (
+                format!("duplicate key `{key}` in document root"),
+                "duplicate key `<redacted: 65 characters>` in document root",
+            ),
+            (
+                format!("dotted key `{key}` attempted to extend non-table type (string)"),
+                "dotted key `<redacted: 65 characters>` attempted to extend non-table type (string)",
+            ),
+            (
+                format!("duplicate key `x` in table `{table}`"),
+                "duplicate key `x` in table `<redacted: 23 characters>`",
+            ),
+            (
+                "unknown variant `abc`defghijklmnop`, expected one of `small`, `mid`".to_owned(),
+                "unknown variant `<redacted: 17 characters>`, expected one of `small`, `mid`",
+            ),
+            (
+                "unknown field `a`b`, expected `run_usd`".to_owned(),
+                "unknown field `a`b`, expected `run_usd`",
+            ),
+        ];
+        for (case, (message, expected)) in cases.iter().enumerate() {
+            assert_eq!(redact_quoted(message), *expected, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_long_key_holding_a_backtick_is_redacted_in_every_refusal() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let line = format!("\"{key}\" = 1\n");
+        let twice = format!("{line}\"{key}\" = 2\n");
+        let pool = holding(
+            "pools",
+            &format!("[pools.p]\nkind = \"credits\"\nagent = \"claude-code\"\n{twice}"),
+        );
+        let mut warnings = Vec::new();
+        let in_a_pool = match read_pools(Some(&pool), &any_adapter, &mut warnings) {
+            Err(UpstrokeError::Config { message, .. }) => message,
+            Err(_) => panic!("the refusal is a configuration error"),
+            Ok(_) => panic!("the file is refused"),
+        };
+        for (reading, message) in [
+            ("an unknown top-level key", refusal_of_repo_file(&line)),
+            (
+                "a key repeated at the top level",
+                refusal_of_repo_file(&twice),
+            ),
+            ("a key repeated in a pool", in_a_pool),
+        ] {
+            assert!(
+                message.contains("`<redacted: 65 characters>`"),
+                "{reading}: the key must be redacted to its length"
+            );
+            assert!(
+                !message.contains(&"a".repeat(32)) && !message.contains(&"b".repeat(32)),
+                "{reading}: no part of the key may be repeated"
+            );
         }
     }
 }
