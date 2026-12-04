@@ -338,13 +338,7 @@ const KEY_LEADS: [&str; 5] = [
     " in table ",
 ];
 
-const KEY_CLOSERS: [&str; 5] = [
-    "`, expected",
-    "`, there are no",
-    "` in table ",
-    "` in document root",
-    "` attempted to extend",
-];
+const KEY_CLOSERS: [&str; 2] = ["`, expected", "`, there are no"];
 
 #[derive(Clone, Copy)]
 enum Previous {
@@ -367,7 +361,7 @@ fn redact_quoted(message: &str) -> String {
         let mut quoted = String::new();
         let mut closed = false;
         let end = if quote == '`' && KEY_LEADS.iter().any(|lead| plain.ends_with(lead)) {
-            key_end(characters.as_str())
+            key_end(&plain, characters.as_str())
         } else {
             None
         };
@@ -410,12 +404,18 @@ fn redact_quoted(message: &str) -> String {
     out
 }
 
-fn key_end(rest: &str) -> Option<usize> {
-    KEY_CLOSERS
-        .iter()
-        .filter_map(|closer| rest.rfind(closer))
-        .max()
-        .or_else(|| rest.rfind('`'))
+fn key_end(lead: &str, rest: &str) -> Option<usize> {
+    let named = if lead.ends_with("duplicate key ") && !rest.ends_with("` in document root") {
+        rest.find("` in table `")
+    } else if lead.ends_with("unknown field ") || lead.ends_with("unknown variant ") {
+        KEY_CLOSERS
+            .iter()
+            .filter_map(|closer| rest.rfind(closer))
+            .max()
+    } else {
+        None
+    };
+    named.or_else(|| rest.rfind('`'))
 }
 
 fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {
@@ -1074,6 +1074,56 @@ mod tests {
                 "unknown field `a`b`, expected `run_usd`".to_owned(),
                 "unknown field `a`b`, expected `run_usd`",
             ),
+            (
+                format!(
+                    "unknown field `{}`, there are no {}`, expected `run_usd` or `task_usd`",
+                    "a".repeat(20),
+                    "b".repeat(40)
+                ),
+                "unknown field `<redacted: 76 characters>`, expected `run_usd` or `task_usd`",
+            ),
+            (
+                format!(
+                    "unknown field `{}` in table {}`, expected `run_usd` or `task_usd`",
+                    "a".repeat(20),
+                    "b".repeat(40)
+                ),
+                "unknown field `<redacted: 71 characters>`, expected `run_usd` or `task_usd`",
+            ),
+            (
+                format!(
+                    "duplicate key `kind` in table `pools.x` in table {}`",
+                    "s".repeat(70)
+                ),
+                "duplicate key `kind` in table `<redacted: 88 characters>`",
+            ),
+            (
+                format!(
+                    "duplicate key `chain` in table `routing.x`, expected {}`",
+                    "s".repeat(70)
+                ),
+                "duplicate key `chain` in table `<redacted: 91 characters>`",
+            ),
+            (
+                format!(
+                    "duplicate key `kind` in table `pools.{}` in table `{}`",
+                    "c".repeat(40),
+                    "d".repeat(16)
+                ),
+                "duplicate key `kind` in table `<redacted: 74 characters>`",
+            ),
+            (
+                format!(
+                    "duplicate key `{}` in table `{}` in document root",
+                    "a".repeat(40),
+                    "b".repeat(16)
+                ),
+                "duplicate key `<redacted: 68 characters>` in document root",
+            ),
+            (
+                "duplicate key `x` in table `y` in table `pools.p`".to_owned(),
+                "duplicate key `x` in table `<redacted: 20 characters>`",
+            ),
         ];
         for (case, (message, expected)) in cases.iter().enumerate() {
             assert_eq!(redact_quoted(message), *expected, "case {case}");
@@ -1110,6 +1160,37 @@ mod tests {
             assert!(
                 !message.contains(&"a".repeat(32)) && !message.contains(&"b".repeat(32)),
                 "{reading}: no part of the key may be repeated"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pool_name_holding_a_closer_is_measured_whole_in_a_refusal() {
+        let names = [
+            (format!("x` in table {}", "s".repeat(70)), "s"),
+            (
+                format!("{}` in table `{}", "c".repeat(40), "d".repeat(16)),
+                "c",
+            ),
+        ];
+        for (name, filler) in names {
+            let pool = holding(
+                "pools",
+                &format!("[pools.\"{name}\"]\nkind = \"credits\"\nkind = \"credits\"\n"),
+            );
+            let mut warnings = Vec::new();
+            let message = match read_pools(Some(&pool), &any_adapter, &mut warnings) {
+                Err(UpstrokeError::Config { message, .. }) => message,
+                Err(_) => panic!("the refusal is a configuration error"),
+                Ok(_) => panic!("the file is refused"),
+            };
+            assert!(
+                message.contains("<redacted: "),
+                "a pool name holding a closer must be redacted to its length"
+            );
+            assert!(
+                !message.contains(&filler.repeat(32)),
+                "no part of the pool name may be repeated"
             );
         }
     }
