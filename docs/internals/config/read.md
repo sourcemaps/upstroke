@@ -289,13 +289,17 @@ A backtick run that opens straight after `unknown field`, `unknown variant`,
 `duplicate key`, `dotted key` or `in table` and a space (`KEY_LEADS`) holds a
 key, a variant or a table's dotted name, and a quoted TOML key may hold a
 backtick, which serde and the parser do not escape. So that run does not end at
-the next backtick: it ends at the backtick that begins the last occurrence, in
-the rest of the message, of the text serde and the parser write after such a
-name (`KEY_CLOSERS`, through `key_end`): a comma and `expected`, a comma and
-`there are no`, `in table`, `in document root` or `attempted to extend`, each
-straight after a backtick; failing those, at the message's last backtick.
-Ending later than the name only redacts more; ending inside it lets the rest of
-the name out unmeasured.
+the next backtick: `key_end` ends it by what stands before it. After `unknown
+field` or `unknown variant` it ends at the backtick that begins the last
+occurrence, in the rest of the message, of a comma and `expected` or a comma and
+`there are no` (`KEY_CLOSERS`); what serde writes after that is its own list.
+After `duplicate key`, unless the message ends with `in document root`, it ends
+at the first backtick that `in table` and a second backtick follow, and the
+table's name, the file's text as the key is, runs to the message's last
+backtick. A name that holds that separator cannot be told from a key and a
+table's name, so its first part is measured as the key and all the rest as the
+table's name. Every other such run, and one with none of those texts after it,
+ends at the message's last backtick.
 
 ## `fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {`
 
