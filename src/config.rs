@@ -622,7 +622,6 @@ pub fn load_captured_with(
             )?;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
-            let machine_table = machine.table.clone();
             let merged = layers::merge(machine.table, repo_table);
             let merged_table = merged.clone();
             let layered = |error: UpstrokeError| layers::beneath(error, &machine.path);
@@ -651,13 +650,23 @@ pub fn load_captured_with(
                 ));
                 config.machine_settings = Some(machine.path.clone());
             }
-            let whole = |table: toml::Table, path: PathBuf| -> Option<Vec<String>> {
-                let raw: RawRepoConfig = table.try_into().ok()?;
+            let compare = !machine_warnings.is_empty() && !merged_warnings.is_empty();
+            let whole = |raw: RawRepoConfig, path: PathBuf| -> Option<Vec<String>> {
                 let mut named = Vec::new();
                 interpret(raw, path, limits, &mut named, str::to_owned).ok()?;
                 Some(named)
             };
-            let restated: Vec<String> = whole(machine_table, machine.path.clone())
+            let machine_again: Option<RawRepoConfig> = if compare {
+                captured
+                    .machine
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.text().ok().flatten())
+                    .and_then(|text| toml::from_str(&text).ok())
+            } else {
+                None
+            };
+            let restated: Vec<String> = machine_again
+                .and_then(|raw| whole(raw, machine.path.clone()))
                 .filter(|named| named.len() == machine_warnings.len())
                 .unwrap_or_default()
                 .into_iter()
@@ -668,7 +677,13 @@ pub fn load_captured_with(
                     )
                 })
                 .collect();
-            let compared = whole(merged_table, repo_path.clone())
+            let merged_again: Option<RawRepoConfig> = if compare {
+                merged_table.try_into().ok()
+            } else {
+                None
+            };
+            let compared = merged_again
+                .and_then(|raw| whole(raw, repo_path))
                 .filter(|named| named.len() == merged_warnings.len());
             let kept: Vec<String> = match compared {
                 Some(named) => merged_warnings
@@ -3607,6 +3622,61 @@ credential_volumes = { claude-code = "creds-cc" }
             about[0].contains(&layers.machine_file().display().to_string()),
             "[routing]: the warning must name the machine file"
         );
+    }
+
+    #[test]
+    fn a_repository_gate_type_warning_survives_a_machine_date() {
+        let layers = Layers::new(
+            "pr478-date-and-string",
+            Some("gates = 2026-01-02\n"),
+            Some("gates = \"mistyped\"\n"),
+        );
+        let repo = layers.repo_file().display().to_string();
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow malformed current settings");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("found a string") && w.contains(&repo)),
+                "{limits:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_typo_is_warned_about_once_when_only_the_text_reading_loads() {
+        let layers = Layers::new(
+            "pr478-machine-typo",
+            Some("[routing]\nfixx = {}\nstrategy = [\"conserve\", 0.1, \"extra\"]\n"),
+            Some("[routing.strategy]\nmode = \"conserve\"\n"),
+        );
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::Topology,
+            &mut warnings,
+        )
+        .expect("accepted configuration");
+        let count = warnings
+            .iter()
+            .filter(|w| w.contains("unknown routing kind `fixx`"))
+            .count();
+        assert_eq!(count, 1, "{warnings:?}");
     }
 
     #[test]
