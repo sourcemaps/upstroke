@@ -34,6 +34,13 @@ The document's times and figures, and how a reader uses them:
 - A reader of the document uses a window only when its pool and the window are both `read`, and
   judges a figure's age from `as_of` against its own clock.
 
+The missing-profile test
+(`a_profile_that_is_relative_missing_not_a_directory_or_unreadable_is_not_asked`) names its missing
+profile inside a scratch tree it makes. A pool's profile is text, so the tree's parent must have a
+Unicode path: the test takes the temporary directory, or its nearest ancestor whose path is Unicode
+when the temporary directory's is not, and the checkout's directory when no tree can be made there;
+the checkout comes second because it may be read-only.
+
 ## `pub struct Document {`
 
 A `Document` is the time it was asked for, `asked_at`, and one `PoolReading` per pool, `pools`. It
