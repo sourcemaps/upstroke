@@ -805,6 +805,15 @@ interpreted. With one, three things happen in an order that is the design:
    dropped, by comparing each against the machine pass's warnings with the
    path swapped, so a typo in the machine file is reported once and against
    the file that holds it.
+   The comparison is of the two passes run again with every key named whole
+   (`interpret` given `str::to_owned` where the shown passes give
+   `bounded_name`), warning for warning: once bounded, two different keys past
+   64 characters of one length are named alike, and compared as shown the
+   repository's warning about its own key would be dropped as the machine
+   file's, in `[routing]` and, on a resume that compares the recorded gates, in
+   a `[[gates]]` entry, whose array the merge replaces whole. Those passes'
+   warnings are never shown; if either cannot be made, or gives a different
+   number of warnings, nothing is dropped.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.

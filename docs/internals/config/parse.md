@@ -242,6 +242,12 @@ this bound to the serialiser's own arithmetic.
 `[[gates]]` parsing with actionable shape errors: a `[gates]` table, a
 wrong-typed field, or `timeout_secs = 0` all name what was expected.
 
+An unknown key is named through `key_name`, its fifth parameter: `bounded_name`
+for every message shown, and `str::to_owned` in the passes the parent's
+`load_captured_with` runs only to compare a machine file's warnings with the
+merged file's. The tests call it through a four-parameter helper of the same
+name that passes `bounded_name`.
+
 **Every key is an error when wrong, and an unknown key is an error on a
 fresh run.** An entry has three keys and the only optional one,
 `timeout_secs`, decides when a running gate is killed and reported as
