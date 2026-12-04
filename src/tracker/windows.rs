@@ -1281,8 +1281,14 @@ mod tests {
 
     #[test]
     fn a_profile_that_is_relative_missing_not_a_directory_or_unreadable_is_not_asked() {
-        let parent =
+        let temporary =
             std::path::absolute(std::env::temp_dir()).expect("the temporary directory is absolute");
+        // A pool's profile is text, so the tree needs a Unicode parent: the checkout's
+        // directory stands in when the temporary directory's path is not Unicode.
+        let parent = match temporary.to_str() {
+            Some(_) => temporary,
+            None => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        };
         let tag = "windows-missing-profile";
         let tree = match crate::rundir::scratch_tree::acquire(&parent, tag) {
             Ok(tree) => tree,
@@ -1294,7 +1300,7 @@ mod tests {
         let missing = tree.path().join("no-such-profile");
         let missing_text = missing
             .to_str()
-            .expect("the temporary directory's path is Unicode: set TMPDIR to a Unicode path");
+            .expect("a Unicode parent and an ASCII name make a Unicode path");
         let profiles = [
             String::from("src"),
             String::from(missing_text),
