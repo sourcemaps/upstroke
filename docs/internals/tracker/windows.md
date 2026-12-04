@@ -307,8 +307,9 @@ The reader's limits:
   can find another login there than a worker does (`PR477-PROCESS-RELATIVE-PROFILE`).
 - An `error:` line is not escaped as a warning is: it goes through `one_line` as every command's
   does, so a character above ASCII that is not a control character (Unicode's Cc), U+202E included,
-  prints as it is; a refusal of settings is now such a line where the report's loader gave a
-  warning.
+  prints as it is; a refusal of settings is now such a line where the report's loader gave a warning
+  when the settings it reads alone (`[routing.strategy]` and `[capacity]`, with the pools file) are
+  accepted; when they are refused too, the report stops with the same line.
 - `Reason` and the length of `Reason::ALL` are public and unreleased; a new reason changes both.
 - Only those three names stop a read. Claude Code lists further variables as credentials or as
   choosing one, and others choose a provider (design 13 names them); none of them stops a read, and

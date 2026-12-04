@@ -113,11 +113,13 @@ run uses, not as the report reads it: what that loader refuses is refused here, 
 is read from it (§13 says what this does not cover). When the configuration is refused, only the
 refusal is printed, as the `error:` line: no warning gathered before it is printed with it, so an
 earlier pool's warning is not shown until the refusal is fixed (CW-05). It is printed as an
-`error:` reason is (above): a line feed inside it starts an indented line, where the report's
-reading printed the same refusal as one warning line. The document lists every pool of the pools
-file, in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was not
-read. The reasons are codes, and the set can grow while `schema` stays 1: a reader goes by `state`.
-The command exits 0 when every write of the document and the flush reported success, whatever each
+`error:` reason is (above): a line feed inside it starts an indented line. The report's reading
+gives such a refusal as one warning line only when the settings it reads alone
+(`[routing.strategy]` and `[capacity]`, with the pools file) are accepted; when they are refused
+too, the report stops with the same `error:` line. The document lists every pool of the pools file,
+in order, as `read`, `unavailable` or `not-asked`, with the reason for each that was not read. The
+reasons are codes, and the set can grow while `schema` stays 1: a reader goes by `state`. The
+command exits 0 when every write of the document and the flush reported success, whatever each
 pool's state. It exits 1, with an `error:` line on standard error, when the configuration cannot be
 read or is refused, when a CLI it started could not be shown to have ended, or when a write of the
 document or the flush reports an error; standard output may then hold nothing, a part of the
