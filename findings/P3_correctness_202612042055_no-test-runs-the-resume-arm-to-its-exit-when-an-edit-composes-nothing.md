@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 476
 reviewed_sha: 8392ffdddab9df5f6eb2fc8573ba16c938fde856
-location: src/main.rs:463
+location: src/main.rs:423
 provenance: pre_existing
 first_bad:
 guard: a test that runs upstroke resume with an edit file that composes no amendment through the command, asserting its failure exit and that nothing was appended
