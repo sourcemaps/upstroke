@@ -237,21 +237,41 @@ scope loses nothing by carrying the paths too, and every caller that carries non
 (`run_with_timeout_at`, the legacy engine, the width-1 loop) behaves as it did. On
 Windows there is no reaper and no lease; the paths are unused there.
 
+**`input_marker`**: `None`, or a marker that holds the child's stdin open after the
+last input byte until the child writes a stdout line holding it. The host Runner
+passes the marker its `RunnerCall` carries (`holding_input_until`). A bad marker,
+empty or holding a line feed, is one no line can hold: `holds_marker_line` matches no
+empty marker, and a line ends at its line feed, so either would keep the input open
+until collection. It is refused in `run_with_timeout_and_limit` right after the sites
+are checked, before the pipes are prepared and before the reaper starts, with the
+fate `NeverStarted`; no hook has been asked by then. A good marker splits the work
+between the two workers the call already has: the stdout drain watches for the
+marker line and ends the hold when it sees it, and the feeder holds its pipe open
+until the hold ends ([`Hold`], [`Watch`]). The request's timeout (`timeout`, which
+the host Runner fills from the request), measured from the child's start, covers the
+whole call, hold included: a child that never writes the marker line is ended by that
+timeout as any child is, and a stop or the output limit ends a held call the way it
+ends any other. The marker adds no new thread, timer or entry: `Feeder::start(` and
+`Drain::start(` are still called once each per stream, in
+`run_with_timeout_and_limit`, where the hold and the watch are handed to them. Every
+caller that passes `None` gets `Hold::none()`, no watch, and the funnel it had before.
+
 ## `pub fn run_with_timeout_classified(` › `#[expect(`
 
-Eight parameters where clippy's default is seven: the two sites, the command and its
-input, the timeout, the carried leases, the stop predicate and the observer are each
-a caller's choice. Bundling any two of them would make the funnel's public entry take
-a struct its one production caller (the host Runner) builds for this call alone. The
-reason string is on the attribute.
+Nine parameters where clippy's default is seven: the two sites, the command and its
+input, the `input_marker` that holds that input open, the timeout, the carried leases,
+the stop predicate and the observer are each a caller's choice. Bundling any two of
+them would make the funnel's public entry take a struct its one production caller
+(the host Runner) builds for this call alone. The reason string is on the attribute.
 
 ## `run_with_timeout_and_limit` › `#[expect(`
 
-Nine parameters where clippy's default is seven: the two sites, the command and
-its input, the three bounds that end a run early (timeout, output limit, stop), the
-carried leases and the observer are each a caller's choice, and bundling any two of
-them would make the one supervised entry take a struct its two callers build for
-this call alone. The reason string is on the attribute.
+Ten parameters where clippy's default is seven: the two sites, the command and its
+input, the `input_marker` that holds that input open, the three bounds that end a run
+early (timeout, output limit, stop), the carried leases and the observer are each a
+caller's choice, and bundling any two of them would make the one supervised entry
+take a struct its two callers build for this call alone. The reason string is on the
+attribute.
 
 ## `run_with_timeout_and_limit` › `} else if stop() {`
 
@@ -3481,6 +3501,52 @@ contributes at most one secondary diagnostic to the returned outcome.
 ## `mod input;`
 
 The stdin worker's error publication and bounded post-exit lifecycle.
+
+## `struct Hold(Option<Arc<AtomicBool>>);`
+
+The hold on the feeder's pipe, for a call with an `input_marker`: the child's stdin
+stays open after the last input byte until the child has answered on stdout, so the
+child reads end of input only after its answer. `Hold` is a private item and the
+code beside it carries only a plain line comment, so its rules are written here.
+
+The protocol is one shared flag, `false` when `Hold::held()` makes it, which goes
+from false to true once and never back: `end` stores `true`, and nothing stores
+`false` after construction. Every clone shares the one flag. It has two writers, and
+either may come first:
+
+* the **stdout drain**, on its own worker, when it sees the marker line: `read_into`
+  ends the hold through the [`Watch`] it was given (drain.md has the line rule);
+* the **supervisor**, through `Feeder::collect`, which ends the hold before it waits
+  for the feeder's verdict. Every call that reaches collection therefore ends its
+  hold there, whatever the drain saw: after an exit, a timeout, the output limit or
+  a stop.
+
+A second `end` stores `true` over `true` and changes nothing, so the two writers
+need no order between them.
+
+It has one reader, the feeder's worker: `write_input` stops writing at an ended
+hold, and after the last byte the worker keeps its pipe open while `keeps_open`
+answers yes (input.md has both).
+
+A worker's **release** (the flag `Worker::settle` sets, on collection or on the drop
+of an uncollected feeder) ends that wait without touching the hold's flag. The two
+say different things: the hold's flag says the hold is over, release says the
+worker must stop. A feeder dropped on an early error return closes its pipe and
+leaves the hold as it was (`a_dropped_held_feeder_is_released_without_the_signal`).
+
+`Hold::none()` holds nothing: it has no flag, `end` is a no-op, and `is_over` and
+`keeps_open` both answer no, so a feeder given one is exactly the feeder before the
+hold. The funnel passes it whenever the call has no marker.
+
+## `struct Watch {`
+
+Pairs the marker with the hold it ends: `marker` is the call's `input_marker`,
+copied, and `hold` a clone of the hold the feeder was given. The funnel builds one
+only when the call has a marker, and only the stdout drain gets it: the stderr drain
+is started with `None`, so nothing the child writes to stderr ends a hold
+(`standard_error_never_closes_input`). The drain takes the watch out of its loop
+when it ends the hold, so the drain writes the flag at most once and then stops
+looking.
 
 ## `fn spawn_sigchld_target() -> (libc::pid_t, std::os::fd::OwnedFd) {`
 
