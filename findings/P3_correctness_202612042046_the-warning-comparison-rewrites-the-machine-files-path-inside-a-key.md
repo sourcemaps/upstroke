@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 478
 reviewed_sha: 2b7c603e5918911855ed7d6d9a7098c03129590f
-location: src/config.rs:674
+location: src/config.rs:665
 provenance: pre_existing
 first_bad: 52449ffcdb5692b75d701d2eb9653b583817ff19
 guard: the change that compares a layered load's warnings by file and key as separate fields

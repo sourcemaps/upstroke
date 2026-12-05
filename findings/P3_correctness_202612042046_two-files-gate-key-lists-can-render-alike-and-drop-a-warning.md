@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 478
 reviewed_sha: 2b7c603e5918911855ed7d6d9a7098c03129590f
-location: src/config.rs:692
+location: src/config.rs:677
 provenance: pre_existing
 first_bad: 52449ffcdb5692b75d701d2eb9653b583817ff19
 guard: the change that compares a layered load's warnings by file, kind and keys as separate fields
@@ -22,8 +22,9 @@ guard: the change that compares a layered load's warnings by file, kind and keys
    into one list (`src/config/parse.rs:402`).
 3. A quoted key that holds the list's separator, a backtick, a comma, a space and a backtick, lets
    the two different key lists join to the same text.
-4. The loader drops a repository warning whose text, with each key named whole and the machine
-   file's path put in the repository's place, matches a machine warning (`src/config.rs:692`). The
+4. The loader puts the repository's path in place of the machine file's path in each machine
+   warning, each key named whole (`src/config.rs:674-677`), and drops a repository warning whose
+   text, each key named whole, matches one of them (line 692). The
    repository's gate warning is taken for the machine's and is not given.
 
 Raised by #478's second review pair, at `2b7c603e` (the frontier, P3 `correctness`). #478's ledger,
