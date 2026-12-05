@@ -3311,6 +3311,27 @@ fn unix_reaper_kills_labeled_containers() {
         // SAFETY: signal 0 performs no delivery.
         unsafe { libc::kill(pid, 0) == 0 }
     }
+    // Whether `pid` has exited, collected or not. Once its coordinator dies
+    // the reaper is an orphan; on Linux a subreaper may adopt it and collect
+    // it late, and until then `kill(pid, 0)` still succeeds for its zombie.
+    // So on Linux the state letter in procfs decides: `Z` or `X` is an exit.
+    // Where that file cannot be read, `kill(pid, 0)` decides. macOS has no
+    // subreaper: launchd adopts the orphan and collects it.
+    fn exited(pid: i32) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let stat = std::path::Path::new("/proc")
+                .join(pid.to_string())
+                .join("stat");
+            if let Ok(text) = std::fs::read_to_string(stat) {
+                return text
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next())
+                    .is_some_and(|state| state == "Z" || state == "X");
+            }
+        }
+        !alive(pid)
+    }
     fn read_pid(path: &std::path::Path, timeout: Duration) -> i32 {
         let deadline = Instant::now() + timeout;
         loop {
@@ -3504,6 +3525,25 @@ fn unix_reaper_kills_labeled_containers() {
         assert!(
             settled,
             "the container half replaced the process half: the agent group survived"
+        );
+
+        // The reaper outlives the three docker lines read above: its closing
+        // listing round runs one more docker stub, which appends to argv.log
+        // in this tree. The reaper reaps each docker child before its next
+        // step and before it exits, so its exit orders every stub's write
+        // before this cell's tree is reclaimed. `exited` counts an exit that
+        // no one has collected yet. The 60 s deadline is this test's own, for
+        // stubs that answer at once; it is not above the reaper's bound on
+        // one docker call, which can run about a minute before the reaper
+        // kills the call.
+        let reaper_by = Instant::now() + Duration::from_secs(60);
+        while !exited(reaper_pid) && Instant::now() < reaper_by {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            exited(reaper_pid),
+            "[{cell}] the reaper outlived its deadline, and its docker stubs could \
+             still write into the scratch tree"
         );
     }
 }
