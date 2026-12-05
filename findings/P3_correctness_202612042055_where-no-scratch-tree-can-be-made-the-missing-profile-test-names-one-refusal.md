@@ -27,9 +27,11 @@ guard: the next change to the test module of src/tracker/windows.rs, which repro
 4. The panic message names both places, but the refusal it prints is the `or_else` call's, the
    checkout's; why the tree under `nearest` was refused is not printed.
 
-When the temporary directory's path is not Unicode, the tree is made beside it, under its nearest
-Unicode ancestor; `docs/internals/tracker/windows.md:37-42` states that order. r204 gives this as
-its second point; the note asks whether it needs more than a sentence in those notes.
+When the temporary directory's path is not Unicode, the test asks for the tree beside it, under its
+nearest Unicode ancestor, first, and under the checkout when that is refused
+(`src/tracker/windows.rs:1292-1293`); `docs/internals/tracker/windows.md:37-42` states that order.
+r204 gives this as its second point; the note asks whether it needs more than a sentence in those
+notes.
 
 Read on master `d62550f1` and not run. The source is ruling r204's continuation 1
 (`~/selfhost-rulings-20261113/r204-pr477-merge-decision/decision-c1.md:24-27`), which read

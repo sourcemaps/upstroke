@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 466
 reviewed_sha: a35414eaebb7702236dec753cfd975bbbc70fd7b
-location: src/engine/report.rs:1200
+location: src/engine/report.rs:1172
 provenance: undetermined
 first_bad:
 guard: a report test whose log ends in a budget_exceeded record with a null key, asserting that the stop line names no empty task
