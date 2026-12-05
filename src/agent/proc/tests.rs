@@ -397,16 +397,47 @@ fn a_child_that_never_answers_is_ended_by_the_timeout_with_input_still_open() {
 
 #[test]
 fn a_child_that_exits_without_answering_is_collected_with_its_own_exit_code() {
-    let called = Instant::now();
-    let out = held_call(
-        "exit",
+    struct SpawnClock {
+        asked: Option<Instant>,
+    }
+
+    impl SpawnHooks for SpawnClock {
+        fn point(&mut self, _point: SubEffectPoint) -> Injection {
+            Injection::Proceed
+        }
+
+        fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
+            if site == ProcessSite::Spawn && phase == HookPhase::Before {
+                self.asked = Some(Instant::now());
+            }
+            Injection::Proceed
+        }
+    }
+
+    let mut hooks = SpawnClock { asked: None };
+    let out = run_with_timeout_and_limit(
+        ProcessSite::Spawn,
+        ProcessSite::Terminate,
+        held_command("exit"),
+        b"request\n",
         Some(HELD_MARKER),
         Duration::from_secs(60),
-        &|| false,
         OUTPUT_LIMIT_BYTES,
+        &[],
+        &|| false,
+        &mut hooks,
     )
     .expect("supervise the exiting helper");
-    let beyond = called.elapsed().saturating_sub(out.duration);
+    let Some(before_spawn) = hooks.asked else {
+        panic!("the call never asked its spawn site's before phase: {out:?}");
+    };
+    let since = before_spawn.elapsed();
+    assert!(
+        since >= out.duration,
+        "the run's clock started before the spawn site's before phase was asked, so \
+         the {since:?} since that phase does not hold the whole run: {out:?}"
+    );
+    let beyond = since.saturating_sub(out.duration);
     assert_eq!(out.code, Some(7), "{out:?}");
     assert!(!out.timed_out, "{out:?}");
     assert!(
