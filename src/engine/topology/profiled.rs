@@ -71,6 +71,7 @@ impl Runner for Profiled {
                     leases,
                     spawn,
                     container,
+                    input_marker,
                 } = call.into_parts();
                 let mut relent = RunnerCall::new(cancellation).holding_cleanup_leases(leases);
                 if let Some(spawn) = spawn {
@@ -78,6 +79,9 @@ impl Runner for Profiled {
                 }
                 if let Some(container) = container {
                     relent = relent.observed_in_container_by(container);
+                }
+                if let Some(marker) = input_marker {
+                    relent = relent.holding_input_until(marker);
                 }
                 self.inner.run(&stamped, relent).await
             }),
