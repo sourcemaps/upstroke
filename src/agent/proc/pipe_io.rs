@@ -296,6 +296,7 @@ mod windows {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::proc::Hold;
     use crate::agent::proc::drain::{Drain, Stream};
     use crate::agent::proc::input::Feeder;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -464,6 +465,7 @@ mod tests {
                                 closed: Arc::clone(&closed),
                             },
                             vec![b'y'; 4096],
+                            Hold::none(),
                         )
                         .expect("native writer worker");
                         observed

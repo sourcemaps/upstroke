@@ -24,7 +24,7 @@ publishing, and collection still needs to observe its defined failure.
 One stdin writer whose post-exit wait is bounded even if a descendant kept
 the read end open. Dropping this value releases the worker too.
 
-## `pub(super) fn start<W: PollWrite>(pipe: W, bytes: Vec<u8>) -> Result<Self, FeedError> {`
+## `pub(super) fn start<W: PollWrite>(`
 
 Move the input and pipe to a writer thread. A broken pipe accepts the
 child's refusal of unread input; other published failures are returned
