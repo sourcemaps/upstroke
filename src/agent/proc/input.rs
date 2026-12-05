@@ -259,6 +259,7 @@ mod tests {
         steps: VecDeque<Step>,
         written: Vec<u8>,
         report: mpsc::Sender<Vec<u8>>,
+        wrote: Option<mpsc::Sender<usize>>,
         drop_entered: Option<mpsc::Sender<()>>,
         hold_drop: Option<mpsc::Receiver<()>>,
         panic_on_drop: bool,
@@ -272,6 +273,7 @@ mod tests {
                     steps: steps.into_iter().collect(),
                     written: Vec::new(),
                     report,
+                    wrote: None,
                     drop_entered: None,
                     hold_drop: None,
                     panic_on_drop: false,
@@ -287,6 +289,9 @@ mod tests {
                 Step::Bytes(count) => {
                     let count = count.min(bytes.len());
                     self.written.extend(bytes.iter().take(count));
+                    if let Some(wrote) = &self.wrote {
+                        let _ = wrote.send(count);
+                    }
                     Ok(count)
                 }
                 Step::Fail(kind) => Err(io::Error::from(kind)),
@@ -578,15 +583,15 @@ mod tests {
         );
     }
 
-    // Accepts every write in full. Its drop reports whether the hold was over
-    // when the pipe closed, read on the feeder's own thread at that moment.
     struct Witness {
         hold: Hold,
+        wrote: mpsc::Sender<usize>,
         dropped: mpsc::Sender<bool>,
     }
 
     impl super::PollWrite for Witness {
         fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.wrote.send(bytes.len());
             Ok(bytes.len())
         }
     }
@@ -599,14 +604,23 @@ mod tests {
 
     #[test]
     fn a_held_pipe_is_closed_only_after_the_close_signal() {
+        let input = b"request\n";
         let hold = Hold::held();
+        let (wrote, accepted) = mpsc::channel();
         let (dropped, closed) = mpsc::channel();
         let pipe = Witness {
             hold: hold.clone(),
+            wrote,
             dropped,
         };
-        let feeder =
-            Feeder::start(pipe, b"request\n".to_vec(), hold.clone()).expect("a writer thread");
+        let feeder = Feeder::start(pipe, input.to_vec(), hold.clone()).expect("a writer thread");
+        let mut total = 0;
+        while total < input.len() {
+            total += accepted
+                .recv_timeout(BOUND)
+                .expect("the held feeder wrote its input");
+        }
+        assert_eq!(total, input.len(), "the pipe accepted the whole input");
         let early = closed.recv_timeout(Duration::from_millis(500));
         assert!(
             matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
@@ -625,17 +639,22 @@ mod tests {
     fn a_hold_that_ends_mid_write_stops_writing_and_drops_the_pipe() {
         let mut steps = vec![Step::Bytes(2)];
         steps.extend((0..100_000).map(|_| Step::Fail(io::ErrorKind::WouldBlock)));
-        let (pipe, written) = Scripted::new(steps);
+        let (mut pipe, written) = Scripted::new(steps);
+        let (wrote, accepted) = mpsc::channel();
+        pipe.wrote = Some(wrote);
         let hold = Hold::held();
         let feeder =
             Feeder::start(pipe, b"abcdef".to_vec(), hold.clone()).expect("a writer thread");
+        assert_eq!(
+            accepted.recv_timeout(BOUND),
+            Ok(2),
+            "the feeder's thread made the first partial write"
+        );
         hold.end();
-        let received = written
-            .recv_timeout(BOUND)
-            .expect("the ended hold stopped the write and dropped the pipe");
-        assert!(
-            b"abcdef".starts_with(&received) && received.len() < b"abcdef".len(),
-            "the pipe received {received:?}, not a strict prefix of the input"
+        assert_eq!(
+            written.recv_timeout(BOUND),
+            Ok(b"ab".to_vec()),
+            "the ended hold stopped the write after its first two bytes and dropped the pipe"
         );
         feeder
             .collect(BOUND)
@@ -653,7 +672,6 @@ mod tests {
             move || drop(feeder),
         );
         if let Err(timeout) = dropped.recv_timeout(BOUND) {
-            // Let the held writer go, so a failing run leaves no thread behind.
             hold.end();
             panic!("drop did not release the held writer: {timeout:?}");
         }
