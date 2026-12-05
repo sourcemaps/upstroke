@@ -67,3 +67,68 @@ Observed once, and not reproduced. PR #345's CI run 40847264881, job 12335837658
 
 The same reclaim failure in `a_stopped_container_reaper_ends_its_caller_rather_than_releasing_it` is filed as
 `LOCAL-RUN-STOPPED-REAPER-SCRATCH-NOT-EMPTY-AT-RECLAIM`.
+
+## A hosted macOS sighting in the path-dies cell, 2026-12-02
+
+This section records a sighting on native macOS CI, in the shape `findings/PROCESS.md` section 10
+sets. The sections above are unchanged. It matches this file's test, panic and message:
+`agent::proc::tests::unix_reaper_kills_labeled_containers`, panicking at
+`src/rundir/scratch_tree.rs:761:21` with "scratch tree … was not reclaimed: Directory not empty
+(os error 66)". One difference: the tree is the test's path-dies cell's, where both sightings above
+were its bare-dies cell's.
+
+| run | job | platform | date | pull request | checkout |
+|---|---|---|---|---|---|
+| `46804904202` (`pull_request`), attempt 1 | `143200548665`, `test (macos-latest, 12 of 12)`, runner `GitHub Actions 1000016216` | a GitHub-hosted `macos-latest` runner, image `macos-26-arm64` version `20261123.0526.1` (log lines 17-18) | 2026-12-02, 03:45:59Z to 03:55:15Z | #471 at `bce6e682` | `505a5048` (log line 110), GitHub's merge of `bce6e682` into `master` `4c58f99f` (line 107) |
+
+Read from the job's log as GitHub's API serves it, with ANSI escape sequences removed
+(`~/selfhost-findings6-20261204/evidence/logs-c/job-143200548665.plain.log`, SHA-256
+`19f223e5aa2e905d4dde1db8b8ef4aed0b212caa5fcfe18f8afc86b18543a44a`). Fetched on 2026-12-04 at
+20:44Z, it is byte-identical, raw and stripped, to the copies saved on 2026-12-02 under
+`~/selfhost-codex-batch-20261202/evidence/ci-red-46804904202/`.
+
+- Line 1014 (03:50:31Z): `test agent::proc::tests::unix_reaper_kills_labeled_containers ... FAILED`,
+  the log's only `... FAILED` line.
+- Line 3015: the panic at `src/rundir/scratch_tree.rs:761:21`. Line 3016:
+  `scratch tree /var/folders/q2/p1t6rgxj5fj32g1dc7dmd49r0000gn/T/upstroke-path-dies-QH0T50MCHC was not reclaimed: Directory not empty (os error 66)`.
+- Line 3022:
+  `test result: FAILED. 2469 passed; 1 failed; 107 ignored; 0 measured; 1747 filtered out; finished in 312.98s`.
+  Line 3025: `##[error]Process completed with exit code 101.`
+- The job record (`~/selfhost-findings6-20261204/evidence/logs-c/run-46804904202-attempt-1-jobs.json`):
+  step 6, the `cargo test` step, ran 03:46:16Z to 03:55:08Z and ended `failure`; steps 7 and 8 were
+  `skipped`. 44 of the run's 46 jobs passed; the other failure was the aggregate `upstroke-ci` (job
+  `143204331689`).
+
+**What the test asserts, by line.** `src/agent/proc.rs`, the `src/agent/proc` directory and
+`src/rundir/scratch_tree.rs` are the same at `4c58f99f`, at `bce6e682` and at `master` `d62550f1`,
+and #471 changes no path under `src` or `tests`, nor `Cargo.toml`, `Cargo.lock` or `build.rs`,
+against `4c58f99f` (`git diff --quiet 4c58f99f bce6e682` over those paths exits 0). The test
+(`src/agent/proc/tests.rs:3291`) runs three cells in the order bare-dies, path-dies, path-lives
+(lines 3342-3346), each holding a scratch tree (line 3348). A failed reclaim of a tree panics with
+"was not reclaimed" only on the arm for a thread that is not unwinding
+(`src/rundir/scratch_tree.rs:760-762`); the unwinding arm reports
+"was not reclaimed while unwinding" (line 752) and does not panic. Read with the source, the log
+shows that the bare-dies cell ended without a panic, that every assertion of the path-dies cell had
+passed before its tree's reclaim failed, and that the path-lives cell did not run.
+
+**The same checkout passed.** Attempt 2 of the same run re-ran the leg as job `143205780111`,
+03:58:51Z to 04:07:15Z, on the same image version (log line 18) and the same checkout, `505a5048`
+(lines 107 and 110). Line 1014 is
+`test agent::proc::tests::unix_reaper_kills_labeled_containers ... ok`; line 3010 is
+`test result: ok. 2470 passed; 0 failed; 107 ignored; 0 measured; 1747 filtered out; finished in 268.67s`.
+Its log: `~/selfhost-findings6-20261204/evidence/logs-c/job-143205780111.plain.log`, SHA-256
+`4bab300e6cf06eba6988ea04f02f999e73afa3316d9c5ecaa697c2ad0b3a88c5`, byte-identical, raw and
+stripped, to the copies saved under `~/selfhost-codex-batch-20261202/evidence/ci-red-46804904202/`.
+Attempt 2 ended with all 46 jobs `success`
+(`~/selfhost-findings6-20261204/evidence/logs-c/run-46804904202-attempt-2-jobs.json`).
+
+- **Established:** in one hosted macOS job, the reclaim of the test's path-dies scratch tree failed
+  with `Directory not empty (os error 66)` after the bare-dies cell had ended; a re-run of the job
+  on the same checkout passed the test.
+- **Not established:** what was in the tree, or what wrote into it, when the reclaim ran.
+- The log does not show the tree's contents, or any process of the cell still running when its tree
+  was reclaimed.
+- *Inferred, not established:* a process still writing into the path-dies tree while
+  `remove_dir_all` ran left it not empty for the final directory removal.
+- These readings are not exhaustive.
+- **Not established: the rate.**

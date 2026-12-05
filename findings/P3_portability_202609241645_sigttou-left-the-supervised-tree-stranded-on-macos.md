@@ -261,3 +261,72 @@ and 674) and the library's `test result: ok. 2427 passed; 0 failed; 107 ignored`
 
 **What was done.** No re-run of this job was made: #437 was parked at the time. It merged later, as
 `ca058512`. The guard in this finding's frontmatter still applies.
+
+## Recurrence, 2026-12-02
+
+This section records another recurrence on native macOS CI, in the shape `findings/PROCESS.md`
+section 10 sets. It establishes no cause and repairs nothing, and the frontmatter and the sections
+above are unchanged. It matches this file's test, assertion and message:
+`terminal_input_and_output_stops_cover_the_isolated_tree`, failing in its `SIGTTOU` pass at the
+ten-second wait for the helper to exit after `SIGCONT`, with
+`signal 22 left the supervised tree stranded`.
+
+| run | job | platform | date | pull request | checkout |
+|---|---|---|---|---|---|
+| `46986140183` (`push` to `master`), attempt 1 | `143840256928`, `test (macos-latest, 12 of 12)`, runner `GitHub Actions 1000017521` | a GitHub-hosted `macos-latest` runner, image `macos-26-arm64` version `20261130.0538.1` (log lines 17-18) | 2026-12-02, 22:33:24Z to 22:47:42Z | #474, whose merge was the push | `a8f97aab` itself (log lines 106 and 111) |
+
+Read from the job's log as GitHub's API serves it, with ANSI escape sequences removed
+(`~/selfhost-findings6-20261204/evidence/logs-c/job-143840256928.plain.log`, SHA-256
+`3998233b19fe0c296e3e43af2aa92d651b920ac16abc726cf63ce3327d813246`). Fetched on 2026-12-04 at
+20:44Z, it is byte-identical, raw and stripped, to the copies saved on 2026-12-03 under
+`~/selfhost-kit/evidence-unfiled/master-46986140183/`.
+
+- Line 998:
+  `test agent::proc::tests::terminal_input_and_output_stops_cover_the_isolated_tree ... FAILED`,
+  the log's only `... FAILED` line.
+- Line 3059: the panic at `src/agent/proc/tests.rs:3027:28`. Line 3060:
+  `signal 22 left the supervised tree stranded`. Signal 22 on macOS is `SIGTTOU`.
+- Line 3066:
+  `test result: FAILED. 2516 passed; 1 failed; 107 ignored; 0 measured; 1749 filtered out; finished in 385.16s`.
+  Line 3069: `##[error]Process completed with exit code 101.`
+- The job record
+  (`~/selfhost-findings6-20261204/evidence/logs-c/run-46986140183-attempt-1-jobs.json`): step 6,
+  the `cargo test` step, ran 22:33:39Z to 22:47:26Z and ended `failure`; steps 7 and 8 were
+  `skipped`. 44 of the run's 46 jobs passed; the other failure was the aggregate `upstroke-ci`
+  (job `143848762630`).
+
+**What the test asserts, by line at `a8f97aab`.** `src/agent/proc.rs` and the `src/agent/proc`
+directory are the same at `a8f97aab` and at `master` `d62550f1`. Line 3027 is the `unwrap_or_else`
+on `wait_for_exit(&mut helper.child, Duration::from_secs(10))` (line 3026), after `finish` is
+written (line 3024) and `SIGCONT` is sent to the group (line 3025), in
+`assert_stop_covers_the_isolated_tree` (line 3005), which the test (line 3035) runs for `SIGTTIN`
+and then for `SIGTTOU` (lines 3036-3040). The 2026-11-27 recurrence above reports the same
+`:3027:28`.
+
+**The same checkout passed.** Attempt 2 of the same run re-ran this job and the aggregate; the
+note records the re-run as `gh run rerun 46986140183 --failed` at 11:51:10Z on 2026-12-03
+(`~/selfhost-kit/evidence-unfiled/master-46986140183-sighting.md`). The leg ran as job
+`144230571140`, 2026-12-03, 11:51:17Z to 12:01:56Z, on image version `20261123.0526.1`
+(log line 18), and checked out `a8f97aab` (line 111). Line 684 is the test `... ok`; line 3061 is
+`test result: ok. 2517 passed; 0 failed; 107 ignored; 0 measured; 1749 filtered out; finished in 344.70s`.
+Its log: `~/selfhost-findings6-20261204/evidence/logs-c/job-144230571140.plain.log`, SHA-256
+`a91b1efea765bf22f5c71dde6a07f47891203c9a82c7ce9ca58bc99747e0f34c`, byte-identical, raw and
+stripped, to the copies saved under `~/selfhost-kit/evidence-unfiled/master-46986140183/`.
+Attempt 2 ended with all 46 jobs `success`; the aggregate re-ran as job `144236510350`
+(`~/selfhost-findings6-20261204/evidence/logs-c/run-46986140183-attempt-2-jobs.json`).
+
+**What is and is not established.**
+
+- **Established:** in one hosted macOS job of a `master` push run, the test's ten-second wait for
+  the helper to exit after `SIGCONT`, in the `SIGTTOU` pass, ran out; a re-run of the job on the
+  same checkout passed the test, on an earlier image version.
+- **Not established:** whether the tree never resumed or resumed too slowly. The log records only
+  the timeout.
+- **Inferred, not established:** a timing failure of the test on a loaded macOS runner.
+- **Inferred, not established:** a race in how `agent::proc` handles `SIGTTOU` followed by `SIGCONT`
+  on macOS.
+- These readings are not exhaustive.
+- **Not established: the rate.**
+
+**What was done.** The failed jobs were re-run once, as above. The guard in this finding's
+frontmatter still applies.
