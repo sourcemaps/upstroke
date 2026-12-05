@@ -7,7 +7,7 @@ pr: 476
 reviewed_sha: 8392ffdddab9df5f6eb2fc8573ba16c938fde856
 location: src/amend.rs:245
 provenance: introduced_by_feature
-first_bad:
+first_bad: 830e78ba71b7875c44243debcd9c722803f26e33
 guard: the next change to the collection of read entries in amend::offer, with a test that an offer of many distinct edits still hands composed_over in first-mention order
 ---
 

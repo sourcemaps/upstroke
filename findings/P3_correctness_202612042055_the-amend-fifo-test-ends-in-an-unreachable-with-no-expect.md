@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 472
 reviewed_sha: 3701c457ba69890f17804bc1fe03f1b637ab62a2
-location: src/amend.rs:1559
+location: src/amend.rs:1503
 provenance: fix_regression
 first_bad: ea4e90b98d3b979ed48cd153101841c9f98b19e7
 guard: the next change to the amend module, which replaces the fifo test's unreachable with a panic or gives it the per-site expect with a reason
