@@ -83,7 +83,8 @@ same at `943e5557`, at its first parent `a8f97aab` and at `master` `d62550f1`. I
 `finish` is written (line 3074), `SIGCONT` is sent to the group (line 3078), line 3079 waits up to
 ten seconds for the helper to exit, and line 3080 is that wait's
 `.expect("continued helper completes normally")`. The same message is at line 3180, in
-`an_ignored_sighup_does_not_wake_a_suspended_tree` (line 3162); the panic line names this test.
+`an_ignored_sighup_does_not_wake_a_suspended_tree` (line 3162); the panic line, log line 3111, names
+`terminal_suspend_and_continue_cover_the_isolated_tree`.
 
 **The same tree passed.** #476's unchanged head was enqueued again. The entry commit `19dd6a43` has
 the same parents and tree as `943e5557`: `a8f97aab`, `93c143be`, `3c1fe6b6`. Its CI run

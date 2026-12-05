@@ -424,9 +424,14 @@ from its reading of XNU and of Rust's standard library, which was not repeated h
 These readings are not exhaustive.
 
 **The rate**, in `findings/PROCESS.md` section 10 item 8's form, as the note counts it (its lines
-124 and 137-140; not recounted here). Population: every attempt of the runs of workflow CI created
-from 2026-09-01T00:00Z to 2026-11-29T12:50Z in which every `test (macos…` job concluded success or
-failure, cancelled attempts not counted, 2,737 attempts. Failing attempts: attempt 1 of each of
+124 and 137-140), with the selection rule read from its script
+`~/selfhost-design-20261129/settlement-flake-scripts/census_rate.py`. Population: of the runs of
+workflow CI created from 2026-09-01T00:00Z to 2026-11-29T12:50Z, the last attempt of each run that
+concluded `success`, counted from its run record without its job list (2,243 attempts), and every
+other attempt whose job list holds at least one `test (macos…` job and in which every such job
+concluded success or failure, whatever the workflow's own conclusion: 2,737 attempts. 44 of them
+are last attempts of runs whose workflow concluded `cancelled`, among them run `33506647541`,
+attempt 1. Failing attempts: attempt 1 of each of
 these 27 runs: `33510636583`, `33569155979`, `33674393240`, `33731076939`, `33741105025`,
 `33902532131`, `33914313266`, `33939569404`, `33974806342`, `34029807779`, `34080563562`,
 `34609680659`, `34738739536`, `34875053084`, `34914222304`, `35797213804`, `35801622165`,
