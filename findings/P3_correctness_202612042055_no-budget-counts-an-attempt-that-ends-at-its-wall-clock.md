@@ -11,20 +11,21 @@ first_bad:
 guard: an engine test whose fake agent is killed at the attempt wall clock after spending, asserting that the run's recorded spend counts that attempt or that the run-end report marks it unpriced
 ---
 
-# No budget counts an attempt that ends at its wall clock
+# No budget counts an attempt that ends at its wall clock without a price
 
 ## Failure sequence
 
-1. An attempt's agent session spends, runs to the attempt's wall clock and is killed.
+1. An attempt's agent session spends, runs to the attempt's wall clock and is killed before it
+   prints its JSON result payload.
 2. The Claude adapter starts the outcome with `cost_usd: None` (`src/agent/claude.rs:311`) and
    takes a cost only from the JSON result payload on the agent's stdout, `total_cost_usd` or else
-   `cost_usd` (`src/agent/claude.rs:324-327`). The note records that a session killed at the wall
-   clock never prints that payload, so the cost stays `None`.
-3. The attempt fails as `FailureKind::Timeout`, carrying no cost (`src/engine/attempt.rs:474-484`).
+   `cost_usd` (`src/agent/claude.rs:324-327`). With no payload printed, the cost stays `None`.
+3. The attempt fails as `FailureKind::Timeout` (`src/engine/attempt.rs:474-484`), and its record
+   copies the outcome's `None` cost (`src/engine/classify.rs:121`).
 4. The run's and the task's spend each add `record.cost_usd.unwrap_or(0.0)` and the review's cost
    (`src/engine/topology/select.rs:33-37`), so the attempt adds $0.00. By the note, the `--budget`
    check reads that sum, so a run's spend, its budget stop and its run-end report all under-read by
-   the cost of every timed-out attempt.
+   the cost of every timed-out attempt that yielded no price.
 
 Seen on #473's repair run `01M8TWSHPN5T25HF20WA1K9CG4` on 2026-12-02
 (`~/selfhost-plan-prompt-20261201/pr1/evidence/progress.md:94-100`). Task `r1-prose-root`'s

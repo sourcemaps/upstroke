@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 472
 reviewed_sha: 4c58f99f4fb7a9a78b0289d148a38b05a56cf8e8
-location: src/engine/topology/observe.rs:266
+location: src/engine/topology/observe.rs:261
 provenance: pre_existing
 first_bad: cdf87556e20b5e6f511f428b581a59e8f84ef5f0
 guard: a status test whose run was resumed with --budget and cut after run_resumed, asserting that the hint keeps that ceiling or says that it is not kept
