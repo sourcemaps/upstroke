@@ -425,6 +425,7 @@ mod tests {
                                 closed: Arc::clone(&closed),
                             },
                             32,
+                            None,
                         )
                         .expect("native reader worker");
                         observed

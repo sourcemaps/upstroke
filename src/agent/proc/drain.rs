@@ -38,6 +38,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::Watch;
 use super::pipe_io::PollRead;
 use super::worker::{FailureReport, POLL_INTERVAL, Worker};
 use thiserror::Error;
@@ -138,6 +139,27 @@ pub(super) struct Drain {
     report: FailureReport,
 }
 
+// Whether a line that ends in the bytes retained from `from` on holds the
+// marker. Only a complete, line-feed-ended line inside the retained bytes
+// counts. A line may span reads: `line_start` carries where the current line
+// began from one call to the next. The bytes of a line the limit cut short are
+// never seen: its line feed is never retained, so the line never completes.
+fn holds_marker_line(retained: &[u8], from: usize, line_start: &mut usize, marker: &[u8]) -> bool {
+    let Some(fresh) = retained.get(from..) else {
+        return false;
+    };
+    let line_feeds = fresh.iter().enumerate().filter(|&(_, &byte)| byte == b'\n');
+    for (offset, _) in line_feeds {
+        let end = from + offset;
+        let line = retained.get(*line_start..end).unwrap_or_default();
+        *line_start = end + 1;
+        if !marker.is_empty() && line.windows(marker.len()).any(|window| window == marker) {
+            return true;
+        }
+    }
+    false
+}
+
 fn read_into<R: PollRead>(
     stream: Stream,
     pipe: &mut R,
@@ -145,9 +167,11 @@ fn read_into<R: PollRead>(
     capture: &Mutex<Capture>,
     limited: &AtomicBool,
     released: &AtomicBool,
+    mut watch: Option<Watch>,
 ) -> Result<ReadEnd, Published> {
     let mut chunk = [0u8; 8192];
     let mut interrupted = 0_usize;
+    let mut line_start = 0_usize;
     loop {
         if released.load(Ordering::SeqCst) {
             return Ok(ReadEnd::Released);
@@ -218,9 +242,15 @@ fn read_into<R: PollRead>(
         let mut guard = capture.lock().unwrap_or_else(PoisonError::into_inner);
         let remaining = limit.saturating_sub(guard.bytes.len());
         let retained = remaining.min(bytes.len());
+        let from = guard.bytes.len();
         guard.bytes.extend(bytes.iter().take(retained));
         if retained < bytes.len() {
             limited.store(true, Ordering::SeqCst);
+        }
+        if let Some(seen) = watch.take_if(|watched| {
+            holds_marker_line(&guard.bytes, from, &mut line_start, &watched.marker)
+        }) {
+            seen.hold.end();
         }
     }
 }
@@ -230,6 +260,7 @@ impl Drain {
         stream: Stream,
         pipe: R,
         limit: usize,
+        watch: Option<Watch>,
     ) -> Result<Self, DrainError> {
         let capture = Arc::new(Mutex::new(Capture::default()));
         let limited = Arc::new(AtomicBool::new(false));
@@ -239,7 +270,9 @@ impl Drain {
             let after_unwind = Arc::clone(&capture);
             let outcome = catch_unwind(AssertUnwindSafe(move || {
                 let mut pipe = pipe;
-                let ended = read_into(stream, &mut pipe, limit, &capture, &limited, released);
+                let ended = read_into(
+                    stream, &mut pipe, limit, &capture, &limited, released, watch,
+                );
                 drop(pipe);
                 (ended, capture)
             }));
@@ -499,13 +532,14 @@ mod tests {
                 announced: false,
             },
             limit,
+            None,
         )
         .expect("a reader thread");
         (drain, feeds, announcements)
     }
 
     fn start(steps: impl IntoIterator<Item = Step>, limit: usize) -> Drain {
-        Drain::start(Stream::Stdout, Scripted::new(steps), limit).expect("a reader thread")
+        Drain::start(Stream::Stdout, Scripted::new(steps), limit, None).expect("a reader thread")
     }
 
     fn ended(text: &str, limited: bool) -> Captured {
@@ -647,7 +681,7 @@ mod tests {
         let mut pipe = Scripted::new([text("before"), Step::Fail(io::ErrorKind::Other)]);
         pipe.hold_drop = Some(hold);
         pipe.drop_entered = Some(entered);
-        let drain = Drain::start(Stream::Stdout, pipe, 1 << 20).expect("a reader thread");
+        let drain = Drain::start(Stream::Stdout, pipe, 1 << 20, None).expect("a reader thread");
         failed
             .recv_timeout(BOUND)
             .expect("the failure was published before pipe teardown began");
@@ -726,6 +760,7 @@ mod tests {
                 panic: false,
             },
             64,
+            None,
         )
         .expect("reader");
         cancel
@@ -749,6 +784,7 @@ mod tests {
                     panic,
                 },
                 64,
+                None,
             )
             .expect("reader");
             let report = drain.failure_report();
@@ -782,7 +818,7 @@ mod tests {
     fn a_panic_while_the_pipe_is_dropped_is_the_verdict_and_not_a_success() {
         let mut pipe = Scripted::new([text("before")]);
         pipe.panic_on_drop = true;
-        let drain = Drain::start(Stream::Stdout, pipe, 1 << 20).expect("a reader thread");
+        let drain = Drain::start(Stream::Stdout, pipe, 1 << 20, None).expect("a reader thread");
         match drain.collect(BOUND) {
             Err(DrainError::ReaderPanicked { stream }) => assert_eq!(stream, Stream::Stdout),
             other => panic!("a panic while dropping the pipe was reported as {other:?}"),
@@ -986,6 +1022,7 @@ mod tests {
             Stream::Stderr,
             Scripted::new([Step::Fail(io::ErrorKind::BrokenPipe)]),
             1 << 20,
+            None,
         )
         .expect("a reader thread");
         let error = drain.collect(BOUND).expect_err("a failed read");
