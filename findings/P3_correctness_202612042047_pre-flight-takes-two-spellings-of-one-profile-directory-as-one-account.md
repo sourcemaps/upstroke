@@ -19,13 +19,15 @@ guard: a pre-flight test where two pools name two spellings of one profile direc
 2. `Account::of_agent` (`src/engine/topology/preflight.rs:68-92`) takes each pool's profile text as
    a `Path` (`:71`) and skips a pool when an account already listed has an equal profile (`:72`);
    the account keeps the first pool's spelling (`:78-82`).
-3. `refuse_signed_out` (`:348`) runs the agent's sign-in discovery once per listed account (`:358`,
+3. For Claude Code, the only agent in `SIGN_IN_CHECKED` (`:39`, `:355`), `refuse_signed_out`
+   (`:348`) runs the agent's sign-in discovery once per listed account (`:358`,
    `:367`), under that account's profile through `UnderPool` (`:447`), which hands it on with
    `with_credential_profile` (`:457`; `src/runner/contract.rs:159-164`). The skipped pool has no
    discovery of its own.
-4. A worker started for a pool gets its own pool's profile text as `CLAUDE_CONFIG_DIR`, byte for
-   byte (`src/runner/host/environment.rs:398-405`, `profile.as_os_str()`; the variable name,
-   `src/runner/host.rs:45-46`; called from `child_environment`, `src/runner/host.rs:286-295`).
+4. A Claude Code worker started for a pool gets its own pool's profile text as `CLAUDE_CONFIG_DIR`,
+   byte for byte (`src/runner/host/environment.rs:398-405`, `profile.as_os_str()`; the variable
+   name, `src/runner/host.rs:45-46`; called from `child_environment`,
+   `src/runner/host.rs:286-295`).
 5. *Inferred, not established:* on macOS the second spelling can be a second keychain entry, signed
    out or under another login, and pre-flight passes a run whose second pool's worker runs so.
 

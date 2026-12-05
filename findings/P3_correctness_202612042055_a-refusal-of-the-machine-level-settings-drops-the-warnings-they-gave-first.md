@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 477
 reviewed_sha: b0670b7c4f363809c6dcfab2161f6d41ba0072f9
-location: src/config.rs:622
+location: src/config.rs:621
 provenance: pre_existing
 first_bad:
 guard: the change that gives a refusal of the machine-level or merged settings the warnings gathered before it, with a test that refuses machine-level settings after a warning
