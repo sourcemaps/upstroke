@@ -269,6 +269,262 @@ fn stdin_reaches_the_child_byte_for_byte() {
     );
 }
 
+// The marker the held-input helper answers with, and its whole answer line.
+// It appears in no test's name, so nothing the child's own test harness
+// prints can end a hold: only the helper's answer can.
+const HELD_MARKER: &[u8] = b"QX7-HELD-ANSWER";
+const HELD_ANSWER: &str = "{\"id\":\"QX7-HELD-ANSWER\"}\n";
+// The output limit the flooding helper writes past.
+const HELD_FLOOD_LIMIT: usize = 64 * 1024;
+
+#[test]
+#[ignore = "subprocess helper"]
+fn held_input_helper() {
+    let Ok(mode) = std::env::var("UPSTROKE_HELD_INPUT") else {
+        return;
+    };
+    let read_input_to_end = || {
+        let mut rest = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut rest)
+            .expect("read stdin to its end");
+    };
+    match mode.as_str() {
+        "answer" => {
+            let mut request = String::new();
+            std::io::stdin()
+                .read_line(&mut request)
+                .expect("read the request line");
+            let mut stdout = std::io::stdout();
+            stdout
+                .write_all(HELD_ANSWER.as_bytes())
+                .expect("write the answer line");
+            stdout.flush().expect("flush the answer line");
+            read_input_to_end();
+            std::process::exit(7);
+        }
+        "eof" => {
+            read_input_to_end();
+            std::process::exit(0);
+        }
+        "stderr" => {
+            let mut stderr = std::io::stderr();
+            stderr
+                .write_all(HELD_ANSWER.as_bytes())
+                .expect("write the answer line to stderr");
+            stderr.flush().expect("flush stderr");
+            read_input_to_end();
+            std::process::exit(0);
+        }
+        "flood" => {
+            let mut line = vec![b'x'; 1023];
+            line.push(b'\n');
+            let mut stdout = std::io::stdout();
+            let mut written = 0_usize;
+            while written <= HELD_FLOOD_LIMIT {
+                stdout.write_all(&line).expect("write a flood line");
+                written += line.len();
+            }
+            stdout.flush().expect("flush the flood");
+            read_input_to_end();
+            std::process::exit(0);
+        }
+        "exit" => std::process::exit(7),
+        other => panic!("the held-input helper has no mode {other:?}"),
+    }
+}
+
+fn held_command(mode: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().expect("test executable"));
+    command
+        .args(["held_input_helper", "--ignored", "--nocapture"])
+        .env("UPSTROKE_HELD_INPUT", mode);
+    command
+}
+
+fn held_call(
+    mode: &str,
+    marker: Option<&[u8]>,
+    timeout: Duration,
+    stop: &dyn Fn() -> bool,
+    limit: usize,
+) -> Result<ProcessOutput, ProcessFailure> {
+    run_with_timeout_and_limit(
+        ProcessSite::Spawn,
+        ProcessSite::Terminate,
+        held_command(mode),
+        b"request\n",
+        marker,
+        timeout,
+        limit,
+        &[],
+        stop,
+        &mut NoHooks,
+    )
+}
+
+#[test]
+fn input_stays_open_until_the_child_answers_and_the_child_then_reads_end_of_input() {
+    let out = held_call(
+        "answer",
+        Some(HELD_MARKER),
+        Duration::from_secs(60),
+        &|| false,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the answering helper");
+    assert_eq!(out.code, Some(7), "{out:?}");
+    assert!(!out.timed_out, "{out:?}");
+    assert!(
+        out.stdout.contains(HELD_ANSWER),
+        "the helper's answer line is missing from stdout: {out:?}"
+    );
+}
+
+#[test]
+fn a_child_that_never_answers_is_ended_by_the_timeout_with_input_still_open() {
+    let out = held_call(
+        "eof",
+        Some(HELD_MARKER),
+        Duration::from_secs(2),
+        &|| false,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the silent helper");
+    assert!(out.timed_out, "the held input was closed early: {out:?}");
+    assert!(out.code.is_none(), "{out:?}");
+}
+
+#[test]
+fn a_child_that_exits_without_answering_is_collected_with_its_own_exit_code() {
+    let called = Instant::now();
+    let out = held_call(
+        "exit",
+        Some(HELD_MARKER),
+        Duration::from_secs(60),
+        &|| false,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the exiting helper");
+    let beyond = called.elapsed().saturating_sub(out.duration);
+    assert_eq!(out.code, Some(7), "{out:?}");
+    assert!(!out.timed_out, "{out:?}");
+    assert!(
+        beyond < DRAIN_GRACE_EXIT,
+        "collecting the exited child took {beyond:?} beyond its run, so the \
+         held input outlived the child: {out:?}"
+    );
+}
+
+#[test]
+fn standard_error_never_closes_input() {
+    let out = held_call(
+        "stderr",
+        Some(HELD_MARKER),
+        Duration::from_secs(2),
+        &|| false,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the stderr helper");
+    assert!(
+        out.timed_out,
+        "a marker line on stderr closed the input: {out:?}"
+    );
+    assert!(out.code.is_none(), "{out:?}");
+}
+
+#[test]
+fn a_call_with_no_marker_closes_input_after_its_last_byte() {
+    let out = held_call(
+        "eof",
+        None,
+        Duration::from_secs(60),
+        &|| false,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the reading helper");
+    assert_eq!(out.code, Some(0), "{out:?}");
+    assert!(!out.timed_out, "{out:?}");
+}
+
+#[test]
+fn a_stop_during_a_hold_ends_the_call() {
+    let out = held_call(
+        "eof",
+        Some(HELD_MARKER),
+        Duration::from_secs(60),
+        &|| true,
+        OUTPUT_LIMIT_BYTES,
+    )
+    .expect("supervise the held helper");
+    assert!(out.code.is_none(), "{out:?}");
+    assert!(!out.timed_out, "the stop never ended the hold: {out:?}");
+}
+
+#[test]
+fn an_output_limit_during_a_hold_ends_the_call() {
+    let out = held_call(
+        "flood",
+        Some(HELD_MARKER),
+        Duration::from_secs(60),
+        &|| false,
+        HELD_FLOOD_LIMIT,
+    )
+    .expect("supervise the flooding helper");
+    assert!(out.output_limited, "{out:?}");
+    assert!(
+        !out.timed_out,
+        "the output limit never ended the hold: {out:?}"
+    );
+}
+
+#[test]
+fn an_empty_marker_or_one_holding_a_line_feed_is_refused_before_the_reaper_starts() {
+    // Records every point and phase it is asked, and answers as `NoHooks`.
+    struct Recorder(Vec<String>);
+
+    impl SpawnHooks for Recorder {
+        fn point(&mut self, point: SubEffectPoint) -> Injection {
+            self.0.push(format!("point {point}"));
+            Injection::Proceed
+        }
+
+        fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
+            self.0.push(format!("phase {} {phase}", site.name()));
+            Injection::Proceed
+        }
+    }
+
+    let markers: [&[u8]; 2] = [b"", b"QX7\nEND"];
+    for marker in markers {
+        let mut hooks = Recorder(Vec::new());
+        let failure = run_with_timeout_and_limit(
+            ProcessSite::Spawn,
+            ProcessSite::Terminate,
+            held_command("exit"),
+            b"request\n",
+            Some(marker),
+            Duration::from_secs(60),
+            OUTPUT_LIMIT_BYTES,
+            &[],
+            &|| false,
+            &mut hooks,
+        )
+        .expect_err("a marker no answer line can hold is refused");
+        assert_eq!(
+            failure.fate,
+            ProcessFate::NeverStarted,
+            "{marker:?}: {}",
+            failure.error
+        );
+        assert!(
+            hooks.0.is_empty(),
+            "the refused call with marker {marker:?} asked its hooks: {:?}",
+            hooks.0
+        );
+    }
+}
+
 #[test]
 #[ignore = "subprocess helper"]
 fn timeout_transcript_helper() {
