@@ -98,17 +98,19 @@ The note records that ruling r191 had the unchanged head enqueued once more. The
 
 ## What is and is not established
 
-- **Established:** the leg's `cargo` could not resolve `index.crates.io` from 10:00:42Z to
-  10:02:06Z, and the leg failed before it compiled anything or ran any test; another leg of the same
-  run, on the same checkout and image version, fetched the index and passed; the same tree's next
-  entry passed every job.
+- **Established:** the leg's `cargo` logged `Updating crates.io index` at 10:00:42.488Z and its
+  first warning that it could not resolve `index.crates.io` at 10:00:47.511Z, and the leg failed at
+  10:02:06Z with that cause, before it compiled anything or ran any test; another leg of the same
+  run, on the same checkout and image version, restored the same cache, logged
+  `Updating crates.io index` at 10:00:43.649Z and `Compiling` at 10:00:44.721Z, and passed; the same
+  tree's next entry passed every job.
 - **Not established:** why the runner could not resolve the host, and whether the fault was confined
   to one runner.
 - The log does not show the runner's resolver configuration, or any name lookup other than cargo's.
 - *Inferred, not established:* a fault in the name resolution or network of the one hosted runner
   the leg ran on.
 - *Inferred, not established:* a fault outside the runner, in resolving `index.crates.io`, that this
-  leg's fetch met and leg 5's, a few seconds earlier, did not.
+  leg's fetch met and that left no warning in leg 5's log.
 - These readings are not exhaustive.
 - **Not established: the rate.**
 
