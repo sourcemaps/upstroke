@@ -5,7 +5,7 @@ disposition: deferred
 category: security-trust
 pr: 478
 reviewed_sha: 2b7c603e5918911855ed7d6d9a7098c03129590f
-location: src/config/read.rs:354
+location: src/config/read.rs:376
 provenance: pre_existing
 first_bad: 99fcb43808a8413fc0600690952a8910106cb127
 guard: "the parser-refusal redactor change of ruling r206 Pin 6: an approach ruling, a spec pass, then the key taken from the error's span in the file; made alone, as a security-trust fix"

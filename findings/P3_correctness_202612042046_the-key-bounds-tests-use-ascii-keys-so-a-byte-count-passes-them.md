@@ -18,8 +18,9 @@ guard: the parser-refusal redactor follow-up of ruling r207 point 2, with a mult
 1. `bounded_name` counts characters (`name.chars().count()`, `src/config/read.rs:410`), as #478's
    notes say.
 2. Every test of the bound uses ASCII keys, where a byte is a character.
-3. With the count changed to bytes (`name.len()`), all 137 `config::` tests still pass, so a
-   multibyte key of 64 characters or fewer could be redacted and no test would fail.
+3. With the count changed to bytes (`name.len()`), the 137 library tests the `config::` filter
+   selects still pass, 4441 filtered out, so a multibyte key of 64 characters or fewer could be
+   redacted and none of those 137 would fail.
 
 Raised by #478's third review pair, at `7ffc78c0` (the adversarial lens, P3 `correctness`), as a
 gap in #478's tests (first bad `8c7bf955`). #478's ledger, merged with it as `d62550f1`, carries it
