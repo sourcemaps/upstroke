@@ -71,6 +71,7 @@ impl Runner for Profiled {
                     leases,
                     spawn,
                     container,
+                    input_marker,
                 } = call.into_parts();
                 let mut relent = RunnerCall::new(cancellation).holding_cleanup_leases(leases);
                 if let Some(spawn) = spawn {
@@ -78,6 +79,9 @@ impl Runner for Profiled {
                 }
                 if let Some(container) = container {
                     relent = relent.observed_in_container_by(container);
+                }
+                if let Some(marker) = input_marker {
+                    relent = relent.holding_input_until(marker);
                 }
                 self.inner.run(&stamped, relent).await
             }),
@@ -103,8 +107,8 @@ mod tests {
     use crate::runner::contract::tests::InlineRunner;
     use crate::runner::invocation::AttemptRole;
     use crate::runner::{
-        AgentId, CommandSpec, InvocationId, Runner, RunnerError, RunnerRequest, gate_request,
-        review_request, worker_request,
+        AgentId, CommandSpec, InvocationId, RunFuture, Runner, RunnerCall, RunnerError,
+        RunnerRequest, gate_request, review_request, worker_request,
     };
     use crate::topology::events::{AttemptNumber, GenerationId};
     use crate::topology::registry::TaskKey;
@@ -217,6 +221,53 @@ mod tests {
                 .as_deref(),
             Some(Path::new("/profiles/work")),
             "a reviewer takes its own agent's profile, not the first one in the file"
+        );
+    }
+
+    #[derive(Debug, Default)]
+    struct SeesTheCall {
+        seen: Mutex<Vec<SeenCall>>,
+    }
+
+    type SeenCall = (Option<PathBuf>, Option<Vec<u8>>);
+
+    impl Runner for SeesTheCall {
+        fn run<'a>(&'a self, request: &'a RunnerRequest, call: RunnerCall<'a>) -> RunFuture<'a> {
+            let marker = call.into_parts().input_marker.map(<[u8]>::to_vec);
+            self.seen
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((request.credential_profile.clone(), marker));
+            Box::pin(std::future::ready(Ok(ProcessOutput {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: Duration::ZERO,
+                timed_out: false,
+                output_limited: false,
+            })))
+        }
+    }
+
+    #[test]
+    fn a_wrapping_runner_carries_the_marker_to_the_runner_it_wraps() {
+        let pools = [pool("max", "claude-code", Some("/profiles/personal"))];
+        let request = reviewer("claude-code");
+        let inner = Arc::new(SeesTheCall::default());
+        let runner = profiled(Arc::clone(&inner) as Arc<dyn Runner>, &pools);
+
+        runner
+            .run_blocking_with(&request, RunnerCall::default().holding_input_until(b"QX7"))
+            .expect("the inner runner answers every request");
+
+        assert_eq!(
+            *inner.seen.lock().unwrap_or_else(PoisonError::into_inner),
+            vec![(
+                Some(PathBuf::from("/profiles/personal")),
+                Some(b"QX7".to_vec())
+            )],
+            "the request was stamped, so the wrapper rebuilt the call on its way through; the \
+             rebuilt call must still hold its input until the marker"
         );
     }
 

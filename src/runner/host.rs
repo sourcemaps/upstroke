@@ -351,6 +351,7 @@ impl HostRunner {
                 ProcessSite::Terminate,
                 command,
                 &request.command.stdin,
+                parts.input_marker,
                 request.timeout,
                 leases,
                 &stop,

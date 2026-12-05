@@ -493,8 +493,10 @@ Rootless and user-namespace-remapped daemons and Docker Desktop's file sharing
 are not covered by that mapping, and on Windows a container keeps its image's
 user. A command's stdin reaches its container exactly as the host runner delivers
 it: the container is created with stdin open, and an attached start, run and
-owned by the process funnel, writes the payload once, then EOF. The start waits
-for the container to start no longer than the invocation's deadline and stops at
+owned by the process funnel, writes the payload once, then EOF. A call that
+holds the command's input open until a marker (§8) is refused by the container
+runner before any container question. The start waits for the container to
+start no longer than the invocation's deadline and stops at
 its cancellation; the attached client is kept until its end is established, and
 one that cannot be settled is reported unresolved. The prompt never enters
 argv, the environment, a mount or a log.

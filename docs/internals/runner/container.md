@@ -1534,7 +1534,10 @@ The host runner writes a worker's prompt to the child's stdin
 (`CommandSpec::stdin`). A container created without stdin read none:
 measured with a stub on real Docker, a containerized process read 0 bytes
 (the coordinator's `debug-3`). What a real CLI does with an empty stdin was
-not executed.
+not executed. A call that holds its input open until the output carries a
+line (`RunnerCall::holding_input_until`) is refused before any container
+question, as `NeverStarted` (`ContainerRunner::invoke`,
+`docs/internals/runner/container/exec.md`).
 
 The path, given that `create` passed `--interactive`:
 - the client, `docker start --attach --interactive <name>`, runs under the

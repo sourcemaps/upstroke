@@ -62,6 +62,18 @@ runner ignores it; the container runner binds exactly that file, read-only, into
 a worker's or reviewer's container (§15, §26), and an argument naming any other
 file grants nothing.
 
+A `RunnerCall` may carry an input marker. With one, the runner writes the
+request's stdin and then holds the command's input open until a complete line of
+its standard output holds the marker, the child ends, or the timeout, the output
+limit or a stop ends the call. Only the request's timeout bounds that wait, and
+standard error closes nothing. The hold can end before the last byte is written,
+when the marker line appears or the child or the call ends first: the runner
+then writes nothing more and closes the command's input, the rest of the
+request's stdin is not written, and the call does not fail for that. So a
+command that needs all of its input reads it before it prints the marker line.
+The host runner honours the marker; the container runner refuses a call that
+carries one before it starts anything (§26).
+
 `CommandSpec.env` overlays a runner-owned base rather than replacing it. The
 host runner starts from the Upstroke environment and the container runner from the
 image environment; each supplies role-scoped `HOME`, `PATH`, and credential

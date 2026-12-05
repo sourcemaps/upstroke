@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use super::Hold;
 use super::pipe_io::PollWrite;
 use super::worker::{FailureReport, POLL_INTERVAL, Worker};
 use thiserror::Error;
@@ -60,17 +61,19 @@ pub(super) struct Feeder {
     verdict: Arc<Verdict>,
     worker: Worker,
     report: FailureReport,
+    hold: Hold,
 }
 
 fn write_input<W: PollWrite>(
     pipe: &mut W,
     mut remaining: &[u8],
+    hold: &Hold,
     verdict: &Verdict,
     released: &AtomicBool,
 ) -> Result<(), Published> {
     let mut interruptions = 0;
     while !remaining.is_empty() {
-        if released.load(Ordering::SeqCst) {
+        if released.load(Ordering::SeqCst) || hold.is_over() {
             return Ok(());
         }
         let outcome = pipe.try_write(remaining);
@@ -134,13 +137,24 @@ fn write_input<W: PollWrite>(
 }
 
 impl Feeder {
-    pub(super) fn start<W: PollWrite>(pipe: W, bytes: Vec<u8>) -> Result<Self, FeedError> {
+    pub(super) fn start<W: PollWrite>(
+        pipe: W,
+        bytes: Vec<u8>,
+        hold: Hold,
+    ) -> Result<Self, FeedError> {
         let verdict = Arc::new(Mutex::new(None));
         let worker_verdict = Arc::clone(&verdict);
+        let worker_hold = hold.clone();
         let worker = Worker::spawn("stdin-feeder", move |released| {
             let outcome = catch_unwind(AssertUnwindSafe(|| {
                 let mut pipe = pipe;
-                let result = write_input(&mut pipe, &bytes, &worker_verdict, released);
+                let result =
+                    write_input(&mut pipe, &bytes, &worker_hold, &worker_verdict, released);
+                if result.is_ok() {
+                    while worker_hold.keeps_open() && !released.load(Ordering::SeqCst) {
+                        thread::park_timeout(POLL_INTERVAL);
+                    }
+                }
                 drop(pipe);
                 result
             }));
@@ -165,6 +179,7 @@ impl Feeder {
             verdict,
             worker,
             report: FailureReport::default(),
+            hold,
         })
     }
 
@@ -173,6 +188,7 @@ impl Feeder {
     }
 
     pub(super) fn collect(mut self, grace: Duration) -> Result<(), FeedError> {
+        self.hold.end();
         let started = Instant::now();
         loop {
             if self
@@ -227,7 +243,7 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{FeedError, Feeder, INTERRUPTED_RETRIES};
+    use super::{FeedError, Feeder, Hold, INTERRUPTED_RETRIES};
 
     const BOUND: Duration = Duration::from_secs(10);
 
@@ -243,6 +259,7 @@ mod tests {
         steps: VecDeque<Step>,
         written: Vec<u8>,
         report: mpsc::Sender<Vec<u8>>,
+        wrote: Option<mpsc::Sender<usize>>,
         drop_entered: Option<mpsc::Sender<()>>,
         hold_drop: Option<mpsc::Receiver<()>>,
         panic_on_drop: bool,
@@ -256,6 +273,7 @@ mod tests {
                     steps: steps.into_iter().collect(),
                     written: Vec::new(),
                     report,
+                    wrote: None,
                     drop_entered: None,
                     hold_drop: None,
                     panic_on_drop: false,
@@ -271,6 +289,9 @@ mod tests {
                 Step::Bytes(count) => {
                     let count = count.min(bytes.len());
                     self.written.extend(bytes.iter().take(count));
+                    if let Some(wrote) = &self.wrote {
+                        let _ = wrote.send(count);
+                    }
                     Ok(count)
                 }
                 Step::Fail(kind) => Err(io::Error::from(kind)),
@@ -313,7 +334,7 @@ mod tests {
         }
         let (pipe, written) = Scripted::new(steps);
         let bytes = vec![0, 0xff, b'a', b'b'];
-        let feeder = Feeder::start(pipe, bytes.clone()).expect("a writer thread");
+        let feeder = Feeder::start(pipe, bytes.clone(), Hold::none()).expect("a writer thread");
         feeder.collect(BOUND).expect("all input was written");
         assert_eq!(
             written.recv_timeout(BOUND).expect("the delivered bytes"),
@@ -329,7 +350,7 @@ mod tests {
             io::ErrorKind::Other,
         ] {
             let (pipe, _written) = Scripted::new([Step::Fail(kind)]);
-            let feeder = Feeder::start(pipe, vec![b'x']).expect("a writer thread");
+            let feeder = Feeder::start(pipe, vec![b'x'], Hold::none()).expect("a writer thread");
             let outcome = feeder.collect(BOUND);
             if kind == io::ErrorKind::BrokenPipe {
                 assert!(outcome.is_ok(), "the child declined input: {outcome:?}");
@@ -345,14 +366,14 @@ mod tests {
     #[test]
     fn zero_and_overlong_writes_return_errors_without_retrying_or_panicking() {
         let (zero, _written) = Scripted::new([Step::Zero]);
-        let feeder = Feeder::start(zero, vec![b'x']).expect("a writer thread");
+        let feeder = Feeder::start(zero, vec![b'x'], Hold::none()).expect("a writer thread");
         match feeder.collect(BOUND) {
             Err(FeedError::Write(error)) => assert_eq!(error.kind(), io::ErrorKind::WriteZero),
             other => panic!("zero progress became {other:?}"),
         }
 
         let (overlong, _written) = Scripted::new([Step::Overlong]);
-        let feeder = Feeder::start(overlong, vec![b'x']).expect("a writer thread");
+        let feeder = Feeder::start(overlong, vec![b'x'], Hold::none()).expect("a writer thread");
         assert!(matches!(
             feeder.collect(BOUND),
             Err(FeedError::OverlongWrite {
@@ -367,7 +388,7 @@ mod tests {
         let (pipe, _written) = Scripted::new(
             (0..=INTERRUPTED_RETRIES).map(|_| Step::Fail(io::ErrorKind::Interrupted)),
         );
-        let feeder = Feeder::start(pipe, vec![b'x']).expect("a writer thread");
+        let feeder = Feeder::start(pipe, vec![b'x'], Hold::none()).expect("a writer thread");
         match feeder.collect(BOUND) {
             Err(FeedError::Interrupted { interruptions }) => {
                 assert_eq!(interruptions, INTERRUPTED_RETRIES + 1);
@@ -386,7 +407,7 @@ mod tests {
             };
             let (mut pipe, _written) = Scripted::new(steps);
             pipe.panic_on_drop = panic_on_drop;
-            let feeder = Feeder::start(pipe, vec![b'x']).expect("a writer thread");
+            let feeder = Feeder::start(pipe, vec![b'x'], Hold::none()).expect("a writer thread");
             assert!(matches!(
                 feeder.collect(BOUND),
                 Err(FeedError::WriterPanicked)
@@ -401,7 +422,7 @@ mod tests {
         let (mut pipe, _written) = Scripted::new([Step::Fail(io::ErrorKind::Other)]);
         pipe.drop_entered = Some(entered);
         pipe.hold_drop = Some(hold);
-        let feeder = Feeder::start(pipe, vec![b'x']).expect("a writer thread");
+        let feeder = Feeder::start(pipe, vec![b'x'], Hold::none()).expect("a writer thread");
         failed
             .recv_timeout(BOUND)
             .expect("the published failure precedes teardown");
@@ -452,6 +473,7 @@ mod tests {
                 announced: false,
             },
             vec![b'x'; 4],
+            Hold::none(),
         )
         .expect("a writer thread");
         (feeder, wakes, calls)
@@ -520,7 +542,8 @@ mod tests {
     #[test]
     fn a_write_failure_that_races_release_is_reported() {
         let (cancel, receiver) = mpsc::channel();
-        let feeder = Feeder::start(CancelOnPoll { cancel: receiver }, vec![b'x']).expect("writer");
+        let feeder = Feeder::start(CancelOnPoll { cancel: receiver }, vec![b'x'], Hold::none())
+            .expect("writer");
         cancel
             .send(feeder.worker.release_token())
             .expect("finite poll");
@@ -534,7 +557,8 @@ mod tests {
     #[test]
     fn a_dropped_feeder_adds_its_failure_to_the_primary_error() {
         let (cancel, receiver) = mpsc::channel();
-        let feeder = Feeder::start(CancelOnPoll { cancel: receiver }, vec![b'x']).expect("writer");
+        let feeder = Feeder::start(CancelOnPoll { cancel: receiver }, vec![b'x'], Hold::none())
+            .expect("writer");
         let report = feeder.failure_report();
         cancel
             .send(feeder.worker.release_token())
@@ -556,6 +580,107 @@ mod tests {
         assert_eq!(
             error,
             "agent error: primary supervision failure; additional cleanup failure: agent error: writing stdin: finite stdin failure"
+        );
+    }
+
+    struct Witness {
+        hold: Hold,
+        wrote: mpsc::Sender<usize>,
+        dropped: mpsc::Sender<bool>,
+    }
+
+    impl super::PollWrite for Witness {
+        fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let _ = self.wrote.send(bytes.len());
+            Ok(bytes.len())
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(self.hold.is_over());
+        }
+    }
+
+    #[test]
+    fn a_held_pipe_is_closed_only_after_the_close_signal() {
+        let input = b"request\n";
+        let hold = Hold::held();
+        let (wrote, accepted) = mpsc::channel();
+        let (dropped, closed) = mpsc::channel();
+        let pipe = Witness {
+            hold: hold.clone(),
+            wrote,
+            dropped,
+        };
+        let feeder = Feeder::start(pipe, input.to_vec(), hold.clone()).expect("a writer thread");
+        let mut total = 0;
+        while total < input.len() {
+            total += accepted
+                .recv_timeout(BOUND)
+                .expect("the held feeder wrote its input");
+        }
+        assert_eq!(total, input.len(), "the pipe accepted the whole input");
+        let early = closed.recv_timeout(Duration::from_millis(500));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "the pipe was closed without the signal: {early:?}"
+        );
+        hold.end();
+        assert_eq!(
+            closed.recv_timeout(BOUND),
+            Ok(true),
+            "the pipe closed after the signal, and saw it"
+        );
+        feeder.collect(BOUND).expect("the held input was written");
+    }
+
+    #[test]
+    fn a_hold_that_ends_mid_write_stops_writing_and_drops_the_pipe() {
+        let mut steps = vec![Step::Bytes(2)];
+        steps.extend((0..100_000).map(|_| Step::Fail(io::ErrorKind::WouldBlock)));
+        let (mut pipe, written) = Scripted::new(steps);
+        let (wrote, accepted) = mpsc::channel();
+        pipe.wrote = Some(wrote);
+        let hold = Hold::held();
+        let feeder =
+            Feeder::start(pipe, b"abcdef".to_vec(), hold.clone()).expect("a writer thread");
+        assert_eq!(
+            accepted.recv_timeout(BOUND),
+            Ok(2),
+            "the feeder's thread made the first partial write"
+        );
+        hold.end();
+        assert_eq!(
+            written.recv_timeout(BOUND),
+            Ok(b"ab".to_vec()),
+            "the ended hold stopped the write after its first two bytes and dropped the pipe"
+        );
+        feeder
+            .collect(BOUND)
+            .expect("ending the hold is not a failure");
+    }
+
+    #[test]
+    fn a_dropped_held_feeder_is_released_without_the_signal() {
+        let hold = Hold::held();
+        let (pipe, written) = Scripted::new([]);
+        let feeder =
+            Feeder::start(pipe, b"request\n".to_vec(), hold.clone()).expect("a writer thread");
+        let dropped = super::super::worker::testing::JoinedReceiver::spawn(
+            feeder.worker.release_token(),
+            move || drop(feeder),
+        );
+        if let Err(timeout) = dropped.recv_timeout(BOUND) {
+            hold.end();
+            panic!("drop did not release the held writer: {timeout:?}");
+        }
+        written
+            .recv_timeout(BOUND)
+            .expect("the released writer closed its pipe");
+        assert!(
+            !hold.is_over(),
+            "release ended the wait, not the close signal"
         );
     }
 }

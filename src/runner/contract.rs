@@ -385,6 +385,7 @@ pub struct RunnerCall<'a> {
     leases: &'a [std::path::PathBuf],
     spawn: Option<&'a mut (dyn SpawnHooks + Send)>,
     container: Option<&'a mut (dyn ContainerHooks + Send)>,
+    input_marker: Option<&'a [u8]>,
 }
 
 impl Default for RunnerCall<'_> {
@@ -400,6 +401,7 @@ impl std::fmt::Debug for RunnerCall<'_> {
             .field("leases", &self.leases)
             .field("spawn", &self.spawn.is_some())
             .field("container", &self.container.is_some())
+            .field("input_marker", &self.input_marker)
             .finish()
     }
 }
@@ -412,6 +414,7 @@ impl<'a> RunnerCall<'a> {
             leases: &[],
             spawn: None,
             container: None,
+            input_marker: None,
         }
     }
 
@@ -437,6 +440,12 @@ impl<'a> RunnerCall<'a> {
     }
 
     #[must_use]
+    pub const fn holding_input_until(mut self, marker: &'a [u8]) -> Self {
+        self.input_marker = Some(marker);
+        self
+    }
+
+    #[must_use]
     pub const fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
@@ -448,6 +457,7 @@ impl<'a> RunnerCall<'a> {
             leases: self.leases,
             spawn: self.spawn,
             container: self.container,
+            input_marker: self.input_marker,
         }
     }
 }
@@ -457,6 +467,7 @@ pub struct CallParts<'a> {
     pub leases: &'a [std::path::PathBuf],
     pub spawn: Option<&'a mut (dyn SpawnHooks + Send)>,
     pub container: Option<&'a mut (dyn ContainerHooks + Send)>,
+    pub input_marker: Option<&'a [u8]>,
 }
 
 struct Unpark(std::thread::Thread);
