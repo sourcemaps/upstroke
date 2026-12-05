@@ -224,15 +224,11 @@ mod tests {
         );
     }
 
-    // A runner that sees the call itself, which an `InlineRunner` does not: it
-    // keeps the credential profile each request reached it with and the input
-    // marker of the call that carried it.
     #[derive(Debug, Default)]
     struct SeesTheCall {
         seen: Mutex<Vec<SeenCall>>,
     }
 
-    // A request's credential profile and its call's input marker, owned.
     type SeenCall = (Option<PathBuf>, Option<Vec<u8>>);
 
     impl Runner for SeesTheCall {

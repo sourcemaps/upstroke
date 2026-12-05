@@ -139,11 +139,6 @@ pub(super) struct Drain {
     report: FailureReport,
 }
 
-// Whether a line that ends in the bytes retained from `from` on holds the
-// marker. Only a complete, line-feed-ended line inside the retained bytes
-// counts. A line may span reads: `line_start` carries where the current line
-// began from one call to the next. The bytes of a line the limit cut short are
-// never seen: its line feed is never retained, so the line never completes.
 fn holds_marker_line(retained: &[u8], from: usize, line_start: &mut usize, marker: &[u8]) -> bool {
     let Some(fresh) = retained.get(from..) else {
         return false;
@@ -1032,7 +1027,6 @@ mod tests {
         assert_eq!(Stream::Stdout.thread_name(), "drain-stdout");
     }
 
-    // A stdout drain that watches for the marker `QX7`, and the hold it ends.
     fn watched(steps: Vec<Step>, limit: usize) -> (Drain, Hold) {
         let hold = Hold::held();
         let drain = Drain::start(
