@@ -411,6 +411,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use super::super::{Hold, Watch};
     use super::{Captured, Drain, DrainError, INTERRUPTED_RETRIES, Stream, drain_limit_exceeded};
 
     const BOUND: Duration = Duration::from_secs(10);
@@ -1029,5 +1030,77 @@ mod tests {
         assert_eq!(error.to_string(), "reading stderr: scripted failure");
         assert_eq!(Stream::Stderr.thread_name(), "drain-stderr");
         assert_eq!(Stream::Stdout.thread_name(), "drain-stdout");
+    }
+
+    // A stdout drain that watches for the marker `QX7`, and the hold it ends.
+    fn watched(steps: Vec<Step>, limit: usize) -> (Drain, Hold) {
+        let hold = Hold::held();
+        let drain = Drain::start(
+            Stream::Stdout,
+            Scripted::new(steps),
+            limit,
+            Some(Watch {
+                marker: b"QX7".to_vec(),
+                hold: hold.clone(),
+            }),
+        )
+        .expect("a reader thread");
+        (drain, hold)
+    }
+
+    #[test]
+    fn the_marker_is_seen_only_in_a_complete_line() {
+        let (drain, hold) = watched(vec![text("id QX7 no end")], 1 << 20);
+        assert_eq!(
+            drain.collect(BOUND).expect("a complete stream"),
+            ended("id QX7 no end", false)
+        );
+        assert!(
+            !hold.is_over(),
+            "a line without its line feed ended the hold"
+        );
+
+        let (drain, hold) = watched(vec![text("id QX7 end\n")], 1 << 20);
+        assert_eq!(
+            drain.collect(BOUND).expect("a complete stream"),
+            ended("id QX7 end\n", false)
+        );
+        assert!(hold.is_over(), "the complete marker line ended the hold");
+    }
+
+    #[test]
+    fn a_marker_split_across_two_reads_is_seen() {
+        let (drain, hold) = watched(vec![text("id Q"), text("X7 end\n")], 1 << 20);
+        assert_eq!(
+            drain.collect(BOUND).expect("a complete stream"),
+            ended("id QX7 end\n", false)
+        );
+        assert!(hold.is_over(), "a marker split across reads ended the hold");
+    }
+
+    #[test]
+    fn a_marker_inside_a_later_line_is_seen() {
+        let (drain, hold) = watched(vec![text("first line\nsecond QX7 line\n")], 1 << 20);
+        assert_eq!(
+            drain.collect(BOUND).expect("a complete stream"),
+            ended("first line\nsecond QX7 line\n", false)
+        );
+        assert!(
+            hold.is_over(),
+            "the marker in the second line ended the hold"
+        );
+    }
+
+    #[test]
+    fn a_marker_past_the_retained_limit_is_not_seen() {
+        let (drain, hold) = watched(vec![text("QX7\n")], 3);
+        assert_eq!(
+            drain.collect(BOUND).expect("a complete stream"),
+            ended("QX7", true)
+        );
+        assert!(
+            !hold.is_over(),
+            "a line whose line feed the limit dropped ended the hold"
+        );
     }
 }

@@ -577,4 +577,92 @@ mod tests {
             "agent error: primary supervision failure; additional cleanup failure: agent error: writing stdin: finite stdin failure"
         );
     }
+
+    // Accepts every write in full. Its drop reports whether the hold was over
+    // when the pipe closed, read on the feeder's own thread at that moment.
+    struct Witness {
+        hold: Hold,
+        dropped: mpsc::Sender<bool>,
+    }
+
+    impl super::PollWrite for Witness {
+        fn try_write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+    }
+
+    impl Drop for Witness {
+        fn drop(&mut self) {
+            let _ = self.dropped.send(self.hold.is_over());
+        }
+    }
+
+    #[test]
+    fn a_held_pipe_is_closed_only_after_the_close_signal() {
+        let hold = Hold::held();
+        let (dropped, closed) = mpsc::channel();
+        let pipe = Witness {
+            hold: hold.clone(),
+            dropped,
+        };
+        let feeder =
+            Feeder::start(pipe, b"request\n".to_vec(), hold.clone()).expect("a writer thread");
+        let early = closed.recv_timeout(Duration::from_millis(500));
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "the pipe was closed without the signal: {early:?}"
+        );
+        hold.end();
+        assert_eq!(
+            closed.recv_timeout(BOUND),
+            Ok(true),
+            "the pipe closed after the signal, and saw it"
+        );
+        feeder.collect(BOUND).expect("the held input was written");
+    }
+
+    #[test]
+    fn a_hold_that_ends_mid_write_stops_writing_and_drops_the_pipe() {
+        let mut steps = vec![Step::Bytes(2)];
+        steps.extend((0..100_000).map(|_| Step::Fail(io::ErrorKind::WouldBlock)));
+        let (pipe, written) = Scripted::new(steps);
+        let hold = Hold::held();
+        let feeder =
+            Feeder::start(pipe, b"abcdef".to_vec(), hold.clone()).expect("a writer thread");
+        hold.end();
+        let received = written
+            .recv_timeout(BOUND)
+            .expect("the ended hold stopped the write and dropped the pipe");
+        assert!(
+            b"abcdef".starts_with(&received) && received.len() < b"abcdef".len(),
+            "the pipe received {received:?}, not a strict prefix of the input"
+        );
+        feeder
+            .collect(BOUND)
+            .expect("ending the hold is not a failure");
+    }
+
+    #[test]
+    fn a_dropped_held_feeder_is_released_without_the_signal() {
+        let hold = Hold::held();
+        let (pipe, written) = Scripted::new([]);
+        let feeder =
+            Feeder::start(pipe, b"request\n".to_vec(), hold.clone()).expect("a writer thread");
+        let dropped = super::super::worker::testing::JoinedReceiver::spawn(
+            feeder.worker.release_token(),
+            move || drop(feeder),
+        );
+        if let Err(timeout) = dropped.recv_timeout(BOUND) {
+            // Let the held writer go, so a failing run leaves no thread behind.
+            hold.end();
+            panic!("drop did not release the held writer: {timeout:?}");
+        }
+        written
+            .recv_timeout(BOUND)
+            .expect("the released writer closed its pipe");
+        assert!(
+            !hold.is_over(),
+            "release ended the wait, not the close signal"
+        );
+    }
 }
