@@ -3505,6 +3505,22 @@ fn unix_reaper_kills_labeled_containers() {
             settled,
             "the container half replaced the process half: the agent group survived"
         );
+
+        // The reaper outlives the three docker lines read above: its closing
+        // listing round runs one more docker stub, which appends to argv.log
+        // in this tree. The reaper reaps each docker child before its next
+        // step and before it exits, so its exit orders every stub's write
+        // before this cell's tree is reclaimed. The deadline is longer than
+        // the reaper's own bound on one docker child.
+        let reaper_by = Instant::now() + Duration::from_secs(60);
+        while alive(reaper_pid) && Instant::now() < reaper_by {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !alive(reaper_pid),
+            "[{cell}] the reaper outlived its deadline, and its docker stubs could \
+             still write into the scratch tree"
+        );
     }
 }
 
