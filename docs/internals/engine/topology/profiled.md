@@ -143,7 +143,8 @@ call is re-lent at the future's local lifetime: `RunnerCall<'a>` is invariant
 in `'a` (its hook references are `&mut dyn`), so the original call cannot be
 passed alongside a borrow of a local. The re-lending takes the call apart
 with `into_parts` and rebuilds it from exactly those parts — the same
-cancellation, leases and hooks — so the inner runner sees the same call.
+cancellation, leases, hooks and input marker — so the inner runner sees the
+same call.
 
 ## `impl Runner for Profiled {` › `fn composed_common_dir(&self, request: &RunnerRequest) -> ComposedCommonDir {`
 
