@@ -491,12 +491,16 @@ answers. A runner that honours the marker writes the request's stdin
 the last byte, keeps it open until a complete, line-feed-ended line of the
 command's standard output, inside the retained output, holds the marker's
 bytes; until the child ends; or until the timeout, the output limit or a stop
-ends the call. The request's timeout, measured from
-the child's start, covers the whole call, hold included, so a command that
-never writes the marker line is ended by that timeout as any command is.
-Standard error closes nothing: a line there holding the marker leaves the
-input open. An empty marker, or one holding a line feed, is one no line can
-hold, so it is refused before any process starts.
+ends the call. The hold can end before the last byte is written, when the
+marker line appears or the child or the call ends first: the runner then writes
+nothing more and closes the command's input, the rest of the request's stdin is
+not written, and the call does not fail for that. So a command that needs all
+of its input reads it before it prints the marker line. The request's timeout,
+measured from the child's start, covers the whole call, hold included, so a
+command that never writes the marker line is ended by that timeout as any
+command is. Standard error closes nothing: a line there holding the marker
+leaves the input open. An empty marker, or one holding a line feed, is one no
+line can hold, so it is refused before any process starts.
 
 Without this builder the call's marker is `None`, and `None` changes nothing:
 the runner closes the input after its last byte, as every call did before the
