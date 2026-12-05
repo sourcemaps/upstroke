@@ -5,7 +5,7 @@ disposition: deferred
 category: security-trust
 pr: 478
 reviewed_sha: b70ebb328740a67d09abe73b2e15feecb0de4a0e
-location: src/config/read.rs:262
+location: src/config/read.rs:261
 provenance: pre_existing
 first_bad:
 guard: a design decision on whether values and names echoed by design are bounded, then the change that applies it; made alone, as a security-trust fix
@@ -49,7 +49,8 @@ gate's name, are not keys `bounded_name` names.
 
 The note grades it P3 at most: unlike a key, each is a value or a name the operator chose, and
 the listing echoes several on purpose; a credential lands there only by a paste into a value,
-which `toml` refusals do not bound either (`LONGEST_QUOTED_VALUE`, `src/config/read.rs:319`, is
+which the warnings and the listing above do not bound (`LONGEST_QUOTED_VALUE`,
+`src/config/read.rs:319`, is
 for a refusal's quoted value). `PR478-POOL-REFUSAL-PRINTS-TABLE-NAME` records the pool's name in
 two refusals as well.
 
