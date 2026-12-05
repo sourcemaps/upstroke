@@ -7,7 +7,7 @@ pr: 478
 reviewed_sha: 7ffc78c0dbc25bac9e8239f6c05ec2e6f8d33997
 location: src/config.rs:653
 provenance: fix_regression
-first_bad: 723aefdbdd1998adf1f17314f5dbb7fcd7c4cf35
+first_bad: 38ac5d1273cfb8842bce65647fefbef2040e4719
 guard: the change that records each warning's whole-key comparison text at the shown pass, so no second interpretation is needed
 ---
 
@@ -23,7 +23,9 @@ guard: the change that records each warning's whole-key comparison text at the s
    The output is the same as on `b70ebb32`.
 
 Raised by #478's third review pair, at `7ffc78c0` (the regression lens, P3 `performance`). First
-bad `723aefdb`, the `let compare` line; prior id `PR478-WARNING-FREE-SETTINGS-REINTERPRETED`, the
+bad `38ac5d12`, whose comparison pass interprets the merged table again on every layered load (its
+`src/config.rs:671`); `723aefdb` added the `let compare` line, which runs that pass only when both
+shown passes warned. Prior id `PR478-WARNING-FREE-SETTINGS-REINTERPRETED`, the
 warning-free case, which that guard fixed. #478's ledger, merged with it as `d62550f1`, carries it
 `deferred`, under ruling r207 (`~/selfhost-rulings-20261113/r207-pr478-merge-decision/decision.md:4-9`,
 its exceptions, and lines 27 and 28, its first two points), exceptions (b) and (c). Ruling r207

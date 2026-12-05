@@ -11,17 +11,18 @@ first_bad: 723aefdbdd1998adf1f17314f5dbb7fcd7c4cf35
 guard: the change of ruling r207 point 2 that records each warning's whole-key text at the shown pass, with a test counting the interpretations of a load whose shown passes give no warning
 ---
 
-# No test fails when the comparison pass runs for settings that gave no warning
+# No `config::` test fails when the comparison pass runs for settings that gave no warning
 
 ## Failure sequence
 
 1. The guard `let compare` (`src/config.rs:653`) runs the comparison pass only when both shown
-   passes warned. #478's ledger row `PR478-WARNING-FREE-SETTINGS-REINTERPRETED` is `fixed` by it
-   (first bad `723aefdb`), with a control that turns the comparison off.
-2. Nothing tests the other side: with the comparison forced on (`let compare = true;`), all 137
-   `config::` tests still pass.
-3. A change that interprets warning-free settings again is not caught. The lens counts four
-   interpretations with the guard forced on, two on `b70ebb32` and on #478's head.
+   passes warned. #478's ledger row `PR478-WARNING-FREE-SETTINGS-REINTERPRETED` (first bad
+   `38ac5d12`) is `fixed` by it, added in `723aefdb`, with a control that turns the comparison off.
+2. None of the 137 library tests the `config::` filter selects tests the other side: with the
+   comparison forced on (`let compare = true;`), all 137 still pass, and 4441 were filtered out of
+   that run.
+3. A change that interprets warning-free settings again is not caught by those 137 tests. The lens
+   counts four interpretations with the guard forced on, two on `b70ebb32` and on #478's head.
 
 Raised by #478's third review pair, at `7ffc78c0` (the adversarial lens, P3 `correctness`). #478's
 ledger, merged with it as `d62550f1`, carries it `deferred`, under ruling r207
