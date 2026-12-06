@@ -9,13 +9,16 @@
   unknown `[routing]` kind and the note naming the settings a machine-level file supplies name it
   as `<redacted: N characters>`. A key of 64 characters or fewer is still named whole, and each key
   of a dotted path is measured alone. The refusals the TOML parser writes are unchanged.
-- `upstroke capacity --windows` is new: it asks each Claude Code subscription pool's own CLI for its
-  five-hour, weekly and per-model windows and prints them as one JSON document. It calls no model,
-  stores nothing and reads no credential store; nothing routes on it. A pool is asked only on the
-  host runner: when the configuration names the container runner, each Claude Code subscription pool
-  reads `not-asked` (`runner-is-container`). A pool with no profile is not asked when the inherited
-  `CLAUDE_CONFIG_DIR` is empty or relative (`profile-not-absolute`, unless an earlier reason
-  applies). The command reads the configuration with a fresh run's loader and stops on what that
+- `upstroke capacity --windows` is new: it asks each Claude Code and Codex subscription pool's own
+  CLI for its five-hour, weekly and per-model windows and prints them as one JSON document. It calls
+  no model, stores nothing and reads no credential store; nothing routes on it. A pool is asked only
+  on the host runner: when the configuration names the container runner, each Claude Code or Codex
+  subscription pool reads `not-asked` (`runner-is-container`). A Claude Code pool with no profile is
+  not asked when the inherited `CLAUDE_CONFIG_DIR` is empty or relative, and a Codex pool when the
+  inherited `CODEX_HOME` is (`profile-not-absolute`, unless an earlier reason applies). A Codex pool
+  is asked under the inherited `CODEX_HOME`, and one that names a profile is not asked
+  (`profile-not-supported-for-agent`). A Codex reading's `as_of` is null: Codex's answer carries no
+  time. The command reads the configuration with a fresh run's loader and stops on what that
   loader refuses, printing the refusal alone; beyond the profile's own checks it does not make a
   run's pre-flight checks, it does not read a resumed run's recorded runner, and with `--pools`
   naming a file in another directory it reads the machine-level settings beside that file.
