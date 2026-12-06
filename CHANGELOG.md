@@ -10,7 +10,8 @@
   as `<redacted: N characters>`. A key of 64 characters or fewer is still named whole, and each key
   of a dotted path is measured alone. The refusals the TOML parser writes are unchanged.
 - `upstroke capacity --windows` is new: it asks each Claude Code and Codex subscription pool's own
-  CLI for its five-hour, weekly and per-model windows and prints them as one JSON document. It calls
+  CLI for its five-hour and weekly windows, and Claude Code's also for its per-model windows (a
+  Codex pool gives only their state), and prints them as one JSON document. It calls
   no model, stores nothing and reads no credential store; nothing routes on it. A pool is asked only
   on the host runner: when the configuration names the container runner, each Claude Code or Codex
   subscription pool reads `not-asked` (`runner-is-container`). A Claude Code pool with no profile is
