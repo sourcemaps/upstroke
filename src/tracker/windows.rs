@@ -55,7 +55,7 @@ pub enum PoolState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reading {
     pub received_at: u64,
-    pub as_of: u64,
+    pub as_of: Option<u64>,
     pub windows: Windows,
     pub model_windows: ModelWindows,
 }
@@ -272,8 +272,11 @@ impl<'a> From<&'a PoolReading> for PrintedPool<'a> {
             state,
             reason,
             received_at: reading.map(|read| rfc3339_utc(read.received_at)),
-            as_of: reading.map(|read| rfc3339_utc(read.as_of)),
-            age_seconds: reading.map(|read| read.received_at.saturating_sub(read.as_of)),
+            as_of: reading.and_then(|read| read.as_of.map(rfc3339_utc)),
+            age_seconds: reading.and_then(|read| {
+                read.as_of
+                    .map(|as_of| read.received_at.saturating_sub(as_of))
+            }),
             model_windows: reading.map(|read| match read.model_windows {
                 ModelWindows::Read(_) => "read",
                 ModelWindows::Truncated(_) => "truncated",
@@ -508,7 +511,7 @@ fn state_of(output: &ProcessOutput, received: u64) -> PoolState {
     match claude::judge(&output.stdout, received) {
         Ok(judged) => PoolState::Read(Reading {
             received_at: received,
-            as_of: judged.as_of,
+            as_of: Some(judged.as_of),
             windows: judged.windows,
             model_windows: judged.model_windows,
         }),
@@ -550,7 +553,7 @@ mod tests {
     fn reading(received: u64, as_of: u64, windows: Windows, models: ModelWindows) -> PoolState {
         PoolState::Read(Reading {
             received_at: received,
-            as_of,
+            as_of: Some(as_of),
             windows,
             model_windows: models,
         })
@@ -1706,7 +1709,7 @@ mod tests {
             panic!("the answer is not read 600 seconds later: {later:?}");
         };
         assert_eq!(got.received_at, ASKED_AT + 600);
-        assert_eq!(got.as_of, ASKED_AT + 600);
+        assert_eq!(got.as_of, Some(ASKED_AT + 600));
         let printed = pool("cached", ADAPTER_ID, Some(Account::Profile), later);
         let value = read_back(vec![printed]);
         assert_eq!(value["pools"][0]["age_seconds"], 0);
