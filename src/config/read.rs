@@ -1513,4 +1513,14 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_withheld_run_is_counted_in_characters() {
+        let far = " ".repeat(1100);
+        assert!(
+            refusal_of_repo_file(&format!("[\"\u{e9}\"]\nk = 1\nk{far}= 2\n"))
+                == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
+            "a run of 14 characters and 15 bytes is withheld by its characters"
+        );
+    }
 }
