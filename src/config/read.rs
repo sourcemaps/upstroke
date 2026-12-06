@@ -1490,4 +1490,27 @@ mod tests {
             "a repeated key of 65 characters is redacted to its count"
         );
     }
+
+    #[test]
+    fn an_unknown_variant_in_a_file_is_held_to_sixteen_characters() {
+        let pin = |tier: &str| refusal_of_repo_file(&format!("[[pins]]\ntier = \"{tier}\"\n"));
+        let list = "expected one of `small`, `mid`, `frontier`";
+        for (row, (tier, named)) in [
+            ("abcdefghijklmnop", "abcdefghijklmnop"),
+            ("abcdefg`ijklmnop", "abcdefg`ijklmnop"),
+            ("abcdefghijklmnopq", "<redacted: 17 characters>"),
+            (
+                "aaaaaaaaaaaaaaaa`bbbbbbbbbbbbbbbb",
+                "<redacted: 33 characters>",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                pin(tier) == format!("line 2, column 8: unknown variant `{named}`, {list}"),
+                "row {row}: the variant a pin's tier names is held to 16 characters"
+            );
+        }
+    }
 }
