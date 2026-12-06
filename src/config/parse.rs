@@ -1347,6 +1347,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budgets_key_holding_a_backtick_is_redacted() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let message = refused(
+            parse_budgets(Some(section(&format!("\"{key}\" = 1\n"))), path()),
+            "a 65-character budgets key holding a backtick",
+        );
+        assert!(
+            message
+                == "[budgets]: unknown field `<redacted: 65 characters>`, expected `run_usd` or \
+                    `task_usd` (expected optional `run_usd` and `task_usd` numbers, in \
+                    api-equivalent dollars)",
+            "the key is measured whole and named only by its length"
+        );
+    }
+
+    #[test]
     fn a_missing_gate_key_is_named_beside_the_unknown_key_that_replaced_it() {
         let typo = "[[gates]]\nnmae = \"check\"\ncmd = \"cargo check\"\n";
         for limits in [EngineLimits::Fresh, EngineLimits::SequentialResume] {
