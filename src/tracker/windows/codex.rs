@@ -142,6 +142,7 @@ mod tests {
     const RECEIVED: u64 = 1_796_428_800;
     const INITIALIZE_ID: &str = "upstroke-windows-hello";
     const WEEK_PERCENT: u64 = 40;
+    const FIVE_HOUR_PERCENT: u64 = 20;
 
     // One line of output: the value's JSON text, ended by a line feed.
     fn line(value: Value) -> String {
@@ -211,6 +212,48 @@ mod tests {
         text.as_bytes()
             .windows(MARKER.len())
             .any(|bytes| bytes == MARKER)
+    }
+
+    // A five-hour window at the given percentage, with no reset.
+    fn five_hour_window(used_percent: u64) -> Value {
+        json!({"usedPercent": used_percent, "windowDurationMins": 300, "resetsAt": null})
+    }
+
+    // The object with its member of the given name holding the given value, or left out for
+    // `None`.
+    fn with_member(mut object: Value, name: &str, value: Option<Value>) -> Value {
+        if let Some(members) = object.as_object_mut() {
+            members.remove(name);
+            if let Some(value) = value {
+                members.insert(String::from(name), value);
+            }
+        }
+        object
+    }
+
+    // A window read at the given percentage, with the given reset.
+    fn read_state(used_percent: u64, resets_at: Option<u64>) -> WindowState {
+        WindowState::Read {
+            used_percent: Number::from(used_percent),
+            resets_at,
+        }
+    }
+
+    // What the judge reads: the two windows by kind, and the model windows.
+    fn judged_windows(
+        five_hour: WindowState,
+        week: WindowState,
+        model_windows: ModelWindows,
+    ) -> Judged {
+        Judged {
+            windows: Windows { five_hour, week },
+            model_windows,
+        }
+    }
+
+    // A well-formed answer to the read whose `result` is the given object.
+    fn result_answer(result: &Value) -> String {
+        read_reply(&[&format!("\"result\":{result}")])
     }
 
     #[test]
@@ -375,5 +418,253 @@ mod tests {
         assert!(holds_marker(read), "{read}");
         assert!(!hello.contains(read_id.as_str()), "{hello} holds {read_id}");
         assert!(!read_id.contains(hello.as_str()), "{read_id} holds {hello}");
+    }
+
+    #[test]
+    fn a_window_is_named_by_its_duration_not_its_position() {
+        let week = week_window(WEEK_PERCENT);
+        let five_hour = five_hour_window(FIVE_HOUR_PERCENT);
+        for limits in [
+            json!({"primary": week, "secondary": five_hour}),
+            json!({"primary": five_hour, "secondary": week}),
+        ] {
+            let stdout = read_answer(limits, None);
+            let both = judged_windows(
+                read_state(FIVE_HOUR_PERCENT, None),
+                read_state(WEEK_PERCENT, None),
+                ModelWindows::Absent,
+            );
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(both), "{stdout}");
+        }
+        let alone = read_answer(json!({"primary": five_hour, "secondary": null}), None);
+        let no_week = judged_windows(
+            read_state(FIVE_HOUR_PERCENT, None),
+            WindowState::Absent,
+            ModelWindows::Absent,
+        );
+        assert_eq!(judge(&alone, RECEIVED), Ok(no_week));
+    }
+
+    #[test]
+    fn a_window_of_another_duration_or_two_of_one_duration_voids_the_read() {
+        let week = week_window(WEEK_PERCENT);
+        let five_hour = five_hour_window(FIVE_HOUR_PERCENT);
+        let lasting = |minutes| with_member(five_hour_window(30), "windowDurationMins", minutes);
+        let beside_week = |second: Value| json!({"primary": week, "secondary": second});
+        for limits in [
+            beside_week(lasting(Some(json!(60)))),
+            beside_week(lasting(Some(json!(301)))),
+            beside_week(lasting(Some(json!("300")))),
+            beside_week(lasting(None)),
+            beside_week(json!(7)),
+            beside_week(json!([five_hour])),
+            json!({"primary": five_hour, "secondary": five_hour_window(30)}),
+        ] {
+            let stdout = read_answer(limits, None);
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Err(Reason::CliAnswerUnrecognised), "{stdout}");
+        }
+        for limits in [
+            json!({"primary": week}),
+            json!({"primary": week, "secondary": null}),
+            json!({"secondary": week}),
+            json!({"primary": null, "secondary": week}),
+        ] {
+            let stdout = read_answer(limits, None);
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(week_read_at(WEEK_PERCENT)), "{stdout}");
+        }
+    }
+
+    #[test]
+    fn a_percentage_that_is_not_an_integer_from_zero_to_one_hundred_is_unreadable() {
+        for bound in [0, 100] {
+            let stdout = read_answer(week_limits(bound), None);
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(week_read_at(bound)), "{stdout}");
+        }
+        for used_percent in [
+            Some(json!(101)),
+            Some(json!(-1)),
+            Some(json!(25.5)),
+            Some(json!(25.0)),
+            Some(json!("25")),
+            Some(Value::Null),
+            None,
+        ] {
+            let window = with_member(week_window(WEEK_PERCENT), "usedPercent", used_percent);
+            let stdout = read_answer(json!({"primary": window, "secondary": null}), None);
+            let unreadable = judged_windows(
+                WindowState::Absent,
+                WindowState::Unreadable,
+                ModelWindows::Absent,
+            );
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(unreadable), "{stdout}");
+        }
+    }
+
+    #[test]
+    fn a_reset_is_seconds_in_range_and_after_the_receipt() {
+        let times_from = super::super::claude::TIMES_FROM;
+        let times_before = super::super::claude::TIMES_BEFORE;
+        let after = RECEIVED + 1;
+        let float = serde_json::from_str::<Value>(&format!("{after}.0"))
+            .expect("the text is a JSON number");
+        let text = json!(after.to_string());
+        for (resets_at, week) in [
+            (None, read_state(WEEK_PERCENT, None)),
+            (Some(Value::Null), read_state(WEEK_PERCENT, None)),
+            (Some(json!(after)), read_state(WEEK_PERCENT, Some(after))),
+            (Some(json!(RECEIVED)), WindowState::Unreadable),
+            (Some(json!(times_from - 1)), WindowState::Unreadable),
+            (Some(json!(times_before)), WindowState::Unreadable),
+            (Some(float), WindowState::Unreadable),
+            (Some(text), WindowState::Unreadable),
+        ] {
+            let window = with_member(week_window(WEEK_PERCENT), "resetsAt", resets_at);
+            let stdout = read_answer(json!({"primary": window, "secondary": null}), None);
+            let expected = judged_windows(WindowState::Absent, week, ModelWindows::Absent);
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(expected), "{stdout}");
+        }
+    }
+
+    #[test]
+    fn the_judge_gives_no_time_whatever_the_answer_holds() {
+        let window = json!({
+            "usedPercent": WEEK_PERCENT,
+            "windowDurationMins": 10_080,
+            "resetsAt": null,
+            "asOf": RECEIVED - 60,
+            "emittedAtMs": (RECEIVED - 60) * 1_000,
+            "updatedAt": crate::util::rfc3339_utc(RECEIVED - 60)
+        });
+        let result = json!({
+            "rateLimits": {"primary": window, "secondary": null},
+            "asOf": RECEIVED - 30,
+            "emittedAtMs": (RECEIVED - 30) * 1_000,
+            "updatedAt": crate::util::rfc3339_utc(RECEIVED - 30)
+        });
+        let output = crate::agent::ProcessOutput {
+            code: Some(0),
+            stdout: result_answer(&result),
+            stderr: String::new(),
+            duration: std::time::Duration::ZERO,
+            timed_out: false,
+            output_limited: false,
+        };
+        let state = super::super::state_of(crate::agent::codex::ADAPTER_ID, &output, RECEIVED);
+        let expected = super::super::PoolState::Read(super::super::Reading {
+            received_at: RECEIVED,
+            as_of: None,
+            windows: week_read_at(WEEK_PERCENT).windows,
+            model_windows: ModelWindows::Absent,
+        });
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn two_buckets_mark_the_model_windows_unreadable_and_no_bucket_is_printed() {
+        let lone = |slug| json!({"codex": with_member(week_window(70), "normalModelSlug", slug)});
+        let two = json!({"codex": week_window(70), "codex-other": week_window(80)});
+        let named = lone(Some(json!("gpt-codex")));
+        for (buckets, model_windows) in [
+            (None, ModelWindows::Absent),
+            (Some(Value::Null), ModelWindows::Absent),
+            (Some(json!({})), ModelWindows::Absent),
+            (Some(lone(None)), ModelWindows::Absent),
+            (Some(lone(Some(Value::Null))), ModelWindows::Absent),
+            (Some(json!("codex")), ModelWindows::Unreadable),
+            (Some(two), ModelWindows::Unreadable),
+            (Some(named), ModelWindows::Unreadable),
+            (Some(json!({"codex": 7})), ModelWindows::Unreadable),
+        ] {
+            let stdout = read_answer(week_limits(WEEK_PERCENT), buckets);
+            let expected = Judged {
+                windows: week_read_at(WEEK_PERCENT).windows,
+                model_windows,
+            };
+            let judged = judge(&stdout, RECEIVED);
+            assert_eq!(judged, Ok(expected), "{stdout}");
+        }
+    }
+
+    #[test]
+    fn nothing_but_the_two_windows_is_read() {
+        let first = json!({
+            "accountId": "acct-first",
+            "ordinaryUsageAllowed": true,
+            "rateLimitResetCredits": 0,
+            "rateLimits": {
+                "primary": week_window(WEEK_PERCENT),
+                "secondary": null,
+                "credits": {"hasCredits": false, "unlimited": false, "balance": "0"},
+                "planType": "plus",
+                "limitName": null
+            },
+            "rateLimitsByLimitId": {"codex": {"limitId": "codex", "normalModelSlug": null}}
+        });
+        let second = json!({
+            "accountId": "acct-second",
+            "ordinaryUsageAllowed": false,
+            "rateLimitResetCredits": 5,
+            "rateLimits": {
+                "primary": week_window(WEEK_PERCENT),
+                "secondary": null,
+                "credits": {"hasCredits": true, "unlimited": true, "balance": "250"},
+                "planType": "free",
+                "limitName": "Codex weekly"
+            },
+            "rateLimitsByLimitId": {"codex": {"limitId": "codex"}}
+        });
+        let first_read = judge(&result_answer(&first), RECEIVED);
+        assert_eq!(first_read, Ok(week_read_at(WEEK_PERCENT)));
+        let second_read = judge(&result_answer(&second), RECEIVED);
+        assert_eq!(second_read, first_read);
+    }
+
+    #[test]
+    fn the_shape_the_premise_check_recorded_reads_as_recorded() {
+        let reset = RECEIVED + 3_600;
+        let limits = json!({
+            "primary": {"resetsAt": reset, "usedPercent": 12, "windowDurationMins": 10_080},
+            "secondary": null,
+            "credits": {"hasCredits": false, "unlimited": false, "balance": "0"},
+            "planType": "plus",
+            "limitId": "codex",
+            "limitName": null,
+            "normalModelSlug": null,
+            "individualLimit": null,
+            "rateLimitReachedType": null,
+            "spendControlReached": false
+        });
+        let result = json!({
+            "rateLimits": limits,
+            "rateLimitsByLimitId": {"codex": limits},
+            "accountId": "acct-test",
+            "ordinaryUsageAllowed": true,
+            "rateLimitResetCredits": 0,
+            "rateLimitUpsell": null
+        });
+        let hello = line(json!({
+            "id": INITIALIZE_ID,
+            "result": {
+                "codexHome": "/home/user/.codex",
+                "platformFamily": "unix",
+                "platformOs": "linux",
+                "userAgent": "codex_cli_rs/0.172.0 (Ubuntu 24.4.0; x86_64) (upstroke; 0.1.0)"
+            }
+        }));
+        let status = notification(json!({"status": "ready"}));
+        let answer = result_answer(&result);
+        let stdout = stdout_of(&[&hello, &status, &answer]);
+        let recorded = judged_windows(
+            WindowState::Absent,
+            read_state(12, Some(reset)),
+            ModelWindows::Absent,
+        );
+        assert_eq!(judge(&stdout, RECEIVED), Ok(recorded));
     }
 }
