@@ -1843,8 +1843,8 @@ funnel = []
 # pool that names a provider and reaches `publish` without leaving its file;
 # `publish` creates the report directory, stages a file and renames it, and
 # removes the staged file when the write or the rename fails. `read_windows`
-# starts Claude Code through the Runner, once for each account its subscription
-# pools use, and stores nothing.
+# starts Claude Code or Codex through the Runner, once for each account its
+# subscription pools use, and stores nothing.
 effectful = [
     "publish",
     "read_windows",

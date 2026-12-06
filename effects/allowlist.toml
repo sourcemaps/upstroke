@@ -809,23 +809,23 @@ Four are the report's own effects -- `std::fs::write` 1 (the staged report, in \
 the rename fails; a write that failed before creating it leaves nothing, and \
 that `NotFound` is no failure) -- and the fifth is `refresh` calling `publish`, \
 which is denied by path like any other effectful wrapper (`clippy.toml`). The \
-test region adds 45 more with `--all-targets` (50 in all, counted by reading \
-when `read_windows`'s tests were added): `std::fs::create_dir_all` 7 and \
-`std::fs::write` 12, which build the pools files, the machine-level settings, \
+test region adds 54 more with `--all-targets` (59 in all, counted by reading \
+at this pull request): `std::fs::create_dir_all` 7 and \
+`std::fs::write` 15, which build the pools files, the machine-level settings, \
 the sequential run directories and the owner records its fixtures read (the \
 schema-4 run they fold is written through the event funnel, by a fixture of \
-`capacity`'s), and 26 calls of the module's own three denied entry points, \
-`refresh` 17, `publish` 5 and `read_windows` 4. \
+`capacity`'s), and 32 calls of the module's own three denied entry points, \
+`refresh` 17, `publish` 5 and `read_windows` 10. \
 `clippy::disallowed_types` and `clippy::disallowed_macros` are FORBIDDEN in this \
 file rather than left to `-D warnings`: it names no `std::process::Command` and \
 prints nothing. \
 NO PROCESS IS STARTED HERE. The HTTPS request is a `curl` subprocess, built as a \
 data-only `CommandSpec` in `src/tracker/transport.rs` and started by the Runner \
 through `agent::probe_request`, the Process funnel every other program goes \
-through. That child, `src/tracker/provider.rs` and the window reader's two \
-files, `src/tracker/windows.rs` and `src/tracker/windows/claude.rs`, each state \
-`#![forbid(..)]` of all three governed lints at file level and are not covered \
-by this row. \
+through. That child, `src/tracker/provider.rs` and the window reader's three \
+files, `src/tracker/windows.rs`, `src/tracker/windows/claude.rs` and \
+`src/tracker/windows/codex.rs`, each state `#![forbid(..)]` of all three \
+governed lints at file level and are not covered by this row. \
 CONTAINMENT. Every production write is under one directory, \
 `<machine dir>/capacity/usage/`, where the machine directory is the pools \
 file's own (`~/.upstroke` by default). The destination's name is derived from \
