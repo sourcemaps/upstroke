@@ -17,7 +17,7 @@ use crate::agent::ProcessOutput;
 use crate::capacity::{Pool, PoolKind};
 use crate::error::{ProcessFate, UpstrokeError};
 use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
-use crate::runner::{Runner, RunnerRequest};
+use crate::runner::{Runner, RunnerCall, RunnerRequest};
 use crate::topology::events::RunnerKind;
 use crate::util::rfc3339_utc;
 
@@ -365,8 +365,16 @@ pub(crate) fn read<R: Runner>(
     }
     if !keys.is_empty() {
         let runner = start(stripped);
-        for (position, (agent, directory, name)) in keys.iter().enumerate() {
-            let state = ask(&runner, position, agent, directory.as_ref(), name, now)?;
+        let claude = |agent: &str| agent == crate::agent::claude::ADAPTER_ID;
+        let first = keys.iter().enumerate().filter(|(_, key)| claude(key.0));
+        let then = keys.iter().enumerate().filter(|(_, key)| !claude(key.0));
+        for (position, (agent, directory, name)) in first.chain(then) {
+            let ordinal = keys
+                .iter()
+                .take(position)
+                .filter(|(earlier, _, _)| earlier == agent)
+                .count();
+            let state = ask(&runner, agent, ordinal, directory.as_ref(), name, now)?;
             for (reading, slot) in readings.iter_mut().zip(&slots) {
                 if *slot == Some(position) {
                     reading.state = state.clone();
@@ -464,45 +472,68 @@ fn slot_of<'a>(
 
 fn ask<R: Runner>(
     runner: &R,
-    position: usize,
     agent: &str,
+    ordinal: usize,
     directory: Option<&PathBuf>,
     name: &str,
     now: &dyn Fn() -> u64,
 ) -> Result<PoolState, UpstrokeError> {
-    let Some(request) = request_for(position, directory) else {
+    let Some((request, marker)) = request_for(agent, ordinal, directory) else {
         return Ok(PoolState::Unavailable(Reason::CliNotStarted));
     };
-    let answer = runner.run_blocking(&request);
+    let answer = match marker {
+        Some(marker) => {
+            runner.run_blocking_with(&request, RunnerCall::default().holding_input_until(marker))
+        }
+        None => runner.run_blocking_with(&request, RunnerCall::default()),
+    };
     let received = now();
     match answer {
         Ok(output) => Ok(state_of(agent, &output, received)),
         Err(error) => match error.fate {
-            ProcessFate::Unresolved => Err(unresolved(name)),
+            ProcessFate::Unresolved => Err(unresolved(agent, name)),
             ProcessFate::NeverStarted => Ok(PoolState::Unavailable(Reason::CliNotStarted)),
             ProcessFate::Gone => Ok(PoolState::Unavailable(Reason::CliOutputLost)),
         },
     }
 }
 
-fn request_for(position: usize, directory: Option<&PathBuf>) -> Option<RunnerRequest> {
-    let arguments: Vec<String> = claude::ARGUMENTS.into_iter().map(String::from).collect();
-    let command = crate::agent::bin::Invocation::named(crate::agent::claude::CLI)
+fn request_for(
+    agent: &str,
+    ordinal: usize,
+    directory: Option<&PathBuf>,
+) -> Option<(RunnerRequest, Option<&'static [u8]>)> {
+    let (adapter, program, given, input, marker): (_, _, &[&str], _, _) =
+        if agent == crate::agent::codex::ADAPTER_ID {
+            (
+                crate::agent::codex::ADAPTER_ID,
+                crate::agent::codex::CLI,
+                &codex::ARGUMENTS,
+                codex::REQUEST,
+                Some(codex::MARKER),
+            )
+        } else {
+            (
+                crate::agent::claude::ADAPTER_ID,
+                crate::agent::claude::CLI,
+                &claude::ARGUMENTS,
+                claude::REQUEST,
+                None,
+            )
+        };
+    let arguments: Vec<String> = given.iter().copied().map(String::from).collect();
+    let command = crate::agent::bin::Invocation::named(program)
         .spec(&arguments)
         .ok()?
-        .stdin(claude::REQUEST);
-    let ordinal = u32::try_from(position).ok()?;
-    let request = crate::agent::probe_request(
-        crate::agent::claude::ADAPTER_ID,
-        command,
-        ordinal,
-        Duration::from_secs(20),
-    )
-    .ok()?;
-    match directory {
-        Some(directory) => Some(request.with_credential_profile(directory.clone())),
-        None => Some(request),
-    }
+        .stdin(input);
+    let ordinal = u32::try_from(ordinal).ok()?;
+    let request =
+        crate::agent::probe_request(adapter, command, ordinal, Duration::from_secs(20)).ok()?;
+    let request = match directory {
+        Some(directory) => request.with_credential_profile(directory.clone()),
+        None => request,
+    };
+    Some((request, marker))
 }
 
 fn state_of(agent: &str, output: &ProcessOutput, received: u64) -> PoolState {
@@ -536,11 +567,16 @@ fn state_of(agent: &str, output: &ProcessOutput, received: u64) -> PoolState {
     }
 }
 
-fn unresolved(name: &str) -> UpstrokeError {
+fn unresolved(agent: &str, name: &str) -> UpstrokeError {
+    let cli = if agent == crate::agent::codex::ADAPTER_ID {
+        "Codex"
+    } else {
+        "Claude Code"
+    };
     let name = escape_above_ascii(&serde_json::Value::String(name.to_owned()).to_string());
     UpstrokeError::Refused {
         message: format!(
-            "the window reader started Claude Code for pool {name} and could not establish \
+            "the window reader started {cli} for pool {name} and could not establish \
              that every process of that start has ended; one may still be running. No \
              document was printed"
         ),

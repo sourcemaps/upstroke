@@ -796,7 +796,7 @@ fn parse_login_status(out: &ProcessOutput) -> Discovery {
     discovery
 }
 
-const CLI: &str = "codex";
+pub(crate) const CLI: &str = "codex";
 
 const INSTALL_HINT: &str = "Install the OpenAI Codex CLI there (`npm install -g @openai/codex`), or select a different \
      agent.";

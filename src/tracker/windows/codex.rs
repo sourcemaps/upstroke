@@ -14,6 +14,22 @@ const READ_ID: &str = "upstroke-windows-read";
 const FIVE_HOUR_MINUTES: u64 = 300;
 const WEEK_MINUTES: u64 = 10_080;
 
+pub(crate) const ARGUMENTS: [&str; 1] = ["app-server"];
+pub(crate) const REQUEST: &str = concat!(
+    r#"{"id":"upstroke-windows-hello","method":"initialize","params":{"clientInfo":{"name":"upstroke","title":null,"version":""#,
+    env!("CARGO_PKG_VERSION"),
+    r#""},"capabilities":null}}"#,
+    "\n",
+    r#"{"method":"initialized"}"#,
+    "\n",
+    r#"{"id":"upstroke-windows-read","method":"account/rateLimits"#,
+    r#"/read","params":{"excludeResetCreditDetails":true}}"#,
+    "\n",
+);
+// In a JSON line these bytes can only be a member whose name is `id` (or ends in a quote and
+// `id`) holding the read's id.
+pub(crate) const MARKER: &[u8] = br#""id":"upstroke-windows-read""#;
+
 // The judge gives no time: `Judged` has no time field, so a Codex reading has no `as_of`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Judged {
