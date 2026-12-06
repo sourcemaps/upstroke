@@ -6,10 +6,11 @@
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
   that holds a backtick is now named whole, where a piece of it past 16 characters was hidden. Where
-  the parser names a table (the path after a repeated key, the name in a repeated header) the bound
-  is 16 characters as the message shows the name; a repeated header's name was held to 64. A
-  repeated key in a table is matched against the file at the error's position, and a run that holds
-  a backtick and cannot be matched is withheld whole.
+  the parser names a table (the path after a repeated key, the name in a header that repeats a
+  header or a key) the bound is 16 characters as the message shows the name; a header's name was
+  held to 64. A repeated key in a table is matched against the file at the error's position, and a
+  run that holds a backtick and cannot be matched is withheld whole. The names such a refusal lists
+  as expected are the schema's own and are printed whole; a long one was given by its length.
 - A configuration key longer than 64 characters is no longer printed whole by the loader's own
   messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
