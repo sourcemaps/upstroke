@@ -475,6 +475,22 @@ mod tests {
             let judged = judge(&stdout, RECEIVED);
             assert_eq!(judged, Ok(unreadable), "{stdout}");
         }
+        let negative_zero = read_answer(week_limits(0), None)
+            .replace(r#""usedPercent":0,"#, r#""usedPercent":-0,"#);
+        assert!(
+            negative_zero.contains(r#""usedPercent":-0,"#),
+            "{negative_zero}"
+        );
+        let unreadable = judged_windows(
+            WindowState::Absent,
+            WindowState::Unreadable,
+            ModelWindows::Absent,
+        );
+        assert_eq!(
+            judge(&negative_zero, RECEIVED),
+            Ok(unreadable),
+            "{negative_zero}"
+        );
     }
 
     #[test]
