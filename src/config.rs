@@ -3606,9 +3606,9 @@ credential_volumes = { claude-code = "creds-cc" }
         assert!(
             warnings.iter().any(|warning| {
                 warning.starts_with("machine-level settings from ")
-                    && warning.contains("routing.<redacted: 65 characters>.chain")
+                    && warning.contains("routing.<redacted: 71 characters>")
             }),
-            "[routing]: the machine-level note must name the kind by its length alone"
+            "[routing]: the machine-level note must name the path by its length alone"
         );
         let about: Vec<&String> = warnings
             .iter()

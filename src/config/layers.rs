@@ -48,33 +48,46 @@ pub(super) fn merge(mut base: toml::Table, over: toml::Table) -> toml::Table {
 /// `over` leaves alone, in `base`'s own (sorted) order.
 ///
 /// This is what the loader reports, so an operator reading a run's warnings
-/// can see which of its settings came from outside the repository. Each key in
-/// a path is named as `bounded_name` names it, so a key past 64 characters, a
-/// credential pasted as a routing kind say, is shown by its length alone. An
-/// array is one leaf, because it is replaced as one.
+/// can see which of its settings came from outside the repository. A path's
+/// first key, its section, is named as `bounded_name` names a key. The keys
+/// after it are joined by dots and measured as one name, so a path that runs
+/// past 64 characters there is shown by its section and its length alone: one
+/// long key, a credential pasted as a routing kind say, or several short ones
+/// that spell a longer string between them. An array is one leaf, because it
+/// is replaced as one.
 pub(super) fn supplied(base: &toml::Table, over: &toml::Table) -> Vec<String> {
     let mut out = Vec::new();
-    collect(base, Some(over), "", &mut out);
+    collect(base, Some(over), &mut Vec::new(), &mut out);
     out
 }
 
-fn collect(base: &toml::Table, over: Option<&toml::Table>, prefix: &str, out: &mut Vec<String>) {
+fn collect<'a>(
+    base: &'a toml::Table,
+    over: Option<&toml::Table>,
+    keys: &mut Vec<&'a str>,
+    out: &mut Vec<String>,
+) {
     for (key, value) in base {
-        let shown = bounded_name(key);
-        let path = if prefix.is_empty() {
-            shown
-        } else {
-            format!("{prefix}.{shown}")
-        };
+        keys.push(key);
         match (value, over.and_then(|over| over.get(key))) {
-            (toml::Value::Table(beneath), None) => collect(beneath, None, &path, out),
+            (toml::Value::Table(beneath), None) => collect(beneath, None, keys, out),
             (toml::Value::Table(beneath), Some(toml::Value::Table(above))) => {
-                collect(beneath, Some(above), &path, out);
+                collect(beneath, Some(above), keys, out);
             }
-            (_, None) => out.push(path),
+            (_, None) => out.push(named(keys)),
             (_, Some(_)) => {}
         }
+        keys.pop();
     }
+}
+
+fn named(keys: &[&str]) -> String {
+    let mut shown: Vec<String> = keys.iter().take(1).map(|key| bounded_name(key)).collect();
+    let rest: Vec<&str> = keys.iter().skip(1).copied().collect();
+    if !rest.is_empty() {
+        shown.push(bounded_name(&rest.join(".")));
+    }
+    shown.join(".")
 }
 
 /// Whether two paths name one file.
@@ -221,24 +234,142 @@ mod tests {
     }
 
     #[test]
-    fn supplied_names_a_key_past_sixty_four_characters_by_its_length_alone() {
-        let named = format!("github_pat_{}", "Z".repeat(53));
-        let pasted = format!("github_pat_{}", "Z".repeat(54));
-        let machine = table(&format!(
-            "[routing]\n{named} = {{ chain = [\"small\"] }}\n{pasted} = {{ chain = [\"small\"] }}\n"
-        ));
-        let shown = supplied(&machine, &toml::Table::new());
+    fn supplied_measures_the_path_past_its_section_as_one_name() {
+        let k40 = "k".repeat(40);
+        let l40 = "l".repeat(40);
+        let m40 = "m".repeat(40);
+        let n40 = "n".repeat(40);
+        let forty = ["x"; 40].join(".");
+        let rows = [
+            (
+                "a dotted key of two keys",
+                format!("[routing]\n{k40}.{l40} = 1\n"),
+                "routing.<redacted: 81 characters>",
+            ),
+            (
+                "a header of two keys",
+                format!("[routing.{k40}.{l40}]\nm = 1\n"),
+                "routing.<redacted: 83 characters>",
+            ),
+            (
+                "a dotted key of four keys",
+                format!("[routing]\n{k40}.{l40}.{m40}.{n40} = 1\n"),
+                "routing.<redacted: 163 characters>",
+            ),
+            (
+                "a dotted key of forty one-character keys",
+                format!("[routing]\n{forty} = 1\n"),
+                "routing.<redacted: 79 characters>",
+            ),
+            (
+                "a dotted key beneath a kind's table",
+                format!("[routing.implementation]\n{k40}.{l40} = 1\n"),
+                "routing.<redacted: 96 characters>",
+            ),
+            (
+                "a dotted key in another section",
+                format!("[gates]\n{k40}.{l40} = 1\n"),
+                "gates.<redacted: 81 characters>",
+            ),
+            (
+                "one quoted key holding a dot",
+                format!("[routing]\n\"{k40}.{l40}\" = 1\n"),
+                "routing.<redacted: 81 characters>",
+            ),
+        ];
+        for (row, machine, named) in rows {
+            let shown = supplied(&table(&machine), &toml::Table::new());
+            assert!(
+                shown == vec![named.to_owned()],
+                "{row}: the keys after the section are measured as one name"
+            );
+            assert!(
+                !shown.iter().any(|path| path.contains(&l40)),
+                "{row}: a path past 64 characters must not be repeated"
+            );
+        }
+        let machine = table(&format!("[routing]\n{k40}.{l40} = 1\n{k40}.z = 1\n"));
+        let repo = table(&format!("[routing]\n{k40}.z = 2\n"));
+        let shown = supplied(&machine, &repo);
+        assert!(
+            shown == vec!["routing.<redacted: 81 characters>".to_owned()],
+            "only the leaf the repository leaves alone is named, by its length alone"
+        );
+        assert!(
+            !shown.iter().any(|path| path.contains(&l40)),
+            "a path past 64 characters must not be repeated"
+        );
+    }
+
+    #[test]
+    fn supplied_names_a_path_of_sixty_four_characters_whole_and_a_longer_one_by_its_length() {
+        let kind = |zs: usize| format!("github_pat_{}", "Z".repeat(zs));
+        let named = kind(53);
+        let pasted = kind(54);
+        let empty = toml::Table::new();
+
+        let scalars = table(&format!("[routing]\n{named} = 1\n{pasted} = 1\n"));
+        let shown = supplied(&scalars, &empty);
         assert!(
             shown
                 == vec![
-                    format!("routing.{named}.chain"),
-                    "routing.<redacted: 65 characters>.chain".to_owned(),
+                    format!("routing.{named}"),
+                    "routing.<redacted: 65 characters>".to_owned(),
                 ],
-            "a key of 64 characters is named whole and a longer one by its length alone"
+            "a kind of 64 characters is named whole and one of 65 by its length alone"
         );
         assert!(
             !shown.iter().any(|path| path.contains(&pasted)),
-            "a key past 64 characters must not be repeated"
+            "a kind past 64 characters must not be repeated"
+        );
+
+        let chains = table(&format!(
+            "[routing]\n{} = {{ chain = [\"small\"] }}\n{} = {{ chain = [\"small\"] }}\n\
+             {named} = {{ chain = [\"small\"] }}\n{pasted} = {{ chain = [\"small\"] }}\n",
+            kind(47),
+            kind(48),
+        ));
+        let shown = supplied(&chains, &empty);
+        assert!(
+            shown
+                == vec![
+                    format!("routing.{}.chain", kind(47)),
+                    "routing.<redacted: 65 characters>".to_owned(),
+                    "routing.<redacted: 70 characters>".to_owned(),
+                    "routing.<redacted: 71 characters>".to_owned(),
+                ],
+            "a kind with a key beneath it is named whole only while the two, joined, fit 64"
+        );
+        assert!(
+            !shown
+                .iter()
+                .any(|path| path.contains(&kind(48)) || path.contains(&named)),
+            "a path past 64 characters must not be repeated"
+        );
+
+        let top = table(&format!("{pasted} = 1\n"));
+        assert!(
+            supplied(&top, &empty) == vec!["<redacted: 65 characters>".to_owned()],
+            "a section past 64 characters is named by its length alone"
+        );
+        let header = table(&format!("[{pasted}]\nx = 1\n"));
+        assert!(
+            supplied(&header, &empty) == vec!["<redacted: 65 characters>.x".to_owned()],
+            "a section is measured apart from the keys after it"
+        );
+
+        let e32 = "é".repeat(32);
+        let e31 = "é".repeat(31);
+        let wide = table(&format!(
+            "[routing]\n\"{e32}\".\"{e31}\" = 1\n\"{e32}\".\"{e32}\" = 1\n"
+        ));
+        assert!(
+            supplied(&wide, &empty)
+                == vec![
+                    format!("routing.{e32}.{e31}"),
+                    "routing.<redacted: 65 characters>".to_owned(),
+                ],
+            "a path is measured in characters, not bytes"
         );
     }
 
