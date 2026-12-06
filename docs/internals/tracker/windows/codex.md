@@ -71,7 +71,7 @@ the read's id in quotes. `ask` runs a Codex request with
 line of standard output holds `MARKER`'s 28 bytes. The hold is the runner's: it also ends when the
 app server ends, or at the 20-second limit. A Claude Code request carries no marker.
 
-In a line that is JSON these bytes are a member whose name is `id`, or ends in a quote and `id`, and whose value is the read's id, at any depth. Such a member in another line closes input early. An answer spelled otherwise never closes it, and the read ends `cli-timed-out`. Neither gives a figure.
+In a line that is JSON these bytes are a member whose name is `id`, or ends in a quote and `id`, and whose value is the read's id, at any depth. Such a member in another line closes input early, and an answer spelled otherwise leaves input open until the app server ends or the 20 seconds pass. The marker decides only when input closes, not which line is the answer: the figures come from the one line whose top-level `id` is the read's id and that has no `method` member, however it is spelled, so an answer the app server writes after an early close, or before it ends on its own with the marker missed, is read. An app server still running at the limit reads `cli-timed-out`, and one that ends with code 0 and no such line reads `cli-answer-unrecognised`.
 
 The judge reads only a line's top-level `id` and passes over a line with a `method`, so a
 notification or request that closes input early is not taken for the answer
@@ -116,7 +116,8 @@ with its `Reason`, and no figure is kept with it.
   - A kind that no window gives is `absent`.
 - **(e) `usedPercent`.** It must be a JSON integer from 0 to 100, kept as read: the same
   `serde_json::Number`, never rounded, clamped or scaled. Otherwise the window is `unreadable`:
-  101, -1, 25.5, `25.0`, `"25"`, `null` or absent.
+  101, -1, 25.5, `25.0`, `"25"`, `null` or absent. So is `-0`: `serde_json` reads it as the float
+  -0.0, as it reads `-0.0`, and kept as read it would print as `-0.0`, which is no integer.
 - **(f) `resetsAt`.** Absent or `null` is no reset. Otherwise it must be an integer of seconds from
   `TIMES_FROM` to before `TIMES_BEFORE` (2020-01-01T00:00:00Z to before 2100-01-01T00:00:00Z), and
   after `received`. Otherwise the window is `unreadable`: a reset at the receipt or before it, a

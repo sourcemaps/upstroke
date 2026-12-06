@@ -379,9 +379,11 @@ The reader's limits:
   Windows the time to place it in its job comes out of it). It is not a bound on the call: a CLI
   that ends just after the deadline, before the runner's next check, reads as ended and is judged,
   and preparing the pipes before the start and collecting the streams after it add time.
-- A missed marker costs the 20 seconds and reads `cli-timed-out`: when no line of a Codex
-  request's output holds the marker, its input stays open to the deadline. With Claude Code asked
-  first, the wait ages no Claude Code answer.
+- When no line of a Codex request's output holds the marker, its input stays open until the app
+  server ends or the 20 seconds pass, and an app server still running then reads `cli-timed-out`.
+  Claude Code is asked first, so that wait ages no Claude Code answer at its receipt, where its
+  age is judged. The document is printed after every pool is asked, so by then an answer is older
+  by up to that wait, and a reset it gives may have passed.
 - The profile checks are checks, not guards: what a directory changed after them reads as is
   whatever the CLI then does.
 - Accounts are told apart by the directory's text, so two spellings of one directory are asked
@@ -395,9 +397,11 @@ The reader's limits:
   backup, refreshes a model list, and writes a telemetry file when it cannot reach its provider; no
   credentials file was seen to change (2.1.334, 2026-12-02), and whether such a start renews a login
   was not observed (`design/13_design_capacity_engine.md`).
-- Codex, on a start, as recorded on this box (codex-cli 0.172.0), adds and removes files under its
-  plugins cache, and writes `logs_2.sqlite` and its companions, `models_cache.json` and
-  `tmp/arg0-linux`; `auth.json` was unchanged, and whether a start renews a login was not observed.
+- Across one Codex start recorded here (codex-cli 0.172.0), with three other Codex app servers
+  running on the box, files under its plugins cache were added and removed, and `logs_2.sqlite`
+  and its companions, `models_cache.json` and `tmp/arg0-linux` changed; that the start made these
+  changes is inferred, not shown. `auth.json` kept its size, modification time and mode; its
+  content was not compared, and whether a start renews a login was not observed.
 - Each agent's override and inherited directory, and the CLIs' environment, come from one snapshot.
   `HostRunner::new()` also reads the process environment itself, and that copy is replaced
   (`host.rs:172`).
