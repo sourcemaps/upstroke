@@ -22,6 +22,7 @@ use crate::topology::events::RunnerKind;
 use crate::util::rfc3339_utc;
 
 mod claude;
+mod codex;
 
 pub const SCHEMA: u64 = 1;
 
@@ -350,7 +351,7 @@ pub(crate) fn read<R: Runner>(
     let mut readings = Vec::new();
     for pool in pools {
         let (account, key) = placed(pool, runner, overridden, inherited.as_ref());
-        let slot = key.and_then(|key| slot_of(&mut keys, key, &pool.name));
+        let slot = key.and_then(|key| slot_of(&mut keys, pool.agent.as_str(), key, &pool.name));
         readings.push(PoolReading {
             pool: pool.name.clone(),
             agent: pool.agent.clone(),
@@ -364,8 +365,8 @@ pub(crate) fn read<R: Runner>(
     }
     if !keys.is_empty() {
         let runner = start(stripped);
-        for (position, (directory, name)) in keys.iter().enumerate() {
-            let state = ask(&runner, position, directory.as_ref(), name, now)?;
+        for (position, (agent, directory, name)) in keys.iter().enumerate() {
+            let state = ask(&runner, position, agent, directory.as_ref(), name, now)?;
             for (reading, slot) in readings.iter_mut().zip(&slots) {
                 if *slot == Some(position) {
                     reading.state = state.clone();
@@ -437,28 +438,34 @@ fn profile_key(profile: &str, overridden: bool) -> Result<Option<PathBuf>, Reaso
 }
 
 fn slot_of<'a>(
-    keys: &mut Vec<(Option<PathBuf>, &'a str)>,
+    keys: &mut Vec<(&'a str, Option<PathBuf>, &'a str)>,
+    agent: &'a str,
     key: Option<PathBuf>,
     name: &'a str,
 ) -> Result<usize, Reason> {
     let text = key.as_deref().map(std::path::Path::as_os_str);
-    let found = keys
-        .iter()
-        .position(|(known, _)| known.as_deref().map(std::path::Path::as_os_str) == text);
+    let found = keys.iter().position(|(known_agent, known, _)| {
+        *known_agent == agent && known.as_deref().map(std::path::Path::as_os_str) == text
+    });
     if let Some(position) = found {
         return Ok(position);
     }
-    if keys.len() >= 16 {
+    let accounts = keys
+        .iter()
+        .filter(|(known_agent, _, _)| *known_agent == agent)
+        .count();
+    if accounts >= 16 {
         return Err(Reason::TooManyAccounts);
     }
     let position = keys.len();
-    keys.push((key, name));
+    keys.push((agent, key, name));
     Ok(position)
 }
 
 fn ask<R: Runner>(
     runner: &R,
     position: usize,
+    agent: &str,
     directory: Option<&PathBuf>,
     name: &str,
     now: &dyn Fn() -> u64,
@@ -469,7 +476,7 @@ fn ask<R: Runner>(
     let answer = runner.run_blocking(&request);
     let received = now();
     match answer {
-        Ok(output) => Ok(state_of(&output, received)),
+        Ok(output) => Ok(state_of(agent, &output, received)),
         Err(error) => match error.fate {
             ProcessFate::Unresolved => Err(unresolved(name)),
             ProcessFate::NeverStarted => Ok(PoolState::Unavailable(Reason::CliNotStarted)),
@@ -498,7 +505,7 @@ fn request_for(position: usize, directory: Option<&PathBuf>) -> Option<RunnerReq
     }
 }
 
-fn state_of(output: &ProcessOutput, received: u64) -> PoolState {
+fn state_of(agent: &str, output: &ProcessOutput, received: u64) -> PoolState {
     if output.timed_out {
         return PoolState::Unavailable(Reason::CliTimedOut);
     }
@@ -508,13 +515,23 @@ fn state_of(output: &ProcessOutput, received: u64) -> PoolState {
     if output.code != Some(0) {
         return PoolState::Unavailable(Reason::CliFailed);
     }
-    match claude::judge(&output.stdout, received) {
-        Ok(judged) => PoolState::Read(Reading {
+    let reading = if agent == crate::agent::codex::ADAPTER_ID {
+        codex::judge(&output.stdout, received).map(|judged| Reading {
+            received_at: received,
+            as_of: None,
+            windows: judged.windows,
+            model_windows: judged.model_windows,
+        })
+    } else {
+        claude::judge(&output.stdout, received).map(|judged| Reading {
             received_at: received,
             as_of: Some(judged.as_of),
             windows: judged.windows,
             model_windows: judged.model_windows,
-        }),
+        })
+    };
+    match reading {
+        Ok(reading) => PoolState::Read(reading),
         Err(reason) => PoolState::Unavailable(reason),
     }
 }
@@ -1703,8 +1720,11 @@ mod tests {
     fn an_answer_600_seconds_ahead_is_refused_at_once_and_read_600_seconds_later_with_age_0() {
         let cached = output(Some(0), &answer(ASKED_AT + 600));
         let ahead = PoolState::Unavailable(Reason::CliAnswerDatedAhead);
-        assert_eq!(state_of(&cached, ASKED_AT), ahead);
-        let later = state_of(&cached, ASKED_AT + 600);
+        assert_eq!(
+            state_of(crate::agent::claude::ADAPTER_ID, &cached, ASKED_AT),
+            ahead
+        );
+        let later = state_of(crate::agent::claude::ADAPTER_ID, &cached, ASKED_AT + 600);
         let PoolState::Read(got) = &later else {
             panic!("the answer is not read 600 seconds later: {later:?}");
         };
