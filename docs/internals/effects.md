@@ -1442,10 +1442,10 @@ from calling it is that `refresh`, `publish` and `read_windows` are
 effectful rows of `effects/wrappers.toml` and therefore entries of
 `clippy.toml`. A module can only have such rows by being listed here. Its
 children, `src/tracker/provider.rs`, `src/tracker/transport.rs`,
-`src/tracker/windows.rs` and `src/tracker/windows/claude.rs`, forbid all
-three governed lints at file level and reach no denied primitive, so they
-are not enrolled: the request is a value, and the process is started by the
-Runner.
+`src/tracker/windows.rs`, `src/tracker/windows/claude.rs` and
+`src/tracker/windows/codex.rs`, forbid all three governed lints at file
+level and reach no denied primitive, so they are not enrolled: the request
+is a value, and the process is started by the Runner.
 
 ## `pub fn externally_reachable_fns(source: &str) -> Vec<String> {`
 

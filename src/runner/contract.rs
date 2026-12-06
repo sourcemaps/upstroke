@@ -2584,17 +2584,20 @@ fn charge_allowance(&mut self) {}
                 1,
                 0,
                 0,
-                "the window reader's usage request to Claude Code's own CLI: \
-                 `CommandSpec::stdin` carries `claude::REQUEST`, one constant \
-                 line, so no pool, path, variable or answer reaches it. It is \
-                 a spec field, on a probe-role request that \
-                 `capacity --windows` hands to a host Runner of its own. No \
-                 run's Runner and no container ever carries it, so no role \
-                 grid varies it; what holds its shape is \
-                 `tracker::windows::tests::the_request_is_the_adapters_program_with_one_fixed_line_no_prompt_no_tool_and_no_settings`, \
-                 which drives the reader over a recording Runner and asserts \
-                 the program, the arguments, the empty environment overlay, \
-                 those bytes on standard input and no settings file",
+                "the window reader's usage request to Claude Code's or Codex's \
+                 own CLI: `CommandSpec::stdin` carries `claude::REQUEST` (one \
+                 constant line) or `codex::REQUEST` (three constant lines), so \
+                 no pool, path, variable or answer reaches it. It is a spec \
+                 field, on a probe-role request that `capacity --windows` \
+                 hands to a host Runner of its own. No run's Runner and no \
+                 container ever carries it, so no role grid varies it; what \
+                 holds its shape is \
+                 `tracker::windows::tests::the_request_is_the_adapters_program_with_one_fixed_line_no_prompt_no_tool_and_no_settings` \
+                 and \
+                 `tracker::windows::tests::the_codex_request_is_the_adapters_program_three_fixed_lines_and_a_held_input`, \
+                 each of which drives the reader over a recording Runner and \
+                 asserts the program, the arguments, the empty environment \
+                 overlay, those bytes on standard input and no settings file",
             ),
             (
                 "src/workspace.rs",
@@ -2716,6 +2719,7 @@ fn charge_allowance(&mut self) {}
             vec!["login".to_owned(), "status".to_owned()],
             vec!["debug".to_owned(), "models".to_owned()],
             Vec::new(),
+            vec!["app-server".to_owned()],
         ];
         for id in ["claude-code", "codex", "copilot"] {
             for resume in [None, Some("session-1")] {
@@ -2727,7 +2731,7 @@ fn charge_allowance(&mut self) {}
             }
         }
         assert!(
-            argument_vectors.len() >= 13,
+            argument_vectors.len() >= 14,
             "the argument vectors are production's own: {}",
             argument_vectors.len()
         );

@@ -23,7 +23,8 @@ the strict reader of the CLI's output, `StrictValue` and `read_lines`; and the j
 `judge`, which returns a `Judged`, with its helpers `is_string`, `judge_window`, `model_of`,
 `model_named` and `time_in_range`, and the constants `MAX_ANSWER_AGE`, `MAX_ANSWER_LEAD`,
 `MAX_MODEL_WINDOWS`, `TIMES_FROM` and `TIMES_BEFORE`. `Judged`, its fields, `judge`, `ARGUMENTS`,
-`REQUEST` and the six other constants are `pub(crate)`; everything else is private.
+`REQUEST` and the six other constants are `pub(crate)`, `read_lines` is `pub(super)`, and everything
+else is private.
 The file forbids Clippy's three governed lints, `disallowed_methods`, `disallowed_types` and
 `disallowed_macros`, at file level, so no method, type or macro the repository's Clippy
 configuration disallows can appear in it.
@@ -72,13 +73,16 @@ objects alike, is read as a `StrictValue` too, so a repeat is refused at any dep
 refusals stand: a number out of a float's range, such as `1e400`, text after the value, and nesting
 past its depth limit.
 
-## `fn read_lines(stdout: &str) -> Result<Vec<Map<String, Value>>, Reason> {`
+## `pub(super) fn read_lines(stdout: &str) -> Result<Vec<Map<String, Value>>, Reason> {`
 
 The judge's rules 1 and 2. Output that holds U+FFFD anywhere, or does not end in a line feed, is
 `Reason::CliAnswerUnrecognised`. Otherwise the output less its final line feed is split on line
 feeds, and every line, an empty one included, must read through `StrictValue` as one JSON object;
 one that does not makes the whole read `CliAnswerUnrecognised`. The lines' objects come back in
 order. Nothing is skipped, and a refusal carries no text from the output: `Reason` holds none.
+
+`read_lines` is `pub(super)`: the Codex judge, `judge` in `src/tracker/windows/codex.rs`, reads its
+lines through it, so the same output voids a Codex read, as `CliAnswerUnrecognised`.
 
 ## `pub(crate) struct Judged {`
 

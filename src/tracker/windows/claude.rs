@@ -109,7 +109,7 @@ impl<'de> Visitor<'de> for StrictVisitor {
     }
 }
 
-fn read_lines(stdout: &str) -> Result<Vec<Map<String, Value>>, Reason> {
+pub(super) fn read_lines(stdout: &str) -> Result<Vec<Map<String, Value>>, Reason> {
     if stdout.contains(char::REPLACEMENT_CHARACTER) {
         return Err(Reason::CliAnswerUnrecognised);
     }
