@@ -3656,6 +3656,74 @@ credential_volumes = { claude-code = "creds-cc" }
     }
 
     #[test]
+    fn the_machine_level_note_names_a_long_dotted_path_by_its_length_alone() {
+        let k40 = "k".repeat(40);
+        let l40 = "l".repeat(40);
+        let note = "machine-level settings from ";
+
+        let layers = Layers::new(
+            "dotted-note-routing",
+            Some(&format!("[routing]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::Fresh,
+            &mut warnings,
+        )
+        .expect("an unknown routing kind in the machine file loads with a warning");
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with(note)
+                    && warning.ends_with(": routing.<redacted: 81 characters>")
+            }),
+            "[routing]: the machine-level note must name the dotted path by its length alone"
+        );
+        assert!(
+            !warnings.iter().any(|warning| warning.contains(&l40)),
+            "[routing]: no warning may repeat the dotted path"
+        );
+
+        let layers = Layers::new(
+            "dotted-note-gates",
+            Some(&format!("[gates]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow malformed current settings");
+            assert!(
+                warnings.iter().any(|warning| {
+                    warning.starts_with(note)
+                        && warning.ends_with(": gates.<redacted: 81 characters>")
+                }),
+                "{limits:?}: the machine-level note must name the dotted path by its length alone"
+            );
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.contains(&k40) || warning.contains(&l40)),
+                "{limits:?}: no warning may repeat the dotted path"
+            );
+        }
+    }
+
+    #[test]
     fn a_machine_typo_is_warned_about_once_when_only_the_text_reading_loads() {
         let layers = Layers::new(
             "pr478-machine-typo",
