@@ -289,7 +289,8 @@ fn converts_exactly(units: i64) -> bool {
 }
 
 pub(super) fn toml_error_message(error: &toml::de::Error, text: Option<&str>) -> String {
-    let message = redact_quoted(error.message());
+    let message =
+        subject_refusal(error.message()).unwrap_or_else(|| redact_quoted(error.message()));
     match (error.span(), text) {
         (Some(span), Some(text)) => {
             let (line, column) = position(text, span.start);
@@ -320,27 +321,56 @@ const LONGEST_QUOTED_VALUE: usize = 16;
 
 const LONGEST_QUOTED_NAME: usize = 64;
 
-const NAME_FOLLOWS: [&str; 5] = [
-    "unknown field ",
-    "missing field ",
-    "duplicate field ",
-    "duplicate key ",
-    "dotted key ",
-];
+const NAME_FOLLOWS: [&str; 3] = ["missing field ", "duplicate field ", "duplicate key "];
 
-const LIST_FOLLOWS: [&str; 2] = ["unknown field ", "unknown variant "];
-
-#[derive(Clone, Copy)]
-enum Previous {
-    Other,
-    Subject,
-    Entry,
+fn subject_refusal(message: &str) -> Option<String> {
+    let (header, after) = match message.strip_prefix("invalid table header\n") {
+        Some(after) => ("invalid table header\n", after),
+        None => ("", message),
+    };
+    let (lead, longest, suffix, last) = if header.is_empty() && after.starts_with("unknown field `")
+    {
+        (
+            "unknown field `",
+            LONGEST_QUOTED_NAME,
+            Some("`, there are no fields"),
+            "`, expected ",
+        )
+    } else if header.is_empty() && after.starts_with("unknown variant `") {
+        (
+            "unknown variant `",
+            LONGEST_QUOTED_VALUE,
+            Some("`, there are no variants"),
+            "`, expected ",
+        )
+    } else if after.starts_with("dotted key `") {
+        (
+            "dotted key `",
+            LONGEST_QUOTED_NAME,
+            None,
+            "` attempted to extend non-table type (",
+        )
+    } else {
+        return None;
+    };
+    let rest = after.strip_prefix(lead)?;
+    let (subject, tail) = suffix
+        .and_then(|suffix| Some((rest.strip_suffix(suffix)?, suffix.to_owned())))
+        .or_else(|| {
+            rest.rsplit_once(last)
+                .map(|(subject, after)| (subject, format!("{last}{after}")))
+        })
+        .or_else(|| {
+            rest.strip_suffix('`')
+                .map(|subject| (subject, "`".to_owned()))
+        })
+        .unwrap_or((rest, String::new()));
+    Some(format!("{header}{lead}{}{tail}", bounded(subject, longest)))
 }
 
 fn redact_quoted(message: &str) -> String {
     let mut out = String::with_capacity(message.len());
     let mut plain = String::new();
-    let mut previous = Previous::Other;
     let mut characters = message.chars();
     while let Some(character) = characters.next() {
         if !matches!(character, '"' | '\'' | '`') {
@@ -362,17 +392,11 @@ fn redact_quoted(message: &str) -> String {
                 }
             }
         }
-        let (longest, next) = slot(quote, &plain, previous);
-        previous = next;
+        let longest = slot(quote, &plain);
         out.push_str(&plain);
         plain.clear();
         out.push(quote);
-        let count = quoted.chars().count();
-        if count > longest {
-            out.push_str(&format!("<redacted: {count} characters>"));
-        } else {
-            out.push_str(&quoted);
-        }
+        out.push_str(&bounded(&quoted, longest));
         if closed {
             out.push(quote);
         }
@@ -381,38 +405,25 @@ fn redact_quoted(message: &str) -> String {
     out
 }
 
-fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {
-    if quote != '`' {
-        return (LONGEST_QUOTED_VALUE, Previous::Other);
-    }
-    let continues_list = match previous {
-        Previous::Subject => plain == ", expected " || plain == ", expected one of ",
-        Previous::Entry => plain == ", " || plain == " or ",
-        Previous::Other => false,
-    };
-    if continues_list {
-        return (LONGEST_QUOTED_NAME, Previous::Entry);
-    }
-    let longest = if NAME_FOLLOWS.iter().any(|lead| plain.ends_with(lead)) {
+fn slot(quote: char, plain: &str) -> usize {
+    if quote == '`' && NAME_FOLLOWS.iter().any(|lead| plain.ends_with(lead)) {
         LONGEST_QUOTED_NAME
     } else {
         LONGEST_QUOTED_VALUE
-    };
-    let next = if LIST_FOLLOWS.iter().any(|lead| plain.ends_with(lead)) {
-        Previous::Subject
+    }
+}
+
+fn bounded(run: &str, longest: usize) -> String {
+    let count = run.chars().count();
+    if count > longest {
+        format!("<redacted: {count} characters>")
     } else {
-        Previous::Other
-    };
-    (longest, next)
+        run.to_owned()
+    }
 }
 
 pub(super) fn bounded_name(name: &str) -> String {
-    let count = name.chars().count();
-    if count > LONGEST_QUOTED_NAME {
-        format!("<redacted: {count} characters>")
-    } else {
-        name.to_owned()
-    }
+    bounded(name, LONGEST_QUOTED_NAME)
 }
 
 #[cfg(test)]
@@ -952,29 +963,12 @@ mod tests {
                 "invalid value: integer `-1`, expected u64",
             ),
             (
-                "unknown variant `abcdefghijklmnopq`, expected one of `small`, `mid`, `frontier`",
-                "unknown variant `<redacted: 17 characters>`, expected one of `small`, `mid`, \
-                 `frontier`",
-            ),
-            (
-                "unknown field `frontier_escalation`, expected `frontier_escalation_over_usd`",
-                "unknown field `frontier_escalation`, expected `frontier_escalation_over_usd`",
-            ),
-            (
-                "unknown field `notify_channels`, expected `notify` or `wait_on_block_secs`",
-                "unknown field `notify_channels`, expected `notify` or `wait_on_block_secs`",
-            ),
-            (
                 "missing field `frontier_escalation_over_usd`",
                 "missing field `frontier_escalation_over_usd`",
             ),
             (
                 "duplicate key `frontier_escalation` in table `interaction.ask_before`",
                 "duplicate key `frontier_escalation` in table `<redacted: 22 characters>`",
-            ),
-            (
-                "dotted key `routing.strategy.mode` attempted to extend non-table type (string)",
-                "dotted key `routing.strategy.mode` attempted to extend non-table type (string)",
             ),
             (
                 "invalid type: string \"wait_on_block_secs\", expected `wait_on_block_secs`",
@@ -1015,6 +1009,89 @@ mod tests {
         ];
         for (message, expected) in cases {
             assert_eq!(redact_quoted(&message), expected, "{message:?}");
+        }
+    }
+
+    #[test]
+    fn a_subject_ends_at_its_last_tail() {
+        let past = format!("{}`, expected `{}", "a".repeat(40), "b".repeat(30));
+        let field = format!("unknown field `{past}`, expected `run_usd` or `task_usd`");
+        let no_fields = format!("unknown field `{past}`, there are no fields");
+        let variant = format!(
+            "unknown variant `{}`{}`, expected `small` or `mid`",
+            "a".repeat(16),
+            "b".repeat(16)
+        );
+        let dotted = format!(
+            "dotted key `{}`{}` attempted to extend non-table type (integer)",
+            "a".repeat(32),
+            "b".repeat(32)
+        );
+        let variant_whole = format!(
+            "unknown variant `{}`, expected one of `small`, `mid`, `frontier`",
+            "a".repeat(16)
+        );
+        let dotted_tail = format!(
+            "dotted key `{}` attempted to extend non-table type ({}` attempted to extend non-table \
+             type (integer)",
+            "a".repeat(40),
+            "b".repeat(10)
+        );
+        for (row, (message, expected)) in [
+            (
+                "unknown variant `abcdefghijklmnopq`, expected one of `small`, `mid`, `frontier`",
+                "unknown variant `<redacted: 17 characters>`, expected one of `small`, `mid`, \
+                 `frontier`",
+            ),
+            (
+                "unknown field `frontier_escalation`, expected `frontier_escalation_over_usd`",
+                "unknown field `frontier_escalation`, expected `frontier_escalation_over_usd`",
+            ),
+            (
+                "unknown field `notify_channels`, expected `notify` or `wait_on_block_secs`",
+                "unknown field `notify_channels`, expected `notify` or `wait_on_block_secs`",
+            ),
+            (
+                "dotted key `routing.strategy.mode` attempted to extend non-table type (string)",
+                "dotted key `routing.strategy.mode` attempted to extend non-table type (string)",
+            ),
+            (
+                field.as_str(),
+                "unknown field `<redacted: 83 characters>`, expected `run_usd` or `task_usd`",
+            ),
+            (
+                no_fields.as_str(),
+                "unknown field `<redacted: 83 characters>`, there are no fields",
+            ),
+            (
+                variant.as_str(),
+                "unknown variant `<redacted: 33 characters>`, expected `small` or `mid`",
+            ),
+            (
+                dotted.as_str(),
+                "dotted key `<redacted: 65 characters>` attempted to extend non-table type \
+                 (integer)",
+            ),
+            (
+                "invalid table header\ndotted key `pools` attempted to extend non-table type \
+                 (inline table)",
+                "invalid table header\ndotted key `pools` attempted to extend non-table type \
+                 (inline table)",
+            ),
+            (variant_whole.as_str(), variant_whole.as_str()),
+            (
+                dotted_tail.as_str(),
+                "dotted key `<redacted: 88 characters>` attempted to extend non-table type \
+                 (integer)",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                subject_refusal(message).as_deref() == Some(expected),
+                "row {row}: the subject ends at its last tail and is measured whole"
+            );
         }
     }
 }
