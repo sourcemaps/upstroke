@@ -949,6 +949,45 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_with_no_time_prints_null_for_as_of_and_age() {
+        let windows = account_windows(
+            WindowState::Absent,
+            percent(serde_json::Number::from(40_u64), Some(1_796_644_800)),
+        );
+        let state = PoolState::Read(Reading {
+            received_at: RECEIVED_AT,
+            as_of: None,
+            windows,
+            model_windows: ModelWindows::Absent,
+        });
+        let value = read_back(vec![pool("codex", CODEX, Some(Account::Default), state)]);
+        let entry = &value["pools"][0];
+        assert_eq!(entry["agent"], CODEX);
+        assert_eq!(entry["state"], "read");
+        assert_eq!(entry["received_at"], "2026-12-02T12:20:49Z");
+        assert_eq!(entry.get("as_of"), Some(&json!(null)));
+        assert_eq!(entry.get("age_seconds"), Some(&json!(null)));
+        assert_eq!(entry["model_windows"], "absent");
+        let expected = json!([
+            {
+                "window": "five_hour",
+                "model": null,
+                "state": "absent",
+                "used_percent": null,
+                "resets_at": null
+            },
+            {
+                "window": "week",
+                "model": null,
+                "state": "read",
+                "used_percent": 40,
+                "resets_at": "2026-12-07T12:00:00Z"
+            }
+        ]);
+        assert_eq!(entry["windows"], expected);
+    }
+
+    #[test]
     fn a_percentage_prints_as_the_number_read_never_rounded_or_scaled() {
         let fable = Window {
             model: Model::Fable,
@@ -1443,15 +1482,16 @@ mod tests {
             .expect("an absolute path's root is Unicode");
         let checkout = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let tag = "windows-missing-profile";
-        let acquired = crate::rundir::scratch_tree::acquire(nearest, tag)
-            .or_else(|_| crate::rundir::scratch_tree::acquire(&checkout, tag));
-        let tree = match acquired {
+        let tree = match crate::rundir::scratch_tree::acquire(nearest, tag) {
             Ok(tree) => tree,
-            Err(refusal) => panic!(
-                "a scratch tree for `{tag}` under {} or {}: {refusal:?}",
-                nearest.display(),
-                checkout.display()
-            ),
+            Err(first) => match crate::rundir::scratch_tree::acquire(&checkout, tag) {
+                Ok(tree) => tree,
+                Err(second) => panic!(
+                    "a scratch tree for `{tag}`: under {}: {first:?}; under {}: {second:?}",
+                    nearest.display(),
+                    checkout.display()
+                ),
+            },
         };
         let missing = tree.path().join("no-such-profile");
         let missing_text = missing
@@ -1905,6 +1945,34 @@ mod tests {
              document was printed"
         );
         assert_eq!(refused.to_string(), expected);
+    }
+
+    #[test]
+    fn an_unresolved_codex_start_names_codex() {
+        let name = "codex-window";
+        let pools = [codex_pool(name, None)];
+        let target = crate::runner::ProbeTarget::Agent(AgentId::new(CODEX));
+        let invocation = crate::runner::InvocationId::probe(target, 0);
+        let invocation = invocation.expect("a probe identity");
+        let source = UpstrokeError::Refused {
+            message: String::from("the runner could not tell whether the CLI ended"),
+        };
+        let undecided = RunnerError::new(&invocation, ProcessFate::Unresolved, source);
+        let outcomes = vec![Err(undecided)];
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        assert_eq!(asked.requests.len(), 1);
+        let refused = asked.result.expect_err("the read is refused");
+        assert!(matches!(refused, UpstrokeError::Refused { .. }));
+        let shown = serde_json::Value::String(String::from(name)).to_string();
+        assert_eq!(shown, r#""codex-window""#);
+        let expected = format!(
+            "the window reader started Codex for pool {shown} and could not establish \
+             that every process of that start has ended; one may still be running. No \
+             document was printed"
+        );
+        let message = refused.to_string();
+        assert_eq!(message, expected);
+        assert!(!message.contains("Claude Code"), "{message}");
     }
 
     #[test]
