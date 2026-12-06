@@ -26,11 +26,8 @@ pub(crate) const REQUEST: &str = concat!(
     r#"/read","params":{"excludeResetCreditDetails":true}}"#,
     "\n",
 );
-// In a JSON line these bytes can only be a member whose name is `id` (or ends in a quote and
-// `id`) holding the read's id.
 pub(crate) const MARKER: &[u8] = br#""id":"upstroke-windows-read""#;
 
-// The judge gives no time: `Judged` has no time field, so a Codex reading has no `as_of`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Judged {
     pub(crate) windows: Windows,
@@ -39,14 +36,12 @@ pub(crate) struct Judged {
 
 pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
     let lines = super::claude::read_lines(stdout)?;
-    // The answer is the one line with the read's id and no `method` member.
     let mut answers = lines.iter().filter(|line| {
         line.get("id").and_then(Value::as_str) == Some(READ_ID) && !line.contains_key("method")
     });
     let (Some(answer), None) = (answers.next(), answers.next()) else {
         return Err(Reason::CliAnswerUnrecognised);
     };
-    // An error is reported by its kind alone; no text from it is kept.
     let result = match (present(answer.get("result")), present(answer.get("error"))) {
         (Some(Value::Object(result)), None) => result,
         (None, Some(Value::Object(_))) => return Err(Reason::CliReportsWindowsUnavailable),
@@ -55,7 +50,6 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
     let Some(limits) = result.get("rateLimits").and_then(Value::as_object) else {
         return Err(Reason::CliAnswerUnrecognised);
     };
-    // Each window is named by its duration, not by the member that holds it.
     let mut five_hour = None;
     let mut week = None;
     for name in ["primary", "secondary"] {
@@ -84,7 +78,6 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
     })
 }
 
-// A member that is absent or `null` is not there.
 fn present(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
 }
@@ -96,7 +89,6 @@ fn window_state(window: &Map<String, Value>, received: u64) -> WindowState {
         }
         _ => return WindowState::Unreadable,
     };
-    // `received` is used only here, to judge that a reset is still to come.
     let resets_at = match present(window.get("resetsAt")) {
         None => None,
         Some(value) => match value.as_u64() {
@@ -115,7 +107,6 @@ fn window_state(window: &Map<String, Value>, received: u64) -> WindowState {
     }
 }
 
-// Only whether a lone bucket names a model is read; no bucket is kept or printed.
 fn model_windows(buckets: Option<&Value>) -> ModelWindows {
     let Some(buckets) = present(buckets) else {
         return ModelWindows::Absent;
@@ -138,23 +129,19 @@ mod tests {
     use super::*;
     use serde_json::{Number, json};
 
-    // 2026-12-05T00:00:00Z, inside `TIMES_FROM..TIMES_BEFORE`.
     const RECEIVED: u64 = 1_796_428_800;
     const INITIALIZE_ID: &str = "upstroke-windows-hello";
     const WEEK_PERCENT: u64 = 40;
     const FIVE_HOUR_PERCENT: u64 = 20;
 
-    // One line of output: the value's JSON text, ended by a line feed.
     fn line(value: Value) -> String {
         format!("{value}\n")
     }
 
-    // The app server's output: the given lines, each already ended by a line feed, in order.
     fn stdout_of(lines: &[&str]) -> String {
         lines.concat()
     }
 
-    // A line with the read's id followed by the given members, each written `"name":value`.
     fn read_reply(members: &[&str]) -> String {
         let id = format!("\"id\":\"{READ_ID}\"");
         let written: Vec<&str> = std::iter::once(id.as_str())
@@ -163,8 +150,6 @@ mod tests {
         format!("{{{}}}\n", written.join(","))
     }
 
-    // A well-formed answer to the read: its `result` holds the given `rateLimits` and, when one
-    // is given, the given `rateLimitsByLimitId`.
     fn read_answer(rate_limits: Value, by_limit_id: Option<Value>) -> String {
         let result = match by_limit_id {
             Some(buckets) => json!({"rateLimits": rate_limits, "rateLimitsByLimitId": buckets}),
@@ -173,17 +158,14 @@ mod tests {
         read_reply(&[&format!("\"result\":{result}")])
     }
 
-    // A week window at the given percentage, with no reset.
     fn week_window(used_percent: u64) -> Value {
         json!({"usedPercent": used_percent, "windowDurationMins": 10_080, "resetsAt": null})
     }
 
-    // A `rateLimits` whose one window is a week at the given percentage.
     fn week_limits(used_percent: u64) -> Value {
         json!({"primary": week_window(used_percent), "secondary": null})
     }
 
-    // What the judge reads from an answer whose `rateLimits` is `week_limits(used_percent)`.
     fn week_read_at(used_percent: u64) -> Judged {
         Judged {
             windows: Windows {
@@ -197,8 +179,6 @@ mod tests {
         }
     }
 
-    // A notification the app server writes unasked: a status change with the given `params`,
-    // and no id of its own.
     fn notification(params: Value) -> String {
         line(json!({
             "method": "account/statusChanged",
@@ -207,20 +187,16 @@ mod tests {
         }))
     }
 
-    // Whether the text holds `MARKER`'s bytes, as the runner looks for them in a line.
     fn holds_marker(text: &str) -> bool {
         text.as_bytes()
             .windows(MARKER.len())
             .any(|bytes| bytes == MARKER)
     }
 
-    // A five-hour window at the given percentage, with no reset.
     fn five_hour_window(used_percent: u64) -> Value {
         json!({"usedPercent": used_percent, "windowDurationMins": 300, "resetsAt": null})
     }
 
-    // The object with its member of the given name holding the given value, or left out for
-    // `None`.
     fn with_member(mut object: Value, name: &str, value: Option<Value>) -> Value {
         if let Some(members) = object.as_object_mut() {
             members.remove(name);
@@ -231,7 +207,6 @@ mod tests {
         object
     }
 
-    // A window read at the given percentage, with the given reset.
     fn read_state(used_percent: u64, resets_at: Option<u64>) -> WindowState {
         WindowState::Read {
             used_percent: Number::from(used_percent),
@@ -239,7 +214,6 @@ mod tests {
         }
     }
 
-    // What the judge reads: the two windows by kind, and the model windows.
     fn judged_windows(
         five_hour: WindowState,
         week: WindowState,
@@ -251,7 +225,6 @@ mod tests {
         }
     }
 
-    // A well-formed answer to the read whose `result` is the given object.
     fn result_answer(result: &Value) -> String {
         read_reply(&[&format!("\"result\":{result}")])
     }
@@ -273,7 +246,6 @@ mod tests {
         let answer = read_answer(week_limits(WEEK_PERCENT), Some(buckets));
         let stdout = stdout_of(&[&hello, &status, &answer]);
         assert_eq!(judge(&stdout, RECEIVED), Ok(week_read_at(WEEK_PERCENT)));
-        // The initialize answer's own window is readable: under the read's id it would be read.
         let renamed = hello.replace(INITIALIZE_ID, READ_ID);
         assert_eq!(judge(&renamed, RECEIVED), Ok(week_read_at(75)));
     }
