@@ -91,8 +91,8 @@ capacity tracker stored. It prints one `scope:` line saying which, from how many
 repositories. It also probes each agent's CLI for its sign-in, which is why probing lives here
 and not in `validate`. `--refresh` and `--windows` are the capacity tracker (§13). `--refresh`
 is the only flag of any command with which upstroke makes a network request of its own; a
-request made under `--windows` is made by a Claude Code it starts, as an agent's requests in a
-run are the agent's (§4). With `--refresh`, before the report, it asks the usage endpoint of
+request made under `--windows` is made by a Claude Code or Codex it starts, as an agent's requests
+in a run are the agent's (§4). With `--refresh`, before the report, it asks the usage endpoint of
 each pool that names a `usage_provider` (§17), through `curl`, and prints one line per such pool
 — `stored` with what was reported, `skipped` with what was missing (no `usage_token_env`, a
 variable that is not set, no account), or `failed` with the provider's status or `curl`'s own
@@ -102,7 +102,7 @@ its outcome is. Without `--refresh` the command asks no provider, and without `-
 asks no CLI for its windows; no other command does either. To keep the reports current, schedule
 `upstroke capacity --refresh` with the machine's own scheduler; there is no daemon.
 
-With `--windows`, the command prints no report. It asks each Claude Code subscription pool's own
+With `--windows`, the command prints no report. It asks each Claude Code and Codex subscription pool's own
 CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
 warning the configuration gave goes to standard error first, one line each, with each backslash
 doubled and each control character and each character above U+007E written as `\uXXXX` (one for
@@ -135,6 +135,8 @@ the time the CLI took to finish and be collected, any difference between the pro
 this machine's, and the age of a copy the CLI answered from all count in it, and it does not say
 which), treats a window whose `resets_at` has passed as reset, and reads standard error: a
 configuration warning there can mean a pool was asked under another account than its file intended.
+A reading whose `as_of` is `null` carried no time. Upstroke knows when it received those figures
+and not how old they were.
 
 **`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
 subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under
