@@ -1289,4 +1289,181 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_duplicate_key_is_matched_to_the_file() {
+        let separator = "` in table `";
+        let f1b = format!("{}{separator}{}", "e".repeat(60), "f".repeat(16));
+        let a1 = format!("{}` in table ", "i".repeat(60));
+        let a1i = format!("{}` in table ", "j".repeat(60));
+        let first = "e".repeat(60);
+        let closer = format!("x` in table {}", "s".repeat(70));
+        let split = format!("{}{separator}{}", "c".repeat(40), "d".repeat(16));
+        let pool = "g".repeat(24);
+        let equals = "=".repeat(65);
+        for (row, (refused, expected)) in [
+            (
+                refusal_of_repo_file(&format!("routing = {{\"{f1b}\" = 1, \"{f1b}\" = 2}}\n")),
+                "line 1, column 12: duplicate key `<redacted: 88 characters>`",
+            ),
+            (
+                refusal_of_pools_file(&format!("[pools.p]\n\"{a1}\" = 1\n\"{a1}\" = 2\n")),
+                "line 3, column 1: duplicate key `<redacted: 71 characters>` in table `pools.p`",
+            ),
+            (
+                refusal_of_repo_file(&format!("routing = {{\"{a1i}\" = 1, \"{a1i}\" = 2}}\n")),
+                "line 1, column 12: duplicate key `<redacted: 71 characters>`",
+            ),
+            (
+                refusal_of_repo_file(&format!(
+                    "routing = {{\"{first}\" = 1, \"{f1b}\" = 1, \"{f1b}\" = 2}}\n"
+                )),
+                "line 1, column 12: duplicate key `<redacted: 88 characters>`",
+            ),
+            (
+                refusal_of_pools_file(&format!(
+                    "[pools.\"{closer}\"]\nkind = \"credits\"\nkind = \"credits\"\n"
+                )),
+                "line 3, column 1: duplicate key `kind` in table `<redacted: 88 characters>`",
+            ),
+            (
+                refusal_of_pools_file(&format!(
+                    "[pools.\"{split}\"]\nkind = \"credits\"\nkind = \"credits\"\n"
+                )),
+                "line 3, column 1: duplicate key `kind` in table `<redacted: 74 characters>`",
+            ),
+            (
+                refusal_of_pools_file("[pools.\"q` in table `r\"]\nk = 1\nk = 2\n"),
+                "line 3, column 1: duplicate key `k` in table `<redacted: 20 characters>`",
+            ),
+            (
+                refusal_of_pools_file("[pools.\"a`b`cc\"]\n[pools.\"a`b`cc\"]\n"),
+                "line 2, column 1: invalid table header\nduplicate key `\"a`b`cc\"` in table `pools`",
+            ),
+            (
+                refusal_of_pools_file("[pools.\"x` in table `y\"]\n[pools.\"x` in table `y\"]\n"),
+                "line 2, column 1: invalid table header\nduplicate key `\"x` in table `y\"` in table \
+                 `pools`",
+            ),
+            (
+                refusal_of_pools_file("[pools.p]\n\"x=y`z\" = 1\n\"x=y`z\" = 2\n"),
+                "line 3, column 1: duplicate key `x=y`z` in table `pools.p`",
+            ),
+            (
+                refusal_of_pools_file(&format!("[pools.p]\r\n\"{a1}\" = 1\r\n\"{a1}\" = 2\r\n")),
+                "line 3, column 1: duplicate key `<redacted: 71 characters>` in table `pools.p`",
+            ),
+            (
+                refusal_of_pools_file(&format!("[pools.{pool}]\r\n[pools.{pool}]\r\n")),
+                "line 2, column 1: invalid table header\nduplicate key `<redacted: 24 characters>` \
+                 in table `pools`",
+            ),
+            (
+                refusal_of_repo_file(&format!("[t]\n\"{equals}\".k = 1\n\"{equals}\".k = 2\n")),
+                "line 3, column 1: duplicate key `k` in table `t`",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                refused == expected,
+                "row {row}: the key is matched to the file and each name measured whole"
+            );
+        }
+    }
+
+    #[test]
+    fn a_repeated_header_names_its_table_to_sixteen_characters() {
+        for (name, said) in [
+            ("h".repeat(16), "h".repeat(16)),
+            ("h".repeat(17), "<redacted: 17 characters>".to_owned()),
+            ("g".repeat(24), "<redacted: 24 characters>".to_owned()),
+            (
+                format!("\"{} \"", "a".repeat(13)),
+                format!("\"{} \"", "a".repeat(13)),
+            ),
+        ] {
+            assert!(
+                refusal_of_pools_file(&format!("[pools.{name}]\n[pools.{name}]\n"))
+                    == format!(
+                        "line 2, column 1: invalid table header\nduplicate key `{said}` in table \
+                         `pools`"
+                    ),
+                "a repeated header names its table to sixteen characters"
+            );
+        }
+        assert!(
+            refusal_of_repo_file(&format!("[\"{0} \"]\n[\"{0} \"]\n", "a".repeat(15)))
+                == "line 2, column 1: invalid table header\nduplicate key `<redacted: 18 characters>` \
+                    in document root",
+            "a repeated header's name is counted as the message shows it"
+        );
+    }
+
+    #[test]
+    fn a_run_that_fits_no_reading_or_two_is_withheld() {
+        assert!(
+            refusal_of_repo_file("[t]\n\"k` in table `t\".k = 1\n\"k` in table `t\".k = 2\n")
+                == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
+            "a run two readings fit is withheld"
+        );
+        assert!(
+            redacted(
+                "invalid table header\nduplicate key `zz` in table `pools`",
+                Some(("[pools.p]\n[pools.p]\n", 10))
+            ) == "invalid table header\nduplicate key `<redacted: 19 characters>`",
+            "a header message whose key is not the file's is withheld"
+        );
+        let private = "\"$__toml_private_datetime\" = \"2000-01-01\" # =";
+        let u = "u".repeat(28);
+        let outer = format!("\"$__toml_private_datetime` in table `{u}\"");
+        let long = "a".repeat(1100);
+        for (row, (refused, count)) in [
+            (
+                refusal_of_repo_file(&format!("[t]\npart.{private}\npart.{private}\n")),
+                37,
+            ),
+            (
+                refusal_of_repo_file(&format!("[{u}]\n{outer}.{private}\n{outer}.{private}\n")),
+                64,
+            ),
+            (
+                refusal_of_repo_file(&format!("[t]\n{long}.k = 1\n{long}.k = 2\n")),
+                14,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                refused
+                    == format!("line 3, column 1: duplicate key `<redacted: {count} characters>`"),
+                "row {row}: a key the reader cannot confirm is withheld whole"
+            );
+        }
+        for (message, count) in [
+            (
+                format!("duplicate key `a`b`{}` in table `d`", "c".repeat(48)),
+                65,
+            ),
+            (
+                format!(
+                    "duplicate key `\"a`b`{}\"` in table `pools`",
+                    "c".repeat(20)
+                ),
+                43,
+            ),
+            (
+                "duplicate key `x` in table ` in table `pools.p`".to_owned(),
+                31,
+            ),
+        ] {
+            assert!(
+                redacted(&message, None)
+                    == format!("duplicate key `<redacted: {count} characters>`"),
+                "a run with no file to read is withheld whole"
+            );
+        }
+    }
 }
