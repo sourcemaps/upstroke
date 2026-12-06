@@ -105,6 +105,7 @@ pub enum Reason {
     NotASubscriptionPool,
     NoWindowReaderForAgent,
     RunnerIsContainer,
+    ProfileNotSupportedForAgent,
     OverrideVariableSet,
     ProfileNotAbsolute,
     ProfileMissing,
@@ -136,10 +137,11 @@ impl Model {
 }
 
 impl Reason {
-    pub const ALL: [Reason; 19] = [
+    pub const ALL: [Reason; 20] = [
         Reason::NotASubscriptionPool,
         Reason::NoWindowReaderForAgent,
         Reason::RunnerIsContainer,
+        Reason::ProfileNotSupportedForAgent,
         Reason::OverrideVariableSet,
         Reason::ProfileNotAbsolute,
         Reason::ProfileMissing,
@@ -163,6 +165,7 @@ impl Reason {
             Reason::NotASubscriptionPool => "not-a-subscription-pool",
             Reason::NoWindowReaderForAgent => "no-window-reader-for-agent",
             Reason::RunnerIsContainer => "runner-is-container",
+            Reason::ProfileNotSupportedForAgent => "profile-not-supported-for-agent",
             Reason::OverrideVariableSet => "override-variable-set",
             Reason::ProfileNotAbsolute => "profile-not-absolute",
             Reason::ProfileMissing => "profile-missing",
@@ -329,28 +332,33 @@ pub(crate) fn read<R: Runner>(
     now: &dyn Fn() -> u64,
 ) -> Result<Document, UpstrokeError> {
     let asked_at = now();
-    let overridden = environment.iter().any(|(name, _)| {
-        [
-            "CLAUDE_CODE_OAUTH_TOKEN",
-            "ANTHROPIC_API_KEY",
-            "CLAUDE_SECURESTORAGE_CONFIG_DIR",
-        ]
-        .into_iter()
-        .any(|key| case.same_key(name, OsStr::new(key)))
-    });
-    let inherited = environment
-        .iter()
-        .find(|(name, _)| case.same_key(name, OsStr::new("CLAUDE_CONFIG_DIR")))
-        .map(|(_, value)| PathBuf::from(value));
+    let snapshot = Snapshot {
+        claude: Ambient::of(
+            &environment,
+            case,
+            [
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "ANTHROPIC_API_KEY",
+                "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+            ],
+            "CLAUDE_CONFIG_DIR",
+        ),
+        codex: Ambient::of(
+            &environment,
+            case,
+            ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"],
+            "CODEX_HOME",
+        ),
+    };
     let stripped: Vec<(OsString, OsString)> = environment
         .into_iter()
-        .filter(|(name, _)| !claude_or_anthropic(case, name))
+        .filter(|(name, _)| !stripped_name(case, name))
         .collect();
     let mut keys = Vec::new();
     let mut slots = Vec::new();
     let mut readings = Vec::new();
     for pool in pools {
-        let (account, key) = placed(pool, runner, overridden, inherited.as_ref());
+        let (account, key) = placed(pool, runner, &snapshot);
         let slot = key.and_then(|key| slot_of(&mut keys, pool.agent.as_str(), key, &pool.name));
         readings.push(PoolReading {
             pool: pool.name.clone(),
@@ -388,9 +396,49 @@ pub(crate) fn read<R: Runner>(
     })
 }
 
-fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
+struct Snapshot {
+    claude: Ambient,
+    codex: Ambient,
+}
+
+struct Ambient {
+    overridden: bool,
+    inherited: Option<PathBuf>,
+}
+
+impl Ambient {
+    fn of(
+        environment: &[(OsString, OsString)],
+        case: KeyCase,
+        overrides: [&str; 3],
+        directory: &str,
+    ) -> Self {
+        let overridden = environment.iter().any(|(name, _)| {
+            overrides
+                .into_iter()
+                .any(|key| case.same_key(name, OsStr::new(key)))
+        });
+        let inherited = environment
+            .iter()
+            .find(|(name, _)| case.same_key(name, OsStr::new(directory)))
+            .map(|(_, value)| PathBuf::from(value));
+        Ambient {
+            overridden,
+            inherited,
+        }
+    }
+
+    fn relative(&self) -> bool {
+        self.inherited
+            .as_ref()
+            .is_some_and(|directory| !directory.is_absolute())
+    }
+}
+
+fn stripped_name(case: KeyCase, name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
-    ["CLAUDE", "ANTHROPIC"].into_iter().any(|prefix| {
+    let prefixes = ["CLAUDE", "ANTHROPIC", "CODEX", "OPENAI"];
+    prefixes.into_iter().any(|prefix| {
         let Some(head) = bytes.get(..prefix.len()) else {
             return false;
         };
@@ -404,13 +452,13 @@ fn claude_or_anthropic(case: KeyCase, name: &OsStr) -> bool {
 fn placed(
     pool: &Pool,
     runner: RunnerKind,
-    overridden: bool,
-    inherited: Option<&PathBuf>,
+    snapshot: &Snapshot,
 ) -> (Option<Account>, Result<Option<PathBuf>, Reason>) {
     if pool.kind != PoolKind::SubscriptionWindow {
         return (None, Err(Reason::NotASubscriptionPool));
     }
-    if pool.agent != crate::agent::claude::ADAPTER_ID {
+    let codex = pool.agent == crate::agent::codex::ADAPTER_ID;
+    if !codex && pool.agent != crate::agent::claude::ADAPTER_ID {
         return (None, Err(Reason::NoWindowReaderForAgent));
     }
     if runner == RunnerKind::Container {
@@ -420,12 +468,28 @@ fn placed(
         };
         return (Some(account), Err(Reason::RunnerIsContainer));
     }
-    let relative = inherited.is_some_and(|directory| !directory.is_absolute());
+    if codex {
+        let ambient = &snapshot.codex;
+        if pool.profile.is_some() {
+            let refused = Err(Reason::ProfileNotSupportedForAgent);
+            return (Some(Account::Profile), refused);
+        }
+        let key = if ambient.overridden {
+            Err(Reason::OverrideVariableSet)
+        } else if ambient.relative() {
+            Err(Reason::ProfileNotAbsolute)
+        } else {
+            Ok(ambient.inherited.clone())
+        };
+        return (Some(Account::Default), key);
+    }
+    let ambient = &snapshot.claude;
+    let overridden = ambient.overridden;
     match pool.profile.as_deref() {
         Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
         None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
-        None if relative => (Some(Account::Default), Err(Reason::ProfileNotAbsolute)),
-        None => (Some(Account::Default), Ok(inherited.cloned())),
+        None if ambient.relative() => (Some(Account::Default), Err(Reason::ProfileNotAbsolute)),
+        None => (Some(Account::Default), Ok(ambient.inherited.clone())),
     }
 }
 
@@ -816,11 +880,12 @@ mod tests {
     }
 
     #[test]
-    fn the_nineteen_reason_codes_are_these_in_this_order_and_no_two_alike() {
+    fn the_twenty_reason_codes_are_these_in_this_order_and_no_two_alike() {
         let codes = [
             "not-a-subscription-pool",
             "no-window-reader-for-agent",
             "runner-is-container",
+            "profile-not-supported-for-agent",
             "override-variable-set",
             "profile-not-absolute",
             "profile-missing",
@@ -841,7 +906,7 @@ mod tests {
         let printed = Reason::ALL.map(Reason::code);
         assert_eq!(printed, codes);
         let distinct = printed.iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(distinct.len(), 19);
+        assert_eq!(distinct.len(), 20);
         for (reason, code) in Reason::ALL.into_iter().zip(codes) {
             let state = PoolState::NotAsked(reason);
             let value = read_back(vec![pool("p", "claude-code", None, state)]);
@@ -1268,7 +1333,7 @@ mod tests {
         let asked = ask_with(&pools, &CHECKED, KeyCase::Sensitive, answered(1), 1);
         let document = asked.result.expect("the pool is read");
         assert_eq!(received(&document), [ASKED_AT + 1]);
-        assert_eq!(asked.started, [environment(&CHECKED[..3])]);
+        assert_eq!(asked.started, [environment(&CHECKED[..1])]);
     }
 
     #[test]
@@ -1298,8 +1363,7 @@ mod tests {
         assert_eq!(config, [OsString::from(src.as_str())]);
         let path = values_of(&composed, "PATH");
         assert_eq!(path, [OsString::from("/sentinel/bin")]);
-        let key = values_of(&composed, "OPENAI_API_KEY");
-        assert_eq!(key, [OsString::from(SENTINEL)]);
+        assert!(values_of(&composed, "OPENAI_API_KEY").is_empty());
         assert!(values_of(&composed, "CODEX_HOME").is_empty());
     }
 
@@ -1386,17 +1450,17 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_that_is_not_a_claude_code_subscription_is_listed_and_not_asked() {
+    fn a_pool_that_is_not_a_claude_code_or_codex_subscription_is_listed_and_not_asked() {
         let src = directory(&["src"]);
         let credits = Pool {
             kind: PoolKind::Credits,
             ..claude_pool("credits", Some(src.as_str()))
         };
-        let codex = Pool {
-            agent: String::from("codex"),
-            ..claude_pool("codex-window", Some(src.as_str()))
+        let copilot = Pool {
+            agent: String::from(crate::agent::copilot::ADAPTER_ID),
+            ..claude_pool("copilot-window", Some(src.as_str()))
         };
-        let pools = [credits, codex];
+        let pools = [credits, copilot];
         let asked = ask_with(&pools, &[], KeyCase::Sensitive, Vec::new(), 1);
         let document = asked.result.expect("the read succeeds");
         let expected = [
@@ -1407,8 +1471,8 @@ mod tests {
                 PoolState::NotAsked(Reason::NotASubscriptionPool),
             ),
             pool(
-                "codex-window",
-                "codex",
+                "copilot-window",
+                crate::agent::copilot::ADAPTER_ID,
                 None,
                 PoolState::NotAsked(Reason::NoWindowReaderForAgent),
             ),
@@ -1419,7 +1483,7 @@ mod tests {
     }
 
     #[test]
-    fn under_a_container_runner_no_claude_code_pool_is_asked_and_no_runner_is_built() {
+    fn under_a_container_runner_no_pool_is_asked_and_no_runner_is_built() {
         let src = directory(&["src"]);
         let credits = Pool {
             kind: PoolKind::Credits,
@@ -1443,10 +1507,15 @@ mod tests {
             PoolState::NotAsked(Reason::RunnerIsContainer),
             PoolState::NotAsked(Reason::RunnerIsContainer),
             PoolState::NotAsked(Reason::NotASubscriptionPool),
-            PoolState::NotAsked(Reason::NoWindowReaderForAgent),
+            PoolState::NotAsked(Reason::RunnerIsContainer),
         ];
         assert_eq!(states(&document), expected);
-        let expected = [Some(Account::Profile), Some(Account::Default), None, None];
+        let expected = [
+            Some(Account::Profile),
+            Some(Account::Default),
+            None,
+            Some(Account::Profile),
+        ];
         assert_eq!(accounts(&document), expected);
         assert!(asked.started.is_empty());
         assert!(asked.requests.is_empty());
