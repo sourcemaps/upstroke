@@ -1208,6 +1208,34 @@ mod tests {
             .collect()
     }
 
+    const CODEX: &str = crate::agent::codex::ADAPTER_ID;
+
+    fn codex_pool(name: &str, profile: Option<&str>) -> Pool {
+        Pool {
+            agent: String::from(CODEX),
+            ..claude_pool(name, profile)
+        }
+    }
+
+    fn codex_answer(percent: u64) -> String {
+        let hello = json!({"id": "upstroke-windows-hello", "result": {"platformOs": "linux"}});
+        let week = json!({"usedPercent": percent, "windowDurationMins": 10_080});
+        let limits = json!({"primary": week, "secondary": null});
+        let read = json!({"id": "upstroke-windows-read", "result": {"rateLimits": limits}});
+        format!("{hello}\n{read}\n")
+    }
+
+    fn codex_answered(count: usize) -> Vec<Result<ProcessOutput, RunnerError>> {
+        (0..count)
+            .map(|_| Ok(output(Some(0), &codex_answer(40))))
+            .collect()
+    }
+
+    fn printed(document: &Document, key: &str) -> serde_json::Value {
+        let text = document.render_json().expect("the document prints");
+        members(&parse(&text), key)
+    }
+
     #[test]
     fn each_account_is_asked_once_and_pools_on_one_directory_share_the_reading() {
         let src = directory(&["src"]);
@@ -1871,6 +1899,153 @@ mod tests {
              document was printed"
         );
         assert_eq!(refused.to_string(), expected);
+    }
+
+    #[test]
+    fn a_codex_pool_is_asked_once_under_the_inherited_codex_home_or_none() {
+        let pools = [codex_pool("first", None), codex_pool("second", None)];
+        let docs = directory(&["docs"]);
+        let home = [("CODEX_HOME", docs.as_str())];
+        let asked = ask_with(&pools, &home, KeyCase::Sensitive, codex_answered(2), 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(credential_profiles(&asked.requests), under(&["docs"]));
+        assert_eq!(received(&document), [ASKED_AT + 1; 2]);
+        assert_eq!(document.pools[0].state, document.pools[1].state);
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, codex_answered(2), 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(credential_profiles(&asked.requests), [None::<PathBuf>]);
+        assert_eq!(received(&document), [ASKED_AT + 1; 2]);
+        let expected = json!(["default", "default"]);
+        assert_eq!(printed(&document, "account"), expected);
+    }
+
+    #[test]
+    fn claudes_and_codexs_default_accounts_are_two_accounts() {
+        let pools = [claude_pool("claude", None), codex_pool("codex", None)];
+        let mut outcomes = answered(1);
+        outcomes.extend(codex_answered(1));
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(received(&document), [ASKED_AT + 1, ASKED_AT + 2]);
+        let agents: Vec<Option<AgentId>> = asked
+            .requests
+            .iter()
+            .map(|request| request.agent.clone())
+            .collect();
+        let expected = [ADAPTER_ID, CODEX].map(|agent| Some(AgentId::new(agent)));
+        assert_eq!(agents, expected);
+        let expected = [None::<PathBuf>, None];
+        assert_eq!(credential_profiles(&asked.requests), expected);
+    }
+
+    #[test]
+    fn a_codex_pool_that_names_a_profile_is_not_asked() {
+        let src = directory(&["src"]);
+        let pools = [codex_pool("profiled", Some(src.as_str()))];
+        let refused = PoolState::NotAsked(Reason::ProfileNotSupportedForAgent);
+        let expected = [pool("profiled", CODEX, Some(Account::Profile), refused)];
+        let none: &[(&str, &str)] = &[];
+        let key: &[(&str, &str)] = &[("CODEX_API_KEY", "set")];
+        for keys in [none, key] {
+            let asked = ask_with(&pools, keys, KeyCase::Sensitive, codex_answered(1), 1);
+            let document = asked.result.expect("the read succeeds");
+            assert_eq!(document.pools, expected, "{keys:?}");
+            assert!(asked.started.is_empty(), "{keys:?}");
+            assert!(asked.requests.is_empty(), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_codex_pool_is_not_asked_under_a_container_runner_or_a_relative_codex_home() {
+        let lone = [codex_pool("codex", None)];
+        let container = RunnerKind::Container;
+        let outcomes = codex_answered(1);
+        let asked = ask_under(container, &lone, &[], KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = json!(["runner-is-container"]);
+        assert_eq!(printed(&document, "reason"), expected);
+        assert!(asked.started.is_empty());
+        assert!(asked.requests.is_empty());
+        let pools = [claude_pool("claude", None), codex_pool("codex", None)];
+        for home in ["relative-home", ""] {
+            let mut outcomes = answered(1);
+            outcomes.extend(codex_answered(1));
+            let variables = [("CODEX_HOME", home)];
+            let asked = ask_with(&pools, &variables, KeyCase::Sensitive, outcomes, 1);
+            let document = asked.result.expect("the read succeeds");
+            let expected = json!([null, "profile-not-absolute"]);
+            assert_eq!(printed(&document, "reason"), expected, "{home:?}");
+            assert_eq!(received_at(&document.pools[0]), ASKED_AT + 1, "{home:?}");
+            assert_eq!(asked.requests.len(), 1, "{home:?}");
+        }
+    }
+
+    #[test]
+    fn each_agents_override_names_stop_its_own_pools_only() {
+        let pools = [claude_pool("claude", None), codex_pool("codex", None)];
+        let key = [("ANTHROPIC_API_KEY", "set")];
+        let asked = ask_with(&pools, &key, KeyCase::Sensitive, codex_answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = json!(["override-variable-set", null]);
+        assert_eq!(printed(&document, "reason"), expected);
+        assert_eq!(received_at(&document.pools[1]), ASKED_AT + 1);
+        assert_eq!(asked.requests.len(), 1);
+        let key = [("CODEX_ACCESS_TOKEN", "set")];
+        let asked = ask_with(&pools, &key, KeyCase::Sensitive, answered(1), 1);
+        let document = asked.result.expect("the read succeeds");
+        let expected = json!([null, "override-variable-set"]);
+        assert_eq!(printed(&document, "reason"), expected);
+        assert_eq!(received_at(&document.pools[0]), ASKED_AT + 1);
+        assert_eq!(asked.requests.len(), 1);
+    }
+
+    #[test]
+    fn each_codex_stop_name_stops_codex_pools_alone_empty_and_in_lower_case() {
+        let pools = [codex_pool("codex", None)];
+        let overridden = [PoolState::NotAsked(Reason::OverrideVariableSet)];
+        for name in ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"] {
+            let lower = name.to_ascii_lowercase();
+            for (key, value, case) in [
+                (name, "set", KeyCase::Sensitive),
+                (name, "", KeyCase::Sensitive),
+                (lower.as_str(), "set", KeyCase::Insensitive),
+            ] {
+                let variables = [(key, value)];
+                let asked = ask_with(&pools, &variables, case, codex_answered(1), 1);
+                let document = asked.result.expect("the read succeeds");
+                let label = format!("{key}={value:?} under {case:?}");
+                assert_eq!(states(&document), overridden, "{label}");
+                assert!(asked.started.is_empty(), "{label}");
+                assert!(asked.requests.is_empty(), "{label}");
+            }
+            let key = [(lower.as_str(), "set")];
+            let asked = ask_with(&pools, &key, KeyCase::Sensitive, codex_answered(1), 1);
+            let document = asked.result.expect("the pool is read");
+            assert_eq!(received(&document), [ASKED_AT + 1], "{lower}");
+            assert_eq!(asked.requests.len(), 1, "{lower}");
+        }
+    }
+
+    #[test]
+    fn the_runner_is_built_once_on_the_snapshot_less_the_four_prefixes() {
+        let docs = directory(&["docs"]);
+        let snapshot = [
+            ("PATH", "/sentinel/bin"),
+            ("CODEX_HOME", docs.as_str()),
+            ("CODEX_SANDBOX", "seatbelt"),
+            ("OPENAI_BASE_URL", "https://sentinel.example"),
+            ("CLAUDE_TRACE", "1"),
+            ("ANTHROPIC_BASE_URL", "https://sentinel.example"),
+        ];
+        let pools = [claude_pool("claude", None), codex_pool("codex", None)];
+        let mut outcomes = answered(1);
+        outcomes.extend(codex_answered(1));
+        let asked = ask_with(&pools, &snapshot, KeyCase::Sensitive, outcomes, 1);
+        let document = asked.result.expect("both pools are read");
+        assert_eq!(received(&document), [ASKED_AT + 1, ASKED_AT + 2]);
+        assert_eq!(asked.started, [environment(&snapshot[..1])]);
+        let expected = [None, Some(PathBuf::from(docs.as_str()))];
+        assert_eq!(credential_profiles(&asked.requests), expected);
     }
 
     #[test]
