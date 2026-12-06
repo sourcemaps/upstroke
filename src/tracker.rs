@@ -5,8 +5,8 @@
 //! each pool that names a `usage_provider`, it asks that provider's documented
 //! usage endpoint how much the account has drawn, and stores the answer under
 //! the machine directory (`~/.upstroke/capacity/usage/`). With `--windows`,
-//! for each Claude Code subscription pool, it asks that pool's own CLI for its
-//! usage windows ([`read_windows`]) and stores nothing. Nothing else: it
+//! for each Claude Code and Codex subscription pool, it asks that pool's CLI
+//! for usage windows ([`read_windows`]) and stores nothing. Nothing else: it
 //! dispatches no agent, runs no gate, owns no git and writes no event log.
 //!
 //! **What it is not.** The engine. `run` and `resume` never call this module,
