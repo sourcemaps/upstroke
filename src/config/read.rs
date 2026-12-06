@@ -1466,4 +1466,28 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_name_is_counted_in_characters() {
+        let named = "\u{e9}".repeat(64);
+        let long = "\u{e9}".repeat(65);
+        assert!(
+            bounded_name(&named) == named,
+            "64 characters of two bytes each are named"
+        );
+        assert!(
+            bounded_name(&long) == "<redacted: 65 characters>",
+            "65 characters are redacted to their count"
+        );
+        assert!(
+            refusal_of_pools_file(&format!("[pools.p]\n\"{named}\" = 1\n\"{named}\" = 2\n"))
+                == format!("line 3, column 1: duplicate key `{named}` in table `pools.p`"),
+            "a repeated key of 64 characters is named"
+        );
+        assert!(
+            refusal_of_pools_file(&format!("[pools.p]\n\"{long}\" = 1\n\"{long}\" = 2\n"))
+                == "line 3, column 1: duplicate key `<redacted: 65 characters>` in table `pools.p`",
+            "a repeated key of 65 characters is redacted to its count"
+        );
+    }
 }
