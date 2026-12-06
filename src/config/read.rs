@@ -289,14 +289,17 @@ fn converts_exactly(units: i64) -> bool {
 }
 
 pub(super) fn toml_error_message(error: &toml::de::Error, text: Option<&str>) -> String {
-    let message =
-        subject_refusal(error.message()).unwrap_or_else(|| redact_quoted(error.message()));
-    match (error.span(), text) {
-        (Some(span), Some(text)) => {
-            let (line, column) = position(text, span.start);
+    let at = match (error.span(), text) {
+        (Some(span), Some(text)) => Some((text, span.start)),
+        (Some(_), None) | (None, _) => None,
+    };
+    let message = redacted(error.message(), at);
+    match at {
+        Some((text, start)) => {
+            let (line, column) = position(text, start);
             format!("line {line}, column {column}: {message}")
         }
-        (Some(_), None) | (None, _) => message,
+        None => message,
     }
 }
 
@@ -321,7 +324,13 @@ const LONGEST_QUOTED_VALUE: usize = 16;
 
 const LONGEST_QUOTED_NAME: usize = 64;
 
-const NAME_FOLLOWS: [&str; 3] = ["missing field ", "duplicate field ", "duplicate key "];
+const NAME_FOLLOWS: [&str; 2] = ["missing field ", "duplicate field "];
+
+fn redacted(message: &str, at: Option<(&str, usize)>) -> String {
+    subject_refusal(message)
+        .or_else(|| duplicate_key_refusal(message, at))
+        .unwrap_or_else(|| redact_quoted(message))
+}
 
 fn subject_refusal(message: &str) -> Option<String> {
     let (header, after) = match message.strip_prefix("invalid table header\n") {
@@ -366,6 +375,99 @@ fn subject_refusal(message: &str) -> Option<String> {
         })
         .unwrap_or((rest, String::new()));
     Some(format!("{header}{lead}{}{tail}", bounded(subject, longest)))
+}
+
+fn duplicate_key_refusal(message: &str, at: Option<(&str, usize)>) -> Option<String> {
+    let (header, rest) = match message.strip_prefix("invalid table header\n") {
+        Some(rest) => ("invalid table header\n", rest),
+        None => ("", message),
+    };
+    let rest = rest.strip_prefix("duplicate key `")?;
+    let longest = if header.is_empty() {
+        LONGEST_QUOTED_NAME
+    } else {
+        LONGEST_QUOTED_VALUE
+    };
+    if let Some(key) = rest.strip_suffix("` in document root") {
+        return Some(format!(
+            "{header}duplicate key `{}` in document root",
+            bounded(key, longest)
+        ));
+    }
+    let (run, closer) = match rest.strip_suffix('`') {
+        Some(run) => (run, "`"),
+        None => (rest, ""),
+    };
+    let named = match duplicate_key_reading(run, !header.is_empty(), at) {
+        Some((key, None)) => bounded(key, longest),
+        Some((key, Some(table))) => format!(
+            "{}` in table `{}",
+            bounded(key, longest),
+            bounded(table, LONGEST_QUOTED_VALUE)
+        ),
+        None => format!("<redacted: {} characters>", run.chars().count()),
+    };
+    Some(format!("{header}duplicate key `{named}{closer}"))
+}
+
+fn duplicate_key_reading<'a>(
+    run: &'a str,
+    header: bool,
+    at: Option<(&str, usize)>,
+) -> Option<(&'a str, Option<&'a str>)> {
+    if !run.contains('`') {
+        return Some((run, None));
+    }
+    let (text, start) = at?;
+    if header {
+        let mut keys = spelled_keys(text.get(start..)?.lines().next()?, false)?;
+        let last = keys.pop()?;
+        let key = run.strip_suffix(&format!("` in table `{}", keys.join(".")))?;
+        let table = run.strip_prefix(key)?.strip_prefix("` in table `")?;
+        return (spelled_keys(&format!("{key}= 0"), true)? == [last]).then_some((key, Some(table)));
+    }
+    if text.get(..start)?.ends_with('{') {
+        return Some((run, None));
+    }
+    let keys = key_at(text, start)?;
+    let split = keys.last().and_then(|last| {
+        let table = run
+            .strip_prefix(last.as_str())?
+            .strip_prefix("` in table `")?;
+        Some((run.get(..last.len())?, Some(table)))
+    });
+    let whole = keys.iter().any(|key| key == run).then_some((run, None));
+    match (split, whole) {
+        (Some(reading), None) | (None, Some(reading)) => Some(reading),
+        (Some(_), Some(_)) | (None, None) => None,
+    }
+}
+
+const LONGEST_KEY_SPELLING: usize = 1024;
+
+fn spelled_keys(written: &str, assigned: bool) -> Option<Vec<String>> {
+    let mut table: toml::Table = toml::from_str(written).ok()?;
+    let mut keys = Vec::new();
+    loop {
+        if table.len() != 1 {
+            return None;
+        }
+        let (key, value) = table.into_iter().next()?;
+        keys.push(key);
+        match value {
+            toml::Value::Table(inner) if !inner.is_empty() => table = inner,
+            toml::Value::Integer(0) if assigned => return Some(keys),
+            toml::Value::Table(_) | toml::Value::Array(_) if !assigned => return Some(keys),
+            _ => return None,
+        }
+    }
+}
+
+fn key_at(text: &str, start: usize) -> Option<Vec<String>> {
+    let line = text.get(start..)?.lines().next()?;
+    line.match_indices('=')
+        .take_while(|(end, _)| *end <= LONGEST_KEY_SPELLING)
+        .find_map(|(end, _)| spelled_keys(&format!("{}= 0", line.get(..end)?), true))
 }
 
 fn redact_quoted(message: &str) -> String {
@@ -456,6 +558,19 @@ mod tests {
 
     fn refusal_of_repo_file(text: &str) -> String {
         match read_repo_config(&holding("upstroke.toml", text)) {
+            Err(UpstrokeError::Config { message, .. }) => message,
+            Err(_) => panic!("the refusal is a configuration error"),
+            Ok(_) => panic!("the file is refused"),
+        }
+    }
+
+    fn refusal_of_pools_file(text: &str) -> String {
+        let mut warnings = Vec::new();
+        match read_pools(
+            Some(&holding("pools.toml", text)),
+            &any_adapter,
+            &mut warnings,
+        ) {
             Err(UpstrokeError::Config { message, .. }) => message,
             Err(_) => panic!("the refusal is a configuration error"),
             Ok(_) => panic!("the file is refused"),
@@ -967,10 +1082,6 @@ mod tests {
                 "missing field `frontier_escalation_over_usd`",
             ),
             (
-                "duplicate key `frontier_escalation` in table `interaction.ask_before`",
-                "duplicate key `frontier_escalation` in table `<redacted: 22 characters>`",
-            ),
-            (
                 "invalid type: string \"wait_on_block_secs\", expected `wait_on_block_secs`",
                 "invalid type: string \"<redacted: 18 characters>\", expected \
                  `<redacted: 18 characters>`",
@@ -986,29 +1097,6 @@ mod tests {
             ),
         ] {
             assert_eq!(redact_quoted(message), expected, "{message:?}");
-        }
-    }
-
-    #[test]
-    fn a_duplicate_key_refusal_ends_each_run_at_the_next_backtick() {
-        let long = "c".repeat(48);
-        let short = "c".repeat(20);
-        let cases = [
-            (
-                format!("duplicate key `a`b`{long}` in table `d`"),
-                "duplicate key `a`b`<redacted: 48 characters>` in table `d`".to_owned(),
-            ),
-            (
-                format!("duplicate key `\"a`b`{short}\"` in table `pools`"),
-                "duplicate key `\"a`b`<redacted: 21 characters>` in table `pools`".to_owned(),
-            ),
-            (
-                "duplicate key `x` in table ` in table `pools.p`".to_owned(),
-                "duplicate key `x` in table ` in table `pools.p`".to_owned(),
-            ),
-        ];
-        for (message, expected) in cases {
-            assert_eq!(redact_quoted(&message), expected, "{message:?}");
         }
     }
 
@@ -1091,6 +1179,113 @@ mod tests {
             assert!(
                 subject_refusal(message).as_deref() == Some(expected),
                 "row {row}: the subject ends at its last tail and is measured whole"
+            );
+        }
+    }
+
+    #[test]
+    fn each_shape_reaches_its_rule() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let variant = format!("{}`{}", "a".repeat(16), "b".repeat(16));
+        let root = format!("duplicate key `a`b`{}` in document root", "c".repeat(48));
+        for (row, (message, expected)) in [
+            (
+                format!("unknown field `{key}`, expected `run_usd` or `task_usd`"),
+                "unknown field `<redacted: 65 characters>`, expected `run_usd` or `task_usd`"
+                    .to_owned(),
+            ),
+            (
+                format!("unknown variant `{variant}`, expected `small` or `mid`"),
+                "unknown variant `<redacted: 33 characters>`, expected `small` or `mid`".to_owned(),
+            ),
+            (
+                format!("dotted key `{key}` attempted to extend non-table type (integer)"),
+                "dotted key `<redacted: 65 characters>` attempted to extend non-table type (integer)"
+                    .to_owned(),
+            ),
+            (root.clone(), root),
+            (
+                format!("duplicate key `{key}` in document root"),
+                "duplicate key `<redacted: 65 characters>` in document root".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                redacted(&message, None) == expected,
+                "row {row}: the message reaches the rule for its shape"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_key_holding_a_backtick_is_redacted_in_a_live_refusal() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let refused = refusal_of_repo_file(&format!("\"{key}\" = 1\n"));
+        assert!(
+            refused == refusal_of_repo_file(&format!("{} = 1\n", "k".repeat(65))),
+            "an unknown key holding a backtick reads as any unknown key of its length"
+        );
+        assert!(
+            refused.starts_with(
+                "line 1, column 1: unknown field `<redacted: 65 characters>`, expected one of `"
+            ),
+            "the unknown key is named by its length"
+        );
+        assert!(
+            refusal_of_pools_file(&format!(
+                "[pools.p]\nkind = \"credits\"\n\"{key}\" = 1\n\"{key}\" = 2\n"
+            )) == "line 4, column 1: duplicate key `<redacted: 65 characters>` in table `pools.p`",
+            "a repeated pool key holding a backtick is named by its length"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_duplicate_key_reads_as_before() {
+        for (row, (refused, expected)) in [
+            (
+                refusal_of_pools_file("[pools.p]\nkind = \"credits\"\nkind = \"credits\"\n"),
+                "line 3, column 1: duplicate key `kind` in table `pools.p`",
+            ),
+            (
+                refusal_of_repo_file(
+                    "[interaction.ask_before]\nfrontier_escalation = 1\nfrontier_escalation = 2\n",
+                ),
+                "line 3, column 1: duplicate key `frontier_escalation` in table \
+                 `<redacted: 22 characters>`",
+            ),
+            (
+                refusal_of_repo_file("pins = []\npins = []\n"),
+                "line 2, column 1: duplicate key `pins` in document root",
+            ),
+            (
+                refusal_of_repo_file("[engine]\n[engine]\n"),
+                "line 2, column 1: invalid table header\nduplicate key `engine` in document root",
+            ),
+            (
+                refusal_of_repo_file("[routing]\na = [{b = 1, b = 2}]\n"),
+                "line 2, column 7: duplicate key `b`",
+            ),
+            (
+                refusal_of_repo_file("[routing]\na.b = 1\na.b = 2\n"),
+                "line 3, column 1: duplicate key `b` in table `routing`",
+            ),
+            (
+                refusal_of_repo_file("routing = { a.b = 1, a.b = 2 }\n"),
+                "line 1, column 12: duplicate key `b`",
+            ),
+            (
+                refusal_of_repo_file("[routing]\na = 1\na.b = 2\n"),
+                "line 3, column 1: dotted key `a` attempted to extend non-table type (integer)",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                refused == expected,
+                "row {row}: the refusal reads as before"
             );
         }
     }
