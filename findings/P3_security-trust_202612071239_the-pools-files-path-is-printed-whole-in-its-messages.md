@@ -8,7 +8,7 @@ reviewed_sha: 2b7969194e3238630e1168415c7924f822a34c96
 location: src/config/read.rs:241
 provenance: pre_existing
 first_bad: 35558b22b573d0caef342423ec71aa69403361fc
-guard: a design decision, with that of UNKNOWN-KEY-FIX-VALUES-AND-NAMES-PRINTED-WHOLE, on whether a path the operator passed is bounded in config messages, then the change that applies it, made alone as a security-trust change
+guard: a design decision on whether a path the operator passed is bounded in config messages, then the change that applies it, made alone as a security-trust change
 ---
 
 # The pools file's path is printed whole in the messages about that file
@@ -22,7 +22,9 @@ guard: a design decision, with that of UNKNOWN-KEY-FIX-VALUES-AND-NAMES-PRINTED-
    `2b796919`, #485's head, throughout this list), an `UpstrokeError::Config` that holds the path.
    That error's text is `config error in {}: {message}` with `.path.display()` (`src/error.rs:115`,
    the same at `455eb422` and `486a43f5`), so the path is printed whole. The note records every
-   refusal of the file as such an error.
+   refusal of the file as such an error, but a file that cannot be read, or is not UTF-8, fails as
+   an `UpstrokeError::Io`, whose text `failed to read {}: {source}` prints the path whole too
+   (`src/error.rs:97`, `src/config.rs:1089`, the same at `486a43f5`).
 3. `parse_pool` warns of an unknown key with the pool's name bounded, `[pools.{shown}]` (`:135`,
    `:239`), followed by the path, whole: `path.display()` (`:241`).
 4. So a file named after a 70-character pool prints those 70 characters in each such message, though
@@ -80,7 +82,6 @@ made apart from this record.
 ## What the change that takes this up should do
 
 This is a `security-trust` id, filed and not fixed here (`findings/PROCESS.md:212` at `486a43f5`).
-Decide, with the design decision UNKNOWN-KEY-FIX-VALUES-AND-NAMES-PRINTED-WHOLE asks for (its
-decision 2, as the note names it), whether a path the operator passed is bounded in config messages
-at all. If it is, bound it where `UpstrokeError::Config` and the warnings format the path, for each
-config file, not in `parse_pool`, in a change of its own.
+Decide whether a path the operator passed is bounded in config messages at all. If it is, bound it
+where `UpstrokeError::Config` and `UpstrokeError::Io` format the path, and in each warning that
+prints it, for each config file, not in `parse_pool`, in a change of its own.
