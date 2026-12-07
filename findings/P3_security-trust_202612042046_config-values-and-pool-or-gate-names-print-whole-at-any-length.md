@@ -43,7 +43,10 @@ The sites, re-read at `486a43f5` (the note cites `b70ebb32`'s lines):
 
 A pool's name is no longer a row. #485 (merged as `486a43f5`) names a pool past 64 characters by its
 length, as `[pools.<redacted: N characters>]`, in every refusal and warning `parse_pool` writes
-(`src/config/read.rs:135`), and so fixed `PR478-POOL-REFUSAL-PRINTS-TABLE-NAME`. After load, the
+that names the pool (`src/config/read.rs:135`), and so fixed `PR478-POOL-REFUSAL-PRINTS-TABLE-NAME`.
+A name of 65 spaces gets the blank-name refusal instead, which prints no name
+(`src/config/read.rs:129-133`); ruling r226's continuation 1 accepted that case
+(`~/selfhost-rulings-20261113/r226-pool-refusal-approach/decision-c1.md:77`). After load, the
 capacity report and `capacity --windows` print the name whole. That is decision 3 below
 (`design/17_design_configuration_reference.md:36`), not this finding.
 
@@ -76,7 +79,7 @@ Decision 2's sites, read and not run (lines at `486a43f5`):
 - in the pools file: a pool's `kind` (`src/config/read.rs:153`), its `window` (`:165`), a `sources`
   entry (`:175`), its `usage_provider` (`src/capacity.rs:197`, reached at `src/config/read.rs:250`),
   and an `agent` with no adapter (`src/config/read.rs:263`);
-- a pin's `agent` (`src/config.rs:957`);
+- a pin's `agent` (`src/config.rs:957`, `src/error.rs:119`);
 - in the settings: `[engine] shell` (`src/config/parse.rs:545`), `[engine] on_task_failure`
   (`src/config/parse.rs:559`), `[capacity] scope` (`src/config/parse.rs:291`), and
   `[routing.strategy] mode` (`src/config.rs:939`).
@@ -84,4 +87,4 @@ Decision 2's sites, read and not run (lines at `486a43f5`):
 The report is not in decision 2. An agent with no adapter stays as the capacity listing prints it
 (`src/capacity.rs:963`, `:1030`). The rule for the report is "what master prints", not "as written":
 master already trims and case-folds a pool's `kind` (`src/capacity.rs:42`, `:55`) and escapes
-non-ASCII characters in `--windows`' JSON (`src/tracker/windows.rs:196`).
+non-ASCII characters in `--windows`' JSON (`src/tracker/windows.rs:197`).
