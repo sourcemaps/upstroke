@@ -33,6 +33,12 @@ usage_provider = "anthropic-cost"   # which documented usage endpoint `capacity 
 usage_token_env = "ANTHROPIC_ADMIN_KEY"  # the NAME of the variable holding the key, never the key
 ```
 
+**A pool's name.** The name in `[pools.<name>]` is what attempts are attributed to. The reader's own
+warnings and refusals about a pool name it by its table: whole when the name is at most 64
+characters, counted as TOML reads the key, and by its length alone past that, as
+`[pools.<redacted: N characters>]`, the bound a key has (below). The pool keeps its name whatever
+its length, and the capacity report and `capacity --windows` print it whole.
+
 **What `connect` writes.** The file above is an operator's. The one `upstroke connect` writes is a
 persisted format with two readers — `config`, for every `run`, `validate` and `capacity` that loads
 pools, and `connect` itself on its next run — and it has this shape:

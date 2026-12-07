@@ -132,10 +132,11 @@ fn parse_pool(
                 .to_owned(),
         ));
     }
+    let shown = bounded_name(name);
     let raw: RawPool = value.try_into().map_err(|e| {
         let e = toml_error_message(&e, None);
         config_error(format!(
-            "[pools.{name}]: {e} (expected `kind` and `agent` strings, with optional `window`, \
+            "[pools.{shown}]: {e} (expected `kind` and `agent` strings, with optional `window`, \
              `weekly`, `sources`, `safety_margin`, `reserve`, `monthly_allowance`, `endpoint`, \
              `profile`, `usage_provider`, `usage_token_env`, and `usage_account`)"
         ))
@@ -143,25 +144,25 @@ fn parse_pool(
 
     let kind_text = raw.kind.ok_or_else(|| {
         config_error(format!(
-            "[pools.{name}] has no `kind` — one of: {}",
+            "[pools.{shown}] has no `kind` — one of: {}",
             PoolKind::ACCEPTED.join(", ")
         ))
     })?;
     let kind = PoolKind::parse(&kind_text).ok_or_else(|| {
         config_error(format!(
-            "[pools.{name}] `kind = \"{kind_text}\"` is not recognized (accepted: {})",
+            "[pools.{shown}] `kind = \"{kind_text}\"` is not recognized (accepted: {})",
             PoolKind::ACCEPTED.join(", ")
         ))
     })?;
     let agent = raw
         .agent
-        .ok_or_else(|| config_error(format!("[pools.{name}] has no `agent`")))?;
+        .ok_or_else(|| config_error(format!("[pools.{shown}] has no `agent`")))?;
 
     let window = match raw.window {
         None => None,
         Some(text) => Some(capacity::parse_duration(&text).ok_or_else(|| {
             config_error(format!(
-                "[pools.{name}] `window = \"{text}\"` is not a duration — write a number and one \
+                "[pools.{shown}] `window = \"{text}\"` is not a duration — write a number and one \
                  of s, m, h, d (for example \"5h\")"
             ))
         })?),
@@ -171,7 +172,7 @@ fn parse_pool(
     for entry in raw.sources.unwrap_or_default() {
         let source = Source::parse(&entry).ok_or_else(|| {
             config_error(format!(
-                "[pools.{name}] `sources` entry `{entry}` is not recognized (accepted: {})",
+                "[pools.{shown}] `sources` entry `{entry}` is not recognized (accepted: {})",
                 Source::ACCEPTED.join(", ")
             ))
         })?;
@@ -186,7 +187,7 @@ fn parse_pool(
         };
         if !value.is_finite() || !(0.0..=1.0).contains(&value) {
             return Err(config_error(format!(
-                "[pools.{name}] `{field} = {value}` is out of range — it is a fraction of the \
+                "[pools.{shown}] `{field} = {value}` is out of range — it is a fraction of the \
                  pool between 0.0 and 1.0"
             )));
         }
@@ -207,7 +208,7 @@ fn parse_pool(
         Some(toml::Value::Integer(units)) => {
             if !converts_exactly(units) {
                 return Err(config_error(format!(
-                    "[pools.{name}] `monthly_allowance = {units}` cannot be held as written — an \
+                    "[pools.{shown}] `monthly_allowance = {units}` cannot be held as written — an \
                      allowance is a 64-bit float, which carries {} significant bits, and this \
                      integer needs more; write a value that converts without change",
                     f64::MANTISSA_DIGITS
@@ -218,7 +219,7 @@ fn parse_pool(
         Some(toml::Value::Float(units)) => Allowance::Units(units),
         Some(other) => {
             return Err(config_error(format!(
-                "[pools.{name}] `monthly_allowance` must be a number of units or the string \
+                "[pools.{shown}] `monthly_allowance` must be a number of units or the string \
                  \"auto\", found a {}",
                 other.type_str()
             )));
@@ -227,7 +228,7 @@ fn parse_pool(
     if let Allowance::Units(units) = monthly_allowance {
         if !units.is_finite() || units <= 0.0 {
             return Err(config_error(format!(
-                "[pools.{name}] `monthly_allowance = {units}` is not an allowance — write \"auto\" if \
+                "[pools.{shown}] `monthly_allowance = {units}` is not an allowance — write \"auto\" if \
                  you do not know its size"
             )));
         }
@@ -235,7 +236,7 @@ fn parse_pool(
 
     for key in raw.unknown.keys() {
         warnings.push(format!(
-            "unknown key `{}` in [pools.{name}] in {} (ignored)",
+            "unknown key `{}` in [pools.{shown}] in {} (ignored)",
             bounded_name(key),
             path.display()
         ));
@@ -246,10 +247,10 @@ fn parse_pool(
         raw.usage_token_env.as_deref(),
         raw.usage_account.as_deref(),
     )
-    .map_err(|defect| config_error(format!("[pools.{name}] {defect}")))?;
+    .map_err(|defect| config_error(format!("[pools.{shown}] {defect}")))?;
     if let Some(usage) = &usage {
         for gap in usage.gaps() {
-            warnings.push(format!("[pools.{name}] {gap}"));
+            warnings.push(format!("[pools.{shown}] {gap}"));
         }
         if !sources.contains(&Source::ProviderEndpoint) {
             sources.push(Source::ProviderEndpoint);
@@ -259,7 +260,7 @@ fn parse_pool(
     let usable = has_adapter(&agent);
     if !usable {
         warnings.push(format!(
-            "[pools.{name}] names agent `{agent}`, which has no adapter in this build — the pool \
+            "[pools.{shown}] names agent `{agent}`, which has no adapter in this build — the pool \
              is listed but this engine can never draw from it"
         ));
     }
@@ -1521,6 +1522,161 @@ mod tests {
             refusal_of_repo_file(&format!("[\"\u{e9}\"]\nk = 1\nk{far}= 2\n"))
                 == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
             "a run of 14 characters and 15 bytes is withheld by its characters"
+        );
+    }
+
+    fn reading_of_pools_file(text: &str) -> (Option<String>, Vec<String>) {
+        let mut warnings = Vec::new();
+        let adapter = |agent: &str| agent != "nonexistent";
+        let refusal = match read_pools(Some(&holding("pools.toml", text)), &adapter, &mut warnings)
+        {
+            Ok(_) => None,
+            Err(UpstrokeError::Config { message, .. }) => Some(message),
+            Err(_) => panic!("a refusal is a configuration error"),
+        };
+        (refusal, warnings)
+    }
+
+    #[test]
+    fn every_message_about_a_pool_names_one_past_sixty_four_characters_by_its_length() {
+        let long = "p".repeat(70);
+        let run = "p".repeat(65);
+        let shown = "[pools.<redacted: 70 characters>]";
+        let base = "kind = \"credits\"\nagent = \"claude-code\"\n";
+        for (row, body) in [
+            format!("{base}reserve = \"x\"\n"),
+            "agent = \"claude-code\"\n".to_owned(),
+            "kind = \"zzz\"\nagent = \"claude-code\"\n".to_owned(),
+            "kind = \"credits\"\n".to_owned(),
+            "kind = \"subscription-window\"\nagent = \"claude-code\"\nwindow = \"abc\"\n"
+                .to_owned(),
+            format!("{base}sources = [\"zzz\"]\n"),
+            format!("{base}safety_margin = 1.5\n"),
+            format!("{base}monthly_allowance = 9007199254740993\n"),
+            format!("{base}monthly_allowance = true\n"),
+            format!("{base}monthly_allowance = -1\n"),
+            format!("{base}usage_token_env = \"X\"\n"),
+            format!("{base}colour = 1\n"),
+            "kind = \"api-key\"\nagent = \"claude-code\"\nusage_provider = \"anthropic-cost\"\n"
+                .to_owned(),
+            "kind = \"credits\"\nagent = \"nonexistent\"\n".to_owned(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = row + 1;
+            let (short_refusal, short_warnings) =
+                reading_of_pools_file(&format!("[pools.p]\n{body}"));
+            let (long_refusal, long_warnings) =
+                reading_of_pools_file(&format!("[pools.{long}]\n{body}"));
+            if row <= 11 {
+                assert!(
+                    short_refusal
+                        .as_deref()
+                        .is_some_and(|text| text.contains("[pools.p]")),
+                    "row {row}: the short reading's refusal names the pool"
+                );
+            } else {
+                assert!(
+                    short_refusal.is_none()
+                        && short_warnings.iter().any(|text| text.contains("[pools.p]")),
+                    "row {row}: the short reading loads, and a warning names the pool"
+                );
+            }
+            assert!(
+                long_refusal == short_refusal.map(|text| text.replace("[pools.p]", shown)),
+                "row {row}: the long reading's refusal is the short one's, the name by its length"
+            );
+            assert!(
+                long_warnings
+                    == short_warnings
+                        .iter()
+                        .map(|text| text.replace("[pools.p]", shown))
+                        .collect::<Vec<_>>(),
+                "row {row}: the long reading's warnings are the short one's, the name by its length"
+            );
+            assert!(
+                !long_refusal
+                    .iter()
+                    .chain(&long_warnings)
+                    .any(|text| text.contains(&run)),
+                "row {row}: nothing in the long reading holds a run of 65 `p`"
+            );
+        }
+
+        assert!(
+            refusal_of_pools_file(&format!("[pools.{long}]\nkind = \"credits\"\n"))
+                == format!("{shown} has no `agent`"),
+            "a3: a pool with no `agent` is named by its length"
+        );
+        assert!(
+            refusal_of_pools_file(&format!("[pools.{long}]\n{base}reserve = \"x\"\n")).starts_with(
+                &format!("{shown}: invalid type: string \"x\", expected f64 (")
+            ),
+            "a3t: a field of the wrong type is refused naming the pool by its length"
+        );
+    }
+
+    #[test]
+    fn a_pool_name_is_named_whole_to_sixty_four_characters_and_the_pool_keeps_it() {
+        let no_agent =
+            |key: &str| refusal_of_pools_file(&format!("[pools.{key}]\nkind = \"credits\"\n"));
+        let wide = "\u{e9}".repeat(64);
+        let face = "\u{1f600}".repeat(64);
+        for (row, (key, name)) in [
+            ("s".repeat(17), "s".repeat(17)),
+            (
+                "personal-max-workstation".to_owned(),
+                "personal-max-workstation".to_owned(),
+            ),
+            ("q".repeat(64), "q".repeat(64)),
+            (format!("\"{wide}\""), wide),
+            (format!("\"{face}\""), face),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                no_agent(&key) == format!("[pools.{name}] has no `agent`"),
+                "row {row}: a name of 64 characters or fewer is named whole"
+            );
+        }
+
+        let spaced = format!("{} ", "q".repeat(64));
+        for (row, key) in [
+            "r".repeat(65),
+            format!("\"{}\"", "\u{e9}".repeat(65)),
+            format!("\"{spaced}\""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                no_agent(&key) == "[pools.<redacted: 65 characters>] has no `agent`",
+                "row {row}: a name of 65 characters is named by its length"
+            );
+        }
+
+        let long = "p".repeat(70);
+        let body = "kind = \"credits\"\nagent = \"claude-code\"\n";
+        assert!(
+            refusal_of_pools_file(&format!(
+                "[pools.first]\n{body}\n[pools.{long}]\nkind = \"credits\"\n"
+            )) == "[pools.<redacted: 70 characters>] has no `agent`",
+            "the second of two pools is named by its length"
+        );
+
+        let mut warnings = Vec::new();
+        let Ok(pools) = read_pools(
+            Some(&holding("pools.toml", &format!("[pools.{long}]\n{body}"))),
+            &any_adapter,
+            &mut warnings,
+        ) else {
+            panic!("a pool named in 70 characters loads");
+        };
+        assert!(
+            matches!(pools.as_slice(), [pool] if pool.name == long) && warnings.is_empty(),
+            "the pool keeps its 70-character name, with no warning"
         );
     }
 }

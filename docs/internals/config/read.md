@@ -129,6 +129,19 @@ indistinguishable from "no pool" by the time it reaches the engine
 while the pool still matched for routing. Same reasoning as the
 non-empty `[[gates]]` `name`.
 
+## `let shown = bounded_name(name);`
+
+The pool's name as this function's own messages give it: whole up to 64
+characters and past that `<redacted: N characters>`, as `bounded_name` gives
+any key. A pool's name is a key of `[pools]`, and N counts its characters as
+`toml` decoded it, so a quoted name is counted without its quotes and a
+multi-byte character counts once. Every refusal and warning below names the
+pool through this binding, as `[pools.…]`, and none through `name`.
+`Pool.name` is `name` itself: the pool keeps its name whole, as the identity
+the section above describes. The binding is made after `toml` has parsed the
+file, so a refusal the parser writes comes first, under the bounds
+`subject_refusal` and `duplicate_key_refusal` give it.
+
 ## `let usage = UsageSource::from_keys(`
 
 The three usage keys (§17), validated by the one function `connect` also
@@ -428,7 +441,9 @@ quoted runs of every other message. A dotted spelling is several keys, and the
 note measures the ones after the section joined, dots counted: past 64
 characters it shows the section and `<redacted: N characters>`, N that joined
 count, so keys that each fit the bound cannot spell a longer string between
-them. A value, and a pool's or a gate's name, are not keys this names.
+them. A value, and a gate's name, are not keys this names. A pool's name is
+a key of `[pools]`, and every message `parse_pool` writes names its pool
+through this.
 
 ## `fn absent(tag: &str, required: bool) -> FileSnapshot {`
 
