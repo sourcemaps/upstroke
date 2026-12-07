@@ -67,6 +67,4 @@ The frontier lens's finding,
 ## What the change that takes this up should do
 
 Change the sentence at `docs/internals/tracker/windows.md:385-386` so that it bounds an answer's age
-at printing by the time of the calls made after its receipt, to which the Codex wait adds up to 20
-seconds for each Codex pool asked (`docs/internals/tracker/windows.md:393` says Codex has one
-account), not by that wait alone. No code change.
+at printing by the time of the calls made after its receipt, not by that wait alone. No code change.

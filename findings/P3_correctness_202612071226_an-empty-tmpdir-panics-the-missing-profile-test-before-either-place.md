@@ -78,7 +78,8 @@ the test is at `:1476` and the line at `:1478`. The case was not run at `455eb42
 
 ## What the change that takes this up should do
 
-As the note asks: treat an empty or non-absolute `temp_dir()` as one more refusal of the temporary
+As the note asks, narrowed to the empty case the witness shows: treat an empty `temp_dir()` as one
+more refusal of the temporary
 directory's place, recorded with its reason, then try the checkout, so that the panic, when both
 fail, names both; and a test that runs the fixture's place choice with an empty temporary path and
 asserts that the checkout is tried. Keep the panic that names both refusals.
