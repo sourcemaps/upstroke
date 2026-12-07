@@ -303,7 +303,7 @@ pub(super) fn parse_gates(
     repo_path: &Path,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
-    key_name: fn(&str) -> String,
+    mut whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
     let reading = match limits {
         EngineLimits::Fresh | EngineLimits::Topology | EngineLimits::SequentialResume => {
@@ -347,7 +347,7 @@ pub(super) fn parse_gates(
                 continue;
             }
         };
-        let unknown: Vec<String> = g.unknown.keys().map(String::as_str).map(key_name).collect();
+        let unknown: Vec<String> = g.unknown.keys().map(|key| bounded_name(key)).collect();
 
         let (name, cmd) = match (g.name, g.cmd) {
             (Some(name), Some(cmd)) => (name, cmd),
@@ -356,20 +356,31 @@ pub(super) fn parse_gates(
                     .into_iter()
                     .filter_map(|(key, absent)| absent.then_some(key))
                     .collect();
-                let mut problem = format!(
-                    "[[gates]] entry {n} is missing `{}`",
-                    missing.join("` and `")
-                );
-                if !unknown.is_empty() {
-                    problem.push_str(&format!(
-                        " and has unknown key `{}` — a misspelling of what is missing?",
-                        unknown.join("`, `")
-                    ));
-                }
-                problem.push_str(
-                    " (each entry takes `name`, `cmd`, and an optional `timeout_secs` integer)",
-                );
-                refuse_or_announce(reading, problem, repo_path, warnings)?;
+                let problem = |names: &[String]| {
+                    let mut problem = format!(
+                        "[[gates]] entry {n} is missing `{}`",
+                        missing.join("` and `")
+                    );
+                    if !unknown.is_empty() {
+                        problem.push_str(&format!(
+                            " and has unknown key `{}` — a misspelling of what is missing?",
+                            names.join("`, `")
+                        ));
+                    }
+                    problem.push_str(
+                        " (each entry takes `name`, `cmd`, and an optional `timeout_secs` integer)",
+                    );
+                    problem
+                };
+                refuse_or_announce_named(
+                    reading,
+                    problem,
+                    &unknown,
+                    &g.unknown,
+                    repo_path,
+                    warnings,
+                    whole.as_deref_mut(),
+                )?;
 
                 continue;
             }
@@ -394,15 +405,20 @@ pub(super) fn parse_gates(
             )?;
         }
         if !unknown.is_empty() {
-            refuse_or_announce(
+            refuse_or_announce_named(
                 reading,
-                format!(
-                    "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
-                     `name`, `cmd`, and an optional `timeout_secs` integer)",
-                    unknown.join("`, `")
-                ),
+                |names| {
+                    format!(
+                        "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
+                         `name`, `cmd`, and an optional `timeout_secs` integer)",
+                        names.join("`, `")
+                    )
+                },
+                &unknown,
+                &g.unknown,
                 repo_path,
                 warnings,
+                whole.as_deref_mut(),
             )?;
         }
         if let Some((earlier, first)) = list
@@ -479,15 +495,38 @@ fn refuse_or_announce(
     match reading {
         GatesReading::Governs => Err(config_error(repo_path, problem)),
         GatesReading::ComparedOnly => {
-            warnings.push(format!(
-                "{problem}; in {} this resume runs the gates its log recorded, so today's \
-                 [[gates]] is read only to be compared with them — a fresh run, or a resume of \
-                 a log with no gate record, refuses this shape",
-                repo_path.display()
-            ));
+            warnings.push(announcement(&problem, repo_path));
             Ok(())
         }
     }
+}
+
+fn refuse_or_announce_named(
+    reading: GatesReading,
+    problem: impl Fn(&[String]) -> String,
+    shown: &[String],
+    keys: &std::collections::BTreeMap<String, toml::Value>,
+    repo_path: &Path,
+    warnings: &mut Vec<String>,
+    whole: Option<&mut Vec<(usize, String)>>,
+) -> Result<(), UpstrokeError> {
+    let renamed = shown.iter().zip(keys.keys()).any(|(name, key)| name != key);
+    if matches!(reading, GatesReading::ComparedOnly) && renamed {
+        super::record_whole(whole, warnings.len(), || {
+            let keys: Vec<String> = keys.keys().cloned().collect();
+            announcement(&problem(&keys), repo_path)
+        });
+    }
+    refuse_or_announce(reading, problem(shown), repo_path, warnings)
+}
+
+fn announcement(problem: &str, repo_path: &Path) -> String {
+    format!(
+        "{problem}; in {} this resume runs the gates its log recorded, so today's \
+         [[gates]] is read only to be compared with them — a fresh run, or a resume of \
+         a log with no gate record, refuses this shape",
+        repo_path.display()
+    )
 }
 
 const ENGINE_KEYS: &str = "`shell`, `on_task_failure`, `max_parallel`, `max_merge_repairs`, \
@@ -734,7 +773,7 @@ mod tests {
         limits: EngineLimits,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
-        super::parse_gates(raw, repo_path, limits, warnings, bounded_name)
+        super::parse_gates(raw, repo_path, limits, warnings, None)
     }
 
     fn section(body: &str) -> toml::Value {
