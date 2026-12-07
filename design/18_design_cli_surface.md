@@ -157,6 +157,10 @@ resume and answer commands, and paths sanitize each assembled terminal line. New
 returns and tabs in recorded fields become spaces; other control characters become visible
 escapes. The renderer adds layout newlines after sanitation, including the separate resume
 command. Ledger widths measure sanitized cell text. Persisted JSON and event values stay intact.
+Outside `status`, the same rule holds for the line announcing a question, for the question as
+`upstroke answer`, the attached prompt and the detached wait display it, for the answer command the
+detached wait prints, and for the line announcing a wait for a usage-limit reset. There a question's
+context keeps its own line feeds as line breaks, and each of its lines is sanitized by that rule.
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
 one line per record in log order, with its id, `human via` and how it reached the run, the tasks it
