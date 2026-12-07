@@ -8,7 +8,7 @@ reviewed_sha: 82d79b56772678dabaf55bee74f077e91d18413f
 location: design/13_design_capacity_engine.md:31
 provenance: introduced_by_feature
 first_bad: 3676a90b10c336635eb46c9f382c188099a05c31
-guard: a documentation change to design/13_design_capacity_engine.md:31 and docs/internals/tracker/windows/codex.md:74 alone, written from src/tracker/windows.rs:603 and src/agent/proc.rs:345
+guard: a documentation change to design/13_design_capacity_engine.md:31, docs/internals/tracker/windows/codex.md:74 and docs/internals/tracker/windows.md:382-383, written from src/tracker/windows.rs:603 and src/agent/proc.rs:345
 ---
 
 # The Codex marker paragraph gives two statuses without the checks that come before them
@@ -37,11 +37,11 @@ r218 merged #482 at `82d79b56` with this finding `deferred` and its record owed
    child has exited (`:345`), and if it has, ends with its code (`:346-354`). Only a child that has
    not exited is checked against the output limit (`:357`), the deadline (`:367`) and a stop
    (`:377`), before a sleep of 50 ms (`:388`). So an app server that ends after the 20 seconds, but
-   before the poll next looks, is taken as ended, not timed out, and its output is judged. The loop
+   before the poll next looks, is taken as ended, not timed out. The loop
    built for other platforms (`:405-437`) makes the same checks in the same order.
 4. The shared notes already state the second case: `docs/internals/tracker/windows.md:379-380`, at
    `82d79b56` and at `455eb422`, say "a CLI that ends just after the deadline, before the runner's
-   next check, reads as ended and is judged".
+   next check, reads as ended".
 
 The `design/13` sentence repaired one an earlier review found wrong; r218 says it "has now been
 found wrong twice" (`~/selfhost-rulings-20261113/r218-pr482-merge-decision/decision.md:24`).
@@ -91,7 +91,9 @@ finding, `~/selfhost-capacity-codex-20261204/pr3b/evidence/review-frontier-82d79
 ## What the change that takes this up should do
 
 Change the two sentences, `design/13_design_capacity_engine.md:31` and
-`docs/internals/tracker/windows/codex.md:74`, and nothing else, so that what they say follows these
+`docs/internals/tracker/windows/codex.md:74`, and the clause of
+`docs/internals/tracker/windows.md:382-383` that says an app server still running when the
+20 seconds pass reads `cli-timed-out`, so that what they say follows these
 two lines, read at `82d79b56` and the same at `455eb422`, as r218 asks
 (`~/selfhost-rulings-20261113/r218-pr482-merge-decision/decision.md:24`):
 
