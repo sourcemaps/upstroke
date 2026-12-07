@@ -323,10 +323,11 @@ question, because it exists to bound how long a forgotten run holds a
 workspace and a branch hostage — a per-question budget would multiply by the
 number of questions and defeat that.
 
-## `pub struct EventLogAnswers<'a>` › `remaining: Mutex<Duration>,`
+## `pub struct EventLogAnswers<'a>` › `remaining: Cell<Duration>,`
 
-Wait left across all questions. `Mutex` only because `resolve` takes
-`&self`; the engine is single-threaded.
+Wait left across all questions. A `Cell` because `resolve` takes `&self`. It
+needs no lock: the source holds a `&dyn Sleeper`, so it is neither `Send` nor
+`Sync` and one thread holds it.
 
 ## `impl<'a> EventLogAnswers<'a>` › `pub const DEFAULT_POLL: Duration = Duration::from_secs(5);`
 

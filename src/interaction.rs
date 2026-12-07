@@ -8,10 +8,10 @@
     reason = "terminal question delivery and the answer prompt are this module's §13 output surface"
 )]
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -351,7 +351,7 @@ const PROMPT_LEGEND: &str = "answer (a number picks an option, `skip` fails this
 pub struct EventLogAnswers<'a> {
     dir: PathBuf,
     poll: Duration,
-    remaining: Mutex<Duration>,
+    remaining: Cell<Duration>,
     sleeper: &'a dyn Sleeper,
 }
 
@@ -371,7 +371,7 @@ impl<'a> EventLogAnswers<'a> {
         Self {
             dir,
             poll,
-            remaining: Mutex::new(budget),
+            remaining: Cell::new(budget),
             sleeper,
         }
     }
@@ -390,10 +390,7 @@ impl AnswerSource for EventLogAnswers<'_> {
         if let Some(answer) = read_answer(&self.dir, &question.id)? {
             return Ok(answer);
         }
-        let Ok(mut remaining) = self.remaining.lock() else {
-            return Ok(Answer::Unanswered);
-        };
-        if remaining.is_zero() {
+        if self.remaining.get().is_zero() {
             return Ok(Answer::Unanswered);
         }
         eprintln!(
@@ -402,10 +399,11 @@ impl AnswerSource for EventLogAnswers<'_> {
             render_question(question),
             util::terminal::one_line(question.id.to_string())
         );
-        while !remaining.is_zero() {
-            let wait = self.poll.min(*remaining);
+        while !self.remaining.get().is_zero() {
+            let wait = self.poll.min(self.remaining.get());
             self.sleeper.sleep(wait);
-            *remaining = remaining.saturating_sub(wait);
+            let left = self.remaining.get().saturating_sub(wait);
+            self.remaining.set(left);
             if let Some(answer) = read_answer(&self.dir, &question.id)? {
                 return Ok(answer);
             }
