@@ -805,23 +805,20 @@ interpreted. With one, three things happen in an order that is the design:
    dropped, by comparing each against the machine pass's warnings with the
    path swapped, so a typo in the machine file is reported once and against
    the file that holds it.
-   The comparison is of the two passes run again with every key named whole
-   (`interpret` given `str::to_owned` where the shown passes give
-   `bounded_name`), warning for warning: once bounded, two different keys past
-   64 characters of one length are named alike, and compared as shown the
-   repository's warning about its own key would be dropped as the machine
-   file's, in `[routing]` and, on a resume that compares the recorded gates, in
-   a `[[gates]]` entry, whose array the merge replaces whole. Those passes'
-   warnings are never shown; if either cannot be made, or gives a different
-   number of warnings, nothing is dropped.
-   Each comparison pass reads what its shown pass read: the machine file's text,
-   parsed again, and a copy of the merged table (`merged_table`, taken before
-   the conversion consumes it). Read from the machine file's table, a date would
-   be a string and a shape the text reading accepts could be refused, and the
-   two passes would not warn alike. They run only when both shown passes warned,
-   since otherwise nothing can be dropped. The machine pass is given a copy of
-   its file's path, which the swap reads after it; the merged pass takes the
-   repository's path itself.
+   The comparison is of each warning's text with every key named whole,
+   warning for warning: once bounded, two different keys past 64 characters of
+   one length are named alike, and compared as shown the repository's warning
+   about its own key would be dropped as the machine file's, in `[routing]`
+   and, on a resume that compares the recorded gates, in a `[[gates]]` entry,
+   whose array the merge replaces whole.
+   Each shown pass records that text where it makes the warning: `interpret`'s
+   fifth parameter, `whole`, takes the warning's position and its text with
+   the key named through `str::to_owned` where the shown text has
+   `bounded_name`, and `whole_texts` lays those over the shown warnings, so a
+   warning that names no key is compared as shown. The recorded texts are
+   never shown. Nothing is parsed or interpreted again to compare: a layered
+   load interprets the machine file once and the merge once, whether or not
+   either warned.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.
@@ -839,6 +836,17 @@ body of [`load_captured_with`] until the machine level arrived, and is a
 function of its own so that the same interpretation can be run over the
 machine-level file alone and over the merge. It returns a [`Config`] with no
 pools and no machine directory; the caller fills both in.
+
+Its first line notes the call through `note_interpretation`, which does
+nothing outside the tests: in a production build it is an empty
+`#[cfg(not(test))]` function, just above this one, and the call compiles away.
+Its `#[cfg(test)]` twin adds one to a count held by the module
+`interpretations`, and both sit just above `mod tests`, because
+`effects::production_region` truncates a source at its first `#[cfg(test)]`,
+which must be a module; the shape is `workspace_manager`'s
+`note_removal_attempt`. The tests' count is how a layered load is held to two
+interpretations, the machine file's and the merge's, whether or not either
+warned, so that a third pass of any kind fails one.
 
 A `try_into` refusal of `[routing.effort]` or of a routing entry is serde's
 message passed through `read::toml_error_message` with no text, so it is the
