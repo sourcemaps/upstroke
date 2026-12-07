@@ -347,15 +347,7 @@ pub(super) fn parse_gates(
                 continue;
             }
         };
-        let unknown: Vec<&str> = g.unknown.keys().map(String::as_str).collect();
-        let unknown_named = |key_name: fn(&str) -> String| {
-            unknown
-                .iter()
-                .copied()
-                .map(key_name)
-                .collect::<Vec<String>>()
-                .join("`, `")
-        };
+        let unknown: Vec<String> = g.unknown.keys().map(|key| bounded_name(key)).collect();
 
         let (name, cmd) = match (g.name, g.cmd) {
             (Some(name), Some(cmd)) => (name, cmd),
@@ -364,7 +356,7 @@ pub(super) fn parse_gates(
                     .into_iter()
                     .filter_map(|(key, absent)| absent.then_some(key))
                     .collect();
-                let problem = |key_name: fn(&str) -> String| {
+                let problem = |names: &[String]| {
                     let mut problem = format!(
                         "[[gates]] entry {n} is missing `{}`",
                         missing.join("` and `")
@@ -372,7 +364,7 @@ pub(super) fn parse_gates(
                     if !unknown.is_empty() {
                         problem.push_str(&format!(
                             " and has unknown key `{}` — a misspelling of what is missing?",
-                            unknown_named(key_name)
+                            names.join("`, `")
                         ));
                     }
                     problem.push_str(
@@ -383,6 +375,8 @@ pub(super) fn parse_gates(
                 refuse_or_announce_named(
                     reading,
                     problem,
+                    &unknown,
+                    &g.unknown,
                     repo_path,
                     warnings,
                     whole.as_deref_mut(),
@@ -413,13 +407,15 @@ pub(super) fn parse_gates(
         if !unknown.is_empty() {
             refuse_or_announce_named(
                 reading,
-                |key_name| {
+                |names| {
                     format!(
                         "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
                          `name`, `cmd`, and an optional `timeout_secs` integer)",
-                        unknown_named(key_name)
+                        names.join("`, `")
                     )
                 },
+                &unknown,
+                &g.unknown,
                 repo_path,
                 warnings,
                 whole.as_deref_mut(),
@@ -507,17 +503,21 @@ fn refuse_or_announce(
 
 fn refuse_or_announce_named(
     reading: GatesReading,
-    problem: impl Fn(fn(&str) -> String) -> String,
+    problem: impl Fn(&[String]) -> String,
+    shown: &[String],
+    keys: &std::collections::BTreeMap<String, toml::Value>,
     repo_path: &Path,
     warnings: &mut Vec<String>,
     whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<(), UpstrokeError> {
-    if let GatesReading::ComparedOnly = reading {
+    let renamed = shown.iter().zip(keys.keys()).any(|(name, key)| name != key);
+    if matches!(reading, GatesReading::ComparedOnly) && renamed {
         super::record_whole(whole, warnings.len(), || {
-            announcement(&problem(str::to_owned), repo_path)
+            let keys: Vec<String> = keys.keys().cloned().collect();
+            announcement(&problem(&keys), repo_path)
         });
     }
-    refuse_or_announce(reading, problem(bounded_name), repo_path, warnings)
+    refuse_or_announce(reading, problem(shown), repo_path, warnings)
 }
 
 fn announcement(problem: &str, repo_path: &Path) -> String {

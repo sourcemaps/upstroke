@@ -814,17 +814,18 @@ fn interpret(
                         .unwrap_or(DEFAULT_REVIEW_PASS_TIMEOUT);
                     continue;
                 }
-                let unknown = |key_name: fn(&str) -> String| {
+                let unknown = |name: &str| {
                     format!(
                         "unknown routing kind `{}` in {} (ignored)",
-                        key_name(&key),
+                        name,
                         repo_path.display()
                     )
                 };
-                record_whole(whole.as_deref_mut(), warnings.len(), || {
-                    unknown(str::to_owned)
-                });
-                warnings.push(unknown(bounded_name));
+                let shown = bounded_name(&key);
+                if shown != key {
+                    record_whole(whole.as_deref_mut(), warnings.len(), || unknown(&key));
+                }
+                warnings.push(unknown(&shown));
                 continue;
             };
             let kr: RawKindRouting = match value.try_into() {
