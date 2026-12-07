@@ -1616,4 +1616,67 @@ mod tests {
             "a3t: a field of the wrong type is refused naming the pool by its length"
         );
     }
+
+    #[test]
+    fn a_pool_name_is_named_whole_to_sixty_four_characters_and_the_pool_keeps_it() {
+        let no_agent =
+            |key: &str| refusal_of_pools_file(&format!("[pools.{key}]\nkind = \"credits\"\n"));
+        let wide = "\u{e9}".repeat(64);
+        let face = "\u{1f600}".repeat(64);
+        for (row, (key, name)) in [
+            ("s".repeat(17), "s".repeat(17)),
+            (
+                "personal-max-workstation".to_owned(),
+                "personal-max-workstation".to_owned(),
+            ),
+            ("q".repeat(64), "q".repeat(64)),
+            (format!("\"{wide}\""), wide),
+            (format!("\"{face}\""), face),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                no_agent(&key) == format!("[pools.{name}] has no `agent`"),
+                "row {row}: a name of 64 characters or fewer is named whole"
+            );
+        }
+
+        let spaced = format!("{} ", "q".repeat(64));
+        for (row, key) in [
+            "r".repeat(65),
+            format!("\"{}\"", "\u{e9}".repeat(65)),
+            format!("\"{spaced}\""),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                no_agent(&key) == "[pools.<redacted: 65 characters>] has no `agent`",
+                "row {row}: a name of 65 characters is named by its length"
+            );
+        }
+
+        let long = "p".repeat(70);
+        let body = "kind = \"credits\"\nagent = \"claude-code\"\n";
+        assert!(
+            refusal_of_pools_file(&format!(
+                "[pools.first]\n{body}\n[pools.{long}]\nkind = \"credits\"\n"
+            )) == "[pools.<redacted: 70 characters>] has no `agent`",
+            "the second of two pools is named by its length"
+        );
+
+        let mut warnings = Vec::new();
+        let Ok(pools) = read_pools(
+            Some(&holding("pools.toml", &format!("[pools.{long}]\n{body}"))),
+            &any_adapter,
+            &mut warnings,
+        ) else {
+            panic!("a pool named in 70 characters loads");
+        };
+        assert!(
+            matches!(pools.as_slice(), [pool] if pool.name == long) && warnings.is_empty(),
+            "the pool keeps its 70-character name, with no warning"
+        );
+    }
 }
