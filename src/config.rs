@@ -3739,6 +3739,114 @@ credential_volumes = { claude-code = "creds-cc" }
     }
 
     #[test]
+    fn a_short_routing_kind_on_a_quiet_merge_makes_no_whole_key_text() {
+        let key = "q".repeat(64);
+        let machine =
+            format!("[routing]\n\"$__toml_private_datetime\" = '2000-01-01'\n{key} = 1\n");
+        let layers = Layers::new(
+            "config-short-kind-quiet-merge",
+            Some(&machine),
+            Some("[routing]\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&layers, EngineLimits::Topology, &mut warnings);
+        let machine_file = layers.machine_file().display().to_string();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with(&format!("unknown routing kind `{key}`"))
+                    && warning.contains(&machine_file)
+            }),
+            "the machine file's kind of 64 characters is shown whole: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "a kind shown whole needs no record, so a quiet merge leaves none unused"
+        );
+    }
+
+    #[test]
+    fn a_short_routing_kind_on_a_refused_merge_makes_no_whole_key_text() {
+        let key = "q".repeat(64);
+        let layers = Layers::new(
+            "config-short-kind-refused-merge",
+            Some(&format!("[routing]\n{key} = 1\n")),
+            Some("[routing]\nimplment = 1\n\n[capacity]\nscope = 'invalid'\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = interpretations::comparison_work(|| {
+            let refused = layers
+                .load(&mut warnings)
+                .expect_err("the repository's scope refuses the merge");
+            assert!(refused.to_string().contains("scope"), "{refused}");
+        });
+        assert_eq!(
+            work,
+            (0, 0),
+            "kinds shown whole need no record, so a refused merge leaves none unused"
+        );
+    }
+
+    #[test]
+    fn an_empty_gate_entry_on_a_quiet_merge_makes_no_whole_key_text() {
+        let layers = Layers::new(
+            "config-empty-gate-quiet-merge",
+            Some("gates = [{}]\n"),
+            Some("gates = []\n"),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = comparison_work_of(&layers, limits, &mut warnings);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("[[gates]] entry 1 is missing ")),
+                "the machine file's entry is warned about: {warnings:?}"
+            );
+            assert_eq!(
+                work,
+                (0, 0),
+                "a warning naming no key needs no record, so a quiet merge leaves none unused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_gate_entry_on_a_refused_merge_makes_no_whole_key_text() {
+        let layers = Layers::new(
+            "config-empty-gate-refused-merge",
+            Some("gates = [{}]\n"),
+            Some("[capacity]\nscope = 'invalid'\n"),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = interpretations::comparison_work(|| {
+                let refused = load_with(
+                    None,
+                    &layers.repo,
+                    Some(&layers.machine_dir.join("pools.toml")),
+                    &|_| true,
+                    limits,
+                    &mut warnings,
+                )
+                .expect_err("the repository's scope refuses the merge");
+                assert!(refused.to_string().contains("scope"), "{refused}");
+            });
+            assert_eq!(
+                work,
+                (0, 0),
+                "a warning naming no key needs no record, so a refused merge leaves none unused"
+            );
+        }
+    }
+
+    #[test]
     fn an_unknown_routing_kind_past_sixty_four_characters_is_redacted_in_its_warning() {
         let pasted = format!("github_pat_{}", "Z".repeat(54));
         let repo = format!("[routing]\n{pasted} = {{ chain = [\"small\"] }}\n");
