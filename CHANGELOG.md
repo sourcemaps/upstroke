@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The note naming the settings a machine-level file supplies measures a dotted path as one name.
+  When the keys after the section, joined by dots, run past 64 characters, the note shows the
+  section and `<redacted: N characters>` and none of the path's text; each key was measured alone,
+  so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
+  of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
+  the path's length, not the kind's.
 - A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
   key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
   also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
@@ -16,8 +22,9 @@
   key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
   `[runner.credential_volumes]` entry with an empty agent id or volume name, the warning for an
   unknown `[routing]` kind and the note naming the settings a machine-level file supplies name it
-  as `<redacted: N characters>`. A key of 64 characters or fewer is still named whole, and each key
-  of a dotted path is measured alone.
+  as `<redacted: N characters>`. A key of 64 characters or fewer is still named whole, with one
+  exception: that note gives the keys after a path's section by length when, joined by dots, they
+  run past 64 characters (the entry above).
 - `upstroke capacity --windows` is new: it asks each Claude Code and Codex subscription pool's own
   CLI for its five-hour and weekly windows, and Claude Code's also for its per-model windows (a
   Codex pool gives only their state), and prints them as one JSON document. It calls

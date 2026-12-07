@@ -417,16 +417,18 @@ past that as `<redacted: N characters>`, N its character count, the form
 through it: the warning for an unknown key in a pool, the refusals of an
 unknown key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]` in
 `super::parse`, and the warning for an unknown `[routing]` kind in `super`. The
-note naming the settings a machine-level file supplies (`super::layers`) names
-each key of its dotted paths through it too.
+note naming the settings a machine-level file supplies (`super::layers`) takes
+each path through it in two pieces: the section, and the keys after the
+section joined by dots.
 The refusal of a `[runner.credential_volumes]` entry names its agent id
 through it as well. A refusal that `toml` or serde writes does not pass
 through it: `subject_refusal` and `duplicate_key_refusal` measure the names in
 the shapes they know under the same bounds, and `redact_quoted` measures the
-quoted runs of every other message. A dotted spelling is several keys, each
-measured alone, so the note shows a path of keys of 64 characters or fewer
-whole, whatever its joined length. A value, and a pool's or a gate's name, are
-not keys this names.
+quoted runs of every other message. A dotted spelling is several keys, and the
+note measures the ones after the section joined, dots counted: past 64
+characters it shows the section and `<redacted: N characters>`, N that joined
+count, so keys that each fit the bound cannot spell a longer string between
+them. A value, and a pool's or a gate's name, are not keys this names.
 
 ## `fn absent(tag: &str, required: bool) -> FileSnapshot {`
 

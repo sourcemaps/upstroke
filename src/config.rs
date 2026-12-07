@@ -3606,9 +3606,9 @@ credential_volumes = { claude-code = "creds-cc" }
         assert!(
             warnings.iter().any(|warning| {
                 warning.starts_with("machine-level settings from ")
-                    && warning.contains("routing.<redacted: 65 characters>.chain")
+                    && warning.contains("routing.<redacted: 71 characters>")
             }),
-            "[routing]: the machine-level note must name the kind by its length alone"
+            "[routing]: the machine-level note must name the path by its length alone"
         );
         let about: Vec<&String> = warnings
             .iter()
@@ -3651,6 +3651,81 @@ credential_volumes = { claude-code = "creds-cc" }
                     .iter()
                     .any(|w| w.contains("found a string") && w.contains(&repo)),
                 "{limits:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_machine_level_note_names_a_long_dotted_path_by_its_length_alone() {
+        let k40 = "k".repeat(40);
+        let l40 = "l".repeat(40);
+        let note = "machine-level settings from ";
+
+        let layers = Layers::new(
+            "dotted-note-routing",
+            Some(&format!("[routing]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::Fresh,
+            &mut warnings,
+        )
+        .expect("an unknown routing kind in the machine file loads with a warning");
+        let machine = layers.machine_file().display().to_string();
+        let repo = layers.repo_file().display().to_string();
+        let expected =
+            format!("{note}{machine} apply beneath {repo}: routing.<redacted: 81 characters>");
+        let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
+        assert!(
+            notes == vec![&expected],
+            "[routing]: the machine-level note must name the dotted path by its length alone"
+        );
+        let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
+        assert!(
+            !warnings.iter().any(|w| outside(w).contains(&l40)),
+            "[routing]: no warning may repeat the dotted path outside the two files' paths"
+        );
+
+        let layers = Layers::new(
+            "dotted-note-gates",
+            Some(&format!("[gates]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow malformed current settings");
+            let machine = layers.machine_file().display().to_string();
+            let repo = layers.repo_file().display().to_string();
+            let expected =
+                format!("{note}{machine} apply beneath {repo}: gates.<redacted: 81 characters>");
+            let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
+            assert!(
+                notes == vec![&expected],
+                "{limits:?}: the machine-level note must name the dotted path by its length alone"
+            );
+            let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
+            assert!(
+                !warnings.iter().any(|w| {
+                    let w = outside(w);
+                    w.contains(&k40) || w.contains(&l40)
+                }),
+                "{limits:?}: no warning may repeat the dotted path outside the two files' paths"
             );
         }
     }

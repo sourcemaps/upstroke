@@ -182,8 +182,10 @@ is laid over it. The rules:
   supplied or the two together.
 - **What the machine file decided is said.** A run, a `validate` and a `capacity` whose settings
   include a machine-level key the repository left alone warn once, naming both files and each
-  such key by its dotted path (`engine.max_parallel`, `gates`). A machine-level file that decides
-  nothing says nothing. A warning about a machine-level key names the machine-level file.
+  such key by its dotted path (`engine.max_parallel`, `gates`). A path whose keys after the
+  section, joined by dots, run past 64 characters is named by the section and that length alone,
+  as `routing.<redacted: N characters>`. A machine-level file that decides nothing says nothing. A
+  warning about a machine-level key names the machine-level file.
 - **The machine level is the pools file's directory.** `connect --pools` and `capacity --pools`
   name another pools file, and the settings file, the usage reports and the run index (§13, §15)
   are then looked for beside it. A pools file kept in a repository's own root puts the
