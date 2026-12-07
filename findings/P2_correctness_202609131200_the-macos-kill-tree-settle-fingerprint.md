@@ -406,7 +406,14 @@ log, and the SHA-256 is of that copy; the start is the job record's.
   (row 1) re-ran the leg as job `99873188297`, 2026-09-01 13:23:12Z to 13:29:25Z, and run
   `33939569404` (row 8) as job `101259588973`, 2026-09-05 06:08:41Z to 06:12:54Z, and both jobs
   succeeded. GitHub no longer serves those two logs (HTTP 410), so what they checked out was not
-  read. No other run of the same checkout was looked for.
+  read. No other run of the same checkout was looked for. Read on 2026-12-07
+  (`~/selfhost-findings7-20261207/evidence/g-reads`): at `7168b4ca` and `61b904c4`, the commits rows
+  1 and 8 checked out, fetched from GitHub by their full SHA that day, the job runs the checkout
+  action at `11d5960a` with no `ref` (`.github/workflows/ci.yml:38` and `:40` respectively), so the
+  action takes the triggering event's ref and SHA, and GitHub's re-run documentation, as it reads on
+  2026-12-07 and not as it read in September, says a re-run keeps the original event's `GITHUB_SHA`
+  and `GITHUB_REF`; from those two rules, and not from a log, each re-run checked out its row's own
+  commit, so in these two runs each of those commits failed the leg once and passed it once.
 - **What the logs do not show:** the last read's errno; which process held the pipes' write end at
   the deadline; whether any member of the group was alive then; the shell's own version (the note's
   list, `~/selfhost-design-20261129/settlement-flake.md:213`).
