@@ -654,6 +654,7 @@ pub fn load_captured_with(
             let kept: Vec<String> = if machine_warnings.is_empty() || merged_warnings.is_empty() {
                 merged_warnings
             } else {
+                note_comparison();
                 let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
                     .into_iter()
                     .map(|warning| {
@@ -697,6 +698,7 @@ fn record_whole(
     text: impl FnOnce() -> String,
 ) {
     if let Some(whole) = whole {
+        note_whole_text();
         whole.push((at, text()));
     }
 }
@@ -704,6 +706,14 @@ fn record_whole(
 #[cfg(not(test))]
 #[inline]
 fn note_interpretation() {}
+
+#[cfg(not(test))]
+#[inline]
+fn note_whole_text() {}
+
+#[cfg(not(test))]
+#[inline]
+fn note_comparison() {}
 
 fn interpret(
     raw: RawRepoConfig,
@@ -1233,10 +1243,20 @@ mod interpretations {
 
     thread_local! {
         static COUNT: Cell<usize> = const { Cell::new(0) };
+        static WHOLE_TEXTS: Cell<usize> = const { Cell::new(0) };
+        static COMPARISONS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(super) fn note() {
         COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn note_whole_text() {
+        WHOLE_TEXTS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn note_comparison() {
+        COMPARISONS.with(|count| count.set(count.get() + 1));
     }
 
     pub(super) fn counted(load: impl FnOnce()) -> usize {
@@ -1244,12 +1264,31 @@ mod interpretations {
         load();
         COUNT.with(Cell::get)
     }
+
+    pub(super) fn comparison_work(load: impl FnOnce()) -> (usize, usize) {
+        WHOLE_TEXTS.with(|count| count.set(0));
+        COMPARISONS.with(|count| count.set(0));
+        load();
+        (WHOLE_TEXTS.with(Cell::get), COMPARISONS.with(Cell::get))
+    }
 }
 
 #[cfg(test)]
 #[inline]
 fn note_interpretation() {
     interpretations::note();
+}
+
+#[cfg(test)]
+#[inline]
+fn note_whole_text() {
+    interpretations::note_whole_text();
+}
+
+#[cfg(test)]
+#[inline]
+fn note_comparison() {
+    interpretations::note_comparison();
 }
 
 #[cfg(test)]
@@ -3578,6 +3617,123 @@ credential_volumes = { claude-code = "creds-cc" }
             interpretations, 2,
             "the machine file alone, then the merge: each warning's whole-key text is recorded \
              there, so nothing is interpreted a third time"
+        );
+    }
+
+    fn comparison_work_of(
+        layers: &Layers,
+        limits: EngineLimits,
+        warnings: &mut Vec<String>,
+    ) -> (usize, usize) {
+        interpretations::comparison_work(|| {
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                warnings,
+            )
+            .expect("the settings load");
+        })
+    }
+
+    #[test]
+    fn a_file_loaded_alone_makes_no_whole_key_text() {
+        let key = "q".repeat(65);
+        let gate = "[[gates]]\nname = \"check\"\ncmd = \"cargo check\"\n";
+        let repo = format!("[routing]\n{key} = {{}}\n\n{gate}{key} = 1\n");
+        let layers = Layers::new("config-alone-no-whole-text", None, Some(&repo));
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = comparison_work_of(&layers, limits, &mut warnings);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("unknown routing kind ")),
+                "the routing kind is warned about: {warnings:?}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("[[gates]] entry ")),
+                "the gate's key is warned about: {warnings:?}"
+            );
+            assert_eq!(
+                work,
+                (0, 0),
+                "a file loaded alone is compared with nothing, so no whole-key text is made"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layered_load_compares_only_when_both_files_warn() {
+        let pin =
+            "[[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n";
+        let long_kind = |key: &str| format!("[routing]\n{} = {{}}\n", key.repeat(65));
+
+        let machine_only = Layers::new(
+            "config-compare-machine-only",
+            Some(&pin.repeat(2)),
+            Some("pins = []\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&machine_only, EngineLimits::Topology, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with("duplicate pin for tier ")),
+            "the machine file warns: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "the merge is quiet: it records no whole-key text and nothing is compared"
+        );
+
+        let repo_only = Layers::new(
+            "config-compare-repo-only",
+            Some("[engine]\nmax_parallel = 3\n"),
+            Some(&long_kind("r")),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&repo_only, EngineLimits::Topology, &mut warnings);
+        let repo_file = repo_only.repo_file().display().to_string();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with("unknown routing kind ") && warning.contains(&repo_file)
+            }),
+            "the repository's file warns: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "the machine file is quiet: the merge records no whole-key text, nothing is compared"
+        );
+
+        let both = Layers::new(
+            "config-compare-both",
+            Some(&long_kind("m")),
+            Some(&long_kind("r")),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&both, EngineLimits::Topology, &mut warnings);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.starts_with("unknown routing kind "))
+                .count(),
+            2,
+            "each file keeps its warning: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (3, 1),
+            "the machine file's kind, then both kinds in the merge, are recorded and compared once"
         );
     }
 
