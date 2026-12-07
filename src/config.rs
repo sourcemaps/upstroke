@@ -687,6 +687,10 @@ fn whole_texts(shown: &[String], named: Vec<(usize, String)>) -> Vec<String> {
     whole
 }
 
+#[cfg(not(test))]
+#[inline]
+fn note_interpretation() {}
+
 fn interpret(
     raw: RawRepoConfig,
     repo_path: PathBuf,
@@ -694,6 +698,7 @@ fn interpret(
     warnings: &mut Vec<String>,
     whole: &mut Vec<(usize, String)>,
 ) -> Result<Config, UpstrokeError> {
+    note_interpretation();
     let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
         .iter()
         .map(|k| {
@@ -1204,6 +1209,31 @@ use self::read::{
 
 fn discovered_pools_path() -> Option<PathBuf> {
     Some(util::user_upstroke_dir()?.join("pools.toml"))
+}
+
+#[cfg(test)]
+mod interpretations {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn counted(load: impl FnOnce()) -> usize {
+        COUNT.with(|count| count.set(0));
+        load();
+        COUNT.with(Cell::get)
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn note_interpretation() {
+    interpretations::note();
 }
 
 #[cfg(test)]
@@ -3475,6 +3505,63 @@ credential_volumes = { claude-code = "creds-cc" }
         assert!(
             repo[0].contains(&layers.repo_file().display().to_string()),
             "{warnings:?}"
+        );
+    }
+
+    fn interpretations_of(layers: &Layers, warnings: &mut Vec<String>) -> usize {
+        interpretations::counted(|| {
+            layers.load(warnings).expect("both layers load");
+        })
+    }
+
+    #[test]
+    fn a_layered_load_is_interpreted_twice_when_neither_file_warns() {
+        let layers = Layers::new(
+            "config-layers-quiet-count",
+            Some("[engine]\nmax_parallel = 3\n"),
+            Some("[budgets]\ntask_usd = 2.0\n"),
+        );
+        let mut warnings = Vec::new();
+        let interpretations = interpretations_of(&layers, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.starts_with("machine-level settings from ")),
+            "neither file warns: {warnings:?}"
+        );
+        assert_eq!(
+            interpretations, 2,
+            "the machine file alone, then the merge: nothing is interpreted a third time"
+        );
+    }
+
+    #[test]
+    fn a_layered_load_is_interpreted_twice_when_both_files_warn() {
+        let layers = Layers::new(
+            "config-layers-warned-count",
+            Some("[routing]\nfixx = { chain = [\"small\"] }\n"),
+            Some(
+                "[routing]\nimplment = { chain = [\"mid\"] }\n\n\
+                 [[routing.overrides]]\npaths = [\"*.rs\"]\nstart_at = \"mid\"\n",
+            ),
+        );
+        let mut warnings = Vec::new();
+        let interpretations = interpretations_of(&layers, &mut warnings);
+        for kind in ["fixx", "implment"] {
+            let about = format!("unknown routing kind `{kind}`");
+            assert_eq!(
+                warnings
+                    .iter()
+                    .filter(|warning| warning.contains(&about))
+                    .count(),
+                1,
+                "each file warns once: {warnings:?}"
+            );
+        }
+        assert_eq!(
+            interpretations, 2,
+            "the machine file alone, then the merge: each warning's whole-key text is recorded \
+             there, so nothing is interpreted a third time"
         );
     }
 
