@@ -610,20 +610,20 @@ pub fn load_captured_with(
         None => None,
     };
     let mut config = match machine {
-        None => interpret(raw, repo_path, limits, warnings, bounded_name)?,
+        None => interpret(raw, repo_path, limits, warnings, &mut Vec::new())?,
         Some(machine) => {
             let mut machine_warnings = Vec::new();
+            let mut machine_whole = Vec::new();
             interpret(
                 machine.raw,
                 machine.path.clone(),
                 limits,
                 &mut machine_warnings,
-                bounded_name,
+                &mut machine_whole,
             )?;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
             let merged = layers::merge(machine.table, repo_table);
-            let merged_table = merged.clone();
             let layered = |error: UpstrokeError| layers::beneath(error, &machine.path);
             let raw: RawRepoConfig = merged
                 .try_into()
@@ -633,12 +633,13 @@ pub fn load_captured_with(
                 })
                 .map_err(layered)?;
             let mut merged_warnings = Vec::new();
+            let mut merged_whole = Vec::new();
             let mut config = interpret(
                 raw,
                 repo_path.clone(),
                 limits,
                 &mut merged_warnings,
-                bounded_name,
+                &mut merged_whole,
             )
             .map_err(layered)?;
             if !supplied.is_empty() {
@@ -650,25 +651,7 @@ pub fn load_captured_with(
                 ));
                 config.machine_settings = Some(machine.path.clone());
             }
-            let compare = !machine_warnings.is_empty() && !merged_warnings.is_empty();
-            let whole = |raw: RawRepoConfig, path: PathBuf| -> Option<Vec<String>> {
-                let mut named = Vec::new();
-                interpret(raw, path, limits, &mut named, str::to_owned).ok()?;
-                Some(named)
-            };
-            let machine_again: Option<RawRepoConfig> = if compare {
-                captured
-                    .machine
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.text().ok().flatten())
-                    .and_then(|text| toml::from_str(&text).ok())
-            } else {
-                None
-            };
-            let restated: Vec<String> = machine_again
-                .and_then(|raw| whole(raw, machine.path.clone()))
-                .filter(|named| named.len() == machine_warnings.len())
-                .unwrap_or_default()
+            let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
                 .into_iter()
                 .map(|warning| {
                     warning.replace(
@@ -677,23 +660,13 @@ pub fn load_captured_with(
                     )
                 })
                 .collect();
-            let merged_again: Option<RawRepoConfig> = if compare {
-                merged_table.try_into().ok()
-            } else {
-                None
-            };
-            let compared = merged_again
-                .and_then(|raw| whole(raw, repo_path))
-                .filter(|named| named.len() == merged_warnings.len());
-            let kept: Vec<String> = match compared {
-                Some(named) => merged_warnings
-                    .into_iter()
-                    .zip(named)
-                    .filter(|(_, named)| !restated.contains(named))
-                    .map(|(shown, _)| shown)
-                    .collect(),
-                None => merged_warnings,
-            };
+            let named = whole_texts(&merged_warnings, merged_whole);
+            let kept: Vec<String> = merged_warnings
+                .into_iter()
+                .zip(named)
+                .filter(|(_, named)| !restated.contains(named))
+                .map(|(shown, _)| shown)
+                .collect();
             warnings.extend(machine_warnings);
             warnings.extend(kept);
             config
@@ -704,12 +677,22 @@ pub fn load_captured_with(
     Ok(config)
 }
 
+fn whole_texts(shown: &[String], named: Vec<(usize, String)>) -> Vec<String> {
+    let mut whole = shown.to_vec();
+    for (at, text) in named {
+        if let Some(warning) = whole.get_mut(at) {
+            *warning = text;
+        }
+    }
+    whole
+}
+
 fn interpret(
     raw: RawRepoConfig,
     repo_path: PathBuf,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
-    key_name: fn(&str) -> String,
+    whole: &mut Vec<(usize, String)>,
 ) -> Result<Config, UpstrokeError> {
     let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
         .iter()
@@ -802,11 +785,15 @@ fn interpret(
                         .unwrap_or(DEFAULT_REVIEW_PASS_TIMEOUT);
                     continue;
                 }
-                warnings.push(format!(
-                    "unknown routing kind `{}` in {} (ignored)",
-                    key_name(&key),
-                    repo_path.display()
-                ));
+                let unknown = |key_name: fn(&str) -> String| {
+                    format!(
+                        "unknown routing kind `{}` in {} (ignored)",
+                        key_name(&key),
+                        repo_path.display()
+                    )
+                };
+                whole.push((warnings.len(), unknown(str::to_owned)));
+                warnings.push(unknown(bounded_name));
                 continue;
             };
             let kr: RawKindRouting = match value.try_into() {
@@ -996,7 +983,7 @@ fn interpret(
         });
     }
 
-    let gates = parse_gates(raw.gates, &repo_path, limits, warnings, key_name)?;
+    let gates = parse_gates(raw.gates, &repo_path, limits, warnings, whole)?;
     let runner = parse_runner(raw.runner, &repo_path, limits)?;
     let engine = parse_engine(raw.engine, &repo_path, limits, warnings)?;
     let interaction = parse_interaction(raw.interaction, &repo_path)?;
