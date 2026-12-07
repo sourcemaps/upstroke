@@ -25876,6 +25876,66 @@ fn a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_resume() {
 }
 
 #[test]
+fn upstroke_answer_shows_a_plans_control_characters_as_text() {
+    for (tag, title, criterion, title_shown, criterion_shown) in [
+        (
+            "answer-tab",
+            "Review\tcolumns",
+            "align\tcolumns",
+            "Review columns",
+            "- align columns",
+        ),
+        (
+            "answer-esc",
+            "Review\u{1b}[31mred",
+            "align\u{1b}[2Jcleared",
+            "Review\\u{1b}[31mred",
+            "- align\\u{1b}[2Jcleared",
+        ),
+    ] {
+        let (_tree, repo) = temp_engine_repo(tag);
+        seed(
+            &repo,
+            &format!(
+                "## {title}\n<!-- upstroke: id=t1 depends= -->\nMake it.\n\n### Acceptance\n\
+                 - {criterion}\n\n## Document the widget\n<!-- upstroke: id=t2 depends=t1 -->\n\
+                 Write it up.\n"
+            ),
+            None,
+        );
+        let stub = ObservedStub::new(2);
+        let source = BorrowedObserved(&stub);
+        let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("{tag}: one question: {parked:#?}");
+        };
+        let shown = crate::answer::show(&repo, &asked.question.id.to_string())
+            .expect("show finds the parked question");
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{tag}: only line feeds reach the terminal raw: {shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("— {title_shown}\n")),
+            "{tag}: {shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("\n{criterion_shown}\n")),
+            "{tag}: {shown:?}"
+        );
+        assert!(
+            asked.question.context.contains(&format!("— {title}\n")),
+            "{tag}: the question keeps its title as written"
+        );
+        assert!(
+            asked.question.context.contains(&format!("- {criterion}\n")),
+            "{tag}: the question keeps its criterion as written"
+        );
+    }
+}
+
+#[test]
 fn a_schema_4_run_and_its_resume_leave_the_checkout_and_print_no_way_back_from_it() {
     let checkout = |repo: &Path| {
         (
