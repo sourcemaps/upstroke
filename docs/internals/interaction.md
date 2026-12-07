@@ -231,7 +231,11 @@ quoting and labelling any agent-authored text inside it, exactly as
 the question's file where a run writes one, keep the question as written, and
 picking an option by number acts on its text as written. The detached wait
 names the question's id twice more, in its answer command and in its line
-saying that no answer arrived, and passes it through `one_line` each time.
+saying that no answer arrived, and passes it through `one_line` each time. A
+typed `\u{` would read as one of those escapes. So when the header, the
+trimmed context or an option holds a control character other than a tab, line
+feed or carriage return, every typed `\u{` in the question is shown as
+`\u{5c}u{`; a question that holds none is shown as written.
 
 ## `pub trait Notifier {`
 
@@ -261,6 +265,10 @@ block and in the question file, not repeated in the middle of a run.
 Both its lines pass through `util::terminal::one_line` before they are
 printed: the announcement, and the waiting line it is given, which names a
 pool as the operator spelled it.
+
+A line that holds such a character shows a typed `\u{` the same way
+(`waiting_shown`, which `announcement` ends in). `ask` returns a failed write
+to standard error as an error, and both engines record it as a run warning.
 
 ## `fn announcement(question: &Question) -> String {`
 

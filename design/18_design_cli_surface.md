@@ -161,6 +161,9 @@ Outside `status`, the same rule holds for the line announcing a question, for th
 `upstroke answer`, the attached prompt and the detached wait display it, for the answer command the
 detached wait prints, and for the line announcing a wait for a usage-limit reset. There a question's
 context keeps its own line feeds as line breaks, and each of its lines is sanitized by that rule.
+Where a question, the line announcing it or the waiting line holds a control character other than a
+tab, line feed or carriage return, a typed `\u{` in it is shown as `\u{5c}u{`, so typed text reads
+apart from an escape.
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
 one line per record in log order, with its id, `human via` and how it reached the run, the tasks it
