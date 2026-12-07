@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A question is shown with its control characters made visible wherever `upstroke` prints it to a
+  terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
+  detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
+  way. A tab or carriage return is shown as a space, a line feed breaks the line within a question's
+  context and is shown as a space anywhere else, and any other control character is shown as its
+  `\u{..}` escape; each was printed as it was, so a task's title, an acceptance criterion or an
+  agent's words could move the cursor or clear the screen. What is recorded is unchanged.
 - A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
   than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
   name whole at any length. A name of 64 characters or fewer is named whole as before, the pool
