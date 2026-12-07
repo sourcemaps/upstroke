@@ -234,30 +234,38 @@ impl Notifier for CliNotifier {
     }
 
     fn waiting(&self, line: &str) {
-        eprintln!("{line}");
+        eprintln!("{}", waiting_shown(line));
     }
 
     fn ask(&self, question: &Question) -> Result<(), UpstrokeError> {
-        let first_line = question
-            .context
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("(no context)");
-        eprintln!(
-            "question {} [{}]: {} — parking {}; the run continues",
-            question.id,
-            question.kind,
-            util::head(first_line, 160),
-            question
-                .affected_tasks
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+        eprintln!("{}", announcement(question));
         Ok(())
     }
+}
+
+fn waiting_shown(line: &str) -> String {
+    util::terminal::one_line(line.to_owned())
+}
+
+fn announcement(question: &Question) -> String {
+    let first_line = question
+        .context
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("(no context)");
+    util::terminal::one_line(format!(
+        "question {} [{}]: {} — parking {}; the run continues",
+        question.id,
+        question.kind,
+        util::head(first_line, 160),
+        question
+            .affected_tasks
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 static CLI_NOTIFIER: CliNotifier = CliNotifier;
@@ -1471,5 +1479,75 @@ mod tests {
             render_question(&empty),
             "question q-TEST [unblock] — parks: fix-obo\n\n"
         );
+    }
+
+    #[test]
+    fn the_announcement_shows_each_control_character_as_text() {
+        let mut asked = question();
+        asked.id = QuestionId::from("q-\u{8}TEST");
+        asked.context = "\nTask `t1` — Review\u{1b}[31mred\tcolumns\nmore\n".to_owned();
+        asked.affected_tasks = vec![TaskId::from("t\u{7}1"), TaskId::from("t2")];
+        assert_eq!(
+            announcement(&asked),
+            "question q-\\u{8}TEST [unblock]: Task `t1` — Review\\u{1b}[31mred columns — \
+             parking t\\u{7}1, t2; the run continues"
+        );
+        asked.context = format!("\u{1b}{}", "x".repeat(170));
+        asked.affected_tasks = vec![TaskId::from("t1")];
+        assert_eq!(
+            announcement(&asked),
+            format!(
+                "question q-\\u{{8}}TEST [unblock]: \\u{{1b}}{}… — parking t1; the run continues",
+                "x".repeat(159)
+            )
+        );
+    }
+
+    #[test]
+    fn the_announcement_with_no_control_character_reads_as_before() {
+        assert_eq!(
+            announcement(&question()),
+            "question q-TEST [unblock]: Every rung failed on the same assertion. — parking \
+             fix-obo; the run continues"
+        );
+        let mut asked = question();
+        asked.context = "\n   \n  First real line.  \nsecond\n".to_owned();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: First real line. — parking fix-obo; the run continues"
+        );
+        asked.context = String::new();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: (no context) — parking fix-obo; the run continues"
+        );
+        asked.context = "y".repeat(200);
+        assert_eq!(
+            announcement(&asked),
+            format!(
+                "question q-TEST [unblock]: {}… — parking fix-obo; the run continues",
+                "y".repeat(160)
+            )
+        );
+    }
+
+    #[test]
+    fn a_waiting_line_shows_each_control_character_as_text() {
+        let line = reset_wait_line(
+            "max\u{1b}[2J",
+            "2026-11-11T05:30:00Z",
+            Duration::from_secs(45 * 60),
+        );
+        assert_eq!(
+            waiting_shown(&line),
+            "waiting for pool max\\u{1b}[2J's usage limit to reset at 2026-11-11T05:30:00Z: 0h \
+             45m, to two minutes past it"
+        );
+        let clean = reset_wait_line(
+            "claude-max",
+            "2026-11-11T05:30:00Z",
+            Duration::from_secs(45 * 60),
+        );
+        assert_eq!(waiting_shown(&clean), clean);
     }
 }
