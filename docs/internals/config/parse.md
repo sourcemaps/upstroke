@@ -243,14 +243,16 @@ this bound to the serialiser's own arithmetic.
 wrong-typed field, or `timeout_secs = 0` all name what was expected.
 
 An unknown key is named through `bounded_name` in every message shown. Where
-that message is a warning (a resume that only compares the gates), the same
-text with the key named whole (`str::to_owned`) goes to `whole`, the fifth
-parameter, with the warning's position, so that the parent's
-`load_captured_with` can compare a machine file's warnings with the merged
-file's without interpreting either again. `refuse_or_announce_named` makes
-both texts from one closure and `announcement` words both alike. The tests
-call it through a four-parameter helper of the same name that passes an
-empty record.
+that message is a warning (a resume that only compares the gates) and the
+caller gave a record, `whole`, the fifth parameter, the same text with the
+key named whole (`str::to_owned`) goes to it with the warning's position, so
+that the parent's `load_captured_with` can compare a machine file's warnings
+with the merged file's without interpreting either again. A file loaded
+alone is given no record, and the whole text is then never made:
+`refuse_or_announce_named` makes both texts from one closure, the whole one
+through the parent's `record_whole`, which calls it only when there is a
+record, and `announcement` words both alike. The tests call it through a
+four-parameter helper of the same name that passes no record.
 
 **Every key is an error when wrong, and an unknown key is an error on a
 fresh run.** An entry has three keys and the only optional one,
