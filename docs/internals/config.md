@@ -813,18 +813,21 @@ interpreted. With one, three things happen in an order that is the design:
    whose array the merge replaces whole.
    Each shown pass records that text where it makes the warning: `interpret`'s
    fifth parameter, `whole`, is an optional record of the warning's position
-   and its text with the key named through `str::to_owned` where the shown
-   text has `bounded_name`, and `whole_texts` lays those over the shown
-   warnings, so a warning that names no key is compared as shown. The text is
-   made only when there is a record to hold it (`record_whole`): a file loaded
-   alone is given none, the machine file always one, and the merge one only
-   when the machine file warned, since otherwise nothing can be dropped. The
-   comparison runs only when both shown passes warned; otherwise both lists
-   are kept as shown. The machine file's pass cannot know whether the merge
-   will warn, so a merge that turns out quiet leaves its record unused. The
-   recorded texts are never shown. Nothing is parsed or interpreted again to
-   compare: a layered load interprets the machine file once and the merge
-   once, whether or not either warned.
+   and its text with the key named whole where the shown text has
+   `bounded_name`, and `whole_texts` lays those over the shown warnings, so a
+   warning with no record is compared as shown. A record is made only where a
+   shown name differs from its key, that is for a key past 64 characters: a
+   shorter key is shown whole, and a warning that names no key is its own
+   whole text. The text is made only when there is a record to hold it
+   (`record_whole`): a file loaded alone is given none, the machine file
+   always one, and the merge one only when the machine file warned, since
+   otherwise nothing can be dropped. The comparison runs only when both shown
+   passes warned; otherwise both lists are kept as shown. Neither pass knows,
+   when it records, whether the merge will warn or a pass will refuse, so a
+   quiet merge or a refusal leaves unused the records already made, each for a
+   key past 64 characters. The recorded texts are never shown. Nothing is
+   parsed or interpreted again to compare: a layered load interprets the
+   machine file once and the merge once, whether or not either warned.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.
@@ -856,9 +859,10 @@ warned, so that a third pass of any kind fails one.
 `record_whole` notes each record it makes through `note_whole_text`, and
 `load_captured_with` notes each comparison through `note_comparison`; both
 have the same two forms in the same places, counted in `interpretations` too,
-so that the tests hold a file loaded alone, and a merge after a quiet machine
-file, to no whole-key text, and a load where either file was quiet to no
-comparison.
+so that the tests hold a file loaded alone, a merge after a quiet machine
+file, and a key shown whole or a warning that names no key, on a quiet or a
+refused merge, to no whole-key text, and a load where either file was quiet
+to no comparison.
 
 A `try_into` refusal of `[routing.effort]` or of a routing entry is serde's
 message passed through `read::toml_error_message` with no text, so it is the
