@@ -264,11 +264,12 @@ pool as the operator spelled it.
 
 ## `fn announcement(question: &Question) -> String {`
 
-The line `ask` prints. The context's first line that is not blank is cut at
-160 bytes as written, and the assembled line then passes through `one_line`,
-as the run-end report cuts its question line before the line builder cleans
-it. So the text shown can be longer than the cut left it: each escape is
-longer than the character it stands for.
+The line `ask` prints. The context's first line that is not blank is trimmed
+of white space at both ends, then cut at 160 bytes as written, and the
+assembled line then passes through `one_line`, as the run-end report cuts its
+question line before the line builder cleans it. So the text shown can be
+longer than the cut left it: each escape is longer than the character it
+stands for.
 
 ## `pub fn notifiers_for(ids: &[String], warnings: &mut Vec<String>) -> Vec<&'static dyn Notifier> {`
 
