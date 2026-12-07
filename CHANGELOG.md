@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
+  than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
+  name whole at any length. A name of 64 characters or fewer is named whole as before, the pool
+  keeps its name, and the capacity report and `capacity --windows` print it as they did.
 - The note naming the settings a machine-level file supplies measures a dotted path as one name.
   When the keys after the section, joined by dots, run past 64 characters, the note shows the
   section and `<redacted: N characters>` and none of the path's text; each key was measured alone,
