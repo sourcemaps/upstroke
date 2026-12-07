@@ -31,8 +31,8 @@ guard: a recurrence on any hosted macOS leg, or the change that keeps what a leg
 
 ## What the step runs
 
-`.github/workflows/ci.yml` is the same at the head `76a12a92`, at the entry `6af810b3` and at
-`master` `455eb422`, the three commits having one tree, `736ef82d`; #484 changes no path under
+`.github/workflows/ci.yml` is the same at the head `76a12a92`, at the entry `6af810b3` and at #484's
+merge `455eb422`, the three commits having one tree, `736ef82d`; #484 changes no path under
 `.github`. The job is `test (${{ matrix.leg }})` (line 279), on `macos-latest` (line 280), with
 `timeout-minutes: 30` (line 281); this leg is `macos-latest, 2 of 12` (line 288), with the filters
 of line 289; its suite step runs `cargo test --all-targets --all-features -- ${{ matrix.tests }}`
@@ -88,7 +88,7 @@ listed with its SHA-256 in its directory's `SHA256SUMS`:
 
 Three runs checked out a commit with the entry's tree, `736ef82d`: two checked out `38d391e7`,
 GitHub's pull-request merge of `76a12a92` into `00a131a7`, and one the next queue entry, `455eb422`,
-which became #484's merge commit and is `master` here (both commits read in this clone,
+which became #484's merge commit (both commits read in this clone,
 `~/selfhost-findings7-20261207/evidence/g-reads/git-reads.txt`). Each ran leg 2 of 12 to `success`,
 11 steps, on image `macos-26-arm64` version `20261130.0538.1` (log lines 17-18). Their logs as the
 API serves them, with ANSI escape sequences removed, are in
@@ -138,6 +138,11 @@ API serves them, with ANSI escape sequences removed, are in
   cancellation nor its log reached GitHub.
 - These readings are not exhaustive.
 - **Not established: the rate.**
+- `PR320-R7-MACOS-SIGTTOU-STRANDED` records a `test (macos-latest)` job, `123226497738` on
+  2026-10-29, whose annotations read `The job has exceeded the maximum execution time of 30m0s`
+  and then `The operation was canceled`
+  (`findings/P3_portability_202609241645_sigttou-left-the-supervised-tree-stranded-on-macos.md:86-91`
+  at `486a43f5`).
 - `CI-MACOS-HOSTED-LEG-ENDED-AT-ITS-LIMIT-WITH-NO-STEP` records a hosted macOS leg, job
   `140807181395` on 2026-11-28, that GitHub cancelled 35 min 1 s after its start with `steps` empty
   (`findings/P3_liveness_202611280741_a-hosted-macos-leg-ended-at-its-limit-with-no-step-and-no-log.md:37-40`
