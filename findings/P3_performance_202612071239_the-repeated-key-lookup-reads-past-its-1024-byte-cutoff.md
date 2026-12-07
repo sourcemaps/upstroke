@@ -8,7 +8,7 @@ reviewed_sha: 516a308180bb2f7be72e977244383a8ecb5e2ba5
 location: src/config/read.rs:467
 provenance: introduced_by_feature
 first_bad: cdf80e8ab6c730cc62c30e5eada0acd1cf0110fb
-guard: the next change to key_at, which bounds its line to 1,025 bytes with get() before either search; the edge tests PR483-LOOKUP-CUTOFF-EDGE-UNTESTED asks for hold offsets 1,024 and 1,025
+guard: the next change to key_at, which bounds its line to 1,025 bytes with get() before either search
 ---
 
 # The repeated-key lookup reads its whole line before its 1,024-byte cutoff
@@ -78,4 +78,5 @@ open at 12:27Z on 2026-12-07.
 A production change to `key_at`: bound the line to 1,025 bytes with `get()`, on a character
 boundary, before either search, so that an `=` at offset 1,024 stays eligible, and say in
 `docs/internals/config/read.md` that the scan is bounded too (the note's change). The edge tests
-PR483-LOOKUP-CUTOFF-EDGE-UNTESTED asks for guard it.
+PR483-LOOKUP-CUTOFF-EDGE-UNTESTED asks for check each refusal's text, not how far `key_at` reads,
+so they do not guard it.

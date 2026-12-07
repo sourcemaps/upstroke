@@ -76,5 +76,6 @@ A test-code change to the tests of `src/config/read.rs`, and no production chang
 with its `=` 1,024 bytes past the error's start (named) and 1,025 (withheld); `[pools.dev]` then
 `[[pools.dev]]` (line 2, column 1, `dev` in table `pools`); a repeated key indented 1,025 spaces
 (column 1026, `k` in table `t`). The lane's three tests in
-`~/selfhost-fix-redactor-20261205/cases/patches/triage2-tests.diff` are one form of them. They also
-guard the bounded scan PR483-KEY-LOOKUP-SCANS-PAST-WINDOW asks for.
+`~/selfhost-fix-redactor-20261205/cases/patches/triage2-tests.diff` are one form of them. They
+check each refusal's text, not how far `key_at` reads, so they do not guard the bounded scan
+PR483-KEY-LOOKUP-SCANS-PAST-WINDOW asks for.
