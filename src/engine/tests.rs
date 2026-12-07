@@ -25905,7 +25905,18 @@ fn upstroke_answer_shows_a_plans_control_characters_as_text() {
         );
         let stub = ObservedStub::new(2);
         let source = BorrowedObserved(&stub);
-        let parked = run_with(&topology_options(&repo), &source).expect("the run parks");
+        // Unattended, so the run parks its question at once and never reads the
+        // terminal the test may run in.
+        let parked = run_harness(
+            &topology_options(&repo),
+            &Harness {
+                adapters: &source,
+                answers: Some(&interaction::UnattendedAnswers),
+                sleeper: None,
+            },
+        )
+        .expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
         until_released(&repo, &parked.run_id);
         let [asked] = parked.questions.as_slice() else {
             panic!("{tag}: one question: {parked:#?}");
