@@ -25905,8 +25905,6 @@ fn upstroke_answer_shows_a_plans_control_characters_as_text() {
         );
         let stub = ObservedStub::new(2);
         let source = BorrowedObserved(&stub);
-        // Unattended, so the run parks its question at once and never reads the
-        // terminal the test may run in.
         let parked = run_harness(
             &topology_options(&repo),
             &Harness {
@@ -32058,4 +32056,92 @@ fn recorded_target_resume_child() {
     let refusal =
         std::env::var_os(RECORDED_TARGET_REFUSAL).expect("the parent names the refusal's file");
     fs::write(refusal, refused.to_string()).expect("the refusal recorded");
+}
+
+#[test]
+fn opposite_acceptance_criteria_stay_distinguishable_in_the_prompt() {
+    let (_tree, repo) = temp_engine_repo("distinct-criteria");
+    let accept = "A\u{1f}B";
+    let reject = r"A\u{1f}B";
+    let criteria = format!("- Accept {accept}\n- Reject {reject}\n");
+    seed(
+        &repo,
+        &format!(
+            "## Parser\n<!-- upstroke: id=t1 depends= -->\nParse it.\n\n### Acceptance\n{criteria}"
+        ),
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let parked = run_harness(
+        &topology_options(&repo),
+        &Harness {
+            adapters: &source,
+            answers: Some(&interaction::UnattendedAnswers),
+            sleeper: None,
+        },
+    )
+    .expect("run finishes");
+    assert_eq!(parked.outcome(), RunOutcome::Parked);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question")
+    };
+    assert!(asked.question.context.contains(&criteria));
+    let shown = crate::answer::show(&repo, asked.question.id.as_str()).expect("prompt");
+    let target = |prefix| {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .expect("criterion")
+    };
+    assert_ne!(
+        target("- Accept "),
+        target("- Reject "),
+        "opposite criteria name different inputs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pr488_run_survives_lost_notifier() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const CHILD: &str = "PR488_LOST_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_resume();
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::pr488_run_survives_lost_notifier",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        if closed {
+            drop(child.stderr.take());
+        }
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let out = child.wait_with_output().expect("wait for child");
+        assert!(
+            out.status.success(),
+            "closed={closed} {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
