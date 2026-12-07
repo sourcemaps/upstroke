@@ -610,7 +610,7 @@ pub fn load_captured_with(
         None => None,
     };
     let mut config = match machine {
-        None => interpret(raw, repo_path, limits, warnings, &mut Vec::new())?,
+        None => interpret(raw, repo_path, limits, warnings, None)?,
         Some(machine) => {
             let mut machine_warnings = Vec::new();
             let mut machine_whole = Vec::new();
@@ -619,7 +619,7 @@ pub fn load_captured_with(
                 machine.path.clone(),
                 limits,
                 &mut machine_warnings,
-                &mut machine_whole,
+                Some(&mut machine_whole),
             )?;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
@@ -639,7 +639,7 @@ pub fn load_captured_with(
                 repo_path.clone(),
                 limits,
                 &mut merged_warnings,
-                &mut merged_whole,
+                (!machine_warnings.is_empty()).then_some(&mut merged_whole),
             )
             .map_err(layered)?;
             if !supplied.is_empty() {
@@ -651,22 +651,26 @@ pub fn load_captured_with(
                 ));
                 config.machine_settings = Some(machine.path.clone());
             }
-            let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
-                .into_iter()
-                .map(|warning| {
-                    warning.replace(
-                        &machine.path.display().to_string(),
-                        &repo_path.display().to_string(),
-                    )
-                })
-                .collect();
-            let named = whole_texts(&merged_warnings, merged_whole);
-            let kept: Vec<String> = merged_warnings
-                .into_iter()
-                .zip(named)
-                .filter(|(_, named)| !restated.contains(named))
-                .map(|(shown, _)| shown)
-                .collect();
+            let kept: Vec<String> = if machine_warnings.is_empty() || merged_warnings.is_empty() {
+                merged_warnings
+            } else {
+                let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
+                    .into_iter()
+                    .map(|warning| {
+                        warning.replace(
+                            &machine.path.display().to_string(),
+                            &repo_path.display().to_string(),
+                        )
+                    })
+                    .collect();
+                let named = whole_texts(&merged_warnings, merged_whole);
+                merged_warnings
+                    .into_iter()
+                    .zip(named)
+                    .filter(|(_, named)| !restated.contains(named))
+                    .map(|(shown, _)| shown)
+                    .collect()
+            };
             warnings.extend(machine_warnings);
             warnings.extend(kept);
             config
@@ -687,6 +691,16 @@ fn whole_texts(shown: &[String], named: Vec<(usize, String)>) -> Vec<String> {
     whole
 }
 
+fn record_whole(
+    whole: Option<&mut Vec<(usize, String)>>,
+    at: usize,
+    text: impl FnOnce() -> String,
+) {
+    if let Some(whole) = whole {
+        whole.push((at, text()));
+    }
+}
+
 #[cfg(not(test))]
 #[inline]
 fn note_interpretation() {}
@@ -696,7 +710,7 @@ fn interpret(
     repo_path: PathBuf,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
-    whole: &mut Vec<(usize, String)>,
+    mut whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<Config, UpstrokeError> {
     note_interpretation();
     let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
@@ -797,7 +811,9 @@ fn interpret(
                         repo_path.display()
                     )
                 };
-                whole.push((warnings.len(), unknown(str::to_owned)));
+                record_whole(whole.as_deref_mut(), warnings.len(), || {
+                    unknown(str::to_owned)
+                });
                 warnings.push(unknown(bounded_name));
                 continue;
             };

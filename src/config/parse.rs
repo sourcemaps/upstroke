@@ -303,7 +303,7 @@ pub(super) fn parse_gates(
     repo_path: &Path,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
-    whole: &mut Vec<(usize, String)>,
+    mut whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
     let reading = match limits {
         EngineLimits::Fresh | EngineLimits::Topology | EngineLimits::SequentialResume => {
@@ -380,7 +380,13 @@ pub(super) fn parse_gates(
                     );
                     problem
                 };
-                refuse_or_announce_named(reading, problem, repo_path, warnings, whole)?;
+                refuse_or_announce_named(
+                    reading,
+                    problem,
+                    repo_path,
+                    warnings,
+                    whole.as_deref_mut(),
+                )?;
 
                 continue;
             }
@@ -416,7 +422,7 @@ pub(super) fn parse_gates(
                 },
                 repo_path,
                 warnings,
-                whole,
+                whole.as_deref_mut(),
             )?;
         }
         if let Some((earlier, first)) = list
@@ -504,13 +510,12 @@ fn refuse_or_announce_named(
     problem: impl Fn(fn(&str) -> String) -> String,
     repo_path: &Path,
     warnings: &mut Vec<String>,
-    whole: &mut Vec<(usize, String)>,
+    whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<(), UpstrokeError> {
     if let GatesReading::ComparedOnly = reading {
-        whole.push((
-            warnings.len(),
-            announcement(&problem(str::to_owned), repo_path),
-        ));
+        super::record_whole(whole, warnings.len(), || {
+            announcement(&problem(str::to_owned), repo_path)
+        });
     }
     refuse_or_announce(reading, problem(bounded_name), repo_path, warnings)
 }
@@ -768,7 +773,7 @@ mod tests {
         limits: EngineLimits,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
-        super::parse_gates(raw, repo_path, limits, warnings, &mut Vec::new())
+        super::parse_gates(raw, repo_path, limits, warnings, None)
     }
 
     fn section(body: &str) -> toml::Value {
