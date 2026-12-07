@@ -3676,16 +3676,19 @@ credential_volumes = { claude-code = "creds-cc" }
             &mut warnings,
         )
         .expect("an unknown routing kind in the machine file loads with a warning");
+        let machine = layers.machine_file().display().to_string();
+        let repo = layers.repo_file().display().to_string();
+        let expected =
+            format!("{note}{machine} apply beneath {repo}: routing.<redacted: 81 characters>");
+        let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
         assert!(
-            warnings.iter().any(|warning| {
-                warning.starts_with(note)
-                    && warning.ends_with(": routing.<redacted: 81 characters>")
-            }),
+            notes == vec![&expected],
             "[routing]: the machine-level note must name the dotted path by its length alone"
         );
+        let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
         assert!(
-            !warnings.iter().any(|warning| warning.contains(&l40)),
-            "[routing]: no warning may repeat the dotted path"
+            !warnings.iter().any(|w| outside(w).contains(&l40)),
+            "[routing]: no warning may repeat the dotted path outside the two files' paths"
         );
 
         let layers = Layers::new(
@@ -3707,18 +3710,22 @@ credential_volumes = { claude-code = "creds-cc" }
                 &mut warnings,
             )
             .expect("recorded gates allow malformed current settings");
+            let machine = layers.machine_file().display().to_string();
+            let repo = layers.repo_file().display().to_string();
+            let expected =
+                format!("{note}{machine} apply beneath {repo}: gates.<redacted: 81 characters>");
+            let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
             assert!(
-                warnings.iter().any(|warning| {
-                    warning.starts_with(note)
-                        && warning.ends_with(": gates.<redacted: 81 characters>")
-                }),
+                notes == vec![&expected],
                 "{limits:?}: the machine-level note must name the dotted path by its length alone"
             );
+            let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
             assert!(
-                !warnings
-                    .iter()
-                    .any(|warning| warning.contains(&k40) || warning.contains(&l40)),
-                "{limits:?}: no warning may repeat the dotted path"
+                !warnings.iter().any(|w| {
+                    let w = outside(w);
+                    w.contains(&k40) || w.contains(&l40)
+                }),
+                "{limits:?}: no warning may repeat the dotted path outside the two files' paths"
             );
         }
     }
