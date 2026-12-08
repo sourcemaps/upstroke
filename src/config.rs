@@ -4433,6 +4433,47 @@ credential_volumes = { claude-code = "creds-cc" }
     }
 
     #[test]
+    fn gate_key_lists_with_one_first_name_keep_both_files_warnings() {
+        for cmd in ["cmd = 'noop'\n", ""] {
+            let machine =
+                format!("[[gates]]\nname = 'check'\n{cmd}'alpha' = 1\n'b`, `zebra' = 2\n");
+            let repo =
+                format!("[[gates]]\nname = 'check'\n{cmd}'alpha' = 1\n'b' = 2\n'zebra' = 3\n");
+            let layers = Layers::new(
+                &format!("s11-one-first-key-{}", cmd.len()),
+                Some(&machine),
+                Some(&repo),
+            );
+            for limits in [
+                EngineLimits::TopologyResume,
+                EngineLimits::SequentialResumeWithRecordedGates,
+            ] {
+                let mut warnings = Vec::new();
+                load_with(
+                    None,
+                    &layers.repo,
+                    Some(&layers.machine_dir.join("pools.toml")),
+                    &|_| true,
+                    limits,
+                    &mut warnings,
+                )
+                .expect("recorded gates allow unknown keys");
+                for file in [layers.machine_file(), layers.repo_file()] {
+                    let file = file.display().to_string();
+                    assert_eq!(
+                        warnings
+                            .iter()
+                            .filter(|w| w.contains("unknown key") && w.contains(&file))
+                            .count(),
+                        1,
+                        "each file's gate entry is warned about once: {warnings:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_gate_keys_value_is_not_compared() {
         let gate = |value: u8| format!("[[gates]]\nname = 'check'\ncmd = 'noop'\ntypo = {value}\n");
         let layers = Layers::new("s11-gate-key-value", Some(&gate(1)), Some(&gate(2)));
