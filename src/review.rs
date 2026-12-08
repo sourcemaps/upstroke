@@ -274,6 +274,14 @@ pub fn obliged_lenses(bindings: ReviewBindings<'_>) -> Vec<Lens> {
         .collect()
 }
 
+pub fn primary_binding(cfg: &Config) -> PassBinding {
+    let tier = cfg.review_tier.unwrap_or(Tier::Frontier);
+    match cfg.pins.iter().find(|p| p.tier == tier) {
+        Some(pin) => PassBinding::new(pin.agent.clone(), pin.model.clone()),
+        None => PassBinding::from_entry(catalog::example_binding(tier)),
+    }
+}
+
 pub fn plan_for(
     plan: &Plan,
     chains: &[ResolvedChain],
@@ -312,10 +320,7 @@ pub fn plan_for(
         });
     }
 
-    let primary = match cfg.pins.iter().find(|p| p.tier == tier) {
-        Some(pin) => PassBinding::new(pin.agent.clone(), pin.model.clone()),
-        None => PassBinding::from_entry(catalog::example_binding(tier)),
-    };
+    let primary = primary_binding(cfg);
 
     let primary_family = catalog::lookup(&primary.agent, &primary.model).map(|e| e.family);
     let cross = |family: Family| {
@@ -2366,6 +2371,36 @@ mod tests {
             resolved.second_opinion[0],
             Some(binding("claude-code", "claude-opus-5")),
             "the partner crosses back to the other family using its preferred frontier model"
+        );
+    }
+
+    #[test]
+    fn the_review_plan_and_the_planner_take_one_primary_binding() {
+        let primary_of = |name: &str, body: &str| {
+            let cfg = scratch_config(name, body);
+            let (plan, chains) = auth_plan(&cfg);
+            let mut warnings = Vec::new();
+            let resolved =
+                plan_for(&plan, &chains, &cfg, both_vendors, &mut warnings).expect("resolves");
+            assert_eq!(resolved.primary, Some(primary_binding(&cfg)), "{name}");
+            primary_binding(&cfg)
+        };
+        let pins = concat!(
+            "[[pins]]\ntier = \"frontier\"\nagent = \"codex\"\nmodel = \"gpt-6.2-astra\"\n\n",
+            "[[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n",
+        );
+        let mid = "[routing]\nreview = { tier = \"mid\" }\n";
+        assert_eq!(
+            primary_of("one-primary-pins.toml", pins),
+            binding("codex", "gpt-6.2-astra")
+        );
+        assert_eq!(
+            primary_of("one-primary-pins-mid.toml", &format!("{pins}{mid}")),
+            binding("claude-code", "claude-sonnet-5")
+        );
+        assert_eq!(
+            primary_of("one-primary-example-mid.toml", mid),
+            binding("claude-code", "claude-sonnet-5")
         );
     }
 

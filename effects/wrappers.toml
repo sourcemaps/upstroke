@@ -1464,6 +1464,7 @@ effect_free = [
     "pass_timeout",
     "passes_for",
     "plan_for",
+    "primary_binding",
     "profile",
     "profile_for",
     "required_agents",
