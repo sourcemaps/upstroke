@@ -71,3 +71,81 @@ unit tests actually live, so that a move cannot silently re-include one. Keep a 
 an entry of `ADAPTER_UNIT_TEST_MODULES` names a module holding no test: that is the shape of this
 regression. Re-run F59's comparison: with the list fixed, the raw and filtered counts should agree
 (433 / 428 / 163 on Linux, 427 / 422 / 164 on the guest), and every ST-07 check should stay green.
+
+## At #436's close (2026-12-08, ruling r238): the fix is an instrument line, and its guard must not need a UTF-8 path
+
+#436, batch one of the Codex cleanup lane, took this finding up and closed unmerged after two review
+rounds. Both rounds required changes: round one read `51a8cc62`, round two read `db8f82c3` on base
+`d5aff4f5`. Round two's frontier JSON is
+https://github.com/sourcemaps/upstroke/pull/436#issuecomment-7180295203 and its regression lens is
+https://github.com/sourcemaps/upstroke/pull/436#issuecomment-7180295610. Quotations below are from
+those two comments.
+
+**What #436 changed.** `04c13d3c` replaced `"runner::tests::"` with `"runner::contract::tests::"` in
+`ADAPTER_UNIT_TEST_MODULES` (`src/engine/topology/coverage.rs:170` at `db8f82c3`). It added the
+guard `every_adapter_exclusion_names_a_module_that_holds_a_test` in
+`src/engine/topology/coverage/tests.rs`, which read each listed module's source for a test. Round
+two's `a10b8445` reworked the guard (`PR436-ADAPTER-GUARD-ACCEPTS-SIBLING-TESTS`) to run the test
+binary's own listing.
+
+**The fix is an instrument line.** The list decides what a required check accepts as funnel
+evidence, so changing it is an instrument change. It goes in a pull request of its own
+(`BRIEF.md:13`, as r238 cites) with the owner's decision under `MAINTAINING.md` step 7, not a
+batch's lane-wide authority. Round two's frontier P1, `PR436-STANDING-DELEGATION-COVERS-INSTRUMENT`,
+at `src/engine/topology/coverage.rs:170` as of `db8f82c3` (its title and failure sequence):
+
+> The recorded merge authority does not cover the changed CI criterion
+
+> Change which tests the existing required inventory assertion accepts as funnel evidence -> treat
+> the lane-wide delegation as authority to enqueue -> bypass the PR-specific owner decision reserved
+> by step 7
+
+The regression lens, on #436's body:
+
+> The changed ST-07 exclusion also decides which other modules’ tests a required check accepts as
+> coverage evidence. Step 7 reserves that change for the owner or a delegation written for this PR.
+> The body cites lane-wide authority.
+
+**Its guard must not need a UTF-8 path.** At `db8f82c3` the guard builds its command with
+`exe.to_str().expect("the test executable path is UTF-8")`
+(`src/engine/topology/coverage/tests.rs:74`). Frontier P3 `PR436-ADAPTER-GUARD-REQUIRES-UTF8-PATH`
+(its title, failure sequence and witness):
+
+> The adapter guard rejects a valid non-UTF-8 executable path
+
+> Launch the test binary through an ASCII symlink to a Linux executable path containing byte 0xff ->
+> current_exe returns the native target path -> the guard panics converting it to UTF-8
+
+> Ran every_adapter_exclusion_names_a_module_that_holds_a_test from that path on Linux. It exited
+> 101 at the UTF-8 expectation.
+
+Regression lens, item 4:
+
+> **The adapter guard panics on a valid executable path.** On Linux I ran the identical test binary
+> from a directory containing byte `0xff`. Libtest listed all three expected modules in both
+> locations. The guard passed in the UTF-8 directory and exited `101` at `exe.to_str().expect(...)`
+> in the other. This violates the project’s path rule.
+
+The rule it cites is `standards/08_standards_filesystems_persistence_paths.md:3`, as of `db8f82c3`
+and `b87a43ac` alike.
+
+**Its guard must pin the moved test, not only a prefix.** Frontier P3
+`PR436-ADAPTER-GUARD-ACCEPTS-UNRELATED-TESTS`, at `src/engine/topology/coverage/tests.rs:97` as of
+`db8f82c3` (its title, failure sequence and witness):
+
+> The registration guard accepts a stale prefix when unrelated tests remain
+
+> Move harness_hooks_consult_every_mode_a_point_declares to a sibling module -> other registered
+> tests still satisfy the old prefix -> ST-07 counts the moved test's direct hook observations as
+> funnel executions
+
+> Changed only the named adapter test's module in the reviewed binary's libtest listing and ran the
+> head's matcher and classifier. All configured prefixes still passed and the classifier accepted
+> the moved test as a funnel execution.
+
+**What the change that takes this up should do, in addition to the section above.** Make the list
+change (or the derivation) alone, as an instrument pull request with its own owner decision. Give it
+a guard that passes the executable path to the command as a path, with no UTF-8 conversion. The
+guard should fail when the named adapter test leaves an excluded module, even if other tests still
+match the prefix. #436's `04c13d3c` and `a10b8445` remain on the kept branch for reference; neither
+is on master.
