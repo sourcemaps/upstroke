@@ -40,7 +40,9 @@ steps run in this order:
    `usize`: a count cannot pass the number of lines of the reply, so counting
    cannot overflow or panic, however many marker lines the reply holds.
    `a_marker_count_past_sixteen_bits_is_refused_with_its_count` holds that
-   65,537 opening lines are refused with that count.
+   65,537 opening lines are refused with that count, and, through
+   `counts::counter_type`, that the two counts are `usize`: with counts written
+   `(0, 0)`, which Rust reads as `i32`, it fails.
 2. `size`, `Rule::Size`: the plan is measured as its length less one byte for
    each `\r\n` in it, the length it will have once folded. A plan over
    `MAX_PLAN_BYTES` gets that one problem and is not copied. Any other plan is
@@ -188,18 +190,21 @@ reserved).
 ## The two halves of `counts`
 
 `counts` is two modules of one name, the last items of the file before
-`mod tests`. The `#[cfg(not(test))]` half holds three empty functions, `line`,
-`read` and `folded`, so a build that is not a test counts nothing. The
-`#[cfg(test)]` half holds the same three functions and three thread-local
-counters they add to: `line` counts the lines the marker step visits, one call
-for each; `read` the calls of the plan reader, one at the start of step 8; and
-`folded` the bytes given to the fold, the length of the plan as given, which
-step 2 folds only once it has measured it. The test half also has `take_lines`,
-`take_reads` and `take_folded`, which each return their count and reset it to 0.
+`mod tests`. The `#[cfg(not(test))]` half holds four empty functions, `line`,
+`read`, `folded` and `counter_type`, so a build that is not a test counts and
+records nothing. The `#[cfg(test)]` half holds the same four functions and four
+thread-local cells they set: `line` counts the lines the marker step visits,
+one call for each; `read` the calls of the plan reader, one at the start of
+step 8; `folded` the bytes given to the fold, the length of the plan as given,
+which step 2 folds only once it has measured it; and `counter_type` records the
+type name of what it is given, the marker step's pair of counts, once its scan
+ends. The test half also has `take_lines`, `take_reads`, `take_folded` and
+`take_counter_type`, which each return their value and reset it, a count to 0
+and the type name to the empty text.
 
 They exist so a test can hold how the judge works, not only what it returns:
-that the reply is scanned once, that no step before the reader's asks it, and
-that only the plan is copied.
+that the reply is scanned once, that no step before the reader's asks it, that
+only the plan is copied, and that the marker counts are `usize`.
 `the_marker_scan_visits_each_line_of_a_megabyte_of_fences_once` finds one visit
 for each line of a reply of over a megabyte. The three tests listed above find
 no call of the plan reader after a refusal before step 8, and
