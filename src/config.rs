@@ -3721,6 +3721,23 @@ credential_volumes = { claude-code = "creds-cc" }
     }
 
     #[test]
+    fn a_warning_whose_words_after_its_file_differ_is_kept() {
+        let layers = Layers::new(
+            "s11-words-after-file",
+            Some("[engine]\nmax_per_pool = 9\n"),
+            Some("[engine]\nmax_parallel = 2\n"),
+        );
+        let mut warnings = Vec::new();
+        comparison_work_of(&layers, EngineLimits::SequentialResume, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("max_per_pool = 9") && w.ends_with("(default 2)")),
+            "the merge's warning differs from the machine file's only after the file, so it is kept: {warnings:?}"
+        );
+    }
+
+    #[test]
     fn a_file_loaded_alone_makes_no_whole_key_text() {
         let key = "q".repeat(65);
         let gate = "[[gates]]\nname = \"check\"\ncmd = \"cargo check\"\n";
@@ -4194,9 +4211,11 @@ credential_volumes = { claude-code = "creds-cc" }
     fn a_machine_key_holding_the_machine_files_path_is_warned_about_once() {
         let layers = Layers::new("s11-machine-path-key", Some(""), Some(""));
         let machine_file = layers.machine_file().display().to_string();
-        let key = toml::Value::String(machine_file.clone()).to_string();
-        fs::write(layers.machine_file(), format!("[routing]\n{key} = 1\n"))
-            .expect("machine settings");
+        let mut routing = toml::Table::new();
+        routing.insert(machine_file.clone(), toml::Value::Integer(1));
+        let mut settings = toml::Table::new();
+        settings.insert("routing".to_owned(), toml::Value::Table(routing));
+        fs::write(layers.machine_file(), settings.to_string()).expect("machine settings");
         let mut warnings = Vec::new();
         layers.load(&mut warnings).expect("both layers load");
         let kinds: Vec<&String> = warnings
