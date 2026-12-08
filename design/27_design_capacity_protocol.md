@@ -70,7 +70,7 @@ Two rules join members: a non-null `profile` only with a pool, and a non-null `r
 | Name (a pool, model or session name) | Two members, `<x>` and `<x>_sha256`, never both non-null. `<x>` holds the exact text when its UTF-8 is at most 1,024 bytes, the empty text included. Past that `<x>` is null and `<x>_sha256` holds the SHA-256 of the text's UTF-8 bytes as 64 lowercase hex digits. Text over the bound is malformed. |
 | Profile (a credential profile's path) | 1 to 98,301 bytes of any text, exact. |
 | Dollars | A whole number of millionths of an API-equivalent dollar, 0 to 1,000,000,000,000, in digits. |
-| Time | `YYYY-MM-DDTHH:MM:SSZ`, 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in that one spelling only. |
+| Time | `YYYY-MM-DDTHH:MM:SSZ`, 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in that one spelling only. `SS` is `00` to `59`, so a leap second such as `2016-12-31T23:59:60Z` is malformed. |
 
 A reason is a token. The reasons are the reader's five codes above and, for an answerer, `unknown-grant`, `closed-otherwise` and `work-open` (see **Exchanges safe to repeat**). Any token reads as a reason, so a new code needs no new version; a wait's or a deny's other reasons are the handler's to define.
 
