@@ -42,6 +42,7 @@ the same pull request — there is no separate record to keep in step.
 | 24 | References | [design/24_design_references.md](design/24_design_references.md) |
 | 25 | Export schema (`export-decisions`) | [design/25_design_export_decisions_schema.md](design/25_design_export_decisions_schema.md) |
 | 26 | Merge queue and execution topology protocol | [design/26_design_merge_queue_protocol.md](design/26_design_merge_queue_protocol.md) |
+| 27 | The capacity handler's protocol | [design/27_design_capacity_protocol.md](design/27_design_capacity_protocol.md) |
 
 Read §4 in full before touching the engine, the event log, or anything that
 handles capacity or questions. §21 is the build order, and it is deliberate.
