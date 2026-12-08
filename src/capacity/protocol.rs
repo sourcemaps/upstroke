@@ -868,6 +868,53 @@ mod tests {
         ])
     }
 
+    fn wait_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"wait\""),
+            ("work", "\"w-1\""),
+            ("until", "\"2026-12-08T09:00:00Z\""),
+            ("reason", "\"pools-busy\""),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    fn deny_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"deny\""),
+            ("work", "\"w-1\""),
+            ("reason", "\"work-open\""),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    fn close_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"close\""),
+            ("grant", "\"g-1\""),
+            ("outcome", "\"held\""),
+            ("cost_usd_micros", "null"),
+            ("resets_at", "null"),
+        ])
+    }
+
+    fn closed_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"closed\""),
+            ("grant", "\"g-1\""),
+            ("at", "\"2026-12-08T05:10:00Z\""),
+        ])
+    }
+
+    fn closed_line_at(at: &str) -> String {
+        member_line(&with_member(&closed_members(), "at", &quoted(at)))
+    }
+
     #[test]
     fn a_token_is_one_to_128_listed_characters() {
         let longest = "t".repeat(128);
@@ -981,5 +1028,132 @@ mod tests {
         for text in ["", too_long.as_str()] {
             assert!(Profile::new(text).is_none(), "{} bytes", text.len());
         }
+    }
+
+    #[test]
+    fn dollars_are_whole_millionths_on_the_wire() {
+        let request = request_members();
+        for raw in ["1.5", "1e3", "-1", "\"5\"", "1000000000001"] {
+            let line = member_line(&with_member(&request, "expected_usd_micros", raw));
+            let read = parse_request(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{raw}");
+        }
+        for (raw, micros) in [("1000000000000", MAX_USD_MICROS), ("0", 0)] {
+            let line = member_line(&with_member(&request, "expected_usd_micros", raw));
+            let read = parse_request(line.as_bytes()).expect("whole millionths");
+            assert_eq!(read.expected.map(UsdMicros::get), Some(micros), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_known_zero_cost_is_zero_and_an_unknown_one_is_null() {
+        let cases = [(UsdMicros::new(0), "0", Some(0)), (None, "null", None)];
+        for (cost, raw, micros) in cases {
+            let close = Close {
+                grant: Token::new("g-1").expect("a token"),
+                outcome: Outcome::Held,
+                cost,
+            };
+            let line = member_line(&with_member(&close_members(), "cost_usd_micros", raw));
+            assert_eq!(close.render(), line);
+            let read = parse_close(line.as_bytes()).expect("a close");
+            assert_eq!(read.cost.map(UsdMicros::get), micros, "{raw}");
+            assert_eq!(read, close);
+        }
+    }
+
+    #[test]
+    fn a_recorded_dollar_figure_becomes_whole_millionths_by_one_rule() {
+        let rounded = [
+            (0.0, 0),
+            (2.1939, 2_193_900),
+            (0.0000006, 1),
+            (0.0000004, 0),
+            (0.0000015, 2),
+            (1_000_000.0, MAX_USD_MICROS),
+        ];
+        for (usd, micros) in rounded {
+            let read = UsdMicros::from_usd(usd).map(UsdMicros::get);
+            assert_eq!(read, Some(micros), "{usd}");
+        }
+        for usd in [f64::NAN, f64::INFINITY, -0.01, 1_000_000.01] {
+            assert_eq!(UsdMicros::from_usd(usd), None, "{usd}");
+        }
+    }
+
+    #[test]
+    fn a_time_reads_only_in_the_one_spelling_it_is_written_in() {
+        let line = closed_line_at("2026-12-08T05:10:00Z");
+        let Ok(CloseAnswer::Closed(closed)) = parse_close_answer(line.as_bytes()) else {
+            panic!("the closed answer reads");
+        };
+        assert_eq!(closed.at.unix_seconds(), 1_796_706_600);
+        let refused = [
+            "2026-12-08T05:10:00+00:00",
+            "2026-12-08T05:10:00.000Z",
+            "2026-12-08t05:10:00Z",
+            "2026-12-08T05:10:00z",
+            "2026-02-30T00:00:00Z",
+        ];
+        for at in refused {
+            let read = parse_close_answer(closed_line_at(at).as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_time_past_9999_cannot_be_built() {
+        let last = Time::from_unix(253_402_300_799).expect("the last second");
+        let closed = CloseAnswer::Closed(Closed {
+            grant: Token::new("g-1").expect("a token"),
+            at: last,
+        });
+        assert_eq!(closed.render(), closed_line_at("9999-12-31T23:59:59Z"));
+        assert_eq!(Time::from_unix(253_402_300_800), None);
+        let read = parse_close_answer(closed_line_at("10000-01-01T00:00:00Z").as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed));
+    }
+
+    #[test]
+    fn an_outcome_is_one_of_the_five_written_here() {
+        let outcomes = [
+            ("held", Outcome::Held),
+            ("not-held", Outcome::NotHeld),
+            ("limited", Outcome::Limited { resets_at: None }),
+            ("not-started", Outcome::NotStarted),
+            ("unknown", Outcome::Unknown),
+        ];
+        for (word, outcome) in outcomes {
+            let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes()).expect("one of the five");
+            assert_eq!(read.outcome, outcome, "{word}");
+        }
+        for word in ["Held", "HELD", "not_held", "notheld", "limited "] {
+            let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_code_is_kept_as_given() {
+        let reason = quoted("budget-spent:night");
+        let deny = member_line(&with_member(&deny_members(), "reason", &reason));
+        let Ok(Answer::Deny(read)) = parse_answer(deny.as_bytes()) else {
+            panic!("the deny answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(Answer::Deny(read).render(), deny);
+        let Ok(CloseAnswer::Deny(read)) = parse_close_answer(deny.as_bytes()) else {
+            panic!("the deny close answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(CloseAnswer::Deny(read).render(), deny);
+        let wait = member_line(&with_member(&wait_members(), "reason", &reason));
+        let Ok(Answer::Wait(read)) = parse_answer(wait.as_bytes()) else {
+            panic!("the wait answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(Answer::Wait(read).render(), wait);
     }
 }
