@@ -27,8 +27,10 @@ once #473 merges.
    backtick and the id, and gives the reason after the id (`src/validate/graph.rs:30` and
    `:102-103`, the same lines at master `b87a43ac`). The judge makes the graph check's warnings
    problems too (`src/planner/reply.rs:418-427`).
-3. `reask` (`src/planner/request.rs:113`) writes one line per problem, a dash and the problem's text
-   cut by `cut` (`:116`), and `cut` (`:136`) keeps the longest prefix of at most 200 bytes
+3. `reask` (`src/planner/request.rs:113`) writes one line for each of the first 20 problems
+   (`LISTED_PROBLEMS`, `:12`, `:115`), a dash and the problem's text cut by `cut` (`:116`), then,
+   past 20, one line `- and {more} more` (`:118-120`); `cut` (`:136`) keeps the longest prefix of at
+   most 200 bytes
    (`PROBLEM_BYTES`, `:13`).
 4. The cut keeps `task`, a backtick and 194 characters of the id. The two problems give
    byte-identical re-asks, and neither gives its reason, while the notes say "the text says what was
@@ -70,7 +72,7 @@ the note makes it a deferred row: P2 `correctness`, "the diff's, open and counte
 (`~/selfhost-kit/evidence-unfiled/pr473-r242-pair2-deferred-rows-20261208.md:21`).
 
 first_bad is `5f773440` ("upstroke: p1-request attempt 1"), the first of #473's 26 commits from
-`4c58f99f` to `76c8b6f4` whose `src/planner/request.rs` cuts each problem's text
+`4c58f99f` to `76c8b6f4` whose `src/planner/request.rs` cuts each listed problem's text
 (`src/planner/request.rs:130` at `5f773440`), found by reading that file at each commit
 (`~/selfhost-findings8-20261208/evidence/c-pr473-witnesses/commit-trace.txt`). The judge first runs
 the graph check, and so first gives the witness's problems, at `bd4fcaf8` ("upstroke:
