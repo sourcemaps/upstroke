@@ -1859,4 +1859,68 @@ mod tests {
             assert_eq!(read.outcome, Outcome::Limited { resets_at }, "{line}");
         }
     }
+
+    #[test]
+    fn the_rendered_lines_are_the_ones_section_27_gives() {
+        let section = include_str!("../../design/27_design_capacity_protocol.md");
+        let in_section = |what: &str, rendered: &str| {
+            let found = section.lines().any(|line| line == rendered);
+            assert!(found, "no line of section 27 is the {what}: {rendered}");
+        };
+        let work = listed_token("run-01m9:build");
+        let request = Request {
+            work: work.clone(),
+            class: listed_token("implement"),
+            agent: listed_token("claude-code"),
+            model: Name::of("claude-opus-5-5"),
+            expected: UsdMicros::new(2_500_000),
+            session: Some(Name::of("sess-\u{dc}NI-0042")),
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = Profile::new(r"C:\Users\ci\.claude-b");
+        let grant = Answer::Grant(Grant {
+            work: work.clone(),
+            grant: listed_token("g-0001"),
+            binding: Some(Binding { pool, profile }),
+            at: listed_time(1_796_704_200),
+            as_of: Some(listed_time(1_796_703_912)),
+        });
+        let wait = Answer::Wait(Wait {
+            work: work.clone(),
+            until: listed_time(1_796_720_400),
+            reason: listed_token("pools-busy"),
+            at: listed_time(1_796_704_200),
+            as_of: None,
+        });
+        let deny = Answer::Deny(Deny {
+            work: Some(work),
+            reason: listed_token("work-open"),
+            at: listed_time(1_796_704_260),
+            as_of: None,
+        });
+        let resets_at = Some(listed_time(1_796_720_400));
+        let close = Close {
+            grant: listed_token("g-0001"),
+            outcome: Outcome::Limited { resets_at },
+            cost: UsdMicros::new(2_193_900),
+        };
+        let closed = CloseAnswer::Closed(Closed {
+            grant: listed_token("g-0001"),
+            at: listed_time(1_796_706_600),
+        });
+        let line = request.render();
+        in_section("request", &line);
+        assert_eq!(parse_request(line.as_bytes()), Ok(request), "request");
+        for (what, answer) in [("grant", grant), ("wait", wait), ("deny", deny)] {
+            let line = answer.render();
+            in_section(what, &line);
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer), "{what}");
+        }
+        let line = close.render();
+        in_section("close", &line);
+        assert_eq!(parse_close(line.as_bytes()), Ok(close), "close");
+        let line = closed.render();
+        in_section("closed answer", &line);
+        assert_eq!(parse_close_answer(line.as_bytes()), Ok(closed), "closed");
+    }
 }
