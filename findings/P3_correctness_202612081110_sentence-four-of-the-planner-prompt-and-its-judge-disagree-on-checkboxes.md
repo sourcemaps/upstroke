@@ -8,7 +8,7 @@ reviewed_sha: 76c8b6f47f9a2d5cd964e463d14f670c516000b9
 location: src/planner.rs:61
 provenance: introduced_by_feature
 first_bad: 0f25e80cf450c1087538af02f17348b2ac8cfa70
-guard: sentence 4 names the reader's checkbox as the parser reads it (any white space inside the brackets), or the judge's step follows sentence 4; one test each way
+guard: sentence 4 names the reader's checkbox as the parser reads it (exactly one space, tab, vertical tab or form feed inside the brackets), or the judge's step follows sentence 4; one test each way
 ---
 
 # Sentence 4 of the planner's prompt and its judge disagree on what a checklist item is
@@ -99,7 +99,11 @@ the note makes it a deferred row: P3 `correctness`, "the diff's in part, open an
 
 The row's fix: "sentence 4 names the reader's checkbox as the parser reads it (any white space
 inside the brackets), or the judge's step follows sentence 4; one test each way"
-(`~/selfhost-kit/evidence-unfiled/pr473-r242-pair2-deferred-rows-20261208.md:22`). Once #473 merges,
+(`~/selfhost-kit/evidence-unfiled/pr473-r242-pair2-deferred-rows-20261208.md:22`). That parenthesis
+is wider than the parser: pulldown-cmark 0.13.4, the version `Cargo.lock` pins at `76c8b6f4`, reads
+an unchecked box only with exactly one space, tab, vertical tab or form feed inside the brackets
+(`scan_task_list_marker` and `is_ascii_whitespace_no_nl`, lines 386-403 and 429-430 of that crate's
+`scanners.rs`), so two spaces or one U+00A0 give no task-list marker. Once #473 merges,
 the change is to `src/planner.rs:61` or to the judge's step at `src/planner/reply.rs:213`; the
 refusal's own words, `CHECKLIST_REFUSED` (`src/planner/reply.rs:35`), describe the box as "[ ] or
 [x] at the start of a list item" and change with it.
