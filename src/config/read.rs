@@ -465,10 +465,20 @@ fn spelled_keys(written: &str, assigned: bool) -> Option<Vec<String>> {
 }
 
 fn key_at(text: &str, start: usize) -> Option<Vec<String>> {
-    let line = text.get(start..)?.lines().next()?;
+    let line = key_line(text, start)?;
     line.match_indices('=')
         .take_while(|(end, _)| *end <= LONGEST_KEY_SPELLING)
         .find_map(|(end, _)| spelled_keys(&format!("{}= 0", line.get(..end)?), true))
+}
+
+fn key_line(text: &str, start: usize) -> Option<&str> {
+    let end = text
+        .len()
+        .min(start.saturating_add(LONGEST_KEY_SPELLING).saturating_add(1));
+    (0..4)
+        .find_map(|short| text.get(start..end.checked_sub(short)?))?
+        .lines()
+        .next()
 }
 
 fn redact_quoted(message: &str) -> String {
@@ -1522,6 +1532,72 @@ mod tests {
             refusal_of_repo_file(&format!("[\"\u{e9}\"]\nk = 1\nk{far}= 2\n"))
                 == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
             "a run of 14 characters and 15 bytes is withheld by its characters"
+        );
+    }
+
+    #[test]
+    fn the_key_lookup_takes_at_most_1025_bytes_of_its_line() {
+        let long = format!("k{}= 2\n", " ".repeat(1 << 20));
+        assert!(
+            key_line(&long, 0).map(str::len) == Some(1025),
+            "a line longer than 1,025 bytes is cut at 1,025"
+        );
+        let split = format!("k{}\u{e9} = 2\n", " ".repeat(1023));
+        assert!(
+            key_line(&split, 0).map(str::len) == Some(1024),
+            "a character the cut would split is left out whole"
+        );
+        assert!(
+            key_line("[t]\nk = 1\r\nk = 2\n", 4) == Some("k = 1"),
+            "a shorter line ends at its line ending"
+        );
+        assert!(
+            key_line("k = 1", 6).is_none() && key_line("\u{e9} = 1", 1).is_none(),
+            "a start past the end or inside a character gives no line"
+        );
+    }
+
+    #[test]
+    fn a_line_is_cut_before_its_ending_is_found() {
+        let crlf = format!("k{}\r\n= 2\n", " ".repeat(1023));
+        assert!(
+            key_line(&crlf, 0) == crlf.get(..1025),
+            "a line ending the cut splits keeps its carriage return"
+        );
+    }
+
+    #[test]
+    fn an_equals_sign_1024_bytes_along_is_read_and_one_further_is_not() {
+        let at = " ".repeat(1023);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\nk{at}= 2\n"))
+                == "line 3, column 1: duplicate key `k` in table `t`",
+            "an `=` 1,024 bytes past the error's start is read"
+        );
+        let past = " ".repeat(1024);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\nk{past}= 2\n"))
+                == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
+            "an `=` 1,025 bytes past it is not"
+        );
+    }
+
+    #[test]
+    fn an_array_header_that_repeats_a_table_is_read_from_its_first_byte() {
+        assert!(
+            refusal_of_pools_file("[pools.dev]\n[[pools.dev]]\n")
+                == "line 2, column 1: invalid table header\nduplicate key `dev` in table `pools`",
+            "an array header that repeats a table names it at its first byte"
+        );
+    }
+
+    #[test]
+    fn an_indented_repeated_key_is_read_from_where_the_error_starts() {
+        let indent = " ".repeat(1025);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\n{indent}k = 2\n"))
+                == "line 3, column 1026: duplicate key `k` in table `t`",
+            "an indented repeated key is read from where the error starts"
         );
     }
 

@@ -358,8 +358,10 @@ Anything else is no reading.
 How far along its line [`key_at`] looks for the `=` that ends a key: at most
 1,024 bytes from the error's start. A key whose `=` lies further is not read,
 and a run that needed it is withheld. It bounds the reading of a repeated key:
-at most the `=` signs in that stretch, each one parse of the text before it
-and `= 0`.
+[`key_line`] hands on at most the line's first 1,025 bytes, so neither the
+search for the line's end nor the search for an `=` reads further however
+long the line is, and at most the `=` signs in that stretch are tried, each
+one parse of the text before it and `= 0`.
 
 ## `fn spelled_keys(written: &str, assigned: bool) -> Option<Vec<String>> {`
 
@@ -382,12 +384,26 @@ run that needed it is withheld.
 ## `fn key_at(text: &str, start: usize) -> Option<Vec<String>> {`
 
 The keys of the key and value that starts at `start`. It takes the line from
-there and, for each `=` at most `LONGEST_KEY_SPELLING` bytes along it in
-order, gives the text before it with `= 0` after it to [`spelled_keys`]; the
-first that spells a key is the answer. An `=` inside a quoted key leaves `= 0`
-inside an open string, which does not parse, so the first `=` that parses is
-the assignment's. A line ends at `\n` or `\r\n`, so a file with Windows line
-endings reads the same.
+there as [`key_line`] gives it and, for each `=` at most
+`LONGEST_KEY_SPELLING` bytes along it in order, gives the text before it with
+`= 0` after it to [`spelled_keys`]; the first that spells a key is the answer.
+An `=` inside a quoted key leaves `= 0` inside an open string, which does not
+parse, so the first `=` that parses is the assignment's.
+
+## `fn key_line(text: &str, start: usize) -> Option<&str> {`
+
+The line from `start`, cut to its first 1,025 bytes: an `=` at most
+`LONGEST_KEY_SPELLING` bytes along lies within them, so [`key_at`] loses
+nothing and no search reads past them. Where the cut would fall inside a
+character it moves back to that character's start, at most three bytes, and
+since an `=` is one byte no `=` within the bound is dropped. To see that the
+cut falls at a character's start, `get` looks at the byte just past it, so at
+most 1,026 bytes are looked at. The line is cut before its end is found. A line
+ends at `\n` or `\r\n`, so a file with Windows line endings reads the same, but
+where the cut falls between a `\r` and its `\n` the line keeps the `\r`: it is
+the last of the 1,025 bytes, after every `=` within the bound, so no answer
+changes. There is no line where `start` lies past the text's end or inside a
+character, or nothing follows it.
 
 ## `fn redact_quoted(message: &str) -> String {`
 
