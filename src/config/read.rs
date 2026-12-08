@@ -1557,6 +1557,41 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_equals_sign_1024_bytes_along_is_read_and_one_further_is_not() {
+        let at = " ".repeat(1023);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\nk{at}= 2\n"))
+                == "line 3, column 1: duplicate key `k` in table `t`",
+            "an `=` 1,024 bytes past the error's start is read"
+        );
+        let past = " ".repeat(1024);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\nk{past}= 2\n"))
+                == "line 3, column 1: duplicate key `<redacted: 14 characters>`",
+            "an `=` 1,025 bytes past it is not"
+        );
+    }
+
+    #[test]
+    fn an_array_header_that_repeats_a_table_is_read_from_its_first_byte() {
+        assert!(
+            refusal_of_pools_file("[pools.dev]\n[[pools.dev]]\n")
+                == "line 2, column 1: invalid table header\nduplicate key `dev` in table `pools`",
+            "an array header that repeats a table names it at its first byte"
+        );
+    }
+
+    #[test]
+    fn an_indented_repeated_key_is_read_from_where_the_error_starts() {
+        let indent = " ".repeat(1025);
+        assert!(
+            refusal_of_repo_file(&format!("[t]\nk = 1\n{indent}k = 2\n"))
+                == "line 3, column 1026: duplicate key `k` in table `t`",
+            "an indented repeated key is read from where the error starts"
+        );
+    }
+
     fn reading_of_pools_file(text: &str) -> (Option<String>, Vec<String>) {
         let mut warnings = Vec::new();
         let adapter = |agent: &str| agent != "nonexistent";
