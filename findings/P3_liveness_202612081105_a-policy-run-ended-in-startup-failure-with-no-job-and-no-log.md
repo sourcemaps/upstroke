@@ -102,3 +102,82 @@ runs before it on that head, 47890282432, 47890490027 and 47897387332, each ende
 21:17:21Z (`~/selfhost-fix-t2t4-20261207/evidence/r233-scratch/step5/policy-47921126574.json`), its
 `upstroke-pr-policy` check run 146984098861 (`r233-enqueue.txt:32-33`). #487 merged at 21:31:19Z as
 `49115624` (`:62` there).
+
+## What is and is not established
+
+- **Established:** run 47899868309 ended `startup_failure` in the second it was created, 220 seconds
+  after the ready step; it has no job and its check suite no check run; GitHub served no log for it;
+  its check suite reads not re-requestable; no validator ran on that event. The next ready step's
+  policy run on the same head succeeded.
+- **Not established:** why the run did not start; why it was created 220 seconds after the ready
+  step; that a second request at the time would have started it.
+- Neither `run.json` nor `check-suite.json` has a field that gives a reason for the conclusion, and
+  there is no job or log to hold one.
+- The incident names no run and no repository, and was declared 12 minutes 34 seconds after run
+  47899868309 was created.
+- Earlier that day #485's ready step returned at 12:08:57Z and its policy run 47817072151 was
+  created at 12:09:01Z, four seconds later
+  (`~/selfhost-fix-pool-refusal-20261207/evidence/r227-enqueue.txt:10-11`).
+- *Inferred, not established:* the run did not start because of the disruption GitHub declared at
+  19:29:21Z as incident `53t083fsgv4t`; this rests on the incident's times and words alone, since
+  the incident names no run and was declared after the run.
+- *Inferred, not established:* a fault on GitHub's side other than that incident.
+- *Inferred, not established:* something in the `ready_for_review` event or in the workflow file at
+  `c1d2109a` that GitHub refused at startup.
+- These readings are not exhaustive.
+- Not established: the rate.
+
+`GATE-PR-POLICY-QUEUE-ENTRY-FAILED-ON-A-GITHUB-504`
+(`findings/P3_liveness_202611301640_a-queue-entrys-policy-job-failed-on-a-github-504-before-any-validator-ran.md:16-29`)
+records a policy run on a merge-queue entry whose job started and failed in its step 3 on an HTTP
+504 from GitHub, with a job log, before either validator step ran.
+
+## The CI run on #488 that stayed queued
+
+#488's CI run 47900194870 (`CI`, `pull_request`, attempt 1, head `e194874a`) was created at
+19:21:39Z on 2026-12-07 and stayed `queued`, its jobs listing empty and its check suite 129501288715
+without a check run (`~/selfhost-fix-notifier-20261207/evidence/r234-hosted/run-47900194870.json`,
+SHA-256 `2e17651c99d67c0a3a09d85f4cbb224eb7acfdcc97c475a5cb808525ae5e4665`, read at 21:47Z). Under
+ruling r234, GitHub was asked three times to end it, and the run's record read about three minutes
+after each refusal was byte-equal to that read: `gh run cancel` at 21:48:07Z exited 1 with "Cannot
+cancel a workflow run that is completed"; a `force-cancel` request at 21:51:22Z exited 1 with HTTP
+409 and "Cannot cancel a workflow run that has not been queued yet."
+(`~/selfhost-fix-notifier-20261207/evidence/r234-cancel/`); a `DELETE` of the run at 22:05:24Z
+exited 1 with HTTP 403 and "Could not delete the workflow run", with the header
+`X-Accepted-Github-Permissions: actions=write`, which does not show that the token lacked that
+permission, and seven listings 30 seconds apart, to 22:08:29Z, still held the run `queued`
+(`~/selfhost-fix-notifier-20261207/evidence/r234c1-delete/`). A close and reopen of #488 at
+22:09:31Z and 22:09:34Z then started CI run 47930981496 and policy run 47930981592 on the same head,
+both created at 22:09:37Z and both `success`
+(`~/selfhost-fix-notifier-20261207/evidence/r234-green/`). Ruling r234's continuation 2 gave the
+kit's merge checklist, outside the repository, a value `RUNS_STRANDED` of words
+`<run id>@<updatedAt>` (`~/selfhost-kit/merge-checklist.md:55`): its Runs block leaves such a run
+out of its busy line only while the run reads `queued`, no conclusion, attempt 1, that `updatedAt`,
+no job, and no check run on the head linking to it. #488 merged at 23:22:46Z as `1bdb50ed` with
+`RUNS_STRANDED=47900194870@2026-12-07T19:21:39Z`
+(`~/selfhost-fix-notifier-20261207/evidence/r231-values.env:17`,
+`~/selfhost-fix-notifier-20261207/evidence/r231-enqueue.txt:26`). The run's last read, by id on
+2026-12-08 at 11:00:53Z
+(`~/selfhost-findings8-20261208/evidence/b-run-47900194870/run-47900194870.json`, SHA-256
+`58aa9ca2b83ed21362ea487aef04415300bc5c94c11aa99f3bf0ca6815bdf9ce`), is `queued`, no conclusion,
+attempt 1, `updated_at` 2026-12-07T19:21:39Z, with an empty `pull_requests` list where the whole
+records read on 2026-12-07 named #488.
+
+## Raised by
+
+Ruling r232 point 9 files this record
+(`~/selfhost-rulings-20261113/r232-pr487-ready-policy-startup-failure/decision.md:53`), and its
+continuation 1 keeps it after the incident, with this guard, citing `MAINTAINING.md:109-113`
+(`decision-c1.md:57-61` there; those lines are the same at `b87a43ac`). The note is
+`~/selfhost-kit/evidence-unfiled/pr487-r232-ready-policy-run-startup-failure-47899868309.md`. Ruling
+r234 point 10 and its continuation 2 point 6 add #488's CI run to it as the one paragraph above, not
+as a second finding (`~/selfhost-rulings-20261113/r234-pr488-ci-stuck-queued/decision.md:64`,
+`decision-c2.md:49` there; the note is
+`~/selfhost-kit/evidence-unfiled/pr488-r234-ci-run-never-started-47900194870.md`).
+
+## What the change that takes this up should do
+
+Keep both contexts required on the pull request and on its queue entry, and keep a run with no job
+from counting as a pass, with no retry, skip or weaker check in its place. Make observable why a run
+ended `startup_failure` with no job, which event it was started for, and, on the pull request, that
+a check it needs never started.
