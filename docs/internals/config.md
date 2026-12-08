@@ -840,7 +840,8 @@ interpreted. With one, three things happen in an order that is the design:
    when the machine pass warned, since otherwise nothing can be dropped; it
    is otherwise `Alone`, into a list of its own. The comparison runs only when
    both passes warned; otherwise both lists are kept as they are, the machine
-   file's first. No text is made for comparing, and the keys are the tables'
+   file's first. No warning's or key's text is made for comparing, only each
+   file's name, written once as a comparison starts; the keys are the tables'
    own, moved: what a pass that may be compared keeps beside each warning is
    its file's place and those keys, dropped unread when the merge is quiet or
    refused. The keys are never shown. Nothing is parsed or
@@ -877,7 +878,8 @@ warned, so that a third pass of any kind fails one.
 `load_captured_with` notes each comparison through `note_comparison` and,
 as one starts, both passes' lists through `note_whole_keys`, whose test form
 counts each key name they hold, so the keys counted are the ones a comparison
-reads and the count is the comparison's, not a pass's. Both have the same two
+holds as it starts, whether or not a pair reaches them, and the count is the
+comparison's, not a pass's. Both have the same two
 forms in the same places, counted in `interpretations` too, so that the tests
 hold a file loaded alone, a load where either file was quiet, and a quiet or a
 refused merge to no comparison and no key read. Their production forms are

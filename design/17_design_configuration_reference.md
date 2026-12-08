@@ -192,9 +192,10 @@ is laid over it. The rules:
   section, joined by dots, run past 64 characters is named by the section and that length alone,
   as `routing.<redacted: N characters>`. A machine-level file that decides nothing says nothing. A
   warning about a machine-level key names the machine-level file. When the settings laid together
-  raise a warning the machine-level file raised alone, with the same words either side of the file
-  it names and the same keys, that warning is left out, so it is given once and against the
-  machine-level file; every other warning they raise is given, against the repository's file.
+  are read without a refusal and raise a warning the machine-level file raised alone, with the
+  same words either side of the file it names and the same keys, that warning is left out, so it
+  is given once and against the machine-level file; every other warning they raise is given,
+  against the repository's file.
 - **The machine level is the pools file's directory.** `connect --pools` and `capacity --pools`
   name another pools file, and the settings file, the usage reports and the run index (§13, §15)
   are then looked for beside it. A pools file kept in a repository's own root puts the
