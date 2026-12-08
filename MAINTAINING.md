@@ -122,7 +122,7 @@ source, documentation, workflows, release machinery and this file.
    repair is queued as the next fix pull request and the owner is told. Re-runs past it continue
    meanwhile. A repair keeps the failing assertion; it does not retry, skip or weaken it.
 4. **One frontier review pass on the green head.** Give the exact diff and head SHA to an
-   independent frontier-class reviewer at `max` effort — today `gpt-5.6-sol` through `codex exec`,
+   independent frontier-class reviewer at `max` effort — today `gpt-6.2-astra` through `codex exec`,
    run by the owner's review driver against the pull request's own base. Allow at least 90 minutes per
    pass and stream the output; a timeout, transport failure or missing verdict is not a pass.
    Record in the body: implementation model and effort, reviewed head SHA, reviewer model and

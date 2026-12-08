@@ -89,12 +89,13 @@ Read the `standards/` sections a change touches. In particular:
 
 `MAINTAINING.md` is authoritative. In outline: draft PR early; the ten gates and both required
 contexts (`upstroke-ci`, `upstroke-pr-policy`) green; one frontier review of the exact green head
-(`gpt-5.6-sol` at `max`, the verdict posted to the PR as one SHA-bound comment); triage: serious P1s
-relevant to the change are fixed and re-reviewed; a `MUST` deviation in touched code and any finding
-carrying a failing test, reproduction or mutation witness are fixed whatever their label; everything
-else is fixed or logged as a tech-debt ledger row; enqueue once green, and the merge queue lands the
-merge commit after both contexts pass on the entry it builds. The PR body must carry the six
-sections and the exact canonical ledger header; run `validate-pr-body.sh` against it locally.
+(`gpt-6.2-astra` at `max`, the verdict posted to the PR as one SHA-bound comment); triage: serious
+P1s relevant to the change are fixed and re-reviewed; a `MUST` deviation in touched code and any
+finding carrying a failing test, reproduction or mutation witness are fixed whatever their label;
+everything else is fixed or logged as a tech-debt ledger row; enqueue once green, and the merge
+queue lands the merge commit after both contexts pass on the entry it builds. The PR body must carry
+the six sections and the exact canonical ledger header; run `validate-pr-body.sh` against it
+locally.
 
 Merging is the owner's act, and since 2026-09-12 the delegation of it is standing rather than
 written per PR: the agent doing the work merges once the bar is met, and the body records that the
