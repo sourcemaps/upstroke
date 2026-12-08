@@ -94,7 +94,7 @@ it was:
 - **The row's place.** This row sits behind Opus 5, so the picks that follow
   table order are unchanged as well. `different_family_at(Frontier, OpenAI, _)`
   is the Anthropic partner of every OpenAI-family review primary, including
-  this repository's own `codex/gpt-5.6-sol` pin. That pick and the repair
+  this repository's own `codex/gpt-6.2-astra` pin. That pick and the repair
   ladder's `claude-code` frontier pick both still resolve to `claude-opus-5`.
 
 Moving this row ahead of Opus 5 would move those two picks and leave the
