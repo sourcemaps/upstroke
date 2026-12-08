@@ -3603,6 +3603,47 @@ credential_volumes = { claude-code = "creds-cc" }
         );
     }
 
+    #[test]
+    fn replaced_routing_records_no_comparison_text() {
+        let mut machine = String::from("[routing]\n\"$__toml_private_datetime\" = '2000-01-01'\n");
+        for i in 0..64 {
+            machine.push_str(&format!("{}{i:04} = 1\n", "q".repeat(61)));
+        }
+        let layers = Layers::new(
+            "review-replaced-routing",
+            Some(&machine),
+            Some("[routing]\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&layers, EngineLimits::Topology, &mut warnings);
+        assert_eq!(warnings.len(), 65);
+        assert!(
+            warnings
+                .iter()
+                .all(|w| w.contains(&layers.machine_file().display().to_string()))
+        );
+        assert_eq!(work, (0, 0));
+    }
+
+    #[test]
+    fn a_refused_merge_needs_no_whole_key_texts() {
+        let machine = "[engine]\nshell = 'not-a-shell'\n";
+        let repo = format!(
+            "[routing]\n{} = 1\n[capacity]\nscope = 'invalid'\n",
+            "r".repeat(65)
+        );
+        let layers = Layers::new("review-refused-merge", Some(machine), Some(&repo));
+        let mut warnings = Vec::new();
+        let work = interpretations::comparison_work(|| {
+            let error = layers
+                .load(&mut warnings)
+                .expect_err("the invalid scope refuses the merge");
+            assert!(error.to_string().contains("scope"));
+        });
+        assert!(warnings.is_empty());
+        assert_eq!(work, (0, 0));
+    }
+
     fn interpretations_of(layers: &Layers, warnings: &mut Vec<String>) -> usize {
         interpretations::counted(|| {
             layers.load(warnings).expect("both layers load");
@@ -4294,6 +4335,113 @@ credential_volumes = { claude-code = "creds-cc" }
             assert!(
                 given.iter().all(|w| w.contains(&machine_file)),
                 "`{opening}` is given against the machine file: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn distinct_gate_key_lists_keep_the_repository_warning() {
+        let middle = "b".repeat(57);
+        let gate = |first: &str, second: &str| {
+            format!("[[gates]]\nname = 'check'\ncmd = 'noop'\n'{first}' = 1\n'{second}' = 2\n")
+        };
+        let machine = gate("alpha", &format!("{middle}`, `zebra"));
+        let repo = gate(&format!("alpha`, `{middle}"), "zebra");
+        let layers = Layers::new("pr478-joined-keys", Some(&machine), Some(&repo));
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::TopologyResume,
+            &mut warnings,
+        )
+        .expect("recorded gates allow unknown keys");
+        let file = layers.repo_file().display().to_string();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("unknown key") && w.contains(&file)),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn distinct_gate_key_lists_keep_both_files_warnings() {
+        for middle in ["b".to_owned(), "b".repeat(57)] {
+            for cmd in ["cmd = 'noop'\n", ""] {
+                let gate = |first: &str, second: &str| {
+                    format!("[[gates]]\nname = 'check'\n{cmd}'{first}' = 1\n'{second}' = 2\n")
+                };
+                let machine = gate("alpha", &format!("{middle}`, `zebra"));
+                let repo = gate(&format!("alpha`, `{middle}"), "zebra");
+                let layers = Layers::new(
+                    &format!("s11-joined-keys-{}-{}", middle.len(), cmd.len()),
+                    Some(&machine),
+                    Some(&repo),
+                );
+                for limits in [
+                    EngineLimits::TopologyResume,
+                    EngineLimits::SequentialResumeWithRecordedGates,
+                ] {
+                    let mut warnings = Vec::new();
+                    load_with(
+                        None,
+                        &layers.repo,
+                        Some(&layers.machine_dir.join("pools.toml")),
+                        &|_| true,
+                        limits,
+                        &mut warnings,
+                    )
+                    .expect("recorded gates allow unknown keys");
+                    for file in [layers.machine_file(), layers.repo_file()] {
+                        let file = file.display().to_string();
+                        assert_eq!(
+                            warnings
+                                .iter()
+                                .filter(|w| w.contains("unknown key") && w.contains(&file))
+                                .count(),
+                            1,
+                            "each file's gate entry is warned about once: {warnings:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_keys_value_is_not_compared() {
+        let gate = |value: u8| format!("[[gates]]\nname = 'check'\ncmd = 'noop'\ntypo = {value}\n");
+        let layers = Layers::new("s11-gate-key-value", Some(&gate(1)), Some(&gate(2)));
+        let machine_file = layers.machine_file().display().to_string();
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow unknown keys");
+            let given: Vec<&String> = warnings
+                .iter()
+                .filter(|w| w.contains("unknown key"))
+                .collect();
+            assert_eq!(
+                given.len(),
+                1,
+                "the entry's unknown key is warned about once: {warnings:?}"
+            );
+            assert!(
+                given.iter().all(|w| w.contains(&machine_file)),
+                "and against the machine file: {warnings:?}"
             );
         }
     }
