@@ -724,7 +724,8 @@ fn restates(machine: &Shown, machine_file: &str, merged: &Shown, repo_file: &str
     };
     let after = at.saturating_add(machine_file.len());
     let merged_after = merged_at.saturating_add(repo_file.len());
-    machine.text.get(..at) == merged.text.get(..merged_at)
+    machine.keys.names().next() == merged.keys.names().next()
+        && machine.text.get(..at) == merged.text.get(..merged_at)
         && machine.text.get(after..) == merged.text.get(merged_after..)
         && machine.keys.names().eq(merged.keys.names())
         && machine.text.get(at..after) == Some(machine_file)

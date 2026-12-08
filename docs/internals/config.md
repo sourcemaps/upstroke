@@ -820,9 +820,12 @@ interpreted. With one, three things happen in an order that is the design:
    file are the warning's kind, and no kind is kept apart from them. Keys are
    compared by name, never by value, so two warnings with the same words and
    the same key names are one warning, whichever entries raised them.
-   `restates` reads the words and the keys before either file's path, since
-   most pairs differ in their words and a path can be long, and it is marked
-   `#[inline]`, since the comparison calls it once for each pair.
+   `restates` reads each warning's first key name before anything else, then
+   the words and the keys, and either file's path last: the words of two
+   warnings about different keys of one length past 64 characters are alike
+   throughout, most pairs differ in a first key or in their words, and a path
+   can be long. It is marked `#[inline]`, since the comparison calls it once
+   for each pair.
    Three things a text comparison got wrong are kept
    apart this way: a machine key or value that holds the machine file's path,
    rewritten with the path, so the merged warning no longer matched and was
