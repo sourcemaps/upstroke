@@ -1358,11 +1358,13 @@ mod tests {
         assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
         let broken = [
             format!("\r{line}"),
+            format!("{line}\r"),
             format!("{line}\n"),
             format!("{line}\r\n"),
             gapped_line(&request, "\n"),
         ];
         for line in broken {
+            assert_eq!(line.replace(['\r', '\n'], ""), member_line(&request));
             let refused = refusals_of(line.as_bytes());
             assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line:?}");
         }
