@@ -243,23 +243,20 @@ this bound to the serialiser's own arithmetic.
 wrong-typed field, or `timeout_secs = 0` all name what was expected.
 
 An entry's unknown keys are named through `bounded_name` in every message
-shown, collected once as `unknown`, the list of shown names. Where that
-message is a warning (a resume that only compares the gates), the caller gave
-a record, `whole`, the fifth parameter, and a shown name differs from its key
-(a key past 64 characters), the same text with the entry's keys named whole
-goes to it with the warning's position, so that the parent's
-`load_captured_with` can compare a machine file's warnings with the merged
-file's without interpreting either again. A warning whose keys are all shown
-whole, or that names none, is its own whole text and gets no record. A file
-loaded alone is given no record, and the whole text is then never made:
-`refuse_or_announce_named` makes both texts from one closure given a list of
-names, the shown list for the message and the entry's keys for the whole
-text, collected inside the parent's `record_whole`, which calls it only when
-there is a record; `announcement` words both alike. A record, made before it
-is known whether the merge will warn or a pass will refuse, is left unused by
-a quiet merge or a refusal; each is for a key past 64 characters. The tests
-call it through a four-parameter helper of the same name that passes no
-record.
+shown, collected once as `unknown`, the list of shown names. Every warning
+goes to the caller's `Warnings`, the fourth parameter, with the words before
+its file's path given again and the keys it names. Where the message names
+the entry's unknown keys, `refuse_or_announce` is given `Keys::Gate` with the
+entry's own `unknown` table, moved whole, always and at any length, and the
+keys go with the warning where the message is one (a resume that only
+compares the gates), so that the parent's `load_captured_with` compares a
+machine file's entry with the merged file's by their key lists, never by the
+joined text, in which a key holding `` `, ` `` reads like two, and without
+interpreting either again. Every other warning names `Keys::None`. A file
+loaded alone is given `Warnings::Alone`, which keeps the text and drops the
+rest. The keys are the table's own, moved, so no text is made for
+comparing. The tests call it, and `parse_engine`, through helpers of the
+same names that take a plain list.
 
 **Every key is an error when wrong, and an unknown key is an error on a
 fresh run.** An entry has three keys and the only optional one,
@@ -330,7 +327,7 @@ warning says any reported difference is against those, not the file
 
 The one exhaustive decision: which of the three readings this is.
 
-## `warnings.push(format!(`
+## `warnings.warn(`
 
 Compared only, and nothing in the section can be compared. `None`
 is the only shape `Config::gates` has for "no list", and downstream
@@ -378,6 +375,18 @@ the engine cannot act on.
 
 The gates this run executes come from its record; this section is
 read only to say what moved. Nothing refuses.
+
+## `pub(super) struct Measured(pub(super) usize);`
+
+A `fmt::Write` that keeps only the number of bytes written to it. The
+parent's `Warnings::warn` writes into it the words before a warning's file,
+to learn where in the warning's text the file's path starts; `write_str`
+adds each piece's length and fails if the sum would overflow, which leaves
+the warning no place. It sits here, not beside `Warnings` in the parent,
+because this file forbids the three governed lints, so the compiler holds
+that it reaches nothing; the parent allows `clippy::disallowed_methods`,
+and the effects census would need a row for each function of a trait
+implemented there.
 
 ## `fn refuse_or_announce(`
 

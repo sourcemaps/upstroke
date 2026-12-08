@@ -802,32 +802,51 @@ interpreted. With one, three things happen in an order that is the design:
 3. **Warnings are attributed, not duplicated.** The machine pass's warnings
    name the machine file. The merged pass raises the same ones again under
    the repository's path for every key that survived the merge; those are
-   dropped, by comparing each against the machine pass's warnings with the
-   path swapped, so a typo in the machine file is reported once and against
-   the file that holds it.
-   The comparison is of each warning's text with every key named whole,
-   warning for warning: once bounded, two different keys past 64 characters of
-   one length are named alike, and compared as shown the repository's warning
-   about its own key would be dropped as the machine file's, in `[routing]`
-   and, on a resume that compares the recorded gates, in a `[[gates]]` entry,
-   whose array the merge replaces whole.
-   Each shown pass records that text where it makes the warning: `interpret`'s
-   fifth parameter, `whole`, is an optional record of the warning's position
-   and its text with the key named whole where the shown text has
-   `bounded_name`, and `whole_texts` lays those over the shown warnings, so a
-   warning with no record is compared as shown. A record is made only where a
-   shown name differs from its key, that is for a key past 64 characters: a
-   shorter key is shown whole, and a warning that names no key is its own
-   whole text. The text is made only when there is a record to hold it
-   (`record_whole`): a file loaded alone is given none, the machine file
-   always one, and the merge one only when the machine file warned, since
-   otherwise nothing can be dropped. The comparison runs only when both shown
-   passes warned; otherwise both lists are kept as shown. Neither pass knows,
-   when it records, whether the merge will warn or a pass will refuse, so a
-   quiet merge or a refusal leaves unused the records already made, each for a
-   key past 64 characters. The recorded texts are never shown. Nothing is
-   parsed or interpreted again to compare: a layered load interprets the
-   machine file once and the merge once, whether or not either warned.
+   dropped, so a typo in the machine file is reported once and against the
+   file that holds it.
+   The comparison is by fields, never by a text with one file's path put in
+   place of the other's. Where `interpret` warns it gives the warning's text,
+   the words before the file's path again as `format_args!`, and the keys the
+   warning names: `Keys::Kind`, a routing kind's key, or `Keys::Gate`, a
+   `[[gates]]` entry's unknown keys, the entry's own table moved whole, both
+   at any length; any other warning names `Keys::None`. A `Warnings::Layered`
+   sink keeps each warning as a `Shown`: its text, where its file's path
+   starts, counted from those words by `Measured`, a `fmt::Write` that adds
+   lengths (a count that overflows leaves no place), and its keys.
+   A merged warning is dropped only when some machine warning has the same
+   text before its file, the same text after it, the same key names in order,
+   and each text holds its own pass's file, as `display()` writes it, at that
+   place (`restates`); anything else is kept. The words either side of the
+   file are the warning's kind, and no kind is kept apart from them. Keys are
+   compared by name, never by value, so two warnings with the same words and
+   the same key names are one warning, whichever entries raised them.
+   `restates` reads each warning's first key name before anything else, then
+   the words and the keys, and either file's path last: the words of two
+   warnings about different keys of one length past 64 characters are alike
+   throughout, most pairs differ in a first key or in their words, and a path
+   can be long. It is marked `#[inline]`, since the comparison calls it once
+   for each pair.
+   Three things a text comparison got wrong are kept
+   apart this way: a machine key or value that holds the machine file's path,
+   rewritten with the path, so the merged warning no longer matched and was
+   given twice; a repository value that holds its own file's path, which a
+   rewritten machine text matched, so the repository's warning was dropped;
+   and two `[[gates]]` entries, whose array the merge replaces whole, with
+   different keys that are named alike once bounded past 64 characters or
+   that join to one text because a key holds `` `, ` ``, whose repository
+   warning was dropped as the machine file's.
+   A file loaded alone is given `Warnings::Alone`, which keeps the text and
+   nothing else. The machine pass is always `Layered`, and the merge only
+   when the machine pass warned, since otherwise nothing can be dropped; it
+   is otherwise `Alone`, into a list of its own. The comparison runs only when
+   both passes warned; otherwise both lists are kept as they are, the machine
+   file's first. No warning's or key's text is made for comparing, only each
+   file's name, written once as a comparison starts; the keys are the tables'
+   own, moved: what a pass that may be compared keeps beside each warning is
+   its file's place and those keys, dropped unread when the merge is quiet or
+   refused. The keys are never shown. Nothing is parsed or
+   interpreted again to compare: a layered load interprets the machine file
+   once and the merge once, whether or not either warned.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.
@@ -856,13 +875,15 @@ which must be a module; the shape is `workspace_manager`'s
 `note_removal_attempt`. The tests' count is how a layered load is held to two
 interpretations, the machine file's and the merge's, whether or not either
 warned, so that a third pass of any kind fails one.
-`record_whole` notes each record it makes through `note_whole_text`, and
-`load_captured_with` notes each comparison through `note_comparison`; both
-have the same two forms in the same places, counted in `interpretations` too,
-so that the tests hold a file loaded alone, a merge after a quiet machine
-file, and a key shown whole or a warning that names no key, on a quiet or a
-refused merge, to no whole-key text, and a load where either file was quiet
-to no comparison.
+`load_captured_with` notes each comparison through `note_comparison` and,
+as one starts, both passes' lists through `note_whole_keys`, whose test form
+counts each key name they hold, so the keys counted are the ones a comparison
+holds as it starts, whether or not a pair reaches them, and the count is the
+comparison's, not a pass's. Both have the same two
+forms in the same places, counted in `interpretations` too, so that the tests
+hold a file loaded alone, a load where either file was quiet, and a quiet or a
+refused merge to no comparison and no key read. Their production forms are
+empty: a release load walks no list to count it.
 
 A `try_into` refusal of `[routing.effort]` or of a routing entry is serde's
 message passed through `read::toml_error_message` with no text, so it is the

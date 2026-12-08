@@ -11,9 +11,9 @@
 use super::{
     AskBefore, Budgets, DEFAULT_GATE_TIMEOUT, DEFAULT_MAX_MERGE_REPAIRS, DEFAULT_MAX_PARALLEL,
     DEFAULT_WAIT_ON_BLOCK, Duration, Effort, EngineLimits, EngineSettings, GateConfig,
-    InteractionMode, InteractionSettings, OnTaskFailure, Path, RUNNER_KEYS, RawEngine, RawGate,
-    RawInteraction, RawRunner, RunnerKind, RunnerMount, RunnerSelection, ShellKind, UpstrokeError,
-    bounded_name, check_budget, toml_error_message,
+    InteractionMode, InteractionSettings, Keys, OnTaskFailure, Path, RUNNER_KEYS, RawEngine,
+    RawGate, RawInteraction, RawRunner, RunnerKind, RunnerMount, RunnerSelection, ShellKind,
+    UpstrokeError, Warnings, bounded_name, check_budget, toml_error_message,
 };
 
 fn config_error(repo_path: &Path, message: String) -> UpstrokeError {
@@ -302,8 +302,7 @@ pub(super) fn parse_gates(
     raw: Option<toml::Value>,
     repo_path: &Path,
     limits: EngineLimits,
-    warnings: &mut Vec<String>,
-    mut whole: Option<&mut Vec<(usize, String)>>,
+    warnings: &mut Warnings<'_>,
 ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
     let reading = match limits {
         EngineLimits::Fresh | EngineLimits::Topology | EngineLimits::SequentialResume => {
@@ -320,15 +319,19 @@ pub(super) fn parse_gates(
              one per gate), found a {}",
             value.type_str()
         );
-        refuse_or_announce(reading, problem, repo_path, warnings)?;
+        refuse_or_announce(reading, problem, repo_path, warnings, Keys::None)?;
 
-        warnings.push(format!(
-            "today's `gates` in {} cannot be compared with the gates this run recorded, because it \
-             is not a list of entries; if a difference is reported below, it is between the \
-             record and the gates derived from the repository's shape, not between the record \
-             and this file",
-            repo_path.display()
-        ));
+        warnings.warn(
+            format!(
+                "today's `gates` in {} cannot be compared with the gates this run recorded, because it \
+                 is not a list of entries; if a difference is reported below, it is between the \
+                 record and the gates derived from the repository's shape, not between the record \
+                 and this file",
+                repo_path.display()
+            ),
+            format_args!("today's `gates` in "),
+            Keys::None,
+        );
         return Ok(None);
     };
     let mut list: Vec<GateConfig> = Vec::with_capacity(entries.len());
@@ -342,7 +345,7 @@ pub(super) fn parse_gates(
                     "[[gates]] entry {n}: {e} (each entry takes `name`, `cmd`, and an optional \
                      `timeout_secs` integer)"
                 );
-                refuse_or_announce(reading, problem, repo_path, warnings)?;
+                refuse_or_announce(reading, problem, repo_path, warnings, Keys::None)?;
 
                 continue;
             }
@@ -372,14 +375,12 @@ pub(super) fn parse_gates(
                     );
                     problem
                 };
-                refuse_or_announce_named(
+                refuse_or_announce(
                     reading,
-                    problem,
-                    &unknown,
-                    &g.unknown,
+                    problem(&unknown),
                     repo_path,
                     warnings,
-                    whole.as_deref_mut(),
+                    Keys::Gate(g.unknown),
                 )?;
 
                 continue;
@@ -402,23 +403,20 @@ pub(super) fn parse_gates(
                 ),
                 repo_path,
                 warnings,
+                Keys::None,
             )?;
         }
         if !unknown.is_empty() {
-            refuse_or_announce_named(
+            refuse_or_announce(
                 reading,
-                |names| {
-                    format!(
-                        "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
-                         `name`, `cmd`, and an optional `timeout_secs` integer)",
-                        names.join("`, `")
-                    )
-                },
-                &unknown,
-                &g.unknown,
+                format!(
+                    "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
+                     `name`, `cmd`, and an optional `timeout_secs` integer)",
+                    unknown.join("`, `")
+                ),
                 repo_path,
                 warnings,
-                whole.as_deref_mut(),
+                Keys::Gate(g.unknown),
             )?;
         }
         if let Some((earlier, first)) = list
@@ -439,6 +437,7 @@ pub(super) fn parse_gates(
                 ),
                 repo_path,
                 warnings,
+                Keys::None,
             )?;
         }
         if g.timeout_secs == Some(0) {
@@ -451,6 +450,7 @@ pub(super) fn parse_gates(
                 ),
                 repo_path,
                 warnings,
+                Keys::None,
             )?;
         }
         if let Some(secs) = g.timeout_secs.filter(|secs| *secs > MAX_GATE_TIMEOUT_SECS) {
@@ -465,6 +465,7 @@ pub(super) fn parse_gates(
                 ),
                 repo_path,
                 warnings,
+                Keys::None,
             )?;
         }
         list.push(GateConfig {
@@ -486,38 +487,33 @@ enum GatesReading {
     ComparedOnly,
 }
 
+pub(super) struct Measured(pub(super) usize);
+
+impl std::fmt::Write for Measured {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
+        Ok(())
+    }
+}
+
 fn refuse_or_announce(
     reading: GatesReading,
     problem: String,
     repo_path: &Path,
-    warnings: &mut Vec<String>,
+    warnings: &mut Warnings<'_>,
+    keys: Keys,
 ) -> Result<(), UpstrokeError> {
     match reading {
         GatesReading::Governs => Err(config_error(repo_path, problem)),
         GatesReading::ComparedOnly => {
-            warnings.push(announcement(&problem, repo_path));
+            warnings.warn(
+                announcement(&problem, repo_path),
+                format_args!("{problem}; in "),
+                keys,
+            );
             Ok(())
         }
     }
-}
-
-fn refuse_or_announce_named(
-    reading: GatesReading,
-    problem: impl Fn(&[String]) -> String,
-    shown: &[String],
-    keys: &std::collections::BTreeMap<String, toml::Value>,
-    repo_path: &Path,
-    warnings: &mut Vec<String>,
-    whole: Option<&mut Vec<(usize, String)>>,
-) -> Result<(), UpstrokeError> {
-    let renamed = shown.iter().zip(keys.keys()).any(|(name, key)| name != key);
-    if matches!(reading, GatesReading::ComparedOnly) && renamed {
-        super::record_whole(whole, warnings.len(), || {
-            let keys: Vec<String> = keys.keys().cloned().collect();
-            announcement(&problem(&keys), repo_path)
-        });
-    }
-    refuse_or_announce(reading, problem(shown), repo_path, warnings)
 }
 
 fn announcement(problem: &str, repo_path: &Path) -> String {
@@ -536,7 +532,7 @@ pub(super) fn parse_engine(
     raw: Option<toml::Value>,
     repo_path: &Path,
     limits: EngineLimits,
-    warnings: &mut Vec<String>,
+    warnings: &mut Warnings<'_>,
 ) -> Result<EngineSettings, UpstrokeError> {
     let Some(value) = raw else {
         return Ok(EngineSettings {
@@ -580,11 +576,15 @@ pub(super) fn parse_engine(
     let shell = match engine.shell {
         None => ShellKind::native(),
         Some(requested) => ShellKind::parse(&requested).unwrap_or_else(|| {
-            warnings.push(format!(
-                "unknown [engine] shell `{requested}` in {} (using the platform default; known: \
-                 cmd, sh, bash, powershell, pwsh)",
-                repo_path.display()
-            ));
+            warnings.warn(
+                format!(
+                    "unknown [engine] shell `{requested}` in {} (using the platform default; known: \
+                     cmd, sh, bash, powershell, pwsh)",
+                    repo_path.display()
+                ),
+                format_args!("unknown [engine] shell `{requested}` in "),
+                Keys::None,
+            );
             ShellKind::native()
         }),
     };
@@ -636,14 +636,18 @@ pub(super) fn parse_engine(
             EngineLimits::SequentialResumeWithRecordedGates | EngineLimits::SequentialResume,
             true,
         ) => {
-            warnings.push(format!(
-                "[engine] `max_parallel = {configured_parallel}` in {} is parsed but not acted on \
-                 by this resume: this run was recorded by an engine that runs one attempt at a \
-                 time, and a run keeps the execution shape it started with, so it continues at \
-                 `max_parallel = {DEFAULT_MAX_PARALLEL}`. A new run created with this value runs \
-                 its tasks in parallel.",
-                repo_path.display()
-            ));
+            warnings.warn(
+                format!(
+                    "[engine] `max_parallel = {configured_parallel}` in {} is parsed but not acted on \
+                     by this resume: this run was recorded by an engine that runs one attempt at a \
+                     time, and a run keeps the execution shape it started with, so it continues at \
+                     `max_parallel = {DEFAULT_MAX_PARALLEL}`. A new run created with this value runs \
+                     its tasks in parallel.",
+                    repo_path.display()
+                ),
+                format_args!("[engine] `max_parallel = {configured_parallel}` in "),
+                Keys::None,
+            );
             DEFAULT_MAX_PARALLEL
         }
     };
@@ -673,11 +677,15 @@ pub(super) fn parse_engine(
         ("max_per_pool", max_per_pool, configured_parallel),
     ] {
         if configured != default && !acts_on_topology_limits {
-            warnings.push(format!(
-                "[engine] `{key} = {configured}` in {} is parsed but not acted on by this engine, \
-                 which runs one attempt and merges one candidate at a time (default {default})",
-                repo_path.display()
-            ));
+            warnings.warn(
+                format!(
+                    "[engine] `{key} = {configured}` in {} is parsed but not acted on by this engine, \
+                     which runs one attempt and merges one candidate at a time (default {default})",
+                    repo_path.display()
+                ),
+                format_args!("[engine] `{key} = {configured}` in "),
+                Keys::None,
+            );
         }
     }
     Ok(EngineSettings {
@@ -773,7 +781,16 @@ mod tests {
         limits: EngineLimits,
         warnings: &mut Vec<String>,
     ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
-        super::parse_gates(raw, repo_path, limits, warnings, None)
+        super::parse_gates(raw, repo_path, limits, &mut Warnings::Alone(warnings))
+    }
+
+    fn parse_engine(
+        raw: Option<toml::Value>,
+        repo_path: &Path,
+        limits: EngineLimits,
+        warnings: &mut Vec<String>,
+    ) -> Result<EngineSettings, UpstrokeError> {
+        super::parse_engine(raw, repo_path, limits, &mut Warnings::Alone(warnings))
     }
 
     fn section(body: &str) -> toml::Value {
