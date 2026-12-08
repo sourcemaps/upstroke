@@ -11,6 +11,7 @@ use crate::planner::{CLOSE, OPEN, Problem, Rule};
 
 const LISTED_PROBLEMS: usize = 20;
 const PROBLEM_BYTES: usize = 200;
+const QUOTED_BYTES: usize = 32;
 
 const READ_ONLY: &str = concat!(
     "You are drafting a plan for the upstroke engine. You have READ-ONLY access to the ",
@@ -113,7 +114,7 @@ pub fn prompt(brief: &str) -> String {
 pub fn reask(problems: &[Problem]) -> String {
     let mut out = format!("{REASK_OPENS}\n");
     for problem in problems.iter().take(LISTED_PROBLEMS) {
-        out.push_str(&format!("- {}\n", cut(&problem.text)));
+        out.push_str(&format!("- {}\n", cut(&cut_quoted(&problem.text))));
     }
     if problems.len() > LISTED_PROBLEMS {
         let more = problems.len() - LISTED_PROBLEMS;
@@ -133,8 +134,30 @@ fn lines(texts: &[&str]) -> String {
     out
 }
 
+fn cut_quoted(text: &str) -> String {
+    if text.len() <= PROBLEM_BYTES {
+        return text.to_owned();
+    }
+    let runs: Vec<&str> = text
+        .split('`')
+        .enumerate()
+        .map(|(index, run)| {
+            if index % 2 == 1 {
+                prefix(run, QUOTED_BYTES)
+            } else {
+                run
+            }
+        })
+        .collect();
+    runs.join("`")
+}
+
 fn cut(text: &str) -> &str {
-    (0..=text.len().min(PROBLEM_BYTES))
+    prefix(text, PROBLEM_BYTES)
+}
+
+fn prefix(text: &str, most: usize) -> &str {
+    (0..=text.len().min(most))
         .rev()
         .find_map(|end| text.get(..end))
         .unwrap_or_default()
@@ -292,6 +315,53 @@ mod tests {
         let exact = "b".repeat(200);
         let kept = reask(&[problem(exact.clone())]);
         assert_eq!(kept.lines().nth(1), Some(format!("- {exact}").as_str()));
+    }
+
+    #[test]
+    fn a_long_quoted_id_is_cut_so_each_graph_problem_keeps_its_reason() {
+        let [a, b, c, d] = ["a", "b", "c", "d"].map(|letter| letter.repeat(200));
+        let task = |id: &str, attributes: &str| {
+            let annotation = format!("<!-- upstroke: id={id} kind=test {attributes} -->");
+            format!("## Task {id}\n{annotation}\nDo it.\n\nAcceptance:\n- done\n\n")
+        };
+        let reask_of = |attributes: &str| {
+            let maker = task(&c, &format!("depends= out={b}"));
+            let plan = format!("Assumptions: none\n\n{maker}{}", task(&a, attributes));
+            let found = crate::planner::reply::judge(&format!("{OPEN}\n{plan}{CLOSE}\n"))
+                .expect_err("the plan has a graph problem");
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found.first().map(|problem| problem.rule), Some(Rule::Graph));
+            reask(&found)
+        };
+        let unknown = reask_of(&format!("depends={d}"));
+        let unwired = reask_of(&format!("depends= needs={b}"));
+        assert_ne!(unknown, unwired);
+        let [a, b, c, d] = [a, b, c, d].map(|id| id.get(..32).unwrap_or_default().to_owned());
+        let unknown_line = format!("- task `{a}` depends on unknown id `{d}`");
+        let reason = "but does not depend on it (directly or transitively)";
+        let unwired_line = format!("- task `{a}` needs artifact `{b}` produced by `{c}` {reason}");
+        assert_eq!(
+            unknown.lines().collect::<Vec<_>>(),
+            [OPENS, unknown_line.as_str(), CLOSES]
+        );
+        assert_eq!(
+            unwired.lines().collect::<Vec<_>>(),
+            [OPENS, unwired_line.as_str(), CLOSES]
+        );
+    }
+
+    #[test]
+    fn a_text_over_200_bytes_has_each_quoted_run_cut_to_32_and_then_the_whole_to_200() {
+        let fits = format!("`{}`{}", "q".repeat(40), "r".repeat(158));
+        let over = format!("`{}` ", "q".repeat(40)).repeat(10);
+        let runs_cut = format!("`{}` ", "q".repeat(32)).repeat(10);
+        let shown = reask(&[problem(fits.clone()), problem(over)]);
+        let kept = format!("- {fits}");
+        let cut_twice = format!("- {}", runs_cut.get(..200).unwrap_or_default());
+        assert_eq!(
+            shown.lines().collect::<Vec<_>>(),
+            [OPENS, kept.as_str(), cut_twice.as_str(), CLOSES]
+        );
     }
 
     #[test]

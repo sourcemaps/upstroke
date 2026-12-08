@@ -107,16 +107,36 @@ marker lines. Every line ends with a line feed. Only a problem's text is sent,
 not its rule: the agent has the numbered rules from the prompt, and the text
 says what was wrong.
 
-`cut` cuts each text to at most 200 bytes (`PROBLEM_BYTES`): the longest prefix
-of at most 200 bytes that the checked `get` gives, counting down from 200, or
-from the text's length when it is shorter, with no slice. It asks
-`text.get(..end)` for each `end` in turn and keeps the first prefix it gets:
-`get` gives none for an end inside a character, where a slice would panic, so a
-cut never splits a character, and it gives the empty text for 0, so a prefix is
-always found. `a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199
-ASCII bytes followed by `é` to the 199 bytes, and keeps a text of exactly 200
-bytes whole. `the_reask_names_each_problem_and_at_most_twenty` holds 3 problems
-to three lines and 25 to twenty lines and `- and 5 more`.
+Each text is cut twice. `cut_quoted` leaves a text of at most 200 bytes
+(`PROBLEM_BYTES`) whole; in a longer one it cuts each quoted run, the text
+inside each pair of backticks (the first with the second, the third with the
+fourth, and so on), to at most 32 bytes (`QUOTED_BYTES`), keeping both
+backticks. `cut` then cuts the result to at most 200 bytes. Both take their
+prefix through `prefix`: the longest prefix within the bound that the checked
+`get` gives, counting down from the bound, or from the text's length when it is
+shorter, with no slice. It asks `text.get(..end)` for each `end` in turn and
+keeps the first prefix it gets: `get` gives none for an end inside a character,
+where a slice would panic, so a cut never splits a character, and it gives the
+empty text for 0, so a prefix is always found.
+
+The quoted runs are cut first so that a long quoted name cannot push the words
+after it off the line. The graph check quotes task ids and artifacts, and a task
+id may be 200 bytes long. Its longest text, a task that needs an artifact it
+does not depend on, has 93 bytes of its own words around three quoted runs, so
+with each run cut to 32 bytes it takes at most 189 bytes and its reason
+survives `cut` whole. A long text with no backtick, such as a dependency cycle,
+is cut at its end only, as before.
+`a_long_quoted_id_is_cut_so_each_graph_problem_keeps_its_reason` judges a plan
+whose task has a 200-byte id twice, once with an unknown dependency and once
+needing an artifact it does not depend on: the two re-asks differ, and each
+line keeps its reason whole, with each id cut to its first 32 bytes.
+`a_text_over_200_bytes_has_each_quoted_run_cut_to_32_and_then_the_whole_to_200`
+keeps a text of exactly 200 bytes whole, its 40-byte quoted run with it, and
+cuts a 430-byte text's ten runs to 32 bytes each and then the whole to 200.
+`a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199 ASCII bytes
+followed by `é` to the 199 bytes, and keeps a text of exactly 200 bytes whole.
+`the_reask_names_each_problem_and_at_most_twenty` holds 3 problems to three
+lines and 25 to twenty lines and `- and 5 more`.
 
 The caps bound what the re-ask sends back into the agent's conversation, however
 the reply went wrong: step 7 of the judge alone can find three problems in each
@@ -125,8 +145,8 @@ as long as what it quotes. With both caps the problem lines take at most 4,060
 bytes (20 lines of `- `, 200 bytes and a line feed), and the count tells the
 agent how many problems it was not shown. The cut counts bytes, as the judge's
 limits do, so the bound holds whatever characters a text holds. Cutting only
-drops characters from the end, so a cut text is still one line with no refused
-character in it.
+drops characters, from a quoted run or from the end, so a cut text is still one
+line with no refused character in it.
 
 ## `fn lines(texts: &[&str]) -> String {`
 
