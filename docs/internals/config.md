@@ -820,6 +820,9 @@ interpreted. With one, three things happen in an order that is the design:
    file are the warning's kind, and no kind is kept apart from them. Keys are
    compared by name, never by value, so two warnings with the same words and
    the same key names are one warning, whichever entries raised them.
+   `restates` reads the words and the keys before either file's path, since
+   most pairs differ in their words and a path can be long, and it is marked
+   `#[inline]`, since the comparison calls it once for each pair.
    Three things a text comparison got wrong are kept
    apart this way: a machine key or value that holds the machine file's path,
    rewritten with the path, so the merged warning no longer matched and was
@@ -869,12 +872,13 @@ which must be a module; the shape is `workspace_manager`'s
 interpretations, the machine file's and the merge's, whether or not either
 warned, so that a third pass of any kind fails one.
 `load_captured_with` notes each comparison through `note_comparison` and,
-as one starts, each key name either pass's list holds through
-`note_whole_key`, so the keys counted are the ones a comparison reads and the
-count is the comparison's, not a pass's. Both have the same two forms in the
-same places, counted in `interpretations` too, so that the tests hold a file
-loaded alone, a load where either file was quiet, and a quiet or a refused
-merge to no comparison and no key read.
+as one starts, both passes' lists through `note_whole_keys`, whose test form
+counts each key name they hold, so the keys counted are the ones a comparison
+reads and the count is the comparison's, not a pass's. Both have the same two
+forms in the same places, counted in `interpretations` too, so that the tests
+hold a file loaded alone, a load where either file was quiet, and a quiet or a
+refused merge to no comparison and no key read. Their production forms are
+empty: a release load walks no list to count it.
 
 A `try_into` refusal of `[routing.effort]` or of a routing entry is serde's
 message passed through `read::toml_error_message` with no text, so it is the

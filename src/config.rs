@@ -651,11 +651,7 @@ pub fn load_captured_with(
             }
             if !machine_warnings.is_empty() && !merged_warnings.is_empty() {
                 note_comparison();
-                machine_warnings
-                    .iter()
-                    .chain(&merged_warnings)
-                    .flat_map(|warning| warning.keys.names())
-                    .for_each(|_| note_whole_key());
+                note_whole_keys(&machine_warnings, &merged_warnings);
                 let machine_file = machine.path.display().to_string();
                 let repo_file = repo_path.display().to_string();
                 merged_warnings.retain(|merged| {
@@ -721,17 +717,18 @@ impl Keys {
     }
 }
 
+#[inline]
 fn restates(machine: &Shown, machine_file: &str, merged: &Shown, repo_file: &str) -> bool {
     let (Some(at), Some(merged_at)) = (machine.file_at, merged.file_at) else {
         return false;
     };
     let after = at.saturating_add(machine_file.len());
     let merged_after = merged_at.saturating_add(repo_file.len());
-    machine.text.get(at..after) == Some(machine_file)
-        && merged.text.get(merged_at..merged_after) == Some(repo_file)
-        && machine.text.get(..at) == merged.text.get(..merged_at)
+    machine.text.get(..at) == merged.text.get(..merged_at)
         && machine.text.get(after..) == merged.text.get(merged_after..)
         && machine.keys.names().eq(merged.keys.names())
+        && machine.text.get(at..after) == Some(machine_file)
+        && merged.text.get(merged_at..merged_after) == Some(repo_file)
 }
 
 #[cfg(not(test))]
@@ -740,7 +737,7 @@ fn note_interpretation() {}
 
 #[cfg(not(test))]
 #[inline]
-fn note_whole_key() {}
+fn note_whole_keys(_machine: &[Shown], _merged: &[Shown]) {}
 
 #[cfg(not(test))]
 #[inline]
@@ -1321,8 +1318,12 @@ fn note_interpretation() {
 
 #[cfg(test)]
 #[inline]
-fn note_whole_key() {
-    interpretations::note_whole_key();
+fn note_whole_keys(machine: &[Shown], merged: &[Shown]) {
+    machine
+        .iter()
+        .chain(merged)
+        .flat_map(|warning| warning.keys.names())
+        .for_each(|_| interpretations::note_whole_key());
 }
 
 #[cfg(test)]
