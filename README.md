@@ -54,10 +54,12 @@ On Windows, Codex can review but not implement.
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
 | `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
 | `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
+| `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code and Codex subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |
 | `upstroke run plan.md --budget 15` | Runs for real on a `upstroke/run-<id>` branch; needs a clean working tree. |
 | `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
 | `upstroke answer <question-id>` | Answers a question that parked a task. |
 | `upstroke resume <run-id> [--budget 30]` | Continues a stopped run from its event log. |
+| `upstroke resume <run-id> --amend edit.md` | Applies an edit of task text to a stopped run before anything is dispatched. |
 | `upstroke export-decisions <run-id> [--format csv]` | Exports a finished run's routing decisions. |
 
 `run` and `resume` exit `0` when the run is complete, `2` when it is parked on unanswered
@@ -107,7 +109,9 @@ cmd = "cargo test"
 - **A run makes no network request of its own.** One command does, and only when asked:
   `upstroke capacity --refresh` reads the documented billing endpoint of each pool you opted in,
   through `curl`, with a key from an environment variable you name
-  ([design/13](design/13_design_capacity_engine.md)).
+  ([design/13](design/13_design_capacity_engine.md)). `upstroke capacity --windows` makes none of
+  its own: it starts Claude Code's or Codex's own CLI for the subscription pools it asks, and any
+  request to a provider is that CLI's.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**

@@ -69,10 +69,15 @@ enum Command {
         #[arg(long)]
         pools: Option<PathBuf>,
         #[arg(
-            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do"
+            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code or Codex it starts, as an agent's requests in a run are the agent's"
         )]
         #[arg(long)]
         refresh: bool,
+        #[arg(
+            help = "Ask each Claude Code and Codex subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's carries none, and its as_of is null"
+        )]
+        #[arg(long, conflicts_with_all = ["refresh", "scope"])]
+        windows: bool,
         #[arg(
             help = "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone"
         )]
@@ -127,6 +132,16 @@ enum Command {
         )]
         #[arg(long)]
         budget: Option<f64>,
+        #[arg(
+            help = "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched"
+        )]
+        #[arg(long, value_name = "FILE")]
+        amend: Option<PathBuf>,
+        #[arg(
+            help = "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands"
+        )]
+        #[arg(long, value_name = "TEXT", requires = "amend")]
+        basis: Option<String>,
     },
     #[command(about = "Show a run: what happened, what it cost, and what it is waiting for")]
     Status {
@@ -159,7 +174,7 @@ enum Command {
         decline: bool,
     },
     #[command(
-        about = "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)"
+        about = "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one"
     )]
     Amend {
         #[arg(help = "Run id, or any unambiguous prefix of one")]
@@ -268,6 +283,32 @@ fn error_text(error: &anyhow::Error) -> String {
     text
 }
 
+fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .context("printing the offer")?;
+    out.flush().context("printing the offer")
+}
+
+fn print_windows(
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+    read: &tracker::WindowsRead,
+) -> anyhow::Result<()> {
+    for warning in &read.warnings {
+        let mut line = one_line(format!("warning: {warning}"));
+        line.push('\n');
+        err.write_all(line.as_bytes())
+            .context("printing the window reader's warnings")?;
+    }
+    let text = read
+        .document
+        .render_json()
+        .context("rendering the window document")?;
+    out.write_all(text.as_bytes())
+        .context("printing the window document")?;
+    out.flush().context("printing the window document")
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -316,9 +357,24 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             pools,
             refresh,
+            windows,
             scope,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
+            if windows {
+                let read = tracker::read_windows(
+                    &tracker::WindowsOptions {
+                        config_path: config,
+                        pools_path: pools,
+                        repo_root,
+                    },
+                    || std::env::vars_os().collect(),
+                    tracker::windows::host_runner,
+                    None,
+                )?;
+                print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;
+                return Ok(ExitCode::SUCCESS);
+            }
             if refresh {
                 let runner = upstroke::runner::host::HostRunner::new();
                 let refreshed = tracker::refresh(
@@ -393,12 +449,21 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             config,
             interaction,
             budget,
+            amend: edit_file,
+            basis,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             let mut opts = engine::ResumeOptions::new(run_id, repo_root);
             opts.config_path = config;
             opts.interaction = interaction.map(Into::into);
             opts.budget_usd = budget;
+            if let Some(file) = edit_file {
+                let offer = amend::offer(&opts.repo_root, &opts.run_id, &file)?;
+                print_offer(&mut std::io::stdout(), &offer.render())?;
+                if !offer.apply_to(basis.unwrap_or_default(), &mut opts)? {
+                    return Ok(ExitCode::FAILURE);
+                }
+            }
             let report = engine::resume(&opts)?;
             finish(&report)
         }
@@ -468,7 +533,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
         } => {
             if !dry_run {
                 anyhow::bail!(
-                    "`upstroke amend` applies nothing yet: only --dry-run is built. Nothing was read or written"
+                    "`upstroke amend` applies nothing: it asks, with --dry-run, and upstroke resume <RUN_ID> --amend <FILE> applies an edit. Nothing was read or written"
                 );
             }
             let repo_root = std::env::current_dir().context("resolving current directory")?;
@@ -559,7 +624,7 @@ mod tests {
             ("answer", "Answer a question a run is parked on (§12)"),
             (
                 "amend",
-                "Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)",
+                "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
             ),
         ];
         for flag in ["-h", "--help"] {
@@ -593,7 +658,8 @@ mod tests {
                 &[
                     "Repo config path (default: ./upstroke.toml, optional)",
                     "Pools file path (default: ~/.upstroke/pools.toml)",
-                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Only this flag reaches a network; run and resume never do",
+                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code or Codex it starts, as an agent's requests in a run are the agent's",
+                    "Ask each Claude Code and Codex subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's carries none, and its as_of is null",
                     "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
                 ],
             ),
@@ -621,6 +687,8 @@ mod tests {
                     "Run id, or any unambiguous prefix of one",
                     "Repo config path (default: the one the run recorded)",
                     "Raise the ceiling and continue. Budgets are re-derived at resume rather than inherited from the stopped run",
+                    "Edit file to apply before anything is dispatched: one section per task in the plan's markdown grammar, each naming its task with id=. If the run's fold refuses it, the resume ends with nothing dispatched",
+                    "Why the plan is amended, recorded with the amendment (needs --amend). The same basis and edits are applied to a run once; under another basis they are a new amendment, admitted only if every edit changes its task's text as it then stands",
                 ],
             ),
             (
@@ -664,6 +732,19 @@ mod tests {
                         "{name} {flag} must explain {meaning:?}: {help}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_capacity_help_no_longer_says_that_run_and_resume_make_no_request() {
+        for flag in ["-h", "--help"] {
+            let help = rendered_cli_help(&["upstroke", "capacity", flag]);
+            for retired in ["run and resume never do", "cause a network request"] {
+                assert!(
+                    !help.contains(retired),
+                    "capacity {flag} must not say {retired:?}: {help}"
+                );
             }
         }
     }
@@ -775,6 +856,7 @@ mod tests {
                 plain,
                 Command::Capacity {
                     refresh: false,
+                    windows: false,
                     scope: None,
                     ..
                 }
@@ -787,6 +869,7 @@ mod tests {
             .command;
         let Command::Capacity {
             refresh: true,
+            windows: false,
             scope: Some(scope),
             ..
         } = asked
@@ -821,8 +904,8 @@ mod tests {
         ] {
             assert!(
                 Cli::try_parse_from(&argv).is_err(),
-                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and nothing else \
-                 (DESIGN.md §4.2, §13)"
+                "{argv:?} parsed: the capacity tracker is `capacity --refresh` and \
+                 `capacity --windows` and nothing else (DESIGN.md §4.2, §13)"
             );
         }
     }
@@ -1177,12 +1260,84 @@ mod tests {
             "the refusal must name the one mode that is built: {error}"
         );
         assert!(
+            error.contains("upstroke resume <RUN_ID> --amend <FILE>"),
+            "the refusal must point at the command that applies an edit: {error}"
+        );
+        assert!(
             !error.contains(run_id),
             "the refusal names the run, so the command reached it: {error}"
         );
         assert!(
             !error.contains(file),
             "the refusal names the file, so the command reached it: {error}"
+        );
+    }
+
+    #[test]
+    fn resume_takes_a_basis_only_with_an_amend_file() {
+        let sentence = "The reviewer asked for the second task to name its fixture.";
+        let both = Cli::try_parse_from([
+            "upstroke",
+            "resume",
+            "01ABCDEF",
+            "--amend",
+            "edits/fixture.md",
+            "--basis",
+            sentence,
+        ])
+        .expect("parse")
+        .command;
+        let Command::Resume { amend, basis, .. } = both else {
+            panic!("`resume --amend --basis` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edits/fixture.md")));
+        assert_eq!(basis.as_deref(), Some(sentence));
+
+        let parsed = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--basis", sentence]);
+        let Err(refused) = parsed else {
+            panic!("`resume --basis` parsed without --amend");
+        };
+        assert_eq!(
+            refused.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+
+        let alone = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF", "--amend", "edit.md"])
+            .expect("an edit file alone parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = alone else {
+            panic!("`resume --amend` did not parse as resume");
+        };
+        assert_eq!(amend, Some(PathBuf::from("edit.md")));
+        assert_eq!(basis, None);
+
+        let neither = Cli::try_parse_from(["upstroke", "resume", "01ABCDEF"])
+            .expect("a plain resume parses")
+            .command;
+        let Command::Resume { amend, basis, .. } = neither else {
+            panic!("`resume` did not parse as resume");
+        };
+        assert_eq!(amend, None);
+        assert_eq!(basis, None);
+    }
+
+    #[test]
+    fn resume_with_an_unreadable_amend_file_fails_on_that_file() {
+        let run_id = "01RESUMENORUNHASTHISID0001";
+        let file = "/upstroke-r158-no-such-amend-file-7d4b19/edit.md";
+        let command = Cli::try_parse_from(["upstroke", "resume", run_id, "--amend", file])
+            .expect("parse")
+            .command;
+        let contained = containment::establish(&command, || Ok(())).expect("containment");
+        let error = execute(command, contained).expect_err("an unreadable edit file fails");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains(file),
+            "the error must name the edit file it could not read: {error}"
+        );
+        assert!(
+            !error.contains(run_id),
+            "the error names the run, so the run was looked at before the file: {error}"
         );
     }
 
@@ -1347,5 +1502,419 @@ mod tests {
             main_error_print(&injected).is_none(),
             "a write through std::io::Write in main went unseen"
         );
+    }
+
+    #[test]
+    fn the_offer_is_printed_through_a_write_that_can_fail() {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the offer's reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let text = "resume --amend: run R\nnothing was appended or dispatched\n";
+        let mut taken = Vec::new();
+        print_offer(&mut taken, text).expect("a buffer takes the offer");
+        assert_eq!(taken, text.as_bytes());
+        let mut one_byte = OneByte(Vec::new());
+        print_offer(&mut one_byte, text).expect("a writer of one byte a call takes the offer");
+        assert_eq!(one_byte.0, text.as_bytes());
+        for on_flush in [false, true] {
+            let error = print_offer(&mut Fails { on_flush }, text)
+                .expect_err("a write that fails is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the offer: the offer's reader went away",
+                "on_flush {on_flush}"
+            );
+        }
+    }
+
+    fn offer_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let start = code.find("amend::offer(")?;
+        let end = start + code.get(start..)?.find("engine::resume(")?;
+        code.get(start..end).map(str::to_owned)
+    }
+
+    fn prints_through_print_offer(source: &str) -> bool {
+        offer_arm(source).is_some_and(|arm| {
+            arm.matches("print_offer(&mut std::io::stdout(), &offer.render())?;")
+                .count()
+                == 1
+                && !arm.contains("print!(")
+        })
+    }
+
+    #[test]
+    fn the_resume_arm_prints_its_offer_through_print_offer() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            prints_through_print_offer(&source),
+            "the resume arm prints its offer other than through print_offer"
+        );
+
+        let line = "print_offer(&mut std::io::stdout(), &offer.render())?;";
+        for (replacement, what) in [
+            (
+                "print!(\"{}\", offer.render());",
+                "the offer printed with print!",
+            ),
+            (
+                "let _ = print_offer(&mut std::io::stdout(), &offer.render());",
+                "the offer's write error dropped",
+            ),
+            (
+                "print_offer(&mut std::io::stdout(), &offer.render())?;\n                print!(\"{}\", offer.render());",
+                "a second print of the offer",
+            ),
+        ] {
+            let injected = source.replacen(line, replacement, 1);
+            assert_ne!(injected, source, "nothing was injected");
+            assert!(!prints_through_print_offer(&injected), "{what} went unseen");
+        }
+    }
+
+    #[test]
+    fn capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope() {
+        let asked = Cli::try_parse_from([
+            "upstroke",
+            "capacity",
+            "--windows",
+            "--config",
+            "repo.toml",
+            "--pools",
+            "pools.toml",
+        ])
+        .expect("parse")
+        .command;
+        let Command::Capacity {
+            config,
+            pools,
+            refresh: false,
+            windows: true,
+            scope: None,
+        } = asked
+        else {
+            panic!("`capacity --windows` did not parse as that");
+        };
+        assert_eq!(config, Some(PathBuf::from("repo.toml")));
+        assert_eq!(pools, Some(PathBuf::from("pools.toml")));
+
+        for argv in [
+            vec!["upstroke", "capacity", "--windows", "--refresh"],
+            vec!["upstroke", "capacity", "--windows", "--scope", "repo"],
+        ] {
+            let Err(refused) = Cli::try_parse_from(&argv) else {
+                panic!("{argv:?} parsed: --windows takes neither flag");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{argv:?} was refused, but not as a conflict"
+            );
+        }
+    }
+
+    #[test]
+    fn no_command_but_capacity_takes_windows() {
+        let others: Vec<&[&str]> = DISPATCH
+            .iter()
+            .filter(|(name, _, _)| *name != "capacity")
+            .map(|(_, argv, _)| *argv)
+            .collect();
+        assert_eq!(others.len(), 8, "every subcommand but capacity");
+        for argv in others {
+            assert!(
+                Cli::try_parse_from(argv).is_ok(),
+                "{argv:?} must parse without the flag"
+            );
+            let flagged: Vec<&str> = argv.iter().copied().chain(["--windows"]).collect();
+            let Err(refused) = Cli::try_parse_from(&flagged) else {
+                panic!("{flagged:?} parsed: only capacity takes --windows");
+            };
+            assert_eq!(
+                refused.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{flagged:?} was refused, but not for the flag"
+            );
+        }
+    }
+
+    #[test]
+    fn print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails()
+     {
+        struct OneByte(Vec<u8>);
+
+        impl std::io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                match buf.first() {
+                    Some(byte) => {
+                        self.0.push(*byte);
+                        Ok(1)
+                    }
+                    None => Ok(0),
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl std::io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(std::io::Error::other("the reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.on_flush {
+                    Err(std::io::Error::other("the reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![
+                "unknown key profiel".to_owned(),
+                "line one\nline two".to_owned(),
+            ],
+        };
+        let warning_lines = "warning: unknown key profiel\nwarning: line one line two\n";
+        let document = read.document.render_json().expect("renders");
+
+        let mut out = OneByte(Vec::new());
+        let mut err = OneByte(Vec::new());
+        print_windows(&mut out, &mut err, &read).expect("one byte a call takes it all");
+        assert_eq!(err.0, warning_lines.as_bytes());
+        assert_eq!(out.0, document.as_bytes());
+
+        for on_flush in [false, true] {
+            let mut taken: Vec<u8> = Vec::new();
+            let error = print_windows(&mut Fails { on_flush }, &mut taken, &read)
+                .expect_err("a document that cannot be printed is an error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the window document: the reader went away",
+                "on_flush {on_flush}"
+            );
+            assert_eq!(taken, warning_lines.as_bytes(), "on_flush {on_flush}");
+        }
+
+        let mut printed: Vec<u8> = Vec::new();
+        let error = print_windows(&mut printed, &mut Fails { on_flush: false }, &read)
+            .expect_err("a warning that cannot be printed is an error");
+        assert_eq!(
+            error_text(&error),
+            "error: printing the window reader's warnings: the reader went away"
+        );
+        assert!(printed.is_empty(), "the document went out first");
+    }
+
+    #[test]
+    fn print_windows_writes_an_escaped_warning_byte_for_byte() {
+        let warning = r"[pools.a\u0009b] [pools.c\\d]";
+        assert_eq!(warning.chars().count(), 29);
+        let read = tracker::WindowsRead {
+            document: tracker::windows::Document {
+                asked_at: 0,
+                pools: Vec::new(),
+            },
+            warnings: vec![warning.to_owned()],
+        };
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        print_windows(&mut out, &mut err, &read).expect("an in-memory writer takes it all");
+        assert_eq!(err, format!("warning: {warning}\n").as_bytes());
+        let document = read.document.render_json().expect("renders");
+        assert_eq!(out, document.as_bytes());
+    }
+
+    fn capacity_arm(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let head = "Command::Capacity {\n";
+        for (start, _) in code.match_indices(head) {
+            let rest = code.get(start + head.len()..)?;
+            if rest.lines().next().map(str::trim) == Some("config,") {
+                let end = start + code.get(start..)?.find("Command::Validate {")?;
+                return code.get(start..end).map(str::to_owned);
+            }
+        }
+        None
+    }
+
+    fn windows_block(arm: &str) -> Option<&str> {
+        let after = arm.get(arm.find("if windows {")?..)?;
+        after.get(..after.find("return Ok(ExitCode::SUCCESS);")?)
+    }
+
+    fn windows_block_close(arm: &str) -> Option<usize> {
+        let flag = "if windows {";
+        let open = arm.find(flag)? + flag.len() - 1;
+        let mut depth = 0_usize;
+        let mut close = None;
+        for (at, byte) in arm.bytes().enumerate().skip(open) {
+            if byte == b'{' {
+                depth += 1;
+            } else if byte == b'}' {
+                depth -= 1;
+                if depth == 0 {
+                    close = Some(at);
+                    break;
+                }
+            }
+        }
+        close
+    }
+
+    fn reads_windows_only_under_the_flag(source: &str) -> bool {
+        let read = "tracker::read_windows(";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let flag = "if windows {";
+        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
+        let refresh = "tracker::refresh(";
+        capacity_arm(source).is_some_and(|arm| {
+            let block = windows_block(&arm).unwrap_or_default();
+            let through_the_flag = arm
+                .find(flag)
+                .and_then(|at| arm.get(..at + flag.len()))
+                .unwrap_or_default();
+            let after_the_block = windows_block_close(&arm)
+                .and_then(|close| arm.get(close + 1..))
+                .unwrap_or_default()
+                .trim_start();
+            let refresh_flag = arm.len() - after_the_block.len();
+            arm.matches(flag).count() == 1
+                && arm.matches(read).count() == 1
+                && arm.matches(print).count() == 1
+                && block.contains(read)
+                && block.contains(print)
+                && !arm.contains("let windows")
+                && !arm.contains("let _ = print_windows(")
+                && through_the_flag.lines().map(str::trim).eq(head.lines())
+                && after_the_block.starts_with("if refresh {")
+                && arm.matches(refresh).count() == 1
+                && arm.find(refresh).is_some_and(|at| at > refresh_flag)
+        })
+    }
+
+    #[test]
+    fn the_capacity_arm_reads_windows_only_under_the_windows_flag() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            reads_windows_only_under_the_flag(&source),
+            "the capacity arm reads the windows other than under its flag alone"
+        );
+
+        let block = "            if windows {\n";
+        let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
+        let arm_start = "            windows,\n            scope,\n        } => {\n";
+        let lifted = source.replacen(
+            "            if windows {\n                let read = tracker::read_windows(",
+            "            let read = tracker::read_windows(",
+            1,
+        );
+        assert_ne!(lifted, source, "the read was not lifted out of the block");
+        let moved = lifted.replacen(
+            "                )?;\n                print_windows(",
+            "                )?;\n            if windows {\n                print_windows(",
+            1,
+        );
+        assert_ne!(moved, lifted, "the block was not reopened after the read");
+        let doubled = source.replacen(block, &format!("{block}            }}\n{block}"), 1);
+        let rebinding = format!("{arm_start}            let windows = true;\n");
+        let rebound = source.replacen(arm_start, &rebinding, 1);
+        let ignored = source.replacen(print, &format!("let _ = {print}"), 1);
+        let swap = "            let (refresh, windows) = (windows, refresh);\n";
+        let swapped = source.replacen(block, &format!("{swap}{block}"), 1);
+        assert_ne!(swapped, source, "the swap was not planted");
+        let crossed = source.replacen(
+            "            refresh,\n            windows,\n",
+            "            refresh: windows,\n            windows: refresh,\n",
+            1,
+        );
+        assert_ne!(crossed, source, "the crossed bindings were not planted");
+        let refresh_block = "            if refresh {\n";
+        let forced = source.replacen(
+            refresh_block,
+            &format!("            let refresh = true;\n{refresh_block}"),
+            1,
+        );
+        assert_ne!(forced, source, "the forced refresh was not planted");
+        for (injected, what) in [
+            (moved, "the read made before the flag is tested"),
+            (doubled, "a second if windows block"),
+            (rebound, "the flag rebound at the arm's start"),
+            (ignored, "the printing's result ignored"),
+            (swapped, "the flags swapped after the repo_root line"),
+            (crossed, "the pattern binding each flag to the other"),
+            (forced, "refresh set between the windows block and its test"),
+        ] {
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !reads_windows_only_under_the_flag(&injected),
+                "{what} went unseen"
+            );
+        }
     }
 }

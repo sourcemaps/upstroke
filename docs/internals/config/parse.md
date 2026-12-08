@@ -242,6 +242,25 @@ this bound to the serialiser's own arithmetic.
 `[[gates]]` parsing with actionable shape errors: a `[gates]` table, a
 wrong-typed field, or `timeout_secs = 0` all name what was expected.
 
+An entry's unknown keys are named through `bounded_name` in every message
+shown, collected once as `unknown`, the list of shown names. Where that
+message is a warning (a resume that only compares the gates), the caller gave
+a record, `whole`, the fifth parameter, and a shown name differs from its key
+(a key past 64 characters), the same text with the entry's keys named whole
+goes to it with the warning's position, so that the parent's
+`load_captured_with` can compare a machine file's warnings with the merged
+file's without interpreting either again. A warning whose keys are all shown
+whole, or that names none, is its own whole text and gets no record. A file
+loaded alone is given no record, and the whole text is then never made:
+`refuse_or_announce_named` makes both texts from one closure given a list of
+names, the shown list for the message and the entry's keys for the whole
+text, collected inside the parent's `record_whole`, which calls it only when
+there is a record; `announcement` words both alike. A record, made before it
+is known whether the merge will warn or a pass will refuse, is left unused by
+a quiet merge or a refusal; each is for a key past 64 characters. The tests
+call it through a four-parameter helper of the same name that passes no
+record.
+
 **Every key is an error when wrong, and an unknown key is an error on a
 fresh run.** An entry has three keys and the only optional one,
 `timeout_secs`, decides when a running gate is killed and reported as

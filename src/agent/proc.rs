@@ -8,6 +8,8 @@
 
 use std::ops::{Deref, DerefMut};
 use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -120,6 +122,7 @@ pub fn run_with_timeout_at(
         terminate_site,
         command,
         stdin_data,
+        None,
         timeout,
         &[],
         &|| false,
@@ -136,13 +139,14 @@ pub struct ProcessFailure {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the funnel's public supervised entry: two sites, the command and its input, the timeout, the cleanup leases a spawning thread outside the run's scope carries, and the stop predicate are each a caller's choice"
+    reason = "the funnel's public supervised entry: two sites, the command and its input, the marker that holds the command's input open, the timeout, the cleanup leases a spawning thread outside the run's scope carries, and the stop predicate are each a caller's choice"
 )]
 pub fn run_with_timeout_classified(
     spawn_site: ProcessSite,
     terminate_site: ProcessSite,
     command: Command,
     stdin_data: &[u8],
+    input_marker: Option<&[u8]>,
     timeout: Duration,
     leases: &[std::path::PathBuf],
     stop: &dyn Fn() -> bool,
@@ -157,6 +161,7 @@ pub fn run_with_timeout_classified(
         terminate_site,
         command,
         stdin_data,
+        input_marker,
         timeout,
         OUTPUT_LIMIT_BYTES,
         leases,
@@ -183,13 +188,14 @@ fn validate_process_sites(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "the funnel's one supervised entry: two sites, the command and its input, the three bounds that end a run early (timeout, output limit, stop) and the cleanup leases the reaper takes are each a caller's choice"
+    reason = "the funnel's one supervised entry: two sites, the command and its input, the marker that holds the command's input open, the three bounds that end a run early (timeout, output limit, stop) and the cleanup leases the reaper takes are each a caller's choice"
 )]
 fn run_with_timeout_and_limit(
     spawn_site: ProcessSite,
     terminate_site: ProcessSite,
     mut command: Command,
     stdin_data: &[u8],
+    input_marker: Option<&[u8]>,
     timeout: Duration,
     output_limit: usize,
     leases: &[std::path::PathBuf],
@@ -203,6 +209,15 @@ fn run_with_timeout_and_limit(
         fate: fate.get(),
         error,
     })?;
+    if input_marker.is_some_and(|marker| marker.is_empty() || marker.contains(&b'\n')) {
+        return Err(ProcessFailure {
+            fate: fate.get(),
+            error: UpstrokeError::Agent {
+                message: "an input marker must be one or more bytes and hold no line feed"
+                    .to_owned(),
+            },
+        });
+    }
     let mut reports = [None, None, None];
     let [input_report, stdout_report, stderr_report] = &mut reports;
     let outcome = (|| {
@@ -280,14 +295,23 @@ fn run_with_timeout_and_limit(
                 .map_err(|error| UpstrokeError::Agent {
                     message: format!("taking agent pipes: {error}"),
                 })?;
-            let input =
-                input::Feeder::start(pipes.stdin, stdin_data.to_vec()).map_err(input_error)?;
+            let hold = if input_marker.is_some() {
+                Hold::held()
+            } else {
+                Hold::none()
+            };
+            let input = input::Feeder::start(pipes.stdin, stdin_data.to_vec(), hold.clone())
+                .map_err(input_error)?;
             *input_report = Some(input.failure_report());
-            let stdout =
-                Drain::start(Stream::Stdout, pipes.stdout, output_limit).map_err(output_error)?;
+            let watch = input_marker.map(|marker| Watch {
+                marker: marker.to_vec(),
+                hold: hold.clone(),
+            });
+            let stdout = Drain::start(Stream::Stdout, pipes.stdout, output_limit, watch)
+                .map_err(output_error)?;
             *stdout_report = Some(stdout.failure_report());
-            let stderr =
-                Drain::start(Stream::Stderr, pipes.stderr, output_limit).map_err(output_error)?;
+            let stderr = Drain::start(Stream::Stderr, pipes.stderr, output_limit, None)
+                .map_err(output_error)?;
             *stderr_report = Some(stderr.failure_report());
             Ok::<_, UpstrokeError>((Some(input), Some(stdout), Some(stderr)))
         })();
@@ -517,6 +541,50 @@ use self::drain::{Captured, Drain, DrainError, Stream, drain_limit_exceeded};
 mod input;
 mod pipe_io;
 mod worker;
+
+// The hold on the feeder's pipe: one shared flag, which goes from false to
+// true once and never back. The supervisor ends it through `Feeder::collect`
+// when the wait is over. The stdout drain is the flag's second writer: it
+// ends the hold when it sees the marker line. The flag's one reader is the
+// feeder's worker, which holds the pipe open while the flag is false. A
+// worker's release ends the wait without touching the flag. `Hold::none()`
+// holds nothing, and every operation on it is a no-op.
+#[derive(Clone, Debug)]
+struct Hold(Option<Arc<AtomicBool>>);
+
+impl Hold {
+    const fn none() -> Self {
+        Self(None)
+    }
+
+    fn held() -> Self {
+        Self(Some(Arc::new(AtomicBool::new(false))))
+    }
+
+    fn end(&self) {
+        if let Some(over) = &self.0 {
+            over.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn is_over(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|over| over.load(Ordering::SeqCst))
+    }
+
+    fn keeps_open(&self) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|over| !over.load(Ordering::SeqCst))
+    }
+}
+
+// Pairs the marker with the hold it ends; only the stdout drain gets one.
+struct Watch {
+    marker: Vec<u8>,
+    hold: Hold,
+}
 
 fn kill_tree(
     hooks: &mut dyn SpawnHooks,

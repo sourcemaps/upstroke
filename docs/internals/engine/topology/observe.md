@@ -110,6 +110,11 @@ schema and committed line count, the run's state (running now; or interrupted,
 with the resume command), a torn tail's byte count, the open questions with the
 command that answers each, and where the transcripts are.
 
+After the ledger comes the accounting projection's amendments block
+(`RunReport::render_amendments`), empty for a run whose log holds no
+`plan_amended`. It is printed whatever the run's state, so the view
+`status --follow` prints when following ends carries it too.
+
 The ledger is L3 (regression review 3, finding 3; DESIGN §18, "`status` prints
 the report and its ledger (§13)"). Until L3 a schema-4 `status` printed only the
 topology report: task states and the integration ledger, but no spend. The

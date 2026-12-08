@@ -8,10 +8,10 @@
     reason = "terminal question delivery and the answer prompt are this module's §13 output surface"
 )]
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -199,10 +199,7 @@ fn read_answer_as<T: serde::de::DeserializeOwned>(
 }
 
 pub fn render_question(question: &Question) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::new();
-    let _ = writeln!(
-        out,
+    let header = format!(
         "question {} [{}] — parks: {}",
         question.id,
         question.kind,
@@ -213,11 +210,26 @@ pub fn render_question(question: &Question) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let _ = writeln!(out, "{}", question.context.trim());
-    for (index, option) in question.options.iter().enumerate() {
-        let _ = writeln!(out, "  {}) {option}", index + 1);
+    let context = question.context.trim();
+    let all = format!("{header}{context}{}", question.options.concat());
+    let typed = if all.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
+        r"\u{5c}u{"
+    } else {
+        r"\u{"
+    };
+    let mut out = util::terminal::TerminalLines::default();
+    out.push(format_args!("{}", header.replace(r"\u{", typed)));
+    for line in context.split('\n') {
+        out.push(format_args!("{}", line.replace(r"\u{", typed)));
     }
-    out
+    for (index, option) in question.options.iter().enumerate() {
+        out.push(format_args!(
+            "  {}) {}",
+            index + 1,
+            option.replace(r"\u{", typed)
+        ));
+    }
+    out.into_string()
 }
 
 pub trait Notifier {
@@ -234,30 +246,46 @@ impl Notifier for CliNotifier {
     }
 
     fn waiting(&self, line: &str) {
-        eprintln!("{line}");
+        eprintln!("{}", waiting_shown(line));
     }
 
     fn ask(&self, question: &Question) -> Result<(), UpstrokeError> {
-        let first_line = question
-            .context
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("(no context)");
-        eprintln!(
-            "question {} [{}]: {} — parking {}; the run continues",
-            question.id,
-            question.kind,
-            util::head(first_line, 160),
-            question
-                .affected_tasks
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-        Ok(())
+        let shown = announcement(question);
+        writeln!(std::io::stderr(), "{shown}").map_err(|source| UpstrokeError::Filesystem {
+            operation: "write",
+            path: "standard error".into(),
+            source,
+        })
     }
+}
+
+fn waiting_shown(line: &str) -> String {
+    if line.contains(|c: char| c.is_control() && !"\t\n\r".contains(c)) {
+        util::terminal::one_line(line.replace(r"\u{", r"\u{5c}u{"))
+    } else {
+        util::terminal::one_line(line.to_owned())
+    }
+}
+
+fn announcement(question: &Question) -> String {
+    let first_line = question
+        .context
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("(no context)");
+    waiting_shown(&format!(
+        "question {} [{}]: {} — parking {}; the run continues",
+        question.id,
+        question.kind,
+        util::head(first_line, 160),
+        question
+            .affected_tasks
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    ))
 }
 
 static CLI_NOTIFIER: CliNotifier = CliNotifier;
@@ -343,7 +371,7 @@ const PROMPT_LEGEND: &str = "answer (a number picks an option, `skip` fails this
 pub struct EventLogAnswers<'a> {
     dir: PathBuf,
     poll: Duration,
-    remaining: Mutex<Duration>,
+    remaining: Cell<Duration>,
     sleeper: &'a dyn Sleeper,
 }
 
@@ -363,7 +391,7 @@ impl<'a> EventLogAnswers<'a> {
         Self {
             dir,
             poll,
-            remaining: Mutex::new(budget),
+            remaining: Cell::new(budget),
             sleeper,
         }
     }
@@ -382,22 +410,20 @@ impl AnswerSource for EventLogAnswers<'_> {
         if let Some(answer) = read_answer(&self.dir, &question.id)? {
             return Ok(answer);
         }
-        let Ok(mut remaining) = self.remaining.lock() else {
-            return Ok(Answer::Unanswered);
-        };
-        if remaining.is_zero() {
+        if self.remaining.get().is_zero() {
             return Ok(Answer::Unanswered);
         }
         eprintln!(
             "\n{}\nNobody is attached to this run, so it is waiting for an answer. From another \
              terminal:\n\n    upstroke answer {}\n",
             render_question(question),
-            question.id
+            util::terminal::one_line(question.id.to_string())
         );
-        while !remaining.is_zero() {
-            let wait = self.poll.min(*remaining);
+        while !self.remaining.get().is_zero() {
+            let wait = self.poll.min(self.remaining.get());
             self.sleeper.sleep(wait);
-            *remaining = remaining.saturating_sub(wait);
+            let left = self.remaining.get().saturating_sub(wait);
+            self.remaining.set(left);
             if let Some(answer) = read_answer(&self.dir, &question.id)? {
                 return Ok(answer);
             }
@@ -405,7 +431,7 @@ impl AnswerSource for EventLogAnswers<'_> {
         eprintln!(
             "no answer arrived for {}; the task stays parked and `upstroke resume` will pick up \
              an answer written later",
-            question.id
+            util::terminal::one_line(question.id.to_string())
         );
         Ok(Answer::Unanswered)
     }
@@ -1403,5 +1429,194 @@ mod tests {
                 text: "use base64 cursors".to_owned()
             })
         );
+    }
+
+    #[test]
+    fn a_rendered_question_shows_each_control_character_as_text() {
+        let question = Question {
+            id: QuestionId::from("q-\u{8}CTRL"),
+            kind: QuestionKind::Clarify,
+            affected_tasks: vec![TaskId::from("t\u{7}1")],
+            context: "Task `t1` — Review\u{1b}[31mred\tcolumns\n\
+                      The implementing agent asked:\n\
+                      ```\n\
+                      which width?\r\n\
+                      ring\u{7}\n\
+                      ```\n\
+                      Acceptance criteria this task must meet:\n\
+                      - align\tcolumns\n\
+                      - align\u{1b}[2Jcleared\n"
+                .to_owned(),
+            options: vec!["use \u{1b}[1mbold\nor not".to_owned()],
+        };
+        assert_eq!(
+            render_question(&question),
+            "question q-\\u{8}CTRL [clarify] — parks: t\\u{7}1\n\
+             Task `t1` — Review\\u{1b}[31mred columns\n\
+             The implementing agent asked:\n\
+             ```\n\
+             which width? \n\
+             ring\\u{7}\n\
+             ```\n\
+             Acceptance criteria this task must meet:\n\
+             - align columns\n\
+             - align\\u{1b}[2Jcleared\n  \
+             1) use \\u{1b}[1mbold or not\n"
+        );
+        assert_eq!(
+            interpret(&question, "1"),
+            Answer::Answered {
+                text: "use \u{1b}[1mbold\nor not".to_owned()
+            },
+            "an answer that picks the option carries it as written"
+        );
+    }
+
+    #[test]
+    fn a_rendered_question_with_no_control_character_reads_as_before() {
+        assert_eq!(
+            render_question(&question()),
+            format!(
+                "question q-TEST [unblock] — parks: fix-obo\n\
+                 Every rung failed on the same assertion.\n  \
+                 1) retry on frontier\n  \
+                 2) {GIVE_UP_OPTION}\n"
+            )
+        );
+        let mut spaced = question();
+        spaced.context = "\n  First line.\n\n  Second, after a blank.  \n\n".to_owned();
+        spaced.options = Vec::new();
+        assert_eq!(
+            render_question(&spaced),
+            "question q-TEST [unblock] — parks: fix-obo\nFirst line.\n\n  Second, after a blank.\n"
+        );
+        let mut empty = question();
+        empty.context = String::new();
+        empty.options = Vec::new();
+        assert_eq!(
+            render_question(&empty),
+            "question q-TEST [unblock] — parks: fix-obo\n\n"
+        );
+    }
+
+    #[test]
+    fn the_announcement_shows_each_control_character_as_text() {
+        let mut asked = question();
+        asked.id = QuestionId::from("q-\u{8}TEST");
+        asked.context = "\nTask `t1` — Review\u{1b}[31mred\tcolumns\nmore\n".to_owned();
+        asked.affected_tasks = vec![TaskId::from("t\u{7}1"), TaskId::from("t2")];
+        assert_eq!(
+            announcement(&asked),
+            "question q-\\u{8}TEST [unblock]: Task `t1` — Review\\u{1b}[31mred columns — \
+             parking t\\u{7}1, t2; the run continues"
+        );
+        asked.context = format!("\u{1b}{}", "x".repeat(170));
+        asked.affected_tasks = vec![TaskId::from("t1")];
+        assert_eq!(
+            announcement(&asked),
+            format!(
+                "question q-\\u{{8}}TEST [unblock]: \\u{{1b}}{}… — parking t1; the run continues",
+                "x".repeat(159)
+            )
+        );
+    }
+
+    #[test]
+    fn the_announcement_with_no_control_character_reads_as_before() {
+        assert_eq!(
+            announcement(&question()),
+            "question q-TEST [unblock]: Every rung failed on the same assertion. — parking \
+             fix-obo; the run continues"
+        );
+        let mut asked = question();
+        asked.context = "\n   \n  First real line.  \nsecond\n".to_owned();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: First real line. — parking fix-obo; the run continues"
+        );
+        asked.context = String::new();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: (no context) — parking fix-obo; the run continues"
+        );
+        asked.context = "y".repeat(200);
+        assert_eq!(
+            announcement(&asked),
+            format!(
+                "question q-TEST [unblock]: {}… — parking fix-obo; the run continues",
+                "y".repeat(160)
+            )
+        );
+    }
+
+    #[test]
+    fn a_waiting_line_shows_each_control_character_as_text() {
+        let line = reset_wait_line(
+            "max\u{1b}[2J",
+            "2026-11-11T05:30:00Z",
+            Duration::from_secs(45 * 60),
+        );
+        assert_eq!(
+            waiting_shown(&line),
+            "waiting for pool max\\u{1b}[2J's usage limit to reset at 2026-11-11T05:30:00Z: 0h \
+             45m, to two minutes past it"
+        );
+        let clean = reset_wait_line(
+            "claude-max",
+            "2026-11-11T05:30:00Z",
+            Duration::from_secs(45 * 60),
+        );
+        assert_eq!(waiting_shown(&clean), clean);
+    }
+
+    #[test]
+    fn a_typed_escape_reads_apart_from_the_control_it_spells() {
+        let mut asked = question();
+        asked.context = "- Accept A\u{1f}B\n- Reject A\\u{1f}B\n".to_owned();
+        asked.options = vec!["A\\u{1b}".to_owned()];
+        assert_eq!(
+            render_question(&asked),
+            "question q-TEST [unblock] — parks: fix-obo\n\
+             - Accept A\\u{1f}B\n\
+             - Reject A\\u{5c}u{1f}B\n  \
+             1) A\\u{5c}u{1b}\n"
+        );
+        asked.context = "A\u{1f}B or A\\u{1f}B".to_owned();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: A\\u{1f}B or A\\u{5c}u{1f}B — parking fix-obo; the run \
+             continues"
+        );
+        assert_eq!(
+            waiting_shown("pool A\u{1f}B or A\\u{1f}B"),
+            "pool A\\u{1f}B or A\\u{5c}u{1f}B"
+        );
+    }
+
+    #[test]
+    fn a_tab_or_carriage_return_still_reads_as_a_space_on_one_line() {
+        let mut asked = question();
+        asked.context = "A\tB\rC \\u{1f}".to_owned();
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: A B C \\u{1f} — parking fix-obo; the run continues"
+        );
+        assert_eq!(waiting_shown("pool A\tB\rC \\u{1f}"), "pool A B C \\u{1f}");
+    }
+
+    #[test]
+    fn a_typed_escape_with_no_control_character_reads_as_written() {
+        let mut asked = question();
+        asked.context = "- Reject A\\u{1f}B\n".to_owned();
+        asked.options = vec!["A\\u{1b}".to_owned()];
+        assert_eq!(
+            render_question(&asked),
+            "question q-TEST [unblock] — parks: fix-obo\n- Reject A\\u{1f}B\n  1) A\\u{1b}\n"
+        );
+        assert_eq!(
+            announcement(&asked),
+            "question q-TEST [unblock]: - Reject A\\u{1f}B — parking fix-obo; the run continues"
+        );
+        assert_eq!(waiting_shown("pool A\\u{1f}B"), "pool A\\u{1f}B");
     }
 }

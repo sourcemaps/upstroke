@@ -467,15 +467,17 @@ pub fn profile_for(agent: &str, model: &str, name: &str, effort: Effort) -> Work
     }
 }
 
-fn unavailable_after_error(
+fn unavailable_after_error<T>(
     stage: &str,
     error: UpstrokeError,
     cost_usd: Option<f64>,
     invocations: u32,
     transcript: PathBuf,
-) -> ReviewOutcome {
-    ReviewOutcome {
-        result: ReviewResult::Unavailable {
+    started: u32,
+    cost_reports: u32,
+) -> AskOutcome<T> {
+    AskOutcome {
+        result: Asked::Unavailable {
             status: OutcomeStatus::AgentError,
             detail: format!("{stage}: {error}"),
             limit_message: None,
@@ -484,75 +486,140 @@ fn unavailable_after_error(
         invocations,
         transcript,
         never_started: false,
+        started,
+        cost_reports,
     }
 }
 
-pub fn run_review(
-    cx: &ReviewCx<'_>,
+struct Ask<'a> {
+    adapter: &'a dyn AgentAdapter,
+    profile: &'a WorkerProfile,
+    workspace: &'a Path,
+    settings_dir: &'a Path,
+    settings_stem: &'a str,
+    transcripts: [&'a Path; 2],
+    timeout: Duration,
+    clock: &'a dyn Fn() -> Duration,
+    noun: &'a str,
+    pass: &'a str,
+    accept: Acceptance,
+}
+
+enum Judged<T> {
+    Accepted(T),
+    Reask(String),
+}
+
+#[derive(Debug)]
+enum Asked<T> {
+    Accepted(T),
+    Unavailable {
+        status: OutcomeStatus,
+        detail: String,
+        limit_message: Option<String>,
+    },
+    Unanswered,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+struct AskOutcome<T> {
+    result: Asked<T>,
+    cost_usd: Option<f64>,
+    invocations: u32,
+    transcript: PathBuf,
+    never_started: bool,
+    started: u32,
+    cost_reports: u32,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Copy)]
+enum Acceptance {
+    AsReturned,
+    CompletedWithinBudget,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+struct AskError {
+    error: UpstrokeError,
+    cost_usd: Option<f64>,
+    cost_reports: u32,
+    started: u32,
+}
+
+fn ask_twice<T>(
+    ask: &Ask<'_>,
     runner: &dyn Runner,
     invocations: &ReviewInvocations,
-) -> Result<ReviewOutcome, UpstrokeError> {
-    let full_prompt = materialize_prompt(cx)?;
-    let started = Instant::now();
-    let reviews_dir = cx.reviews_dir;
-    let suffix = cx.lens.file_suffix();
-    let transcript = reviews_dir.join(format!("{}{suffix}-review.json", cx.stem));
-    let mut last_path = transcript.clone();
-    let settings_path = match cx.adapter.materialize_permissions(
-        &cx.profile,
+    first: &str,
+    judge: &mut dyn FnMut(&str) -> Judged<T>,
+) -> Result<AskOutcome<T>, AskError> {
+    let mut last_path = ask.transcripts[0].to_path_buf();
+    let settings_path = match ask.adapter.materialize_permissions(
+        ask.profile,
         &[],
-        cx.settings_dir,
-        &format!("{}{suffix}-review", cx.stem),
+        ask.settings_dir,
+        ask.settings_stem,
     ) {
         Ok(path) => path,
         Err(error) => {
             return Ok(unavailable_after_error(
-                "review permission setup failed",
+                &format!("{} permission setup failed", ask.noun),
                 error,
                 None,
                 0,
                 last_path,
+                0,
+                0,
             ));
         }
     };
 
     let mut cost = None;
+    let mut ran = 0;
+    let mut cost_reports = 0;
     let mut session = None;
+    let mut reask = String::new();
     for invocation in 1..=2u32 {
         let resume = (invocation > 1).then(|| session.clone()).flatten();
         let prompt = match (invocation, &resume) {
-            (1, _) => full_prompt.clone(),
-            (_, Some(_)) => REASK_PROMPT.to_owned(),
-            (_, None) => format!("{full_prompt}\n{REASK_PROMPT}"),
+            (1, _) => first.to_owned(),
+            (_, Some(_)) => reask.clone(),
+            (_, None) => format!("{first}\n{reask}"),
         };
         let task_run = TaskRun {
             prompt,
-            profile: cx.profile.clone(),
-            workspace: cx.workspace.to_path_buf(),
+            profile: ask.profile.clone(),
+            workspace: ask.workspace.to_path_buf(),
             gate_cmds: Vec::new(),
             resume_session: resume,
             settings_path: settings_path.clone(),
         };
-        let command = match cx.adapter.build(&task_run) {
+        let command = match ask.adapter.build(&task_run) {
             Ok(command) => command,
             Err(error) => {
                 return Ok(unavailable_after_error(
-                    "review command setup failed",
+                    &format!("{} command setup failed", ask.noun),
                     error,
                     cost,
                     invocation - 1,
                     last_path,
+                    ran,
+                    cost_reports,
                 ));
             }
         };
-        let remaining = cx.timeout.saturating_sub(started.elapsed());
+        let remaining = ask.timeout.saturating_sub((ask.clock)());
         if remaining.is_zero() {
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Unavailable {
+            return Ok(AskOutcome {
+                result: Asked::Unavailable {
                     status: OutcomeStatus::Timeout,
                     detail: format!(
-                        "review pass exhausted its {}s wall-clock budget before invocation {invocation}",
-                        cx.timeout.as_secs()
+                        "{} exhausted its {}s wall-clock budget before invocation {invocation}",
+                        ask.pass,
+                        ask.timeout.as_secs()
                     ),
                     limit_message: None,
                 },
@@ -560,14 +627,16 @@ pub fn run_review(
                 invocations: invocation - 1,
                 transcript: last_path,
                 never_started: false,
+                started: ran,
+                cost_reports,
             });
         }
         let request = crate::runner::review_request(
             command
-                .stdin(cx.adapter.stdin_payload(&task_run).as_bytes().to_vec())
+                .stdin(ask.adapter.stdin_payload(&task_run).as_bytes().to_vec())
                 .settings_file(task_run.settings_path.clone()),
             task_run.workspace.clone(),
-            AgentId::new(cx.adapter.id()),
+            AgentId::new(ask.adapter.id()),
             remaining,
             if invocation == 1 {
                 invocations.pass.clone()
@@ -576,68 +645,86 @@ pub fn run_review(
             },
         );
         let output = match runner.run_blocking(&request) {
-            Ok(output) => output,
+            Ok(output) => {
+                ran += 1;
+                output
+            }
             Err(error) if error.is_cancelled() || error.fate.is_unresolved() => {
-                return Err(error.into());
+                if !matches!(error.fate, crate::error::ProcessFate::NeverStarted) {
+                    ran += 1;
+                }
+                return Err(AskError {
+                    error: error.into(),
+                    cost_usd: cost,
+                    cost_reports,
+                    started: ran,
+                });
             }
             Err(error) => {
                 let never_started = matches!(error.fate, crate::error::ProcessFate::NeverStarted);
+                if !never_started {
+                    ran += 1;
+                }
                 let mut outcome = unavailable_after_error(
-                    "review process failed",
+                    &format!("{} process failed", ask.noun),
                     error.into(),
                     cost,
                     invocation - 1,
                     last_path,
+                    ran,
+                    cost_reports,
                 );
                 outcome.never_started = never_started;
                 return Ok(outcome);
             }
         };
+        let returned =
+            matches!(ask.accept, Acceptance::CompletedWithinBudget).then(|| (ask.clock)());
 
         last_path = if invocation == 1 {
-            transcript.clone()
+            ask.transcripts[0].to_path_buf()
         } else {
-            reviews_dir.join(format!("{}{suffix}-review-reask.json", cx.stem))
+            ask.transcripts[1].to_path_buf()
         };
         if let Err(error) = util::write_text(&last_path, &output.stdout) {
-            if let Ok(outcome) = cx.adapter.parse(&output) {
+            if let Ok(outcome) = ask.adapter.parse(&output) {
                 cost = add_cost(cost, outcome.cost_usd);
+                if outcome.cost_usd.is_some() {
+                    cost_reports += 1;
+                }
             }
             return Ok(unavailable_after_error(
-                "review transcript write failed",
+                &format!("{} transcript write failed", ask.noun),
                 error,
                 cost,
                 invocation,
                 last_path,
+                ran,
+                cost_reports,
             ));
         }
 
-        let outcome = match cx.adapter.parse(&output) {
+        let outcome = match ask.adapter.parse(&output) {
             Ok(outcome) => outcome,
             Err(error) => {
                 return Ok(unavailable_after_error(
-                    "review response parsing failed",
+                    &format!("{} response parsing failed", ask.noun),
                     error,
                     cost,
                     invocation,
                     last_path,
+                    ran,
+                    cost_reports,
                 ));
             }
         };
         cost = add_cost(cost, outcome.cost_usd);
+        if outcome.cost_usd.is_some() {
+            cost_reports += 1;
+        }
         session = outcome.session_id.clone().or(session);
 
-        let answer = outcome.detail.clone().unwrap_or_default();
-        if let Some(verdict) = parse_verdict(&answer) {
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Judged(verdict),
-                cost_usd: cost,
-                invocations: invocation,
-                transcript: last_path,
-                never_started: false,
-            });
-        }
-        if outcome.status != OutcomeStatus::Completed {
+        let unavailable = |outcome: crate::ir::Outcome| {
             let limit_message = (outcome.status == OutcomeStatus::RateLimited)
                 .then(|| {
                     let texts = [Some(&output.stderr), outcome.detail.as_ref()];
@@ -649,25 +736,153 @@ pub fn run_review(
                         .cloned()
                 })
                 .flatten();
-            return Ok(ReviewOutcome {
-                result: ReviewResult::Unavailable {
-                    status: outcome.status,
-                    detail: outcome
-                        .detail
-                        .filter(|d| !d.trim().is_empty())
-                        .unwrap_or_else(|| "no diagnostic output".to_owned()),
-                    limit_message,
-                },
-                cost_usd: cost,
-                invocations: invocation,
-                transcript: last_path,
-                never_started: false,
-            });
+            Asked::Unavailable {
+                status: outcome.status,
+                detail: outcome
+                    .detail
+                    .filter(|d| !d.trim().is_empty())
+                    .unwrap_or_else(|| "no diagnostic output".to_owned()),
+                limit_message,
+            }
+        };
+        let answer = outcome.detail.clone().unwrap_or_default();
+        match ask.accept {
+            Acceptance::AsReturned => {
+                match judge(&answer) {
+                    Judged::Accepted(value) => {
+                        return Ok(AskOutcome {
+                            result: Asked::Accepted(value),
+                            cost_usd: cost,
+                            invocations: invocation,
+                            transcript: last_path,
+                            never_started: false,
+                            started: ran,
+                            cost_reports,
+                        });
+                    }
+                    Judged::Reask(text) => reask = text,
+                }
+                if outcome.status != OutcomeStatus::Completed {
+                    return Ok(AskOutcome {
+                        result: unavailable(outcome),
+                        cost_usd: cost,
+                        invocations: invocation,
+                        transcript: last_path,
+                        never_started: false,
+                        started: ran,
+                        cost_reports,
+                    });
+                }
+            }
+            Acceptance::CompletedWithinBudget => {
+                let late = returned.is_some_and(|elapsed| elapsed > ask.timeout);
+                let refused = if output.timed_out || late {
+                    Some(Asked::Unavailable {
+                        status: OutcomeStatus::Timeout,
+                        detail: format!(
+                            "{} did not return within its {}s wall-clock budget",
+                            ask.pass,
+                            ask.timeout.as_secs()
+                        ),
+                        limit_message: None,
+                    })
+                } else if outcome.status != OutcomeStatus::Completed {
+                    Some(unavailable(outcome))
+                } else if output.output_limited {
+                    Some(Asked::Unavailable {
+                        status: OutcomeStatus::AgentError,
+                        detail: format!("{} exceeded the stdout/stderr output limit", ask.pass),
+                        limit_message: None,
+                    })
+                } else {
+                    None
+                };
+                if let Some(result) = refused {
+                    return Ok(AskOutcome {
+                        result,
+                        cost_usd: cost,
+                        invocations: invocation,
+                        transcript: last_path,
+                        never_started: false,
+                        started: ran,
+                        cost_reports,
+                    });
+                }
+                match judge(&answer) {
+                    Judged::Accepted(value) => {
+                        return Ok(AskOutcome {
+                            result: Asked::Accepted(value),
+                            cost_usd: cost,
+                            invocations: invocation,
+                            transcript: last_path,
+                            never_started: false,
+                            started: ran,
+                            cost_reports,
+                        });
+                    }
+                    Judged::Reask(text) => reask = text,
+                }
+            }
         }
     }
 
-    Ok(ReviewOutcome {
-        result: ReviewResult::Judged(Verdict {
+    Ok(AskOutcome {
+        result: Asked::Unanswered,
+        cost_usd: cost,
+        invocations: 2,
+        transcript: last_path,
+        never_started: false,
+        started: ran,
+        cost_reports,
+    })
+}
+
+pub fn run_review(
+    cx: &ReviewCx<'_>,
+    runner: &dyn Runner,
+    invocations: &ReviewInvocations,
+) -> Result<ReviewOutcome, UpstrokeError> {
+    let full_prompt = materialize_prompt(cx)?;
+    let started = Instant::now();
+    let suffix = cx.lens.file_suffix();
+    let transcript = cx
+        .reviews_dir
+        .join(format!("{}{suffix}-review.json", cx.stem));
+    let reask_transcript = cx
+        .reviews_dir
+        .join(format!("{}{suffix}-review-reask.json", cx.stem));
+    let settings_stem = format!("{}{suffix}-review", cx.stem);
+    let ask = Ask {
+        adapter: cx.adapter,
+        profile: &cx.profile,
+        workspace: cx.workspace,
+        settings_dir: cx.settings_dir,
+        settings_stem: &settings_stem,
+        transcripts: [&transcript, &reask_transcript],
+        timeout: cx.timeout,
+        clock: &|| started.elapsed(),
+        noun: "review",
+        pass: "review pass",
+        accept: Acceptance::AsReturned,
+    };
+    let mut judge = |answer: &str| match parse_verdict(answer) {
+        Some(verdict) => Judged::Accepted(verdict),
+        None => Judged::Reask(REASK_PROMPT.to_owned()),
+    };
+    let asked =
+        ask_twice(&ask, runner, invocations, &full_prompt, &mut judge).map_err(|e| e.error)?;
+    let result = match asked.result {
+        Asked::Accepted(verdict) => ReviewResult::Judged(verdict),
+        Asked::Unavailable {
+            status,
+            detail,
+            limit_message,
+        } => ReviewResult::Unavailable {
+            status,
+            detail,
+            limit_message,
+        },
+        Asked::Unanswered => ReviewResult::Judged(Verdict {
             pass: false,
             reasons: vec![
                 "reviewer did not return a parseable JSON verdict after a re-ask".to_owned(),
@@ -675,10 +890,13 @@ pub fn run_review(
             required_changes: Vec::new(),
             needs_human: false,
         }),
-        cost_usd: cost,
-        invocations: 2,
-        transcript: last_path,
-        never_started: false,
+    };
+    Ok(ReviewOutcome {
+        result,
+        cost_usd: asked.cost_usd,
+        invocations: asked.invocations,
+        transcript: asked.transcript,
+        never_started: asked.never_started,
     })
 }
 
@@ -2569,6 +2787,974 @@ mod tests {
             arities,
             [0_usize, 1, 2].into_iter().collect(),
             "the grid does not reach all three arities, so the invariance is untested at one of them"
+        );
+    }
+
+    struct Reply {
+        status: OutcomeStatus,
+        detail: &'static str,
+        cost_usd: Option<f64>,
+        session: Option<&'static str>,
+        after: Duration,
+        timed_out: bool,
+        output_limited: bool,
+        parse_after: Duration,
+    }
+
+    fn reply(status: OutcomeStatus, detail: &'static str) -> Reply {
+        Reply {
+            status,
+            detail,
+            cost_usd: None,
+            session: None,
+            after: Duration::ZERO,
+            timed_out: false,
+            output_limited: false,
+            parse_after: Duration::ZERO,
+        }
+    }
+
+    enum Call {
+        Reply(Reply),
+        Fails(crate::error::ProcessFate),
+    }
+
+    struct RunnerCall {
+        invocation: String,
+        timeout: Duration,
+        stdin: Vec<u8>,
+    }
+
+    struct Scripted {
+        calls: Vec<Call>,
+        built: std::sync::Mutex<Vec<(String, Option<String>)>>,
+        ran: std::sync::Mutex<Vec<RunnerCall>>,
+        fails_at: Option<ScriptedStage>,
+        stems: std::sync::Mutex<Vec<String>>,
+    }
+
+    fn scripted(calls: Vec<Call>) -> Scripted {
+        Scripted {
+            calls,
+            built: std::sync::Mutex::new(Vec::new()),
+            ran: std::sync::Mutex::new(Vec::new()),
+            fails_at: None,
+            stems: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    impl AgentAdapter for Scripted {
+        fn id(&self) -> &'static str {
+            "scripted"
+        }
+
+        fn probe(&self, _runner: &dyn Runner) -> Result<crate::agent::Caps, UpstrokeError> {
+            panic!("a scripted reviewer is not probed")
+        }
+
+        fn build(&self, run: &TaskRun) -> Result<crate::runner::CommandSpec, UpstrokeError> {
+            self.built
+                .lock()
+                .expect("the built commands")
+                .push((run.prompt.clone(), run.resume_session.clone()));
+            self.fail_at(ScriptedStage::Build)?;
+            Ok(crate::runner::CommandSpec::new("scripted-reviewer"))
+        }
+
+        fn parse(
+            &self,
+            out: &crate::agent::ProcessOutput,
+        ) -> Result<crate::ir::Outcome, UpstrokeError> {
+            self.fail_at(ScriptedStage::Parse)?;
+            let index: usize = out.stdout.parse().expect("a call index");
+            let Some(Call::Reply(reply)) = self.calls.get(index) else {
+                panic!("call {index} has no scripted reply")
+            };
+            std::thread::sleep(reply.parse_after);
+            Ok(crate::ir::Outcome {
+                status: reply.status,
+                diff: String::new(),
+                detail: Some(reply.detail.to_owned()),
+                session_id: reply.session.map(str::to_owned),
+                usage: None,
+                cost_usd: reply.cost_usd,
+                transcript_path: PathBuf::new(),
+                duration: out.duration,
+            })
+        }
+
+        fn materialize_permissions(
+            &self,
+            _profile: &WorkerProfile,
+            _gate_cmds: &[String],
+            _dir: &Path,
+            stem: &str,
+        ) -> Result<Option<PathBuf>, UpstrokeError> {
+            self.stems
+                .lock()
+                .expect("the stems given")
+                .push(stem.to_owned());
+            self.fail_at(ScriptedStage::Permissions)?;
+            Ok(None)
+        }
+    }
+
+    impl crate::runner::contract::tests::InlineRunner for Scripted {
+        fn run_inline(
+            &self,
+            request: &RunnerRequest,
+        ) -> Result<crate::agent::ProcessOutput, crate::runner::RunnerError> {
+            let mut ran = self.ran.lock().expect("the calls run");
+            let index = ran.len();
+            ran.push(RunnerCall {
+                invocation: request.invocation.render(),
+                timeout: request.timeout,
+                stdin: request.command.stdin.clone(),
+            });
+            drop(ran);
+            match self.calls.get(index) {
+                Some(Call::Reply(reply)) => {
+                    std::thread::sleep(reply.after);
+                    Ok(crate::agent::ProcessOutput {
+                        code: Some(0),
+                        stdout: index.to_string(),
+                        stderr: String::new(),
+                        duration: reply.after,
+                        timed_out: reply.timed_out,
+                        output_limited: reply.output_limited,
+                    })
+                }
+                Some(Call::Fails(fate)) => Err(crate::runner::RunnerError::new(
+                    &request.invocation,
+                    *fate,
+                    UpstrokeError::Agent {
+                        message: "scripted runner failure".to_owned(),
+                    },
+                )),
+                None => panic!("no call {index} was scripted"),
+            }
+        }
+    }
+
+    fn ask_scripted(
+        helper: &Scripted,
+        root: &Path,
+        timeout: Duration,
+        accept: Acceptance,
+    ) -> (Result<AskOutcome<()>, AskError>, u32) {
+        let started = Instant::now();
+        ask_scripted_on(helper, root, timeout, accept, &|| started.elapsed())
+    }
+
+    fn ask_scripted_on(
+        helper: &Scripted,
+        root: &Path,
+        timeout: Duration,
+        accept: Acceptance,
+        clock: &dyn Fn() -> Duration,
+    ) -> (Result<AskOutcome<()>, AskError>, u32) {
+        let profile = profile_for("scripted", "test-model", "review", Effort::High);
+        let transcript = root.join("scripted-review.json");
+        let reask_transcript = root.join("scripted-review-reask.json");
+        let ask = Ask {
+            adapter: helper,
+            profile: &profile,
+            workspace: root,
+            settings_dir: root,
+            settings_stem: "scripted-review",
+            transcripts: [&transcript, &reask_transcript],
+            timeout,
+            clock,
+            noun: "review",
+            pass: "review pass",
+            accept,
+        };
+        let mut judged = 0;
+        let mut judge = |answer: &str| {
+            judged += 1;
+            if answer == "yes" {
+                Judged::Accepted(())
+            } else {
+                Judged::Reask("answer yes".to_owned())
+            }
+        };
+        let asked = ask_twice(&ask, helper, &review_ids(), "first prompt", &mut judge);
+        (asked, judged)
+    }
+
+    #[test]
+    fn as_returned_takes_an_accepted_answer_from_a_failed_status_as_master_did() {
+        let tree = review_tree("review-as-returned");
+        let root = tree.path().to_path_buf();
+        let limited = Reply {
+            cost_usd: Some(0.25),
+            ..reply(OutcomeStatus::RateLimited, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let budget = Duration::from_secs(60);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+        let outcome = asked.expect("an accepted answer is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the judge's acceptance stands: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(judged, 1, "the judge read the answer once");
+
+        let task = task();
+        let fenced = "```json\n{\"pass\": true, \"reasons\": [], \"required_changes\": []}\n```";
+        let passing = Call::Reply(reply(OutcomeStatus::RateLimited, fenced));
+        let helper = scripted(vec![passing]);
+        let cx = ReviewCx {
+            adapter: &helper,
+            profile: profile_for("scripted", "test-model", "review", Effort::High),
+            lens: Lens::Acceptance,
+            task: ReviewSubject::of(&task),
+            diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+            artifacts: &[],
+            decisions: &[],
+            workspace: &root,
+            settings_dir: &root,
+            reviews_dir: &root,
+            stem: "as-returned".to_owned(),
+            timeout: budget,
+        };
+        let outcome = run_review(&cx, &helper, &review_ids()).expect("a judged review");
+        match outcome.result {
+            ReviewResult::Judged(verdict) => assert!(verdict.pass, "{verdict:?}"),
+            other => panic!("the verdict stands despite the status: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+    }
+
+    #[test]
+    fn completed_within_budget_does_not_ask_its_judge_about_a_reply_that_did_not_complete() {
+        let tree = review_tree("review-not-completed");
+        let root = tree.path().to_path_buf();
+        let limited = Reply {
+            cost_usd: Some(0.25),
+            ..reply(OutcomeStatus::RateLimited, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::CompletedWithinBudget;
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a reply that did not complete is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::RateLimited,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, "yes"),
+            other => panic!("the reply's own status stands: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(outcome.started, 1);
+        assert_eq!(outcome.cost_reports, 1);
+        assert_eq!(judged, 0, "the judge was not asked");
+    }
+
+    #[test]
+    fn completed_within_budget_refuses_a_reply_that_returned_after_the_budget_and_as_returned_takes_it()
+     {
+        let tree = review_tree("review-late-reply");
+        let root = tree.path().to_path_buf();
+        let late = || reply(OutcomeStatus::Completed, "yes");
+        let budget = Duration::from_secs(60);
+        let elapsed = |helper: &Scripted| {
+            if helper.ran.lock().expect("the calls run").is_empty() {
+                Duration::ZERO
+            } else {
+                budget + Duration::from_secs(1)
+            }
+        };
+        let refusal = "review pass did not return within its 60s wall-clock budget";
+
+        let helper = scripted(vec![Call::Reply(late())]);
+        let accept = Acceptance::CompletedWithinBudget;
+        let clock = || elapsed(&helper);
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
+        let outcome = asked.expect("a late reply is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::Timeout,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, refusal),
+            other => panic!("a reply past the budget is refused: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(judged, 0, "the judge was not asked");
+        assert_eq!(
+            helper.timeouts(),
+            [budget],
+            "the clock read zero before the call, so the call had the whole budget"
+        );
+
+        let helper = scripted(vec![Call::Reply(late())]);
+        let accept = Acceptance::AsReturned;
+        let clock = || {
+            assert!(
+                helper.ran.lock().expect("the calls run").is_empty(),
+                "AsReturned read the clock after the call"
+            );
+            elapsed(&helper)
+        };
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
+        let outcome = asked.expect("as returned, a late reply is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("as returned, the late reply is judged: {other:?}"),
+        }
+        assert_eq!(judged, 1, "the judge read the late reply");
+    }
+
+    #[test]
+    fn started_counts_a_call_that_ran_and_whose_output_was_lost_and_an_error_keeps_the_first_calls_cost()
+     {
+        use crate::error::ProcessFate;
+
+        let tree = review_tree("review-started");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::AsReturned;
+        let first = || {
+            Call::Reply(Reply {
+                cost_usd: Some(0.25),
+                session: Some("s-1"),
+                ..reply(OutcomeStatus::Completed, "no")
+            })
+        };
+
+        let gone = scripted(vec![Call::Fails(ProcessFate::Gone)]);
+        let (asked, _) = ask_scripted(&gone, &root, budget, accept);
+        let outcome = asked.expect("(a) a call whose output was lost is unavailable");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert!(detail.starts_with("review process failed: "), "{detail}"),
+            other => panic!("(a) unexpected result: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 0);
+        assert_eq!(outcome.started, 1, "(a) the call ran");
+        assert!(!outcome.never_started);
+
+        let unresolved = scripted(vec![first(), Call::Fails(ProcessFate::Unresolved)]);
+        let (asked, _) = ask_scripted(&unresolved, &root, budget, accept);
+        let failed = asked.expect_err("(b) a call that may still run is the caller's error");
+        assert!(
+            matches!(
+                failed.error,
+                UpstrokeError::Runner {
+                    fate: ProcessFate::Unresolved,
+                    ..
+                }
+            ),
+            "{failed:?}"
+        );
+        assert_eq!(failed.started, 2);
+        assert_eq!(failed.cost_usd, Some(0.25), "(b) the first call's cost");
+        assert_eq!(failed.cost_reports, 1);
+
+        let second = Call::Reply(reply(OutcomeStatus::Completed, "no"));
+        let unanswered = scripted(vec![first(), second]);
+        let (asked, _) = ask_scripted(&unanswered, &root, budget, accept);
+        let outcome = asked.expect("(c) two refused answers are not an error");
+        assert!(matches!(outcome.result, Asked::Unanswered), "{outcome:?}");
+        assert_eq!(outcome.invocations, 2);
+        assert_eq!(outcome.started, 2);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+        assert_eq!(outcome.cost_reports, 1);
+
+        let never = scripted(vec![first(), Call::Fails(ProcessFate::NeverStarted)]);
+        let (asked, _) = ask_scripted(&never, &root, budget, accept);
+        let outcome = asked.expect("(d) a call that never started is unavailable");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert!(detail.starts_with("review process failed: "), "{detail}"),
+            other => panic!("(d) unexpected result: {other:?}"),
+        }
+        assert!(outcome.never_started);
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(outcome.started, 1);
+        assert_eq!(outcome.cost_usd, Some(0.25));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum ScriptedStage {
+        Permissions,
+        Build,
+        Parse,
+    }
+
+    impl Scripted {
+        fn fail_at(&self, stage: ScriptedStage) -> Result<(), UpstrokeError> {
+            if self.fails_at == Some(stage) {
+                return Err(UpstrokeError::Agent {
+                    message: format!("scripted {stage:?} failure"),
+                });
+            }
+            Ok(())
+        }
+
+        fn timeouts(&self) -> Vec<Duration> {
+            self.ran
+                .lock()
+                .expect("the calls run")
+                .iter()
+                .map(|call| call.timeout)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn a_second_judge_drives_the_same_two_invocations_with_its_own_reask_text() {
+        let tree = review_tree("review-second-judge");
+        let root = tree.path().to_path_buf();
+        let profile = profile_for("scripted", "test-model", "review", Effort::High);
+        let transcript = root.join("judge-review.json");
+        let reask_transcript = root.join("judge-review-reask.json");
+        for (accept, session) in [
+            (Acceptance::AsReturned, Some("s-1")),
+            (Acceptance::AsReturned, None),
+            (Acceptance::CompletedWithinBudget, Some("s-1")),
+            (Acceptance::CompletedWithinBudget, None),
+        ] {
+            let reasked = match session {
+                Some(_) => "second judge: answer yes",
+                None => "first prompt\nsecond judge: answer yes",
+            };
+            let first = Reply {
+                session,
+                ..reply(OutcomeStatus::Completed, "no")
+            };
+            let yes = reply(OutcomeStatus::Completed, "yes");
+            let helper = scripted(vec![Call::Reply(first), Call::Reply(yes)]);
+            let ask = Ask {
+                adapter: &helper,
+                profile: &profile,
+                workspace: &root,
+                settings_dir: &root,
+                settings_stem: "judge-review",
+                transcripts: [&transcript, &reask_transcript],
+                timeout: Duration::from_secs(60),
+                clock: &|| {
+                    if helper.ran.lock().expect("the calls run").is_empty() {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(10)
+                    }
+                },
+                noun: "review",
+                pass: "review pass",
+                accept,
+            };
+            let mut judge = |answer: &str| match answer {
+                "yes" => Judged::Accepted(()),
+                "no" => Judged::Reask("second judge: answer yes".to_owned()),
+                other => panic!("{accept:?} {session:?}: the second judge read {other:?}"),
+            };
+            let outcome = ask_twice(&ask, &helper, &review_ids(), "first prompt", &mut judge)
+                .expect("the second judge's acceptance is not an error");
+            match outcome.result {
+                Asked::Accepted(()) => {}
+                other => panic!("{accept:?} {session:?}: the second judge accepts yes: {other:?}"),
+            }
+            assert_eq!(outcome.invocations, 2, "{accept:?} {session:?}");
+            assert_eq!(
+                *helper.built.lock().expect("the built commands"),
+                [
+                    ("first prompt".to_owned(), None),
+                    (reasked.to_owned(), session.map(str::to_owned)),
+                ],
+                "{accept:?} {session:?}"
+            );
+            assert_eq!(
+                helper
+                    .ran
+                    .lock()
+                    .expect("the calls run")
+                    .iter()
+                    .map(|call| call.invocation.as_str())
+                    .collect::<Vec<_>>(),
+                ["k0.g0.a1.review_pass0.o0", "k0.g0.a1.review_reask0.o0"],
+                "{accept:?} {session:?}"
+            );
+            assert_eq!(
+                helper.timeouts(),
+                [Duration::from_secs(60), Duration::from_secs(50)],
+                "{accept:?} {session:?}: the re-ask gets what the first call left"
+            );
+        }
+    }
+
+    #[test]
+    fn two_refused_replies_end_unanswered_and_the_review_maps_that_to_its_failing_verdict() {
+        let tree = review_tree("review-give-up");
+        let root = tree.path().to_path_buf();
+        let no = || Call::Reply(reply(OutcomeStatus::Completed, "no"));
+        let budget = Duration::from_secs(60);
+
+        let helper = scripted(vec![no(), no()]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+        let outcome = asked.expect("two refused replies are not an error");
+        assert!(matches!(outcome.result, Asked::Unanswered), "{outcome:?}");
+        assert_eq!(outcome.invocations, 2);
+        assert_eq!(judged, 2, "the judge read both replies");
+
+        let task = task();
+        let helper = scripted(vec![no(), no()]);
+        let cx = ReviewCx {
+            adapter: &helper,
+            profile: profile_for("scripted", "test-model", "review", Effort::High),
+            lens: Lens::Acceptance,
+            task: ReviewSubject::of(&task),
+            diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+            artifacts: &[],
+            decisions: &[],
+            workspace: &root,
+            settings_dir: &root,
+            reviews_dir: &root,
+            stem: "give-up".to_owned(),
+            timeout: budget,
+        };
+        let outcome = run_review(&cx, &helper, &review_ids()).expect("a judged review");
+        let reason = "reviewer did not return a parseable JSON verdict after a re-ask";
+        match outcome.result {
+            ReviewResult::Judged(verdict) => {
+                assert!(!verdict.pass, "the give-up fails: {verdict:?}");
+                assert_eq!(verdict.reasons, [reason]);
+                assert!(verdict.required_changes.is_empty(), "{verdict:?}");
+                assert!(!verdict.needs_human, "{verdict:?}");
+            }
+            other => panic!("two refused replies are a failing verdict: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 2);
+        assert_eq!(outcome.transcript, root.join("give-up-review-reask.json"));
+    }
+
+    #[test]
+    fn the_review_keeps_each_stage_text_and_file_name_it_had() {
+        use crate::error::ProcessFate;
+
+        let task = task();
+        let tree = review_tree("review-stage-texts");
+        let root = tree.path().to_path_buf();
+        let blocked = root.join("reviews-not-a-directory");
+        std::fs::write(&blocked, "blocks transcript writes\n").expect("block transcript writes");
+        let review_with = |helper: &Scripted, reviews_dir: &Path, timeout: Duration| {
+            let cx = ReviewCx {
+                adapter: helper,
+                profile: profile_for("scripted", "test-model", "review", Effort::High),
+                lens: Lens::Acceptance,
+                task: ReviewSubject::of(&task),
+                diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+                artifacts: &[],
+                decisions: &[],
+                workspace: &root,
+                settings_dir: &root,
+                reviews_dir,
+                stem: "pin".to_owned(),
+                timeout,
+            };
+            run_review(&cx, helper, &review_ids()).expect("a review outcome")
+        };
+        let no = || Call::Reply(reply(OutcomeStatus::Completed, "no"));
+
+        for (fails_at, calls, reviews_dir, expected) in [
+            (
+                Some(ScriptedStage::Permissions),
+                Vec::new(),
+                root.as_path(),
+                "review permission setup failed: ",
+            ),
+            (
+                Some(ScriptedStage::Build),
+                Vec::new(),
+                root.as_path(),
+                "review command setup failed: ",
+            ),
+            (
+                None,
+                vec![Call::Fails(ProcessFate::Gone)],
+                root.as_path(),
+                "review process failed: ",
+            ),
+            (
+                None,
+                vec![no()],
+                blocked.as_path(),
+                "review transcript write failed: ",
+            ),
+            (
+                Some(ScriptedStage::Parse),
+                vec![no()],
+                root.as_path(),
+                "review response parsing failed: ",
+            ),
+        ] {
+            let helper = Scripted {
+                fails_at,
+                ..scripted(calls)
+            };
+            let outcome = review_with(&helper, reviews_dir, Duration::from_secs(60));
+            match outcome.result {
+                ReviewResult::Unavailable {
+                    status: OutcomeStatus::AgentError,
+                    detail,
+                    limit_message: None,
+                } => assert!(detail.starts_with(expected), "{expected}: {detail}"),
+                other => panic!("{expected}: unexpected review result: {other:?}"),
+            }
+        }
+
+        let exhausted = "review pass exhausted its 0s wall-clock budget before invocation 1";
+        let outcome = review_with(&scripted(Vec::new()), root.as_path(), Duration::ZERO);
+        match outcome.result {
+            ReviewResult::Unavailable {
+                status: OutcomeStatus::Timeout,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, exhausted),
+            other => panic!("a zero budget is exhausted before the call: {other:?}"),
+        }
+
+        let reviews = root.join("reviews");
+        std::fs::create_dir(&reviews).expect("a reviews directory");
+        let helper = scripted(vec![no(), no()]);
+        let outcome = review_with(&helper, reviews.as_path(), Duration::from_secs(60));
+        for name in ["pin-review.json", "pin-review-reask.json"] {
+            assert!(reviews.join(name).is_file(), "no {name}");
+        }
+        assert_eq!(outcome.transcript, reviews.join("pin-review-reask.json"));
+        let stems = helper.stems.lock().expect("the stems given");
+        assert_eq!(*stems, ["pin-review"]);
+    }
+
+    #[test]
+    fn completed_within_budget_does_not_ask_its_judge_about_a_capture_marked_timed_out_or_limited()
+    {
+        let tree = review_tree("review-marked-capture");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        for (timed_out, output_limited, status, refusal) in [
+            (
+                true,
+                false,
+                OutcomeStatus::Timeout,
+                "review pass did not return within its 60s wall-clock budget",
+            ),
+            (
+                false,
+                true,
+                OutcomeStatus::AgentError,
+                "review pass exceeded the stdout/stderr output limit",
+            ),
+        ] {
+            let marked = || Reply {
+                timed_out,
+                output_limited,
+                ..reply(OutcomeStatus::Completed, "yes")
+            };
+
+            let helper = scripted(vec![Call::Reply(marked())]);
+            let accept = Acceptance::CompletedWithinBudget;
+            let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+            let outcome = asked.expect("a marked capture is not an error");
+            match outcome.result {
+                Asked::Unavailable {
+                    status: refused,
+                    detail,
+                    limit_message: None,
+                } => assert_eq!((refused, detail.as_str()), (status, refusal)),
+                other => panic!("{refusal}: the marked capture is refused: {other:?}"),
+            }
+            assert_eq!(outcome.invocations, 1, "{refusal}");
+            assert_eq!(judged, 0, "{refusal}: the judge was not asked");
+
+            let helper = scripted(vec![Call::Reply(marked())]);
+            let (asked, judged) = ask_scripted(&helper, &root, budget, Acceptance::AsReturned);
+            let outcome = asked.expect("as returned, a marked capture is not an error");
+            match outcome.result {
+                Asked::Accepted(()) => {}
+                other => panic!("{refusal}: as returned, the capture is judged: {other:?}"),
+            }
+            assert_eq!(outcome.invocations, 1, "{refusal}");
+            assert_eq!(judged, 1, "{refusal}: the judge read the capture once");
+        }
+    }
+
+    #[test]
+    fn the_budget_is_measured_from_the_callers_instant() {
+        let tree = review_tree("review-callers-instant");
+        let root = tree.path().to_path_buf();
+        let profile = profile_for("scripted", "test-model", "review", Effort::High);
+        let transcript = root.join("instant-review.json");
+        let reask_transcript = root.join("instant-review-reask.json");
+        let yes = Call::Reply(reply(OutcomeStatus::Completed, "yes"));
+        let helper = scripted(vec![yes]);
+        let ask = Ask {
+            adapter: &helper,
+            profile: &profile,
+            workspace: &root,
+            settings_dir: &root,
+            settings_stem: "instant-review",
+            transcripts: [&transcript, &reask_transcript],
+            timeout: Duration::from_secs(10),
+            clock: &|| Duration::from_secs(8),
+            noun: "review",
+            pass: "review pass",
+            accept: Acceptance::AsReturned,
+        };
+        let mut judged = 0;
+        let mut judge = |answer: &str| {
+            judged += 1;
+            if answer == "yes" {
+                Judged::Accepted(())
+            } else {
+                Judged::Reask("answer yes".to_owned())
+            }
+        };
+        let asked = ask_twice(&ask, &helper, &review_ids(), "first prompt", &mut judge);
+        let outcome = asked.expect("an accepted answer is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the caller's budget still had room: {other:?}"),
+        }
+        assert_eq!(judged, 1, "the judge read the answer once");
+        assert_eq!(
+            helper.timeouts(),
+            [Duration::from_secs(2)],
+            "the call had two seconds: the ten-second budget less the caller's eight"
+        );
+    }
+
+    #[test]
+    fn the_clock_is_read_when_the_call_returns_so_slow_parsing_cannot_make_a_reply_late() {
+        let tree = review_tree("review-slow-parse");
+        let root = tree.path().to_path_buf();
+        let slow = Reply {
+            after: Duration::ZERO,
+            parse_after: Duration::from_millis(3500),
+            ..reply(OutcomeStatus::Completed, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(slow)]);
+        let budget = Duration::from_secs(3);
+        let accept = Acceptance::CompletedWithinBudget;
+        let start = std::cell::OnceCell::new();
+        let clock = || start.get_or_init(Instant::now).elapsed();
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
+        let outcome = asked.expect("a slowly parsed reply is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the reply returned within its budget: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1);
+        assert_eq!(judged, 1, "the judge read the reply once");
+    }
+
+    #[test]
+    fn a_transcript_write_that_outlasts_the_budget_cannot_make_a_returned_reply_late() {
+        let tree = review_tree("review-write-window");
+        let root = tree.path().to_path_buf();
+        let transcript = root.join("scripted-review.json");
+        let budget = Duration::from_secs(60);
+        let clock = || {
+            if transcript.is_file() {
+                budget + Duration::from_secs(1)
+            } else {
+                Duration::ZERO
+            }
+        };
+        let yes = Call::Reply(reply(OutcomeStatus::Completed, "yes"));
+        let helper = scripted(vec![yes]);
+        let accept = Acceptance::CompletedWithinBudget;
+        assert!(
+            !transcript.is_file(),
+            "before the call, the transcript is not a file"
+        );
+        let (asked, judged) = ask_scripted_on(&helper, &root, budget, accept, &clock);
+        let outcome = asked.expect("a reply whose write outlasts the budget is not an error");
+        match outcome.result {
+            Asked::Accepted(()) => {}
+            other => panic!("the clock is read before the transcript write: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 1, "the judge read the reply once");
+        assert!(
+            transcript.is_file(),
+            "after the call, the transcript is a file"
+        );
+        assert!(
+            clock() > budget,
+            "after the write, the same clock reads past the budget"
+        );
+    }
+
+    #[test]
+    fn completed_within_budget_refuses_a_timeout_before_a_failed_status_and_a_failed_status_before_the_output_limit()
+     {
+        let tree = review_tree("review-refusal-order");
+        let root = tree.path().to_path_buf();
+        let budget = Duration::from_secs(60);
+        let accept = Acceptance::CompletedWithinBudget;
+        let refusal = "review pass did not return within its 60s wall-clock budget";
+
+        let marked = Reply {
+            timed_out: true,
+            output_limited: true,
+            ..reply(OutcomeStatus::AgentError, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(marked)]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a marked capture with a failed status is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::Timeout,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, refusal, "the budget's refusal, not the status's"),
+            other => panic!("a timeout is refused before a failed status: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 0, "the judge was not asked about the timeout");
+
+        let limited = Reply {
+            output_limited: true,
+            ..reply(OutcomeStatus::AgentError, "yes")
+        };
+        let helper = scripted(vec![Call::Reply(limited)]);
+        let (asked, judged) = ask_scripted(&helper, &root, budget, accept);
+        let outcome = asked.expect("a limited capture with a failed status is not an error");
+        match outcome.result {
+            Asked::Unavailable {
+                status: OutcomeStatus::AgentError,
+                detail,
+                limit_message: None,
+            } => assert_eq!(detail, "yes", "the outcome's own detail, not the limit's"),
+            other => panic!("a failed status is refused before the limit: {other:?}"),
+        }
+        assert_eq!(outcome.invocations, 1, "one invocation, no re-ask");
+        assert_eq!(judged, 0, "the judge was not asked about the failure");
+    }
+
+    #[test]
+    fn a_second_opinion_reask_sends_the_reask_text_exactly_and_writes_its_own_reask_transcript() {
+        const REASK_TEXT: &str = "Your previous answer did not contain a parseable verdict. \
+            Reply with NOTHING except a single fenced JSON block, replacing every placeholder:\n\
+            \n\
+            ```json\n\
+            {\"pass\": <true or false>, \"reasons\": [<why>], \"required_changes\": \
+            [<what must change>], \"needs_human\": <true or false>}\n\
+            ```\n";
+
+        let task = task();
+        let tree = review_tree("review-reask-pins");
+        let root = tree.path().to_path_buf();
+        let review_with = |helper: &Scripted, reviews_dir: &Path| {
+            let cx = ReviewCx {
+                adapter: helper,
+                profile: profile_for("scripted", "test-model", "review", Effort::High),
+                lens: Lens::SecondOpinion,
+                task: ReviewSubject::of(&task),
+                diff: "diff --git a/a.rs b/a.rs\n+++ b/a.rs\n+fn x() {}\n",
+                artifacts: &[],
+                decisions: &[],
+                workspace: &root,
+                settings_dir: &root,
+                reviews_dir,
+                stem: "pin".to_owned(),
+                timeout: Duration::from_secs(60),
+            };
+            run_review(&cx, helper, &review_ids()).expect("a review outcome")
+        };
+        let no = || Call::Reply(reply(OutcomeStatus::Completed, "no"));
+        let names = [
+            "pin-second-opinion-review.json",
+            "pin-second-opinion-review-reask.json",
+        ];
+
+        let plain = root.join("reviews-plain");
+        std::fs::create_dir(&plain).expect("a reviews directory without a session");
+        let helper = scripted(vec![no(), no()]);
+        let outcome = review_with(&helper, plain.as_path());
+        let built = helper.built.lock().expect("the built commands");
+        assert_eq!(built.len(), 2, "the pass and its one re-ask were built");
+        let first = &built[0].0;
+        assert_eq!(
+            built[1].0,
+            format!("{first}\n{REASK_TEXT}"),
+            "without a session, the re-ask is the first prompt, a newline and the re-ask text"
+        );
+        assert_eq!(built[1].1, None, "without a session, nothing is resumed");
+        let ran = helper.ran.lock().expect("the calls run");
+        assert_eq!(ran.len(), 2, "without a session, two calls ran");
+        for (i, call) in ran.iter().enumerate() {
+            let prompt = built[i].0.as_bytes();
+            assert!(
+                call.stdin == prompt,
+                "without a session, call {i}'s stdin has {} bytes, its prompt {}",
+                call.stdin.len(),
+                prompt.len()
+            );
+        }
+        for name in names {
+            assert!(
+                plain.join(name).is_file(),
+                "without a session, {name} is a file in its reviews directory"
+            );
+        }
+        assert_eq!(
+            outcome.transcript,
+            plain.join(names[1]),
+            "without a session, the outcome's transcript is the re-ask's"
+        );
+        assert_eq!(
+            *helper.stems.lock().expect("the stems given"),
+            ["pin-second-opinion-review"],
+            "the settings stem carries the second opinion's suffix"
+        );
+
+        let resumed = root.join("reviews-session");
+        std::fs::create_dir(&resumed).expect("a reviews directory with a session");
+        let first_reply = Reply {
+            session: Some("pin-session"),
+            ..reply(OutcomeStatus::Completed, "no")
+        };
+        let helper = scripted(vec![Call::Reply(first_reply), no()]);
+        let outcome = review_with(&helper, resumed.as_path());
+        let built = helper.built.lock().expect("the built commands");
+        assert_eq!(
+            built[1].0, REASK_TEXT,
+            "with a session, the re-ask is the re-ask text alone"
+        );
+        assert_eq!(
+            built[1].1.as_deref(),
+            Some("pin-session"),
+            "with a session, the re-ask resumes the first reply's session"
+        );
+        let ran = helper.ran.lock().expect("the calls run");
+        assert_eq!(ran.len(), 2, "with a session, two calls ran");
+        for (i, call) in ran.iter().enumerate() {
+            let prompt = built[i].0.as_bytes();
+            assert!(
+                call.stdin == prompt,
+                "with a session, call {i}'s stdin has {} bytes, its prompt {}",
+                call.stdin.len(),
+                prompt.len()
+            );
+        }
+        assert_eq!(
+            outcome.transcript,
+            resumed.join(names[1]),
+            "with a session, the outcome's transcript is the re-ask's"
         );
     }
 }

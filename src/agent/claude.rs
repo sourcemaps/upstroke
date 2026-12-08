@@ -477,7 +477,7 @@ fn parse_usage(payload: &Value) -> Option<Usage> {
     })
 }
 
-const CLI: &str = "claude";
+pub(crate) const CLI: &str = "claude";
 
 const INSTALL_HINT: &str = "Install Claude Code there, or select a different agent.";
 

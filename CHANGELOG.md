@@ -2,23 +2,97 @@
 
 ## Unreleased
 
+- A question is shown with its control characters made visible wherever `upstroke` prints it to a
+  terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
+  detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
+  way. A tab or carriage return is shown as a space, a line feed breaks the line within a question's
+  context and is shown as a space anywhere else, and any other control character is shown as its
+  `\u{..}` escape; each was printed as it was, so a task's title, an acceptance criterion or an
+  agent's words could move the cursor or clear the screen. What is recorded is unchanged.
+- A warning or refusal the pools file's reader writes about a pool names a pool whose name is longer
+  than 64 characters by that length alone, as `[pools.<redacted: N characters>]`; it printed the
+  name whole at any length. A name of 64 characters or fewer is named whole as before, the pool
+  keeps its name, and the capacity report and `capacity --windows` print it as they did.
+- The note naming the settings a machine-level file supplies measures a dotted path as one name.
+  When the keys after the section, joined by dots, run past 64 characters, the note shows the
+  section and `<redacted: N characters>` and none of the path's text; each key was measured alone,
+  so a long string holding dots was printed whole when every part fit. An unknown `[routing]` kind
+  of 59 to 64 characters with a `chain` beneath it is now named by length, and a longer one shows
+  the path's length, not the kind's.
+- A refusal the TOML parser or serde writes measures each name whole. An unknown, repeated or dotted
+  key past 64 characters and an unknown variant past 16 are named as `<redacted: N characters>`,
+  also when the name holds a backtick or the parser's own words; a key of 64 characters or fewer
+  that holds a backtick is now named whole, where a piece of it past 16 characters was hidden. Where
+  the parser names a table (the path after a repeated key, the name in a header that repeats a
+  header or a key) the bound is 16 characters as the message shows the name; a header's name was
+  held to 64. After a repeated or dotted key that holds a backtick, named or given by its length,
+  the parser's words that follow it are printed, where before a length could hide them: `in table`
+  and a table path within that bound, `in document root`, or `attempted to extend non-table type`
+  and the type the parser names, such as `(boolean)`. A repeated key in a table is matched against
+  the file at the error's position, and a run that holds a backtick and cannot be matched is
+  withheld whole. The names such a refusal lists as expected are the schema's own and are printed
+  whole; a long one was given by its length.
+- A configuration key longer than 64 characters is no longer printed whole by the loader's own
+  messages: the warning for an unknown key in a pool of the pools file, the refusals of an unknown
+  key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]`, the refusal of a
+  `[runner.credential_volumes]` entry with an empty agent id or volume name, the warning for an
+  unknown `[routing]` kind and the note naming the settings a machine-level file supplies name it
+  as `<redacted: N characters>`. A key of 64 characters or fewer is still named whole, with one
+  exception: that note gives the keys after a path's section by length when, joined by dots, they
+  run past 64 characters (the entry above).
+- `upstroke capacity --windows` is new: it asks each Claude Code and Codex subscription pool's own
+  CLI for its five-hour and weekly windows, and Claude Code's also for its per-model windows (a
+  Codex pool gives only their state), and prints them as one JSON document. It calls
+  no model, stores nothing and reads no credential store; nothing routes on it. A pool is asked only
+  on the host runner: when the configuration names the container runner, each Claude Code or Codex
+  subscription pool reads `not-asked` (`runner-is-container`). A Claude Code pool with no profile is
+  not asked when the inherited `CLAUDE_CONFIG_DIR` is empty or relative, and a Codex pool when the
+  inherited `CODEX_HOME` is (`profile-not-absolute`, unless an earlier reason applies). A Codex pool
+  is asked under the inherited `CODEX_HOME`, and one that names a profile is not asked
+  (`profile-not-supported-for-agent`). A Codex reading's `as_of` is null: Codex's answer carries no
+  time. The command reads the configuration with a fresh run's loader and stops on what that
+  loader refuses, printing the refusal alone; beyond the profile's own checks it does not make a
+  run's pre-flight checks, it does not read a resumed run's recorded runner, and with `--pools`
+  naming a file in another directory it reads the machine-level settings beside that file.
+- `upstroke status`, and the report `run` and `resume` print when they end, now list the
+  `plan_amended` records in a schema-4 run's log under `amendments (N):`, one line each: its id, how
+  it reached the run, the tasks it edits and its basis, each quoted as the log holds it. A run with
+  none prints what it printed before.
 - The `error:` text of a command stopped by an error now indents every line after its first by two
   spaces, and prints a carriage return or tab as one space and any other control character but a
   line feed as its `\u{..}` escape (`PR454-AMENDMENT-ID-TERMINAL-CONTROLS`).
 - `upstroke amend <run> <file> --dry-run` is new: it says whether a run would admit an edit file's
-  changes to its tasks' text, and appends and writes nothing. Applying an edit is not built.
+  changes to its tasks' text, and appends and writes nothing.
 - `upstroke amend <run> <file> --dry-run` now gives a run stopped at its budget the command the
-  run-end report gives, `upstroke resume <id> --budget <usd>`, and reads an edit file piped to it to
-  its end, as `validate` reads a plan (`PR458-BUDGET-RESUME-OMITS-CEILING`,
+  run-end report gives for the stop's kind, `upstroke resume <id> --budget <usd>` for a stop at the
+  run ceiling and `upstroke resume <id>` for a stop at a task ceiling, and reads an edit file piped
+  to it to its end, as `validate` reads a plan (`PR458-BUDGET-RESUME-OMITS-CEILING`,
   `PR458-PIPE-EDIT-READ-AS-EMPTY`).
-- The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text; nothing
-  writes one yet.
+- The report `run` and `resume` print when a run stops at a task ceiling, and `upstroke status` of a
+  legacy run so stopped, now give `upstroke resume <id>` rather than `upstroke resume <id> --budget
+  <usd>`, which replaced the run ceiling and left the task ceiling that stopped the run; raise
+  `[budgets] task_usd` and resume. For a schema-4 run, a note line under the command, there and in
+  `upstroke amend --dry-run`'s answer, says a run ceiling given on an earlier command line and a
+  config given to an earlier resume are not kept by that resume, and to give them again on that
+  command; a legacy run gets no note (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`).
+- `upstroke resume <run> --amend <file> [--basis <text>]` is new: before it dispatches anything, the
+  resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
+  ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
+  run.
+- `upstroke resume --amend` now refuses, with no amendment appended and nothing dispatched, an edit
+  whose offer read a task the run no longer holds as read; the offer's last printed line says the
+  resume checks this (`PR466-OFFER-OMITS-INTERVENING-FIELD-CHANGES`).
+- An edit file's `needs=` or `out=` written empty over a task that has names there is now a file
+  problem, in `upstroke amend --dry-run` and `upstroke resume --amend` alike
+  (`PR466-EMPTY-ARTIFACT-LISTS-ARE-IGNORED`).
+- The schema-4 fold now admits or refuses a `plan_amended` record that edits tasks' text.
 - Capacity is now tracked for the machine rather than for a repository; `[capacity] scope = "repo"`
   or `upstroke capacity --scope repo` folds only this repository. Nothing routes on any of this yet.
   Only an attempt that passed, in a run of any schema, clears another run's rate limit on its pool,
   and only when its worker finished after that limit was met.
 - `upstroke capacity --refresh` is new: the capacity tracker, asking each pool's `usage_provider`
-  for this month's draw (`usage_token_env`, `usage_account`); no other command reaches a network.
+  for this month's draw (`usage_token_env`, `usage_account`); no other command makes a network
+  request of its own.
 - Settings now have a machine level: `~/.upstroke/upstroke.toml`, beside the pools file, is read
   beneath every repository's own; with no such file, a repository is read exactly as before.
 - `upstroke capacity` and `validate` now show the usage-limit signals and spend of a schema-4 run

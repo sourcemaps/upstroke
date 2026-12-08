@@ -6,8 +6,9 @@ These notes preserve the module comments after the status repairs. Item headings
 
 ## Module
 
-The remaining write! assembles a ledger cell into String, whose fmt::Write
-implementation cannot return Err. The discard does not hide an I/O error.
+Each remaining write! assembles text into a String: a ledger cell, or an
+amendment row's `, and N more` or its basis. String's fmt::Write implementation
+cannot return Err, so the discard does not hide an I/O error.
 
 ## `#![forbid(`
 
@@ -201,6 +202,15 @@ after its start. Only `from_topology` sets it; `build_report` leaves it
 false. Defaulted and never serialized when false, as `questions_in_log` is,
 so a legacy report's JSON is unchanged.
 
+## `pub amendments: Vec<String>,`
+
+One row for each `plan_amended` record in the events `from_topology` was given,
+in their order: the record's id, `human via` and how it reached the run, the
+tasks it edits, and its basis when it has one. A row is cut and quoted when it
+is built and is not sanitized: control characters are made visible only when a
+line is printed. A legacy run has none, and an empty list is not serialized. The
+rows are strings because they are display text, as `warnings` are.
+
 ## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
 
 One pool's line in the ledger: what this run drew from which subscription.
@@ -375,6 +385,26 @@ stays the authority; this is the command's summary of the same run.
 - `halted_at` and `budget_stop` are set only as the fold's own outcome says,
   so [`RunReport::outcome`] agrees with it; the entry compares the two and
   warns if they ever disagree.
+
+## `fn quoted(text: &str, max: usize) -> String {`
+
+A recorded text as a row shows it: its longest prefix of at most `max` bytes
+that ends on a character boundary, in double quotes, with each `\` and `"` in it
+escaped, and `…` after the closing quote when the prefix is shorter than the
+text. Nothing is trimmed, so an id of spaces is seen as one. The walk stops at
+`max`, so a long text costs no more than a short one. `util::head` is not used
+because it trims: the fold admits an id with a space at either end, and a
+trimmed id would name an amendment the log does not hold.
+
+## `fn amendment_row<'a>(`
+
+One row: the id, `[human via …]`, the tasks, then ` — ` and the basis unless the
+record's basis is the empty string. The id and each task's display id are cut at
+64 bytes, the `via` text at 40 and the basis at 120. The first eight ops' tasks
+are named, then `, and N more`. A key the lookup does not know prints as
+`k<key>`, unquoted; an admitted record never reaches that, because the fold
+refuses an unregistered key. Both matches are exhaustive, so a new author or op
+is a build error here.
 
 ## `fn derived_blocked(`
 
@@ -618,12 +648,109 @@ for a fact the projection already carries.
 
 ## `pub(crate) fn budget_resume_command(run_id: &str) -> String {`
 
-The command that continues a run stopped at its budget. `render` prints
-it on its own line under the stop, and `upstroke amend --dry-run` gives
-it for a run stopped at its budget, so both name one command and neither
-can drift from the other. `<usd>` stays a placeholder: the report does
-not know the next ceiling, and a value written here would be a claim
-about the operator's config.
+The command for a run stopped at its run ceiling:
+`upstroke resume <id> --budget <usd>`, which replaces the ceiling that
+stopped it. `budget_stop_resume_command`, below, gives it for that stop
+and for no other. `<usd>` stays a placeholder: the report does not know
+the next ceiling, and a value written here would be a claim about the
+operator's config.
+
+## `pub(crate) fn budget_stop_resume_command(`
+
+The command that continues a run stopped at a budget, chosen by the
+ceiling the stop records. A stop at the run ceiling is given
+`budget_resume_command`'s `upstroke resume <id> --budget <usd>`. A stop at
+a task ceiling, or one whose kind is not recorded, is given
+`upstroke resume <id>`, with no `--budget`. A stop with no recorded kind is
+only this formatter's fallback for `None`: neither of its callers reaches
+it (below).
+
+`--budget` replaces only the run ceiling: `effective_budgets`, in the
+preflight module, takes `run_usd` from the flag and `task_usd` from the
+config, and a resume reads `[budgets] task_usd` again from the config.
+Following `--budget <usd>` after a task stop would set a run ceiling and
+leave the task ceiling that stopped the run where it was
+(`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`). A stop whose kind is not
+recorded is not assumed to be the run's.
+
+`render` prints its answer on its own line under the stop, and
+`upstroke amend --dry-run` builds its hint for a run stopped at its budget
+from it (`amend`'s `resume_hint`, with `--amend <file>` after it), so the
+two name one command for each stop and neither can drift from the other.
+
+Neither caller passes `None`. `render` reaches its budget branch only when
+`outcome()` returns `BudgetExceeded`, which it does only when `budget_stop`
+holds a folded stop record: `build_report` copies the replayed state's, and
+`from_topology` builds it from the fold's. A stop record names the kind of
+its ceiling (its `budget` is a `BudgetKind`, not an `Option`), so the kind
+`render` passes is never `None`. The dry run reads schema-4 runs only, and
+gives this command only to a run its fold holds finished at
+`BudgetExceeded` (`Observed::outcome`). The fold admits `run_finished` only
+at the outcome it derives (`check_run_finished`), and derives
+`BudgetExceeded` only while a stop record of the current epoch stands
+(`budget_stop_is_current`); a resume clears the stop and the finish
+together. So the stop the dry run reads (`Observed::budget_stop`) is that
+record's, and names its kind.
+
+## `pub(crate) fn budget_stop_resume_note(`
+
+The note printed under a plain budget resume command. It is chosen by the
+stop's recorded kind with the same arms as the command: `Some(Task)`, and
+the `None` fallback no caller reaches (above), give the note; `Some(Run)`
+gives none. So the note goes with every plain budget resume command a
+schema-4 run is given, and never with the `--budget` one.
+
+Its text is `note: a run ceiling given on an earlier command line and a
+config given to an earlier resume are not kept by this resume; to keep
+them, give them again on this command`. It holds on a schema-4 run, whose
+resume takes its run ceiling from its own `--budget`, or else from
+`[budgets] run_usd` of its config: `ceiling_of`, in the topology entry
+module, takes `run_usd` from the flag and else from the config. Its config
+is its own `--config`, or else the config recorded when the run started:
+the config selection there takes the resume's `--config` first, and else
+the `config_path` that `run_started` records. The log records neither a run
+ceiling a command line gave nor a config an earlier resume was given: no
+`run_started` or `run_resumed` record carries a ceiling, legacy or schema
+4, and no `run_resumed` record carries a config path. So the plain command
+a task-ceiling stop is given drops both, and giving them again on the
+command keeps them. Followed alone, it resumes under `[budgets] run_usd` of
+the config the run started with, or under no run ceiling when that config
+sets none. That can stop the run at once at a lower ceiling the operator
+had raised, or let it spend past a lower one the operator had chosen
+(`PR472-TASK-STOP-HINT-DROPS-RUN-OVERRIDE`). A stop at the run ceiling
+needs no note: its `--budget <usd>` gives the next run ceiling itself.
+
+A legacy run (log schema 1 to 3) gets no note, because the note's remedy
+does not hold there: a legacy resume does not read its own `--budget`. It
+builds the run's options from its own (`resume_harness_inner_on`, in the
+engine's resume module) and copies into them the config path (its own
+`--config`, or else the recorded one), the pools path and the other
+options, and not the budget. So `effective_budgets`, in the preflight
+module, never sees the flag, and the run ceiling is `[budgets] run_usd` of
+that config, or none when it sets none, whatever `--budget` the command
+gave. `render` prints the note only when `questions_in_log` is true, the
+field `switched_the_checkout` reads, and only `from_topology`, the
+projection of a schema-4 run, sets it true; the legacy builder,
+`build_report`, sets it false. So a legacy run's task-ceiling stop gets the
+plain command, and no note. That a legacy resume reads no `--budget`, a
+run-ceiling stop's `--budget <usd>` included, is filed as
+`PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`.
+
+The note names no flag, so a task stop's advice names `--budget` nowhere:
+not in the command, for the reason given above, and not in the line under
+it. Nor does following it edit a file. The earlier note's step, setting
+`[budgets] run_usd` to the earlier ceiling before resuming, was dropped
+because it edited a tracked config every run in the repository reads, a
+legacy resume's cleanup discards that edit, and it missed a config given to
+an earlier resume. `render` prints it on its own line, not indented,
+directly under the indented command. The run-end report and the amend dry
+run print the same note for the same stop: `amend`'s `dry_run` takes it
+from this function, and its render prints it after its `not checked:` line.
+`upstroke status` on a schema-1..3 run prints this same render of a report
+the legacy builder makes, so it gives the plain command and no note. A
+schema-4 `status` prints the topology report (`TopologyReport::render`)
+instead, which names the stop's ceiling and gives no resume command, so it
+prints no note either.
 
 ## `pub fn render(&self) -> String {`
 
@@ -706,6 +833,10 @@ naming a plausible ceiling. A specific, checkable, false
 claim about the operator's own config is the worst thing to
 print here.
 
+For the same reason the kind this branch hands
+`budget_stop_resume_command` and `budget_stop_resume_note`
+is never `None`.
+
 ## `pub fn render_ledger(&self) -> String {`
 
 §21's definition-of-done (e): what each task cost, and on what.
@@ -747,3 +878,11 @@ resume advice. Printing both put two near-identical
 paragraphs, formatted to different precision, with two copies
 of the same command, back to back in `upstroke status` — which
 reads as two things having happened.
+
+## `pub fn render_amendments(&self) -> String {`
+
+The amendments block alone: `amendments (N):` and one indented row each, pushed
+through `TerminalLines`; nothing for a run with none. `render` prints the same
+lines directly before its `total:` line, and a schema-4 `status` prints this
+block after the ledger, so both read the same. A row says what the record holds,
+not which of a task's four text fields changed.

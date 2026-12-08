@@ -107,7 +107,7 @@ what it can say is a warning.
 - `agent` with no adapter in this build → **warn**, pool kept and marked
   unusable. §17's own example ships `[pools.local] agent = "aider"`, so
   erroring would brick anyone who copied the documented file.
-- unknown keys → **warn**, by name.
+- unknown keys → **warn**, by name; a name past 64 characters as `<redacted: N characters>` (see `bounded_name`).
 
 An **explicit** `--pools` path that does not exist is an error, the way an
 explicit `--config` is in [`read_repo_config`]: a path someone typed and
@@ -128,6 +128,19 @@ indistinguishable from "no pool" by the time it reaches the engine
 (`pool_option` maps `""` to `None`), so the attribution would vanish
 while the pool still matched for routing. Same reasoning as the
 non-empty `[[gates]]` `name`.
+
+## `let shown = bounded_name(name);`
+
+The pool's name as this function's own messages give it: whole up to 64
+characters and past that `<redacted: N characters>`, as `bounded_name` gives
+any key. A pool's name is a key of `[pools]`, and N counts its characters as
+`toml` decoded it, so a quoted name is counted without its quotes and a
+multi-byte character counts once. Every refusal and warning below names the
+pool through this binding, as `[pools.…]`, and none through `name`.
+`Pool.name` is `name` itself: the pool keeps its name whole, as the identity
+the section above describes. The binding is made after `toml` has parsed the
+file, so a refusal the parser writes comes first, under the bounds
+`subject_refusal` and `duplicate_key_refusal` give it.
 
 ## `let usage = UsageSource::from_keys(`
 
@@ -205,8 +218,10 @@ message expected is what points at the key: a type error in `[pools.p]` reads
 
 The message is not the file's text, but it can quote a value from it: serde
 names a string it could not use (`invalid type: string "…", expected f64`), a
-variant it does not know, and the key it refused. So it goes through
-[`redact_quoted`] before anything else sees it.
+variant it does not know and the key it refused, and the parser names a
+repeated or dotted key and the table it is in. So it goes through [`redacted`]
+before anything else sees it, with the file's text and the error's start when
+the caller has both, since a repeated key is matched against the file there.
 
 ## `fn position(text: &str, offset: usize) -> (usize, usize) {`
 
@@ -238,66 +253,213 @@ The bound for a name. A key or schema name is exempt from the 16-character
 rule, because 16 also caught serde's name for a misspelled key:
 `wait_on_block_sec` is 17 characters, and
 `an_unknown_interaction_key_is_refused_and_named` in `super::parse` requires
-the refusal to name it. So a name where [`slot`] recognises one stays whole up
-to 64 characters and past that is redacted as a value is, because a
-credential pasted as a key — `github_pat_…` is a valid bare key — must not be
-echoed either. 64 is well above every name the schema has (the longest,
-`frontier_escalation_over_usd`, is 28) and below a fine-grained GitHub token
-(93). A shorter secret written as a key, such as a 40-character classic
-token, is repeated: that is the cost of naming every key, and the ruling
-accepted it for keys only.
+the refusal to name it. So a name where [`slot`], [`subject_refusal`] or
+[`duplicate_key_refusal`] recognises one stays whole up to 64 characters and
+past that is redacted as a value is, because a credential pasted as a key —
+`github_pat_…` is a valid bare key — must not be echoed either. 64 is well
+above every name the schema has (the longest, `frontier_escalation_over_usd`,
+is 28) and below a fine-grained GitHub token (93). A shorter secret written as
+a key, such as a 40-character classic token, is repeated: that is the cost of
+naming every key, and the ruling accepted it for keys only.
 
-## `const NAME_FOLLOWS: [&str; 5] = [`
+## `const NAME_FOLLOWS: [&str; 2] = ["missing field ", "duplicate field "];`
 
-The leads after which a backtick run names a key: serde's `unknown field`,
-`missing field` and `duplicate field`, and the parser's `duplicate key` and
-`dotted key`. These five and no others. The ``in table `a.b` `` that follows
-a duplicate key is a table path rather than one of them, so it is measured as
-a value, and a path longer than 16 characters is redacted; the line and
-column are what locate it.
+The leads after which a backtick run names a key in a message that
+[`subject_refusal`] and [`duplicate_key_refusal`] do not read: serde's
+`missing field` and `duplicate field`, each naming one field of the schema.
+These two and no others; a run after any other lead is measured as a value. An
+unknown field, an unknown variant, a dotted key and a repeated key are read
+whole by those two functions instead, because a name there can hold a backtick
+and only they know where it ends.
 
-## `const LIST_FOLLOWS: [&str; 2] = ["unknown field ", "unknown variant "];`
+## `fn redacted(message: &str, at: Option<(&str, usize)>) -> String {`
 
-The two serde messages that end with the names it would have accepted:
-``unknown field `x`, expected one of `a`, `b`, `c` ``, and the same for a
-variant. The list's names are exempt whatever its subject was. The subject
-itself is exempt only after `unknown field`: an unknown variant is a value
-the operator wrote (`tier = "…"`), and it is measured as one.
+What a message from the parser or serde becomes before the loader shows it.
+[`subject_refusal`] reads it if it is one of the shapes that name a subject;
+otherwise [`duplicate_key_refusal`] reads it if it reports a repeated key,
+given `at`, the file's text and the error's start, when the caller has both;
+otherwise [`redact_quoted`] measures each quoted run. The first two take
+different leads, so no message is read by both, and each of the three holds a
+name to the same bounds.
 
-## `#[derive(Clone, Copy)]`
+## `fn subject_refusal(message: &str) -> Option<String> {`
 
-What the run before this one was, which is all [`slot`] needs in order to
-tell whether a run continues serde's list: `Subject` is the run an `unknown
-field` or `unknown variant` names, `Entry` a name already in the list, and
-`Other` anything else.
+The messages that name one subject and end in words serde or the parser
+writes: ``unknown field `S`, expected …`` and ``unknown field `S`, there are
+no fields``, the same two for an unknown variant (`serde_core` 1.0.229,
+`de/mod.rs:255-278`), and ``dotted key `S` attempted to extend non-table type
+(T)`` (`toml_edit` 0.22.27, `parser/error.rs:75-81`), which may also follow
+the parser's `invalid table header` line. It returns the message with the
+subject measured, or `None` for any other message.
+
+The subject is everything between the lead and the tail, so a backtick inside
+it does not end it. The tail is `` `, there are no fields `` or `` `, there
+are no variants `` when the message ends with exactly that; otherwise it
+starts at the last `` `, expected `` (for a dotted key, the last `` `
+attempted to extend non-table type ( ``) and runs to the end; failing those,
+it is a closing backtick, and failing that, nothing. It is the last because a
+subject can hold those words and what follows the true tail cannot: serde
+lists the names the schema accepts, which are identifiers, and the parser
+names one of TOML's value types.
+
+A field, or a dotted key's path, is held to `LONGEST_QUOTED_NAME`; an unknown
+variant to `LONGEST_QUOTED_VALUE`, since a variant is a value the operator
+wrote. The lead and the tail are kept as written.
+
+## `fn duplicate_key_refusal(message: &str, at: Option<(&str, usize)>) -> Option<String> {`
+
+A repeated key, in the parser's three forms (`toml_edit` 0.22.27,
+`parser/error.rs:63-74`): ``duplicate key `K` in document root``, ``duplicate
+key `K` in table `P` `` and ``duplicate key `K` ``, the last where the parser
+names no table. Each may follow the parser's `invalid table header` line,
+which means the repeated thing is a table's header. It returns the message
+with the names measured, or `None` for any other message.
+
+The key is held to `LONGEST_QUOTED_NAME`. After `invalid table header` it is
+the name of a table, held to `LONGEST_QUOTED_VALUE` as a table's path is, and
+counted as the message shows it: the parser writes a header's key as it would
+spell it in a file, quotes included (`parser/error.rs:22-43`), so a quoted
+name counts its quotes.
+
+In the document root the key is the whole run up to the exact `` ` in document
+root `` ending, and no file is read. Otherwise [`duplicate_key_reading`] says
+where the key ends and the path begins, and the key, under its bound, and the
+path, under `LONGEST_QUOTED_VALUE`, are measured apart. With no reading the
+whole run is `<redacted: N characters>`, N its character count, and none of
+its text is shown.
+
+## `fn duplicate_key_reading<'a>(`
+
+Where the run of a repeated key ends: the key and the table's path, or the key
+alone. The message cannot say, since a key or a path may hold a backtick and
+the words `` ` in table ` ``, so the file is asked, at the error's start:
+
+- A run with no backtick is the key. A message that names a table always holds
+  one, so this is a form with no table.
+- Otherwise there must be file text; without it there is no reading.
+- A repeated header: the error starts at its `[` (`parser/table.rs:86`).
+  [`spelled_keys`] reads the header's line alone, and the path is every key
+  but the last, joined by dots as the parser joins them. The key is the run
+  less `` ` in table ` `` and that path, and the reading holds only if the
+  key, written as a key, spells that last key and nothing else.
+- A key inside an inline table: the error starts just after the table's `{`
+  whichever key is repeated (`parser/inline_table.rs:24`), and the parser
+  names no table there, so the run is the key.
+- A key and value: [`key_at`] gives the keys spelled where the error starts
+  (`parser/document.rs:94`). The run is split when it begins with the last of
+  them and `` ` in table ` ``, the rest being the path, and it is the key
+  whole when it equals one of them, as where the parser names no table.
+  Exactly one of the two must hold.
+
+Anything else is no reading.
+
+## `const LONGEST_KEY_SPELLING: usize = 1024;`
+
+How far along its line [`key_at`] looks for the `=` that ends a key: at most
+1,024 bytes from the error's start. A key whose `=` lies further is not read,
+and a run that needed it is withheld. It bounds the reading of a repeated key:
+[`key_line`] hands on at most the line's first 1,025 bytes, so neither the
+search for the line's end nor the search for an `=` reads further however
+long the line is, and at most the `=` signs in that stretch are tried, each
+one parse of the text before it and `= 0`.
+
+## `fn spelled_keys(written: &str, assigned: bool) -> Option<Vec<String>> {`
+
+The keys a spelling names, read by the parser itself, so quotes, escapes and
+dots mean what they mean in a file. `written` is parsed as a document that
+must hold one key at each level, down a chain of tables, and the keys are
+returned in order. A key and value (`assigned`) must end at the integer 0 its
+caller wrote; a header must end at a table or an array of tables. Anything
+else is `None`: no key or two keys at one level, any other value, text that
+does not parse.
+
+The check of the last value keeps one key from reading as another.
+`toml::Value` takes a table whose first key is `$__toml_private_datetime` as a
+datetime (`toml` 0.8.23, `src/value.rs:488-493`), so a spelling with that key
+below its first component either does not read or reads as a date where a key
+was. A date is neither 0 nor a table, so it is no spelling: a key, or a
+header's path, holding that key below its first component is not read, and a
+run that needed it is withheld.
+
+## `fn key_at(text: &str, start: usize) -> Option<Vec<String>> {`
+
+The keys of the key and value that starts at `start`. It takes the line from
+there as [`key_line`] gives it and, for each `=` at most
+`LONGEST_KEY_SPELLING` bytes along it in order, gives the text before it with
+`= 0` after it to [`spelled_keys`]; the first that spells a key is the answer.
+An `=` inside a quoted key leaves `= 0` inside an open string, which does not
+parse, so the first `=` that parses is the assignment's.
+
+## `fn key_line(text: &str, start: usize) -> Option<&str> {`
+
+The line from `start`, cut to its first 1,025 bytes: an `=` at most
+`LONGEST_KEY_SPELLING` bytes along lies within them, so [`key_at`] loses
+nothing and no search reads past them. Where the cut would fall inside a
+character it moves back to that character's start, at most three bytes, and
+since an `=` is one byte no `=` within the bound is dropped. To see that the
+cut falls at a character's start, `get` looks at the byte just past it, so at
+most 1,026 bytes are looked at. The line is cut before its end is found. A line
+ends at `\n` or `\r\n`, so a file with Windows line endings reads the same, but
+where the cut falls between a `\r` and its `\n` the line keeps the `\r`: it is
+the last of the 1,025 bytes, after every `=` within the bound, so no answer
+changes. There is no line where `start` lies past the text's end or inside a
+character, or nothing follows it.
 
 ## `fn redact_quoted(message: &str) -> String {`
 
-One pass over the message. A quote opens a run that the same character
-closes, and the other two quote characters inside it are text: the parser's
-``expected `"`, `'` `` keeps its `"` and `'`, and winnow's ``'`'``, its
-spelling of an expected backtick, is a one-character run. Inside double
+One pass over each message that [`subject_refusal`] and
+[`duplicate_key_refusal`] do not read. A quote opens a run that the same
+character closes, and the other two quote characters inside it are text: the
+parser's ``expected `"`, `'` `` keeps its `"` and `'`, and winnow's ``'`'``,
+its spelling of an expected backtick, is a one-character run. Inside double
 quotes a backslash carries the next character with it. serde writes a string
 value with Rust's debug escaping, so a value that holds `"` shows it as `\"`,
-and ending the run there would let the rest of the value out unquoted. A
-quote that is never closed runs to the end of the message and is measured
-like any other run; neither the parser nor serde writes one, and a run is not
-let through for want of its closing quote. N counts what the message shows
-between the delimiters, escapes included.
+and ending the run there would let the rest of the value out unquoted. A quote
+that is never closed runs to the end of the message and is measured like any
+other run; neither the parser nor serde writes one, and a run is not let
+through for want of its closing quote. N counts what the message shows between
+the delimiters, escapes included. Each run is measured by [`bounded`] under
+the bound [`slot`] gives it.
 
-## `fn slot(quote: char, plain: &str, previous: Previous) -> (usize, Previous) {`
+## `fn slot(quote: char, plain: &str) -> usize {`
 
-The longest a run may be where it stands, and what it leaves for the next
-run. Only a backtick run can be a name: serde and the parser quote names in
-backticks, and serde quotes a string value in double quotes. A list
-continues only from its own subject and only through serde's separators:
-`, expected ` or `, expected one of ` straight after the subject (one name,
-or three or more), then a comma and a space between names, or the word `or`
-with a space on each side in the two-name form. The text between two runs is
-compared whole there, not by its ending,
-so an `expected` anywhere else — the parser's ``expected `.`, `]` ``, serde's
-`expected a sequence` — starts no list, and a run after it is measured as a
-value.
+The longest a run may be where it stands. Only a backtick run can be a name:
+serde and the parser quote names in backticks, and serde quotes a string value
+in double quotes. A backtick run straight after a lead in [`NAME_FOLLOWS`] is
+held to `LONGEST_QUOTED_NAME`, and every other run to `LONGEST_QUOTED_VALUE`.
+So a run after an `expected` in a message the two readers do not take, such as
+the parser's ``expected `.`, `]` ``, is measured as a value.
+
+## `fn bounded(run: &str, longest: usize) -> String {`
+
+A run whole when it is at most `longest` characters, and past that `<redacted:
+N characters>`, N its character count. It counts characters, not bytes, so a
+name in a script of multi-byte characters is held to the same bound as an
+ASCII one.
+
+## `pub(super) fn bounded_name(name: &str) -> String {`
+
+The same bound for a key the loader names itself rather than through `toml`'s
+message. A key is returned whole up to `LONGEST_QUOTED_NAME` characters and
+past that as `<redacted: N characters>`, N its character count, the form
+`redact_quoted` gives. Every message that names an unknown key takes the key
+through it: the warning for an unknown key in a pool, the refusals of an
+unknown key in `[runner]`, `[capacity]`, `[[gates]]` and `[engine]` in
+`super::parse`, and the warning for an unknown `[routing]` kind in `super`. The
+note naming the settings a machine-level file supplies (`super::layers`) takes
+each path through it in two pieces: the section, and the keys after the
+section joined by dots.
+The refusal of a `[runner.credential_volumes]` entry names its agent id
+through it as well. A refusal that `toml` or serde writes does not pass
+through it: `subject_refusal` and `duplicate_key_refusal` measure the names in
+the shapes they know under the same bounds, and `redact_quoted` measures the
+quoted runs of every other message. A dotted spelling is several keys, and the
+note measures the ones after the section joined, dots counted: past 64
+characters it shows the section and `<redacted: N characters>`, N that joined
+count, so keys that each fit the bound cannot spell a longer string between
+them. A value, and a gate's name, are not keys this names. A pool's name is
+a key of `[pools]`, and every message `parse_pool` writes names its pool
+through this.
 
 ## `fn absent(tag: &str, required: bool) -> FileSnapshot {`
 
@@ -318,6 +480,13 @@ denies all three and takes no `effects/allowlist.toml` row.
 A snapshot that captured `text`, built directly for the reason [`absent`] is:
 what is under test is a refusal of bytes, and `Ok(Some(bytes))` is what
 `snapshot_file` records for a file it read.
+
+## `fn refusal_of_pools_file(text: &str) -> String {`
+
+The message of the refusal the pools file gets for `text`, for the rows that
+compare a whole refusal: [`read_pools`] on a snapshot [`holding`] it, with
+every agent taken to have an adapter. It panics unless the read is refused
+with a configuration error, and neither panic holds the message.
 
 ## `fn an_integer_allowance_that_converts_exactly_is_accepted_unchanged() {`
 
@@ -342,7 +511,7 @@ below hold to the same rule wherever a token is involved.
 
 ## `fn a_quoted_run_is_measured_by_where_it_stands() {`
 
-The redaction alone, over messages written out: the shapes serde and the
-parser produce, and two that pin a rule — a backtick run after an `expected`
-that does not follow an unknown field or variant is measured as a value, and
-a quote that is never closed runs to the end of the message.
+The generic pass alone, over messages written out: shapes that
+[`subject_refusal`] and [`duplicate_key_refusal`] do not read, and two that
+pin a rule — a backtick run after an `expected` is measured as a value, and a
+quote that is never closed runs to the end of the message.

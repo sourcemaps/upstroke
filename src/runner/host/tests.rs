@@ -7161,6 +7161,93 @@ fn a_call_cancelled_before_it_starts_spawns_nothing() {
     );
 }
 
+// The held-input helper of `agent::proc`'s tests, run as this test executable:
+// it reads its input to the end and exits 0, so only input held open keeps it
+// running until a timeout ends it. It never prints the marker these tests hold
+// its input for.
+fn held_input_helper_command() -> CommandSpec {
+    CommandSpec {
+        program: this_test_binary(),
+        args: vec![
+            "held_input_helper".to_owned(),
+            "--ignored".to_owned(),
+            "--nocapture".to_owned(),
+        ],
+        env: vec![("UPSTROKE_HELD_INPUT".to_owned(), "eof".to_owned())],
+        stdin: b"request\n".to_vec(),
+        settings_file: None,
+    }
+}
+
+#[test]
+fn the_host_runner_hands_the_calls_marker_to_the_funnel() {
+    let runner = HostRunner::new();
+    let unheld = crate::runner::gate_request(
+        held_input_helper_command(),
+        std::env::temp_dir(),
+        Duration::from_secs(60),
+        gate_invocation(),
+    );
+    let output = runner
+        .run_blocking_with(&unheld, RunnerCall::default())
+        .expect("the helper runs with no marker");
+    assert!(
+        !output.timed_out && output.code == Some(0),
+        "with no marker the helper's input closes, so it reads to the end and exits 0 on \
+         its own: {output:?}"
+    );
+
+    let request = crate::runner::gate_request(
+        held_input_helper_command(),
+        std::env::temp_dir(),
+        Duration::from_secs(2),
+        gate_invocation(),
+    );
+    let output = runner
+        .run_blocking_with(
+            &request,
+            RunnerCall::default().holding_input_until(b"QX7-HELD-ANSWER"),
+        )
+        .expect("the held helper is supervised to its timeout");
+    assert!(
+        output.timed_out,
+        "the call's marker never appears on the helper's output, so the funnel holds its \
+         input open until the timeout ends it; it ended on its own: {output:?}"
+    );
+}
+
+#[test]
+fn an_empty_marker_or_one_holding_a_line_feed_is_refused_before_any_process() {
+    let runner = HostRunner::new();
+    let request = crate::runner::gate_request(
+        held_input_helper_command(),
+        std::env::temp_dir(),
+        Duration::from_secs(2),
+        gate_invocation(),
+    );
+    for marker in [b"".as_slice(), b"QX7\nEND".as_slice()] {
+        let mut seen = Witness::default();
+        let error = runner
+            .run_blocking_with(
+                &request,
+                RunnerCall::default()
+                    .holding_input_until(marker)
+                    .observed_by(&mut seen),
+            )
+            .expect_err("a marker the funnel cannot watch for is refused");
+        assert!(!error.is_cancelled(), "{marker:?}: {error}");
+        assert_eq!(error.fate, ProcessFate::NeverStarted, "{marker:?}: {error}");
+        assert!(
+            error.to_string().contains("input marker"),
+            "{marker:?}: the funnel's marker rule refused the call: {error}"
+        );
+        assert!(
+            seen.children.is_empty() && seen.points.is_empty(),
+            "{marker:?}: nothing was spawned: {seen:?}"
+        );
+    }
+}
+
 #[test]
 fn cancelling_a_running_invocation_terminates_it_and_reports_it_cancelled() {
     let tree = scratch_tree("cancel-running");

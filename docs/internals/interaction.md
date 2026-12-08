@@ -219,9 +219,23 @@ the record, `read_answer` for the answer alone.
 
 ## `pub fn render_question(question: &Question) -> String {`
 
-The human-facing form of a question. `context` is passed through verbatim:
-whoever built the question owns quoting and labelling any agent-authored
-text inside it, exactly as `review.rs` does with a diff.
+The human-facing form of a question, built a line at a time by
+`util::terminal::TerminalLines`. The header, each line of the trimmed
+`context` and each option pass through `one_line`, so a tab or carriage return
+is shown as a space and any other control character as its `\u{..}` escape;
+the context's line feeds are the only layout it supplies, and a line feed in
+the header or an option is shown as a space. White space at the context's
+edges is trimmed away first, as before. Whoever built the question still owns
+quoting and labelling any agent-authored text inside it, exactly as
+`review.rs` does with a diff. Nothing recorded is touched: the run's log, and
+the question's file where a run writes one, keep the question as written, and
+picking an option by number acts on its text as written. The detached wait
+names the question's id twice more, in its answer command and in its line
+saying that no answer arrived, and passes it through `one_line` each time. A
+typed `\u{` would read as one of those escapes. So when the header, the
+trimmed context or an option holds a control character other than a tab, line
+feed or carriage return, every typed `\u{` in the question is shown as
+`\u{5c}u{`; a question that holds none is shown as written.
 
 ## `pub trait Notifier {`
 
@@ -248,7 +262,22 @@ Announces a question on stderr as soon as it is raised (§12: eagerly, at
 detection). One line — the full text belongs in the prompt at the hard
 block and in the question file, not repeated in the middle of a run.
 
-It prints a waiting line to stderr as it is given.
+Both its lines pass through `util::terminal::one_line` before they are
+printed: the announcement, and the waiting line it is given, which names a
+pool as the operator spelled it.
+
+A line that holds such a character shows a typed `\u{` the same way
+(`waiting_shown`, which `announcement` ends in). `ask` returns a failed write
+to standard error as an error, and both engines record it as a run warning.
+
+## `fn announcement(question: &Question) -> String {`
+
+The line `ask` prints. The context's first line that is not blank is trimmed
+of white space at both ends, then cut at 160 bytes as written, and the
+assembled line then passes through `one_line`, as the run-end report cuts its
+question line before the line builder cleans it. So the text shown can be
+longer than the cut left it: each escape is longer than the character it
+stands for.
 
 ## `pub fn notifiers_for(ids: &[String], warnings: &mut Vec<String>) -> Vec<&'static dyn Notifier> {`
 
@@ -303,10 +332,11 @@ question, because it exists to bound how long a forgotten run holds a
 workspace and a branch hostage — a per-question budget would multiply by the
 number of questions and defeat that.
 
-## `pub struct EventLogAnswers<'a>` › `remaining: Mutex<Duration>,`
+## `pub struct EventLogAnswers<'a>` › `remaining: Cell<Duration>,`
 
-Wait left across all questions. `Mutex` only because `resolve` takes
-`&self`; the engine is single-threaded.
+Wait left across all questions. A `Cell` because `resolve` takes `&self`. It
+needs no lock: the source holds a `&dyn Sleeper`, so it is neither `Send` nor
+`Sync` and one thread holds it.
 
 ## `impl<'a> EventLogAnswers<'a>` › `pub const DEFAULT_POLL: Duration = Duration::from_secs(5);`
 

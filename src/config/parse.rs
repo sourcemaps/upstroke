@@ -13,7 +13,7 @@ use super::{
     DEFAULT_WAIT_ON_BLOCK, Duration, Effort, EngineLimits, EngineSettings, GateConfig,
     InteractionMode, InteractionSettings, OnTaskFailure, Path, RUNNER_KEYS, RawEngine, RawGate,
     RawInteraction, RawRunner, RunnerKind, RunnerMount, RunnerSelection, ShellKind, UpstrokeError,
-    check_budget, toml_error_message,
+    bounded_name, check_budget, toml_error_message,
 };
 
 fn config_error(repo_path: &Path, message: String) -> UpstrokeError {
@@ -44,7 +44,12 @@ pub(super) fn read_runner(
     })?;
 
     if !runner.unknown.is_empty() {
-        let keys: Vec<&str> = runner.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = runner
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -123,8 +128,9 @@ pub(super) fn read_runner(
             return Err(config_error(
                 repo_path,
                 format!(
-                    "[runner] credential_volumes entry `{agent}` = `{volume}`: both the agent id \
-                     and the volume name must be non-empty"
+                    "[runner] credential_volumes entry `{}` = `{volume}`: both the agent id \
+                     and the volume name must be non-empty",
+                    bounded_name(agent)
                 ),
             ));
         }
@@ -262,7 +268,12 @@ pub(super) fn parse_capacity(
         )
     })?;
     if !capacity.unknown.is_empty() {
-        let keys: Vec<&str> = capacity.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = capacity
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -292,6 +303,7 @@ pub(super) fn parse_gates(
     repo_path: &Path,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
+    mut whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
     let reading = match limits {
         EngineLimits::Fresh | EngineLimits::Topology | EngineLimits::SequentialResume => {
@@ -335,7 +347,7 @@ pub(super) fn parse_gates(
                 continue;
             }
         };
-        let unknown: Vec<&str> = g.unknown.keys().map(String::as_str).collect();
+        let unknown: Vec<String> = g.unknown.keys().map(|key| bounded_name(key)).collect();
 
         let (name, cmd) = match (g.name, g.cmd) {
             (Some(name), Some(cmd)) => (name, cmd),
@@ -344,20 +356,31 @@ pub(super) fn parse_gates(
                     .into_iter()
                     .filter_map(|(key, absent)| absent.then_some(key))
                     .collect();
-                let mut problem = format!(
-                    "[[gates]] entry {n} is missing `{}`",
-                    missing.join("` and `")
-                );
-                if !unknown.is_empty() {
-                    problem.push_str(&format!(
-                        " and has unknown key `{}` — a misspelling of what is missing?",
-                        unknown.join("`, `")
-                    ));
-                }
-                problem.push_str(
-                    " (each entry takes `name`, `cmd`, and an optional `timeout_secs` integer)",
-                );
-                refuse_or_announce(reading, problem, repo_path, warnings)?;
+                let problem = |names: &[String]| {
+                    let mut problem = format!(
+                        "[[gates]] entry {n} is missing `{}`",
+                        missing.join("` and `")
+                    );
+                    if !unknown.is_empty() {
+                        problem.push_str(&format!(
+                            " and has unknown key `{}` — a misspelling of what is missing?",
+                            names.join("`, `")
+                        ));
+                    }
+                    problem.push_str(
+                        " (each entry takes `name`, `cmd`, and an optional `timeout_secs` integer)",
+                    );
+                    problem
+                };
+                refuse_or_announce_named(
+                    reading,
+                    problem,
+                    &unknown,
+                    &g.unknown,
+                    repo_path,
+                    warnings,
+                    whole.as_deref_mut(),
+                )?;
 
                 continue;
             }
@@ -382,15 +405,20 @@ pub(super) fn parse_gates(
             )?;
         }
         if !unknown.is_empty() {
-            refuse_or_announce(
+            refuse_or_announce_named(
                 reading,
-                format!(
-                    "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
-                     `name`, `cmd`, and an optional `timeout_secs` integer)",
-                    unknown.join("`, `")
-                ),
+                |names| {
+                    format!(
+                        "[[gates]] entry {n} (`{name}`) has unknown key `{}` (each entry takes \
+                         `name`, `cmd`, and an optional `timeout_secs` integer)",
+                        names.join("`, `")
+                    )
+                },
+                &unknown,
+                &g.unknown,
                 repo_path,
                 warnings,
+                whole.as_deref_mut(),
             )?;
         }
         if let Some((earlier, first)) = list
@@ -467,15 +495,38 @@ fn refuse_or_announce(
     match reading {
         GatesReading::Governs => Err(config_error(repo_path, problem)),
         GatesReading::ComparedOnly => {
-            warnings.push(format!(
-                "{problem}; in {} this resume runs the gates its log recorded, so today's \
-                 [[gates]] is read only to be compared with them — a fresh run, or a resume of \
-                 a log with no gate record, refuses this shape",
-                repo_path.display()
-            ));
+            warnings.push(announcement(&problem, repo_path));
             Ok(())
         }
     }
+}
+
+fn refuse_or_announce_named(
+    reading: GatesReading,
+    problem: impl Fn(&[String]) -> String,
+    shown: &[String],
+    keys: &std::collections::BTreeMap<String, toml::Value>,
+    repo_path: &Path,
+    warnings: &mut Vec<String>,
+    whole: Option<&mut Vec<(usize, String)>>,
+) -> Result<(), UpstrokeError> {
+    let renamed = shown.iter().zip(keys.keys()).any(|(name, key)| name != key);
+    if matches!(reading, GatesReading::ComparedOnly) && renamed {
+        super::record_whole(whole, warnings.len(), || {
+            let keys: Vec<String> = keys.keys().cloned().collect();
+            announcement(&problem(&keys), repo_path)
+        });
+    }
+    refuse_or_announce(reading, problem(shown), repo_path, warnings)
+}
+
+fn announcement(problem: &str, repo_path: &Path) -> String {
+    format!(
+        "{problem}; in {} this resume runs the gates its log recorded, so today's \
+         [[gates]] is read only to be compared with them — a fresh run, or a resume of \
+         a log with no gate record, refuses this shape",
+        repo_path.display()
+    )
 }
 
 const ENGINE_KEYS: &str = "`shell`, `on_task_failure`, `max_parallel`, `max_merge_repairs`, \
@@ -511,7 +562,12 @@ pub(super) fn parse_engine(
         )
     })?;
     if !engine.unknown.is_empty() {
-        let keys: Vec<&str> = engine.unknown.keys().map(String::as_str).collect();
+        let keys: Vec<String> = engine
+            .unknown
+            .keys()
+            .map(String::as_str)
+            .map(bounded_name)
+            .collect();
         return Err(config_error(
             repo_path,
             format!(
@@ -710,6 +766,15 @@ pub(super) fn parse_interaction(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_gates(
+        raw: Option<toml::Value>,
+        repo_path: &Path,
+        limits: EngineLimits,
+        warnings: &mut Vec<String>,
+    ) -> Result<Option<Vec<GateConfig>>, UpstrokeError> {
+        super::parse_gates(raw, repo_path, limits, warnings, None)
+    }
 
     fn section(body: &str) -> toml::Value {
         toml::from_str(body).expect("the fixture is valid TOML")
@@ -1321,6 +1386,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budgets_key_holding_a_backtick_is_redacted() {
+        let key = format!("{}`{}", "a".repeat(32), "b".repeat(32));
+        let message = refused(
+            parse_budgets(Some(section(&format!("\"{key}\" = 1\n"))), path()),
+            "a 65-character budgets key holding a backtick",
+        );
+        assert!(
+            message
+                == "[budgets]: unknown field `<redacted: 65 characters>`, expected `run_usd` or \
+                    `task_usd` (expected optional `run_usd` and `task_usd` numbers, in \
+                    api-equivalent dollars)",
+            "the key is measured whole and named only by its length"
+        );
+    }
+
+    #[test]
     fn a_missing_gate_key_is_named_beside_the_unknown_key_that_replaced_it() {
         let typo = "[[gates]]\nnmae = \"check\"\ncmd = \"cargo check\"\n";
         for limits in [EngineLimits::Fresh, EngineLimits::SequentialResume] {
@@ -1461,5 +1542,122 @@ mod tests {
             );
             assert!(warnings.is_empty(), "{limits:?}: {warnings:?}");
         }
+    }
+
+    #[test]
+    fn an_unknown_key_past_sixty_four_characters_is_redacted_in_every_section() {
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let redacted = "`<redacted: 65 characters>`";
+        let line = format!("{pasted} = 1\n");
+        let host = format!("kind = \"host\"\n{line}");
+        let gate = "[[gates]]\nname = \"check\"\n";
+        let no_cmd = format!("{gate}{line}");
+        let with_cmd = format!("{gate}cmd = \"cargo check\"\n{line}");
+
+        let runner = refused(read_runner(Some(section(&host)), path()), "[runner]");
+        let capacity = refused(parse_capacity(Some(section(&line)), path()), "[capacity]");
+        let mut warnings = Vec::new();
+        let missing = refused(
+            parse_gates(
+                section(&no_cmd).get("gates").cloned(),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[[gates]] without `cmd`",
+        );
+        let unknown = refused(
+            parse_gates(
+                section(&with_cmd).get("gates").cloned(),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[[gates]] with `cmd`",
+        );
+        let mut compared = Vec::new();
+        let resumed = parse_gates(
+            section(&with_cmd).get("gates").cloned(),
+            path(),
+            EngineLimits::SequentialResumeWithRecordedGates,
+            &mut compared,
+        );
+        assert!(
+            resumed.is_ok(),
+            "[[gates]] on a resume that compares: the key must be announced, not refused"
+        );
+        assert!(
+            compared.len() == 1,
+            "[[gates]] on a resume that compares: the key must be announced once"
+        );
+        let warned = compared.concat();
+        let engine = refused(
+            parse_engine(
+                Some(section(&line)),
+                path(),
+                EngineLimits::Fresh,
+                &mut warnings,
+            ),
+            "[engine]",
+        );
+
+        for (reading, said) in [
+            ("[runner]", &runner),
+            ("[capacity]", &capacity),
+            ("[[gates]] without `cmd`", &missing),
+            ("[[gates]] with `cmd`", &unknown),
+            ("[[gates]] on a resume that compares", &warned),
+            ("[engine]", &engine),
+        ] {
+            assert!(
+                said.contains(redacted),
+                "{reading}: a key past 64 characters must be redacted to its length"
+            );
+            assert!(
+                !said.contains(&pasted),
+                "{reading}: a key past 64 characters must not be repeated"
+            );
+        }
+
+        let whole = format!("github_pat_{}", "Z".repeat(53));
+        let at_bound = format!("kind = \"host\"\n{whole} = 1\n");
+        let kept = refused(read_runner(Some(section(&at_bound)), path()), "[runner]");
+        assert!(
+            kept.contains(&format!("`{whole}`")),
+            "[runner]: a key of 64 characters must be named whole"
+        );
+    }
+
+    #[test]
+    fn a_credential_volumes_key_past_sixty_four_characters_is_redacted() {
+        let runner = |agent: &str| {
+            format!(
+                "kind = \"container\"\nimage = \"example.invalid/agent:1\"\n\
+                 [credential_volumes]\n\"{agent}\" = \"\"\n"
+            )
+        };
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let said = refused(
+            read_runner(Some(section(&runner(&pasted))), path()),
+            "[runner.credential_volumes]",
+        );
+        assert!(
+            said.contains("`<redacted: 65 characters>`"),
+            "an agent id past 64 characters must be redacted to its length"
+        );
+        assert!(
+            !said.contains(&pasted),
+            "an agent id past 64 characters must not be repeated"
+        );
+
+        let whole = format!("github_pat_{}", "Z".repeat(53));
+        let kept = refused(
+            read_runner(Some(section(&runner(&whole))), path()),
+            "[runner.credential_volumes]",
+        );
+        assert!(
+            kept.contains(&format!("`{whole}`")),
+            "an agent id of 64 characters must be named whole"
+        );
     }
 }

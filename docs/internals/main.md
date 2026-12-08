@@ -70,7 +70,9 @@ Pools file path (default: ~/.upstroke/pools.toml)
 ## `enum Command` › `refresh: bool,`
 
 First ask each pool's usage_provider over HTTPS (through curl) and store what
-it reports. Only this flag reaches a network; run and resume never do
+it reports. Its requests are the only network requests upstroke makes of its
+own; a request made under --windows is made by the Claude Code or Codex it
+starts, as an agent's requests in a run are the agent's
 
 This is the capacity tracker (DESIGN.md §13), and the arm below is its one
 caller: `upstroke::tracker::refresh` is on the effect denylist, this file's
@@ -80,6 +82,16 @@ production file names the module. The arm supplies the two things the tracker
 is deliberately not given the means to reach for itself: a host Runner to
 start `curl` through, and the one read of the process environment, for the
 variable a pool names in `usage_token_env`.
+
+## `enum Command` › `windows: bool,`
+
+Ask each Claude Code and Codex subscription pool's own CLI for its usage
+windows and print them as JSON in place of the report. No prompt is sent and
+upstroke stores nothing. A pool that is not asked carries the reason, and
+under a container runner none is asked. A pool's reading is of the login its
+credential directory held when the answer was made. Claude Code's answer
+carries one time for all its figures (as_of); Codex's carries none, and its
+as_of is null
 
 ## `enum Command` › `scope: Option<Scope>,`
 
@@ -155,6 +167,22 @@ Repo config path (default: the one the run recorded)
 Raise the ceiling and continue. Budgets are re-derived at resume
 rather than inherited from the stopped run
 
+## `enum Command` › `amend: Option<PathBuf>,`
+
+Edit file to apply before anything is dispatched: one section per task
+in the plan's markdown grammar, each naming its task with id=. If the
+run's fold refuses it, the resume ends with nothing dispatched
+
+## `enum Command` › `basis: Option<String>,`
+
+Why the plan is amended, recorded with the amendment (needs --amend).
+The same basis and edits are applied to a run once; under another
+basis they are a new amendment, admitted only if every edit changes
+its task's text as it then stands
+
+The flag is accepted only with `--amend`, and without it the record's
+basis is empty.
+
 ## `enum Command` › `Status {`
 
 Show a run: what happened, what it cost, and what it is waiting for
@@ -201,7 +229,7 @@ Give up on the task; its dependents will be blocked
 
 ## `enum Command` › `Amend {`
 
-Ask whether a run would admit an edit to its tasks' text (only --dry-run is built)
+Ask whether a run would admit an edit to its tasks' text; resume --amend applies one
 
 ## `enum Command` › `run_id: String,`
 
@@ -308,6 +336,13 @@ return or tab becomes a space and any other control character its
 the line it starts is indented, so no text inside an error can start a
 line of its own.
 
+## `fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {`
+
+One of the file's two writes that return their error; the other is
+`print_windows`. A standard stream reports a descriptor it cannot write
+(`EBADF`) as success, so this write, like every print here, says nothing
+of an offer such a stdout lost. The file's other prints are unchanged.
+
 ## `fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {`
 
 One construction point so `validate` and `run --dry-run` can never drift
@@ -369,6 +404,77 @@ A refusal to clobber is not something a retry fixes, and a script
 that cannot tell it from success would go on to run against a
 pools file that says something else entirely.
 
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if windows {`
+
+With `--windows` the arm calls `tracker::read_windows` with the two
+paths, one snapshot of the process environment and
+`tracker::windows::host_runner` to build its runner, hands what it read
+to `print_windows`, and returns success: no report is printed. The flag
+conflicts with `--refresh` and `--scope`, and the block returns before
+the refresh and the report.
+
+`print_windows` writes, in order: each warning the configuration gave,
+as the line `warning: <warning>` through `one_line`, to standard error;
+the document's `render_json` text to standard output; then a flush of
+standard output. Each write is a `write_all` and each failure an error
+with its context, so a warning that standard error refuses stops it
+before the document. The warnings come escaped from `read_windows`.
+
+The command exits 0 when every write of the document and the flush
+reported success, whatever each pool's state. It exits 1, through
+`main`'s `error:` line, when the configuration cannot be read, when a
+CLI the reader started could not be shown to have ended (the reader then
+gives back no document), or when a write of the document or the flush
+reports an error; standard output may then hold nothing, a part of the
+document or all of it but its last byte, and none of it is to be used.
+Exit 0 does not show that a document was delivered: a standard output
+that is closed, or open for reading only, reports no error (as for
+`print_offer`, Rust's standard output takes a bad descriptor, `EBADF`,
+as written; seen on Linux), and the command then exits 0 having written
+nothing.
+
+`print_windows_writes_the_warnings_then_the_whole_document_and_fails_when_a_write_or_the_flush_fails`
+holds the printing: through writers that take one byte a call, standard
+error gets exactly the two warnings' lines and standard output exactly
+the document, and the call fails when the document's write or flush
+fails and when a warning's write fails, the last with nothing on
+standard output.
+
+`the_capacity_arm_reads_windows_only_under_the_windows_flag` holds the
+arm, read from the production code: its text from `Command::Capacity {`
+through `if windows {` is the five bindings in order, `} => {`, the
+`repo_root` line and `if windows {`; one `if windows {` holds before its
+`return Ok(ExitCode::SUCCESS);` the one `tracker::read_windows(` and the
+one `print_windows(…)?`, with neither the flag rebound nor the
+printing's result dropped; and that block's closing brace is followed
+directly by `if refresh {`, before the arm's one `tracker::refresh(`. It
+refuses each of seven planted faults.
+`capacity_takes_windows_and_it_goes_with_neither_refresh_nor_scope` and
+`no_command_but_capacity_takes_windows` hold the flag's parse: the
+conflicts, and no other command takes it.
+
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if let Some(file) = edit_file {`
+
+With an edit file, the arm asks `amend::offer` for an offer, writes it
+to stdout through `print_offer`, and lets `apply_to` decide. If the
+write or its flush returns an error, the arm ends in that error,
+`printing the offer`, before `apply_to`, and nothing is appended or
+dispatched. If the file has problems, the offer has listed them, and
+the arm exits 1 before the resume is called; otherwise `apply_to`
+hands the resume the record, the `run_started` it was composed under,
+the registry entries the offer read for the tasks it edits and the
+run's full id. The resume refuses the record itself, appending and
+dispatching nothing, when it was composed from another log or when a
+task it edits is not, in the log it holds, the task the offer read;
+otherwise it offers the record to the run's fold under its lock. The
+binary never names the record's type: the offer is the only way it
+reaches the resume.
+
+The offer reads the file before the run, so an edit file it cannot read
+fails on that file and names no run.
+`resume_with_an_unreadable_amend_file_fails_on_that_file` holds the
+order.
+
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `status::follow(`
 
 History first, then live events: dropping a reader into the
@@ -386,8 +492,9 @@ common case is `upstroke answer <id>` and then just type.
 
 ## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `if !dry_run {`
 
-Applying an edit is not built: only the preview is, so `amend` without
-`--dry-run` refuses. It refuses first, before the arm reads the current
+`amend` itself applies nothing, so without `--dry-run` it refuses, and its
+refusal points to `upstroke resume <RUN_ID> --amend <FILE>`, still naming no
+run and no file. It refuses first, before the arm reads the current
 directory, the edit file or the run, so the refusal can say truthfully that
 nothing was read or written — and it names the flag that is built rather
 than the run or the file, which it never looked at.
@@ -465,9 +572,13 @@ installed agent CLIs through the adapter probes in `connect::run_with` and
 `capacity::report`; neither
 drives a run, so neither is the "coordinator" whose ambient job INV-18
 names. Since 2026-11-23 `capacity --refresh` also starts `curl`, once per
-pool that names a usage provider, through the same host Runner: it is the
-same command, so the count stands at two, and it is the only child any
-command starts in order to reach a network.
+pool that names a usage provider, through the same host Runner, and since
+2026-12 `capacity --windows` starts Claude Code or Codex, at most once per
+account their subscription pools use, through a host Runner too: it is the
+same command, so the count stands at two. upstroke's own network requests
+are the ones `curl` makes under `--refresh`; a request made under
+`--windows` is made by the Claude Code or Codex it starts, as an agent's
+requests in a run are the agent's.
 
 ## `mod tests` › `fn a_write_command_refuses_before_any_effect_when_containment_fails() {`
 

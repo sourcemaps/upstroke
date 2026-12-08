@@ -493,8 +493,10 @@ Rootless and user-namespace-remapped daemons and Docker Desktop's file sharing
 are not covered by that mapping, and on Windows a container keeps its image's
 user. A command's stdin reaches its container exactly as the host runner delivers
 it: the container is created with stdin open, and an attached start, run and
-owned by the process funnel, writes the payload once, then EOF. The start waits
-for the container to start no longer than the invocation's deadline and stops at
+owned by the process funnel, writes the payload once, then EOF. A call that
+holds the command's input open until a marker (§8) is refused by the container
+runner before any container question. The start waits for the container to
+start no longer than the invocation's deadline and stops at
 its cancellation; the attached client is kept until its end is established, and
 one that cannot be settled is reported unresolved. The prompt never enters
 argv, the environment, a mount or a log.
@@ -772,8 +774,8 @@ owner's rulings on G6's diff proof name by path and merge.
 
 Added under §13's same-change rule; not part of the verbatim record above. It records the shape of
 the record that amends a running plan's task text (`design/05`, the plan-changes paragraph) and
-which of those records the fold refuses. A resume appends one when its caller hands it one; no
-command and no public call hands it one yet, and there is no mailbox.
+which of those records the fold refuses. A resume appends one when its caller hands it one;
+`upstroke resume --amend` hands it one (§18), and there is no mailbox.
 
 `plan_amended` is the 26th kind of the schema-4 vocabulary, appended last so that no existing
 position moved. It is a transaction with no task key, because one record may name many tasks, and
@@ -801,7 +803,13 @@ log, with serde's "unknown variant" as the detail.
 
 Under the locks, a resume handed a record verifies and recovers as any resume does, ending with
 `run_resumed`, then offers the record its caller handed it, unchanged, through the run's one append
-funnel, before its first step ingests an answer or dispatches anything, under either driver. The
+funnel, before its first step ingests an answer or dispatches anything, under either driver. A
+record handed with the `run_started` record of the log it was composed from is offered only if that
+is the record of the log the resume holds; otherwise the resume ends there, with nothing appended
+for the amendment and nothing dispatched, and `run_resumed` standing. `upstroke resume --amend`
+hands its record so (§18). A record handed with the registry entries its offer read is offered only
+if each equals the entry the resumed log holds at its key; otherwise the resume ends there in the
+same way. A key that log has not registered is left to the fold. The
 funnel asks the fold first, and a refusal ends the resume with the fold's own text: nothing is
 appended for the record and nothing is dispatched, `run_resumed` stands with no `run_finished`, as
 after any interrupted incarnation, and the run is resumable as it stands. A log that is not
@@ -817,7 +825,8 @@ holds: the line present, and every replay applies the record; absent, and none d
 undetermined, when the prefix could not be proven, and then neither is asserted and the next resume
 proves one before it acts. A run whose halt was recorded before a crash can take the record and
 then closes halted with nothing dispatched. A repeat is refused: a record whose id is in the log is
-refused as already applied, and the amendment stands, so the run is resumed without one; a record
+refused as already applied when the fold is asked, and the amendment stands, so the run is resumed
+without one; a record
 under another id whose edits change nothing is refused as unchanged, and nothing of it is applied.
 
 #### A verification in a checkout a prune emptied

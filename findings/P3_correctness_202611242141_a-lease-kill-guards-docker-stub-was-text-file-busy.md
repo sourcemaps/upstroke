@@ -153,6 +153,70 @@ the command at `~/selfhost-docker-question-20261128/evidence/baseline-push1/matc
   test, `the_reaper_performs_as_many_rounds_as_the_machine_needs`, whose own `docker` stub's `execv`
   was refused with `ETXTBSY`, in three sightings on tactusbox, this build machine, on 2026-09-05.
 
+## A third sighting, 2026-12-01
+
+| where | date | head | command |
+|---|---|---|---|
+| the build machine's pre-push baseline (tactusbox, Linux x86_64, 32 cores; load 1.68 when the try started) | 2026-12-01, the try starting at 07:55:28Z | `b767b740`, #462's corrections head, on `master` `800be136` | `cargo test --all-targets --all-features`, step 03 of the build machine's baseline, with `UPSTROKE_REQUIRE_DOCKER=1` |
+
+The try's start and its failed step are the baseline's own record
+(`~/selfhost-amend-writer-20261130/evidence/baseline-push2-red1/baseline-b767b74.log`, lines 2 and
+5), and its load the lane's record beside it (`push-2-20261201T075425Z.log`, line 13).
+
+Read from the build machine's own baseline log,
+`~/selfhost-amend-writer-20261130/evidence/baseline-push2-red1/03-test.log`, SHA-256
+`f758750f53e9550f5d42d9514244d52d1b858b691321287f5145452ca1106205` (the build machine's wrapper kept
+a copy with the same SHA-256 at `~/eight-logs/b767b74-failed-20261201T080035Z/03-test.log`):
+
+- Line 3011:
+  `test runner::container::exec::tests::a_killed_coordinators_paused_docker_create_keeps_run_admission_refused_until_it_is_settled ... FAILED`.
+- Lines 4919-4920: the panic at `src/runner/container/exec/tests.rs:11099:5`,
+  `worker-create: the bounded harness ended: status Some(ExitStatus(unix_wait_status(25856)))`.
+- Line 4924, printed in that test's output, is the bounded harness's own line:
+  `test runner::container::exec::tests::lease_kill_harness_child ... FAILED`.
+- Lines 4936-4937: `lease_kill_harness_child` panicked at
+  `src/runner/container/exec/tests.rs:10909:13` with
+  `worker-create: the coordinator ended (ExitStatus(unix_wait_status(15))) before its helper paused`.
+  Line 4942 is the coordinator's
+  `upstroke: fail-closed SIGTERM armed: cleanup reaper did not acknowledge CANCEL`.
+- Lines 4944-4945: a worker thread panicked at `src/runner/container/exec/tests.rs:10770:13`: "the
+  paused helper was to hold this worker until its coordinator was killed". The error it carries is
+  `fate: NeverStarted`, `Refused`, and its message reads "the container runtime cannot be reached
+  for `create`" and, of the `docker create` command,
+  `` could not be started: agent error: failed to spawn `docker`: Text file busy (os error 26) ``.
+  Line 4945 is the log's only line holding `Text file busy`.
+- Line 4956:
+  `test result: FAILED. 4241 passed; 1 failed; 207 ignored; 0 measured; 0 filtered out; finished in 192.38s`.
+  Line 4958: `` error: test failed, to rerun pass `--lib` ``.
+
+**What the test asserts**, by line at `b767b740`, where `src/runner/container/exec/tests.rs` is the
+blob this file's second sighting names (`9bd5ba3e`), as at `800be136` and on master `ee38957d`. The
+test at `:11131` runs `the_lease_kill_guard("worker-create")` (`:11132`). The guard, its `docker`
+stub (`:11072-11075`), its assertion (`:11099-11102`) and the error, `Text file busy (os error 26)`,
+are those of both earlier sightings. The command the stub could not be started for was
+`docker create`, as in the second sighting.
+
+**What the head changed.** `git diff --stat 800be136 b767b740 -- src/runner/ src/agent/` is empty.
+
+**The same head passed.** The next baseline at `b767b740`, from 08:04:21Z to 08:09:04Z, passed all
+nine commands (the lane's record, `~/selfhost-amend-writer-20261130/evidence/progress.md:225`). Its
+test log, copied for this record as
+`~/selfhost-findings-20261201/evidence/witness/lease-kill-pass-b767b74-03-test.log` from the
+wrapper's `~/eight-logs/b767b74/03-test.log`, SHA-256
+`74c00c8d30290433595ec883dab1b1cdabcc8f8d7388406d394501a1a5b5a3a2`: line 3035 logs this test
+`... ok`, and line 4912 reads
+`test result: ok. 4242 passed; 0 failed; 207 ignored; 0 measured; 0 filtered out; finished in 196.39s`.
+
+**What is and is not established for this sighting.**
+
+- **Established:** in the `worker-create` case too, the spawn of the guard's own `docker` stub
+  failed with `Text file busy (os error 26)`, the runner refused rather than create, and the guard's
+  harness failed because its helper never paused; the next baseline at the same head passed the
+  test.
+- **Not established:** which process held the stub open for writing.
+- **Not established: the rate.** This file records three sightings, all on the build machine, and
+  none in CI.
+
 ## What the change that takes this up should do
 
 Not proposed here (ruling r39 step 7); the guard names the change that takes it up.

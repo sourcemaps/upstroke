@@ -467,8 +467,13 @@ process it starts would otherwise be reaped by a reaper holding no lease (the
 working record's R-Z). A runner that reaps (the host runner on Unix) hands them
 to its funnel; the others ignore them.
 
-`Default` is a fresh cancellation nobody holds, no observers and no lease
-paths — what [`Runner::run_blocking`] passes. `Debug` prints whether an observer is present,
+It may also carry an input marker ([`RunnerCall::holding_input_until`]): the
+bytes whose line on the command's standard output ends the hold on the
+command's input. The host runner honours it and the container runner refuses a
+call that carries one; a call without one, `None`, runs as it did before.
+
+`Default` is a fresh cancellation nobody holds, no observers, no lease paths
+and no input marker — what [`Runner::run_blocking`] passes. `Debug` prints whether an observer is present,
 since a `dyn` observer has no `Debug` of its own.
 
 ## `impl<'a> RunnerCall<'a>` › `pub const fn holding_cleanup_leases(mut self, leases: &'a [std::path::PathBuf]) -> Self {`
@@ -478,16 +483,52 @@ process holds in addition to the ones its own thread's scope holds (R-Z).
 Borrowed, like the observers: the pipeline owns the paths for as long as it
 makes calls.
 
+## `impl<'a> RunnerCall<'a>` › `pub const fn holding_input_until(mut self, marker: &'a [u8]) -> Self {`
+
+The call asks the runner to hold the command's input open until the command
+answers. A runner that honours the marker writes the request's stdin
+(`CommandSpec::stdin`) and then, rather than closing the command's input after
+the last byte, keeps it open until a complete, line-feed-ended line of the
+command's standard output, inside the retained output, holds the marker's
+bytes; until the child ends; or until the timeout, the output limit or a stop
+ends the call. The hold can end before the last byte is written, when the
+marker line appears or the child or the call ends first: the runner then writes
+nothing more and closes the command's input, the rest of the request's stdin is
+not written, and the call does not fail for that. So a command that needs all
+of its input reads it before it prints the marker line. The request's timeout,
+measured from the child's start, covers the whole call, hold included, so a
+command that never writes the marker line is ended by that timeout as any
+command is. Standard error closes nothing: a line there holding the marker
+leaves the input open. An empty marker, or one holding a line feed, is one no
+line can hold, so it is refused before any process starts.
+
+Without this builder the call's marker is `None`, and `None` changes nothing:
+the runner closes the input after its last byte, as every call did before the
+marker. Borrowed, like the lease paths: the caller owns the bytes for as long
+as it makes the call.
+
+The host runner honours the marker: `supervise` hands it to the funnel
+(`proc::run_with_timeout_classified`), which applies the rule above and refuses
+a bad marker as `NeverStarted` before it prepares any pipe
+(`docs/internals/agent/proc.md`, `input_marker`). The container runner refuses
+every call that carries one, good or bad, as `NeverStarted` before it asks the
+container runtime anything: its attached start writes the input and then
+closes the pipe (`docs/internals/runner/container/exec.md`, `fn invoke(`).
+
 ## `impl<'a> RunnerCall<'a>` › `pub fn into_parts(self) -> CallParts<'a> {`
 
 How a runner takes the call apart: the cancellation by value, the lease paths
-as the slice it was given, each observer as the `&mut` it was given.
-[`CallParts`] names the four so a runner does not destructure a struct whose
+as the slice it was given, each observer as the `&mut` it was given, and the
+input marker as the `Option` of the bytes it was given.
+[`CallParts`] names the five so a runner does not destructure a struct whose
 fields are private.
 
 ## `pub struct CallParts<'a> {`
 
-The four parts of a [`RunnerCall`], owned by the runner for the invocation.
+The five parts of a [`RunnerCall`], owned by the runner for the invocation.
+`input_marker` carries the call's marker, `None` when the call has none; the
+host runner passes it to its funnel and the container runner refuses the call
+when it is `Some`.
 
 ## `struct Unpark(std::thread::Thread);`
 

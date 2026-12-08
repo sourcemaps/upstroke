@@ -19,7 +19,7 @@ use crate::topology::events::{
     SettlementTransition, TopologyEvent,
 };
 use crate::topology::fold::{FrozenInputs, TaskState, TopologyFold};
-use crate::topology::registry::TaskKey;
+use crate::topology::registry::{TaskEntry, TaskKey};
 use crate::workspace_manager::WorkspaceManager;
 
 use super::attempt::{
@@ -1781,10 +1781,47 @@ impl TopologyRun {
 
     pub(super) fn offer_amendment(
         &mut self,
+        composed_from: Option<&RunStarted4>,
+        composed_over: Option<&[TaskEntry]>,
         record: crate::topology::events::PlanAmended,
         seams: &RunSeams<'_>,
         hooks: &mut dyn TopologyHooks,
     ) -> Result<(), UpstrokeError> {
+        if let Some(composed) =
+            composed_from.filter(|composed| self.handle.fold.started() != Some(*composed))
+        {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "this resume's amendment was composed from another log: its `run_started` \
+                     record (run {:?}) is not this run's (run {:?}), and an amendment's edits \
+                     name tasks by their keys in the log it was composed from. The amendment \
+                     was not appended and nothing was dispatched",
+                    composed.run_id, self.identity.run_id
+                ),
+            });
+        }
+        let registry = self.handle.fold.registry();
+        for read in composed_over.into_iter().flatten() {
+            let Some(held) = registry.and_then(|registry| registry.get(read.key)) else {
+                continue;
+            };
+            if held != read {
+                return Err(UpstrokeError::Refused {
+                    message: format!(
+                        "this resume's amendment was composed over a task this log does not hold \
+                         as the offer read it: task {}'s recorded entry differs, in its id, in its \
+                         title, body, acceptance or path hints, or in another field. An offer \
+                         lists what its edits change in the task it read, and its record replaces \
+                         that task's text whole, so it is not appended over a task the offer did \
+                         not read. The amendment was not appended by this resume and nothing was \
+                         dispatched. A new offer of the edit reads the run as it stands: it lists \
+                         what the edit changes now, or is refused as already applied if this \
+                         amendment is in the log",
+                        read.key
+                    ),
+                });
+            }
+        }
         let _cleanup_scope = self.handle.cleanup_scope();
         self.emit(
             TopologyEventBody::PlanAmended { data: record },

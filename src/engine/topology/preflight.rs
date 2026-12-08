@@ -495,6 +495,7 @@ impl Runner for UnderPool<'_> {
                 leases,
                 spawn,
                 container,
+                input_marker,
             } = call.into_parts();
             let mut relent = RunnerCall::new(cancellation).holding_cleanup_leases(leases);
             if let Some(spawn) = spawn {
@@ -502,6 +503,9 @@ impl Runner for UnderPool<'_> {
             }
             if let Some(container) = container {
                 relent = relent.observed_in_container_by(container);
+            }
+            if let Some(marker) = input_marker {
+                relent = relent.holding_input_until(marker);
             }
             self.boundary.run(&under, relent).await
         })
@@ -595,6 +599,9 @@ impl Carried {
         }
         if let Some(container) = parts.container {
             rebuilt = rebuilt.observed_in_container_by(container);
+        }
+        if let Some(marker) = parts.input_marker {
+            rebuilt = rebuilt.holding_input_until(marker);
         }
         rebuilt
     }

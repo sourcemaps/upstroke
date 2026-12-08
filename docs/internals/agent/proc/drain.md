@@ -152,12 +152,57 @@ verdict and there is nothing left for the thread to publish.
 A poisoned capture is one a reader panicked while holding, and this is
 the only reader; the bytes in it are intact.
 
+## `fn holds_marker_line(retained: &[u8], from: usize, line_start: &mut usize, marker: &[u8]) -> bool {`
+
+The watch: whether a line that ends in the bytes retained from `from` on
+holds the marker. `Watch` and this function are private items whose code
+carries only plain line comments, so their rules are written here.
+
+Only the stdout drain watches. The funnel builds a `Watch` only for a call
+with an input marker and hands it to the stdout drain's `start`; the
+stderr drain is always started with `None`, so nothing written to stderr
+can end a hold.
+
+`read_into` asks after each read, under the capture's lock, right after
+appending that read's retained bytes, with `from` where they begin. The
+rules:
+
+* Only a complete, line-feed-ended line inside the retained bytes counts.
+  A final line with no line feed is never seen, even at end of stream
+  (`the_marker_is_seen_only_in_a_complete_line`). A line counts when the
+  marker occurs anywhere in it.
+* A line may span reads. `line_start`, local to `read_into` and starting
+  at zero, carries where the current line began from one call to the
+  next, so a marker split between two reads is seen when its line's line
+  feed arrives (`a_marker_split_across_two_reads_is_seen`), and a marker
+  in a later line of one read is seen too
+  (`a_marker_inside_a_later_line_is_seen`).
+* A line the limit cut short is never seen. Only the first `limit` bytes
+  are retained, so that line's line feed is dropped and the line never
+  completes; nothing past the limit is examined at all
+  (`a_marker_past_the_retained_limit_is_not_seen`).
+* An empty marker matches nothing. The funnel refuses an empty marker,
+  and one holding a line feed, which no line can hold, before it
+  prepares the pipes.
+
+The hold ends once and the drain stops looking: `read_into` takes the
+watch out of its `Option` when this answers yes (`take_if`), ends the hold
+through it and drops it, so every later read finds no watch and scans
+nothing. The drain goes on reading and capturing exactly as before; only
+the looking stops.
+
 ## `fn read_into<R: PollRead>(`
 
 The reader's loop. A failure is published here, under the lock, at the
 point of decision, and `Err(Published)` says so. A successful return names
 whether EOF or release stopped the loop; the caller publishes that outcome
 once the pipe is closed.
+
+`watch` is the stdout drain's `Watch` when the call has an input marker,
+and `None` otherwise. After each read's retained bytes are appended, the
+loop asks [`holds_marker_line`] about them and, at the first marker line,
+ends the watch's hold and drops the watch. With `None` the loop is the
+loop it was.
 
 ## `read_into` › `Err(source)`
 
@@ -172,6 +217,10 @@ Read `pipe` on its own thread until end of stream, keeping the first
 The reader keeps reading past the limit so the child cannot block on
 a full pipe while the supervisor notices [`Drain::limit_exceeded`] and
 terminates its tree.
+
+`watch` is moved into the reader's loop unchanged: `Some` only for the
+stdout drain of a call with an input marker, `None` for the stderr drain
+and for every call without one (see `holds_marker_line`).
 
 ### Errors
 

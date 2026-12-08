@@ -385,6 +385,7 @@ pub struct RunnerCall<'a> {
     leases: &'a [std::path::PathBuf],
     spawn: Option<&'a mut (dyn SpawnHooks + Send)>,
     container: Option<&'a mut (dyn ContainerHooks + Send)>,
+    input_marker: Option<&'a [u8]>,
 }
 
 impl Default for RunnerCall<'_> {
@@ -400,6 +401,7 @@ impl std::fmt::Debug for RunnerCall<'_> {
             .field("leases", &self.leases)
             .field("spawn", &self.spawn.is_some())
             .field("container", &self.container.is_some())
+            .field("input_marker", &self.input_marker)
             .finish()
     }
 }
@@ -412,6 +414,7 @@ impl<'a> RunnerCall<'a> {
             leases: &[],
             spawn: None,
             container: None,
+            input_marker: None,
         }
     }
 
@@ -437,6 +440,12 @@ impl<'a> RunnerCall<'a> {
     }
 
     #[must_use]
+    pub const fn holding_input_until(mut self, marker: &'a [u8]) -> Self {
+        self.input_marker = Some(marker);
+        self
+    }
+
+    #[must_use]
     pub const fn cancellation(&self) -> &Cancellation {
         &self.cancellation
     }
@@ -448,6 +457,7 @@ impl<'a> RunnerCall<'a> {
             leases: self.leases,
             spawn: self.spawn,
             container: self.container,
+            input_marker: self.input_marker,
         }
     }
 }
@@ -457,6 +467,7 @@ pub struct CallParts<'a> {
     pub leases: &'a [std::path::PathBuf],
     pub spawn: Option<&'a mut (dyn SpawnHooks + Send)>,
     pub container: Option<&'a mut (dyn ContainerHooks + Send)>,
+    pub input_marker: Option<&'a [u8]>,
 }
 
 struct Unpark(std::thread::Thread);
@@ -2569,6 +2580,26 @@ fn charge_allowance(&mut self) {}
                  asserts the exact bytes and the empty environment overlay",
             ),
             (
+                "src/tracker/windows.rs",
+                1,
+                0,
+                0,
+                "the window reader's usage request to Claude Code's or Codex's \
+                 own CLI: `CommandSpec::stdin` carries `claude::REQUEST` (one \
+                 constant line) or `codex::REQUEST` (three constant lines), so \
+                 no pool, path, variable or answer reaches it. It is a spec \
+                 field, on a probe-role request that `capacity --windows` \
+                 hands to a host Runner of its own. No run's Runner and no \
+                 container ever carries it, so no role grid varies it; what \
+                 holds its shape is \
+                 `tracker::windows::tests::the_request_is_the_adapters_program_with_one_fixed_line_no_prompt_no_tool_and_no_settings` \
+                 and \
+                 `tracker::windows::tests::the_codex_request_is_the_adapters_program_three_fixed_lines_and_a_held_input`, \
+                 each of which drives the reader over a recording Runner and \
+                 asserts the program, the arguments, the empty environment \
+                 overlay, those bytes on standard input and no settings file",
+            ),
+            (
                 "src/workspace.rs",
                 1,
                 8,
@@ -2688,6 +2719,7 @@ fn charge_allowance(&mut self) {}
             vec!["login".to_owned(), "status".to_owned()],
             vec!["debug".to_owned(), "models".to_owned()],
             Vec::new(),
+            vec!["app-server".to_owned()],
         ];
         for id in ["claude-code", "codex", "copilot"] {
             for resume in [None, Some("session-1")] {
@@ -2699,7 +2731,7 @@ fn charge_allowance(&mut self) {}
             }
         }
         assert!(
-            argument_vectors.len() >= 13,
+            argument_vectors.len() >= 14,
             "the argument vectors are production's own: {}",
             argument_vectors.len()
         );

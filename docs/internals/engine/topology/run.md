@@ -1463,15 +1463,50 @@ its total was a floor.
 ## `impl TopologyRun` › `pub(super) fn offer_amendment(`
 
 The `plan_amended` record a resume was handed, offered before the run's first
-step (`entry`'s `drive`). It holds the run lock's cleanup scope for the call,
-as `step` does, and appends the record unchanged through [`Self::emit`], the
-run's one append funnel, whose [`emit`] asks the fold first.
+step (`entry`'s `drive`), with the `run_started` record of the log it was
+composed from (`composed_from`) and the registry entries it was composed over
+(`composed_over`): the entry of each task the offer edits as the offer read
+it, in order of first mention. It appends the record unchanged through
+[`Self::emit`], the run's one append funnel, whose [`emit`] asks the fold
+first, and holds the run lock's cleanup scope for the append, as `step` does.
 
-So a refusal is the fold's own text and appends nothing. There is no probe of
-its own and no admission rule of its own: what the fold admits is appended,
-and what it refuses ends the resume. The append ends in `?`, as every driver
-append does, which keeps the append census whole
-(`tests::every_driver_append_propagates_its_error`).
+It refuses in this order, and each refusal appends nothing and dispatches
+nothing:
+
+1. **Another log.** A `composed_from` that is not the `run_started` record
+   this run's fold replayed. An amendment's edits name tasks by their keys,
+   and the fold holds a log's registry to the digest its `run_started`
+   records, so one start record means one registry.
+2. **The entry as read.** Then, entry by entry in the order the offer read
+   them, a key at which the log's registry entry is not equal to the one
+   read. The message begins
+   `this resume's amendment was composed over a task this log does not hold as the offer read it: task {key}'s recorded entry differs`;
+   it names the key and holds no stored text. A key the log has not
+   registered is not refused here: it is left to the fold.
+3. **The fold.** The fold's own refusal at the append.
+
+After registration an entry changes only in its four text values
+(`amend_text`), so a difference in any other field is another task. The
+check refuses any difference, in those four as in the rest.
+Two histories whose entries at a key are equal in every recorded field are one task to this check.
+
+The comparison and the emit are one function under the run's locks, with
+nothing appended between them, so the comparison is a guard, not a check
+before an act.
+No test places another resume between this resume's start and its lock, because a resume that meets a held lock is refused, not queued.
+The comparison is under the lock because of what it reads: `self.handle.fold`, which exists only after recovery.
+
+Any of the three ends the resume with `run_resumed` standing, nothing
+appended for the amendment and nothing dispatched. Where `composed_from` or
+`composed_over` is `None` its check is not made, and the record is offered as
+before: only code inside the crate can hand one so.
+
+So a refusal is one of the call's two or the fold's own text, and appends
+nothing. The call's two refusals judge no edit and probe nothing: they ask
+whether the record was composed from this log and over the tasks it still
+holds as read. What the fold admits is appended, and what it refuses ends the
+resume. The append ends in `?`, as every driver append does, which keeps the
+append census whole (`tests::every_driver_append_propagates_its_error`).
 
 ## `impl TopologyRun` › `pub(super) fn exceed_budget(`
 
