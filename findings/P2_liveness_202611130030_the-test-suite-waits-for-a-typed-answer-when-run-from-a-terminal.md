@@ -78,3 +78,51 @@ test hanging in its fresh run. Add a witness that runs a question-parking test u
 requires it to finish: the cited test's fresh run, `run_with(&topology_options(&repo), …)`, must finish (and
 park) under a pseudo-terminal. The change must not weaken what `TerminalAnswers` does for a real
 interactive run.
+
+## 2026-12-07: a sighting on #488's sibling test
+
+This section records a sighting on a second engine test, by ruling r229 item 9
+(`~/selfhost-rulings-20261113/r229-pr488-round-one/decision.md:38`). The sections above are
+unchanged. The test is
+`engine::tests::a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_resume`, at
+`src/engine/tests.rs:25810` at `d26ea739` (#488's head at its first review round) and at the same
+line at `b87a43ac`. At both commits its fresh run is `run_with(&topology_options(&repo), &source)`
+(`:25816`), and the next line asserts that the run parks,
+`assert_eq!(parked.outcome(), RunOutcome::Parked, "{parked:#?}");` (`:25817`).
+
+At `d26ea739`, lane C's driver ran that test alone with `skip` and a line feed written to the input
+of `script -qec`, so that the test's standard input was a pseudo-terminal
+(`~/selfhost-fix-notifier-20261207/work/pty-repro.sh` line 22). The record is
+`~/selfhost-fix-notifier-20261207/evidence/triage-p1-pty`, written from 15:16:16Z to 15:16:17Z on
+2026-12-07; its `SHA256SUMS` lists `sibling-pty.log` as
+`7b0fcc31b376227a7b29b5c5c12c8e682e4e27639407d23f08b0dd08f14951fa`.
+
+- Line 1 of `sibling-pty.log`: the typed `skip`. Line 16: the prompt
+  `` answer (a number picks an option, `skip` fails this task, empty leaves it parked): ``.
+- Line 17: the panic at `src/engine/tests.rs:25817:5`. Line 18:
+  ``assertion `left == right` failed: RunReport {``. Lines 95-96: `left: Halted` and
+  `right: Parked`.
+- Line 105:
+  `test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4647 filtered out; finished in 0.21s`.
+  `sibling-pty.rc` holds `101`; `summary.txt` line 4 there gives the same rc and panic line.
+
+This file records the suite waiting when nobody types; with an answer typed, this test fails
+instead. The note gives both one cause: "`topology_options` builds on `options()`, so the run picks
+the terminal answer source when standard input is a terminal"
+(`~/selfhost-kit/evidence-unfiled/pr488-sibling-answer-test-fails-on-a-typed-answer.md`). At
+`b87a43ac`, `topology_options` (`src/engine/tests.rs:18946`) starts from `options(repo)` (`:18947`),
+whose body sets no `interaction` (`:876-886`), and `answers_for` returns `TerminalAnswers` when
+standard input is a terminal (`src/interaction.rs:494-495`). The helpers this file names at
+`2b16cec2`, `options()` and `resume_options`, are at `src/engine/tests.rs:876` and `:927` at
+`b87a43ac`.
+
+#488 repaired one instance in its own new test: `PR488-ANSWER-TEST-READS-TERMINAL` (P2, `liveness`;
+fixed in #488's ledger, `~/selfhost-findings8-20261208/scratch/pr488-body.md:64`, which calls it "an
+instance of master's filed `TEST-SUITE-PROMPTS-ON-A-TERMINAL`, in this pull request's new test"). At
+`b87a43ac` that test, `engine::tests::upstroke_answer_shows_a_plans_control_characters_as_text`
+(`src/engine/tests.rs:25879`), passes the unattended answer source,
+`answers: Some(&interaction::UnattendedAnswers),` (`:25912`). #488 left the sibling test as it was:
+its text, from its `fn` line to its closing brace, is the same at `486a43f5`, `d26ea739` and
+`b87a43ac` (compared 2026-12-08). The note records that the same record directory's `new-pty` and
+`new-null` cases are about that new test; they are not this sighting's evidence. The guard in this
+file's frontmatter still applies.
