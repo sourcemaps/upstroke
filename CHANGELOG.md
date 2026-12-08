@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `upstroke plan --out <file> [--brief <file> | <prompt>] --dry-run` checks a brief, the path its
+  plan would be written to and the configuration, and prints the agent, model, effort and pool it
+  would ask, the prompt's size and its limit of two calls in one 30-minute budget. It asks, writes
+  and spends nothing. It refuses an `--out` that exists, cannot be looked at, names no file, has no
+  directory or lies under a `.upstroke` directory; a brief that is empty, not UTF-8 or longer than
+  64 KiB; a configuration whose agents run in a container; and a reviewer agent this build has no
+  adapter for. Drafting a plan is not built yet: without `--dry-run` the command refuses before it
+  reads anything.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
