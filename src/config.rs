@@ -6,6 +6,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -610,16 +611,14 @@ pub fn load_captured_with(
         None => None,
     };
     let mut config = match machine {
-        None => interpret(raw, repo_path, limits, warnings, None)?,
+        None => interpret(raw, repo_path, limits, &mut Warnings::Alone(warnings))?,
         Some(machine) => {
             let mut machine_warnings = Vec::new();
-            let mut machine_whole = Vec::new();
             interpret(
                 machine.raw,
                 machine.path.clone(),
                 limits,
-                &mut machine_warnings,
-                Some(&mut machine_whole),
+                &mut Warnings::Layered(&mut machine_warnings),
             )?;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
@@ -632,16 +631,15 @@ pub fn load_captured_with(
                     message: toml_error_message(&error, None),
                 })
                 .map_err(layered)?;
+            let mut merged_alone = Vec::new();
             let mut merged_warnings = Vec::new();
-            let mut merged_whole = Vec::new();
-            let mut config = interpret(
-                raw,
-                repo_path.clone(),
-                limits,
-                &mut merged_warnings,
-                (!machine_warnings.is_empty()).then_some(&mut merged_whole),
-            )
-            .map_err(layered)?;
+            let mut merged_sink = if machine_warnings.is_empty() {
+                Warnings::Alone(&mut merged_alone)
+            } else {
+                Warnings::Layered(&mut merged_warnings)
+            };
+            let mut config =
+                interpret(raw, repo_path.clone(), limits, &mut merged_sink).map_err(layered)?;
             if !supplied.is_empty() {
                 warnings.push(format!(
                     "machine-level settings from {} apply beneath {}: {}",
@@ -651,29 +649,24 @@ pub fn load_captured_with(
                 ));
                 config.machine_settings = Some(machine.path.clone());
             }
-            let kept: Vec<String> = if machine_warnings.is_empty() || merged_warnings.is_empty() {
-                merged_warnings
-            } else {
+            if !machine_warnings.is_empty() && !merged_warnings.is_empty() {
                 note_comparison();
-                let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
-                    .into_iter()
-                    .map(|warning| {
-                        warning.replace(
-                            &machine.path.display().to_string(),
-                            &repo_path.display().to_string(),
-                        )
-                    })
-                    .collect();
-                let named = whole_texts(&merged_warnings, merged_whole);
-                merged_warnings
-                    .into_iter()
-                    .zip(named)
-                    .filter(|(_, named)| !restated.contains(named))
-                    .map(|(shown, _)| shown)
-                    .collect()
-            };
-            warnings.extend(machine_warnings);
-            warnings.extend(kept);
+                machine_warnings
+                    .iter()
+                    .chain(&merged_warnings)
+                    .flat_map(|warning| warning.keys.names())
+                    .for_each(|_| note_whole_key());
+                let machine_file = machine.path.display().to_string();
+                let repo_file = repo_path.display().to_string();
+                merged_warnings.retain(|merged| {
+                    !machine_warnings
+                        .iter()
+                        .any(|shown| restates(shown, &machine_file, merged, &repo_file))
+                });
+            }
+            warnings.extend(machine_warnings.into_iter().map(|warning| warning.text));
+            warnings.extend(merged_alone);
+            warnings.extend(merged_warnings.into_iter().map(|warning| warning.text));
             config
         }
     };
@@ -682,25 +675,63 @@ pub fn load_captured_with(
     Ok(config)
 }
 
-fn whole_texts(shown: &[String], named: Vec<(usize, String)>) -> Vec<String> {
-    let mut whole = shown.to_vec();
-    for (at, text) in named {
-        if let Some(warning) = whole.get_mut(at) {
-            *warning = text;
-        }
-    }
-    whole
+enum Warnings<'a> {
+    Alone(&'a mut Vec<String>),
+    Layered(&'a mut Vec<Shown>),
 }
 
-fn record_whole(
-    whole: Option<&mut Vec<(usize, String)>>,
-    at: usize,
-    text: impl FnOnce() -> String,
-) {
-    if let Some(whole) = whole {
-        note_whole_text();
-        whole.push((at, text()));
+struct Shown {
+    text: String,
+    file_at: Option<usize>,
+    keys: Keys,
+}
+
+enum Keys {
+    None,
+    Kind(String),
+    Gate(BTreeMap<String, toml::Value>),
+}
+
+impl Warnings<'_> {
+    fn warn(&mut self, text: String, before_file: fmt::Arguments<'_>, keys: Keys) {
+        match self {
+            Warnings::Alone(warnings) => warnings.push(text),
+            Warnings::Layered(warnings) => {
+                let mut before = parse::Measured(0);
+                let file_at = fmt::write(&mut before, before_file).ok().map(|()| before.0);
+                warnings.push(Shown {
+                    text,
+                    file_at,
+                    keys,
+                });
+            }
+        }
     }
+}
+
+impl Keys {
+    fn names(&self) -> impl Iterator<Item = &str> {
+        let (kind, gate) = match self {
+            Keys::None => (None, None),
+            Keys::Kind(key) => (Some(key.as_str()), None),
+            Keys::Gate(keys) => (None, Some(keys.keys())),
+        };
+        kind.into_iter()
+            .chain(gate.into_iter().flatten().map(String::as_str))
+    }
+}
+
+fn restates(machine: &Shown, machine_file: &str, merged: &Shown, repo_file: &str) -> bool {
+    let (Some(at), Some(merged_at)) = (machine.file_at, merged.file_at) else {
+        return false;
+    };
+    let after = at.saturating_add(machine_file.len());
+    let merged_after = merged_at.saturating_add(repo_file.len());
+    machine.text.get(at..after) == Some(machine_file)
+        && merged.text.get(merged_at..merged_after) == Some(repo_file)
+        && machine.text.get(..at) == merged.text.get(..merged_at)
+        && machine.text.get(after..) == merged.text.get(merged_after..)
+        && machine.keys.names().eq(merged.keys.names())
 }
 
 #[cfg(not(test))]
@@ -709,7 +740,7 @@ fn note_interpretation() {}
 
 #[cfg(not(test))]
 #[inline]
-fn note_whole_text() {}
+fn note_whole_key() {}
 
 #[cfg(not(test))]
 #[inline]
@@ -719,8 +750,7 @@ fn interpret(
     raw: RawRepoConfig,
     repo_path: PathBuf,
     limits: EngineLimits,
-    warnings: &mut Vec<String>,
-    mut whole: Option<&mut Vec<(usize, String)>>,
+    warnings: &mut Warnings<'_>,
 ) -> Result<Config, UpstrokeError> {
     note_interpretation();
     let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
@@ -822,10 +852,11 @@ fn interpret(
                     )
                 };
                 let shown = bounded_name(&key);
-                if shown != key {
-                    record_whole(whole.as_deref_mut(), warnings.len(), || unknown(&key));
-                }
-                warnings.push(unknown(&shown));
+                warnings.warn(
+                    unknown(&shown),
+                    format_args!("unknown routing kind `{shown}` in "),
+                    Keys::Kind(key),
+                );
                 continue;
             };
             let kr: RawKindRouting = match value.try_into() {
@@ -954,11 +985,15 @@ fn interpret(
         if let Some(s) = routing.strategy {
             let mode = s.mode.unwrap_or_else(|| "conserve".to_owned());
             if !matches!(mode.as_str(), "conserve" | "value-max" | "deadline") {
-                warnings.push(format!(
-                    "unknown routing strategy mode `{mode}` in {} (echoed, never acted on in \
-                     validate)",
-                    repo_path.display()
-                ));
+                warnings.warn(
+                    format!(
+                        "unknown routing strategy mode `{mode}` in {} (echoed, never acted on in \
+                         validate)",
+                        repo_path.display()
+                    ),
+                    format_args!("unknown routing strategy mode `{mode}` in "),
+                    Keys::None,
+                );
             }
             strategy = Strategy {
                 mode,
@@ -984,11 +1019,15 @@ fn interpret(
             });
         }
         if pins.iter().any(|p: &Pin| p.tier == pin.tier) {
-            warnings.push(format!(
-                "duplicate pin for tier `{}` in {} (first pin wins)",
-                pin.tier,
-                repo_path.display()
-            ));
+            warnings.warn(
+                format!(
+                    "duplicate pin for tier `{}` in {} (first pin wins)",
+                    pin.tier,
+                    repo_path.display()
+                ),
+                format_args!("duplicate pin for tier `{}` in ", pin.tier),
+                Keys::None,
+            );
             continue;
         }
 
@@ -1015,7 +1054,7 @@ fn interpret(
         });
     }
 
-    let gates = parse_gates(raw.gates, &repo_path, limits, warnings, whole)?;
+    let gates = parse_gates(raw.gates, &repo_path, limits, warnings)?;
     let runner = parse_runner(raw.runner, &repo_path, limits)?;
     let engine = parse_engine(raw.engine, &repo_path, limits, warnings)?;
     let interaction = parse_interaction(raw.interaction, &repo_path)?;
@@ -1252,7 +1291,7 @@ mod interpretations {
         COUNT.with(|count| count.set(count.get() + 1));
     }
 
-    pub(super) fn note_whole_text() {
+    pub(super) fn note_whole_key() {
         WHOLE_TEXTS.with(|count| count.set(count.get() + 1));
     }
 
@@ -1282,8 +1321,8 @@ fn note_interpretation() {
 
 #[cfg(test)]
 #[inline]
-fn note_whole_text() {
-    interpretations::note_whole_text();
+fn note_whole_key() {
+    interpretations::note_whole_key();
 }
 
 #[cfg(test)]
