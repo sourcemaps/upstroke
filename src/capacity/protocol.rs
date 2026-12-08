@@ -1170,12 +1170,16 @@ mod tests {
     #[test]
     fn a_profile_is_one_to_98301_bytes() {
         let longest = "p".repeat(98_301);
-        for text in ["p", longest.as_str()] {
+        let euros = "\u{20ac}".repeat(32_767);
+        assert_eq!(euros.len(), 98_301);
+        for text in ["p", longest.as_str(), euros.as_str()] {
             let profile = Profile::new(text).expect("in the bound");
             assert_eq!(profile.as_str(), text);
         }
         let too_long = "p".repeat(98_302);
-        for text in ["", too_long.as_str()] {
+        let accents = "\u{e9}".repeat(49_151);
+        assert_eq!(accents.len(), 98_302);
+        for text in ["", too_long.as_str(), accents.as_str()] {
             assert!(Profile::new(text).is_none(), "{} bytes", text.len());
         }
     }
