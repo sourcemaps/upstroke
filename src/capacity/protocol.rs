@@ -796,3 +796,190 @@ fn profile(text: Option<String>) -> Result<Option<Profile>, Refusal> {
         None => Ok(None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One line from its members in the order given: each name quoted, each value raw JSON.
+    fn member_line(members: &[(&str, String)]) -> String {
+        let joined: Vec<String> = members
+            .iter()
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        format!("{{{}}}", joined.join(","))
+    }
+
+    fn owned_members(members: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        members
+            .iter()
+            .map(|&(name, raw)| (name, raw.to_owned()))
+            .collect()
+    }
+
+    // The list with one member's raw value replaced, in its place; the member must be there.
+    fn with_member(
+        members: &[(&'static str, String)],
+        name: &str,
+        raw: &str,
+    ) -> Vec<(&'static str, String)> {
+        let mut changed = members.to_vec();
+        let mut found = false;
+        for (member, value) in &mut changed {
+            if *member == name {
+                *value = raw.to_owned();
+                found = true;
+            }
+        }
+        assert!(found, "no member {name}");
+        changed
+    }
+
+    fn quoted(text: &str) -> String {
+        format!("\"{text}\"")
+    }
+
+    fn request_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"request\""),
+            ("work", "\"w-1\""),
+            ("class", "\"build\""),
+            ("agent", "\"claude\""),
+            ("model", "\"claude-opus\""),
+            ("model_sha256", "null"),
+            ("expected_usd_micros", "null"),
+            ("session", "null"),
+            ("session_sha256", "null"),
+        ])
+    }
+
+    fn grant_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"grant\""),
+            ("work", "\"w-1\""),
+            ("grant", "\"g-1\""),
+            ("pool", "\"claude-max-b\""),
+            ("pool_sha256", "null"),
+            ("profile", "null"),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    #[test]
+    fn a_token_is_one_to_128_listed_characters() {
+        let longest = "t".repeat(128);
+        for text in ["a", longest.as_str(), "a._:/@+-"] {
+            let token = Token::new(text).expect("a listed token is built");
+            assert_eq!(token.as_str(), text);
+        }
+        let too_long = "t".repeat(129);
+        for text in ["", too_long.as_str(), "a b", "a\u{dc}", "-a", "a!b"] {
+            assert_eq!(Token::new(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_text_when_it_fits_and_its_digest_past_that() {
+        let fits = "n".repeat(1_024);
+        assert_eq!(Name::of(&fits).text(), Some(fits.as_str()));
+        let past = "n".repeat(1_025);
+        let name = Name::of(&past);
+        assert_eq!(name.text(), None);
+        let mut expected = String::new();
+        for byte in Sha256::digest(past.as_bytes()).iter() {
+            expected.push_str(&format!("{byte:02x}"));
+        }
+        assert_eq!(name.sha256(), expected);
+        for text in ["sess-\u{dc}NI-0042", ""] {
+            assert_eq!(Name::of(text).text(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_name_given_both_ways_or_as_text_past_the_bound_is_malformed() {
+        let request = request_members();
+        let model_digest = quoted(&Name::of("claude-opus").sha256());
+        let past = quoted(&"s".repeat(1_025));
+        let refused = [
+            with_member(&request, "model_sha256", &model_digest),
+            with_member(&request, "model", "null"),
+            with_member(&request, "session", &past),
+        ];
+        for members in refused {
+            let read = parse_request(member_line(&members).as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{members:?}");
+        }
+        let pool_digest = quoted(&Name::of("claude-max-b").sha256());
+        let pool_both = with_member(&grant_members(), "pool_sha256", &pool_digest);
+        let read = parse_answer(member_line(&pool_both).as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed));
+
+        let line = member_line(&request);
+        let read = parse_request(line.as_bytes()).expect("model alone");
+        assert_eq!(read.model, Name::of("claude-opus"));
+        let fits = quoted(&"s".repeat(1_024));
+        let line = member_line(&with_member(&request, "session", &fits));
+        let read = parse_request(line.as_bytes()).expect("session fits");
+        assert_eq!(read.session, Some(Name::of(&"s".repeat(1_024))));
+        let line = member_line(&grant_members());
+        let Ok(Answer::Grant(grant)) = parse_answer(line.as_bytes()) else {
+            panic!("the grant with its pool alone reads");
+        };
+        let pool = grant.binding.map(|binding| binding.pool);
+        assert_eq!(pool, Some(Name::of("claude-max-b")));
+    }
+
+    #[test]
+    fn a_digest_names_the_text_it_was_made_from() {
+        let made_from = |last: char| format!("{}{last}", "d".repeat(1_999));
+        let text = made_from('a');
+        let other = made_from('b');
+        assert_eq!((text.len(), other.len()), (2_000, 2_000));
+        let name = Name::of(&text);
+        assert_eq!(name.text(), None);
+        assert!(name.names(&text));
+        assert!(!name.names(&other));
+        let sha256 = name.sha256();
+        let digest = Name::from_sha256(&sha256).expect("a digest");
+        assert!(digest.names(&text));
+        assert!(!digest.names(&other));
+        let short = Name::of("claude-max-b");
+        assert!(short.names("claude-max-b"));
+        assert!(!short.names("claude-max-c"));
+    }
+
+    #[test]
+    fn a_digest_is_sixty_four_lowercase_hex_digits() {
+        let sixteen = "0123456789abcdef";
+        let digits = sixteen.repeat(4);
+        let read = Name::from_sha256(&digits).map(|name| name.sha256());
+        assert_eq!(read.as_deref(), Some(digits.as_str()));
+        let short = format!("{}0123456789abcde", sixteen.repeat(3));
+        let long = format!("{digits}0");
+        let upper = digits.to_uppercase();
+        let with_g = format!("0123456789abcdeg{}", sixteen.repeat(3));
+        let lengths = [short.len(), long.len(), upper.len(), with_g.len()];
+        assert_eq!(lengths, [63, 65, 64, 64]);
+        for digest in [short, long, upper, with_g] {
+            assert_eq!(Name::from_sha256(&digest), None, "{digest}");
+        }
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(Name::of("").sha256(), empty);
+    }
+
+    #[test]
+    fn a_profile_is_one_to_98301_bytes() {
+        let longest = "p".repeat(98_301);
+        for text in ["p", longest.as_str()] {
+            let profile = Profile::new(text).expect("in the bound");
+            assert_eq!(profile.as_str(), text);
+        }
+        let too_long = "p".repeat(98_302);
+        for text in ["", too_long.as_str()] {
+            assert!(Profile::new(text).is_none(), "{} bytes", text.len());
+        }
+    }
+}
