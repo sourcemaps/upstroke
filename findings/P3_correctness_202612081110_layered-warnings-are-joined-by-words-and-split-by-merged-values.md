@@ -90,7 +90,7 @@ the entry by its index and carries the entry's unknown keys only (`Keys::Gate(g.
 `src/config.rs:1022-1027`). By that reading, not by a run, SPEC-1 with `foo`, SPEC-3 and SPEC-4
 stand at `b87a43ac`; SPEC-2's warning was not traced there.
 
-Two tests at `b87a43ac`, read and not run for this record, assert the two behaviours.
+Two tests at `b87a43ac` were read for this record and not run.
 `config::tests::a_gate_keys_value_is_not_compared` (`src/config.rs:4477`) loads `typo = 1` in the
 machine file against `typo = 2` in the repository's under `EngineLimits::TopologyResume` and
 `EngineLimits::SequentialResumeWithRecordedGates`, and asserts one warning holding "unknown key",
@@ -131,5 +131,8 @@ as by its words: a repository warning about its own entry or setting is not left
 different machine entry or setting raised the same words (SPEC-1 with `foo`, SPEC-2, SPEC-3), and a
 machine-file setting whose warning's words follow a merged value is given once, against the file
 that holds it (SPEC-4). Change `design/17_design_configuration_reference.md:194-198`'s sentence and
-the two tests above with the decision, and keep the probe's seven inputs as tests, each run on
-master first.
+`a_warning_whose_words_after_its_file_differ_is_kept` with the decision, and keep the probe's seven
+inputs as tests, each run on master first. `a_gate_keys_value_is_not_compared` is outside the note's
+two classes: it is SPEC-11's test, which r236 continuation 1 asks for, with values never compared
+and one warning, the machine file's
+(`~/selfhost-rulings-20261113/r236-s11-approach/decision-c1.md:27`, `:30`, `:35`).
