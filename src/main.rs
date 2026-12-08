@@ -29,6 +29,7 @@ use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
 use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
+use upstroke::planner::prepare::{self, BriefSource, PlanOptions};
 use upstroke::status;
 use upstroke::tracker;
 use upstroke::util::terminal::one_line;
@@ -187,6 +188,30 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    #[command(
+        about = "Draft a plan from a prompt with a read-only agent (only --dry-run is built)"
+    )]
+    Plan {
+        #[arg(help = "What to plan, in your own words (or give --brief)")]
+        #[arg(required_unless_present = "brief", conflicts_with = "brief")]
+        prompt: Option<String>,
+        #[arg(help = "A UTF-8 file that holds the prompt instead; at most 64 KiB")]
+        #[arg(long)]
+        brief: Option<PathBuf>,
+        #[arg(
+            help = "Where the accepted plan is written; the file must not exist, is never replaced, and may not be under a .upstroke directory"
+        )]
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(
+            help = "Check the prompt, the output path and the configuration, print what would be asked, and ask, write and spend nothing"
+        )]
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(help = "Repo config path (default: ./upstroke.toml, optional)")]
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -236,7 +261,8 @@ const fn command_class(command: &Command) -> CommandClass {
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
         | Command::Amend { .. }
-        | Command::Answer { .. } => CommandClass::ReadOnly,
+        | Command::Answer { .. }
+        | Command::Plan { .. } => CommandClass::ReadOnly,
     }
 }
 
@@ -544,6 +570,33 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             }
             Ok(ExitCode::SUCCESS)
         }
+        Command::Plan {
+            prompt,
+            brief,
+            out,
+            dry_run,
+            config,
+        } => {
+            if !dry_run {
+                anyhow::bail!(
+                    "`upstroke plan` drafts nothing yet: only --dry-run is built. Nothing was read, asked or written"
+                );
+            }
+            let cwd = std::env::current_dir().context("resolving current directory")?;
+            let brief = match brief {
+                Some(path) => BriefSource::File(path),
+                None => BriefSource::Text(prompt.unwrap_or_default()),
+            };
+            let prepared = prepare::prepare(&PlanOptions {
+                brief,
+                out,
+                config,
+                cwd,
+                pools: None,
+            })?;
+            print!("{}", prepared.render_dry_run());
+            Ok(ExitCode::SUCCESS)
+        }
     }
 }
 
@@ -625,6 +678,10 @@ mod tests {
             (
                 "amend",
                 "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
+            ),
+            (
+                "plan",
+                "Draft a plan from a prompt with a read-only agent (only --dry-run is built)",
             ),
         ];
         for flag in ["-h", "--help"] {
@@ -722,6 +779,16 @@ mod tests {
                     "Read the run and the file, print the answer, and append or write nothing",
                 ],
             ),
+            (
+                "plan",
+                &[
+                    "What to plan, in your own words (or give --brief)",
+                    "A UTF-8 file that holds the prompt instead; at most 64 KiB",
+                    "Where the accepted plan is written; the file must not exist, is never replaced, and may not be under a .upstroke directory",
+                    "Check the prompt, the output path and the configuration, print what would be asked, and ask, write and spend nothing",
+                    "Repo config path (default: ./upstroke.toml, optional)",
+                ],
+            ),
         ];
         for (name, meanings) in cases {
             for flag in ["-h", "--help"] {
@@ -796,6 +863,18 @@ mod tests {
             &["upstroke", "amend", "01ABCDEF", "edit.md", "--dry-run"],
             CommandClass::ReadOnly,
         ),
+        (
+            "plan",
+            &[
+                "upstroke",
+                "plan",
+                "--out",
+                "plan.md",
+                "--dry-run",
+                "a brief",
+            ],
+            CommandClass::ReadOnly,
+        ),
     ];
 
     const ABSENT_PLAN: &str = "/upstroke-pr4-no-such-plan-33f1a9/plan.md";
@@ -814,8 +893,8 @@ mod tests {
             declared, tabled,
             "the dispatch and this table name different commands"
         );
-        assert_eq!(declared.len(), 9, "nine subcommands");
-        assert_eq!(DISPATCH.len(), 9, "nine rows, one per subcommand");
+        assert_eq!(declared.len(), 10, "ten subcommands");
+        assert_eq!(DISPATCH.len(), 10, "ten rows, one per subcommand");
 
         for (name, argv, expected) in DISPATCH {
             let cli = Cli::try_parse_from(*argv)
@@ -842,7 +921,7 @@ mod tests {
                 .iter()
                 .filter(|(_, _, class)| *class == CommandClass::ReadOnly)
                 .count(),
-            7
+            8
         );
     }
 
@@ -980,7 +1059,7 @@ mod tests {
             vec!["upstroke", "run", "plan.md", "--dry-run"],
             CommandClass::Write,
         ));
-        assert_eq!(argvs.len(), 10, "nine subcommands and the dry-run preview");
+        assert_eq!(argvs.len(), 11, "ten subcommands and the dry-run preview");
 
         let mut joined = 0_usize;
         let mut skipped = 0_usize;
@@ -1020,7 +1099,7 @@ mod tests {
             );
         }
         assert_eq!(joined, 3, "`run`, `resume`, and the dry-run preview");
-        assert_eq!(skipped, 7, "the seven read-only subcommands");
+        assert_eq!(skipped, 8, "the eight read-only subcommands");
     }
 
     #[test]
@@ -1663,7 +1742,7 @@ mod tests {
             .filter(|(name, _, _)| *name != "capacity")
             .map(|(_, argv, _)| *argv)
             .collect();
-        assert_eq!(others.len(), 8, "every subcommand but capacity");
+        assert_eq!(others.len(), 9, "every subcommand but capacity");
         for argv in others {
             assert!(
                 Cli::try_parse_from(argv).is_ok(),
