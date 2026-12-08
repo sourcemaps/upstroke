@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- When the machine-level settings file and the repository's are read together, a warning the
+  machine-level file raises whose own text holds that file's path, in a key or a value, is given
+  once, against the machine-level file, where the settings laid together raise it in the same
+  words; it could be given twice. A repository warning is no longer left out for holding its own
+  file's path, or for a `[[gates]]` entry's unknown keys that, joined into one list, read like the
+  machine-level entry's. No warning's wording changes.
 - A question is shown with its control characters made visible wherever `upstroke` prints it to a
   terminal: in the line announcing it, and as `upstroke answer`, the attached prompt and the
   detached wait display it. The line announcing a wait for a usage-limit reset is printed the same
