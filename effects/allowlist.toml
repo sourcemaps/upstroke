@@ -797,7 +797,7 @@ path = "src/tracker.rs"
 allows = ["clippy::disallowed_methods"]
 packet = "none: not a module the retired packet names. Added on 2026-11-23 with the capacity tracker (DESIGN.md §4 invariant 2, §13), as CODING_STANDARDS.md §2 requires of a new effect: reviewed into this file in the change that introduces it"
 review = """
-The capacity tracker's entry point and its one effect on disk. It is the only \
+The capacity tracker's entry points and its one effect on disk. It is the only \
 module that asks a provider usage endpoint over HTTPS, and it is not the engine: \
 `run` and `resume` never call it (DESIGN.md §4.2). \
 WHAT IT NEEDS THE ALLOWANCE FOR, measured by denying the lint and counting the \
@@ -809,20 +809,23 @@ Four are the report's own effects -- `std::fs::write` 1 (the staged report, in \
 the rename fails; a write that failed before creating it leaves nothing, and \
 that `NotFound` is no failure) -- and the fifth is `refresh` calling `publish`, \
 which is denied by path like any other effectful wrapper (`clippy.toml`). The \
-test region adds 37 more, counted the same way with `--all-targets` (42 in all, \
-on master `0161b067`): `std::fs::create_dir_all` 7 and `std::fs::write` 10, \
-which build the pools files, the sequential run directories and the owner \
-records its fixtures read (the schema-4 run they fold is written through the \
-event funnel, by a fixture of `capacity`'s), and 20 calls of the module's own \
-two denied entry points, `refresh` 15 and `publish` 5. \
+test region adds 54 more with `--all-targets` (59 in all, counted by reading \
+at this pull request): `std::fs::create_dir_all` 7 and \
+`std::fs::write` 15, which build the pools files, the machine-level settings, \
+the sequential run directories and the owner records its fixtures read (the \
+schema-4 run they fold is written through the event funnel, by a fixture of \
+`capacity`'s), and 32 calls of the module's own three denied entry points, \
+`refresh` 17, `publish` 5 and `read_windows` 10. \
 `clippy::disallowed_types` and `clippy::disallowed_macros` are FORBIDDEN in this \
 file rather than left to `-D warnings`: it names no `std::process::Command` and \
 prints nothing. \
 NO PROCESS IS STARTED HERE. The HTTPS request is a `curl` subprocess, built as a \
 data-only `CommandSpec` in `src/tracker/transport.rs` and started by the Runner \
 through `agent::probe_request`, the Process funnel every other program goes \
-through. That child and `src/tracker/provider.rs` each state `#![forbid(..)]` of \
-all three governed lints at file level and are not covered by this row. \
+through. That child, `src/tracker/provider.rs` and the window reader's three \
+files, `src/tracker/windows.rs`, `src/tracker/windows/claude.rs` and \
+`src/tracker/windows/codex.rs`, each state `#![forbid(..)]` of all three \
+governed lints at file level and are not covered by this row. \
 CONTAINMENT. Every production write is under one directory, \
 `<machine dir>/capacity/usage/`, where the machine directory is the pools \
 file's own (`~/.upstroke` by default). The destination's name is derived from \
@@ -838,11 +841,12 @@ writes it again. A report is validated against the reader's bounds before the \
 first effect. \
 HANDLES: no item returns a `File`, an `OpenOptions` or a `Command`. `publish` \
 returns the destination path. \
-ITS ENTRY POINTS ARE DENIED. `refresh` and `publish` are effectful rows of \
-`effects/wrappers.toml` and entries of `clippy.toml`, so a module that states \
-no allowance cannot call them; `tracker::tests::only_the_cli_reaches_the_tracker` \
-covers the frozen legacy modules, which do state one, by reading every \
-production source file for the module's name."""
+ITS ENTRY POINTS ARE DENIED. `refresh`, `publish` and `read_windows` are \
+effectful rows of `effects/wrappers.toml` and entries of `clippy.toml`, so a \
+module that states no allowance cannot call them; \
+`tracker::tests::only_the_cli_reaches_the_tracker` covers the frozen legacy \
+modules, which do state one, by reading every production source file for the \
+module's name."""
 
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5

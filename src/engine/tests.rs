@@ -7840,6 +7840,17 @@ fn a_task_budget_also_ends_the_run_and_says_which_ceiling_it_was() {
     let rendered = report.render();
     assert!(rendered.contains("task_usd"), "{rendered}");
     assert!(rendered.contains("upstroke resume"), "{rendered}");
+    assert!(
+        rendered.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            report.run_id
+        )),
+        "a legacy task stop is continued with the plain command:\n{rendered}"
+    );
+    assert!(
+        !rendered.lines().any(|line| line.starts_with("note:")),
+        "a legacy report prints no note:\n{rendered}"
+    );
 }
 
 #[test]
@@ -25865,6 +25876,75 @@ fn a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_resume() {
 }
 
 #[test]
+fn upstroke_answer_shows_a_plans_control_characters_as_text() {
+    for (tag, title, criterion, title_shown, criterion_shown) in [
+        (
+            "answer-tab",
+            "Review\tcolumns",
+            "align\tcolumns",
+            "Review columns",
+            "- align columns",
+        ),
+        (
+            "answer-esc",
+            "Review\u{1b}[31mred",
+            "align\u{1b}[2Jcleared",
+            "Review\\u{1b}[31mred",
+            "- align\\u{1b}[2Jcleared",
+        ),
+    ] {
+        let (_tree, repo) = temp_engine_repo(tag);
+        seed(
+            &repo,
+            &format!(
+                "## {title}\n<!-- upstroke: id=t1 depends= -->\nMake it.\n\n### Acceptance\n\
+                 - {criterion}\n\n## Document the widget\n<!-- upstroke: id=t2 depends=t1 -->\n\
+                 Write it up.\n"
+            ),
+            None,
+        );
+        let stub = ObservedStub::new(2);
+        let source = BorrowedObserved(&stub);
+        let parked = run_harness(
+            &topology_options(&repo),
+            &Harness {
+                adapters: &source,
+                answers: Some(&interaction::UnattendedAnswers),
+                sleeper: None,
+            },
+        )
+        .expect("the run parks");
+        assert_eq!(parked.outcome(), RunOutcome::Parked, "{tag}: {parked:#?}");
+        until_released(&repo, &parked.run_id);
+        let [asked] = parked.questions.as_slice() else {
+            panic!("{tag}: one question: {parked:#?}");
+        };
+        let shown = crate::answer::show(&repo, &asked.question.id.to_string())
+            .expect("show finds the parked question");
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{tag}: only line feeds reach the terminal raw: {shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("— {title_shown}\n")),
+            "{tag}: {shown:?}"
+        );
+        assert!(
+            shown.contains(&format!("\n{criterion_shown}\n")),
+            "{tag}: {shown:?}"
+        );
+        assert!(
+            asked.question.context.contains(&format!("— {title}\n")),
+            "{tag}: the question keeps its title as written"
+        );
+        assert!(
+            asked.question.context.contains(&format!("- {criterion}\n")),
+            "{tag}: the question keeps its criterion as written"
+        );
+    }
+}
+
+#[test]
 fn a_schema_4_run_and_its_resume_leave_the_checkout_and_print_no_way_back_from_it() {
     let checkout = |repo: &Path| {
         (
@@ -27080,6 +27160,436 @@ fn a_task_budget_stop_projects_the_task_it_names() {
             .sum::<usize>(),
         settled_attempts(&events),
         "every attempt the log settles is in the report: {report:#?}"
+    );
+
+    let rendered = report.render();
+    assert!(
+        rendered.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            report.run_id
+        )),
+        "the report continues a task stop with a plain resume:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("--budget"),
+        "the report names no run ceiling flag for a task stop:\n{rendered}"
+    );
+
+    let edits = tree.path().join("amend edits");
+    fs::create_dir(&edits).expect("the edit file's directory");
+    let edit = edits.join("revised widget.md");
+    fs::write(
+        &edit,
+        "## Revised widget\n<!-- upstroke: id=t1 -->\nRevised text.\n",
+    )
+    .expect("the edit file");
+
+    until_released(&repo, &report.run_id);
+    let mut raised = resume_options(&repo, &report.run_id);
+    raised.private_root = None;
+    raised.budget_usd = Some(1.0);
+    let again = resume_with(&raised, &source).expect("the resume under a raised run ceiling ends");
+    assert_eq!(
+        again
+            .budget_stop
+            .as_ref()
+            .map(|stop| (stop.budget, stop.limit_usd)),
+        Some((crate::events::BudgetKind::Task, 0.01)),
+        "a raised run ceiling does not lift the task ceiling: {again:#?}"
+    );
+
+    until_released(&repo, &report.run_id);
+    let config = repo.join("upstroke.toml");
+    let configured = fs::read_to_string(&config).expect("the repository's config");
+    let raised_task = configured.replace("task_usd = 0.01", "task_usd = 0.015");
+    assert_ne!(
+        raised_task, configured,
+        "the config sets the task ceiling: {configured}"
+    );
+    fs::write(&config, raised_task).expect("the raised task ceiling");
+
+    let dry = crate::amend::dry_run(&repo, &report.run_id, &edit)
+        .expect("the dry run answers")
+        .render();
+    let command = dry
+        .lines()
+        .find_map(|line| line.split_once("before it dispatches anything: "))
+        .map(|(_, command)| command)
+        .unwrap_or_else(|| panic!("the dry run prints a command to continue with:\n{dry}"));
+
+    let words: Vec<&str> = command.split_whitespace().collect();
+    let [program, verb, named, rest @ ..] = words.as_slice() else {
+        panic!("the printed command names a program, a verb and a run: {command}");
+    };
+    assert_eq!(
+        [*program, *verb, *named],
+        ["upstroke", "resume", report.run_id.as_str()],
+        "the printed command resumes this run: {command}"
+    );
+    let mut follow = resume_options(&repo, &report.run_id);
+    follow.private_root = None;
+    let mut amended = false;
+    for pair in rest.chunks(2) {
+        match pair {
+            ["--budget", "<usd>"] => follow.budget_usd = Some(0.015),
+            ["--amend", "<file>"] => {
+                let offer = crate::amend::offer(&follow.repo_root, &follow.run_id, &edit)
+                    .expect("the offer composes");
+                let applied = offer.apply_to(
+                    "The widget's task is revised after its task ceiling stopped the run."
+                        .to_owned(),
+                    &mut follow,
+                );
+                assert!(
+                    matches!(applied, Ok(true)),
+                    "the offer applies: {applied:?}"
+                );
+                amended = true;
+            }
+            other => panic!("a word this test does not follow: {other:?} in {command}"),
+        }
+    }
+    assert!(amended, "the printed command names --amend: {command}");
+
+    let followed = resume_with(&follow, &source).expect("the followed command's resume ends");
+    until_released(&repo, &report.run_id);
+    assert_eq!(
+        followed.outcome(),
+        RunOutcome::Complete,
+        "the run completes when the printed command is followed: {command}, stop={:?}",
+        followed.budget_stop
+    );
+    let amendments = log_events(&repo, &report.run_id)
+        .iter()
+        .filter(|event| event["event"] == "plan_amended")
+        .count();
+    assert_eq!(
+        amendments, 1,
+        "the followed command appended one `plan_amended`"
+    );
+}
+
+/// The `[[gates]]` table of a gate that fails once: while the task's output
+/// exists and `marker` does not, it creates `marker` and fails. The command
+/// names `marker` inside single quotes, each single quote in it written as
+/// `'\''`, and `toml::Value::String` renders the command into the TOML, so a
+/// quote in a scratch directory's path breaks neither the shell nor the TOML.
+#[cfg(unix)]
+fn fails_once_gate(marker: &Path) -> String {
+    let Some(path) = marker.to_str() else {
+        panic!("the gate's marker path is not UTF-8: {}", marker.display());
+    };
+    let quoted = path.replace('\'', r"'\''");
+    let cmd = toml::Value::String(format!(
+        "if [ -e agent-output.txt ] && [ ! -e '{quoted}' ]; then : > '{quoted}'; exit 1; fi"
+    ));
+    format!("[[gates]]\nname = \"fails-once\"\ncmd = {cmd}\n")
+}
+
+/// A schema-4 resume takes its run ceiling from its own `--budget`, or else
+/// from `[budgets] run_usd`, and the log does not record a ceiling a command
+/// line gave; a legacy resume does not read its own `--budget`. So on a
+/// schema-4 run the plain command a task-ceiling stop is given drops a run
+/// ceiling an earlier command line gave (A raised the config's 0.005 to 1.0, B
+/// lowered its 1.0 to 0.015). The operator raises `[budgets] task_usd`, the key
+/// the report names, and follows the command the dry run prints: giving
+/// `--budget` again, as the note says, keeps the ceiling; the command alone
+/// does not.
+#[cfg(unix)]
+#[test]
+fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() {
+    let note = "note: a run ceiling given on an earlier command line \
+                and a config given to an earlier resume are not kept by this resume; \
+                to keep them, give them again on this command";
+    let scenario = |name: &str, whole: bool| {
+        let raised = name.starts_with('A');
+        let (configured, given) = if raised { (0.005, 1.0) } else { (1.0, 0.015) };
+        let (tree, repo) = temp_engine_repo("topology-run-override");
+        let failed_once = tree.path().join("gate-failed-once");
+        let gate = fails_once_gate(&failed_once);
+        let config = |run_usd: f64, task_usd: f64| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
+                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n{gate}"
+            )
+        };
+        seed(
+            &repo,
+            "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n\
+             Make it.\n\n## Implement the gadget\n\
+             <!-- upstroke: id=t2 kind=implement depends=t1 -->\nMake it fit.\n",
+            Some(config(configured, 0.01).as_str()),
+        );
+        let stub = std::sync::Arc::new(TopologyStub::new(TOPOLOGY_STUB_EDIT, 0));
+        let source = SharedTopologyStubs(stub);
+        let mut start = topology_options(&repo);
+        start.budget_usd = (!raised).then_some(given);
+        let mut stopped = run_with(&start, &source).expect("the run ends");
+        let id = stopped.run_id.clone();
+        until_released(&repo, &id);
+        if raised {
+            let rendered = stopped.render();
+            assert_eq!(
+                stopped.budget_stop.as_ref().map(|stop| stop.budget),
+                Some(crate::events::BudgetKind::Run),
+                "{name}: the config's run ceiling stops the run first:\n{rendered}"
+            );
+            let budgeted = format!("continue with:\n    upstroke resume {id} --budget <usd>\n");
+            assert!(
+                rendered.contains(&budgeted)
+                    && !rendered.lines().any(|line| line.starts_with("note:")),
+                "{name}: a run-ceiling stop names --budget and has no note:\n{rendered}"
+            );
+            let mut raise = resume_options(&repo, &id);
+            raise.private_root = None;
+            raise.budget_usd = Some(given);
+            stopped = resume_with(&raise, &source).expect("the resume ends");
+            until_released(&repo, &id);
+        }
+        let rendered = stopped.render();
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Task),
+            "{name}: the run stops at the task ceiling:\n{rendered}"
+        );
+        let stop_line = rendered
+            .lines()
+            .find(|line| line.starts_with("run stopped at its budget:"))
+            .unwrap_or_else(|| panic!("{name}: the report has no stop line:\n{rendered}"));
+        assert!(
+            stop_line.contains("[budgets] task_usd"),
+            "{name}: the stop line names the task ceiling: {stop_line}"
+        );
+        let continued = format!("continue with:\n    upstroke resume {id}\n{note}\n");
+        assert!(
+            rendered.contains(&continued),
+            "{name}: the plain command, then the note:\n{rendered}"
+        );
+        let advice = rendered
+            .lines()
+            .skip_while(|line| !line.ends_with("continue with:"))
+            .take(3);
+        for line in advice {
+            assert!(
+                !line.contains("--budget"),
+                "{name}: no --budget in the report's advice: {line}"
+            );
+        }
+        let edits = tree.path().join("amend edits");
+        fs::create_dir(&edits).expect("the edit file's directory");
+        let edit = edits.join("revised widget.md");
+        let text = "## Revised widget\n<!-- upstroke: id=t1 -->\nRevised text.\n";
+        fs::write(&edit, text).expect("the edit file");
+        let dry = crate::amend::dry_run(&repo, &id, &edit)
+            .expect("the dry run answers")
+            .render();
+        let mut lines = dry.lines();
+        let checked = lines
+            .find(|line| line.starts_with("not checked:"))
+            .unwrap_or_else(|| panic!("{name}: the dry run is not checked:\n{dry}"));
+        let noted = lines
+            .next()
+            .unwrap_or_else(|| panic!("{name}: no line follows `not checked:`:\n{dry}"));
+        assert_eq!(
+            noted, note,
+            "{name}: the note follows the `not checked:` line:\n{dry}"
+        );
+        for line in [checked, noted] {
+            assert!(
+                !line.contains("--budget"),
+                "{name}: no --budget in the dry run's advice: {line}"
+            );
+        }
+        fs::write(repo.join("upstroke.toml"), config(configured, 1.0))
+            .expect("the raised task ceiling");
+        let command = checked
+            .split_once("before it dispatches anything: ")
+            .map(|(_, command)| command)
+            .unwrap_or_else(|| panic!("{name}: the dry run prints no command:\n{dry}"));
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let [program, verb, named, rest @ ..] = words.as_slice() else {
+            panic!("{name}: the printed command names a program, a verb and a run: {command}");
+        };
+        assert_eq!(
+            [*program, *verb, *named],
+            ["upstroke", "resume", id.as_str()],
+            "{name}: the printed command resumes this run: {command}"
+        );
+        let mut follow = resume_options(&repo, &id);
+        follow.private_root = None;
+        let mut amended = false;
+        for pair in rest.chunks(2) {
+            match pair {
+                ["--amend", "<file>"] => {
+                    let offer = crate::amend::offer(&follow.repo_root, &follow.run_id, &edit)
+                        .expect("the offer composes");
+                    let applied = offer.apply_to(
+                        "The widget's task is revised after its task ceiling stopped the run."
+                            .to_owned(),
+                        &mut follow,
+                    );
+                    assert!(
+                        matches!(applied, Ok(true)),
+                        "{name}: the offer applies: {applied:?}"
+                    );
+                    amended = true;
+                }
+                other => panic!("{name}: a word not followed: {other:?} in {command}"),
+            }
+        }
+        assert!(amended, "{name}: the command names --amend: {command}");
+        if whole {
+            follow.budget_usd = Some(given);
+        }
+        let followed = resume_with(&follow, &source).expect("the followed resume ends");
+        until_released(&repo, &id);
+        let ended = followed.budget_stop.as_ref();
+        let ended = ended.map(|stop| (stop.budget, stop.limit_usd));
+        (followed.outcome(), ended, committed(&followed, "t2"))
+    };
+    let run_stop = |limit_usd: f64| Some((crate::events::BudgetKind::Run, limit_usd));
+    assert_eq!(
+        scenario("A, advice followed whole", true),
+        (RunOutcome::Complete, None, true),
+        "A, advice followed whole: the run completes and t2 is committed"
+    );
+    assert_eq!(
+        scenario("B, advice followed whole", true),
+        (RunOutcome::BudgetExceeded, run_stop(0.015), false),
+        "B, advice followed whole: the 0.015 run ceiling stops the run and t2 is not committed"
+    );
+    assert_eq!(
+        scenario("A, the printed command alone", false),
+        (RunOutcome::BudgetExceeded, run_stop(0.005), false),
+        "A, the printed command alone: the config's 0.005 run ceiling stops the run again"
+    );
+    assert_eq!(
+        scenario("B, the printed command alone", false),
+        (RunOutcome::Complete, None, true),
+        "B, the printed command alone: the run completes, past the 0.015 the operator chose"
+    );
+}
+
+/// A schema-4 run records the config it was started with, and a plain resume
+/// reads that one; a config given to an earlier resume with `--config` is not
+/// recorded, so the plain command a task-ceiling stop is given drops it. In
+/// case 1 that config raised the run ceiling; in case 2 it was given with
+/// `--budget`. The operator raises `[budgets] task_usd` in that config alone:
+/// giving the earlier flags again, as the note says, keeps them; the command
+/// alone does not.
+#[cfg(unix)]
+#[test]
+fn a_config_given_to_an_earlier_resume_is_kept_by_giving_it_again() {
+    let note = "note: a run ceiling given on an earlier command line \
+                and a config given to an earlier resume are not kept by this resume; \
+                to keep them, give them again on this command";
+    let case = |name: &str, ceilings: Option<(f64, f64)>, followed: bool| {
+        let (tree, repo) = temp_engine_repo("topology-resume-config");
+        let gate = fails_once_gate(&tree.path().join("gate-failed-once"));
+        let config = |run_usd: f64, task_usd: f64| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\"], attempts_per = 2 }}\n\n\
+                 [budgets]\nrun_usd = {run_usd:?}\ntask_usd = {task_usd:?}\n\n{gate}"
+            )
+        };
+        let (run_usd, task_usd) = if ceilings.is_some() {
+            (1.0, 1.0)
+        } else {
+            (0.005, 0.01)
+        };
+        seed(
+            &repo,
+            "## Implement the widget\n<!-- upstroke: id=t1 kind=implement depends= -->\n\
+             Make it.\n\n## Implement the gadget\n\
+             <!-- upstroke: id=t2 kind=implement depends=t1 -->\nMake it fit.\n",
+            Some(config(run_usd, task_usd).as_str()),
+        );
+        let stub = std::sync::Arc::new(TopologyStub::new(TOPOLOGY_STUB_EDIT, 0));
+        let source = SharedTopologyStubs(stub);
+        let mut start = topology_options(&repo);
+        start.budget_usd = ceilings.map(|(run, _)| run);
+        let first = run_with(&start, &source).expect("the run ends");
+        let id = first.run_id.clone();
+        until_released(&repo, &id);
+        assert_eq!(
+            first.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Run),
+            "{name}: the run ceiling stops the run first:\n{}",
+            first.render()
+        );
+        let second = tree.path().join("resume.toml");
+        fs::write(&second, config(1.0, 0.01)).expect("the second config");
+        let resumed = ceilings.map(|(_, resume)| resume);
+        let mut earlier = resume_options(&repo, &id);
+        earlier.private_root = None;
+        earlier.config_path = Some(second.clone());
+        earlier.budget_usd = resumed;
+        let stopped = resume_with(&earlier, &source).expect("the earlier resume ends");
+        until_released(&repo, &id);
+        let rendered = stopped.render();
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|stop| stop.budget),
+            Some(crate::events::BudgetKind::Task),
+            "{name}: the earlier resume stops at the task ceiling:\n{rendered}"
+        );
+        let stop_line = rendered
+            .lines()
+            .find(|line| line.starts_with("run stopped at its budget:"))
+            .unwrap_or_else(|| panic!("{name}: the report has no stop line:\n{rendered}"));
+        assert!(
+            stop_line.contains("[budgets] task_usd"),
+            "{name}: the stop line names the task ceiling: {stop_line}"
+        );
+        let continued = format!("continue with:\n    upstroke resume {id}\n{note}\n");
+        assert!(
+            rendered.contains(&continued),
+            "{name}: the plain command, then the note:\n{rendered}"
+        );
+        fs::write(&second, config(1.0, 1.0)).expect("the raised task ceiling");
+        let command = rendered
+            .lines()
+            .skip_while(|line| !line.ends_with("continue with:"))
+            .nth(1)
+            .unwrap_or_else(|| panic!("{name}: no line follows `continue with:`"));
+        let words: Vec<&str> = command.split_whitespace().collect();
+        assert_eq!(
+            words,
+            ["upstroke", "resume", id.as_str()],
+            "{name}: the printed command is this run's plain resume: {command}"
+        );
+        let mut follow = resume_options(&repo, &id);
+        follow.private_root = None;
+        if followed {
+            follow.config_path = Some(second);
+            follow.budget_usd = resumed;
+        }
+        let ended = resume_with(&follow, &source).expect("the last resume ends");
+        until_released(&repo, &id);
+        let stop = ended.budget_stop.as_ref();
+        let stop = stop.map(|stop| (stop.budget, stop.limit_usd));
+        (ended.outcome(), stop, committed(&ended, "t2"))
+    };
+    let run_stop = |limit_usd: f64| Some((crate::events::BudgetKind::Run, limit_usd));
+    let ceilings = Some((0.005, 0.015));
+    assert_eq!(
+        case("case 1, followed", None, true),
+        (RunOutcome::Complete, None, true),
+        "case 1, followed: --config again; the run completes and t2 is committed"
+    );
+    assert_eq!(
+        case("case 2, followed", ceilings, true),
+        (RunOutcome::BudgetExceeded, run_stop(0.015), false),
+        "case 2, followed: --config and --budget again; a run stop at 0.015, t2 not committed"
+    );
+    assert_eq!(
+        case("case 1, alone", None, false),
+        (RunOutcome::BudgetExceeded, run_stop(0.005), false),
+        "case 1, alone: the recorded config's 0.005 run ceiling stops the run, t2 not committed"
+    );
+    assert_eq!(
+        case("case 2, alone", ceilings, false),
+        (RunOutcome::Complete, None, true),
+        "case 2, alone: the run completes past the 0.015 the operator chose, t2 committed"
     );
 }
 
@@ -29832,6 +30342,73 @@ fn status_and_the_run_end_report_list_the_amendment_a_resume_appended() {
 }
 
 #[test]
+fn an_edit_file_writing_empty_artifact_lists_over_a_tasks_lists_is_a_file_problem_and_hands_a_resume_nothing()
+ {
+    let (tree, repo) = temp_engine_repo("topology-amend-empty-lists");
+    seed(
+        &repo,
+        "## Produce\n<!-- upstroke: id=t1 depends= out=contract -->\nProduce the contract.\n\n\
+         ## Consume\n<!-- upstroke: id=t2 depends=t1 needs=contract out=report -->\nOld body.\n",
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+    let file = tree.path().join("edit-empty.md");
+    let edit = "## Consume\n<!-- upstroke: id=t2 needs= out= -->\nNew body.\n";
+    fs::write(&file, edit).expect("the edit file");
+    let public = crate::rundir::public_dir(&repo, &run.run_id);
+    let log = public.join(crate::rundir::EVENT_LOG);
+    let before = fs::read(&log).expect("the run's log");
+    assert!(!before.is_empty(), "the parked run's log holds its records");
+
+    let offer = crate::amend::offer(&repo, &run.run_id, &file).expect("the offer answers");
+    let render = offer.render();
+    let problem = |name: &str, recorded: &str| {
+        format!(
+            "  section `Consume` (task t2): {name}=[] differs from the run's {name}={recorded}; \
+             an edit changes only title, body, acceptance and path hints"
+        )
+    };
+    let lines = [
+        format!(
+            "not an edit this run can be asked about: 2 problem(s) in {}",
+            file.display()
+        ),
+        problem("needs", "[\"contract\"]"),
+        problem("out", "[\"report\"]"),
+        "nothing was appended or dispatched".to_owned(),
+    ];
+    let expected: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let said: Vec<&str> = render.lines().collect();
+    assert!(render.starts_with("resume --amend: run "), "{render}");
+    assert_eq!(
+        said.get(1..),
+        Some(expected.as_slice()),
+        "the offer reports both lists written empty as file problems:\n{render}"
+    );
+
+    let mut opts = resume_options(&repo, &run.run_id);
+    let run_id = opts.run_id.clone();
+    let applied = offer.apply_to(String::new(), &mut opts);
+    assert!(
+        matches!(applied, Ok(false)),
+        "the offer hands the resume nothing: {applied:?}"
+    );
+    assert_eq!(opts.amendment, None, "no amendment is handed");
+    assert_eq!(opts.composed_from, None, "no `run_started` is handed");
+    assert_eq!(opts.composed_over, None, "no read task is handed");
+    assert_eq!(opts.run_id, run_id, "the run id is unchanged");
+    assert_eq!(
+        fs::read(&log).expect("the run's log"),
+        before,
+        "the offer wrote the run's log"
+    );
+}
+
+#[test]
 fn an_amendment_for_a_run_that_is_not_schema_4_is_refused_before_any_lock() {
     use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
     use crate::topology::registry::TaskKey;
@@ -30280,6 +30857,868 @@ fn an_amendment_composed_from_another_log_is_refused_before_it_is_appended() {
     );
 }
 
+#[test]
+fn an_offer_composed_before_a_later_amendment_of_its_task_is_refused_with_no_amendment_appended() {
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 0's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let count = |events: &[serde_json::Value], name: &str| {
+        events.iter().filter(|event| event["event"] == name).count()
+    };
+    for shared in [true, false] {
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-read-{shared}"));
+        seed(&repo, &section("Original title", "Original body."), None);
+        let stub = std::sync::Arc::new(ObservedStub::new(1));
+        let shared_source = SharedObserved(std::sync::Arc::clone(&stub));
+        let borrowed_source = BorrowedObserved(&stub);
+        let source: &dyn AdapterSource = if shared {
+            &shared_source
+        } else {
+            &borrowed_source
+        };
+        let run = run_with(&topology_options(&repo), source).expect("the run parks");
+        assert_eq!(
+            run.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {run:#?}"
+        );
+        let [asked] = run.questions.as_slice() else {
+            panic!("shared {shared}: one question: {run:#?}");
+        };
+        until_released(&repo, &run.run_id);
+        let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+            let mut resume = resume_options(&repo, &run.run_id);
+            resume.private_root = None;
+            let applied = offer.apply_to(basis.to_owned(), &mut resume);
+            assert!(
+                matches!(applied, Ok(true)),
+                "shared {shared}: the offer applies: {applied:?}"
+            );
+            resume
+        };
+
+        let a = tree.path().join("edit-a.md");
+        fs::write(&a, section("New title", "Original body.")).expect("the edit file A");
+        let held = crate::amend::offer(&repo, &run.run_id, &a).expect("A's offer composes");
+        let render = held.render();
+        assert!(
+            render.lines().any(|line| line == "  t1 (task 0): title"),
+            "shared {shared}: A's offer lists its title edit of t1:\n{render}"
+        );
+
+        let b = tree.path().join("edit-b.md");
+        fs::write(&b, section("Original title", "New body.")).expect("the edit file B");
+        let offered = crate::amend::offer(&repo, &run.run_id, &b).expect("B's offer composes");
+        let resume = resume_offering(offered, "The widget's task gains a new body.");
+        let again = resume_with(&resume, source).expect("B's resume parks");
+        assert_eq!(
+            again.outcome(),
+            RunOutcome::Parked,
+            "shared {shared}: {again:#?}"
+        );
+        until_released(&repo, &run.run_id);
+
+        crate::answer::answer(
+            &repo,
+            &asked.question.id.to_string(),
+            crate::answer::Reply::Text("Carry on with the widget.".to_owned()),
+        )
+        .expect("the answer is recorded");
+
+        let resume = resume_offering(held, "The widget's task gains a new title.");
+        let before = stub.built().len();
+        let refused = match resume_with(&resume, source) {
+            Ok(report) => panic!(
+                "the held offer is refused, as it read t1 before B's amendment: shared \
+                 {shared}: {report:#?}"
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains(refusal),
+            "shared {shared}: the held offer is refused over task 0: {refused}"
+        );
+        let events = log_events(&repo, &run.run_id);
+        assert_eq!(
+            count(&events, "plan_amended"),
+            1,
+            "shared {shared}: the log holds B's `plan_amended` alone"
+        );
+        assert_eq!(
+            count(&events, "question_answered"),
+            0,
+            "shared {shared}: the refused resume consumed no answer"
+        );
+        let last = events.last().expect("the log's last record");
+        assert_eq!(
+            last["event"], "run_resumed",
+            "shared {shared}: the log's last record is `run_resumed`: {last}"
+        );
+        assert_eq!(
+            stub.built().len(),
+            before,
+            "shared {shared}: the refused resume built nothing"
+        );
+        until_released(&repo, &run.run_id);
+
+        let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+            .expect("the run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let spec = &registry.get(key).expect("t1's entry").spec;
+        assert_eq!(
+            spec.title, "Original title",
+            "shared {shared}: t1 keeps its title"
+        );
+        assert_eq!(spec.body, "New body.", "shared {shared}: t1 holds B's body");
+
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let report = resume_with(&resume, source).expect("the plain resume completes the run");
+        assert_eq!(
+            report.outcome(),
+            RunOutcome::Complete,
+            "shared {shared}: {report:#?}"
+        );
+    }
+}
+
+#[test]
+fn each_of_a_tasks_four_values_is_compared_with_what_the_offer_read() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::registry::FrozenTaskSpec;
+
+    enum Later {
+        Replacing(&'static str, fn(&mut FrozenTaskSpec)),
+        Offered(&'static str),
+    }
+
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 0's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let rows = [
+        (
+            ("Original title", "New body."),
+            Later::Replacing("title", |spec| spec.title = "Amended title".to_owned()),
+        ),
+        (
+            ("New title", "Original body."),
+            Later::Replacing("body", |spec| spec.body = "Amended body.".to_owned()),
+        ),
+        (
+            ("New title", "Original body."),
+            Later::Replacing("acceptance", |spec| {
+                spec.acceptance = vec!["The widget builds.".to_owned()];
+            }),
+        ),
+        (
+            ("New title", "Original body."),
+            Later::Replacing("path hints", |spec| {
+                spec.path_hints = vec!["src/widget.rs".to_owned()];
+            }),
+        ),
+        (
+            ("Final title", "Original body."),
+            Later::Offered("Intermediate title"),
+        ),
+    ];
+    for (index, ((a_title, a_body), later)) in rows.into_iter().enumerate() {
+        let row = index + 1;
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-compared-{row}"));
+        seed(&repo, &section("Original title", "Original body."), None);
+        let stub = ObservedStub::new(1);
+        let source = BorrowedObserved(&stub);
+        let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+        assert_eq!(run.outcome(), RunOutcome::Parked, "row {row}: {run:#?}");
+        until_released(&repo, &run.run_id);
+        let offered = |name: &str, title: &str, body: &str| {
+            let file = tree.path().join(name);
+            fs::write(&file, section(title, body)).expect("the edit file");
+            crate::amend::offer(&repo, &run.run_id, &file).expect("the offer composes")
+        };
+        let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+            let mut resume = resume_options(&repo, &run.run_id);
+            resume.private_root = None;
+            let applied = offer.apply_to(basis.to_owned(), &mut resume);
+            assert!(
+                matches!(applied, Ok(true)),
+                "row {row}: the offer applies: {applied:?}"
+            );
+            resume
+        };
+
+        let held = offered("edit-a.md", a_title, a_body);
+        let resume = match later {
+            Later::Replacing(value, replace) => {
+                let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+                    .expect("the parked run is observed")
+                    .expect("a schema-4 run");
+                let registry = observed.registry().expect("the run's registry");
+                let key = registry.key_of("t1").expect("t1's key");
+                let mut spec = registry.get(key).expect("t1's entry").spec.clone();
+                replace(&mut spec);
+                let mut resume = resume_options(&repo, &run.run_id);
+                resume.private_root = None;
+                resume.amendment = Some(PlanAmended {
+                    amendment: AmendmentId(format!("a-{}", row.to_string().repeat(32))),
+                    author: AmendmentAuthor::Human {
+                        via: "resume --amend".to_owned(),
+                    },
+                    basis: format!("The widget's task is given another {value}."),
+                    ops: vec![AmendOp::EditSpec {
+                        key,
+                        title: spec.title,
+                        body: spec.body,
+                        acceptance: spec.acceptance,
+                        path_hints: spec.path_hints,
+                    }],
+                });
+                resume
+            }
+            Later::Offered(title) => resume_offering(
+                offered("edit-b.md", title, "Original body."),
+                "The widget's task gains an intermediate title.",
+            ),
+        };
+        let b = resume.amendment.clone().expect("B's record");
+        let again = resume_with(&resume, &source).expect("B's resume parks");
+        assert_eq!(again.outcome(), RunOutcome::Parked, "row {row}: {again:#?}");
+        until_released(&repo, &run.run_id);
+
+        let resume = resume_offering(held, "The widget's task is edited as the offer read it.");
+        let refused = match resume_with(&resume, &source) {
+            Ok(report) => panic!(
+                "row {row}: the held offer is refused, as it read t1 before B's amendment: \
+                 {report:#?}"
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains(refusal),
+            "row {row}: the held offer is refused over task 0: {refused}"
+        );
+        let amended: Vec<serde_json::Value> = log_events(&repo, &run.run_id)
+            .into_iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .map(|event| event["data"].clone())
+            .collect();
+        assert_eq!(
+            amended,
+            [serde_json::to_value(&b).expect("B's record as JSON")],
+            "row {row}: the log holds B's `plan_amended` alone"
+        );
+        until_released(&repo, &run.run_id);
+
+        let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+            .expect("the run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        let key = registry.key_of("t1").expect("t1's key");
+        let spec = &registry.get(key).expect("t1's entry").spec;
+        let [
+            AmendOp::EditSpec {
+                title,
+                body,
+                acceptance,
+                path_hints,
+                ..
+            },
+        ] = b.ops.as_slice()
+        else {
+            panic!("row {row}: B edits one task");
+        };
+        assert_eq!(
+            (&spec.title, &spec.body, &spec.acceptance, &spec.path_hints),
+            (title, body, acceptance, path_hints),
+            "row {row}: t1's text replays as B left it"
+        );
+    }
+}
+
+#[test]
+fn an_offer_held_while_another_task_is_amended_is_applied() {
+    let a_body = "Produce the contract, with its version.";
+    let b_body = "Consume the contract into the report.";
+    let (tree, repo) = temp_engine_repo("topology-amend-another-task");
+    seed(
+        &repo,
+        "## Produce\n<!-- upstroke: id=t1 depends= out=contract -->\nProduce the contract.\n\n\
+         ## Consume\n<!-- upstroke: id=t2 depends=t1 needs=contract out=report -->\nOld body.\n",
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+    let offered = |name: &str, text: &str| {
+        let file = tree.path().join(name);
+        fs::write(&file, text).expect("the edit file");
+        crate::amend::offer(&repo, &run.run_id, &file).expect("the offer composes")
+    };
+    let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let applied = offer.apply_to(basis.to_owned(), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "the offer applies: {applied:?}"
+        );
+        resume
+    };
+    let amendments = || {
+        log_events(&repo, &run.run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count()
+    };
+
+    let held = offered(
+        "edit-a.md",
+        &format!("## Produce\n<!-- upstroke: id=t1 -->\n{a_body}\n"),
+    );
+
+    let resume = resume_offering(
+        offered(
+            "edit-b.md",
+            &format!("## Consume\n<!-- upstroke: id=t2 -->\n{b_body}\n"),
+        ),
+        "The consuming task gains a new body.",
+    );
+    let again = resume_with(&resume, &source).expect("B's resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+    assert_eq!(amendments(), 1, "B's resume appended its `plan_amended`");
+
+    let resume = resume_offering(held, "The producing task gains a new body.");
+    let again = match resume_with(&resume, &source) {
+        Ok(report) => report,
+        Err(error) => panic!(
+            "A's offer read t1 alone, and B amended t2, so A's resume is not refused: {error}"
+        ),
+    };
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+    assert_eq!(
+        amendments(),
+        2,
+        "the log holds B's and A's `plan_amended` records"
+    );
+
+    let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+        .expect("the run is observed")
+        .expect("a schema-4 run");
+    let registry = observed.registry().expect("the run's registry");
+    let body_of = |id: &str| {
+        let key = registry.key_of(id).expect("the task's key");
+        registry
+            .get(key)
+            .expect("the task's entry")
+            .spec
+            .body
+            .clone()
+    };
+    assert_eq!(body_of("t1"), a_body, "t1's body is A's");
+    assert_eq!(body_of("t2"), b_body, "t2's body is still B's");
+}
+
+#[test]
+fn a_held_offer_of_two_edits_is_refused_naming_its_first_changed_task_in_its_own_order() {
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 1's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let plan = "## Produce\n<!-- upstroke: id=t1 depends= out=contract -->\n\
+                Produce the contract.\n\n\
+                ## Consume\n<!-- upstroke: id=t2 depends=t1 needs=contract out=report -->\n\
+                Old body.\n";
+    let produce = |body: &str| format!("## Produce\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let consume = |body: &str| format!("## Consume\n<!-- upstroke: id=t2 -->\n{body}\n");
+    let a_produce = "Produce the contract, with its version.";
+    let a_consume = "Consume the contract into the report.";
+    let b_produce = "Produce the contract, with its schema.";
+    let b_consume = "Consume the contract into the summary.";
+    let rows = [
+        (
+            "i",
+            format!("{}\n{}", produce(a_produce), consume(a_consume)),
+            consume(b_consume),
+            ("Produce the contract.", b_consume),
+        ),
+        (
+            "ii",
+            format!("{}\n{}", consume(a_consume), produce(a_produce)),
+            format!("{}\n{}", produce(b_produce), consume(b_consume)),
+            (b_produce, b_consume),
+        ),
+    ];
+    for (row, a, b, (t1_body, t2_body)) in rows {
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-own-order-{row}"));
+        seed(&repo, plan, None);
+        let stub = ObservedStub::new(1);
+        let source = BorrowedObserved(&stub);
+        let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+        assert_eq!(run.outcome(), RunOutcome::Parked, "row {row}: {run:#?}");
+        until_released(&repo, &run.run_id);
+        let offered = |name: &str, text: &str| {
+            let file = tree.path().join(name);
+            fs::write(&file, text).expect("the edit file");
+            crate::amend::offer(&repo, &run.run_id, &file).expect("the offer composes")
+        };
+        let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+            let mut resume = resume_options(&repo, &run.run_id);
+            resume.private_root = None;
+            let applied = offer.apply_to(basis.to_owned(), &mut resume);
+            assert!(
+                matches!(applied, Ok(true)),
+                "row {row}: the offer applies: {applied:?}"
+            );
+            resume
+        };
+
+        let held = offered("edit-a.md", &a);
+        let resume = resume_offering(offered("edit-b.md", &b), "The tasks gain other bodies.");
+        let b_record = resume.amendment.clone().expect("B's record");
+        let again = resume_with(&resume, &source).expect("B's resume parks");
+        assert_eq!(again.outcome(), RunOutcome::Parked, "row {row}: {again:#?}");
+        until_released(&repo, &run.run_id);
+
+        let resume = resume_offering(held, "Both tasks gain new bodies.");
+        let refused = match resume_with(&resume, &source) {
+            Ok(report) => panic!(
+                "row {row}: the held offer is refused, as B amended t2 after the offer read it: \
+                 {report:#?}"
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains(refusal),
+            "row {row}: the held offer is refused naming task 1, its first changed task in the \
+             offer's own order: {refused}"
+        );
+        let amended: Vec<serde_json::Value> = log_events(&repo, &run.run_id)
+            .into_iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .map(|event| event["data"].clone())
+            .collect();
+        assert_eq!(
+            amended,
+            [serde_json::to_value(&b_record).expect("B's record as JSON")],
+            "row {row}: the log holds B's `plan_amended` alone"
+        );
+        until_released(&repo, &run.run_id);
+
+        let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+            .expect("the run is observed")
+            .expect("a schema-4 run");
+        let registry = observed.registry().expect("the run's registry");
+        for (id, title, body) in [("t1", "Produce", t1_body), ("t2", "Consume", t2_body)] {
+            let key = registry.key_of(id).expect("the task's key");
+            let spec = &registry.get(key).expect("the task's entry").spec;
+            assert_eq!(
+                (spec.title.as_str(), spec.body.as_str()),
+                (title, body),
+                "row {row}: {id} replays as B left it"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_offer_composed_after_an_amendment_is_applied_and_lists_what_its_file_changes_now() {
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let (tree, repo) = temp_engine_repo("topology-amend-composed-after");
+    seed(&repo, &section("Original title", "Original body."), None);
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+    let offered = |name: &str, title: &str, body: &str| {
+        let file = tree.path().join(name);
+        fs::write(&file, section(title, body)).expect("the edit file");
+        crate::amend::offer(&repo, &run.run_id, &file).expect("the offer composes")
+    };
+    let resume_offering = |offer: crate::amend::Offer, basis: &str| {
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let applied = offer.apply_to(basis.to_owned(), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "the offer applies: {applied:?}"
+        );
+        resume
+    };
+    let amendments = || {
+        log_events(&repo, &run.run_id)
+            .iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .count()
+    };
+
+    let resume = resume_offering(
+        offered("edit-b.md", "Original title", "New body."),
+        "The widget's task gains a new body.",
+    );
+    let again = resume_with(&resume, &source).expect("B's resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+    assert_eq!(amendments(), 1, "B's resume appended its `plan_amended`");
+
+    let offer = offered("edit-a.md", "New title", "Original body.");
+    let render = offer.render();
+    assert!(
+        render
+            .lines()
+            .any(|line| line == "  t1 (task 0): title, body"),
+        "A's offer, composed after B's amendment, lists the title and the body its file \
+         changes now:\n{render}"
+    );
+    let resume = resume_offering(offer, "The widget's task gains a new title.");
+    let again = match resume_with(&resume, &source) {
+        Ok(report) => report,
+        Err(error) => panic!(
+            "A's offer read t1 as B's amendment left it, so A's resume is not refused: {error}"
+        ),
+    };
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+    assert_eq!(
+        amendments(),
+        2,
+        "the log holds B's and A's `plan_amended` records"
+    );
+
+    let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+        .expect("the run is observed")
+        .expect("a schema-4 run");
+    let registry = observed.registry().expect("the run's registry");
+    let key = registry.key_of("t1").expect("t1's key");
+    let spec = &registry.get(key).expect("t1's entry").spec;
+    assert_eq!(spec.title, "New title", "t1's title replays as A's");
+    assert_eq!(spec.body, "Original body.", "t1's body replays as A's");
+}
+
+#[test]
+fn held_options_applied_once_are_refused_as_composed_over_other_text_and_a_new_offer_as_already_applied()
+ {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::fold::AmendmentRefusal;
+
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 0's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let basis = "The widget's task gains a new title.";
+    let (tree, repo) = temp_engine_repo("topology-amend-held-options");
+    seed(&repo, &section("Original title", "Original body."), None);
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+    let a = tree.path().join("edit-a.md");
+    fs::write(&a, section("New title", "Original body.")).expect("the edit file A");
+    let offered_anew = || {
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let offer = crate::amend::offer(&repo, &run.run_id, &a).expect("A's offer composes");
+        let applied = offer.apply_to(basis.to_owned(), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "A's offer applies to the options: {applied:?}"
+        );
+        resume
+    };
+    let amended = || -> Vec<serde_json::Value> {
+        log_events(&repo, &run.run_id)
+            .into_iter()
+            .filter(|event| event["event"] == "plan_amended")
+            .map(|event| event["data"].clone())
+            .collect()
+    };
+
+    let options = offered_anew();
+    let held = options.clone();
+    let a_record = options.amendment.clone().expect("A's record");
+    let again = resume_with(&options, &source).expect("the first resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+    assert_eq!(
+        amended(),
+        [serde_json::to_value(&a_record).expect("A's record as JSON")],
+        "the first resume appended A's `plan_amended`"
+    );
+
+    let refused = match resume_with(&held, &source) {
+        Ok(report) => panic!(
+            "the clone is refused, as its offer read t1 before the first resume amended it: \
+             {report:#?}"
+        ),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.contains(refusal),
+        "the clone is refused over task 0: {refused}"
+    );
+    assert_eq!(
+        amended().len(),
+        1,
+        "the refused clone appended no `plan_amended`"
+    );
+    until_released(&repo, &run.run_id);
+
+    let resume = offered_anew();
+    let refused = match resume_with(&resume, &source) {
+        Ok(report) => panic!("A's file offered anew is refused as already applied: {report:#?}"),
+        Err(error) => error.to_string(),
+    };
+    let already = AmendmentRefusal::AlreadyApplied.to_string();
+    assert!(
+        refused.contains(&already),
+        "A's file offered anew under the same basis is refused for `{already}`: {refused}"
+    );
+    assert_eq!(
+        amended().len(),
+        1,
+        "the offer refused as already applied appended no `plan_amended`"
+    );
+    until_released(&repo, &run.run_id);
+
+    let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+        .expect("the run is observed")
+        .expect("a schema-4 run");
+    let registry = observed.registry().expect("the run's registry");
+    let key = registry.key_of("t1").expect("t1's key");
+    let spec = registry.get(key).expect("t1's entry").spec.clone();
+    let mut restoring = resume_options(&repo, &run.run_id);
+    restoring.private_root = None;
+    restoring.amendment = Some(PlanAmended {
+        amendment: AmendmentId(format!("a-{}", "e".repeat(32))),
+        author: AmendmentAuthor::Human {
+            via: "resume --amend".to_owned(),
+        },
+        basis: "The widget's task takes its original title back.".to_owned(),
+        ops: vec![AmendOp::EditSpec {
+            key,
+            title: "Original title".to_owned(),
+            body: spec.body,
+            acceptance: spec.acceptance,
+            path_hints: spec.path_hints,
+        }],
+    });
+    let restored = restoring.amendment.clone().expect("the restoring record");
+    let again = resume_with(&restoring, &source).expect("the restoring resume parks");
+    assert_eq!(again.outcome(), RunOutcome::Parked, "{again:#?}");
+    until_released(&repo, &run.run_id);
+
+    let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+        .expect("the restored run is observed")
+        .expect("a schema-4 run");
+    let registry = observed.registry().expect("the run's registry");
+    let entry = registry.get(key).expect("t1's entry");
+    assert_eq!(
+        held.composed_over.as_deref(),
+        Some(std::slice::from_ref(entry)),
+        "t1's entry is again the one the held options were composed over"
+    );
+    let refused = match resume_with(&held, &source) {
+        Ok(report) => panic!(
+            "the clone, resumed again, is refused, as its amendment is in the log: {report:#?}"
+        ),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refused.contains(&already),
+        "the clone, resumed again over t1 as its offer read it, is refused for `{already}`: \
+         {refused}"
+    );
+    assert!(
+        !refused.contains("this resume's amendment was composed over a task"),
+        "the clone, resumed again, passes the resume's own comparison: {refused}"
+    );
+    assert_eq!(
+        amended(),
+        [
+            serde_json::to_value(&a_record).expect("A's record as JSON"),
+            serde_json::to_value(&restored).expect("the restoring record as JSON"),
+        ],
+        "the log holds A's and the restoring `plan_amended` records"
+    );
+    until_released(&repo, &run.run_id);
+}
+
+#[test]
+fn a_resume_refuses_an_offer_whose_read_entry_is_not_the_logs_with_no_record_between() {
+    use crate::ir::TaskId;
+    use crate::topology::registry::TaskEntry;
+
+    type Change = fn(&mut TaskEntry);
+
+    let refusal = "this resume's amendment was composed over a task this log does not hold as the \
+                   offer read it: task 0's recorded entry differs, in its id, in its title, body, \
+                   acceptance or path hints, or in another field. An offer lists what its edits \
+                   change in the task it read, and its record replaces that task's text whole, so \
+                   it is not appended over a task the offer did not read. The amendment was not \
+                   appended by this resume and nothing was dispatched. A new offer of the edit \
+                   reads the run as it stands: it lists what the edit changes now, or is refused \
+                   as already applied if this amendment is in the log";
+    let section =
+        |title: &str, body: &str| format!("## {title}\n<!-- upstroke: id=t1 -->\n{body}\n");
+    let rows: [(&str, Change); 2] = [
+        ("a", |entry| entry.display_id = TaskId::from("t9")),
+        ("b", |entry| entry.spec.body = "Other body.".to_owned()),
+    ];
+    let basis = "The widget's task gains a new title.";
+    for (row, change) in rows {
+        let (tree, repo) = temp_engine_repo(&format!("topology-amend-read-entry-{row}"));
+        seed(&repo, &section("Original title", "Original body."), None);
+        let stub = ObservedStub::new(1);
+        let source = BorrowedObserved(&stub);
+        let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+        assert_eq!(run.outcome(), RunOutcome::Parked, "row {row}: {run:#?}");
+        until_released(&repo, &run.run_id);
+
+        let a = tree.path().join("edit-a.md");
+        fs::write(&a, section("New title", "Original body.")).expect("the edit file A");
+        let offer = crate::amend::offer(&repo, &run.run_id, &a).expect("A's offer composes");
+        let mut resume = resume_options(&repo, &run.run_id);
+        resume.private_root = None;
+        let applied = offer.apply_to(basis.to_owned(), &mut resume);
+        assert!(
+            matches!(applied, Ok(true)),
+            "row {row}: A's offer applies to the options: {applied:?}"
+        );
+        let read = match resume.composed_over.as_deref() {
+            Some([read]) => read.clone(),
+            other => panic!("row {row}: A's offer read one task: {other:?}"),
+        };
+        let mut changed = read.clone();
+        change(&mut changed);
+        assert_ne!(changed, read, "row {row}: the read entry is changed");
+        resume.composed_over = Some(vec![changed]);
+
+        let refused = match resume_with(&resume, &source) {
+            Ok(report) => panic!(
+                "row {row}: the resume is refused, as the entry its options hold is not the \
+                 log's: {report:#?}"
+            ),
+            Err(error) => error.to_string(),
+        };
+        assert!(
+            refused.contains(refusal),
+            "row {row}: the resume is refused over task 0: {refused}"
+        );
+        let events = log_events(&repo, &run.run_id);
+        assert!(
+            events.iter().all(|event| event["event"] != "plan_amended"),
+            "row {row}: the refused resume appended no `plan_amended`"
+        );
+        let last = events.last().expect("the log's last record");
+        assert_eq!(
+            last["event"], "run_resumed",
+            "row {row}: the log's last record is `run_resumed`: {last}"
+        );
+        until_released(&repo, &run.run_id);
+    }
+}
+
+#[test]
+fn a_key_the_resumed_log_has_not_registered_is_left_to_the_fold() {
+    use crate::topology::events::{AmendOp, AmendmentAuthor, AmendmentId, PlanAmended};
+    use crate::topology::fold::AmendmentRefusal;
+    use crate::topology::registry::TaskKey;
+
+    let (_tree, repo) = temp_engine_repo("topology-amend-unregistered-read");
+    seed(
+        &repo,
+        "## Original title\n<!-- upstroke: id=t1 -->\nOriginal body.\n",
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let run = run_with(&topology_options(&repo), &source).expect("the run parks");
+    assert_eq!(run.outcome(), RunOutcome::Parked, "{run:#?}");
+    until_released(&repo, &run.run_id);
+
+    let observed = crate::engine::topology::observe::observe(&repo, &run.run_id)
+        .expect("the parked run is observed")
+        .expect("a schema-4 run");
+    let registry = observed.registry().expect("the run's registry");
+    let key = registry.key_of("t1").expect("t1's key");
+    let entry = registry.get(key).expect("t1's entry");
+    assert!(
+        registry.get(TaskKey(999)).is_none(),
+        "the log registers no task 999"
+    );
+    let mut read = entry.clone();
+    read.key = TaskKey(999);
+    let mut resume = resume_options(&repo, &run.run_id);
+    resume.private_root = None;
+    resume.amendment = Some(PlanAmended {
+        amendment: AmendmentId("a-55555555555555555555555555555555".to_owned()),
+        author: AmendmentAuthor::Human {
+            via: "resume --amend".to_owned(),
+        },
+        basis: "The widget's task is offered under a key the log has not registered.".to_owned(),
+        ops: vec![AmendOp::EditSpec {
+            key: TaskKey(999),
+            title: entry.spec.title.clone(),
+            body: entry.spec.body.clone(),
+            acceptance: entry.spec.acceptance.clone(),
+            path_hints: entry.spec.path_hints.clone(),
+        }],
+    });
+    resume.composed_over = Some(vec![read]);
+
+    let refused = match resume_with(&resume, &source) {
+        Ok(report) => panic!("the record naming task 999 is refused by the fold: {report:#?}"),
+        Err(error) => error.to_string(),
+    };
+    let unregistered = AmendmentRefusal::UnregisteredKey { key: 999 }.to_string();
+    assert!(
+        refused.contains(&unregistered),
+        "the record naming task 999 is refused for `{unregistered}`: {refused}"
+    );
+    assert!(
+        !refused.contains("composed over a task this log does not hold"),
+        "the resume's own comparison leaves an entry the log does not hold to the fold: {refused}"
+    );
+    assert!(
+        log_events(&repo, &run.run_id)
+            .iter()
+            .all(|event| event["event"] != "plan_amended"),
+        "the refused record appended no `plan_amended`"
+    );
+    until_released(&repo, &run.run_id);
+}
+
 #[cfg(unix)]
 const INHERITED_COMMON_IMAGE: &str = "upstroke-tests/inherited-common:1";
 #[cfg(unix)]
@@ -30617,4 +32056,92 @@ fn recorded_target_resume_child() {
     let refusal =
         std::env::var_os(RECORDED_TARGET_REFUSAL).expect("the parent names the refusal's file");
     fs::write(refusal, refused.to_string()).expect("the refusal recorded");
+}
+
+#[test]
+fn opposite_acceptance_criteria_stay_distinguishable_in_the_prompt() {
+    let (_tree, repo) = temp_engine_repo("distinct-criteria");
+    let accept = "A\u{1f}B";
+    let reject = r"A\u{1f}B";
+    let criteria = format!("- Accept {accept}\n- Reject {reject}\n");
+    seed(
+        &repo,
+        &format!(
+            "## Parser\n<!-- upstroke: id=t1 depends= -->\nParse it.\n\n### Acceptance\n{criteria}"
+        ),
+        None,
+    );
+    let stub = ObservedStub::new(1);
+    let source = BorrowedObserved(&stub);
+    let parked = run_harness(
+        &topology_options(&repo),
+        &Harness {
+            adapters: &source,
+            answers: Some(&interaction::UnattendedAnswers),
+            sleeper: None,
+        },
+    )
+    .expect("run finishes");
+    assert_eq!(parked.outcome(), RunOutcome::Parked);
+    let [asked] = parked.questions.as_slice() else {
+        panic!("one question")
+    };
+    assert!(asked.question.context.contains(&criteria));
+    let shown = crate::answer::show(&repo, asked.question.id.as_str()).expect("prompt");
+    let target = |prefix| {
+        shown
+            .lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .expect("criterion")
+    };
+    assert_ne!(
+        target("- Accept "),
+        target("- Reject "),
+        "opposite criteria name different inputs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn pr488_run_survives_lost_notifier() {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const CHILD: &str = "PR488_LOST_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        a_parked_schema_4_question_is_shown_answered_once_and_ingested_on_resume();
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::pr488_run_survives_lost_notifier",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        if closed {
+            drop(child.stderr.take());
+        }
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let out = child.wait_with_output().expect("wait for child");
+        assert!(
+            out.status.success(),
+            "closed={closed} {}\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

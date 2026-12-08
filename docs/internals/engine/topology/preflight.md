@@ -821,10 +821,10 @@ than given some other identity; `discover` builds agent probes only.
 
 Hands the rewritten request to the boundary, which registers it under its new
 identity. The call is re-lent at the future's local lifetime from its own
-parts — the same cancellation, leases and hooks — as `Profiled::run` does, and
-for the same reason (`profiled.md`). A request [`UnderPool::under`] refuses is
-never handed on: the error is `NeverStarted`, under the request's original
-identity, and nothing is registered.
+parts — the same cancellation, leases, hooks and input marker — as
+`Profiled::run` does, and for the same reason (`profiled.md`). A request
+[`UnderPool::under`] refuses is never handed on: the error is `NeverStarted`,
+under the request's original identity, and nothing is registered.
 
 ## `impl Runner for UnderPool<'_>` › `fn composed_common_dir(&self, request: &RunnerRequest) -> ComposedCommonDir {`
 
@@ -904,9 +904,9 @@ carries a cancellation nothing fires and no paths, which is exactly the call
 ## `impl Carried` › `fn rebuild<'a>(&'a self, call: RunnerCall<'a>) -> RunnerCall<'a> {`
 
 A caller's call with this cancellation and these leases in place of its own,
-and its observers kept. A review pass builds its calls itself (`run_review`
-calls `run_blocking`), so the boundary around it is the one place a pipeline's
-context can be put into them.
+and its observers and input marker kept. A review pass builds its calls itself
+(`run_review` calls `run_blocking`), so the boundary around it is the one place
+a pipeline's context can be put into them.
 
 ## `pub(super) struct Registering<'a, R: ?Sized> {`
 

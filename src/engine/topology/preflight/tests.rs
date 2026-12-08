@@ -524,6 +524,18 @@ fn the_boundary_forwards_its_runners_report_and_keeps_one_per_admitted_request()
 }
 
 #[test]
+fn a_carried_rebuild_keeps_the_calls_marker() {
+    let carried = Carried::new(Cancellation::new(), Vec::new());
+    let rebuilt = carried.rebuild(RunnerCall::default().holding_input_until(b"QX7"));
+    assert_eq!(
+        rebuilt.into_parts().input_marker,
+        Some(b"QX7".as_slice()),
+        "the rebuilt call takes the carried cancellation and leases, and must keep the marker \
+         the call holds its input until"
+    );
+}
+
+#[test]
 fn the_debug_rendering_names_the_boundary_and_not_the_ledgers() {
     let runner = Recording::default();
     let adapters = Registry;

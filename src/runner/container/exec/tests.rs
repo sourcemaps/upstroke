@@ -7503,6 +7503,38 @@ fn a_container_call_cancelled_before_it_starts_writes_no_intent() {
     );
 }
 
+#[test]
+fn a_call_that_holds_input_open_is_refused_before_any_container_question() {
+    let fixture = Fixture::new("hold-input", true);
+    let runner = fixture.runner();
+    let request = worker_request(
+        ShellKind::Sh.spec("exit 0"),
+        fixture.task_a.clone(),
+        AgentId::new("claude-code"),
+        Duration::from_secs(60),
+        worker_id(1),
+    );
+    let error = runner
+        .run_blocking_with(
+            &request,
+            RunnerCall::new(crate::runner::Cancellation::new()).holding_input_until(b"QX7"),
+        )
+        .expect_err("a call that holds input open is refused");
+    assert!(!error.is_cancelled(), "{error}");
+    assert_eq!(error.fate, ProcessFate::NeverStarted, "{error}");
+    assert!(
+        fixture.trace.rendered().is_empty(),
+        "nothing was reached: {:#?}",
+        fixture.trace.rendered()
+    );
+    assert!(fixture.runtime.fake().container_names().is_empty());
+    assert!(
+        list_intents(&fixture.private_root)
+            .expect("scan")
+            .is_empty()
+    );
+}
+
 #[cfg(unix)]
 const UNARMED_LAUNCHERS: &[&str] = &["launch", "create_container", "start_container"];
 

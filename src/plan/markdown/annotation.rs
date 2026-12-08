@@ -448,8 +448,8 @@ pub(super) struct Annotation {
     pub(super) depends: Option<Vec<String>>,
     pub(super) tier: Option<Tier>,
     pub(super) min: Option<Tier>,
-    pub(super) needs: Vec<String>,
-    pub(super) out: Vec<String>,
+    pub(super) needs: Option<Vec<String>>,
+    pub(super) out: Option<Vec<String>>,
     pub(super) paths: Vec<String>,
 }
 
@@ -575,8 +575,8 @@ fn parse_annotation(
                     ));
                 }
             }
-            Key::Needs => ann.needs = csv(value),
-            Key::Out => ann.out = csv(value),
+            Key::Needs => ann.needs = Some(csv(value)),
+            Key::Out => ann.out = Some(csv(value)),
             Key::Paths => ann.paths = csv(value),
         }
     }

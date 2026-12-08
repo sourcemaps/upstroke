@@ -805,6 +805,29 @@ interpreted. With one, three things happen in an order that is the design:
    dropped, by comparing each against the machine pass's warnings with the
    path swapped, so a typo in the machine file is reported once and against
    the file that holds it.
+   The comparison is of each warning's text with every key named whole,
+   warning for warning: once bounded, two different keys past 64 characters of
+   one length are named alike, and compared as shown the repository's warning
+   about its own key would be dropped as the machine file's, in `[routing]`
+   and, on a resume that compares the recorded gates, in a `[[gates]]` entry,
+   whose array the merge replaces whole.
+   Each shown pass records that text where it makes the warning: `interpret`'s
+   fifth parameter, `whole`, is an optional record of the warning's position
+   and its text with the key named whole where the shown text has
+   `bounded_name`, and `whole_texts` lays those over the shown warnings, so a
+   warning with no record is compared as shown. A record is made only where a
+   shown name differs from its key, that is for a key past 64 characters: a
+   shorter key is shown whole, and a warning that names no key is its own
+   whole text. The text is made only when there is a record to hold it
+   (`record_whole`): a file loaded alone is given none, the machine file
+   always one, and the merge one only when the machine file warned, since
+   otherwise nothing can be dropped. The comparison runs only when both shown
+   passes warned; otherwise both lists are kept as shown. Neither pass knows,
+   when it records, whether the merge will warn or a pass will refuse, so a
+   quiet merge or a refusal leaves unused the records already made, each for a
+   key past 64 characters. The recorded texts are never shown. Nothing is
+   parsed or interpreted again to compare: a layered load interprets the
+   machine file once and the merge once, whether or not either warned.
 
 The note naming what the machine file supplied (`layers::supplied`) is pushed
 only when that list is non-empty.
@@ -822,6 +845,24 @@ body of [`load_captured_with`] until the machine level arrived, and is a
 function of its own so that the same interpretation can be run over the
 machine-level file alone and over the merge. It returns a [`Config`] with no
 pools and no machine directory; the caller fills both in.
+
+Its first line notes the call through `note_interpretation`, which does
+nothing outside the tests: in a production build it is an empty
+`#[cfg(not(test))]` function, just above this one, and the call compiles away.
+Its `#[cfg(test)]` twin adds one to a count held by the module
+`interpretations`, and both sit just above `mod tests`, because
+`effects::production_region` truncates a source at its first `#[cfg(test)]`,
+which must be a module; the shape is `workspace_manager`'s
+`note_removal_attempt`. The tests' count is how a layered load is held to two
+interpretations, the machine file's and the merge's, whether or not either
+warned, so that a third pass of any kind fails one.
+`record_whole` notes each record it makes through `note_whole_text`, and
+`load_captured_with` notes each comparison through `note_comparison`; both
+have the same two forms in the same places, counted in `interpretations` too,
+so that the tests hold a file loaded alone, a merge after a quiet machine
+file, and a key shown whole or a warning that names no key, on a quiet or a
+refused merge, to no whole-key text, and a load where either file was quiet
+to no comparison.
 
 A `try_into` refusal of `[routing.effort]` or of a routing entry is serde's
 message passed through `read::toml_error_message` with no text, so it is the

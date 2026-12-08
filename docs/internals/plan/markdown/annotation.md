@@ -315,13 +315,23 @@ the attribute is absent.
 
 `min=`: the binding floor. `route` never runs the task below it.
 
-## `pub(super) needs: Vec<String>,`
+## `pub(super) needs: Option<Vec<String>>,`
 
-`needs=`: artifacts consumed, comma-separated.
+`needs=`: artifacts consumed, comma-separated. `Some(vec![])` means
+`needs=` — explicitly no artifacts consumed. `None` means the attribute
+is absent. The plan reader makes no artifact of either; an edit compares
+only a written list with the run's, so `needs=` over a task that
+consumes artifacts is a file problem.
 
-## `pub(super) out: Vec<String>,`
+## `pub(super) out: Option<Vec<String>>,`
 
-`out=`: artifacts produced, comma-separated.
+`out=`: artifacts produced, comma-separated. `Some(vec![])` means `out=`,
+no artifacts written; `None` means the attribute is absent. The plan
+reader reads the two alike: neither names an artifact, and when no task of
+the plan names one, the first design task produces `conventions-brief`
+whichever it wrote (`collect_artifacts`). An edit compares only a written
+list with the run's, so `out=` over a task that produces artifacts,
+`conventions-brief` among them, is a file problem.
 
 ## `pub(super) paths: Vec<String>,`
 

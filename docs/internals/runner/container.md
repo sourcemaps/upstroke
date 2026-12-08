@@ -1344,8 +1344,10 @@ create` (K2, regular review 4, finding 2). Sixty seconds is a bound on a
 daemon that has stopped answering, not a timing of one that answers: `docker
 stop` alone may take its ten-second grace before it kills, and a healthy
 daemon answers the rest in milliseconds. A question that reaches the bound is
-killed and reaped by the funnel and fails like any question that ended before
-it answered.
+handled by the funnel's kill and reap path. If the funnel returns a
+`ProcessOutput` with `timed_out` set, the question fails as unfinished unless
+`exec_streams` sees `output_limited` set for `docker logs`. It returns the
+captured streams with that flag even if collection set it after `timed_out`.
 
 ## `impl DockerCli` › `pub fn new(trace: ContainerTrace) -> Self {`
 
@@ -1532,7 +1534,10 @@ The host runner writes a worker's prompt to the child's stdin
 (`CommandSpec::stdin`). A container created without stdin read none:
 measured with a stub on real Docker, a containerized process read 0 bytes
 (the coordinator's `debug-3`). What a real CLI does with an empty stdin was
-not executed.
+not executed. A call that holds its input open until the output carries a
+line (`RunnerCall::holding_input_until`) is refused before any container
+question, as `NeverStarted` (`ContainerRunner::invoke`,
+`docs/internals/runner/container/exec.md`).
 
 The path, given that `create` passed `--interactive`:
 - the client, `docker start --attach --interactive <name>`, runs under the
@@ -1986,11 +1991,11 @@ reach" as "reached and refused" — makes `upstroke run` refuse to start at all
 on a machine that has no container work to do (`PR6-RECOV-005`).
 
 **Measured, not recalled.** Every entry was produced on this project's build
-box against `docker` 29.7.2 and is transcribed from that run's stderr; the
-command that produced each is beside it, and
-`tests::the_transcribed_unreachable_diagnostics_are_what_the_live_cli_prints`
-replays two of them through the real CLI so the table's oracle is the daemon
-rather than this list.
+box against `docker` 29.7.2 and is transcribed from that run's stderr.
+Each command appears beside its diagnostic. The test
+`runner::container::tests::real_docker_prints_the_transcribed_unreachable_diagnostics`
+checks that the CLI's diagnostics for an absent socket and, on Unix, a
+socket in an unreadable directory are classified as unreachable.
 
 | # | command | stderr |
 |---|---|---|

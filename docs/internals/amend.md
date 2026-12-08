@@ -32,7 +32,9 @@ file problems are only about whether the file describes an edit at all:
 - a file with no section;
 - a section whose `id=` is missing or empty, or whose id this run's registry does not have;
 - a section that writes `kind`, `tier`, `min`, `depends`, `needs` or `out` with a value other
-  than the run's, because an edit changes only title, body, acceptance and path hints.
+  than the run's, because an edit changes only title, body, acceptance and path hints. A `needs`
+  or `out` written empty is a written value, so written over a task that has names there it is a
+  problem.
 
 A differing list is printed as a list of quoted names, so a name that holds a comma does not
 read as two.
@@ -53,13 +55,26 @@ the fold's help, which is not built. So the command says the run is not checked 
 resume that takes an edit file, which asks the fold itself after its recovery and before it
 dispatches anything: the command that resumes the run, with `--amend <file>` after it. `<file>` is
 printed as written and no path is put into the command: a path is not shell text, and an edit read
-from a pipe cannot be read again. `resume_hint` words the command from the run's id and its
-outcome, and is handed nothing else. For a
-run stopped at its budget, that is the command the run-end report gives,
-`upstroke resume <id> --budget <usd>`, written by the report's own
-`RunReport::budget_resume_command`, so the two cannot drift; a parked run is given
-`upstroke resume <id>`. A run that finished complete or halted is terminal. The fold is asked
-about it, and its `RunIsOver` refusal is the true answer.
+from a pipe cannot be read again. `resume_hint` words the command from the run's id, its
+outcome and the stop's recorded kind (`Observed::budget_stop`), and is handed nothing else. For a
+run stopped at its budget, that is the command the run-end report gives for the same stop,
+written by the report's own `RunReport::budget_stop_resume_command`, so the two cannot drift:
+`upstroke resume <id> --budget <usd>` for a stop at the run ceiling, and `upstroke resume <id>`,
+with no `--budget`, for a stop at a task ceiling or one whose kind is not recorded. A stop whose
+kind is not recorded is only that function's fallback for `None`, and the dry run never reaches
+it: it reads schema-4 runs only, whose fold ends a run at its budget only while a stop record of
+the current epoch stands. The fold admits `run_finished` only at the outcome it derives
+(`check_run_finished`), it derives `BudgetExceeded` only while that record stands
+(`budget_stop_is_current`), and a resume clears the stop and the finish together, so a run whose
+recorded outcome is `BudgetExceeded` always has a stop, and the stop records its kind. For a stop
+at a task ceiling, the note line follows the command, from the report's own
+`RunReport::budget_stop_resume_note`, as the run-end report prints it under the same command: a
+run ceiling given on an earlier command line and a config given to an earlier resume are not kept
+by this resume, and giving them again on the command keeps them. The dry run always prints it for
+a task-ceiling stop, since it reads schema-4 runs only, the only runs the run-end report prints it
+for. A parked run is given
+`upstroke resume <id>`, and no note. A run that finished complete or halted is terminal. The fold
+is asked about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
 `observe` and `std::fs::read`, and through nothing else. It appends no record and
@@ -127,8 +142,12 @@ warning when the run is live. Then the answer:
 - **File problems:** each problem.
 - **Stopped:** why the run was not checked, and the resume that takes an edit file, which asks the
   fold itself after its recovery and before it dispatches anything: the command that resumes the
-  run, for a budget stop the run-end report's, from `RunReport::budget_resume_command`, with
-  `--amend <file>` after it, printed as written.
+  run, for a budget stop the run-end report's for the same stop, from
+  `RunReport::budget_stop_resume_command` (`--budget <usd>` for the run ceiling, none for a task
+  ceiling), with `--amend <file>` after it, printed as written. For a task-ceiling stop the note
+  line always follows it, on a line of its own and not indented, from the report's own
+  `RunReport::budget_stop_resume_note`: the note the run-end report prints under the same command.
+  A run-ceiling stop and a parked run get no note.
 
 Last, always, `nothing was appended or written`.
 
@@ -138,8 +157,10 @@ The library side of `upstroke resume <RUN_ID> --amend <FILE>` (Fable ruling r158
 composed for a resume, held until the resume takes it. It holds the resolved run id, the committed
 line count and the log the observer read, that log's `run_started` record, the file, the edits in
 file order, and either the ops composed from them or the file's problems. The record is copied out
-of the observation once, because the offer outlives it. It holds no answer of the fold's, because
-the offer
+of the observation once, because the offer outlives it. It also holds, for each task it edits, that
+task's registry entry as read: one per task however many sections name it, in order of first
+mention, cloned once because the offer outlives its observation. It holds no answer of the fold's,
+because the offer
 never asks the fold. The fields are private. A caller reads the offer through `render` and hands
 it to a resume through `apply_to`.
 
@@ -167,7 +188,13 @@ task its section named when the resume holds the run. The six attributes the com
 `kind`, `tier`, `min`, `depends`, `needs` and `out`, are ones no text edit changes, so the run's
 values they were compared with are still the run's under the lock. And the text is judged again:
 the resume offers the record to the fold under its lock, and the fold answers as of the log it
-holds then.
+holds then. Of what the offer itself compared and printed, one thing can stop being true by the
+time the resume holds the run: that each task it named is the task it read, with the text its list
+was compared with. So `apply_to` hands the resume each entry as read (`composed_over`), and
+`TopologyRun::offer_amendment` refuses the record, under the lock, when the log it holds has
+another entry at that key. What the fold judges (a task's state, its generation, the queue, a
+finished run) can change too, and the fold or the resume's recovery answers for that as of the log
+it holds.
 
 ## `impl Offer` › `pub fn render(&self) -> String {`
 
@@ -178,9 +205,9 @@ count and its log. Then one of two endings:
 - **File problems:** their count and the file, each problem as the dry run words it, and last
   `nothing was appended or dispatched`.
 - **Edits:** how many and from which file, each edit with its task's display id and key and which
-  of title, body, acceptance and path hints it changes, and last that the resume offers them to
-  the run's fold after its recovery and before it dispatches anything, and that a refusal ends it
-  there.
+  of title, body, acceptance and path hints it changes, and last that the resume checks that each
+  task is still as this offer read it, then offers the edits to the run's fold after its recovery
+  and before it dispatches anything, and that a refusal ends it there.
 
 No line says what the fold would answer: the offer never asked it.
 
@@ -190,14 +217,18 @@ With file problems it sets nothing and returns `false`. Otherwise it sets `opts.
 full id the offer resolved, so the resume acts on the run the offer read and not on the prefix
 the operator typed, and sets `opts.amendment` to one `plan_amended` record: the id `amendment_id`
 derives, author `human` via `resume --amend`, the basis as given, and the ops in file order. It
-also sets `opts.composed_from` to the `run_started` record of the log the offer read. Then
-it returns `true`. It is an `Err` only when the ops cannot be encoded for their id.
+also sets `opts.composed_from` to the `run_started` record of the log the offer read, and
+`opts.composed_over` to the registry entries the offer read. Then it returns `true`. It is an
+`Err` only when the ops cannot be encoded for their id.
 
-The `amendment` and `composed_from` fields of `ResumeOptions` are `pub(crate)`, so `apply_to` is
-the only way a caller outside the crate hands a resume a record, and it always hands the two
-together. The resume offers the record only if `composed_from` is the `run_started` of the log it
-holds (`TopologyRun::offer_amendment`), so options aimed at another run or another repository
-after `apply_to` amend nothing.
+The `amendment`, `composed_from` and `composed_over` fields of `ResumeOptions` are `pub(crate)`,
+so `apply_to` is the only way a caller outside the crate hands a resume a record, and it always
+hands the three together. The resume offers the record only if `composed_from` is the `run_started`
+of the log it holds and no entry in `composed_over` differs from that log's entry at its key
+(`TopologyRun::offer_amendment`). So options aimed at another run after `apply_to` amend nothing,
+and options aimed at a copy of the same run, in this repository or another, amend that copy when
+its `run_started` and the entries the offer read are its own: the checks compare records and
+entries, not where a log is.
 
 ## `fn amendment_id(basis: &str, ops: &[AmendOp]) -> Result<AmendmentId, UpstrokeError> {`
 
@@ -207,8 +238,9 @@ log already holds (`AlreadyApplied`), so the same basis and edits are applied to
 `the_same_basis_and_edits_give_one_amendment_id_and_another_basis_another` holds the derivation.
 
 An amendment's id is derived from its basis and its edits, so the same basis and edits are
-applied to a run once. Offered again to a run that still resumes, they are refused as already
-applied, whatever was amended in between; a run that has completed or halted refuses the resume
+applied to a run once. Offered again to a run that still resumes, they are refused, whatever was
+amended in between: as already applied when the fold is reached, or first by the resume itself when
+a task they edit is not as that offer read it; a run that has completed or halted refuses the resume
 itself, as it refuses any. Under a different `--basis` the same edits are a new amendment, and the
 fold judges it as any other: it is admitted only if every edit changes its task's text as it then
 stands. A file with other text is a

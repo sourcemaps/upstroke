@@ -610,14 +610,16 @@ pub fn load_captured_with(
         None => None,
     };
     let mut config = match machine {
-        None => interpret(raw, repo_path, limits, warnings)?,
+        None => interpret(raw, repo_path, limits, warnings, None)?,
         Some(machine) => {
             let mut machine_warnings = Vec::new();
+            let mut machine_whole = Vec::new();
             interpret(
                 machine.raw,
                 machine.path.clone(),
                 limits,
                 &mut machine_warnings,
+                Some(&mut machine_whole),
             )?;
             let repo_table = settings_table(&captured.repo)?;
             let supplied = layers::supplied(&machine.table, &repo_table);
@@ -631,8 +633,15 @@ pub fn load_captured_with(
                 })
                 .map_err(layered)?;
             let mut merged_warnings = Vec::new();
-            let mut config =
-                interpret(raw, repo_path.clone(), limits, &mut merged_warnings).map_err(layered)?;
+            let mut merged_whole = Vec::new();
+            let mut config = interpret(
+                raw,
+                repo_path.clone(),
+                limits,
+                &mut merged_warnings,
+                (!machine_warnings.is_empty()).then_some(&mut merged_whole),
+            )
+            .map_err(layered)?;
             if !supplied.is_empty() {
                 warnings.push(format!(
                     "machine-level settings from {} apply beneath {}: {}",
@@ -642,21 +651,29 @@ pub fn load_captured_with(
                 ));
                 config.machine_settings = Some(machine.path.clone());
             }
-            let restated: Vec<String> = machine_warnings
-                .iter()
-                .map(|warning| {
-                    warning.replace(
-                        &machine.path.display().to_string(),
-                        &repo_path.display().to_string(),
-                    )
-                })
-                .collect();
-            warnings.extend(machine_warnings);
-            warnings.extend(
+            let kept: Vec<String> = if machine_warnings.is_empty() || merged_warnings.is_empty() {
+                merged_warnings
+            } else {
+                note_comparison();
+                let restated: Vec<String> = whole_texts(&machine_warnings, machine_whole)
+                    .into_iter()
+                    .map(|warning| {
+                        warning.replace(
+                            &machine.path.display().to_string(),
+                            &repo_path.display().to_string(),
+                        )
+                    })
+                    .collect();
+                let named = whole_texts(&merged_warnings, merged_whole);
                 merged_warnings
                     .into_iter()
-                    .filter(|warning| !restated.contains(warning)),
-            );
+                    .zip(named)
+                    .filter(|(_, named)| !restated.contains(named))
+                    .map(|(shown, _)| shown)
+                    .collect()
+            };
+            warnings.extend(machine_warnings);
+            warnings.extend(kept);
             config
         }
     };
@@ -665,12 +682,47 @@ pub fn load_captured_with(
     Ok(config)
 }
 
+fn whole_texts(shown: &[String], named: Vec<(usize, String)>) -> Vec<String> {
+    let mut whole = shown.to_vec();
+    for (at, text) in named {
+        if let Some(warning) = whole.get_mut(at) {
+            *warning = text;
+        }
+    }
+    whole
+}
+
+fn record_whole(
+    whole: Option<&mut Vec<(usize, String)>>,
+    at: usize,
+    text: impl FnOnce() -> String,
+) {
+    if let Some(whole) = whole {
+        note_whole_text();
+        whole.push((at, text()));
+    }
+}
+
+#[cfg(not(test))]
+#[inline]
+fn note_interpretation() {}
+
+#[cfg(not(test))]
+#[inline]
+fn note_whole_text() {}
+
+#[cfg(not(test))]
+#[inline]
+fn note_comparison() {}
+
 fn interpret(
     raw: RawRepoConfig,
     repo_path: PathBuf,
     limits: EngineLimits,
     warnings: &mut Vec<String>,
+    mut whole: Option<&mut Vec<(usize, String)>>,
 ) -> Result<Config, UpstrokeError> {
+    note_interpretation();
     let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
         .iter()
         .map(|k| {
@@ -762,10 +814,18 @@ fn interpret(
                         .unwrap_or(DEFAULT_REVIEW_PASS_TIMEOUT);
                     continue;
                 }
-                warnings.push(format!(
-                    "unknown routing kind `{key}` in {} (ignored)",
-                    repo_path.display()
-                ));
+                let unknown = |name: &str| {
+                    format!(
+                        "unknown routing kind `{}` in {} (ignored)",
+                        name,
+                        repo_path.display()
+                    )
+                };
+                let shown = bounded_name(&key);
+                if shown != key {
+                    record_whole(whole.as_deref_mut(), warnings.len(), || unknown(&key));
+                }
+                warnings.push(unknown(&shown));
                 continue;
             };
             let kr: RawKindRouting = match value.try_into() {
@@ -955,7 +1015,7 @@ fn interpret(
         });
     }
 
-    let gates = parse_gates(raw.gates, &repo_path, limits, warnings)?;
+    let gates = parse_gates(raw.gates, &repo_path, limits, warnings, whole)?;
     let runner = parse_runner(raw.runner, &repo_path, limits)?;
     let engine = parse_engine(raw.engine, &repo_path, limits, warnings)?;
     let interaction = parse_interaction(raw.interaction, &repo_path)?;
@@ -1170,11 +1230,66 @@ pub const MACHINE_SETTINGS: &str = "upstroke.toml";
 
 mod read;
 use self::read::{
-    read_machine_settings, read_pools, read_repo_config, settings_table, toml_error_message,
+    bounded_name, read_machine_settings, read_pools, read_repo_config, settings_table,
+    toml_error_message,
 };
 
 fn discovered_pools_path() -> Option<PathBuf> {
     Some(util::user_upstroke_dir()?.join("pools.toml"))
+}
+
+#[cfg(test)]
+mod interpretations {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+        static WHOLE_TEXTS: Cell<usize> = const { Cell::new(0) };
+        static COMPARISONS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn note_whole_text() {
+        WHOLE_TEXTS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn note_comparison() {
+        COMPARISONS.with(|count| count.set(count.get() + 1));
+    }
+
+    pub(super) fn counted(load: impl FnOnce()) -> usize {
+        COUNT.with(|count| count.set(0));
+        load();
+        COUNT.with(Cell::get)
+    }
+
+    pub(super) fn comparison_work(load: impl FnOnce()) -> (usize, usize) {
+        WHOLE_TEXTS.with(|count| count.set(0));
+        COMPARISONS.with(|count| count.set(0));
+        load();
+        (WHOLE_TEXTS.with(Cell::get), COMPARISONS.with(Cell::get))
+    }
+}
+
+#[cfg(test)]
+#[inline]
+fn note_interpretation() {
+    interpretations::note();
+}
+
+#[cfg(test)]
+#[inline]
+fn note_whole_text() {
+    interpretations::note_whole_text();
+}
+
+#[cfg(test)]
+#[inline]
+fn note_comparison() {
+    interpretations::note_comparison();
 }
 
 #[cfg(test)]
@@ -3447,6 +3562,551 @@ credential_volumes = { claude-code = "creds-cc" }
             repo[0].contains(&layers.repo_file().display().to_string()),
             "{warnings:?}"
         );
+    }
+
+    fn interpretations_of(layers: &Layers, warnings: &mut Vec<String>) -> usize {
+        interpretations::counted(|| {
+            layers.load(warnings).expect("both layers load");
+        })
+    }
+
+    #[test]
+    fn a_layered_load_is_interpreted_twice_when_neither_file_warns() {
+        let layers = Layers::new(
+            "config-layers-quiet-count",
+            Some("[engine]\nmax_parallel = 3\n"),
+            Some("[budgets]\ntask_usd = 2.0\n"),
+        );
+        let mut warnings = Vec::new();
+        let interpretations = interpretations_of(&layers, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .all(|warning| warning.starts_with("machine-level settings from ")),
+            "neither file warns: {warnings:?}"
+        );
+        assert_eq!(
+            interpretations, 2,
+            "the machine file alone, then the merge: nothing is interpreted a third time"
+        );
+    }
+
+    #[test]
+    fn a_layered_load_is_interpreted_twice_when_both_files_warn() {
+        let layers = Layers::new(
+            "config-layers-warned-count",
+            Some("[routing]\nfixx = { chain = [\"small\"] }\n"),
+            Some(
+                "[routing]\nimplment = { chain = [\"mid\"] }\n\n\
+                 [[routing.overrides]]\npaths = [\"*.rs\"]\nstart_at = \"mid\"\n",
+            ),
+        );
+        let mut warnings = Vec::new();
+        let interpretations = interpretations_of(&layers, &mut warnings);
+        for kind in ["fixx", "implment"] {
+            let about = format!("unknown routing kind `{kind}`");
+            assert_eq!(
+                warnings
+                    .iter()
+                    .filter(|warning| warning.contains(&about))
+                    .count(),
+                1,
+                "each file warns once: {warnings:?}"
+            );
+        }
+        assert_eq!(
+            interpretations, 2,
+            "the machine file alone, then the merge: each warning's whole-key text is recorded \
+             there, so nothing is interpreted a third time"
+        );
+    }
+
+    fn comparison_work_of(
+        layers: &Layers,
+        limits: EngineLimits,
+        warnings: &mut Vec<String>,
+    ) -> (usize, usize) {
+        interpretations::comparison_work(|| {
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                warnings,
+            )
+            .expect("the settings load");
+        })
+    }
+
+    #[test]
+    fn a_file_loaded_alone_makes_no_whole_key_text() {
+        let key = "q".repeat(65);
+        let gate = "[[gates]]\nname = \"check\"\ncmd = \"cargo check\"\n";
+        let repo = format!("[routing]\n{key} = {{}}\n\n{gate}{key} = 1\n");
+        let layers = Layers::new("config-alone-no-whole-text", None, Some(&repo));
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = comparison_work_of(&layers, limits, &mut warnings);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("unknown routing kind ")),
+                "the routing kind is warned about: {warnings:?}"
+            );
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("[[gates]] entry ")),
+                "the gate's key is warned about: {warnings:?}"
+            );
+            assert_eq!(
+                work,
+                (0, 0),
+                "a file loaded alone is compared with nothing, so no whole-key text is made"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layered_load_compares_only_when_both_files_warn() {
+        let pin =
+            "[[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n";
+        let long_kind = |key: &str| format!("[routing]\n{} = {{}}\n", key.repeat(65));
+
+        let machine_only = Layers::new(
+            "config-compare-machine-only",
+            Some(&pin.repeat(2)),
+            Some("pins = []\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&machine_only, EngineLimits::Topology, &mut warnings);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.starts_with("duplicate pin for tier ")),
+            "the machine file warns: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "the merge is quiet: it records no whole-key text and nothing is compared"
+        );
+
+        let repo_only = Layers::new(
+            "config-compare-repo-only",
+            Some("[engine]\nmax_parallel = 3\n"),
+            Some(&long_kind("r")),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&repo_only, EngineLimits::Topology, &mut warnings);
+        let repo_file = repo_only.repo_file().display().to_string();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with("unknown routing kind ") && warning.contains(&repo_file)
+            }),
+            "the repository's file warns: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "the machine file is quiet: the merge records no whole-key text, nothing is compared"
+        );
+
+        let both = Layers::new(
+            "config-compare-both",
+            Some(&long_kind("m")),
+            Some(&long_kind("r")),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&both, EngineLimits::Topology, &mut warnings);
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|warning| warning.starts_with("unknown routing kind "))
+                .count(),
+            2,
+            "each file keeps its warning: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (3, 1),
+            "the machine file's kind, then both kinds in the merge, are recorded and compared once"
+        );
+    }
+
+    #[test]
+    fn a_short_routing_kind_on_a_quiet_merge_makes_no_whole_key_text() {
+        let key = "q".repeat(64);
+        let machine =
+            format!("[routing]\n\"$__toml_private_datetime\" = '2000-01-01'\n{key} = 1\n");
+        let layers = Layers::new(
+            "config-short-kind-quiet-merge",
+            Some(&machine),
+            Some("[routing]\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = comparison_work_of(&layers, EngineLimits::Topology, &mut warnings);
+        let machine_file = layers.machine_file().display().to_string();
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with(&format!("unknown routing kind `{key}`"))
+                    && warning.contains(&machine_file)
+            }),
+            "the machine file's kind of 64 characters is shown whole: {warnings:?}"
+        );
+        assert_eq!(
+            work,
+            (0, 0),
+            "a kind shown whole needs no record, so a quiet merge leaves none unused"
+        );
+    }
+
+    #[test]
+    fn a_short_routing_kind_on_a_refused_merge_makes_no_whole_key_text() {
+        let key = "q".repeat(64);
+        let layers = Layers::new(
+            "config-short-kind-refused-merge",
+            Some(&format!("[routing]\n{key} = 1\n")),
+            Some("[routing]\nimplment = 1\n\n[capacity]\nscope = 'invalid'\n"),
+        );
+        let mut warnings = Vec::new();
+        let work = interpretations::comparison_work(|| {
+            let refused = layers
+                .load(&mut warnings)
+                .expect_err("the repository's scope refuses the merge");
+            assert!(refused.to_string().contains("scope"), "{refused}");
+        });
+        assert_eq!(
+            work,
+            (0, 0),
+            "kinds shown whole need no record, so a refused merge leaves none unused"
+        );
+    }
+
+    #[test]
+    fn an_empty_gate_entry_on_a_quiet_merge_makes_no_whole_key_text() {
+        let layers = Layers::new(
+            "config-empty-gate-quiet-merge",
+            Some("gates = [{}]\n"),
+            Some("gates = []\n"),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = comparison_work_of(&layers, limits, &mut warnings);
+            assert!(
+                warnings
+                    .iter()
+                    .any(|warning| warning.starts_with("[[gates]] entry 1 is missing ")),
+                "the machine file's entry is warned about: {warnings:?}"
+            );
+            assert_eq!(
+                work,
+                (0, 0),
+                "a warning naming no key needs no record, so a quiet merge leaves none unused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_gate_entry_on_a_refused_merge_makes_no_whole_key_text() {
+        let layers = Layers::new(
+            "config-empty-gate-refused-merge",
+            Some("gates = [{}]\n"),
+            Some("[capacity]\nscope = 'invalid'\n"),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let work = interpretations::comparison_work(|| {
+                let refused = load_with(
+                    None,
+                    &layers.repo,
+                    Some(&layers.machine_dir.join("pools.toml")),
+                    &|_| true,
+                    limits,
+                    &mut warnings,
+                )
+                .expect_err("the repository's scope refuses the merge");
+                assert!(refused.to_string().contains("scope"), "{refused}");
+            });
+            assert_eq!(
+                work,
+                (0, 0),
+                "a warning naming no key needs no record, so a refused merge leaves none unused"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_routing_kind_past_sixty_four_characters_is_redacted_in_its_warning() {
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let repo = format!("[routing]\n{pasted} = {{ chain = [\"small\"] }}\n");
+        let layers = Layers::new("config-layers-long-routing-kind", None, Some(&repo));
+        let mut warnings = Vec::new();
+        assert!(
+            layers.load(&mut warnings).is_ok(),
+            "[routing]: an unknown routing kind must load with a warning"
+        );
+        let redacted = "unknown routing kind `<redacted: 65 characters>`";
+        assert!(
+            warnings.iter().any(|warning| warning.contains(redacted)),
+            "[routing]: a kind past 64 characters must be redacted to its length"
+        );
+        assert!(
+            !warnings.iter().any(|warning| warning.contains(&pasted)),
+            "[routing]: a kind past 64 characters must not be repeated"
+        );
+    }
+
+    #[test]
+    fn distinct_long_keys_of_one_length_keep_a_warning_for_each_file() {
+        let machine_key = "m".repeat(65);
+        let repo_key = "r".repeat(65);
+        let layers = Layers::new(
+            "config-layers-equal-length-routing",
+            Some(&format!("[routing]\n{machine_key} = {{}}\n")),
+            Some(&format!("[routing]\n{repo_key} = {{}}\n")),
+        );
+        let mut warnings = Vec::new();
+        assert!(
+            layers.load(&mut warnings).is_ok(),
+            "[routing]: an unknown routing kind in either file must load with a warning"
+        );
+        for file in [layers.machine_file(), layers.repo_file()] {
+            let ending = format!(" in {} (ignored)", file.display());
+            let about = warnings
+                .iter()
+                .filter(|warning| {
+                    warning.starts_with("unknown routing kind ") && warning.ends_with(&ending)
+                })
+                .count();
+            assert!(
+                about == 1,
+                "[routing]: each file keeps exactly one warning for its own kind"
+            );
+        }
+        assert!(
+            !warnings
+                .iter()
+                .any(|warning| warning.contains(&machine_key) || warning.contains(&repo_key)),
+            "[routing]: a kind past 64 characters must not be repeated"
+        );
+
+        let gate = "[[gates]]\nname = \"check\"\ncmd = \"cargo check\"\n";
+        let layers = Layers::new(
+            "config-layers-equal-length-gates",
+            Some(&format!("{gate}{machine_key} = 1\n")),
+            Some(&format!("{gate}{repo_key} = 1\n")),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            let loaded = load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            );
+            assert!(
+                loaded.is_ok(),
+                "[[gates]]: a resume that compares the gates must load with a warning"
+            );
+            for file in [layers.machine_file(), layers.repo_file()] {
+                let shown = file.display().to_string();
+                let about = warnings
+                    .iter()
+                    .filter(|warning| warning.contains("[[gates]]") && warning.contains(&shown))
+                    .count();
+                assert!(
+                    about == 1,
+                    "[[gates]]: each file keeps exactly one warning for its own entry"
+                );
+            }
+            assert!(
+                !warnings
+                    .iter()
+                    .any(|warning| warning.contains(&machine_key) || warning.contains(&repo_key)),
+                "[[gates]]: a key past 64 characters must not be repeated"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_machine_level_key_is_redacted_in_every_warning_and_warned_once() {
+        let pasted = format!("github_pat_{}", "Z".repeat(54));
+        let machine = format!("[routing]\n{pasted} = {{ chain = [\"small\"] }}\n");
+        let layers = Layers::new("config-layers-long-machine-key", Some(&machine), Some(""));
+        let mut warnings = Vec::new();
+        assert!(
+            layers.load(&mut warnings).is_ok(),
+            "[routing]: an unknown routing kind in the machine file must load with a warning"
+        );
+        assert!(
+            !warnings.iter().any(|warning| warning.contains(&pasted)),
+            "[routing]: a kind past 64 characters must not be repeated"
+        );
+        assert!(
+            warnings.iter().any(|warning| {
+                warning.starts_with("machine-level settings from ")
+                    && warning.contains("routing.<redacted: 71 characters>")
+            }),
+            "[routing]: the machine-level note must name the path by its length alone"
+        );
+        let about: Vec<&String> = warnings
+            .iter()
+            .filter(|warning| warning.starts_with("unknown routing kind "))
+            .collect();
+        assert!(
+            about.len() == 1,
+            "[routing]: a kind the machine file wrote must be warned about once"
+        );
+        assert!(
+            about[0].contains(&layers.machine_file().display().to_string()),
+            "[routing]: the warning must name the machine file"
+        );
+    }
+
+    #[test]
+    fn a_repository_gate_type_warning_survives_a_machine_date() {
+        let layers = Layers::new(
+            "pr478-date-and-string",
+            Some("gates = 2026-01-02\n"),
+            Some("gates = \"mistyped\"\n"),
+        );
+        let repo = layers.repo_file().display().to_string();
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow malformed current settings");
+            assert!(
+                warnings
+                    .iter()
+                    .any(|w| w.contains("found a string") && w.contains(&repo)),
+                "{limits:?}: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_machine_level_note_names_a_long_dotted_path_by_its_length_alone() {
+        let k40 = "k".repeat(40);
+        let l40 = "l".repeat(40);
+        let note = "machine-level settings from ";
+
+        let layers = Layers::new(
+            "dotted-note-routing",
+            Some(&format!("[routing]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::Fresh,
+            &mut warnings,
+        )
+        .expect("an unknown routing kind in the machine file loads with a warning");
+        let machine = layers.machine_file().display().to_string();
+        let repo = layers.repo_file().display().to_string();
+        let expected =
+            format!("{note}{machine} apply beneath {repo}: routing.<redacted: 81 characters>");
+        let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
+        assert!(
+            notes == vec![&expected],
+            "[routing]: the machine-level note must name the dotted path by its length alone"
+        );
+        let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
+        assert!(
+            !warnings.iter().any(|w| outside(w).contains(&l40)),
+            "[routing]: no warning may repeat the dotted path outside the two files' paths"
+        );
+
+        let layers = Layers::new(
+            "dotted-note-gates",
+            Some(&format!("[gates]\n{k40}.{l40} = 1\n")),
+            Some(""),
+        );
+        for limits in [
+            EngineLimits::TopologyResume,
+            EngineLimits::SequentialResumeWithRecordedGates,
+        ] {
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("recorded gates allow malformed current settings");
+            let machine = layers.machine_file().display().to_string();
+            let repo = layers.repo_file().display().to_string();
+            let expected =
+                format!("{note}{machine} apply beneath {repo}: gates.<redacted: 81 characters>");
+            let notes: Vec<&String> = warnings.iter().filter(|w| w.starts_with(note)).collect();
+            assert!(
+                notes == vec![&expected],
+                "{limits:?}: the machine-level note must name the dotted path by its length alone"
+            );
+            let outside = |w: &String| w.replace(&machine, "").replace(&repo, "");
+            assert!(
+                !warnings.iter().any(|w| {
+                    let w = outside(w);
+                    w.contains(&k40) || w.contains(&l40)
+                }),
+                "{limits:?}: no warning may repeat the dotted path outside the two files' paths"
+            );
+        }
+    }
+
+    #[test]
+    fn a_machine_typo_is_warned_about_once_when_only_the_text_reading_loads() {
+        let layers = Layers::new(
+            "pr478-machine-typo",
+            Some("[routing]\nfixx = {}\nstrategy = [\"conserve\", 0.1, \"extra\"]\n"),
+            Some("[routing.strategy]\nmode = \"conserve\"\n"),
+        );
+        let mut warnings = Vec::new();
+        load_with(
+            None,
+            &layers.repo,
+            Some(&layers.machine_dir.join("pools.toml")),
+            &|_| true,
+            EngineLimits::Topology,
+            &mut warnings,
+        )
+        .expect("accepted configuration");
+        let count = warnings
+            .iter()
+            .filter(|w| w.contains("unknown routing kind `fixx`"))
+            .count();
+        assert_eq!(count, 1, "{warnings:?}");
     }
 
     #[test]

@@ -988,10 +988,9 @@ and has no handle on the volume at all. Measured on docker 29.7.2:
 leaves a mounted **named** one intact, so this discharges R26 without
 touching R20.
 
-`proc::tests::the_unix_reaper_kills_labeled_containers_before_releasing_r28`
-asserts the argv the forked reaper **actually executed** against this
-function, so the fork-side `c"…"` literals — which nothing can read back
-at runtime — cannot drift from it.
+The test `agent::proc::tests::unix_reaper_kills_labeled_containers`
+compares the removal arguments logged by the Docker stub with the
+arguments returned by this function.
 
 ## `pub const fn proceeds_without(error: &RuntimeError) -> bool {`
 

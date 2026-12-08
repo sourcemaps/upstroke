@@ -11,8 +11,8 @@ use crate::interaction::Sleeper;
 use crate::ir::{Question, TaskId};
 use crate::rundir::{self, RunPaths};
 use crate::topology::events::{
-    AttemptSettlement, FrozenQuestion, FrozenSpawn, RunStarted4, RunnerKind, SettlementTransition,
-    SpawnAdmission, TopologyEvent, TopologyEventBody, UnavailableOutcome,
+    AttemptSettlement, BudgetStop, FrozenQuestion, FrozenSpawn, RunStarted4, RunnerKind,
+    SettlementTransition, SpawnAdmission, TopologyEvent, TopologyEventBody, UnavailableOutcome,
 };
 use crate::topology::fold::FoldError;
 use crate::topology::fold::{OpenQuestion, QuestionOrigin, TopologyFold};
@@ -190,6 +190,11 @@ impl Observed {
     #[must_use]
     pub fn outcome(&self) -> Option<&RunOutcome> {
         self.fold.finished()
+    }
+
+    #[must_use]
+    pub fn budget_stop(&self) -> Option<BudgetStop> {
+        self.fold.budget_stop()
     }
 
     pub fn would_admit(&self, event: &TopologyEvent) -> Result<(), FoldError> {

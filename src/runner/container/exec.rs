@@ -1183,6 +1183,14 @@ impl ContainerRunner {
         call: RunnerCall<'_>,
     ) -> Result<ProcessOutput, RunnerError> {
         let parts = call.into_parts();
+        if parts.input_marker.is_some() {
+            return Err(RunnerError::never_started(
+                &request.invocation,
+                UpstrokeError::Agent {
+                    message: "the container runner cannot hold a command's input open until its output carries a line".to_owned(),
+                },
+            ));
+        }
         let carried: &[PathBuf] = parts.leases;
         #[cfg(unix)]
         let _carried_scope = crate::rundir::enter_carried_cleanup_scope(carried);

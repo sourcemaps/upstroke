@@ -344,6 +344,109 @@ this paragraph:
 - **Not established:** which process held the pipes' writer, or the errno of the last read.
 - **Not established: the rate.**
 
+## Sixteen earlier sightings, 2026-09-01 to 2026-11-14
+
+Sixteen more reds of this assertion, none of whose run ids appears under `findings/` on `master`
+`d62550f1`, recorded here by ruling r138 (point 10). The census in
+`~/selfhost-design-20261129/settlement-flake.md` found them among every run of workflow CI created
+from 2026-09-01 to 2026-11-29 (its line 124); "row" below is the row of its table. Every one ran on
+a GitHub-hosted `macos-latest` runner. Line numbers are lines of the job log with only its ANSI
+escape sequences removed and its timestamps kept, as `findings/PROCESS.md` section 10 hashes a job
+log, and the SHA-256 is of that copy; the start is the job record's.
+
+| row | run | att. | job | start (UTC) | event, pull request (line) | checked out (line) | leg | image `macos-26-arm64`, version (lines) | `FAILED` line | panic line | result line | log, in `~/selfhost-findings6-20261204/evidence/logs-e/saved/` | SHA-256 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | `33510636583` | 1 | `99865195475` | 2026-09-01T12:58:28Z | `pull_request`, #85 (105) | `7168b4ca` (109), merge of `d3b1d169` into `a3bcfe52` (106) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 519 | 2229 | 2237: 1793 passed, 1 failed, 33 ignored | `job-33510636583-99865195475.ansi-removed.log` | `efe36ba1e55e29daf86a74b82689692f2648c64a5e0871b6cb95939116824f42` |
+| 2 | `33569155979` | 1 | `100059077662` | 2026-09-01T23:02:31Z | `push`, `master` (105) | `cfec136a` (110) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 522 | 2230 | 2238: 1793 passed, 1 failed, 33 ignored | `job-33569155979-100059077662.ansi-removed.log` | `bafd3cb6bf9df80ba35aac68a8590bf8ebe746e2964cd7c09637165718c372b7` |
+| 4 | `33731076939` | 1 | `100570907390` | 2026-09-03T08:01:01Z | `pull_request`, #106 (105) | `a5049d71` (109), merge of `9dddc938` into `1cbdccd4` (106) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 523 | 2235 | 2243: 1798 passed, 1 failed, 33 ignored | `job-33731076939-100570907390.ansi-removed.log` | `0143fe12e98672249bbb247539c89c34bc3e26ec0a87b109e54b6a40bc15a57f` |
+| 6 | `33902532131` | 1 | `101119983101` | 2026-09-04T17:49:35Z | `pull_request`, #137 (105) | `ec53b46a` (109), merge of `18b4ce82` into `5f661fa7` (106) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 524 | 2350 | 2358: 1913 passed, 1 failed, 34 ignored | `job-33902532131-101119983101.ansi-removed.log` | `ccea38c5485fcd29b5ef5bfe83a288d76cfc08855f189183b3f1660ff318a1fd` |
+| 7 | `33914313266` | 1 | `101157823536` | 2026-09-04T20:03:39Z | `pull_request`, #137 (105) | `dc45dea7` (109), merge of `c60d8b08` into `74537beb` (106) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 528 | 2357 | 2365: 1915 passed, 1 failed, 37 ignored | `job-33914313266-101157823536.ansi-removed.log` | `d43bfeafa0ce879075963f412d7ea55e342b688d011aae14daca4c0ec9a75e61` |
+| 8 | `33939569404` | 1 | `101234292398` | 2026-09-05T02:45:03Z | `pull_request`, #150 (105) | `61b904c4` (109), merge of `db159145` into `323beb0b` (106) | `test (macos-latest)` | `20260831.0337.3` (16-17) | 521 | 2372 | 2380: 1932 passed, 1 failed, 37 ignored | `job-33939569404-101234292398.ansi-removed.log` | `e753a6322f651e38981b3cf73df304d833b5a062223ce76413f5c5896557dc9d` |
+| 9 | `33974806342` | 1 | `101329515270` | 2026-09-05T15:26:30Z | `push`, `master` (105) | `9d841864` (110) | `test (macos-latest)` | `20260728.0273.1` (16-17) | 522 | 2408 | 2416: 1967 passed, 1 failed, 37 ignored | `job-33974806342-101329515270.ansi-removed.log` | `a4c050d8651f6beb9e833fb9f17bc5fce7329cb759275e1a851cb7682730aa96` |
+| 14 | `34875053084` | 1 | `104080064906` | 2026-09-14T17:29:29Z | `push`, `master` (106) | `caf6bed0` (111) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 593 | 3063 | 3070: 2564 passed, 1 failed, 56 ignored | `job-34875053084-104080064906.ansi-removed.log` | `60ad13bb9e8a6ba6a269414ee5e02d5f072484b3be326d58cb6c43b6b268c3e1` |
+| 15 | `34914222304` | 1 | `104208215471` | 2026-09-15T00:41:40Z | `push`, `master` (106) | `aff2b024` (111) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 588 | 3063 | 3070: 2565 passed, 1 failed, 56 ignored | `job-34914222304-104208215471.ansi-removed.log` | `f968a338becff741d85ef1940356c23ad6db9182cd7048aca262fc913328592f` |
+| 16 | `35797213804` | 1 | `106979180387` | 2026-09-22T23:24:03Z | `pull_request`, #318 (106) | `e59bc56c` (110), merge of `e851b676` into `de6d6434` (107) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 596 | 3220 | 3227: 2707 passed, 1 failed, 69 ignored | `job-35797213804-106979180387.ansi-removed.log` | `cd71b522040dfe043a31c18b2a420cb7497b860ddbc7f3a4976cbb7a67b5adf0` |
+| 17 | `35801622165` | 1 | `106993027245` | 2026-09-23T00:20:35Z | `pull_request`, #317 (106) | `6777948f` (110), merge of `be469b48` into `de6d6434` (107) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 596 | 3217 | 3224: 2705 passed, 1 failed, 69 ignored | `job-35801622165-106993027245.ansi-removed.log` | `d6108c56d4c9522b6dc9e6913aaa5221ac802ceaff88cd63414a27d82cf5208e` |
+| 18 | `37834058719` | 1 | `113506480005` | 2026-10-08T19:43:29Z | `merge_group`, #329 (105) | `a6b0cc25` (125), on the queue branch named for #329 and `5c222ff2` (105) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 636 | 3739 | 3746: 3087 passed, 1 failed, 102 ignored | `job-37834058719-113506480005.ansi-removed.log` | `f137d26373996da6f5a519b7f797cd67b2afbd01dc79c25010ab76e90eaa27b6` |
+| 19 | `38048725191` | 1 | `114203378249` | 2026-10-10T11:31:52Z | `merge_group`, #335 (105) | `25fe1731` (110), on the queue branch named for #335 and `c0ed07a5` (105) | `test (macos-latest)` | `20260907.0351.1` (16-17) | 623 | 3729 | 3736: 3093 passed, 1 failed, 102 ignored | `job-38048725191-114203378249.ansi-removed.log` | `10a6c29550970a3fde9c37cd80bcbed30c6af3a65aa1706c8139415d29d39006` |
+| 20 | `40959432813` | 1 | `123748009395` | 2026-10-29T21:38:05Z | `push`, `master` (106) | `d1fc3ce6` (111) | `test (macos-latest)` | `20261013.0424.1` (17-18) | 622 | 4115 | 4122: 3438 passed, 1 failed, 140 ignored | `job-40959432813-123748009395.ansi-removed.log` | `03097317a4d34d34d4fafded4b0e379e68d0470dacad557cbab635883a961422` |
+| 21 | `41111389893` | 1 | `124254231919` | 2026-10-30T19:01:25Z | `pull_request`, #349 (106) | `e39e1d03` (110), merge of `d066cb3e` into `adf4f91d` (107) | `test (macos-latest)` | `20261013.0424.1` (17-18) | 623 | 4121 | 4128: 3440 passed, 1 failed, 140 ignored | `job-41111389893-124254231919.ansi-removed.log` | `8ddec85f8268dcb72fa2dd33e8dc90f13bd918ef03c76588dceca7cff4d6f57e` |
+| 22 | `43585266054` | 1 | `132418282483` | 2026-11-14T10:26:13Z | `pull_request`, #366 (106) | `317487f0` (110), merge of `55883c5a` into `5d5dbe79` (107) | `test (macos-latest)` | `20261102.0473.1` (17-18) | 634 | 4698 | 4705: 3668 passed, 1 failed, 170 ignored | `job-43585266054-132418282483.ansi-removed.log` | `6fc7194b647c72544541a89ca869b9e69822ba790bd43d5fc92014b3608c9db1` |
+
+- **Each is this file's red.** In each log the line given reads
+  `test agent::proc::tests::kill_tree_settles_the_whole_unix_group_before_it_returns ... FAILED`,
+  and it is the log's only test line that reads `... FAILED`. The line after each panic line is the
+  message, the same in all sixteen: *"kill_tree returned while a member of the child's process
+  group was still running and still holding its pipes: only the direct child was killed"*, this
+  file's test and message (its lines 16-18).
+- **Where it panics:** one assertion, `assert!(settled, …)` with that message, at five positions as
+  the files grew. `src/agent/proc.rs:6056:9` (rows 1, 2 and 4), read at `cfec136a`, `a3bcfe52` and
+  `1cbdccd4`; `src/agent/proc/tests.rs:682:5` (rows 6 to 9), read at `5f661fa7`, `74537beb`,
+  `323beb0b` and `9d841864`; line 879, column 5 (rows 14 and 15), read at `caf6bed0` and
+  `aff2b024`; line 1249, column 5 (rows 16 and 17), read at `de6d6434`; line 1263, column 5 (rows
+  18 to 22), read at `5c222ff2`, `c0ed07a5`, `d1fc3ce6`, `adf4f91d` and `5d5dbe79`. Those are the
+  commits the push runs checked out, the commits the pull requests' merges were made into (each
+  merge line) and the commits the two queue branches are named for; the merge and queue commits
+  that ran are not in this clone. On master `d62550f1` the assertion is at
+  `src/agent/proc/tests.rs:1263`, in the test at line 1192, the assertion this file records.
+- **Logs.** The note's census saved each log as the API served it on 2026-11-29
+  (`~/selfhost-design-20261129/settlement-flake.md:198`), raw and with ANSI escape sequences
+  removed, under `~/selfhost-design-20261129/settlement-flake-data/`. Both copies of each are in
+  `~/selfhost-findings6-20261204/evidence/logs-e/saved/`, and they hash as that data's `SHA256SUMS`
+  lists them. Fetched again on 2026-12-04, between 20:44:57Z and 20:45:11Z, the nine logs of
+  rows 14 to 22 are byte-identical to the saved raw copies (`cmp`); GitHub no longer serves the
+  seven logs of rows 1 to 9 and answers HTTP 410 for each
+  (`~/selfhost-findings6-20261204/evidence/logs-e/refetch.txt`).
+- **Job lists.** Each run's attempt-1 job list, as the census saved it
+  (`~/selfhost-design-20261129/settlement-flake-data/census/jobs/`), is copied to
+  `~/selfhost-findings6-20261204/evidence/logs-e/joblists/`, one file per run. Each lists the row's
+  job as `test (macos-latest)`, attempt 1, conclusion `failure`, starting at the time given above.
+- **Attempts.** Fourteen of the runs have one attempt. Two have a second, by their run records as
+  fetched on 2026-12-04 (`~/selfhost-findings6-20261204/evidence/logs-e/runs/`): run `33510636583`
+  (row 1) re-ran the leg as job `99873188297`, 2026-09-01 13:23:12Z to 13:29:25Z, and run
+  `33939569404` (row 8) as job `101259588973`, 2026-09-05 06:08:41Z to 06:12:54Z, and both jobs
+  succeeded. GitHub no longer serves those two logs (HTTP 410), so what they checked out was not
+  read. No other run of the same checkout was looked for. Read on 2026-12-07
+  (`~/selfhost-findings7-20261207/evidence/g-reads`): at `7168b4ca` and `61b904c4`, the commits rows
+  1 and 8 checked out, fetched from GitHub by their full SHA that day, the job runs the checkout
+  action at `11d5960a` with no `ref` (`.github/workflows/ci.yml:38` and `:40` respectively), so the
+  action takes the triggering event's ref and SHA, and GitHub's re-run documentation, as it reads on
+  2026-12-07 and not as it read in September, says a re-run keeps the original event's `GITHUB_SHA`
+  and `GITHUB_REF`; from those two rules, and not from a log, each re-run checked out its row's own
+  commit, so in these two runs each of those commits failed the leg once and passed it once.
+- **What the logs do not show:** the last read's errno; which process held the pipes' write end at
+  the deadline; whether any member of the group was alive then; the shell's own version (the note's
+  list, `~/selfhost-design-20261129/settlement-flake.md:213`).
+
+**Two readings**, as the note gives them (`~/selfhost-design-20261129/settlement-flake.md:15-16`),
+from its reading of XNU and of Rust's standard library, which was not repeated here:
+
+- *Inferred, not established:* in the product, a group kill on macOS signals a copy of the group's
+  member list and skips a child still being created, so a `sleep 60` the fixture forks just after
+  readiness may never be signalled and keep the pipes.
+- *Inferred, not established:* in the test, Rust's standard library on macOS makes the pipe with
+  `pipe()` and sets `FD_CLOEXEC` only afterwards, so a sibling test's spawn inside that window may
+  inherit the write end and hold it from outside the group.
+
+These readings are not exhaustive.
+
+**The rate**, in `findings/PROCESS.md` section 10 item 8's form, as the note counts it (its lines
+124 and 137-140), with the selection rule read from its script
+`~/selfhost-design-20261129/settlement-flake-scripts/census_rate.py`. Population: of the runs of
+workflow CI created from 2026-09-01T00:00Z to 2026-11-29T12:50Z, the last attempt of each run that
+concluded `success`, counted from its run record without its job list (2,243 attempts), and every
+other attempt whose job list holds at least one `test (macos…` job and in which every such job
+concluded success or failure, whatever the workflow's own conclusion: 2,737 attempts. 44 of them
+are last attempts of runs whose workflow concluded `cancelled`, among them run `33506647541`,
+attempt 1. Failing attempts: attempt 1 of each of
+these 27 runs: `33510636583`, `33569155979`, `33674393240`, `33731076939`, `33741105025`,
+`33902532131`, `33914313266`, `33939569404`, `33974806342`, `34029807779`, `34080563562`,
+`34609680659`, `34738739536`, `34875053084`, `34914222304`, `35797213804`, `35801622165`,
+`37834058719`, `38048725191`, `40959432813`, `41111389893`, `43585266054`, `45061116652`,
+`45309476256`, `45491842626`, `45814313794`, `46177525469`
+(`~/selfhost-findings6-20261204/evidence/logs-e/census-rate.json`, copied from the note's data and
+hashing as its `SHA256SUMS` lists it). Total: 27 of 2,737.
+
 ## What the change that takes this up should do
 
 Read the settle predicate at `src/agent/proc/tests.rs:879` against what `kill_tree` actually

@@ -10,6 +10,7 @@ upstroke status [<run-id>] [--follow]
 upstroke answer <question-id> [--option N | --text "..."]
 upstroke amend <run-id> <file> --dry-run              # whether the run would admit an edit to its tasks' text; appends and writes nothing
 upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, resets, active strategy effect
+upstroke capacity --windows [--config <path>] [--pools <path>]
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
 ```
 
@@ -24,17 +25,21 @@ read by the plan reader's own section reader; a section's title, body, acceptanc
 hints (its `paths=` values, then the hints in its body) are the task's four new values, and nothing
 is defaulted. Each section names its task with `id=`. A warning of the file's reader, a file with
 no section, a section whose `id=` is missing or empty, an id the run does not have, and a `kind`,
-`tier`, `min`, `depends`, `needs` or `out` written with a value other than the run's are each
-reported, and with any of them the fold is not asked. A differing `depends`, `needs` or `out` is
-printed as a list of quoted names, so a name that holds a comma does not read as two. Otherwise the
+`tier`, `min`, `depends`, `needs` or `out` written with a value other than the run's, an empty
+list where the run has names included, are each reported, and with any of them the fold is not
+asked. A differing `depends`, `needs` or `out` is printed as a list of quoted names, so a name that holds a comma does not read as two. Otherwise the
 run's fold, at the log's committed lines, is
 offered one `plan_amended` record holding one edit per section, and the command prints its answer:
 `would admit`, with what each edit changes, or `would refuse`, with the fold's own reason
 (§5, §26). A run that finished parked or at its budget takes no record until it is resumed, and
-is reported as not checked, with the command that resumes it: for a budget stop the run-end
-report's `upstroke resume <id> --budget <usd>`, otherwise `upstroke resume <id>`; the answer names
+is reported as not checked, with the command that resumes it: for a stop at the run ceiling the
+run-end report's `upstroke resume <id> --budget <usd>`, otherwise, a stop at a task ceiling
+included, `upstroke resume <id>`, since `--budget` replaces the run ceiling alone; the answer names
 the resume that would take an edit file: that command with `--amend <file>` after it, `<file>`
-printed as written. No path is put into the command: a path is not shell text, and an edit read from
+printed as written. For a stop at a task ceiling the answer then adds the run-end report's note: a
+run ceiling given on an earlier command line and a config given to an earlier resume are not kept,
+and giving them again on the command keeps them. No path is put into the command: a path is not
+shell text, and an edit read from
 a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
@@ -44,17 +49,25 @@ the resume takes its locks and composes the edits as the dry run does. A file pr
 and the command exits 1 with nothing appended or dispatched. Otherwise it prints what it offers,
 and the resume
 offers one `plan_amended` record to the run's fold after its recovery and before it dispatches
-anything, under its locks. A refusal ends the resume with the fold's reason and nothing dispatched,
-`run_resumed` standing, and the run resumable as it stands. The record's author is a human via
-`resume --amend` and its basis the `--basis` text, empty without it. An amendment's id is derived
-from its basis and its edits, so the same basis and edits are applied to a run once. Offered again
-to a run that still resumes, they are refused as already applied, whatever was amended in between;
-a run that has completed or halted refuses the resume itself, as it refuses any. Under a different
-`--basis` the same edits are a new amendment, and the fold judges it as any other: it is admitted
-only if every edit changes its task's text as it then stands. A file with other text is a new
-amendment and replaces the tasks' text
-whole, which is the operator's act. The dry run asks under its own fixed id and does not report an
-amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
+anything, under its locks. Before that, the resume itself refuses the record when a task it edits
+is not, in the log it holds, the task the offer read: the same recorded entry, with the title,
+body, acceptance and path hints the offer's list was compared with. The command reads the file and
+the run again each time it is run, so it meets this only when the log's entry at a task it edits
+changed between that read and the resume's lock, however the log came to differ; a caller that
+holds an offer meets it whenever the log it resumes differs there. A new
+offer of the edit, one read from a pipe supplied again, reads the run as it stands. A refusal of
+the offer, the resume's own or the fold's, ends the resume with its reason, the amendment not
+appended and nothing dispatched, `run_resumed` standing, and the run resumable as it stands. The
+record's author is a human via `resume --amend` and its basis the `--basis` text, empty without
+it. An amendment's id is derived from its basis and its edits, so the same basis and edits are
+applied to a run once. Offered again to a run that still resumes, they are refused, whatever was
+amended in between: as already applied when the fold is reached, or first by the resume's own
+refusal above; a run that has completed or halted refuses the resume itself, as it refuses any.
+Under a different `--basis` the same edits are a new amendment, and the fold judges it as any
+other: it is admitted only if every edit changes its task's text as it then stands. A file with
+other text is a new amendment and replaces the tasks' text whole, which is the operator's act, and
+its offer lists every value it changes. The dry run asks under its own fixed id and does not report
+an amendment as already applied. `AlreadyApplied`: this amendment is in the log. Resume without
 `--amend`. `Unchanged`: nothing of this offer was applied. Remove or correct that task's section and
 offer again. A run another process holds is refused at its lock, as any resume is, so a run in
 progress cannot be amended yet.
@@ -76,16 +89,54 @@ from every run on the machine (§13), or from this repository's alone with `--sc
 `[capacity] scope = "repo"`, the flag outranking the setting, and whatever provider reports the
 capacity tracker stored. It prints one `scope:` line saying which, from how many runs and
 repositories. It also probes each agent's CLI for its sign-in, which is why probing lives here
-and not in `validate`. **`--refresh` is the capacity tracker** (§13) and the only flag of any
-command that reaches a network: before the report, it asks the usage endpoint of each pool that
-names a `usage_provider` (§17), through `curl`, and prints one line per such pool — `stored`
-with what was reported, `skipped` with what was missing (no `usage_token_env`, a variable that
-is not set, no account), or `failed` with the provider's status or `curl`'s own error — and then
-the report, which now reads what was stored. A refresh that stores nothing is not an error: the
-command exits `0` once the report is printed, and each pool's line is where its outcome is.
-Without `--refresh` the command asks no provider, and no other command ever does. To keep the
-reports current, schedule `upstroke capacity --refresh` with the machine's own scheduler; there
-is no daemon.
+and not in `validate`. `--refresh` and `--windows` are the capacity tracker (§13). `--refresh`
+is the only flag of any command with which upstroke makes a network request of its own; a
+request made under `--windows` is made by a Claude Code or Codex it starts, as an agent's requests
+in a run are the agent's (§4). With `--refresh`, before the report, it asks the usage endpoint of
+each pool that names a `usage_provider` (§17), through `curl`, and prints one line per such pool
+— `stored` with what was reported, `skipped` with what was missing (no `usage_token_env`, a
+variable that is not set, no account), or `failed` with the provider's status or `curl`'s own
+error — and then the report, which now reads what was stored. A refresh that stores nothing is
+not an error: the command exits `0` once the report is printed, and each pool's line is where
+its outcome is. Without `--refresh` the command asks no provider, and without `--windows` it
+asks no CLI for its windows; no other command does either. To keep the reports current, schedule
+`upstroke capacity --refresh` with the machine's own scheduler; there is no daemon.
+
+With `--windows`, the command prints no report. It asks each Claude Code and Codex subscription pool's own
+CLI for its usage windows (§13) and writes one JSON document, `schema` 1, to standard output; each
+warning the configuration gave goes to standard error first, one line each, with each backslash
+doubled and each control character and each character above U+007E written as `\uXXXX` (one for
+each UTF-16 unit), so that two different warnings never print as the same line. That keeps two
+different texts apart, not two pools: the loader writes a pool's name and its agent's name into one
+text, and two pools can give the same one. The configuration is read by the loader a fresh schema-4
+run uses, not as the report reads it: what that loader refuses is refused here, because the runner
+is read from it (§13 says what this does not cover). When the configuration is refused, only the
+refusal is printed, as the `error:` line: no warning gathered before it is printed with it, so an
+earlier pool's warning is not shown until the refusal is fixed (CW-05). It is printed as an
+`error:` reason is (above): a line feed inside it starts an indented line. The report's reading
+gives such a refusal as a warning only when the settings it reads alone (`[routing.strategy]` and
+`[capacity]`, with the pools file) are accepted, and a line feed in it, as in a runner `kind` that
+holds one, splits that warning across lines; when they are refused too, the report stops with the
+same `error:` line. The document lists every pool of the pools file, in order, as `read`,
+`unavailable` or `not-asked`, with the reason for each that was not read. The reasons are codes,
+and the set can grow while `schema` stays 1: a reader goes by `state`. The command exits 0 when
+every write of the document and the flush reported success, whatever each pool's state. It exits 1,
+with an `error:` line on standard error, when the configuration cannot be read or is refused, when
+a CLI it started could not be shown to have ended, or when a write of the document or the flush
+reports an error; standard output may then hold nothing, a part of the document or all of it but
+its last byte, and none of it is to be used. Exit 0 does not show that a document was delivered: a
+standard output that is closed, or open for reading only, reports no error (Rust's standard output
+takes a bad descriptor as written; seen on Linux), and the command then exits 0 having written
+nothing. If standard error refuses that line too, the command panics, as every command does then. A
+reader uses a document only when the exit is 0 and standard output holds one whole JSON document of
+`schema` 1, and a window only when its pool and the window are both `read`. It judges a figure's
+age from `as_of` against its own clock (`age_seconds` is `received_at` less `as_of`, never below 0:
+the time the CLI took to finish and be collected, any difference between the provider's clock and
+this machine's, and the age of a copy the CLI answered from all count in it, and it does not say
+which), treats a window whose `resets_at` has passed as reset, and reads standard error: a
+configuration warning there can mean a pool was asked under another account than its file intended.
+A reading whose `as_of` is `null` carried no time. Upstroke knows when it received those figures
+and not how old they were.
 
 **`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
 subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under
@@ -106,6 +157,13 @@ resume and answer commands, and paths sanitize each assembled terminal line. New
 returns and tabs in recorded fields become spaces; other control characters become visible
 escapes. The renderer adds layout newlines after sanitation, including the separate resume
 command. Ledger widths measure sanitized cell text. Persisted JSON and event values stay intact.
+Outside `status`, the same rule holds for the line announcing a question, for the question as
+`upstroke answer`, the attached prompt and the detached wait display it, for the answer command the
+detached wait prints, and for the line announcing a wait for a usage-limit reset. There a question's
+context keeps its own line feeds as line breaks, and each of its lines is sanitized by that rule.
+Where a question, the line announcing it or the waiting line holds a control character other than a
+tab, line feed or carriage return, a typed `\u{` in it is shown as `\u{5c}u{`, so typed text reads
+apart from an escape.
 A schema-4 run whose log holds `plan_amended` records (§26) lists them after the ledger, and the
 report `run` and `resume` print when they end lists them before its total: `amendments (N):`, then
 one line per record in log order, with its id, `human via` and how it reached the run, the tasks it

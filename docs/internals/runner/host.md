@@ -277,15 +277,25 @@ process started on a thread that never entered the run's scope is still reaped b
 the run's lease. `a_call_carrying_the_runs_cleanup_leases_is_reaped_by_a_reaper_that_holds_them`
 holds it.
 
+**The input marker.** The call's marker (`CallParts::input_marker`, `None` unless the caller asked
+with `RunnerCall::holding_input_until`) goes to `proc::run_with_timeout_classified` beside the
+request's stdin and timeout, and the funnel holds the child's input open until the marker's line or
+the end of the call (the rule is `docs/internals/runner/contract.md`'s). `supervise` does not read
+the marker itself. The funnel refuses a bad marker, empty or holding a line feed, before any process
+starts, as `NeverStarted`. `the_host_runner_hands_the_calls_marker_to_the_funnel` holds the hand-off:
+a helper that exits once its input closes ends on its own with no marker and runs to its timeout
+with one it never prints. `an_empty_marker_or_one_holding_a_line_feed_is_refused_before_any_process`
+holds the refusal, its fate, and that the call's observer saw no spawn.
+
 ### What the error says about the process
 
 Every error is a `RunnerError` carrying a [`ProcessFate`]. The include check of a `RecordedIn`
 reading, the environment composition and the name resolution happen before anything is spawned, so
 their refusals are `NeverStarted`. Everything after is the funnel's own classification through
-`proc::run_with_timeout_classified`: `NeverStarted` for a spawn that created nothing, `Gone` once
-the process group (Unix) or the job (Windows) was established empty, `Unresolved` where the funnel
-returned without that — a containment failure after the spawn, a reaper that failed, a Windows job
-cleanup that failed after the direct child exited. A reaped direct child is never the evidence,
+`proc::run_with_timeout_classified`: `NeverStarted` for a refused input marker or a spawn that
+created nothing, `Gone` once the process group (Unix) or the job (Windows) was established empty,
+`Unresolved` where the funnel returned without that — a containment failure after the spawn, a
+reaper that failed, a Windows job cleanup that failed after the direct child exited. A reaped direct child is never the evidence,
 because it says nothing about descendants that shared its group. The integration verification
 relies on this: it may settle an outage terminal only on a fate that says no process survives.
 

@@ -493,8 +493,10 @@ Rootless and user-namespace-remapped daemons and Docker Desktop's file sharing
 are not covered by that mapping, and on Windows a container keeps its image's
 user. A command's stdin reaches its container exactly as the host runner delivers
 it: the container is created with stdin open, and an attached start, run and
-owned by the process funnel, writes the payload once, then EOF. The start waits
-for the container to start no longer than the invocation's deadline and stops at
+owned by the process funnel, writes the payload once, then EOF. A call that
+holds the command's input open until a marker (§8) is refused by the container
+runner before any container question. The start waits for the container to
+start no longer than the invocation's deadline and stops at
 its cancellation; the attached client is kept until its end is established, and
 one that cannot be settled is reported unresolved. The prompt never enters
 argv, the environment, a mount or a log.
@@ -805,7 +807,9 @@ funnel, before its first step ingests an answer or dispatches anything, under ei
 record handed with the `run_started` record of the log it was composed from is offered only if that
 is the record of the log the resume holds; otherwise the resume ends there, with nothing appended
 for the amendment and nothing dispatched, and `run_resumed` standing. `upstroke resume --amend`
-hands its record so (§18). The
+hands its record so (§18). A record handed with the registry entries its offer read is offered only
+if each equals the entry the resumed log holds at its key; otherwise the resume ends there in the
+same way. A key that log has not registered is left to the fold. The
 funnel asks the fold first, and a refusal ends the resume with the fold's own text: nothing is
 appended for the record and nothing is dispatched, `run_resumed` stands with no `run_finished`, as
 after any interrupted incarnation, and the run is resumable as it stands. A log that is not
@@ -821,7 +825,8 @@ holds: the line present, and every replay applies the record; absent, and none d
 undetermined, when the prefix could not be proven, and then neither is asserted and the next resume
 proves one before it acts. A run whose halt was recorded before a crash can take the record and
 then closes halted with nothing dispatched. A repeat is refused: a record whose id is in the log is
-refused as already applied, and the amendment stands, so the run is resumed without one; a record
+refused as already applied when the fold is asked, and the amendment stands, so the run is resumed
+without one; a record
 under another id whose edits change nothing is refused as unchanged, and nothing of it is applied.
 
 #### A verification in a checkout a prune emptied

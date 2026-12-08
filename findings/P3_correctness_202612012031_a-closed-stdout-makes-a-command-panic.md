@@ -33,6 +33,32 @@ ledger, merged with it as `39d97d6f`, carries it `deferred` as master's own.
 At `ee38957d` the command arms print with `print!` and `println!`, for example the dry run's
 `print!("{}", report.render())` (`src/main.rs:476`), which panic when the write fails.
 
+## A sighting on resume with an edit file (#466), 2026-12-01
+
+#466 gave the offer that `upstroke resume <run> --amend <file>` prints a write that returns its
+error. On master `d62550f1`, `print_offer` (`src/main.rs:286`) writes and flushes with the context
+`printing the offer` (`src/main.rs:288`), and the resume arm calls it (`src/main.rs:462`). #466's
+lane ran it on its head `d9153fa1`, on a copy of a run with stdout's reader closed, once with an
+empty and once with a valid edit file: each exited 1 with
+`error: printing the offer: Broken pipe (os error 32)`, and the run's files were unchanged, byte
+for byte (`~/selfhost-amend-writer-b-20261201/evidence/triage-2/cli/c1-closed-stdout.out`,
+lines 1 to 6). The offer's panic it replaced was raised by #466's first review pair as
+`PR466-OFFER-STDOUT-PANIC` (`~/selfhost-amend-writer-b-20261201/evidence/triage-2/summary.md:16`).
+
+The other prints stand. In the same lane, `upstroke amend <run> <file> --dry-run` with stdout's
+reader closed exited 101 with a panic of the main thread in the standard library's print
+(`stdio.rs:1166:9`), with an empty and with a valid edit file, on master `ee38957d` and on the
+head `d9153fa1` (`~/selfhost-amend-writer-b-20261201/evidence/triage-2/cli/stdout-compare.out`,
+lines 1 to 4; listed in `~/selfhost-amend-writer-b-20261201/evidence/triage-2/SHA256SUMS`). That
+file does not hold the panic's message, so it is not established here that the message is this
+finding's "failed printing to stdout: Broken pipe (os error 32)"; the exit code and the panic
+match its failure sequence. On master `d62550f1` the dry run's arm still prints with
+`print!("{}", report.render())` (`src/main.rs:541`).
+
+The notes on `print_offer` say that a standard stream reports a descriptor it cannot write
+(`EBADF`) as success, so this write, like every print there, says nothing of an offer such a
+stdout lost (`docs/internals/main.md:340-343`).
+
 ## What the change that takes this up should do
 
 Write each arm's output through one writer whose error ends the command with an exit code and no

@@ -1372,6 +1372,19 @@ happens"). It takes the call apart and picks the observer: the call's own,
 with no lock; otherwise the runner-level one under its guard; otherwise a
 local `NoHooks`.
 
+First, though, it refuses a call that holds its input open
+(`CallParts::input_marker` is `Some`, from `RunnerCall::holding_input_until`)
+with `RunnerError::never_started`, so fate `NeverStarted`. The refusal comes
+before it enters the carried scope, before any lease is taken, before any
+container question, and before `contain`'s pre-launch cancellation check.
+A good marker is refused as a bad one is: the attached start writes the input
+and then closes the pipe, so nothing here could hold it open
+(`docs/internals/runner/contract.md`, `holding_input_until`).
+`a_call_that_holds_input_open_is_refused_before_any_container_question` holds
+the fate, that the error is not a cancellation, that the trace recorded no
+site, runtime operation, durable step or view action, and that no container
+and no intent exists.
+
 It also carries the call's cleanup lease paths (R28; `CallParts::leases`, which a worker or
 integration pipeline's `Carried` call fills from its coordinator's scope) into the
 invocation (`PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE`). They are entered as this thread's
