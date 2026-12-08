@@ -263,6 +263,17 @@ same lenses, and using one that is certainly present keeps the call total.
 [`the_obliged_lenses_do_not_depend_on_who_implemented`] measures the
 invariance rather than asserting it here.
 
+## `pub fn primary_binding(cfg: &Config) -> PassBinding {`
+
+The same rules the router uses: a pin for the tier, else the catalog's
+example binding.
+
+`plan_for` takes its primary binding from this function, and so does the
+planner's dry run, so the model a plan from a prompt would be drafted by is the
+review plan's primary binding whether or not review is enabled.
+`the_review_plan_and_the_planner_take_one_primary_binding` holds the two
+together.
+
 ## `pub fn plan_for(`
 
 Resolve every task's review passes (§11.2, §11.3).
@@ -289,11 +300,6 @@ silently-ignored override here.
 
 Contradictory config: one key says judge nothing, another says judge
 twice. Only an error where it would actually change what runs.
-
-## `let primary = match cfg.pins.iter().find(|p| p.tier == tier) {`
-
-The same rules the router uses: a pin for the tier, else the catalog's
-example binding.
 
 ## `let primary_family = catalog::lookup(&primary.agent, &primary.model).map(|e| e.family);`
 

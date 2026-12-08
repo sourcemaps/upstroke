@@ -9,11 +9,15 @@ Extended notes for [`src/planner.rs`](../../src/planner.rs).
 `crate::planner` is the contract of a plan from a prompt: what the planner will
 tell the agent it asks for a plan, and what it will hold that agent's reply to.
 This file holds what the two sides rest on: the two marker lines, the limits,
-the eleven rules, `Problem`, `refused_character` and `visible`. Its two children
-are the two sides: `request` writes the prompt and the re-ask, and `reply`
-judges a reply.
+the eleven rules, `Problem`, `refused_character` and `visible`. It has three
+children: `request` writes the prompt and the re-ask, `reply` judges a reply,
+and `prepare` makes the checks the command makes before it would ask an agent,
+and its dry run's text.
 
-There is no command, no agent call and no spend in this module yet, and nothing
+There is no agent call and no spend in this module yet.
+`upstroke plan --dry-run` calls `prepare`, which reads the brief, the
+configuration and the pools file and looks at `--out` and its directory, and
+writes nothing; nothing else
 outside its tests reads or writes a file. The forbid prologue at the top of each
 of its files keeps the crate's disallowed methods, types and macros out, and no
 inner `allow` can lower a `forbid`.
