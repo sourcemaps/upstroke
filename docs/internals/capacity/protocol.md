@@ -107,7 +107,9 @@ cannot disagree about a bound.
 
 `MAX_PROFILE_BYTES` is 98,301, three UTF-8 bytes for each of the 32,767 UTF-16
 units of the longest path Windows opens, so that any path a supported platform
-can open fits. A profile is the path of a credential profile's directory (§13).
+can open fits, as long as its text is valid UTF-8. A path that is not valid
+UTF-8 has no exact text and so is not a profile, whatever its length. A profile
+is the path of a credential profile's directory (§13).
 
 ## The value kinds
 
