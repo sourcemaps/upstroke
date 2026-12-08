@@ -326,10 +326,18 @@ with the graph check's warning. An artifact no `out=` names can only be the
 reader's own `conventions-brief`: when no task names an artifact with `out=`, the
 reader gives that artifact to the first task of kind `design`, if there is one.
 The rule's words do not cover a task that `needs=conventions-brief`; the graph
-check's text does. Its warning names the artifact and the task that makes it, so
-the re-ask tells the agent which task to depend on, though no `out=` in its plan
-names that task. A `needs=` of an artifact no task makes is the plan reader's own
-warning, at step 8.
+check's text does. Its warning, the problem step 11 returns, names the artifact
+and the task that makes it in full. The re-ask sends a warning of at most 200
+bytes as it is, and rewrites a longer one as the notes of
+`crate::planner::request` describe: it drops the first word, `task`, shortens
+the needing task's id to at most 32 bytes, keeps `conventions-brief` whole, and
+names the producer in full when its id fits the rest of the 200 bytes, at least
+63 of them. A longer producer id is shown as its first bytes and `…`, which no
+id holds, so those bytes are not the producer's whole id, even when they are
+another task's: the producer is the first task of kind `design`, and its id
+starts with them. Either way the re-ask tells the agent which task to depend on,
+though no `out=` in its plan names that task. A `needs=` of an artifact no task
+makes is the plan reader's own warning, at step 8.
 
 The graph check gives no warning in the self case, as the design of plan
 ingestion has it (`design/09_design_plan_ingestion.md`): "A task that `needs` an

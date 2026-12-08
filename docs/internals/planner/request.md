@@ -107,32 +107,104 @@ marker lines. Every line ends with a line feed. Only a problem's text is sent,
 not its rule: the agent has the numbered rules from the prompt, and the text
 says what was wrong.
 
-Each text is cut twice. `cut_quoted` leaves a text of at most 200 bytes
-(`PROBLEM_BYTES`) whole; in a longer one it cuts each quoted run, the text
-inside each pair of backticks (the first with the second, the third with the
-fourth, and so on), to at most 32 bytes (`QUOTED_BYTES`), keeping both
-backticks. `cut` then cuts the result to at most 200 bytes. Both take their
-prefix through `prefix`: the longest prefix within the bound that the checked
-`get` gives, counting down from the bound, or from the text's length when it is
-shorter, with no slice. It asks `text.get(..end)` for each `end` in turn and
-keeps the first prefix it gets: `get` gives none for an end inside a character,
-where a slice would panic, so a cut never splits a character, and it gives the
-empty text for 0, so a prefix is always found.
+Each problem line is `- ` and at most 200 bytes of text (`PROBLEM_BYTES`), so it
+is at most 202 bytes before its line feed. `cut` keeps a text of at most 200
+bytes whole and cuts a longer one to its longest prefix of at most 200 bytes,
+adding no mark. The line is written from that prefix alone, each line feed in it
+written as a space, so a problem built with a line feed in its text still takes
+one `- ` line and starts no second one.
 
-The quoted runs are cut first so that a long quoted name cannot push the words
-after it off the line. The graph check quotes task ids and artifacts, and a task
-id may be 200 bytes long. Its longest text, a task that needs an artifact it
-does not depend on, has 93 bytes of its own words around three quoted runs, so
-with each run cut to 32 bytes it takes at most 189 bytes and its reason
-survives `cut` whole. A long text with no backtick, such as a dependency cycle,
-is cut at its end only, as before.
-`a_long_quoted_id_is_cut_so_each_graph_problem_keeps_its_reason` judges a plan
-whose task has a 200-byte id twice, once with an unknown dependency and once
-needing an artifact it does not depend on: the two re-asks differ, and each
-line keeps its reason whole, with each id cut to its first 32 bytes.
-`a_text_over_200_bytes_has_each_quoted_run_cut_to_32_and_then_the_whole_to_200`
-keeps a text of exactly 200 bytes whole, its 40-byte quoted run with it, and
-cuts a 430-byte text's ten runs to 32 bytes each and then the whole to 200.
+`cut`, and `shortened` below, take their prefix through `prefix`: the longest
+prefix within the bound that the checked `get` gives, counting down from the
+bound, or from the text's length when it is shorter, with no slice. It asks
+`text.get(..end)` for each `end` in turn and keeps the first prefix it gets:
+`get` gives none for an end inside a character, where a slice would panic, so a
+cut never splits a character, and it gives the empty text for 0, so a prefix is
+always found.
+
+Only a problem of `Rule::Graph` over 200 bytes in one of the three forms below
+is rewritten before it is cut. Every other text over 200 bytes is cut at its end
+as it stands, its backticks and other punctuation with it: the text of any other
+rule, a graph text in none of those forms, and the graph check's dependency
+cycle, such as `dependency cycle: a -> b -> a`, however long. `graph_line`
+returns at once for another rule and tells a cycle from the forms by its first
+words, reading no further, and `cut` borrows its 200 bytes from the problem's
+own text, so a long cycle is not read to its end, and nothing but the 200 bytes
+sent is copied from it. As `cut` adds no mark, the last id of a cycle cut there
+may be only the start of one.
+
+A problem of `Rule::Graph` whose text is over 200 bytes and in one of the three
+forms that `crate::validate::graph::check_graph` writes is rewritten by
+`graph_line` from its quoted fields before `cut`, so that a long id cannot push
+the reason off the line: the graph check quotes task ids and artifacts, and a
+test below judges ids and an artifact of 200 bytes. The form's own words are
+kept whole. A field no longer than the bytes it is given is kept whole;
+`shortened` gives a longer one as its longest prefix of at most 3 bytes fewer,
+then `…` (`CUT_MARK`, U+2026, 3 bytes), so the field with its mark takes at most
+its bytes. `fill` gives the form's last field what is left of the 200 bytes, so
+the rewritten text is at most 200 bytes and `cut` keeps it whole. The forms:
+
+- `` duplicate task id `<id>` (<n> tasks share it) ``: the words take 38 bytes
+  and the digits of `<n>`, and the id the rest, 161 bytes when two to nine tasks
+  share it.
+- `` task `<task>` depends on unknown id `<id>` ``: the words take 32 bytes, the
+  task's id at most 32 (`QUOTED_BYTES`), and the unknown id the rest, at least
+  136.
+- `` task `<task>` needs artifact `<artifact>` produced by `<producer>` but does
+  not depend on it (directly or transitively) ``: rewritten without its first
+  word, `task`, so the words take 88 bytes. The task's id and the artifact take
+  at most 32 bytes each, and the producer the rest, at least 48. The closing
+  words, `UNWIRED`, from the producer's closing backtick on, are taken off the
+  end and kept whole, and the producer is what follows the last
+  `` ` produced by ` `` before them, so a backtick in the artifact stays in the
+  artifact, among its 32 bytes.
+
+In a rewritten line a field with no `…` at its end is whole. Every task id a
+graph problem quotes has passed step 7 of the judge, which holds it to the
+lower-case letters `a` to `z`, the digits and the hyphen, so no task id holds a
+backtick or `…`, and a task id shown with `…` was shortened: the id in the plan
+is longer and starts with the bytes before the mark. Those bytes can be another
+task's whole id, and that task is not the one named. With the task `c`, the
+artifact `conventions-brief` and a producer of 90 bytes whose first 32 bytes are
+another task's id, the warning is 201 bytes and is rewritten, and the producer,
+given 94 bytes, is named in full. A producer is named in full whenever its
+warning is at most 200 bytes, and in a longer one whenever its id fits in the
+rest, which is at least 48 bytes. A longer producer is shown as its first bytes
+and `…`: look in the plan for the ids that start with those bytes and are
+longer, and take the task among them that makes the artifact.
+
+`a_long_quoted_id_is_cut_so_each_graph_problem_keeps_its_reason` judges two
+plans of two tasks with 200-byte ids. In both, the first task makes a 200-byte
+artifact; the second has an unknown dependency of 200 bytes in one plan, and in
+the other needs the artifact and does not depend on the first. The two re-asks
+differ, and each is the opening line, one problem line of 202 bytes and the
+closing line. The first names the task's id by its first 29 bytes and `…` and
+the unknown id by its first 133 and `…`. The second starts with the task's id,
+not `task`, names it and the artifact by their first 29 bytes and `…` each and
+the producer by its first 45 and `…`, and keeps the reason whole. The test also
+gives the re-ask a duplicate id of 200 bytes that two tasks share, shown as its
+first 158 bytes and `…`.
+
+`a_reask_keeps_unstructured_text_to_one_line_and_200_bytes` gives one re-ask six
+problems and finds eight lines: a 200-byte text that opens with a 40-byte quoted
+run, kept whole; the same with one byte more, cut to the 200; a 430-byte graph
+text of ten 40-byte quoted runs, in none of the forms, cut to its first 200
+bytes with its backticks as they were; 198 ASCII bytes and `€`, cut to the 198;
+`one`, a line feed and `- two`, on one line with a space for the line feed; and
+a dependency cycle of 50 ids, cut to its first 200 bytes.
+
+`a_wiring_reask_keeps_backticks_in_the_artifact_and_identifies_the_producer`
+writes the wiring warning by hand for the task `c`. With `conventions-brief` and
+the 90-byte producer above, the 201-byte warning is rewritten with every field
+whole, and the producer's first 32 bytes never stand alone between backticks;
+with that producer's first 89 bytes, the 200-byte warning is sent as it is,
+`task` included. With the artifact `` x` `` and a producer of those 32 bytes and
+200 more, the producer is shown as its first 106 bytes and `…`, and again its
+first 32 never stand alone between backticks. With an artifact of `` x` `` and
+200 more bytes and the producer `p`, the artifact is shown as its first 29 bytes
+and `…`, its backtick kept, and the producer whole. Each of these re-asks is
+three lines, its problem line at most 202 bytes and its reason whole.
+
 `a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199 ASCII bytes
 followed by `é` to the 199 bytes, and keeps a text of exactly 200 bytes whole.
 `the_reask_names_each_problem_and_at_most_twenty` holds 3 problems to three
@@ -145,8 +217,9 @@ as long as what it quotes. With both caps the problem lines take at most 4,060
 bytes (20 lines of `- `, 200 bytes and a line feed), and the count tells the
 agent how many problems it was not shown. The cut counts bytes, as the judge's
 limits do, so the bound holds whatever characters a text holds. Cutting only
-drops characters, from a quoted run or from the end, so a cut text is still one
-line with no refused character in it.
+drops characters, a shortened field gains only `…`, which `refused_character`
+does not refuse, and each line feed is written as a space, so each problem takes
+one line and holds no refused character its text did not hold.
 
 ## `fn lines(texts: &[&str]) -> String {`
 
