@@ -15,6 +15,8 @@ use thiserror::Error;
 use crate::topology::events::strict::required;
 use crate::util::rfc3339_utc;
 
+use super::usage::unix_from_rfc3339;
+
 pub const VERSION: u32 = 1;
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 pub const MAX_TOKEN_BYTES: usize = 128;
@@ -466,6 +468,51 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
     raw.checked()
 }
 
+pub fn parse_answer(line: &[u8]) -> Result<Answer, Refusal> {
+    let text = frame(line)?;
+    let kind = message_type(text)?;
+    match kind.as_str() {
+        "grant" => {
+            let raw: RawGrant = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Grant)
+        }
+        "wait" => {
+            let raw: RawWait = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Wait)
+        }
+        "deny" => {
+            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Deny)
+        }
+        _ => Err(Refusal::UnknownType),
+    }
+}
+
+pub fn parse_close(line: &[u8]) -> Result<Close, Refusal> {
+    let text = frame(line)?;
+    if message_type(text)? != "close" {
+        return Err(Refusal::UnknownType);
+    }
+    let raw: RawClose = read_as(text, Refusal::Malformed)?;
+    raw.checked()
+}
+
+pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
+    let text = frame(line)?;
+    let kind = message_type(text)?;
+    match kind.as_str() {
+        "closed" => {
+            let raw: RawClosed = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(CloseAnswer::Closed)
+        }
+        "deny" => {
+            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(CloseAnswer::Deny)
+        }
+        _ => Err(Refusal::UnknownType),
+    }
+}
+
 // Steps 1 to 6 of the reading order, which every reader takes first: plain checks on the
 // line's bytes, then its protocol version read alone. It gives back the line as text.
 fn frame(line: &[u8]) -> Result<&str, Refusal> {
@@ -533,9 +580,7 @@ struct RawRequest {
 impl RawRequest {
     // Step 10: each value checked against its kind.
     fn checked(self) -> Result<Request, Refusal> {
-        if self.protocol != VERSION || self.kind != "request" {
-            return Err(Refusal::Malformed);
-        }
+        header(self.protocol, &self.kind, "request")?;
         let Some(model) = name(self.model, self.model_sha256)? else {
             return Err(Refusal::Malformed);
         };
@@ -547,6 +592,165 @@ impl RawRequest {
             expected: dollars(self.expected_usd_micros)?,
             session: name(self.session, self.session_sha256)?,
         })
+    }
+}
+
+// The other five types' lines, read as the request's is: each member present once, null only
+// where the field is an `Option`. A deny line is the same whichever reader reads it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGrant {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    grant: String,
+    #[serde(deserialize_with = "required")]
+    pool: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pool_sha256: Option<String>,
+    #[serde(deserialize_with = "required")]
+    profile: Option<String>,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWait {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    until: String,
+    reason: String,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeny {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(deserialize_with = "required")]
+    work: Option<String>,
+    reason: String,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClose {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    grant: String,
+    outcome: String,
+    #[serde(deserialize_with = "required")]
+    cost_usd_micros: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    resets_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClosed {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    grant: String,
+    at: String,
+}
+
+impl RawGrant {
+    // A profile only with a pool: a pool alone, or with its profile, is a binding.
+    fn checked(self) -> Result<Grant, Refusal> {
+        header(self.protocol, &self.kind, "grant")?;
+        let pool = name(self.pool, self.pool_sha256)?;
+        let binding = match (pool, profile(self.profile)?) {
+            (Some(pool), profile) => Some(Binding { pool, profile }),
+            (None, None) => None,
+            (None, Some(_)) => return Err(Refusal::Malformed),
+        };
+        Ok(Grant {
+            work: token(&self.work)?,
+            grant: token(&self.grant)?,
+            binding,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawWait {
+    fn checked(self) -> Result<Wait, Refusal> {
+        header(self.protocol, &self.kind, "wait")?;
+        Ok(Wait {
+            work: token(&self.work)?,
+            until: time(&self.until)?,
+            reason: token(&self.reason)?,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawDeny {
+    fn checked(self) -> Result<Deny, Refusal> {
+        header(self.protocol, &self.kind, "deny")?;
+        Ok(Deny {
+            work: self.work.as_deref().map(token).transpose()?,
+            reason: token(&self.reason)?,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawClose {
+    // The outcome's exact word; a reset only with `limited`.
+    fn checked(self) -> Result<Close, Refusal> {
+        header(self.protocol, &self.kind, "close")?;
+        let resets_at = optional_time(self.resets_at)?;
+        let outcome = match (self.outcome.as_str(), resets_at) {
+            ("limited", resets_at) => Outcome::Limited { resets_at },
+            ("held", None) => Outcome::Held,
+            ("not-held", None) => Outcome::NotHeld,
+            ("not-started", None) => Outcome::NotStarted,
+            ("unknown", None) => Outcome::Unknown,
+            _ => return Err(Refusal::Malformed),
+        };
+        Ok(Close {
+            grant: token(&self.grant)?,
+            outcome,
+            cost: dollars(self.cost_usd_micros)?,
+        })
+    }
+}
+
+impl RawClosed {
+    fn checked(self) -> Result<Closed, Refusal> {
+        header(self.protocol, &self.kind, "closed")?;
+        Ok(Closed {
+            grant: token(&self.grant)?,
+            at: time(&self.at)?,
+        })
+    }
+}
+
+// Step 10 reads the raw struct's `protocol` and `type` too, though the probes read them first,
+// so that no field is only written.
+fn header(protocol: u32, kind: &str, wanted: &str) -> Result<(), Refusal> {
+    if protocol == VERSION && kind == wanted {
+        Ok(())
+    } else {
+        Err(Refusal::Malformed)
     }
 }
 
@@ -571,4 +775,24 @@ fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Re
         _ => None,
     };
     found.map(Some).ok_or(Refusal::Malformed)
+}
+
+// A time in the one spelling the writer gives it: read, within the bound, and written back as
+// the same text, so `t`, `z`, a fraction, an offset and a date that does not exist are refused.
+fn time(text: &str) -> Result<Time, Refusal> {
+    match unix_from_rfc3339(text).and_then(Time::from_unix) {
+        Some(read) if read.text() == text => Ok(read),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn optional_time(text: Option<String>) -> Result<Option<Time>, Refusal> {
+    text.as_deref().map(time).transpose()
+}
+
+fn profile(text: Option<String>) -> Result<Option<Profile>, Refusal> {
+    match text {
+        Some(text) => Profile::new(&text).map(Some).ok_or(Refusal::Malformed),
+        None => Ok(None),
+    }
 }
