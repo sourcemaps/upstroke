@@ -31,15 +31,18 @@ guard: the next change to the event-schema ceiling or to which schema upgrades a
    (`src/topology/schema.rs:8`), `SCHEMA_VERSION` (`src/events/mod.rs:25`) and
    `LAST_SEQUENTIAL_SCHEMA` (`src/config.rs:294`).
 
-Both rules refuse the same transitions today; they differ in the refusal an operator sees and in
-which one a test protects.
+Both rules refuse the same transitions today where `from` is the log's current schema; one whose
+`from` is not, only the inline rule refuses (`src/events/mod.rs:1210`), since
+`check_upgrade_transition` is not given the current schema. They also differ in the refusal an
+operator sees, and the sweep exercises `check_upgrade_transition` alone: the inline rule's tests go
+through replay (`src/events/mod.rs:2189`, `:2228`).
 
 **How each step is known.**
 
 - **Read:** each step, from the code at `5bd9f5dd`, not run. Step 2 is a search of `src/` for the
   function and the two variants.
-- **Not established:** whether a library consumer calls `check_upgrade_transition`. It is `pub` in a
-  published crate.
+- **Not established:** whether a library consumer calls `check_upgrade_transition`. It is `pub` in
+  the library (`src/lib.rs:27`, `src/topology/mod.rs:17`).
 - **Found by** the divisi leaf inventory of 2026-12-01 (lab note
   `proposals/2026-12-01-divisi-leaf-inventory.md`, §3 row V6).
 
@@ -50,6 +53,7 @@ admissible is made in the tested function, passes its tests, and changes nothing
 
 ## What the change that takes this up should do
 
-- One upgrade rule, the one the tests exercise, called by `ensure_supported_schema`; or the unused
+- One upgrade rule, the one the tests exercise, called by `ensure_supported_schema`, which keeps
+  its check that `from` is the log's current schema (`src/events/mod.rs:1210`); or the unused
   function removed and its tests moved onto the inline rule.
 - One definition of the legacy ceiling, read by all three places.
