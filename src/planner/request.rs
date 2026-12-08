@@ -12,6 +12,8 @@ use crate::planner::{CLOSE, OPEN, Problem, Rule};
 const LISTED_PROBLEMS: usize = 20;
 const PROBLEM_BYTES: usize = 200;
 const QUOTED_BYTES: usize = 32;
+const CUT_MARK: &str = "\u{2026}";
+const UNWIRED: &str = "` but does not depend on it (directly or transitively)";
 
 const READ_ONLY: &str = concat!(
     "You are drafting a plan for the upstroke engine. You have READ-ONLY access to the ",
@@ -114,7 +116,11 @@ pub fn prompt(brief: &str) -> String {
 pub fn reask(problems: &[Problem]) -> String {
     let mut out = format!("{REASK_OPENS}\n");
     for problem in problems.iter().take(LISTED_PROBLEMS) {
-        out.push_str(&format!("- {}\n", cut(&cut_quoted(&problem.text))));
+        let graph = graph_line(problem);
+        let text = cut(graph.as_deref().unwrap_or(&problem.text));
+        out.push_str("- ");
+        out.extend(text.chars().map(|c| if c == '\n' { ' ' } else { c }));
+        out.push('\n');
     }
     if problems.len() > LISTED_PROBLEMS {
         let more = problems.len() - LISTED_PROBLEMS;
@@ -134,22 +140,40 @@ fn lines(texts: &[&str]) -> String {
     out
 }
 
-fn cut_quoted(text: &str) -> String {
-    if text.len() <= PROBLEM_BYTES {
+fn graph_line(problem: &Problem) -> Option<String> {
+    let text = problem.text.as_str();
+    if problem.rule != Rule::Graph || text.len() <= PROBLEM_BYTES {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix("duplicate task id `") {
+        let (id, count) = rest.split_once("` (")?;
+        let count: usize = count.strip_suffix(" tasks share it)")?.parse().ok()?;
+        let tail = format!("` ({count} tasks share it)");
+        return Some(fill("duplicate task id `", id, &tail));
+    }
+    let (consumer, rest) = text.strip_prefix("task `")?.split_once('`')?;
+    let consumer = shortened(consumer, QUOTED_BYTES);
+    if let Some(dep) = rest.strip_prefix(" depends on unknown id `") {
+        let head = format!("task `{consumer}` depends on unknown id `");
+        return Some(fill(&head, dep.strip_suffix('`')?, "`"));
+    }
+    let (artifact, producer) = rest.strip_suffix(UNWIRED)?.rsplit_once("` produced by `")?;
+    let artifact = shortened(artifact.strip_prefix(" needs artifact `")?, QUOTED_BYTES);
+    let head = format!("`{consumer}` needs artifact `{artifact}` produced by `");
+    Some(fill(&head, producer, UNWIRED))
+}
+
+fn fill(head: &str, last: &str, tail: &str) -> String {
+    let room = PROBLEM_BYTES.saturating_sub(head.len() + tail.len());
+    format!("{head}{}{tail}", shortened(last, room))
+}
+
+fn shortened(text: &str, most: usize) -> String {
+    if text.len() <= most {
         return text.to_owned();
     }
-    let runs: Vec<&str> = text
-        .split('`')
-        .enumerate()
-        .map(|(index, run)| {
-            if index % 2 == 1 {
-                prefix(run, QUOTED_BYTES)
-            } else {
-                run
-            }
-        })
-        .collect();
-    runs.join("`")
+    let kept = prefix(text, most.saturating_sub(CUT_MARK.len()));
+    format!("{kept}{CUT_MARK}")
 }
 
 fn cut(text: &str) -> &str {
@@ -336,10 +360,12 @@ mod tests {
         let unknown = reask_of(&format!("depends={d}"));
         let unwired = reask_of(&format!("depends= needs={b}"));
         assert_ne!(unknown, unwired);
-        let [a, b, c, d] = [a, b, c, d].map(|id| id.get(..32).unwrap_or_default().to_owned());
+        let abbr = |id: &str, n: usize| format!("{}\u{2026}", id.get(..n).unwrap_or_default());
+        let [a, b, c, d] = [abbr(&a, 29), abbr(&b, 29), abbr(&c, 45), abbr(&d, 133)];
         let unknown_line = format!("- task `{a}` depends on unknown id `{d}`");
         let reason = "but does not depend on it (directly or transitively)";
-        let unwired_line = format!("- task `{a}` needs artifact `{b}` produced by `{c}` {reason}");
+        let unwired_line = format!("- `{a}` needs artifact `{b}` produced by `{c}` {reason}");
+        assert_eq!([unknown_line.len(), unwired_line.len()], [202, 202]);
         assert_eq!(
             unknown.lines().collect::<Vec<_>>(),
             [OPENS, unknown_line.as_str(), CLOSES]
@@ -348,20 +374,72 @@ mod tests {
             unwired.lines().collect::<Vec<_>>(),
             [OPENS, unwired_line.as_str(), CLOSES]
         );
+        let id = "e".repeat(200);
+        let mut duplicate = problem(format!("duplicate task id `{id}` (2 tasks share it)"));
+        duplicate.rule = Rule::Graph;
+        let shown = abbr(&id, 158);
+        let kept = format!("- duplicate task id `{shown}` (2 tasks share it)");
+        assert_eq!(reask(&[duplicate]).lines().nth(1), Some(kept.as_str()));
     }
 
     #[test]
-    fn a_text_over_200_bytes_has_each_quoted_run_cut_to_32_and_then_the_whole_to_200() {
+    fn a_reask_keeps_unstructured_text_to_one_line_and_200_bytes() {
         let fits = format!("`{}`{}", "q".repeat(40), "r".repeat(158));
         let over = format!("`{}` ", "q".repeat(40)).repeat(10);
-        let runs_cut = format!("`{}` ", "q".repeat(32)).repeat(10);
-        let shown = reask(&[problem(fits.clone()), problem(over)]);
-        let kept = format!("- {fits}");
-        let cut_twice = format!("- {}", runs_cut.get(..200).unwrap_or_default());
-        assert_eq!(
-            shown.lines().collect::<Vec<_>>(),
-            [OPENS, kept.as_str(), cut_twice.as_str(), CLOSES]
-        );
+        let ids: Vec<String> = (0..50).map(|n| format!("t{n}")).collect();
+        let cycle = format!("dependency cycle: {}", ids.join(" -> "));
+        let texts = [
+            (Rule::Reads, fits.clone()),
+            (Rule::Reads, format!("{fits}s")),
+            (Rule::Graph, over),
+            (Rule::Reads, format!("{}\u{20ac}", "w".repeat(198))),
+            (Rule::Reads, "one\n- two".to_owned()),
+            (Rule::Graph, cycle),
+        ];
+        let found = texts.map(|(rule, text)| Problem { rule, text });
+        let shown = reask(&found);
+        let lines: Vec<&str> = shown.lines().collect();
+        assert_eq!(lines.len(), found.len() + 2, "{shown}");
+        assert_eq!([lines[0], lines[7]], [OPENS, CLOSES]);
+        let ends: [usize; 6] = [200, 200, 200, 198, 9, 200];
+        for ((given, line), end) in found.iter().zip(&lines[1..]).zip(ends) {
+            let kept = given.text.get(..end).unwrap_or_default();
+            assert_eq!(*line, format!("- {kept}").replace('\n', " "));
+        }
+    }
+
+    #[test]
+    fn a_wiring_reask_keeps_backticks_in_the_artifact_and_identifies_the_producer() {
+        let reason = "but does not depend on it (directly or transitively)";
+        let said = |c: &str, a: &str, p: &str| {
+            format!("`{c}` needs artifact `{a}` produced by `{p}` {reason}")
+        };
+        let line = |c: &str, a: &str, p: &str| {
+            let text = said(c, a, p);
+            let mut found = problem(format!("task {text}"));
+            found.rule = Rule::Graph;
+            let shown = reask(&[found]);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert!(lines.len() == 3 && lines[1].len() <= 202, "{shown}");
+            assert_eq!([lines[0], lines[2]], [OPENS, CLOSES]);
+            (text, lines[1].to_owned())
+        };
+        let other = "p".repeat(32);
+        let maker = format!("{other}{}", "x".repeat(58));
+        let (text, named) = line("c", "conventions-brief", &maker);
+        assert_eq!(named, format!("- {text}"));
+        assert!(!named.contains(&format!("`{other}`")), "{named}");
+        let exact = maker.get(..89).unwrap_or_default();
+        let (text, fits) = line("c", "conventions-brief", exact);
+        assert_eq!(fits, format!("- task {text}"));
+        let (long, mark) = ("b".repeat(200), "\u{2026}");
+        let (_, near) = line("c", "x`", &format!("{other}{long}"));
+        let producer = format!("{other}{}{mark}", long.get(..74).unwrap_or_default());
+        assert_eq!(near, format!("- {}", said("c", "x`", &producer)));
+        assert!(!near.contains(&format!("`{other}`")), "{near}");
+        let (_, far) = line("c", &format!("x`{long}"), "p");
+        let artifact = format!("x`{}{mark}", long.get(..27).unwrap_or_default());
+        assert_eq!(far, format!("- {}", said("c", &artifact, "p")));
     }
 
     #[test]
