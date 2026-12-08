@@ -1558,6 +1558,15 @@ mod tests {
     }
 
     #[test]
+    fn a_line_is_cut_before_its_ending_is_found() {
+        let crlf = format!("k{}\r\n= 2\n", " ".repeat(1023));
+        assert!(
+            key_line(&crlf, 0) == crlf.get(..1025),
+            "a line ending the cut splits keeps its carriage return"
+        );
+    }
+
+    #[test]
     fn an_equals_sign_1024_bytes_along_is_read_and_one_further_is_not() {
         let at = " ".repeat(1023);
         assert!(
