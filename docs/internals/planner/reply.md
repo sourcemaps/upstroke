@@ -2,6 +2,8 @@
 
 Extended notes for [`src/planner/reply.rs`](../../../src/planner/reply.rs).
 
+[Source on GitHub](https://github.com/sourcemaps/upstroke/blob/master/src/planner/reply.rs).
+
 ## Module
 
 `crate::planner::reply` is the judge of the agent's reply. `judge` takes the
@@ -34,7 +36,11 @@ steps run in this order:
    marker line ends: a reply that ends every line with `\r\n` is accepted, its
    text ending lines with line feeds alone, and a reply whose opening marker is
    followed by `\r\r\n`, or whose closing marker is followed by a `\r` that ends
-   it, is refused as holding no such line.
+   it, is refused as holding no such line. The two counts of marker lines are
+   `usize`: a count cannot pass the number of lines of the reply, so counting
+   cannot overflow or panic, however many marker lines the reply holds.
+   `a_marker_count_past_sixteen_bits_is_refused_with_its_count` holds that
+   65,537 opening lines are refused with that count.
 2. `size`, `Rule::Size`: the plan is measured as its length less one byte for
    each `\r\n` in it, the length it will have once folded. A plan over
    `MAX_PLAN_BYTES` gets that one problem and is not copied. Any other plan is
@@ -166,11 +172,18 @@ malformed tokens, on 64 lines within both limits, gives about 40.6 MB of
 warnings. Step 5's reading goes through the same section and annotation code, so
 the warnings it drops are bounded the same way.
 
-That arithmetic measures text, the bytes of the plan reader's own warnings,
-which step 8 reports, and not the memory they take. A `String` may reserve about
-twice its length (measured once: 1,272 long, 2,484 reserved), and step 8 holds
-the reader's warnings while it builds a problem from each, so about three times
-the text is held for a moment, of the order of 120 MB.
+That arithmetic measures text, the bytes of the plan reader's own warnings, and
+not the problems step 8 builds from them. Step 8 writes each warning through
+`visible`, which spells each tab and each line feed as eight bytes, such as
+`<U+0009>`, and step 3 lets a tab through, so a problem can be nearly eight
+times its warning. A title of `A`, 995 tabs and `B` makes a 1,075-byte warning
+into an 8,062-byte problem. One section with that title whose annotation holds
+499 malformed tokens on each of 64 lines, 65,018 bytes in all, gives 34,331,200
+bytes of warnings and 257,468,032 bytes of problems, measured on one such line
+and scaled by 64. Step 8 holds the warnings while it builds the problems, so in
+that case about 290 MB of text is held at once, and more memory than that, as a
+`String` may reserve about twice its length (measured once: 1,272 long, 2,484
+reserved).
 
 ## The two halves of `counts`
 

@@ -2,6 +2,8 @@
 
 Extended notes for [`src/planner/request.rs`](../../../src/planner/request.rs).
 
+[Source on GitHub](https://github.com/sourcemaps/upstroke/blob/master/src/planner/request.rs).
+
 ## Module
 
 `crate::planner::request` writes the two texts the planner sends the agent it
