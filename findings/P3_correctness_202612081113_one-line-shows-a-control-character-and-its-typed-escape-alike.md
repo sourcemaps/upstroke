@@ -55,7 +55,7 @@ the test was not run at `b87a43ac`.
 
 ## Where `one_line` prints at master
 
-At `b87a43ac`, by `git grep -n 'one_line('`, its calls outside test code are these:
+At `b87a43ac`, by `git grep -n -w one_line`, its calls outside test code are these:
 
 - `TerminalLines::push` (`src/util/terminal.rs:32-33`), the line builder of the `status` report
   (`src/status/render.rs:22`) and of the other `TerminalLines` at `src/amend.rs:163` and `:268`,
@@ -68,6 +68,9 @@ At `b87a43ac`, by `git grep -n 'one_line('`, its calls outside test code are the
 - `waiting_shown` (`src/interaction.rs:264` and `:266`) and the detached wait's question id (`:420`
   and `:434`).
 
+`render_ledger` (`src/engine/report.rs:1109`) also passes it by path:
+`.map(util::terminal::one_line)` (`:1141`) converts each cell of a ledger row before the row goes to
+`TerminalLines::push` (`:1110`, `:1166`).
 `src/tracker/transport.rs:226` defines its own private `one_line(text: &str, max: usize)`, a
 different function. The note read the sites at `486a43f5`
 (`~/selfhost-kit/evidence-unfiled/pr488-one-line-typed-escape-collision.md`); its list also names
