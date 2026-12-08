@@ -88,7 +88,7 @@ pub fn judge(reply: &str) -> Result<Accepted, Vec<Problem>> {
 }
 
 fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
-    let (mut opens, mut closes) = (0, 0);
+    let (mut opens, mut closes) = (0_usize, 0_usize);
     let (mut plan_start, mut plan_end) = (0, 0);
     let mut start = 0;
     for line in reply.split_inclusive('\n') {
@@ -721,6 +721,14 @@ mod tests {
         refused(&two_closes, Rule::Markers, TWO_CLOSES);
         let close_first = format!("Prose.\n{CLOSE}\n{plan}{OPEN}\nProse.\n");
         refused(&close_first, Rule::Markers, CLOSE_FIRST);
+    }
+
+    #[test]
+    fn a_marker_count_past_sixteen_bits_is_refused_with_its_count() {
+        let opens = format!("{OPEN}\n").repeat(65_537);
+        let reply = format!("{opens}{}{CLOSE}\n", good_plan());
+        let text = format!("the reply holds 65537 lines that are exactly {OPEN}; one is accepted");
+        refused(&reply, Rule::Markers, &text);
     }
 
     #[test]
