@@ -801,6 +801,8 @@ fn profile(text: Option<String>) -> Result<Option<Profile>, Refusal> {
 mod tests {
     use super::*;
 
+    const PUBLISHED_LINE_BYTES: usize = 1_048_576;
+
     // One line from its members in the order given: each name quoted, each value raw JSON.
     fn member_line(members: &[(&str, String)]) -> String {
         let joined: Vec<String> = members
@@ -1307,14 +1309,14 @@ mod tests {
 
     #[test]
     fn a_line_over_the_limit_is_line_too_long_whatever_it_holds() {
-        let request = line_of_length(&request_members(), MAX_LINE_BYTES + 1);
+        let request = line_of_length(&request_members(), PUBLISHED_LINE_BYTES + 1);
         let lines = [
-            ("0xff bytes", vec![0xff; MAX_LINE_BYTES + 1]),
-            ("spaces", vec![b' '; MAX_LINE_BYTES + 1]),
+            ("0xff bytes", vec![0xff; PUBLISHED_LINE_BYTES + 1]),
+            ("spaces", vec![b' '; PUBLISHED_LINE_BYTES + 1]),
             ("a padded request", request.into_bytes()),
         ];
         for (what, line) in lines {
-            assert_eq!(line.len(), MAX_LINE_BYTES + 1, "{what}");
+            assert_eq!(line.len(), PUBLISHED_LINE_BYTES + 1, "{what}");
             let refused = refusals_of(&line);
             assert_eq!(refused, [Some(Refusal::LineTooLong); 4], "{what}");
         }
@@ -1323,10 +1325,10 @@ mod tests {
     #[test]
     fn a_line_of_exactly_the_limit_is_read() {
         let request = request_members();
-        let line = line_of_length(&request, MAX_LINE_BYTES);
+        let line = line_of_length(&request, PUBLISHED_LINE_BYTES);
         let read = parse_request(line.as_bytes());
         assert_eq!(read, Ok(listed_request()));
-        let line = line_of_length(&request, MAX_LINE_BYTES + 1);
+        let line = line_of_length(&request, PUBLISHED_LINE_BYTES + 1);
         let read = parse_request(line.as_bytes());
         assert_eq!(read, Err(Refusal::LineTooLong));
     }
