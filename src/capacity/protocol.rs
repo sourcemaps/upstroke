@@ -6,8 +6,13 @@
     clippy::disallowed_macros
 )]
 
-use sha2::{Digest, Sha256};
+use std::str::from_utf8;
 
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::topology::events::strict::required;
 use crate::util::rfc3339_utc;
 
 pub const VERSION: u32 = 1;
@@ -423,4 +428,147 @@ fn push_string(line: &mut String, text: &str) {
         }
     }
     line.push('"');
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Refusal {
+    #[error("the line is longer than the protocol allows")]
+    LineTooLong,
+    #[error("the line is not one JSON object whose protocol version can be read")]
+    Unreadable,
+    #[error("the line is in protocol version {found}, and only version 1 is read")]
+    UnsupportedVersion { found: u32 },
+    #[error("the line's type is not one this reader reads")]
+    UnknownType,
+    #[error("the line's members do not make a message of its type")]
+    Malformed,
+}
+
+impl Refusal {
+    pub fn reason(self) -> Token {
+        let code = match self {
+            Self::LineTooLong => "line-too-long",
+            Self::Unreadable => "unreadable",
+            Self::UnsupportedVersion { .. } => "unsupported-version",
+            Self::UnknownType => "unknown-type",
+            Self::Malformed => "malformed",
+        };
+        Token(String::from(code))
+    }
+}
+
+pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
+    let text = frame(line)?;
+    if message_type(text)? != "request" {
+        return Err(Refusal::UnknownType);
+    }
+    let raw: RawRequest = read_as(text, Refusal::Malformed)?;
+    raw.checked()
+}
+
+// Steps 1 to 6 of the reading order, which every reader takes first: plain checks on the
+// line's bytes, then its protocol version read alone. It gives back the line as text.
+fn frame(line: &[u8]) -> Result<&str, Refusal> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(Refusal::LineTooLong);
+    }
+    let text = from_utf8(line).map_err(|_| Refusal::Unreadable)?;
+    let opening = line.iter().find(|&&byte| byte != b' ' && byte != b'\t');
+    if line.contains(&b'\r') || line.contains(&b'\n') || opening != Some(&b'{') {
+        return Err(Refusal::Unreadable);
+    }
+    let probe: VersionProbe = read_as(text, Refusal::Unreadable)?;
+    match probe.protocol {
+        VERSION => Ok(text),
+        found => Err(Refusal::UnsupportedVersion { found }),
+    }
+}
+
+// Step 7: the type member read alone, as text.
+fn message_type(text: &str) -> Result<String, Refusal> {
+    let probe: TypeProbe = read_as(text, Refusal::Malformed)?;
+    Ok(probe.kind)
+}
+
+// Steps 5, 7 and 9: the whole line read into one of the derived structs below. Serde's error
+// is dropped here and the step's refusal given in its place.
+fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {
+    serde_json::from_str(text).map_err(|_| refusal)
+}
+
+// The two probes read one member each and pass over every other, which must still be JSON.
+#[derive(Deserialize)]
+struct VersionProbe {
+    protocol: u32,
+}
+
+#[derive(Deserialize)]
+struct TypeProbe {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+// A request line's members, each present once; null only where the field is an `Option`.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequest {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    class: String,
+    agent: String,
+    #[serde(deserialize_with = "required")]
+    model: Option<String>,
+    #[serde(deserialize_with = "required")]
+    model_sha256: Option<String>,
+    #[serde(deserialize_with = "required")]
+    expected_usd_micros: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    session: Option<String>,
+    #[serde(deserialize_with = "required")]
+    session_sha256: Option<String>,
+}
+
+impl RawRequest {
+    // Step 10: each value checked against its kind.
+    fn checked(self) -> Result<Request, Refusal> {
+        if self.protocol != VERSION || self.kind != "request" {
+            return Err(Refusal::Malformed);
+        }
+        let Some(model) = name(self.model, self.model_sha256)? else {
+            return Err(Refusal::Malformed);
+        };
+        Ok(Request {
+            work: token(&self.work)?,
+            class: token(&self.class)?,
+            agent: token(&self.agent)?,
+            model,
+            expected: dollars(self.expected_usd_micros)?,
+            session: name(self.session, self.session_sha256)?,
+        })
+    }
+}
+
+fn token(text: &str) -> Result<Token, Refusal> {
+    Token::new(text).ok_or(Refusal::Malformed)
+}
+
+fn dollars(micros: Option<u64>) -> Result<Option<UsdMicros>, Refusal> {
+    match micros {
+        Some(micros) => UsdMicros::new(micros).map(Some).ok_or(Refusal::Malformed),
+        None => Ok(None),
+    }
+}
+
+// A name from its two members: the text alone, if it fits the bound; the digest alone; or
+// neither, which is no name. Both members, or a text past the bound, is malformed.
+fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Refusal> {
+    let found = match (text, digest) {
+        (None, None) => return Ok(None),
+        (Some(text), None) if text.len() <= MAX_NAME_TEXT_BYTES => Some(Name::of(&text)),
+        (None, Some(digest)) => Name::from_sha256(&digest),
+        _ => None,
+    };
+    found.map(Some).ok_or(Refusal::Malformed)
 }
