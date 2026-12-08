@@ -4149,6 +4149,156 @@ credential_volumes = { claude-code = "creds-cc" }
     }
 
     #[test]
+    fn a_machine_key_holding_the_machine_files_path_is_warned_about_once() {
+        let layers = Layers::new("s11-machine-path-key", Some(""), Some(""));
+        let machine_file = layers.machine_file().display().to_string();
+        let key = toml::Value::String(machine_file.clone()).to_string();
+        fs::write(layers.machine_file(), format!("[routing]\n{key} = 1\n"))
+            .expect("machine settings");
+        let mut warnings = Vec::new();
+        layers.load(&mut warnings).expect("both layers load");
+        let kinds: Vec<&String> = warnings
+            .iter()
+            .filter(|w| w.starts_with("unknown routing kind "))
+            .collect();
+        assert_eq!(
+            kinds.len(),
+            1,
+            "the machine file's kind is warned about once: {warnings:?}"
+        );
+        assert!(
+            kinds
+                .iter()
+                .all(|w| w.ends_with(&format!(" in {machine_file} (ignored)"))),
+            "and against the machine file: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_machine_value_holding_the_machine_files_path_is_warned_about_once() {
+        let layers = Layers::new("s11-machine-path-value", Some(""), Some(""));
+        let machine_file = layers.machine_file().display().to_string();
+        let shell = toml::Value::String(machine_file.clone()).to_string();
+        fs::write(
+            layers.machine_file(),
+            format!("[engine]\nshell = {shell}\n"),
+        )
+        .expect("machine settings");
+        let mut warnings = Vec::new();
+        layers.load(&mut warnings).expect("both layers load");
+        let about = format!("unknown [engine] shell `{machine_file}` in {machine_file} ");
+        assert_eq!(
+            warnings
+                .iter()
+                .filter(|w| w.starts_with("unknown [engine] shell "))
+                .count(),
+            1,
+            "the machine file's shell is warned about once: {warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.starts_with(&about)),
+            "and against the machine file: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn a_repository_value_holding_its_own_path_keeps_its_warning() {
+        let layers = Layers::new("s11-own-path-value", Some(""), Some(""));
+        let machine_file = layers.machine_file().display().to_string();
+        let repo_file = layers.repo_file().display().to_string();
+        let machine_shell = toml::Value::String(format!("x{machine_file}")).to_string();
+        let repo_shell = toml::Value::String(format!("x{repo_file}")).to_string();
+        fs::write(
+            layers.machine_file(),
+            format!("[engine]\nshell = {machine_shell}\n"),
+        )
+        .expect("machine settings");
+        fs::write(
+            layers.repo_file(),
+            format!("[engine]\nshell = {repo_shell}\n"),
+        )
+        .expect("repo settings");
+        let mut warnings = Vec::new();
+        layers.load(&mut warnings).expect("both layers load");
+        for file in [&machine_file, &repo_file] {
+            let about = format!("unknown [engine] shell `x{file}` in {file} ");
+            assert_eq!(
+                warnings.iter().filter(|w| w.starts_with(&about)).count(),
+                1,
+                "each file's own shell is warned about once: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_warning_site_of_a_machine_level_file_is_given_once() {
+        let pin =
+            "[[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n";
+        let sites = [
+            (
+                "unknown routing kind ",
+                "[routing]\nimplment = 1\n".to_owned(),
+                EngineLimits::Topology,
+            ),
+            (
+                "unknown routing strategy mode ",
+                "[routing.strategy]\nmode = 'nope'\n".to_owned(),
+                EngineLimits::Topology,
+            ),
+            (
+                "duplicate pin for tier ",
+                pin.repeat(2),
+                EngineLimits::Topology,
+            ),
+            (
+                "today's `gates` in ",
+                "gates = 1\n".to_owned(),
+                EngineLimits::TopologyResume,
+            ),
+            (
+                "[[gates]] entry 1 (`check`) has unknown key ",
+                "[[gates]]\nname = 'check'\ncmd = 'noop'\nextra = 1\n".to_owned(),
+                EngineLimits::SequentialResumeWithRecordedGates,
+            ),
+            (
+                "unknown [engine] shell ",
+                "[engine]\nshell = 'nope'\n".to_owned(),
+                EngineLimits::Topology,
+            ),
+            (
+                "[engine] `max_parallel = 3` in ",
+                "[engine]\nmax_parallel = 3\n".to_owned(),
+                EngineLimits::SequentialResume,
+            ),
+            (
+                "[engine] `max_merge_repairs = 5` in ",
+                "[engine]\nmax_merge_repairs = 5\n".to_owned(),
+                EngineLimits::Fresh,
+            ),
+        ];
+        for (site, (opening, machine, limits)) in sites.into_iter().enumerate() {
+            let layers = Layers::new(&format!("s11-site-{site}"), Some(&machine), Some(""));
+            let machine_file = layers.machine_file().display().to_string();
+            let mut warnings = Vec::new();
+            load_with(
+                None,
+                &layers.repo,
+                Some(&layers.machine_dir.join("pools.toml")),
+                &|_| true,
+                limits,
+                &mut warnings,
+            )
+            .expect("both layers load");
+            let given: Vec<&String> = warnings.iter().filter(|w| w.starts_with(opening)).collect();
+            assert_eq!(given.len(), 1, "`{opening}` is given once: {warnings:?}");
+            assert!(
+                given.iter().all(|w| w.contains(&machine_file)),
+                "`{opening}` is given against the machine file: {warnings:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_pools_file_in_the_repository_root_makes_one_layer_not_two() {
         let tree = tree("config-layers-same-file");
         let repo = tree.path().to_path_buf();
