@@ -154,6 +154,11 @@ text, byte for byte, for the text form, and for the digest form the candidate's
 digest equal to the one held. A reader that knows its pools, models or sessions
 by their text can thus find the one a line names, in either form.
 
+## `fn sha256_hex(text: &str) -> String {`
+
+`sha256_hex` spells a text's SHA-256 as a line carries it: each byte of the
+digest as two lowercase hex digits, the high half first.
+
 ## `impl UsdMicros` › `pub fn from_usd(usd: f64) -> Option<Self> {`
 
 Records keep dollars as a float, and the wire carries whole millionths.
@@ -308,3 +313,59 @@ The order is built so:
 
 Whatever the step, the refusal is the step's code alone: `read_as` drops serde's
 error, and no text of the line reaches a refusal.
+
+Once its six steps pass, `frame` gives back the line as text, the `&str` that
+steps 7 and 9 read.
+
+## `fn message_type(text: &str) -> Result<String, Refusal> {`
+
+`message_type` (step 7) reads the `type` member alone and gives it back as text.
+
+## `fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {`
+
+`read_as` reads the whole line into one of the derived structs, and steps 5, 7
+and 9 each go through it: step 5 into `VersionProbe`, step 7 into `TypeProbe`,
+and step 9 into the type's raw struct.
+
+## `struct VersionProbe {`
+
+The two probes each read one member, `VersionProbe` the `protocol` and
+`TypeProbe` the `type`, and pass over every other, which must still be JSON.
+
+## `impl RawClose` › `fn checked(self) -> Result<Close, Refusal> {`
+
+`checked` takes a close's outcome only as its exact word, one of the five that
+`Outcome::word` writes: `held`, `not-held`, `limited`, `not-started` or
+`unknown`. Any other spelling, such as `Held` or `not_held`, is `malformed`.
+
+## `mod tests {`
+
+- `member_line` writes one line from a list of members, in the order given: each
+  name quoted, each value as raw JSON.
+- `with_member` gives the list with one member's raw value replaced in place;
+  the member must be in the list.
+- `gapped_line` writes the members' line with `gap` after the comma that ends
+  its first member.
+- `line_of_length` writes the members' line with spaces after its first comma,
+  as many as make it `length` bytes.
+- `without_member` gives the list without the named member, which must be in it
+  exactly once.
+- `refusals_of` gives what each of the four readers makes of a line: its
+  refusal, or `None` where the reader reads it.
+- `listed_request` is the request that `request_members` lists.
+- `members_of_each_type` gives a valid line's members for each of the six types.
+- `type_refusals` gives what the four readers make of a line of the list's type:
+  `own` from each reader of that type, and `UnknownType` from the others.
+- `with_markers` gives the list with one more member, whose name and value are
+  the two marker texts.
+- `listed_token` and `listed_time` build a token or a time the tests list, which
+  must be a valid one.
+- `listed_grant`, `listed_wait` and `listed_deny` are the grant, wait and deny
+  that `grant_members`, `wait_members` and `deny_members` list.
+- `answer_as_of` gives the answer with the given `as_of` in place of its own.
+- `one_line` gives back the rendered line, checked to be one line: no CR or LF,
+  and no longer than `MAX_LINE_BYTES`.
+- In `bytes_that_are_not_utf8_are_unreadable`, the `?` stands for the one byte
+  that is not UTF-8: the test writes 0xff in its place.
+- In `a_refusal_holds_no_text_from_the_line`, the six lines are refused at steps
+  5, 7, 8, 9, 9 and 10, in the order they are listed.
