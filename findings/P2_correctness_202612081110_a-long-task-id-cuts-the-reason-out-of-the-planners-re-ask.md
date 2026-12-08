@@ -15,11 +15,15 @@ guard: cut the quoted id, not the line, so the reason always survives; a test wi
 
 ## Failure sequence
 
-#473 is open and not merged: `src/planner.rs`, `src/planner/reply.rs`, `src/planner/request.rs` and
-`docs/internals/planner/request.md` are absent at master `b87a43ac` and at #473's base `4c58f99f`
+#473 merged on 2026-12-08 as `f646d720`, with this row deferred under rulings r242
+(`~/selfhost-rulings-20261113/r242-owner-items-delegated-1208/decision.md:68`) and r246 (its
+exceptions 1 and 2, `~/selfhost-rulings-20261113/r246-pr473-merge-decision/decision.md:8`).
+`src/planner.rs`, `src/planner/reply.rs`, `src/planner/request.rs` and
+`docs/internals/planner/request.md` were absent at master `b87a43ac` and at #473's base `4c58f99f`
 (`git cat-file -e`, `~/selfhost-findings8-20261208/evidence/c-pr473-witnesses/commit-trace.txt`).
-Every line cited below without another commit is #473's at `76c8b6f4`; the finding applies to master
-once #473 merges.
+Every line cited below without another commit is #473's at `76c8b6f4`; master `f646d720` holds each
+at the same line, but those of `docs/internals/planner/request.md` two lines lower (its `:100-108`
+at `76c8b6f4` are `:102-110` at `f646d720`).
 
 1. A planner reply holds a task whose id is 200 bytes long, an id the frontier lens calls legal, and
    that task either depends on an unknown id or needs an artifact from a task it does not depend on.
@@ -82,6 +86,7 @@ p1-reply-readers attempt 1"; `src/planner/reply.rs:437` there).
 
 The row's fix: "cut the quoted id, not the line, so the reason always survives; a test with two
 long-id problems whose re-asks differ"
-(`~/selfhost-kit/evidence-unfiled/pr473-r242-pair2-deferred-rows-20261208.md:21`). Once #473 merges,
-that is a change to `reask` or `cut` in `src/planner/request.rs`, with the notes' account of `cut`
-(`docs/internals/planner/request.md:108` on) changed to match.
+(`~/selfhost-kit/evidence-unfiled/pr473-r242-pair2-deferred-rows-20261208.md:21`). That is a change
+to `reask` or `cut` in `src/planner/request.rs`, with the notes' account of `cut`
+(`docs/internals/planner/request.md:108` on at `76c8b6f4`, `:110` on at `f646d720`) changed to
+match.
