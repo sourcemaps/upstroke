@@ -20,7 +20,7 @@ guard: the next change to `upstroke validate`'s plan checks or to the registry's
    artifact wiring (`src/validate/graph.rs:16-44`). Nothing in `src/validate.rs` or
    `src/validate/` reads the registry's reserved namespace. The plan validates.
 3. `upstroke run` derives the task registry from the plan when it builds the run record
-   (`src/engine/topology/entry.rs:814-820`). `keys_by_display_id` refuses any id
+   (`src/engine/topology/entry.rs:826-832`). `keys_by_display_id` refuses any id
    `is_reserved_display_id` accepts (`src/topology/registry.rs:465-469`), which is the
    `merge-fix-` prefix in any ASCII case, then at least four digits and a `-`
    (`:264-273`). That is the namespace `repair_display_id` writes merge-repair tasks into
@@ -32,9 +32,10 @@ and `:333`), and only the reserved namespace is checked in one.
 
 **How each step is known.**
 
-- **Read:** each step, from the code at `5bd9f5dd`, not run.
+- **Read:** each step, from the code at `5bd9f5dd`, not run, and read again at `0a4de9c0`, whose
+  line numbers are the ones cited here.
 - **Not established:** whether the plan adapter's slug rule can produce a reserved id from a
-  heading alone (`src/plan/markdown/assemble.rs:62-90`), and whether anything is written to disk
+  heading alone (`src/plan/markdown/assemble.rs:64-92`), and whether anything is written to disk
   before the refusal in step 3.
 - **Found by** the divisi leaf inventory of 2026-12-01 (lab note
   `proposals/2026-12-01-divisi-leaf-inventory.md`, §3 row V5).

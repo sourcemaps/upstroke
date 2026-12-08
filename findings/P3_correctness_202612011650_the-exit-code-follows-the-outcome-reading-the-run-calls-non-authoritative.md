@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: TBD
 reviewed_sha: 5bd9f5dd5a691af03b9b6d0c88d87aa43e36bc07
-location: src/main.rs:487
+location: src/main.rs:552
 provenance: pre_existing
 first_bad:
 guard: the next change to how a schema-4 run's outcome reaches the command's exit status, or to `RunReport::from_topology`
@@ -16,32 +16,33 @@ guard: the next change to how a schema-4 run's outcome reaches the command's exi
 ## Failure sequence
 
 1. `upstroke run` and `upstroke resume` hand the engine's `RunReport` to `finish`
-   (`src/main.rs:389`, `:403`), which prints it and maps `report.outcome()` to the exit status:
-   Complete 0, Parked 2, BudgetExceeded 3, Halted an error (`src/main.rs:487-497`).
+   (`src/main.rs:445`, `:468`), which prints it and maps `report.outcome()` to the exit status:
+   Complete 0, Parked 2, BudgetExceeded 3, Halted an error (`src/main.rs:552-562`).
 2. For a schema-4 run, the report is built by `RunReport::from_topology`
-   (`src/engine/topology/entry.rs:884`), and `RunReport::outcome` derives the outcome again from
+   (`src/engine/topology/entry.rs:902`), and `RunReport::outcome` derives the outcome again from
    the report's rows by the sequential engine's rule: halted, then budget stop, then "any row
-   `Parked`", else Complete (`src/engine/report.rs:170-180`).
+   `Parked`", else Complete (`src/engine/report.rs:172-182`).
 3. The run's own outcome is a separate value, the `RunOutcome` that `drive` returned
-   (`src/engine/topology/entry.rs:882`), which the fold derives with its own precedence
+   (`src/engine/topology/entry.rs:900`), which the fold derives with its own precedence
    (`src/topology/fold/outcome.rs:6-26`: Parked when any question is open, Complete when the
    fold's complete shape holds).
 4. When the two differ, the engine pushes a warning that names the run's value and says
-   "the run's `report.json` is the authority" (`src/engine/topology/entry.rs:886-892`), and returns
+   "the run's `report.json` is the authority" (`src/engine/topology/entry.rs:904-910`), and returns
    the report unchanged. `finish` then exits on the report's reading, the one the warning has just
    called non-authoritative.
 
 Once a run has finished, `from_topology` takes the halt and the budget stop from the recorded
-outcome (`src/engine/report.rs:398-420`), so the two readings can differ only between Parked and
+outcome (`src/engine/report.rs:412-434`), so the two readings can differ only between Parked and
 Complete: a row is `Parked` when its task has an open question and is neither `Merged` nor
-`Failed`, or is `AwaitingInput` (`src/engine/report.rs:299-329`), while the fold reads Parked from
+`Failed`, or is `AwaitingInput` (`src/engine/report.rs:313-343`), while the fold reads Parked from
 any open question at all.
 
 **How each step is known.**
 
-- **Read:** each step, from the code at `5bd9f5dd`, not run.
+- **Read:** each step, from the code at `5bd9f5dd`, not run, and read again at `0a4de9c0`, whose
+  line numbers are the ones cited here.
 - **Not established:** that any log makes the two readings disagree. No such log was constructed.
-  The warning branch at `entry.rs:886` is the code's own statement that a disagreement is
+  The warning branch at `entry.rs:904` is the code's own statement that a disagreement is
   anticipated.
 - **Found by** the divisi leaf inventory of 2026-12-01 (lab note
   `proposals/2026-12-01-divisi-leaf-inventory.md`, §3 row V3), which listed the run outcome as one
