@@ -1353,6 +1353,123 @@ mod tests {
     }
 
     #[test]
+    fn plan_without_dry_run_refuses_before_it_reads() {
+        let out = "/upstroke-plan_without_dry_run_refuses_before_it_reads-4b9e17/plan.md";
+        let brief = "/upstroke-plan_without_dry_run_refuses_before_it_reads-4b9e17/brief.md";
+        let command = Cli::try_parse_from(["upstroke", "plan", "--out", out, "--brief", brief])
+            .expect("parse")
+            .command;
+        let contained = containment::establish(&command, || Ok(())).expect("containment");
+        let error = execute(command, contained).expect_err("plan without --dry-run refuses");
+        let error = format!("{error:#}");
+        assert!(
+            error.contains("--dry-run"),
+            "the refusal must name the one mode that is built: {error}"
+        );
+        assert!(
+            error.contains("drafts nothing yet"),
+            "the refusal must say that drafting is not built: {error}"
+        );
+        assert!(
+            !error.contains(out),
+            "the refusal names --out, so the command reached it: {error}"
+        );
+        assert!(
+            !error.contains(brief),
+            "the refusal names the brief, so the command reached it: {error}"
+        );
+    }
+
+    #[test]
+    fn plan_takes_a_prompt_or_a_brief_and_never_both_or_neither() {
+        use clap::error::ErrorKind;
+
+        fn plan(args: &[&str]) -> Result<Cli, clap::Error> {
+            Cli::try_parse_from(["upstroke", "plan"].iter().chain(args))
+        }
+
+        let prompted = plan(&["--out", "plan.md", "--dry-run", "a brief"])
+            .expect("a prompt parses")
+            .command;
+        let Command::Plan { prompt, brief, .. } = prompted else {
+            panic!("`plan` with a prompt did not parse as plan");
+        };
+        assert_eq!(prompt.as_deref(), Some("a brief"));
+        assert_eq!(brief, None);
+
+        let briefed = plan(&["--out", "plan.md", "--dry-run", "--brief", "brief.md"])
+            .expect("a brief file parses")
+            .command;
+        let Command::Plan { prompt, brief, .. } = briefed else {
+            panic!("`plan --brief` did not parse as plan");
+        };
+        assert_eq!(prompt, None);
+        assert_eq!(brief, Some(PathBuf::from("brief.md")));
+
+        let together = [
+            "--out",
+            "plan.md",
+            "--dry-run",
+            "--brief",
+            "brief.md",
+            "a brief",
+        ];
+        let Err(both) = plan(&together) else {
+            panic!("`plan` parsed a prompt and --brief together");
+        };
+        assert_eq!(both.kind(), ErrorKind::ArgumentConflict);
+
+        let Err(neither) = plan(&["--out", "plan.md", "--dry-run"]) else {
+            panic!("`plan` parsed with neither a prompt nor --brief");
+        };
+        assert_eq!(neither.kind(), ErrorKind::MissingRequiredArgument);
+
+        let Err(no_out) = plan(&["--dry-run", "a brief"]) else {
+            panic!("`plan` parsed without --out");
+        };
+        assert_eq!(no_out.kind(), ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn plan_dry_run_resolves_no_program() {
+        let dir = std::env::temp_dir().join(format!(
+            "plan_dry_run_resolves_no_program-{}",
+            upstroke::ulid::ulid()
+        ));
+        std::fs::create_dir(&dir).expect("make a fresh directory");
+        let config = dir.join("repo.toml");
+        let pin = "[[pins]]\ntier = \"frontier\"\nagent = \"codex\"\nmodel = \"gpt-6.2-astra\"\n";
+        std::fs::write(&config, pin).expect("write the configuration");
+        let out = dir.join("plan.md");
+        let before = upstroke::runner::host::program_resolutions();
+        let argv: [std::ffi::OsString; 8] = [
+            "upstroke".into(),
+            "plan".into(),
+            "--out".into(),
+            out.clone().into_os_string(),
+            "--config".into(),
+            config.into_os_string(),
+            "--dry-run".into(),
+            "a brief".into(),
+        ];
+        let command = Cli::try_parse_from(argv).expect("parse").command;
+        let code =
+            run_wired(command, &mut upstroke::agent::proc::NoHooks).expect("the dry run succeeds");
+        assert_eq!(
+            format!("{code:?}"),
+            format!("{:?}", ExitCode::SUCCESS),
+            "the dry run did not exit with success"
+        );
+        assert_eq!(
+            upstroke::runner::host::program_resolutions(),
+            before,
+            "the dry run resolved a program"
+        );
+        assert!(!out.exists(), "the dry run wrote {}", out.display());
+        std::fs::remove_dir_all(&dir).expect("remove the directory");
+    }
+
+    #[test]
     fn resume_takes_a_basis_only_with_an_amend_file() {
         let sentence = "The reviewer asked for the second task to name its fixture.";
         let both = Cli::try_parse_from([
