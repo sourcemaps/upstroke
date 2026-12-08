@@ -396,10 +396,14 @@ The line from `start`, cut to its first 1,025 bytes: an `=` at most
 `LONGEST_KEY_SPELLING` bytes along lies within them, so [`key_at`] loses
 nothing and no search reads past them. Where the cut would fall inside a
 character it moves back to that character's start, at most three bytes, and
-since an `=` is one byte no `=` within the bound is dropped. A line ends at
-`\n` or `\r\n`, so a file with Windows line endings reads the same. There is no
-line where `start` lies past the text's end or inside a character, or nothing
-follows it.
+since an `=` is one byte no `=` within the bound is dropped. To see that the
+cut falls at a character's start, `get` looks at the byte just past it, so at
+most 1,026 bytes are looked at. The line is cut before its end is found. A line
+ends at `\n` or `\r\n`, so a file with Windows line endings reads the same, but
+where the cut falls between a `\r` and its `\n` the line keeps the `\r`: it is
+the last of the 1,025 bytes, after every `=` within the bound, so no answer
+changes. There is no line where `start` lies past the text's end or inside a
+character, or nothing follows it.
 
 ## `fn redact_quoted(message: &str) -> String {`
 
