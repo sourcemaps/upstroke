@@ -15,11 +15,14 @@ guard: sentence 4 names the reader's checkbox as the parser reads it (exactly on
 
 ## Failure sequence
 
-#473 is open and not merged: `src/planner.rs`, `src/planner/reply.rs`, `src/planner/request.rs` and
-`docs/internals/planner/request.md` are absent at master `b87a43ac` and at #473's base `4c58f99f`
+#473 merged on 2026-12-08 as `f646d720`, with this row deferred under rulings r242
+(`~/selfhost-rulings-20261113/r242-owner-items-delegated-1208/decision.md:68`) and r246 (its
+exceptions 1 and 2, `~/selfhost-rulings-20261113/r246-pr473-merge-decision/decision.md:8`).
+`src/planner.rs`, `src/planner/reply.rs`, `src/planner/request.rs` and
+`docs/internals/planner/request.md` were absent at master `b87a43ac` and at #473's base `4c58f99f`
 (`git cat-file -e`, `~/selfhost-findings8-20261208/evidence/c-pr473-witnesses/commit-trace.txt`).
-Every line cited below without another commit is #473's at `76c8b6f4`; the finding applies to master
-once #473 merges. `src/plan/markdown.rs` is on master, but the function cited in it below,
+Every line cited below without another commit is #473's at `76c8b6f4`; master `f646d720` holds each
+at the same line. `src/plan/markdown.rs` is on master, but the function cited in it below,
 `checklist_lines`, is #473's.
 
 1. Sentence 4 of the prompt (`Rule::Sections`, `src/planner.rs:61`) tells the agent to write "no
@@ -58,8 +61,8 @@ corrections head `26f4534c`
 At `b87a43ac`, `src/plan/markdown.rs:149` is `.windows(2)` inside `parser_source` (`:145`), and no
 file under `src` names `checklist_lines` (`git grep`). Master turns task lists on in `md_options`
 (`:139-143`, `ENABLE_TASKLISTS` at `:141`), and its draft reader matches `Event::TaskListMarker`
-(`src/plan/markdown/drafts.rs:248`). Master has no planner judge, so neither spelling is judged
-there.
+(`src/plan/markdown/drafts.rs:248`). Master had no planner judge then, so neither spelling was
+judged there.
 
 ## Provenance and what stands
 
@@ -103,7 +106,7 @@ inside the brackets), or the judge's step follows sentence 4; one test each way"
 is wider than the parser: pulldown-cmark 0.13.4, the version `Cargo.lock` pins at `76c8b6f4`, reads
 an unchecked box only with exactly one space, tab, vertical tab or form feed inside the brackets
 (`scan_task_list_marker` and `is_ascii_whitespace_no_nl`, lines 386-403 and 429-430 of that crate's
-`scanners.rs`), so two spaces or one U+00A0 give no task-list marker. Once #473 merges,
-the change is to `src/planner.rs:61` or to the judge's step at `src/planner/reply.rs:213`; the
+`scanners.rs`), so two spaces or one U+00A0 give no task-list marker. The change is to
+`src/planner.rs:61` or to the judge's step at `src/planner/reply.rs:213`; the
 refusal's own words, `CHECKLIST_REFUSED` (`src/planner/reply.rs:35`), describe the box as "[ ] or
 [x] at the start of a list item" and change with it.
