@@ -28,7 +28,7 @@ review = "max"
 [[pins]]
 tier = "frontier"
 agent = "codex"
-model = "gpt-5.6-sol"
+model = "gpt-6.2-astra"
 
 # The gates CI runs, spelled the same way, so a task that passes here passes
 # there. Local green is not CI green when the two lists disagree — and these are

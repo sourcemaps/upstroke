@@ -2083,7 +2083,7 @@ effort = "low"
             .expect("frontier identity is pinned for reproducible self-hosting");
         assert_eq!(
             (pin.agent.as_str(), pin.model.as_str()),
-            ("codex", "gpt-5.6-sol")
+            ("codex", "gpt-6.2-astra")
         );
         assert_eq!(
             catalog::lookup(&pin.agent, &pin.model).map(|entry| entry.tier),
