@@ -19,6 +19,7 @@ pub mod ir;
 pub mod ladder;
 pub mod observations;
 pub mod plan;
+pub mod planner;
 pub mod review;
 pub mod route;
 pub mod rundir;

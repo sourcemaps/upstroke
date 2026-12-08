@@ -4,7 +4,7 @@
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
 
-mod graph;
+pub(crate) mod graph;
 mod render;
 
 use std::fs;

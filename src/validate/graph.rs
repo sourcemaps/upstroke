@@ -13,7 +13,7 @@ use std::slice;
 use crate::error::{UpstrokeError, ValidationErrors};
 use crate::ir::{Plan, Task, TaskId};
 
-pub(super) fn check_graph(plan: &Plan, warnings: &mut Vec<String>) -> Result<(), UpstrokeError> {
+pub(crate) fn check_graph(plan: &Plan, warnings: &mut Vec<String>) -> Result<(), UpstrokeError> {
     let mut problems = Vec::new();
     let mut occurrences: BTreeMap<&str, usize> = BTreeMap::new();
     for task in &plan.tasks {
