@@ -23,21 +23,27 @@ guard: the next change to the attempt-settlement rule in either `src/events/mod.
    - a `Retry` or `Escalate` on an outage failure, which may only `Defer` or park on an `Unblock`
      question (`:1680-1688`);
    - any decision on a `Declined` or `Interrupted` failure (`:1689-1694`).
-3. Export's rule accepts a `Retry` or `Escalate` for any failure at all (`src/export.rs:771-777`),
-   so it admits all three of those shapes.
-4. On a log whose effective schema is 3, export never decides alone. It calls
+3. Export's transition check accepts a `Retry` or `Escalate` for any failure at all
+   (`src/export.rs:771-777`), so it admits the first two of those shapes, and a `Retry` or
+   `Escalate` on a `Declined` failure. An `Interrupted` failure it refuses by the event's kind:
+   an `attempt_finished` carrying one is refused (`src/export.rs:826-833`), and an
+   `attempt_interrupted` carries no transition (`src/export.rs:688-703`).
+4. On a settlement recorded while the log is at schema 3, export never decides alone. It calls
    `ensure_supported_schema` first (`src/export.rs:160`), and that function applies the event
-   log's rule to every schema-3 `attempt_finished` (`src/events/mod.rs:1354-1365`), so a
-   settlement the stricter rule refuses fails there.
-5. On a log at schema 1 or 2, `ensure_supported_schema` skips the check (`src/events/mod.rs:1239-1241`),
-   and export still validates each settlement (`src/export.rs:278`). There, export's rule is the
+   log's rule to every `attempt_finished` recorded at schema 3 (`src/events/mod.rs:1354-1365`),
+   so a settlement the stricter rule refuses fails there.
+5. On a settlement recorded while the log is at schema 1 or 2, even one an upgrade to 3 follows,
+   `ensure_supported_schema` skips the check (`src/events/mod.rs:1239-1241`), since it reads the
+   schema in force at each event (`:1232-1238`), and export still validates each settlement
+   (`src/export.rs:278`). There, export's rule is the
    only one applied.
 
 **How each step is known.**
 
 - **Read:** each step, from the code at `5bd9f5dd`, not run.
-- **Not established:** that a schema 1 or 2 log can carry an atomic transition the two rules would
-  decide differently. If it cannot, export's rule never decides anything the stricter one has not
+- **Not established:** that a settlement recorded at schema 1 or 2 can carry an atomic transition
+  the two rules would decide differently. If it cannot, export's rule never decides anything the
+  stricter one has not
   already decided, and this record is only a duplicated rule kept weaker than its twin.
 - **Found by** the divisi leaf inventory of 2026-12-01 (lab note
   `proposals/2026-12-01-divisi-leaf-inventory.md`, §3 row V4). The outage predicate the two rules

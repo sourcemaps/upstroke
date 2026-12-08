@@ -42,7 +42,7 @@ and `:333`), and only the reserved namespace is checked in one.
 
 ## Why P3 correctness
 
-The run refuses the plan before any agent runs, so nothing is spent or lost; the cost is a plan
+The run refuses the plan before any agent runs, so nothing is spent on an agent; the cost is a plan
 that `validate` reports clean and `run` then rejects.
 
 ## What the change that takes this up should do
