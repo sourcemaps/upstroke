@@ -24,7 +24,6 @@ pub const MAX_NAME_TEXT_BYTES: usize = 1_024;
 pub const MAX_PROFILE_BYTES: usize = 98_301;
 pub const MAX_USD_MICROS: u64 = 1_000_000_000_000;
 
-// The unix second of 9999-12-31T23:59:59Z.
 const LAST_SECOND: u64 = 253_402_300_799;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,7 +93,6 @@ impl Name {
     }
 }
 
-// Each byte of the digest as two lowercase hex digits, the high half first.
 fn sha256_hex(text: &str) -> String {
     let mut hex = String::with_capacity(64);
     for &byte in Sha256::digest(text.as_bytes()).iter() {
@@ -133,7 +131,6 @@ impl UsdMicros {
         if !usd.is_finite() || usd < 0.0 {
             return None;
         }
-        // At or above zero, `round` takes an exact half up.
         let micros = (usd * 1_000_000.0).round();
         if micros > MAX_USD_MICROS as f64 {
             return None;
@@ -351,8 +348,6 @@ impl Outcome {
     }
 }
 
-// One message line as it is written: its members in order, joined by a comma, each name and
-// value joined by a colon, and no whitespace outside a string.
 struct Line(String);
 
 impl Line {
@@ -391,7 +386,6 @@ impl Line {
         self.text(name, value.map(Time::text).as_deref());
     }
 
-    // A name's two members: the text and null, null and the digest, or null and null.
     fn name(&mut self, member: &str, digest_member: &str, value: Option<&Name>) {
         let (text, digest) = match value {
             Some(Name(NameForm::Text(text))) => (Some(text.as_str()), None),
@@ -408,9 +402,6 @@ impl Line {
     }
 }
 
-// Every string of a line, quoted: a quotation mark or a backslash after a backslash, each
-// character outside U+0020 to U+007E as a backslash, `u` and four lowercase hex digits for each
-// of its UTF-16 code units, and every other character as itself. No short escape.
 fn push_string(line: &mut String, text: &str) {
     line.push('"');
     for character in text.chars() {
@@ -513,8 +504,6 @@ pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
     }
 }
 
-// Steps 1 to 6 of the reading order, which every reader takes first: plain checks on the
-// line's bytes, then its protocol version read alone. It gives back the line as text.
 fn frame(line: &[u8]) -> Result<&str, Refusal> {
     if line.len() > MAX_LINE_BYTES {
         return Err(Refusal::LineTooLong);
@@ -531,19 +520,15 @@ fn frame(line: &[u8]) -> Result<&str, Refusal> {
     }
 }
 
-// Step 7: the type member read alone, as text.
 fn message_type(text: &str) -> Result<String, Refusal> {
     let probe: TypeProbe = read_as(text, Refusal::Malformed)?;
     Ok(probe.kind)
 }
 
-// Steps 5, 7 and 9: the whole line read into one of the derived structs below. Serde's error
-// is dropped here and the step's refusal given in its place.
 fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {
     serde_json::from_str(text).map_err(|_| refusal)
 }
 
-// The two probes read one member each and pass over every other, which must still be JSON.
 #[derive(Deserialize)]
 struct VersionProbe {
     protocol: u32,
@@ -555,7 +540,6 @@ struct TypeProbe {
     kind: String,
 }
 
-// A request line's members, each present once; null only where the field is an `Option`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRequest {
@@ -578,7 +562,6 @@ struct RawRequest {
 }
 
 impl RawRequest {
-    // Step 10: each value checked against its kind.
     fn checked(self) -> Result<Request, Refusal> {
         header(self.protocol, &self.kind, "request")?;
         let Some(model) = name(self.model, self.model_sha256)? else {
@@ -595,8 +578,6 @@ impl RawRequest {
     }
 }
 
-// The other five types' lines, read as the request's is: each member present once, null only
-// where the field is an `Option`. A deny line is the same whichever reader reads it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawGrant {
@@ -669,7 +650,6 @@ struct RawClosed {
 }
 
 impl RawGrant {
-    // A profile only with a pool: a pool alone, or with its profile, is a binding.
     fn checked(self) -> Result<Grant, Refusal> {
         header(self.protocol, &self.kind, "grant")?;
         let pool = name(self.pool, self.pool_sha256)?;
@@ -714,7 +694,6 @@ impl RawDeny {
 }
 
 impl RawClose {
-    // The outcome's exact word; a reset only with `limited`.
     fn checked(self) -> Result<Close, Refusal> {
         header(self.protocol, &self.kind, "close")?;
         let resets_at = optional_time(self.resets_at)?;
@@ -744,8 +723,6 @@ impl RawClosed {
     }
 }
 
-// Step 10 reads the raw struct's `protocol` and `type` too, though the probes read them first,
-// so that no field is only written.
 fn header(protocol: u32, kind: &str, wanted: &str) -> Result<(), Refusal> {
     if protocol == VERSION && kind == wanted {
         Ok(())
@@ -765,8 +742,6 @@ fn dollars(micros: Option<u64>) -> Result<Option<UsdMicros>, Refusal> {
     }
 }
 
-// A name from its two members: the text alone, if it fits the bound; the digest alone; or
-// neither, which is no name. Both members, or a text past the bound, is malformed.
 fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Refusal> {
     let found = match (text, digest) {
         (None, None) => return Ok(None),
@@ -777,8 +752,6 @@ fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Re
     found.map(Some).ok_or(Refusal::Malformed)
 }
 
-// A time in the one spelling the writer gives it: read, within the bound, and written back as
-// the same text, so `t`, `z`, a fraction, an offset and a date that does not exist are refused.
 fn time(text: &str) -> Result<Time, Refusal> {
     match unix_from_rfc3339(text).and_then(Time::from_unix) {
         Some(read) if read.text() == text => Ok(read),
@@ -803,7 +776,6 @@ mod tests {
 
     const PUBLISHED_LINE_BYTES: usize = 1_048_576;
 
-    // One line from its members in the order given: each name quoted, each value raw JSON.
     fn member_line(members: &[(&str, String)]) -> String {
         let joined: Vec<String> = members
             .iter()
@@ -819,7 +791,6 @@ mod tests {
             .collect()
     }
 
-    // The list with one member's raw value replaced, in its place; the member must be there.
     fn with_member(
         members: &[(&'static str, String)],
         name: &str,
@@ -917,7 +888,6 @@ mod tests {
         member_line(&with_member(&closed_members(), "at", &quoted(at)))
     }
 
-    // The members' line with `gap` after the comma that ends its first member.
     fn gapped_line(members: &[(&str, String)], gap: &str) -> String {
         let joined: Vec<String> = members
             .iter()
@@ -930,7 +900,6 @@ mod tests {
         format!("{{{}}}", joined.join(","))
     }
 
-    // The members' line with spaces after its first comma, as many as make it `length` bytes.
     fn line_of_length(members: &[(&str, String)], length: usize) -> String {
         let spaces = " ".repeat(length - member_line(members).len());
         let line = gapped_line(members, &spaces);
@@ -938,7 +907,6 @@ mod tests {
         line
     }
 
-    // The list without the named member, which must be in it once.
     fn without_member(
         members: &[(&'static str, String)],
         name: &str,
@@ -949,7 +917,6 @@ mod tests {
         kept
     }
 
-    // What each of the four readers makes of the line: its refusal, or none where it reads.
     fn refusals_of(line: &[u8]) -> [Option<Refusal>; 4] {
         [
             parse_request(line).err(),
@@ -959,7 +926,6 @@ mod tests {
         ]
     }
 
-    // The request that `request_members` lists.
     fn listed_request() -> Request {
         let listed = |text: &str| Token::new(text).expect("a listed token");
         Request {
@@ -972,7 +938,6 @@ mod tests {
         }
     }
 
-    // A valid line's members for each of the six types.
     fn members_of_each_type() -> [Vec<(&'static str, String)>; 6] {
         [
             request_members(),
@@ -984,8 +949,6 @@ mod tests {
         ]
     }
 
-    // What the four readers give a line of the list's type: `own` from each reader of that type,
-    // and `UnknownType` from the others.
     fn type_refusals(members: &[(&str, String)], own: Option<Refusal>) -> [Option<Refusal>; 4] {
         let kind = members.iter().find(|(name, _)| *name == "type");
         let reads = match kind.map(|(_, raw)| raw.as_str()) {
@@ -1000,14 +963,12 @@ mod tests {
         reads.map(|read| if read { own } else { unknown })
     }
 
-    // The list with one more member, whose name and value are the two marker texts.
     fn with_markers(members: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
         let mut marked = members.to_vec();
         marked.push(("zq-marker-71", quoted("zq-value-93")));
         marked
     }
 
-    // A token or a time the tests list, which must be one.
     fn listed_token(text: &str) -> Token {
         Token::new(text).expect("a listed token")
     }
@@ -1016,7 +977,6 @@ mod tests {
         Time::from_unix(unix_seconds).expect("a listed time")
     }
 
-    // The grant, wait and deny that `grant_members`, `wait_members` and `deny_members` list.
     fn listed_grant() -> Grant {
         let pool = Name::of("claude-max-b");
         let profile = None;
@@ -1048,7 +1008,6 @@ mod tests {
         }
     }
 
-    // The answer with the given `as_of` in place of its own.
     fn answer_as_of(answer: Answer, as_of: Option<Time>) -> Answer {
         match answer {
             Answer::Grant(grant) => Answer::Grant(Grant { as_of, ..grant }),
@@ -1057,7 +1016,6 @@ mod tests {
         }
     }
 
-    // The rendered line, checked to be one line: no CR or LF, and no longer than the limit.
     fn one_line(line: String) -> String {
         let broken = line.contains('\r') || line.contains('\n');
         assert!(!broken, "a line break");
@@ -1339,7 +1297,6 @@ mod tests {
 
     #[test]
     fn bytes_that_are_not_utf8_are_unreadable() {
-        // The `?` stands for the one byte that is not UTF-8.
         let members = owned_members(&[("protocol", "2"), ("ignored", "\"?\"")]);
         let mut line = member_line(&members).into_bytes();
         for byte in &mut line {
@@ -1545,7 +1502,6 @@ mod tests {
         let misnamed = with_member(&request, "work", &quoted("zq-marker-71!"));
         let misnamed = with_member(&misnamed, "session", &quoted("zq-value-93"));
         let malformed = type_refusals(&request, Some(Refusal::Malformed));
-        // Refused at steps 5, 7, 8, 9, 9 and 10.
         let lines = [
             (with_markers(&versioned), [Some(Refusal::Unreadable); 4]),
             (with_markers(&numbered), [Some(Refusal::Malformed); 4]),
