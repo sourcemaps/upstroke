@@ -244,6 +244,35 @@ naming its task with id=
 
 Read the run and the file, print the answer, and append or write nothing
 
+## `enum Command` › `Plan {`
+
+Draft a plan from a prompt with a read-only agent (only --dry-run is built)
+
+## `enum Command` › `prompt: Option<String>,`
+
+What to plan, in your own words (or give --brief)
+
+Exactly one of the prompt and `--brief` is given, and clap refuses a command
+line that gives both or neither.
+
+## `enum Command` › `brief: Option<PathBuf>,`
+
+A UTF-8 file that holds the prompt instead; at most 64 KiB
+
+## `enum Command` › `out: PathBuf,`
+
+Where the accepted plan is written; the file must not exist, is never
+replaced, and may not be under a .upstroke directory
+
+## `enum Command` › `dry_run: bool,`
+
+Check the prompt, the output path and the configuration, print what would be
+asked, and ask, write and spend nothing
+
+## `enum Command` › `config: Option<PathBuf>,`
+
+Repo config path (default: ./upstroke.toml, optional)
+
 ## `enum Interaction {`
 
 CLI spelling of [`InteractionMode`], so CI does not have to edit
@@ -500,6 +529,18 @@ nothing was read or written — and it names the flag that is built rather
 than the run or the file, which it never looked at.
 `amend_without_dry_run_refuses_before_it_reads` holds the order.
 
+## `fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {` › `Command::Plan {`
+
+Drafting is not built, so without `--dry-run` the arm refuses first, before
+it reads the current directory, the brief or the configuration, and its
+refusal says that nothing was read, asked or written. With `--dry-run` it
+hands the brief (the `--brief` file, else the prompt), `--out`, `--config`
+and the current directory to the planner's `prepare`, with no pools file, so
+that the configuration finds the machine's own, and prints `render_dry_run`.
+It probes no adapter and starts no process, which
+`plan_dry_run_resolves_no_program` holds.
+`plan_without_dry_run_refuses_before_it_reads` holds the order.
+
 ## `const IDLE_POLLS_BEFORE_GIVING_UP: u32 = 240;`
 
 How long a follower keeps watching a run that nothing is driving any more:
@@ -578,7 +619,8 @@ account their subscription pools use, through a host Runner too: it is the
 same command, so the count stands at two. upstroke's own network requests
 are the ones `curl` makes under `--refresh`; a request made under
 `--windows` is made by the Claude Code or Codex it starts, as an agent's
-requests in a run are the agent's.
+requests in a run are the agent's. `plan` is not on that list, because its
+dry run starts no process.
 
 ## `mod tests` › `fn a_write_command_refuses_before_any_effect_when_containment_fails() {`
 
