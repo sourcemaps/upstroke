@@ -56,8 +56,12 @@ https://github.com/sourcemaps/upstroke/pull/436#issuecomment-7180295203 and its 
 https://github.com/sourcemaps/upstroke/pull/436#issuecomment-7180295610. Quotations below are from
 those two comments.
 
-**Three places enumerate task keys.** On master (`0a4de9c0`, read 2026-12-08) all three use the same
-saturating half-open range, `u32::try_from(len).unwrap_or(u32::MAX)` and then `0..len`:
+**#436 concerns three of the places that enumerate task keys.** On master (`0a4de9c0`,
+read 2026-12-08) all three use the same saturating half-open range,
+`u32::try_from(len).unwrap_or(u32::MAX)` and then `0..len`. At that commit `awaited_reset`
+(`src/engine/topology/run.rs:1893`), `retained_keys` (`src/engine/topology/settle.rs:263`),
+`observe_late` (`src/engine/topology/ledger.rs:622`) and `keys` in
+`src/engine/topology/reachability.rs:606` use it too. The three are:
 
 - selection, `src/engine/topology/select.rs:505`;
 - structural admissibility, `src/topology/fold/outcome.rs:36`, in `structurally_admissible` (this
