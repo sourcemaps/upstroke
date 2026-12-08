@@ -42,7 +42,9 @@ guard: a recurrence outside a declared GitHub Actions incident, or a change that
 No test ran, so no assertion failed. At `c1d2109a` the workflow's one job, `policy`, is named
 `upstroke-pr-policy`, runs on `ubuntu-latest` and has a limit of five minutes
 (`.github/workflows/pr-policy.yml:37-40`). Its steps check out the tree, resolve the pull request
-under review (`:54`), and run the two validators (`:90`, `:136`). `.github/workflows/pr-policy.yml`
+under review (`:54`), and run three validator scripts in two steps: `validate-pr-body.sh` and
+`validate-pr-ledger-evidence.sh` in the step at `:90` (`:95-96`), and `validate-pr-branch.sh` in the
+step at `:136` (`:172`). `.github/workflows/pr-policy.yml`
 is the same at master `b87a43ac` as at `c1d2109a` (`git diff` between them prints nothing), so those
 are master's lines too. #487 changed no path under `.github/`: `git diff` from its base `486a43f5`
 to `c1d2109a` prints nothing there.
@@ -96,8 +98,12 @@ Run 47899868309 checked out nothing, so no run can be shown to share its tree in
 `findings/PROCESS.md` §10's sense; these are runs on the same head `c1d2109a`, each checking out
 GitHub's merge of it into the `master` of its moment, which is not recorded here. The three policy
 runs before it on that head, 47890282432, 47890490027 and 47897387332, each ended `success`
-(`runs-by-sha.txt`). Under ruling r232 and its continuation 1, the ready step was made once more at
-21:17:03Z (`~/selfhost-fix-t2t4-20261207/evidence/r233-enqueue.txt:30`). Policy run 47921126574
+(`runs-by-sha.txt`). A second session under ruling r232 and its continuation 1 stopped before its
+ready step, on `blocked-by-rules` in the draft audit row
+(`~/selfhost-fix-t2t4-20261207/evidence/r232-enqueue.txt:21-24`). Ruling r233 allowed that token in
+the draft row (`~/selfhost-rulings-20261113/r233-pr487-audit-row-blocked/decision.md:9`), and under
+it, with r232 and its continuation 1, a third session made the ready step once more at 21:17:03Z
+(`~/selfhost-fix-t2t4-20261207/evidence/r233-enqueue.txt:1`, `:30`). Policy run 47921126574
 (`pull_request`, attempt 1) was created at 21:17:08Z, five seconds later, and ended `success` at
 21:17:21Z (`~/selfhost-fix-t2t4-20261207/evidence/r233-scratch/step5/policy-47921126574.json`), its
 `upstroke-pr-policy` check run 146984098861 (`r233-enqueue.txt:32-33`). #487 merged at 21:31:19Z as
@@ -137,8 +143,8 @@ records a policy run on a merge-queue entry whose job started and failed in its 
 #488's CI run 47900194870 (`CI`, `pull_request`, attempt 1, head `e194874a`) was created at
 19:21:39Z on 2026-12-07 and stayed `queued`, its jobs listing empty and its check suite 129501288715
 without a check run (`~/selfhost-fix-notifier-20261207/evidence/r234-hosted/run-47900194870.json`,
-SHA-256 `2e17651c99d67c0a3a09d85f4cbb224eb7acfdcc97c475a5cb808525ae5e4665`, read at 21:47Z). Under
-ruling r234, GitHub was asked three times to end it, and the run's record read about three minutes
+SHA-256 `2e17651c99d67c0a3a09d85f4cbb224eb7acfdcc97c475a5cb808525ae5e4665`, read at 21:47Z). GitHub
+was asked three times to end it, and the run's record read about three minutes
 after each refusal was byte-equal to that read: `gh run cancel` at 21:48:07Z exited 1 with "Cannot
 cancel a workflow run that is completed"; a `force-cancel` request at 21:51:22Z exited 1 with HTTP
 409 and "Cannot cancel a workflow run that has not been queued yet."
@@ -146,7 +152,11 @@ cancel a workflow run that is completed"; a `force-cancel` request at 21:51:22Z 
 exited 1 with HTTP 403 and "Could not delete the workflow run", with the header
 `X-Accepted-Github-Permissions: actions=write`, which does not show that the token lacked that
 permission, and seven listings 30 seconds apart, to 22:08:29Z, still held the run `queued`
-(`~/selfhost-fix-notifier-20261207/evidence/r234c1-delete/`). A close and reopen of #488 at
+(`~/selfhost-fix-notifier-20261207/evidence/r234c1-delete/`). The cancel and the `force-cancel`
+request were made under ruling r234 point 3, which orders a stop if the run is still not `completed`
+after both (`~/selfhost-rulings-20261113/r234-pr488-ci-stuck-queued/decision.md:40`). The `DELETE`
+was made under ruling r234's continuation 1, which replaced that point with one `DELETE`
+(`decision-c1.md:9` there). A close and reopen of #488 at
 22:09:31Z and 22:09:34Z then started CI run 47930981496 and policy run 47930981592 on the same head,
 both created at 22:09:37Z and both `success`
 (`~/selfhost-fix-notifier-20261207/evidence/r234-green/`). Ruling r234's continuation 2 gave the
