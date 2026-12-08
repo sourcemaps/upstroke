@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
+  library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
+  `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
+  capacity.
 - When the machine-level settings file and the repository's are read together, a warning the
   machine-level file raises whose own text holds that file's path, in a key or a value, is given
   once, against the machine-level file, where the settings laid together raise it in the same
