@@ -8,6 +8,8 @@
 
 use sha2::{Digest, Sha256};
 
+use crate::util::rfc3339_utc;
+
 pub const VERSION: u32 = 1;
 pub const MAX_LINE_BYTES: usize = 1_048_576;
 pub const MAX_TOKEN_BYTES: usize = 128;
@@ -148,4 +150,277 @@ impl Time {
     pub fn unix_seconds(self) -> u64 {
         self.0
     }
+
+    fn text(self) -> String {
+        rfc3339_utc(self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub work: Token,
+    pub class: Token,
+    pub agent: Token,
+    pub model: Name,
+    pub expected: Option<UsdMicros>,
+    pub session: Option<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub pool: Name,
+    pub profile: Option<Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub work: Token,
+    pub grant: Token,
+    pub binding: Option<Binding>,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub work: Token,
+    pub until: Time,
+    pub reason: Token,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deny {
+    pub work: Option<Token>,
+    pub reason: Token,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Held,
+    NotHeld,
+    Limited { resets_at: Option<Time> },
+    NotStarted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Close {
+    pub grant: Token,
+    pub outcome: Outcome,
+    pub cost: Option<UsdMicros>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub grant: Token,
+    pub at: Time,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Grant(Grant),
+    Wait(Wait),
+    Deny(Deny),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseAnswer {
+    Closed(Closed),
+    Deny(Deny),
+}
+
+impl Request {
+    pub fn render(&self) -> String {
+        let mut line = Line::open("request");
+        line.text("work", Some(self.work.as_str()));
+        line.text("class", Some(self.class.as_str()));
+        line.text("agent", Some(self.agent.as_str()));
+        line.name("model", "model_sha256", Some(&self.model));
+        line.number("expected_usd_micros", self.expected.map(UsdMicros::get));
+        line.name("session", "session_sha256", self.session.as_ref());
+        line.close()
+    }
+}
+
+impl Answer {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Grant(grant) => grant.line(),
+            Self::Wait(wait) => wait.line(),
+            Self::Deny(deny) => deny.line(),
+        }
+    }
+}
+
+impl Close {
+    pub fn render(&self) -> String {
+        let mut line = Line::open("close");
+        line.text("grant", Some(self.grant.as_str()));
+        line.text("outcome", Some(self.outcome.word()));
+        line.number("cost_usd_micros", self.cost.map(UsdMicros::get));
+        line.time("resets_at", self.outcome.resets_at());
+        line.close()
+    }
+}
+
+impl CloseAnswer {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Closed(closed) => closed.line(),
+            Self::Deny(deny) => deny.line(),
+        }
+    }
+}
+
+impl Grant {
+    fn line(&self) -> String {
+        let (pool, profile) = match &self.binding {
+            Some(binding) => (Some(&binding.pool), binding.profile.as_ref()),
+            None => (None, None),
+        };
+        let mut line = Line::open("grant");
+        line.text("work", Some(self.work.as_str()));
+        line.text("grant", Some(self.grant.as_str()));
+        line.name("pool", "pool_sha256", pool);
+        line.text("profile", profile.map(Profile::as_str));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Wait {
+    fn line(&self) -> String {
+        let mut line = Line::open("wait");
+        line.text("work", Some(self.work.as_str()));
+        line.time("until", Some(self.until));
+        line.text("reason", Some(self.reason.as_str()));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Deny {
+    fn line(&self) -> String {
+        let mut line = Line::open("deny");
+        line.text("work", self.work.as_ref().map(Token::as_str));
+        line.text("reason", Some(self.reason.as_str()));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Closed {
+    fn line(&self) -> String {
+        let mut line = Line::open("closed");
+        line.text("grant", Some(self.grant.as_str()));
+        line.time("at", Some(self.at));
+        line.close()
+    }
+}
+
+impl Outcome {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::NotHeld => "not-held",
+            Self::Limited { .. } => "limited",
+            Self::NotStarted => "not-started",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn resets_at(self) -> Option<Time> {
+        match self {
+            Self::Limited { resets_at } => resets_at,
+            Self::Held | Self::NotHeld | Self::NotStarted | Self::Unknown => None,
+        }
+    }
+}
+
+// One message line as it is written: its members in order, joined by a comma, each name and
+// value joined by a colon, and no whitespace outside a string.
+struct Line(String);
+
+impl Line {
+    fn open(kind: &str) -> Self {
+        let mut line = Self(String::from("{"));
+        line.number("protocol", Some(u64::from(VERSION)));
+        line.text("type", Some(kind));
+        line
+    }
+
+    fn member(&mut self, name: &str) {
+        if self.0 != "{" {
+            self.0.push(',');
+        }
+        push_string(&mut self.0, name);
+        self.0.push(':');
+    }
+
+    fn text(&mut self, name: &str, value: Option<&str>) {
+        self.member(name);
+        match value {
+            Some(text) => push_string(&mut self.0, text),
+            None => self.0.push_str("null"),
+        }
+    }
+
+    fn number(&mut self, name: &str, value: Option<u64>) {
+        self.member(name);
+        match value {
+            Some(number) => self.0.push_str(&number.to_string()),
+            None => self.0.push_str("null"),
+        }
+    }
+
+    fn time(&mut self, name: &str, value: Option<Time>) {
+        self.text(name, value.map(Time::text).as_deref());
+    }
+
+    // A name's two members: the text and null, null and the digest, or null and null.
+    fn name(&mut self, member: &str, digest_member: &str, value: Option<&Name>) {
+        let (text, digest) = match value {
+            Some(Name(NameForm::Text(text))) => (Some(text.as_str()), None),
+            Some(Name(NameForm::Digest(digest))) => (None, Some(digest.as_str())),
+            None => (None, None),
+        };
+        self.text(member, text);
+        self.text(digest_member, digest);
+    }
+
+    fn close(mut self) -> String {
+        self.0.push('}');
+        self.0
+    }
+}
+
+// Every string of a line, quoted: a quotation mark or a backslash after a backslash, each
+// character outside U+0020 to U+007E as a backslash, `u` and four lowercase hex digits for each
+// of its UTF-16 code units, and every other character as itself. No short escape.
+fn push_string(line: &mut String, text: &str) {
+    line.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => line.push_str("\\\""),
+            '\\' => line.push_str("\\\\"),
+            ' '..='~' => line.push(character),
+            _ => {
+                let mut units = [0; 2];
+                for &unit in character.encode_utf16(&mut units).iter() {
+                    line.push_str("\\u");
+                    for shift in [12, 8, 4, 0] {
+                        line.extend(char::from_digit((u32::from(unit) >> shift) & 0xf, 16));
+                    }
+                }
+            }
+        }
+    }
+    line.push('"');
 }
