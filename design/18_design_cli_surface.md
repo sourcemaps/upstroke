@@ -4,6 +4,7 @@
 upstroke connect                     # discover installed agent CLIs, auth, plans; writes ~/.upstroke/pools.toml
 upstroke design <brief>              # v0.3: interactive design phase (until then: Claude Code plan mode)
 upstroke validate <plan>             # parse, task table, routing + capacity preview
+upstroke plan --out <file> [--brief <file> | <prompt>] --dry-run   # what a plan from a prompt would ask, and of which model; asks, writes and spends nothing
 upstroke run <plan> [--dry-run] [--budget <usd>] [--config <path>]
 upstroke resume <run-id> [--amend <file> [--basis <text>]]
 upstroke status [<run-id>] [--follow]
@@ -15,6 +16,24 @@ upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: loc
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
+
+`upstroke plan --out <file> [--brief <file> | <prompt>] [--config <path>]` is to draft a plan from
+a prompt: one call to the agent CLI of the review plan's primary binding (the pin for the review
+tier, else the catalog's example, whether or not review is enabled), with the reviewer's read-only
+profile, in the directory it is started in, and at most one more call when the first reply is not
+accepted. It starts no run, appends no event and takes no lock. Drafting is not built yet: only
+`--dry-run` is, and without it the command refuses before it reads anything.
+
+Before any call it refuses: an `--out` that exists, cannot be looked at, names no file, has no
+directory, or lies under a `.upstroke` directory, a link to one included; a brief that is empty,
+not UTF-8 or longer than 65,536 bytes; a configuration whose runner is a container, because the
+call is made on the host with the host's sign-in; a reviewer agent this build has no adapter for.
+`--dry-run` makes these checks, prints the model, effort and pool it would ask, the prompt's size,
+the resolved `--out` and the limit of two calls in one 30-minute budget, and starts nothing. It
+reads the brief, the repository configuration, the machine's own configuration and the pools file,
+and looks at `--out` and its directory. The checks a run's pre-flight makes of credential profiles
+and sign-in, and of an inherited `GIT_COMMON_DIR`, belong to drafting, and the dry run does not
+make them.
 
 `upstroke amend <run-id> <file> --dry-run` asks whether a run would admit an edit to its tasks'
 text, and appends and writes nothing. Without `--dry-run` the command refuses before it reads
