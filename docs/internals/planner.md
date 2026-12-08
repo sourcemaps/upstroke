@@ -2,6 +2,8 @@
 
 Extended notes for [`src/planner.rs`](../../src/planner.rs).
 
+[Source on GitHub](https://github.com/sourcemaps/upstroke/blob/master/src/planner.rs).
+
 ## Module
 
 `crate::planner` is the contract of a plan from a prompt: what the planner will
@@ -36,11 +38,14 @@ Each marker is a whole line, for three reasons.
   else, not even in an example or a code block.
 - The marker text can stand inside a sentence without making a marker. Rule 1
   names both markers in the middle of its sentence, and the prompt's example
-  shows them as lines of their own, so a prompt whose brief holds no marker line
-  holds each marker line exactly once, and the judge would accept that whole
-  prompt as a reply. A brief that holds a marker line is shown whole in its
-  fence, so the prompt then holds that line more than once and is no accepted
-  reply. Only the agent's reply is judged.
+  shows them as lines of their own, so a prompt in which no line of the brief,
+  as it stands in its fence, is a marker line holds each marker line exactly
+  once, and the judge would accept that whole prompt as a reply. A brief whose
+  last line is a marker line with a lone `\r` after it and no line feed holds no
+  marker line read alone, but in its fence a line feed follows that `\r`, so the
+  line is a marker line there. A brief that holds a marker line is shown whole
+  in its fence, so the prompt then holds that line more than once and is no
+  accepted reply. Only the agent's reply is judged.
 - The plan cut out between two whole lines starts and ends on a line boundary,
   so its lines are the reply's lines, changed only by the fold of their line
   ends, and nothing of a marker's line, its `\r` included, reaches the plan
@@ -229,6 +234,9 @@ So the words that say how and that no step checks are these, and no others:
 - sentence 10's "leave a blank line above that line";
 - sentence 10's "write none there";
 - the grammar's "on the next line";
+- the grammar's "a line Acceptance:" and its "- " line for each criterion: the
+  reader reads a list of criteria under other labels too, `Done when:` among
+  them, and items with other markers, `+` among them, and no step refuses those;
 - the grammar's "at most two files or about 150 changed lines".
 
 ## `refused_character` and `visible`
