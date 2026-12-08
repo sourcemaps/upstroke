@@ -970,6 +970,41 @@ mod tests {
         }
     }
 
+    // A valid line's members for each of the six types.
+    fn members_of_each_type() -> [Vec<(&'static str, String)>; 6] {
+        [
+            request_members(),
+            grant_members(),
+            wait_members(),
+            deny_members(),
+            close_members(),
+            closed_members(),
+        ]
+    }
+
+    // What the four readers give a line of the list's type: `own` from each reader of that type,
+    // and `UnknownType` from the others.
+    fn type_refusals(members: &[(&str, String)], own: Option<Refusal>) -> [Option<Refusal>; 4] {
+        let kind = members.iter().find(|(name, _)| *name == "type");
+        let reads = match kind.map(|(_, raw)| raw.as_str()) {
+            Some("\"request\"") => [true, false, false, false],
+            Some("\"grant\"" | "\"wait\"") => [false, true, false, false],
+            Some("\"deny\"") => [false, true, false, true],
+            Some("\"close\"") => [false, false, true, false],
+            Some("\"closed\"") => [false, false, false, true],
+            other => panic!("no reader reads the type {other:?}"),
+        };
+        let unknown = Some(Refusal::UnknownType);
+        reads.map(|read| if read { own } else { unknown })
+    }
+
+    // The list with one more member, whose name and value are the two marker texts.
+    fn with_markers(members: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+        let mut marked = members.to_vec();
+        marked.push(("zq-marker-71", quoted("zq-value-93")));
+        marked
+    }
+
     #[test]
     fn a_token_is_one_to_128_listed_characters() {
         let longest = "t".repeat(128);
@@ -1327,5 +1362,171 @@ mod tests {
             let refused = Some(Refusal::UnsupportedVersion { found });
             assert_eq!(refusals_of(line.as_bytes()), [refused; 4], "{line}");
         }
+    }
+
+    #[test]
+    fn a_type_that_is_missing_repeated_or_not_text_is_malformed() {
+        let request = request_members();
+        let line = member_line(&request);
+        assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
+        let mut twice = request.clone();
+        twice.push(("type", quoted("request")));
+        let lists = [
+            without_member(&request, "type"),
+            twice,
+            with_member(&request, "type", "7"),
+            with_member(&request, "type", "null"),
+        ];
+        for members in lists {
+            let line = member_line(&members);
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Malformed); 4], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_type_the_exchange_does_not_have_is_unknown_type() {
+        let maybe = with_member(&deny_members(), "type", &quoted("maybe"));
+        let line = member_line(&maybe);
+        let refused = refusals_of(line.as_bytes());
+        assert_eq!(refused, [Some(Refusal::UnknownType); 4], "{line}");
+        for members in members_of_each_type() {
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            assert_eq!(read, type_refusals(&members, None), "{line}");
+        }
+        let close = member_line(&close_members());
+        let request = member_line(&request_members());
+        let grant = member_line(&grant_members());
+        let closed = member_line(&closed_members());
+        let refused = [
+            parse_request(close.as_bytes()).err(),
+            parse_close(request.as_bytes()).err(),
+            parse_close_answer(grant.as_bytes()).err(),
+            parse_answer(closed.as_bytes()).err(),
+        ];
+        assert_eq!(refused, [Some(Refusal::UnknownType); 4]);
+    }
+
+    #[test]
+    fn an_unknown_member_is_malformed() {
+        for mut members in members_of_each_type() {
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            assert_eq!(read, type_refusals(&members, None), "{line}");
+            members.push(("extra", String::from("null")));
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            let refused = type_refusals(&members, Some(Refusal::Malformed));
+            assert_eq!(read, refused, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_missing_member_is_malformed_even_where_null_is_allowed() {
+        let left_out = [
+            (request_members(), "model"),
+            (request_members(), "model_sha256"),
+            (request_members(), "expected_usd_micros"),
+            (request_members(), "session"),
+            (request_members(), "session_sha256"),
+            (request_members(), "work"),
+            (grant_members(), "pool"),
+            (grant_members(), "pool_sha256"),
+            (grant_members(), "profile"),
+            (grant_members(), "as_of"),
+            (wait_members(), "as_of"),
+            (deny_members(), "work"),
+            (deny_members(), "as_of"),
+            (close_members(), "cost_usd_micros"),
+            (close_members(), "resets_at"),
+        ];
+        for (members, name) in left_out {
+            let whole = refusals_of(member_line(&members).as_bytes());
+            assert_eq!(whole, type_refusals(&members, None), "{name}");
+            let line = member_line(&without_member(&members, name));
+            let read = refusals_of(line.as_bytes());
+            let refused = type_refusals(&members, Some(Refusal::Malformed));
+            assert_eq!(read, refused, "{name}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_member_is_malformed() {
+        let request = with_member(&request_members(), "session", &quoted("sess-1"));
+        let line = member_line(&request);
+        let read = parse_request(line.as_bytes()).expect("each member once");
+        assert_eq!(read.session, Some(Name::of("sess-1")));
+        for name in ["work", "session"] {
+            let once = request.iter().find(|(member, _)| *member == name);
+            let raw = once.map(|(_, raw)| raw.clone()).expect("listed");
+            let mut twice = request.clone();
+            twice.push((name, raw));
+            let line = member_line(&twice);
+            let read = parse_request(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_holds_no_text_from_the_line() {
+        let markers = ["zq-marker-71", "zq-value-93"];
+        let request = request_members();
+        let versioned = with_member(&request, "protocol", &quoted("zq-value-93"));
+        let numbered = with_member(&request, "type", "7");
+        let typed = with_member(&request, "type", &quoted("zq-value-93"));
+        let priced = with_member(&request, "expected_usd_micros", &quoted("zq-value-93"));
+        let misnamed = with_member(&request, "work", &quoted("zq-marker-71!"));
+        let misnamed = with_member(&misnamed, "session", &quoted("zq-value-93"));
+        let malformed = type_refusals(&request, Some(Refusal::Malformed));
+        // Refused at steps 5, 7, 8, 9, 9 and 10.
+        let lines = [
+            (with_markers(&versioned), [Some(Refusal::Unreadable); 4]),
+            (with_markers(&numbered), [Some(Refusal::Malformed); 4]),
+            (with_markers(&typed), [Some(Refusal::UnknownType); 4]),
+            (with_markers(&request), malformed),
+            (with_markers(&priced), malformed),
+            (misnamed, malformed),
+        ];
+        for (members, refusals) in lines {
+            let line = member_line(&members);
+            for marker in markers {
+                assert!(line.contains(marker), "{marker} in {line}");
+            }
+            let read = refusals_of(line.as_bytes());
+            for refusal in read.into_iter().flatten() {
+                let shown = format!("{refusal} {refusal:?}");
+                for marker in markers {
+                    assert!(!shown.contains(marker), "{marker} in {shown}");
+                }
+            }
+            assert_eq!(read, refusals, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_refusal_has_its_own_reason() {
+        let version = Refusal::UnsupportedVersion { found: 2 };
+        let refusals = [
+            (Refusal::LineTooLong, "line-too-long"),
+            (Refusal::Unreadable, "unreadable"),
+            (version, "unsupported-version"),
+            (Refusal::UnknownType, "unknown-type"),
+            (Refusal::Malformed, "malformed"),
+        ];
+        for (refusal, reason) in refusals {
+            assert_eq!(Some(refusal.reason()), Token::new(reason), "{refusal:?}");
+        }
+        for found in [0, 1, 2, u32::MAX] {
+            let reason = Refusal::UnsupportedVersion { found }.reason();
+            assert_eq!(reason.as_str(), "unsupported-version", "{found}");
+        }
+        let mut given: Vec<String> = refusals
+            .iter()
+            .map(|(refusal, _)| refusal.reason().as_str().to_owned())
+            .collect();
+        given.sort();
+        given.dedup();
+        assert_eq!(given.len(), 5);
     }
 }
