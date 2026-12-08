@@ -1,0 +1,1890 @@
+//! Extended notes: `docs/internals/capacity/protocol.md`
+
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use std::str::from_utf8;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+use crate::topology::events::strict::required;
+use crate::util::rfc3339_utc;
+
+use super::usage::unix_from_rfc3339;
+
+pub const VERSION: u32 = 1;
+pub const MAX_LINE_BYTES: usize = 1_048_576;
+pub const MAX_TOKEN_BYTES: usize = 128;
+pub const MAX_NAME_TEXT_BYTES: usize = 1_024;
+pub const MAX_PROFILE_BYTES: usize = 98_301;
+pub const MAX_USD_MICROS: u64 = 1_000_000_000_000;
+
+const LAST_SECOND: u64 = 253_402_300_799;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    pub fn new(text: &str) -> Option<Self> {
+        let first = text.chars().next()?;
+        let allowed = |c: char| c.is_ascii_alphanumeric() || "._:/@+-".contains(c);
+        let leads = first.is_ascii_alphanumeric();
+        if text.len() > MAX_TOKEN_BYTES || !leads || !text.chars().all(allowed) {
+            return None;
+        }
+        Some(Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Name(NameForm);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NameForm {
+    Text(String),
+    Digest(String),
+}
+
+impl Name {
+    pub fn of(text: &str) -> Self {
+        if text.len() <= MAX_NAME_TEXT_BYTES {
+            Self(NameForm::Text(text.to_owned()))
+        } else {
+            Self(NameForm::Digest(sha256_hex(text)))
+        }
+    }
+
+    pub fn from_sha256(digest: &str) -> Option<Self> {
+        let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
+        if digest.len() != 64 || !digest.chars().all(hex) {
+            return None;
+        }
+        Some(Self(NameForm::Digest(digest.to_owned())))
+    }
+
+    pub fn text(&self) -> Option<&str> {
+        match &self.0 {
+            NameForm::Text(text) => Some(text.as_str()),
+            NameForm::Digest(_) => None,
+        }
+    }
+
+    pub fn sha256(&self) -> String {
+        match &self.0 {
+            NameForm::Text(text) => sha256_hex(text),
+            NameForm::Digest(digest) => digest.clone(),
+        }
+    }
+
+    pub fn names(&self, candidate: &str) -> bool {
+        match &self.0 {
+            NameForm::Text(text) => text == candidate,
+            NameForm::Digest(digest) => *digest == sha256_hex(candidate),
+        }
+    }
+}
+
+fn sha256_hex(text: &str) -> String {
+    let mut hex = String::with_capacity(64);
+    for &byte in Sha256::digest(text.as_bytes()).iter() {
+        for half in [byte >> 4, byte & 0x0f] {
+            hex.extend(char::from_digit(u32::from(half), 16));
+        }
+    }
+    hex
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile(String);
+
+impl Profile {
+    pub fn new(text: &str) -> Option<Self> {
+        if text.is_empty() || text.len() > MAX_PROFILE_BYTES {
+            return None;
+        }
+        Some(Self(text.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsdMicros(u64);
+
+impl UsdMicros {
+    pub fn new(micros: u64) -> Option<Self> {
+        (micros <= MAX_USD_MICROS).then_some(Self(micros))
+    }
+
+    pub fn from_usd(usd: f64) -> Option<Self> {
+        if !usd.is_finite() || usd < 0.0 {
+            return None;
+        }
+        let micros = (usd * 1_000_000.0).round();
+        if micros > MAX_USD_MICROS as f64 {
+            return None;
+        }
+        Some(Self(micros as u64))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Time(u64);
+
+impl Time {
+    pub fn from_unix(unix_seconds: u64) -> Option<Self> {
+        (unix_seconds <= LAST_SECOND).then_some(Self(unix_seconds))
+    }
+
+    pub fn unix_seconds(self) -> u64 {
+        self.0
+    }
+
+    fn text(self) -> String {
+        rfc3339_utc(self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Request {
+    pub work: Token,
+    pub class: Token,
+    pub agent: Token,
+    pub model: Name,
+    pub expected: Option<UsdMicros>,
+    pub session: Option<Name>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub pool: Name,
+    pub profile: Option<Profile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    pub work: Token,
+    pub grant: Token,
+    pub binding: Option<Binding>,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Wait {
+    pub work: Token,
+    pub until: Time,
+    pub reason: Token,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deny {
+    pub work: Option<Token>,
+    pub reason: Token,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Held,
+    NotHeld,
+    Limited { resets_at: Option<Time> },
+    NotStarted,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Close {
+    pub grant: Token,
+    pub outcome: Outcome,
+    pub cost: Option<UsdMicros>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Closed {
+    pub grant: Token,
+    pub at: Time,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    Grant(Grant),
+    Wait(Wait),
+    Deny(Deny),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CloseAnswer {
+    Closed(Closed),
+    Deny(Deny),
+}
+
+impl Request {
+    pub fn render(&self) -> String {
+        let mut line = Line::open("request");
+        line.text("work", Some(self.work.as_str()));
+        line.text("class", Some(self.class.as_str()));
+        line.text("agent", Some(self.agent.as_str()));
+        line.name("model", "model_sha256", Some(&self.model));
+        line.number("expected_usd_micros", self.expected.map(UsdMicros::get));
+        line.name("session", "session_sha256", self.session.as_ref());
+        line.close()
+    }
+}
+
+impl Answer {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Grant(grant) => grant.line(),
+            Self::Wait(wait) => wait.line(),
+            Self::Deny(deny) => deny.line(),
+        }
+    }
+}
+
+impl Close {
+    pub fn render(&self) -> String {
+        let mut line = Line::open("close");
+        line.text("grant", Some(self.grant.as_str()));
+        line.text("outcome", Some(self.outcome.word()));
+        line.number("cost_usd_micros", self.cost.map(UsdMicros::get));
+        line.time("resets_at", self.outcome.resets_at());
+        line.close()
+    }
+}
+
+impl CloseAnswer {
+    pub fn render(&self) -> String {
+        match self {
+            Self::Closed(closed) => closed.line(),
+            Self::Deny(deny) => deny.line(),
+        }
+    }
+}
+
+impl Grant {
+    fn line(&self) -> String {
+        let (pool, profile) = match &self.binding {
+            Some(binding) => (Some(&binding.pool), binding.profile.as_ref()),
+            None => (None, None),
+        };
+        let mut line = Line::open("grant");
+        line.text("work", Some(self.work.as_str()));
+        line.text("grant", Some(self.grant.as_str()));
+        line.name("pool", "pool_sha256", pool);
+        line.text("profile", profile.map(Profile::as_str));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Wait {
+    fn line(&self) -> String {
+        let mut line = Line::open("wait");
+        line.text("work", Some(self.work.as_str()));
+        line.time("until", Some(self.until));
+        line.text("reason", Some(self.reason.as_str()));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Deny {
+    fn line(&self) -> String {
+        let mut line = Line::open("deny");
+        line.text("work", self.work.as_ref().map(Token::as_str));
+        line.text("reason", Some(self.reason.as_str()));
+        line.time("at", Some(self.at));
+        line.time("as_of", self.as_of);
+        line.close()
+    }
+}
+
+impl Closed {
+    fn line(&self) -> String {
+        let mut line = Line::open("closed");
+        line.text("grant", Some(self.grant.as_str()));
+        line.time("at", Some(self.at));
+        line.close()
+    }
+}
+
+impl Outcome {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::NotHeld => "not-held",
+            Self::Limited { .. } => "limited",
+            Self::NotStarted => "not-started",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn resets_at(self) -> Option<Time> {
+        match self {
+            Self::Limited { resets_at } => resets_at,
+            Self::Held | Self::NotHeld | Self::NotStarted | Self::Unknown => None,
+        }
+    }
+}
+
+struct Line(String);
+
+impl Line {
+    fn open(kind: &str) -> Self {
+        let mut line = Self(String::from("{"));
+        line.number("protocol", Some(u64::from(VERSION)));
+        line.text("type", Some(kind));
+        line
+    }
+
+    fn member(&mut self, name: &str) {
+        if self.0 != "{" {
+            self.0.push(',');
+        }
+        push_string(&mut self.0, name);
+        self.0.push(':');
+    }
+
+    fn text(&mut self, name: &str, value: Option<&str>) {
+        self.member(name);
+        match value {
+            Some(text) => push_string(&mut self.0, text),
+            None => self.0.push_str("null"),
+        }
+    }
+
+    fn number(&mut self, name: &str, value: Option<u64>) {
+        self.member(name);
+        match value {
+            Some(number) => self.0.push_str(&number.to_string()),
+            None => self.0.push_str("null"),
+        }
+    }
+
+    fn time(&mut self, name: &str, value: Option<Time>) {
+        self.text(name, value.map(Time::text).as_deref());
+    }
+
+    fn name(&mut self, member: &str, digest_member: &str, value: Option<&Name>) {
+        let (text, digest) = match value {
+            Some(Name(NameForm::Text(text))) => (Some(text.as_str()), None),
+            Some(Name(NameForm::Digest(digest))) => (None, Some(digest.as_str())),
+            None => (None, None),
+        };
+        self.text(member, text);
+        self.text(digest_member, digest);
+    }
+
+    fn close(mut self) -> String {
+        self.0.push('}');
+        self.0
+    }
+}
+
+fn push_string(line: &mut String, text: &str) {
+    line.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => line.push_str("\\\""),
+            '\\' => line.push_str("\\\\"),
+            ' '..='~' => line.push(character),
+            _ => {
+                let mut units = [0; 2];
+                for &unit in character.encode_utf16(&mut units).iter() {
+                    line.push_str("\\u");
+                    for shift in [12, 8, 4, 0] {
+                        line.extend(char::from_digit((u32::from(unit) >> shift) & 0xf, 16));
+                    }
+                }
+            }
+        }
+    }
+    line.push('"');
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Refusal {
+    #[error("the line is longer than the protocol allows")]
+    LineTooLong,
+    #[error("the line is not one JSON object whose protocol version can be read")]
+    Unreadable,
+    #[error("the line is in protocol version {found}, and only version 1 is read")]
+    UnsupportedVersion { found: u32 },
+    #[error("the line's type is not one this reader reads")]
+    UnknownType,
+    #[error("the line's members do not make a message of its type")]
+    Malformed,
+}
+
+impl Refusal {
+    pub fn reason(self) -> Token {
+        let code = match self {
+            Self::LineTooLong => "line-too-long",
+            Self::Unreadable => "unreadable",
+            Self::UnsupportedVersion { .. } => "unsupported-version",
+            Self::UnknownType => "unknown-type",
+            Self::Malformed => "malformed",
+        };
+        Token(String::from(code))
+    }
+}
+
+pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
+    let text = frame(line)?;
+    if message_type(text)? != "request" {
+        return Err(Refusal::UnknownType);
+    }
+    let raw: RawRequest = read_as(text, Refusal::Malformed)?;
+    raw.checked()
+}
+
+pub fn parse_answer(line: &[u8]) -> Result<Answer, Refusal> {
+    let text = frame(line)?;
+    let kind = message_type(text)?;
+    match kind.as_str() {
+        "grant" => {
+            let raw: RawGrant = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Grant)
+        }
+        "wait" => {
+            let raw: RawWait = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Wait)
+        }
+        "deny" => {
+            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(Answer::Deny)
+        }
+        _ => Err(Refusal::UnknownType),
+    }
+}
+
+pub fn parse_close(line: &[u8]) -> Result<Close, Refusal> {
+    let text = frame(line)?;
+    if message_type(text)? != "close" {
+        return Err(Refusal::UnknownType);
+    }
+    let raw: RawClose = read_as(text, Refusal::Malformed)?;
+    raw.checked()
+}
+
+pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
+    let text = frame(line)?;
+    let kind = message_type(text)?;
+    match kind.as_str() {
+        "closed" => {
+            let raw: RawClosed = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(CloseAnswer::Closed)
+        }
+        "deny" => {
+            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
+            raw.checked().map(CloseAnswer::Deny)
+        }
+        _ => Err(Refusal::UnknownType),
+    }
+}
+
+fn frame(line: &[u8]) -> Result<&str, Refusal> {
+    if line.len() > MAX_LINE_BYTES {
+        return Err(Refusal::LineTooLong);
+    }
+    let text = from_utf8(line).map_err(|_| Refusal::Unreadable)?;
+    let opening = line.iter().find(|&&byte| byte != b' ' && byte != b'\t');
+    if line.contains(&b'\r') || line.contains(&b'\n') || opening != Some(&b'{') {
+        return Err(Refusal::Unreadable);
+    }
+    let probe: VersionProbe = read_as(text, Refusal::Unreadable)?;
+    match probe.protocol {
+        VERSION => Ok(text),
+        found => Err(Refusal::UnsupportedVersion { found }),
+    }
+}
+
+fn message_type(text: &str) -> Result<String, Refusal> {
+    let probe: TypeProbe = read_as(text, Refusal::Malformed)?;
+    Ok(probe.kind)
+}
+
+fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {
+    serde_json::from_str(text).map_err(|_| refusal)
+}
+
+#[derive(Deserialize)]
+struct VersionProbe {
+    protocol: u32,
+}
+
+#[derive(Deserialize)]
+struct TypeProbe {
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRequest {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    class: String,
+    agent: String,
+    #[serde(deserialize_with = "required")]
+    model: Option<String>,
+    #[serde(deserialize_with = "required")]
+    model_sha256: Option<String>,
+    #[serde(deserialize_with = "required")]
+    expected_usd_micros: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    session: Option<String>,
+    #[serde(deserialize_with = "required")]
+    session_sha256: Option<String>,
+}
+
+impl RawRequest {
+    fn checked(self) -> Result<Request, Refusal> {
+        header(self.protocol, &self.kind, "request")?;
+        let Some(model) = name(self.model, self.model_sha256)? else {
+            return Err(Refusal::Malformed);
+        };
+        Ok(Request {
+            work: token(&self.work)?,
+            class: token(&self.class)?,
+            agent: token(&self.agent)?,
+            model,
+            expected: dollars(self.expected_usd_micros)?,
+            session: name(self.session, self.session_sha256)?,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawGrant {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    grant: String,
+    #[serde(deserialize_with = "required")]
+    pool: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pool_sha256: Option<String>,
+    #[serde(deserialize_with = "required")]
+    profile: Option<String>,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWait {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    work: String,
+    until: String,
+    reason: String,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDeny {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(deserialize_with = "required")]
+    work: Option<String>,
+    reason: String,
+    at: String,
+    #[serde(deserialize_with = "required")]
+    as_of: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClose {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    grant: String,
+    outcome: String,
+    #[serde(deserialize_with = "required")]
+    cost_usd_micros: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    resets_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawClosed {
+    protocol: u32,
+    #[serde(rename = "type")]
+    kind: String,
+    grant: String,
+    at: String,
+}
+
+impl RawGrant {
+    fn checked(self) -> Result<Grant, Refusal> {
+        header(self.protocol, &self.kind, "grant")?;
+        let pool = name(self.pool, self.pool_sha256)?;
+        let binding = match (pool, profile(self.profile)?) {
+            (Some(pool), profile) => Some(Binding { pool, profile }),
+            (None, None) => None,
+            (None, Some(_)) => return Err(Refusal::Malformed),
+        };
+        Ok(Grant {
+            work: token(&self.work)?,
+            grant: token(&self.grant)?,
+            binding,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawWait {
+    fn checked(self) -> Result<Wait, Refusal> {
+        header(self.protocol, &self.kind, "wait")?;
+        Ok(Wait {
+            work: token(&self.work)?,
+            until: time(&self.until)?,
+            reason: token(&self.reason)?,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawDeny {
+    fn checked(self) -> Result<Deny, Refusal> {
+        header(self.protocol, &self.kind, "deny")?;
+        Ok(Deny {
+            work: self.work.as_deref().map(token).transpose()?,
+            reason: token(&self.reason)?,
+            at: time(&self.at)?,
+            as_of: optional_time(self.as_of)?,
+        })
+    }
+}
+
+impl RawClose {
+    fn checked(self) -> Result<Close, Refusal> {
+        header(self.protocol, &self.kind, "close")?;
+        let resets_at = optional_time(self.resets_at)?;
+        let outcome = match (self.outcome.as_str(), resets_at) {
+            ("limited", resets_at) => Outcome::Limited { resets_at },
+            ("held", None) => Outcome::Held,
+            ("not-held", None) => Outcome::NotHeld,
+            ("not-started", None) => Outcome::NotStarted,
+            ("unknown", None) => Outcome::Unknown,
+            _ => return Err(Refusal::Malformed),
+        };
+        Ok(Close {
+            grant: token(&self.grant)?,
+            outcome,
+            cost: dollars(self.cost_usd_micros)?,
+        })
+    }
+}
+
+impl RawClosed {
+    fn checked(self) -> Result<Closed, Refusal> {
+        header(self.protocol, &self.kind, "closed")?;
+        Ok(Closed {
+            grant: token(&self.grant)?,
+            at: time(&self.at)?,
+        })
+    }
+}
+
+fn header(protocol: u32, kind: &str, wanted: &str) -> Result<(), Refusal> {
+    if protocol == VERSION && kind == wanted {
+        Ok(())
+    } else {
+        Err(Refusal::Malformed)
+    }
+}
+
+fn token(text: &str) -> Result<Token, Refusal> {
+    Token::new(text).ok_or(Refusal::Malformed)
+}
+
+fn dollars(micros: Option<u64>) -> Result<Option<UsdMicros>, Refusal> {
+    match micros {
+        Some(micros) => UsdMicros::new(micros).map(Some).ok_or(Refusal::Malformed),
+        None => Ok(None),
+    }
+}
+
+fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Refusal> {
+    let found = match (text, digest) {
+        (None, None) => return Ok(None),
+        (Some(text), None) if text.len() <= MAX_NAME_TEXT_BYTES => Some(Name::of(&text)),
+        (None, Some(digest)) => Name::from_sha256(&digest),
+        _ => None,
+    };
+    found.map(Some).ok_or(Refusal::Malformed)
+}
+
+fn time(text: &str) -> Result<Time, Refusal> {
+    match unix_from_rfc3339(text).and_then(Time::from_unix) {
+        Some(read) if read.text() == text => Ok(read),
+        _ => Err(Refusal::Malformed),
+    }
+}
+
+fn optional_time(text: Option<String>) -> Result<Option<Time>, Refusal> {
+    text.as_deref().map(time).transpose()
+}
+
+fn profile(text: Option<String>) -> Result<Option<Profile>, Refusal> {
+    match text {
+        Some(text) => Profile::new(&text).map(Some).ok_or(Refusal::Malformed),
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PUBLISHED_LINE_BYTES: usize = 1_048_576;
+
+    fn member_line(members: &[(&str, String)]) -> String {
+        let joined: Vec<String> = members
+            .iter()
+            .map(|(name, value)| format!("\"{name}\":{value}"))
+            .collect();
+        format!("{{{}}}", joined.join(","))
+    }
+
+    fn owned_members(members: &[(&'static str, &str)]) -> Vec<(&'static str, String)> {
+        members
+            .iter()
+            .map(|&(name, raw)| (name, raw.to_owned()))
+            .collect()
+    }
+
+    fn with_member(
+        members: &[(&'static str, String)],
+        name: &str,
+        raw: &str,
+    ) -> Vec<(&'static str, String)> {
+        let mut changed = members.to_vec();
+        let mut found = false;
+        for (member, value) in &mut changed {
+            if *member == name {
+                *value = raw.to_owned();
+                found = true;
+            }
+        }
+        assert!(found, "no member {name}");
+        changed
+    }
+
+    fn quoted(text: &str) -> String {
+        format!("\"{text}\"")
+    }
+
+    fn request_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"request\""),
+            ("work", "\"w-1\""),
+            ("class", "\"build\""),
+            ("agent", "\"claude\""),
+            ("model", "\"claude-opus\""),
+            ("model_sha256", "null"),
+            ("expected_usd_micros", "null"),
+            ("session", "null"),
+            ("session_sha256", "null"),
+        ])
+    }
+
+    fn grant_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"grant\""),
+            ("work", "\"w-1\""),
+            ("grant", "\"g-1\""),
+            ("pool", "\"claude-max-b\""),
+            ("pool_sha256", "null"),
+            ("profile", "null"),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    fn wait_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"wait\""),
+            ("work", "\"w-1\""),
+            ("until", "\"2026-12-08T09:00:00Z\""),
+            ("reason", "\"pools-busy\""),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    fn deny_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"deny\""),
+            ("work", "\"w-1\""),
+            ("reason", "\"work-open\""),
+            ("at", "\"2026-12-08T05:00:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
+    fn close_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"close\""),
+            ("grant", "\"g-1\""),
+            ("outcome", "\"held\""),
+            ("cost_usd_micros", "null"),
+            ("resets_at", "null"),
+        ])
+    }
+
+    fn closed_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"closed\""),
+            ("grant", "\"g-1\""),
+            ("at", "\"2026-12-08T05:10:00Z\""),
+        ])
+    }
+
+    fn closed_line_at(at: &str) -> String {
+        member_line(&with_member(&closed_members(), "at", &quoted(at)))
+    }
+
+    fn gapped_line(members: &[(&str, String)], gap: &str) -> String {
+        let joined: Vec<String> = members
+            .iter()
+            .enumerate()
+            .map(|(place, (name, value))| match place {
+                1 => format!("{gap}\"{name}\":{value}"),
+                _ => format!("\"{name}\":{value}"),
+            })
+            .collect();
+        format!("{{{}}}", joined.join(","))
+    }
+
+    fn line_of_length(members: &[(&str, String)], length: usize) -> String {
+        let spaces = " ".repeat(length - member_line(members).len());
+        let line = gapped_line(members, &spaces);
+        assert_eq!(line.len(), length);
+        line
+    }
+
+    fn without_member(
+        members: &[(&'static str, String)],
+        name: &str,
+    ) -> Vec<(&'static str, String)> {
+        let mut kept = members.to_vec();
+        kept.retain(|(member, _)| *member != name);
+        assert_eq!(kept.len() + 1, members.len(), "no single member {name}");
+        kept
+    }
+
+    fn refusals_of(line: &[u8]) -> [Option<Refusal>; 4] {
+        [
+            parse_request(line).err(),
+            parse_answer(line).err(),
+            parse_close(line).err(),
+            parse_close_answer(line).err(),
+        ]
+    }
+
+    fn listed_request() -> Request {
+        let listed = |text: &str| Token::new(text).expect("a listed token");
+        Request {
+            work: listed("w-1"),
+            class: listed("build"),
+            agent: listed("claude"),
+            model: Name::of("claude-opus"),
+            expected: None,
+            session: None,
+        }
+    }
+
+    fn members_of_each_type() -> [Vec<(&'static str, String)>; 6] {
+        [
+            request_members(),
+            grant_members(),
+            wait_members(),
+            deny_members(),
+            close_members(),
+            closed_members(),
+        ]
+    }
+
+    fn type_refusals(members: &[(&str, String)], own: Option<Refusal>) -> [Option<Refusal>; 4] {
+        let kind = members.iter().find(|(name, _)| *name == "type");
+        let reads = match kind.map(|(_, raw)| raw.as_str()) {
+            Some("\"request\"") => [true, false, false, false],
+            Some("\"grant\"" | "\"wait\"") => [false, true, false, false],
+            Some("\"deny\"") => [false, true, false, true],
+            Some("\"close\"") => [false, false, true, false],
+            Some("\"closed\"") => [false, false, false, true],
+            other => panic!("no reader reads the type {other:?}"),
+        };
+        let unknown = Some(Refusal::UnknownType);
+        reads.map(|read| if read { own } else { unknown })
+    }
+
+    fn with_markers(members: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
+        let mut marked = members.to_vec();
+        marked.push(("zq-marker-71", quoted("zq-value-93")));
+        marked
+    }
+
+    fn listed_token(text: &str) -> Token {
+        Token::new(text).expect("a listed token")
+    }
+
+    fn listed_time(unix_seconds: u64) -> Time {
+        Time::from_unix(unix_seconds).expect("a listed time")
+    }
+
+    fn listed_grant() -> Grant {
+        let pool = Name::of("claude-max-b");
+        let profile = None;
+        Grant {
+            work: listed_token("w-1"),
+            grant: listed_token("g-1"),
+            binding: Some(Binding { pool, profile }),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn listed_wait() -> Wait {
+        Wait {
+            work: listed_token("w-1"),
+            until: listed_time(1_796_720_400),
+            reason: listed_token("pools-busy"),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn listed_deny() -> Deny {
+        Deny {
+            work: Some(listed_token("w-1")),
+            reason: listed_token("work-open"),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn answer_as_of(answer: Answer, as_of: Option<Time>) -> Answer {
+        match answer {
+            Answer::Grant(grant) => Answer::Grant(Grant { as_of, ..grant }),
+            Answer::Wait(wait) => Answer::Wait(Wait { as_of, ..wait }),
+            Answer::Deny(deny) => Answer::Deny(Deny { as_of, ..deny }),
+        }
+    }
+
+    fn one_line(line: String) -> String {
+        let broken = line.contains('\r') || line.contains('\n');
+        assert!(!broken, "a line break");
+        assert!(line.len() <= MAX_LINE_BYTES, "{} bytes", line.len());
+        line
+    }
+
+    #[test]
+    fn a_token_is_one_to_128_listed_characters() {
+        let longest = "t".repeat(128);
+        for text in ["a", longest.as_str(), "a._:/@+-"] {
+            let token = Token::new(text).expect("a listed token is built");
+            assert_eq!(token.as_str(), text);
+        }
+        let too_long = "t".repeat(129);
+        for text in ["", too_long.as_str(), "a b", "a\u{dc}", "-a", "a!b"] {
+            assert_eq!(Token::new(text), None, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_text_when_it_fits_and_its_digest_past_that() {
+        let fits = "n".repeat(1_024);
+        assert_eq!(Name::of(&fits).text(), Some(fits.as_str()));
+        let past = "n".repeat(1_025);
+        let name = Name::of(&past);
+        assert_eq!(name.text(), None);
+        let mut expected = String::new();
+        for byte in Sha256::digest(past.as_bytes()).iter() {
+            expected.push_str(&format!("{byte:02x}"));
+        }
+        assert_eq!(name.sha256(), expected);
+        for text in ["sess-\u{dc}NI-0042", ""] {
+            assert_eq!(Name::of(text).text(), Some(text));
+        }
+    }
+
+    #[test]
+    fn a_name_given_both_ways_or_as_text_past_the_bound_is_malformed() {
+        let request = request_members();
+        let model_digest = quoted(&Name::of("claude-opus").sha256());
+        let past = quoted(&"s".repeat(1_025));
+        let refused = [
+            with_member(&request, "model_sha256", &model_digest),
+            with_member(&request, "model", "null"),
+            with_member(&request, "session", &past),
+        ];
+        for members in refused {
+            let read = parse_request(member_line(&members).as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{members:?}");
+        }
+        let pool_digest = quoted(&Name::of("claude-max-b").sha256());
+        let pool_both = with_member(&grant_members(), "pool_sha256", &pool_digest);
+        let read = parse_answer(member_line(&pool_both).as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed));
+
+        let line = member_line(&request);
+        let read = parse_request(line.as_bytes()).expect("model alone");
+        assert_eq!(read.model, Name::of("claude-opus"));
+        let fits = quoted(&"s".repeat(1_024));
+        let line = member_line(&with_member(&request, "session", &fits));
+        let read = parse_request(line.as_bytes()).expect("session fits");
+        assert_eq!(read.session, Some(Name::of(&"s".repeat(1_024))));
+        let line = member_line(&grant_members());
+        let Ok(Answer::Grant(grant)) = parse_answer(line.as_bytes()) else {
+            panic!("the grant with its pool alone reads");
+        };
+        let pool = grant.binding.map(|binding| binding.pool);
+        assert_eq!(pool, Some(Name::of("claude-max-b")));
+    }
+
+    #[test]
+    fn a_digest_names_the_text_it_was_made_from() {
+        let made_from = |last: char| format!("{}{last}", "d".repeat(1_999));
+        let text = made_from('a');
+        let other = made_from('b');
+        assert_eq!((text.len(), other.len()), (2_000, 2_000));
+        let name = Name::of(&text);
+        assert_eq!(name.text(), None);
+        assert!(name.names(&text));
+        assert!(!name.names(&other));
+        let sha256 = name.sha256();
+        let digest = Name::from_sha256(&sha256).expect("a digest");
+        assert!(digest.names(&text));
+        assert!(!digest.names(&other));
+        let short = Name::of("claude-max-b");
+        assert!(short.names("claude-max-b"));
+        assert!(!short.names("claude-max-c"));
+    }
+
+    #[test]
+    fn a_digest_is_sixty_four_lowercase_hex_digits() {
+        let sixteen = "0123456789abcdef";
+        let digits = sixteen.repeat(4);
+        let read = Name::from_sha256(&digits).map(|name| name.sha256());
+        assert_eq!(read.as_deref(), Some(digits.as_str()));
+        let short = format!("{}0123456789abcde", sixteen.repeat(3));
+        let long = format!("{digits}0");
+        let upper = digits.to_uppercase();
+        let with_g = format!("0123456789abcdeg{}", sixteen.repeat(3));
+        let lengths = [short.len(), long.len(), upper.len(), with_g.len()];
+        assert_eq!(lengths, [63, 65, 64, 64]);
+        for digest in [short, long, upper, with_g] {
+            assert_eq!(Name::from_sha256(&digest), None, "{digest}");
+        }
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        assert_eq!(Name::of("").sha256(), empty);
+    }
+
+    #[test]
+    fn a_profile_is_one_to_98301_bytes() {
+        let longest = "p".repeat(98_301);
+        let euros = "\u{20ac}".repeat(32_767);
+        assert_eq!(euros.len(), 98_301);
+        for text in ["p", longest.as_str(), euros.as_str()] {
+            let profile = Profile::new(text).expect("in the bound");
+            assert_eq!(profile.as_str(), text);
+        }
+        let too_long = "p".repeat(98_302);
+        let accents = "\u{e9}".repeat(49_151);
+        assert_eq!(accents.len(), 98_302);
+        for text in ["", too_long.as_str(), accents.as_str()] {
+            assert!(Profile::new(text).is_none(), "{} bytes", text.len());
+        }
+    }
+
+    #[test]
+    fn dollars_are_whole_millionths_on_the_wire() {
+        let request = request_members();
+        for raw in ["1.5", "1e3", "-1", "\"5\"", "1000000000001"] {
+            let line = member_line(&with_member(&request, "expected_usd_micros", raw));
+            let read = parse_request(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{raw}");
+        }
+        for (raw, micros) in [("1000000000000", MAX_USD_MICROS), ("0", 0)] {
+            let line = member_line(&with_member(&request, "expected_usd_micros", raw));
+            let read = parse_request(line.as_bytes()).expect("whole millionths");
+            assert_eq!(read.expected.map(UsdMicros::get), Some(micros), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_known_zero_cost_is_zero_and_an_unknown_one_is_null() {
+        let cases = [(UsdMicros::new(0), "0", Some(0)), (None, "null", None)];
+        for (cost, raw, micros) in cases {
+            let close = Close {
+                grant: Token::new("g-1").expect("a token"),
+                outcome: Outcome::Held,
+                cost,
+            };
+            let line = member_line(&with_member(&close_members(), "cost_usd_micros", raw));
+            assert_eq!(close.render(), line);
+            let read = parse_close(line.as_bytes()).expect("a close");
+            assert_eq!(read.cost.map(UsdMicros::get), micros, "{raw}");
+            assert_eq!(read, close);
+        }
+    }
+
+    #[test]
+    fn a_recorded_dollar_figure_becomes_whole_millionths_by_one_rule() {
+        let rounded = [
+            (0.0, 0),
+            (2.1939, 2_193_900),
+            (0.0000006, 1),
+            (0.0000004, 0),
+            (0.0000015, 2),
+            (1_000_000.0, MAX_USD_MICROS),
+        ];
+        for (usd, micros) in rounded {
+            let read = UsdMicros::from_usd(usd).map(UsdMicros::get);
+            assert_eq!(read, Some(micros), "{usd}");
+        }
+        for usd in [f64::NAN, f64::INFINITY, -0.01, 1_000_000.01] {
+            assert_eq!(UsdMicros::from_usd(usd), None, "{usd}");
+        }
+    }
+
+    #[test]
+    fn a_time_reads_only_in_the_one_spelling_it_is_written_in() {
+        let line = closed_line_at("2026-12-08T05:10:00Z");
+        let Ok(CloseAnswer::Closed(closed)) = parse_close_answer(line.as_bytes()) else {
+            panic!("the closed answer reads");
+        };
+        assert_eq!(closed.at.unix_seconds(), 1_796_706_600);
+        let refused = [
+            "2026-12-08T05:10:00+00:00",
+            "2026-12-08T05:10:00.000Z",
+            "2026-12-08t05:10:00Z",
+            "2026-12-08T05:10:00z",
+            "2026-02-30T00:00:00Z",
+        ];
+        for at in refused {
+            let read = parse_close_answer(closed_line_at(at).as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_time_past_9999_cannot_be_built() {
+        let last = Time::from_unix(253_402_300_799).expect("the last second");
+        let closed = CloseAnswer::Closed(Closed {
+            grant: Token::new("g-1").expect("a token"),
+            at: last,
+        });
+        assert_eq!(closed.render(), closed_line_at("9999-12-31T23:59:59Z"));
+        assert_eq!(Time::from_unix(253_402_300_800), None);
+        let read = parse_close_answer(closed_line_at("10000-01-01T00:00:00Z").as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed));
+    }
+
+    #[test]
+    fn an_outcome_is_one_of_the_five_written_here() {
+        let outcomes = [
+            ("held", Outcome::Held),
+            ("not-held", Outcome::NotHeld),
+            ("limited", Outcome::Limited { resets_at: None }),
+            ("not-started", Outcome::NotStarted),
+            ("unknown", Outcome::Unknown),
+        ];
+        for (word, outcome) in outcomes {
+            let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes()).expect("one of the five");
+            assert_eq!(read.outcome, outcome, "{word}");
+        }
+        for word in ["Held", "HELD", "not_held", "notheld", "limited "] {
+            let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{word:?}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_reason_code_is_kept_as_given() {
+        let reason = quoted("budget-spent:night");
+        let deny = member_line(&with_member(&deny_members(), "reason", &reason));
+        let Ok(Answer::Deny(read)) = parse_answer(deny.as_bytes()) else {
+            panic!("the deny answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(Answer::Deny(read).render(), deny);
+        let Ok(CloseAnswer::Deny(read)) = parse_close_answer(deny.as_bytes()) else {
+            panic!("the deny close answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(CloseAnswer::Deny(read).render(), deny);
+        let wait = member_line(&with_member(&wait_members(), "reason", &reason));
+        let Ok(Answer::Wait(read)) = parse_answer(wait.as_bytes()) else {
+            panic!("the wait answer reads");
+        };
+        assert_eq!(read.reason.as_str(), "budget-spent:night");
+        assert_eq!(Answer::Wait(read).render(), wait);
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_line_too_long_whatever_it_holds() {
+        let request = line_of_length(&request_members(), PUBLISHED_LINE_BYTES + 1);
+        let lines = [
+            ("0xff bytes", vec![0xff; PUBLISHED_LINE_BYTES + 1]),
+            ("spaces", vec![b' '; PUBLISHED_LINE_BYTES + 1]),
+            ("a padded request", request.into_bytes()),
+        ];
+        for (what, line) in lines {
+            assert_eq!(line.len(), PUBLISHED_LINE_BYTES + 1, "{what}");
+            let refused = refusals_of(&line);
+            assert_eq!(refused, [Some(Refusal::LineTooLong); 4], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_read() {
+        let request = request_members();
+        let line = line_of_length(&request, PUBLISHED_LINE_BYTES);
+        let read = parse_request(line.as_bytes());
+        assert_eq!(read, Ok(listed_request()));
+        let line = line_of_length(&request, PUBLISHED_LINE_BYTES + 1);
+        let read = parse_request(line.as_bytes());
+        assert_eq!(read, Err(Refusal::LineTooLong));
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_unreadable() {
+        let members = owned_members(&[("protocol", "2"), ("ignored", "\"?\"")]);
+        let mut line = member_line(&members).into_bytes();
+        for byte in &mut line {
+            if *byte == b'?' {
+                *byte = 0xff;
+            }
+        }
+        assert!(from_utf8(&line).is_err());
+        assert_eq!(refusals_of(&line), [Some(Refusal::Unreadable); 4]);
+    }
+
+    #[test]
+    fn a_line_break_anywhere_is_unreadable() {
+        let request = request_members();
+        let line = member_line(&request);
+        assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
+        let broken = [
+            format!("\r{line}"),
+            format!("{line}\r"),
+            format!("{line}\n"),
+            format!("{line}\r\n"),
+            gapped_line(&request, "\n"),
+        ];
+        for line in broken {
+            assert_eq!(line.replace(['\r', '\n'], ""), member_line(&request));
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_one_json_object_is_unreadable() {
+        let request = member_line(&request_members());
+        let unclosed = request.strip_suffix('}').expect("a closed line");
+        let version_one = member_line(&owned_members(&[("protocol", "1")]));
+        let lines = [
+            String::from("[2]"),
+            format!("[{version_one}]"),
+            format!("{request}{request}"),
+            quoted("request"),
+            String::new(),
+            String::from("   "),
+            unclosed.to_owned(),
+        ];
+        for line in lines {
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_unreadable() {
+        let request = request_members();
+        let unread = [
+            "1.0",
+            "1e0",
+            "-0",
+            "-1",
+            "\"1\"",
+            "null",
+            "4294967296",
+            "18446744073709551616",
+        ];
+        let mut lists: Vec<_> = unread
+            .iter()
+            .map(|raw| with_member(&request, "protocol", raw))
+            .collect();
+        lists.push(without_member(&request, "protocol"));
+        let mut twice = request.clone();
+        twice.push(("protocol", String::from("1")));
+        lists.push(twice);
+        for members in lists {
+            let line = member_line(&members);
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line}");
+        }
+    }
+
+    #[test]
+    fn another_version_is_refused_as_that_before_type_or_members_are_judged() {
+        let newer = owned_members(&[("protocol", "2"), ("type", "7"), ("new", "true")]);
+        let zero = owned_members(&[("protocol", "0")]);
+        let last = owned_members(&[("protocol", "4294967295"), ("type", "\"request\"")]);
+        for (members, found) in [(newer, 2), (zero, 0), (last, u32::MAX)] {
+            let line = member_line(&members);
+            let refused = Some(Refusal::UnsupportedVersion { found });
+            assert_eq!(refusals_of(line.as_bytes()), [refused; 4], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_type_that_is_missing_repeated_or_not_text_is_malformed() {
+        let request = request_members();
+        let line = member_line(&request);
+        assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
+        let mut twice = request.clone();
+        twice.push(("type", quoted("request")));
+        let lists = [
+            without_member(&request, "type"),
+            twice,
+            with_member(&request, "type", "7"),
+            with_member(&request, "type", "null"),
+        ];
+        for members in lists {
+            let line = member_line(&members);
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Malformed); 4], "{line}");
+        }
+    }
+
+    #[test]
+    fn a_type_the_exchange_does_not_have_is_unknown_type() {
+        let maybe = with_member(&deny_members(), "type", &quoted("maybe"));
+        let line = member_line(&maybe);
+        let refused = refusals_of(line.as_bytes());
+        assert_eq!(refused, [Some(Refusal::UnknownType); 4], "{line}");
+        for members in members_of_each_type() {
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            assert_eq!(read, type_refusals(&members, None), "{line}");
+        }
+        let close = member_line(&close_members());
+        let request = member_line(&request_members());
+        let grant = member_line(&grant_members());
+        let closed = member_line(&closed_members());
+        let refused = [
+            parse_request(close.as_bytes()).err(),
+            parse_close(request.as_bytes()).err(),
+            parse_close_answer(grant.as_bytes()).err(),
+            parse_answer(closed.as_bytes()).err(),
+        ];
+        assert_eq!(refused, [Some(Refusal::UnknownType); 4]);
+    }
+
+    #[test]
+    fn an_unknown_member_is_malformed() {
+        for mut members in members_of_each_type() {
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            assert_eq!(read, type_refusals(&members, None), "{line}");
+            members.push(("extra", String::from("null")));
+            let line = member_line(&members);
+            let read = refusals_of(line.as_bytes());
+            let refused = type_refusals(&members, Some(Refusal::Malformed));
+            assert_eq!(read, refused, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_missing_member_is_malformed_even_where_null_is_allowed() {
+        let left_out = [
+            (request_members(), "model"),
+            (request_members(), "model_sha256"),
+            (request_members(), "expected_usd_micros"),
+            (request_members(), "session"),
+            (request_members(), "session_sha256"),
+            (request_members(), "work"),
+            (grant_members(), "pool"),
+            (grant_members(), "pool_sha256"),
+            (grant_members(), "profile"),
+            (grant_members(), "as_of"),
+            (wait_members(), "as_of"),
+            (deny_members(), "work"),
+            (deny_members(), "as_of"),
+            (close_members(), "cost_usd_micros"),
+            (close_members(), "resets_at"),
+        ];
+        for (members, name) in left_out {
+            let whole = refusals_of(member_line(&members).as_bytes());
+            assert_eq!(whole, type_refusals(&members, None), "{name}");
+            let line = member_line(&without_member(&members, name));
+            let read = refusals_of(line.as_bytes());
+            let refused = type_refusals(&members, Some(Refusal::Malformed));
+            assert_eq!(read, refused, "{name}: {line}");
+        }
+    }
+
+    #[test]
+    fn a_repeated_member_is_malformed() {
+        let request = with_member(&request_members(), "session", &quoted("sess-1"));
+        let line = member_line(&request);
+        let read = parse_request(line.as_bytes()).expect("each member once");
+        assert_eq!(read.session, Some(Name::of("sess-1")));
+        for name in ["work", "session"] {
+            let once = request.iter().find(|(member, _)| *member == name);
+            let raw = once.map(|(_, raw)| raw.clone()).expect("listed");
+            let mut twice = request.clone();
+            twice.push((name, raw));
+            let line = member_line(&twice);
+            let read = parse_request(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_holds_no_text_from_the_line() {
+        let markers = ["zq-marker-71", "zq-value-93"];
+        let request = request_members();
+        let versioned = with_member(&request, "protocol", &quoted("zq-value-93"));
+        let numbered = with_member(&request, "type", "7");
+        let typed = with_member(&request, "type", &quoted("zq-value-93"));
+        let priced = with_member(&request, "expected_usd_micros", &quoted("zq-value-93"));
+        let misnamed = with_member(&request, "work", &quoted("zq-marker-71!"));
+        let misnamed = with_member(&misnamed, "session", &quoted("zq-value-93"));
+        let malformed = type_refusals(&request, Some(Refusal::Malformed));
+        let lines = [
+            (with_markers(&versioned), [Some(Refusal::Unreadable); 4]),
+            (with_markers(&numbered), [Some(Refusal::Malformed); 4]),
+            (with_markers(&typed), [Some(Refusal::UnknownType); 4]),
+            (with_markers(&request), malformed),
+            (with_markers(&priced), malformed),
+            (misnamed, malformed),
+        ];
+        for (members, refusals) in lines {
+            let line = member_line(&members);
+            for marker in markers {
+                assert!(line.contains(marker), "{marker} in {line}");
+            }
+            let read = refusals_of(line.as_bytes());
+            for refusal in read.into_iter().flatten() {
+                let shown = format!("{refusal} {refusal:?}");
+                for marker in markers {
+                    assert!(!shown.contains(marker), "{marker} in {shown}");
+                }
+            }
+            assert_eq!(read, refusals, "{line}");
+        }
+    }
+
+    #[test]
+    fn every_refusal_has_its_own_reason() {
+        let version = Refusal::UnsupportedVersion { found: 2 };
+        let refusals = [
+            (Refusal::LineTooLong, "line-too-long"),
+            (Refusal::Unreadable, "unreadable"),
+            (version, "unsupported-version"),
+            (Refusal::UnknownType, "unknown-type"),
+            (Refusal::Malformed, "malformed"),
+        ];
+        for (refusal, reason) in refusals {
+            assert_eq!(Some(refusal.reason()), Token::new(reason), "{refusal:?}");
+        }
+        for found in [0, 1, 2, u32::MAX] {
+            let reason = Refusal::UnsupportedVersion { found }.reason();
+            assert_eq!(reason.as_str(), "unsupported-version", "{found}");
+        }
+        let mut given: Vec<String> = refusals
+            .iter()
+            .map(|(refusal, _)| refusal.reason().as_str().to_owned())
+            .collect();
+        given.sort();
+        given.dedup();
+        assert_eq!(given.len(), 5);
+    }
+
+    #[test]
+    fn text_is_written_in_printable_ascii_one_way() {
+        let text = "\"\\\u{7f}\n\u{1b}\u{202e}\u{1f600}\u{e9}";
+        let request = Request {
+            session: Some(Name::of(text)),
+            ..listed_request()
+        };
+        let written = concat!(
+            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","agent":"claude","#,
+            r#""model":"claude-opus","model_sha256":null,"expected_usd_micros":null,"#,
+            r#""session":"\"\\\u007f\u000a\u001b\u202e\ud83d\ude00\u00e9","#,
+            r#""session_sha256":null}"#,
+        );
+        let line = request.render();
+        assert_eq!(line, written);
+        let printable = line.bytes().all(|byte| (0x20..=0x7e).contains(&byte));
+        assert!(printable, "{line}");
+        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+    }
+
+    #[test]
+    fn text_reads_back_exactly_whatever_escapes_spell_it() {
+        let request = request_members();
+        let spellings = [
+            (r#""\n""#, "\n"),
+            (r#""\u000a""#, "\n"),
+            ("\"\u{e9}\"", "\u{e9}"),
+            (r#""\u00e9""#, "\u{e9}"),
+        ];
+        for (raw, text) in spellings {
+            let line = member_line(&with_member(&request, "session", raw));
+            let read = parse_request(line.as_bytes()).expect("the session reads");
+            assert_eq!(read.session, Some(Name::of(text)), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_longest_message_of_each_type_fits_one_line() {
+        let token = listed_token(&"t".repeat(MAX_TOKEN_BYTES));
+        let name = Name::of(&"\u{1}".repeat(MAX_NAME_TEXT_BYTES));
+        assert_eq!(name.text().map(str::len), Some(MAX_NAME_TEXT_BYTES));
+        let profile = Profile::new(&"\u{1}".repeat(MAX_PROFILE_BYTES));
+        assert!(profile.is_some(), "the longest profile is built");
+        let most = UsdMicros::new(MAX_USD_MICROS);
+        assert!(most.is_some(), "the most dollars are built");
+        let last = listed_time(LAST_SECOND);
+        let request = Request {
+            work: token.clone(),
+            class: token.clone(),
+            agent: token.clone(),
+            model: name.clone(),
+            expected: most,
+            session: Some(name.clone()),
+        };
+        let line = one_line(request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+        let deny = Deny {
+            work: Some(token.clone()),
+            reason: token.clone(),
+            at: last,
+            as_of: Some(last),
+        };
+        let pool = name;
+        let answers = [
+            Answer::Grant(Grant {
+                work: token.clone(),
+                grant: token.clone(),
+                binding: Some(Binding { pool, profile }),
+                at: last,
+                as_of: Some(last),
+            }),
+            Answer::Wait(Wait {
+                work: token.clone(),
+                until: last,
+                reason: token.clone(),
+                at: last,
+                as_of: Some(last),
+            }),
+            Answer::Deny(deny.clone()),
+        ];
+        for answer in answers {
+            let line = one_line(answer.render());
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
+        }
+        let resets_at = Some(last);
+        let close = Close {
+            grant: token.clone(),
+            outcome: Outcome::Limited { resets_at },
+            cost: most,
+        };
+        let line = one_line(close.render());
+        assert_eq!(parse_close(line.as_bytes()), Ok(close));
+        let closed = Closed {
+            grant: token,
+            at: last,
+        };
+        for answer in [CloseAnswer::Closed(closed), CloseAnswer::Deny(deny)] {
+            let line = one_line(answer.render());
+            assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer));
+        }
+    }
+
+    #[test]
+    fn every_type_renders_to_one_line_that_reads_back_equal() {
+        let by_digest = |letter: &str| Name::of(&letter.repeat(1_025));
+        let sessions = [None, Some(Name::of("sess-1")), Some(by_digest("s"))];
+        for model in [Name::of("claude-opus"), by_digest("m")] {
+            for session in &sessions {
+                for expected in [None, UsdMicros::new(2_193_900)] {
+                    let request = Request {
+                        model: model.clone(),
+                        expected,
+                        session: session.clone(),
+                        ..listed_request()
+                    };
+                    let line = one_line(request.render());
+                    assert_eq!(parse_request(line.as_bytes()), Ok(request), "{line}");
+                }
+            }
+        }
+        let bound = |pool, profile| Some(Binding { pool, profile });
+        let profile = Profile::new("/home/u/.claude-b");
+        let bindings = [
+            None,
+            bound(Name::of("claude-max-b"), None),
+            bound(Name::of("claude-max-b"), profile.clone()),
+            bound(by_digest("p"), profile),
+        ];
+        let mut answers = vec![Answer::Wait(listed_wait())];
+        for binding in bindings {
+            let grant = Grant {
+                binding,
+                ..listed_grant()
+            };
+            answers.push(Answer::Grant(grant));
+        }
+        let workless = Deny {
+            work: None,
+            ..listed_deny()
+        };
+        let mut close_answers = Vec::new();
+        for deny in [listed_deny(), workless] {
+            answers.push(Answer::Deny(deny.clone()));
+            close_answers.push(CloseAnswer::Deny(deny));
+        }
+        let reading = Some(listed_time(1_796_704_200));
+        for answer in answers {
+            for as_of in [None, reading] {
+                let answer = answer_as_of(answer.clone(), as_of);
+                let line = one_line(answer.render());
+                assert_eq!(parse_answer(line.as_bytes()), Ok(answer), "{line}");
+            }
+        }
+        let reset = Some(listed_time(1_796_720_400));
+        let outcomes = [
+            Outcome::Held,
+            Outcome::NotHeld,
+            Outcome::Limited { resets_at: None },
+            Outcome::Limited { resets_at: reset },
+            Outcome::NotStarted,
+            Outcome::Unknown,
+        ];
+        for outcome in outcomes {
+            for cost in [None, UsdMicros::new(0), UsdMicros::new(2_193_900)] {
+                let close = Close {
+                    grant: listed_token("g-1"),
+                    outcome,
+                    cost,
+                };
+                let line = one_line(close.render());
+                assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+            }
+        }
+        let closed = Closed {
+            grant: listed_token("g-1"),
+            at: listed_time(1_796_706_600),
+        };
+        close_answers.push(CloseAnswer::Closed(closed));
+        for answer in close_answers {
+            let line = one_line(answer.render());
+            assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_grant_binds_a_pool_or_nothing_and_never_a_profile_alone() {
+        let grant = grant_members();
+        let path = quoted("/home/u/.claude-b");
+        let no_pool = with_member(&grant, "pool", "null");
+        let line = member_line(&with_member(&no_pool, "profile", &path));
+        let read = parse_answer(line.as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        let line = member_line(&grant);
+        let Ok(Answer::Grant(pooled)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with a pool and no profile reads: {line}");
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = None;
+        assert_eq!(pooled.binding, Some(Binding { pool, profile }));
+        let line = member_line(&with_member(&grant, "profile", &path));
+        let Ok(Answer::Grant(profiled)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with a pool and a profile reads: {line}");
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = Profile::new("/home/u/.claude-b");
+        assert_eq!(profiled.binding, Some(Binding { pool, profile }));
+        let line = member_line(&no_pool);
+        let Ok(Answer::Grant(unbound)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with neither reads: {line}");
+        };
+        assert_eq!(unbound.binding, None);
+    }
+
+    #[test]
+    fn a_wait_names_its_time() {
+        let wait = wait_members();
+        let line = member_line(&wait);
+        let Ok(Answer::Wait(read)) = parse_answer(line.as_bytes()) else {
+            panic!("a wait with its time reads: {line}");
+        };
+        assert_eq!(read.until, listed_time(1_796_720_400));
+        assert_eq!(read, listed_wait());
+        let lines = [
+            member_line(&with_member(&wait, "until", "null")),
+            member_line(&without_member(&wait, "until")),
+        ];
+        for line in lines {
+            let read = parse_answer(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_answer_may_rest_on_no_dated_reading() {
+        let reading = Some(listed_time(1_796_704_200));
+        let dated = quoted("2026-12-08T04:30:00Z");
+        let answers = [
+            (Answer::Grant(listed_grant()), grant_members()),
+            (Answer::Wait(listed_wait()), wait_members()),
+            (Answer::Deny(listed_deny()), deny_members()),
+        ];
+        for (undated, members) in answers {
+            let line = undated.render();
+            assert!(line.contains("\"as_of\":null"), "{line}");
+            assert_eq!(line, member_line(&members));
+            assert_eq!(parse_answer(line.as_bytes()), Ok(undated.clone()));
+            let answer = answer_as_of(undated, reading);
+            let line = answer.render();
+            let expected = member_line(&with_member(&members, "as_of", &dated));
+            assert_eq!(line, expected);
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
+        }
+    }
+
+    #[test]
+    fn only_a_limited_close_carries_a_reset() {
+        let reset = quoted("2026-12-08T09:00:00Z");
+        let close = with_member(&close_members(), "resets_at", &reset);
+        for word in ["held", "not-held", "not-started", "unknown"] {
+            let line = member_line(&with_member(&close, "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+        let limited = with_member(&close, "outcome", &quoted("limited"));
+        let at = Some(listed_time(1_796_720_400));
+        for (raw, resets_at) in [(reset, at), (String::from("null"), None)] {
+            let line = member_line(&with_member(&limited, "resets_at", &raw));
+            let read = parse_close(line.as_bytes()).expect("a limited close");
+            assert_eq!(read.outcome, Outcome::Limited { resets_at }, "{line}");
+        }
+    }
+
+    #[test]
+    fn the_rendered_lines_are_the_ones_section_27_gives() {
+        let section = include_str!("../../design/27_design_capacity_protocol.md");
+        let in_section = |what: &str, rendered: &str| {
+            let found = section.lines().any(|line| line == rendered);
+            assert!(found, "no line of section 27 is the {what}: {rendered}");
+        };
+        let work = listed_token("run-01m9:build");
+        let request = Request {
+            work: work.clone(),
+            class: listed_token("implement"),
+            agent: listed_token("claude-code"),
+            model: Name::of("claude-opus-5-5"),
+            expected: UsdMicros::new(2_500_000),
+            session: Some(Name::of("sess-\u{dc}NI-0042")),
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = Profile::new(r"C:\Users\ci\.claude-b");
+        let grant = Answer::Grant(Grant {
+            work: work.clone(),
+            grant: listed_token("g-0001"),
+            binding: Some(Binding { pool, profile }),
+            at: listed_time(1_796_704_200),
+            as_of: Some(listed_time(1_796_703_912)),
+        });
+        let wait = Answer::Wait(Wait {
+            work: work.clone(),
+            until: listed_time(1_796_720_400),
+            reason: listed_token("pools-busy"),
+            at: listed_time(1_796_704_200),
+            as_of: None,
+        });
+        let deny = Answer::Deny(Deny {
+            work: Some(work),
+            reason: listed_token("work-open"),
+            at: listed_time(1_796_704_260),
+            as_of: None,
+        });
+        let resets_at = Some(listed_time(1_796_720_400));
+        let close = Close {
+            grant: listed_token("g-0001"),
+            outcome: Outcome::Limited { resets_at },
+            cost: UsdMicros::new(2_193_900),
+        };
+        let closed = CloseAnswer::Closed(Closed {
+            grant: listed_token("g-0001"),
+            at: listed_time(1_796_706_600),
+        });
+        let line = request.render();
+        in_section("request", &line);
+        assert_eq!(parse_request(line.as_bytes()), Ok(request), "request");
+        for (what, answer) in [("grant", grant), ("wait", wait), ("deny", deny)] {
+            let line = answer.render();
+            in_section(what, &line);
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer), "{what}");
+        }
+        let line = close.render();
+        in_section("close", &line);
+        assert_eq!(parse_close(line.as_bytes()), Ok(close), "close");
+        let line = closed.render();
+        in_section("closed answer", &line);
+        assert_eq!(parse_close_answer(line.as_bytes()), Ok(closed), "closed");
+    }
+}

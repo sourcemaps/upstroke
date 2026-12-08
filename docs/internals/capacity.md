@@ -24,8 +24,11 @@ capacity` and `validate` reach the same rules through
 `capacity::machine::gather`, which reads every run in scope by the reader of
 its log's schema.
 
-Since 2026-11-23 the module has three children, each with its own rustdoc in
-its source rather than a notes file. `src/capacity/evidence.rs` is where the
+Since 2026-11-23 the module has had children, and it now has four. Three keep
+their rustdoc in their source rather than a notes file. The fourth,
+`src/capacity/protocol.rs`, the capacity handler's protocol (§27), has its
+notes in `docs/internals/capacity/protocol.md`.
+`src/capacity/evidence.rs` is where the
 fold's rules are applied: a log is first reduced to evidence that names pools
 and nothing else, so that the logs of several runs can be put in one sequence,
 and `observe`, `observe_topology` and `exhausted_pools_of` below are one call
