@@ -16,6 +16,7 @@ use crate::topology::events::TopologyEvent;
 
 pub mod evidence;
 pub mod machine;
+pub mod protocol;
 pub mod usage;
 
 pub use self::machine::{Gathered, Scope};
