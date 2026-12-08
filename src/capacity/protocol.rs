@@ -1005,6 +1005,64 @@ mod tests {
         marked
     }
 
+    // A token or a time the tests list, which must be one.
+    fn listed_token(text: &str) -> Token {
+        Token::new(text).expect("a listed token")
+    }
+
+    fn listed_time(unix_seconds: u64) -> Time {
+        Time::from_unix(unix_seconds).expect("a listed time")
+    }
+
+    // The grant, wait and deny that `grant_members`, `wait_members` and `deny_members` list.
+    fn listed_grant() -> Grant {
+        let pool = Name::of("claude-max-b");
+        let profile = None;
+        Grant {
+            work: listed_token("w-1"),
+            grant: listed_token("g-1"),
+            binding: Some(Binding { pool, profile }),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn listed_wait() -> Wait {
+        Wait {
+            work: listed_token("w-1"),
+            until: listed_time(1_796_720_400),
+            reason: listed_token("pools-busy"),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn listed_deny() -> Deny {
+        Deny {
+            work: Some(listed_token("w-1")),
+            reason: listed_token("work-open"),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    // The answer with the given `as_of` in place of its own.
+    fn answer_as_of(answer: Answer, as_of: Option<Time>) -> Answer {
+        match answer {
+            Answer::Grant(grant) => Answer::Grant(Grant { as_of, ..grant }),
+            Answer::Wait(wait) => Answer::Wait(Wait { as_of, ..wait }),
+            Answer::Deny(deny) => Answer::Deny(Deny { as_of, ..deny }),
+        }
+    }
+
+    // The rendered line, checked to be one line: no CR or LF, and no longer than the limit.
+    fn one_line(line: String) -> String {
+        let broken = line.contains('\r') || line.contains('\n');
+        assert!(!broken, "a line break");
+        assert!(line.len() <= MAX_LINE_BYTES, "{} bytes", line.len());
+        line
+    }
+
     #[test]
     fn a_token_is_one_to_128_listed_characters() {
         let longest = "t".repeat(128);
@@ -1528,5 +1586,277 @@ mod tests {
         given.sort();
         given.dedup();
         assert_eq!(given.len(), 5);
+    }
+
+    #[test]
+    fn text_is_written_in_printable_ascii_one_way() {
+        let text = "\"\\\u{7f}\n\u{1b}\u{202e}\u{1f600}\u{e9}";
+        let request = Request {
+            session: Some(Name::of(text)),
+            ..listed_request()
+        };
+        let written = concat!(
+            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","agent":"claude","#,
+            r#""model":"claude-opus","model_sha256":null,"expected_usd_micros":null,"#,
+            r#""session":"\"\\\u007f\u000a\u001b\u202e\ud83d\ude00\u00e9","#,
+            r#""session_sha256":null}"#,
+        );
+        let line = request.render();
+        assert_eq!(line, written);
+        let printable = line.bytes().all(|byte| (0x20..=0x7e).contains(&byte));
+        assert!(printable, "{line}");
+        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+    }
+
+    #[test]
+    fn text_reads_back_exactly_whatever_escapes_spell_it() {
+        let request = request_members();
+        let spellings = [
+            (r#""\n""#, "\n"),
+            (r#""\u000a""#, "\n"),
+            ("\"\u{e9}\"", "\u{e9}"),
+            (r#""\u00e9""#, "\u{e9}"),
+        ];
+        for (raw, text) in spellings {
+            let line = member_line(&with_member(&request, "session", raw));
+            let read = parse_request(line.as_bytes()).expect("the session reads");
+            assert_eq!(read.session, Some(Name::of(text)), "{line}");
+        }
+    }
+
+    #[test]
+    fn the_longest_message_of_each_type_fits_one_line() {
+        let token = listed_token(&"t".repeat(MAX_TOKEN_BYTES));
+        let name = Name::of(&"\u{1}".repeat(MAX_NAME_TEXT_BYTES));
+        assert_eq!(name.text().map(str::len), Some(MAX_NAME_TEXT_BYTES));
+        let profile = Profile::new(&"\u{1}".repeat(MAX_PROFILE_BYTES));
+        assert!(profile.is_some(), "the longest profile is built");
+        let most = UsdMicros::new(MAX_USD_MICROS);
+        assert!(most.is_some(), "the most dollars are built");
+        let last = listed_time(LAST_SECOND);
+        let request = Request {
+            work: token.clone(),
+            class: token.clone(),
+            agent: token.clone(),
+            model: name.clone(),
+            expected: most,
+            session: Some(name.clone()),
+        };
+        let line = one_line(request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+        let deny = Deny {
+            work: Some(token.clone()),
+            reason: token.clone(),
+            at: last,
+            as_of: Some(last),
+        };
+        let pool = name;
+        let answers = [
+            Answer::Grant(Grant {
+                work: token.clone(),
+                grant: token.clone(),
+                binding: Some(Binding { pool, profile }),
+                at: last,
+                as_of: Some(last),
+            }),
+            Answer::Wait(Wait {
+                work: token.clone(),
+                until: last,
+                reason: token.clone(),
+                at: last,
+                as_of: Some(last),
+            }),
+            Answer::Deny(deny.clone()),
+        ];
+        for answer in answers {
+            let line = one_line(answer.render());
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
+        }
+        let resets_at = Some(last);
+        let close = Close {
+            grant: token.clone(),
+            outcome: Outcome::Limited { resets_at },
+            cost: most,
+        };
+        let line = one_line(close.render());
+        assert_eq!(parse_close(line.as_bytes()), Ok(close));
+        let closed = Closed {
+            grant: token,
+            at: last,
+        };
+        for answer in [CloseAnswer::Closed(closed), CloseAnswer::Deny(deny)] {
+            let line = one_line(answer.render());
+            assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer));
+        }
+    }
+
+    #[test]
+    fn every_type_renders_to_one_line_that_reads_back_equal() {
+        let by_digest = |letter: &str| Name::of(&letter.repeat(1_025));
+        let sessions = [None, Some(Name::of("sess-1")), Some(by_digest("s"))];
+        for model in [Name::of("claude-opus"), by_digest("m")] {
+            for session in &sessions {
+                for expected in [None, UsdMicros::new(2_193_900)] {
+                    let request = Request {
+                        model: model.clone(),
+                        expected,
+                        session: session.clone(),
+                        ..listed_request()
+                    };
+                    let line = one_line(request.render());
+                    assert_eq!(parse_request(line.as_bytes()), Ok(request), "{line}");
+                }
+            }
+        }
+        let bound = |pool, profile| Some(Binding { pool, profile });
+        let profile = Profile::new("/home/u/.claude-b");
+        let bindings = [
+            None,
+            bound(Name::of("claude-max-b"), None),
+            bound(Name::of("claude-max-b"), profile.clone()),
+            bound(by_digest("p"), profile),
+        ];
+        let mut answers = vec![Answer::Wait(listed_wait())];
+        for binding in bindings {
+            let grant = Grant {
+                binding,
+                ..listed_grant()
+            };
+            answers.push(Answer::Grant(grant));
+        }
+        let workless = Deny {
+            work: None,
+            ..listed_deny()
+        };
+        let mut close_answers = Vec::new();
+        for deny in [listed_deny(), workless] {
+            answers.push(Answer::Deny(deny.clone()));
+            close_answers.push(CloseAnswer::Deny(deny));
+        }
+        let reading = Some(listed_time(1_796_704_200));
+        for answer in answers {
+            for as_of in [None, reading] {
+                let answer = answer_as_of(answer.clone(), as_of);
+                let line = one_line(answer.render());
+                assert_eq!(parse_answer(line.as_bytes()), Ok(answer), "{line}");
+            }
+        }
+        let reset = Some(listed_time(1_796_720_400));
+        let outcomes = [
+            Outcome::Held,
+            Outcome::NotHeld,
+            Outcome::Limited { resets_at: None },
+            Outcome::Limited { resets_at: reset },
+            Outcome::NotStarted,
+            Outcome::Unknown,
+        ];
+        for outcome in outcomes {
+            for cost in [None, UsdMicros::new(0), UsdMicros::new(2_193_900)] {
+                let close = Close {
+                    grant: listed_token("g-1"),
+                    outcome,
+                    cost,
+                };
+                let line = one_line(close.render());
+                assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+            }
+        }
+        let closed = Closed {
+            grant: listed_token("g-1"),
+            at: listed_time(1_796_706_600),
+        };
+        close_answers.push(CloseAnswer::Closed(closed));
+        for answer in close_answers {
+            let line = one_line(answer.render());
+            assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer), "{line}");
+        }
+    }
+
+    #[test]
+    fn a_grant_binds_a_pool_or_nothing_and_never_a_profile_alone() {
+        let grant = grant_members();
+        let path = quoted("/home/u/.claude-b");
+        let no_pool = with_member(&grant, "pool", "null");
+        let line = member_line(&with_member(&no_pool, "profile", &path));
+        let read = parse_answer(line.as_bytes());
+        assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        let line = member_line(&grant);
+        let Ok(Answer::Grant(pooled)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with a pool and no profile reads: {line}");
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = None;
+        assert_eq!(pooled.binding, Some(Binding { pool, profile }));
+        let line = member_line(&with_member(&grant, "profile", &path));
+        let Ok(Answer::Grant(profiled)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with a pool and a profile reads: {line}");
+        };
+        let pool = Name::of("claude-max-b");
+        let profile = Profile::new("/home/u/.claude-b");
+        assert_eq!(profiled.binding, Some(Binding { pool, profile }));
+        let line = member_line(&no_pool);
+        let Ok(Answer::Grant(unbound)) = parse_answer(line.as_bytes()) else {
+            panic!("a grant with neither reads: {line}");
+        };
+        assert_eq!(unbound.binding, None);
+    }
+
+    #[test]
+    fn a_wait_names_its_time() {
+        let wait = wait_members();
+        let line = member_line(&wait);
+        let Ok(Answer::Wait(read)) = parse_answer(line.as_bytes()) else {
+            panic!("a wait with its time reads: {line}");
+        };
+        assert_eq!(read.until, listed_time(1_796_720_400));
+        assert_eq!(read, listed_wait());
+        let lines = [
+            member_line(&with_member(&wait, "until", "null")),
+            member_line(&without_member(&wait, "until")),
+        ];
+        for line in lines {
+            let read = parse_answer(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_answer_may_rest_on_no_dated_reading() {
+        let reading = Some(listed_time(1_796_704_200));
+        let dated = quoted("2026-12-08T04:30:00Z");
+        let answers = [
+            (Answer::Grant(listed_grant()), grant_members()),
+            (Answer::Wait(listed_wait()), wait_members()),
+            (Answer::Deny(listed_deny()), deny_members()),
+        ];
+        for (undated, members) in answers {
+            let line = undated.render();
+            assert!(line.contains("\"as_of\":null"), "{line}");
+            assert_eq!(line, member_line(&members));
+            assert_eq!(parse_answer(line.as_bytes()), Ok(undated.clone()));
+            let answer = answer_as_of(undated, reading);
+            let line = answer.render();
+            let expected = member_line(&with_member(&members, "as_of", &dated));
+            assert_eq!(line, expected);
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
+        }
+    }
+
+    #[test]
+    fn only_a_limited_close_carries_a_reset() {
+        let reset = quoted("2026-12-08T09:00:00Z");
+        let close = with_member(&close_members(), "resets_at", &reset);
+        for word in ["held", "not-held", "not-started", "unknown"] {
+            let line = member_line(&with_member(&close, "outcome", &quoted(word)));
+            let read = parse_close(line.as_bytes());
+            assert_eq!(read, Err(Refusal::Malformed), "{line}");
+        }
+        let limited = with_member(&close, "outcome", &quoted("limited"));
+        let at = Some(listed_time(1_796_720_400));
+        for (raw, resets_at) in [(reset, at), (String::from("null"), None)] {
+            let line = member_line(&with_member(&limited, "resets_at", &raw));
+            let read = parse_close(line.as_bytes()).expect("a limited close");
+            assert_eq!(read.outcome, Outcome::Limited { resets_at }, "{line}");
+        }
     }
 }
