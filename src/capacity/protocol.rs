@@ -915,6 +915,61 @@ mod tests {
         member_line(&with_member(&closed_members(), "at", &quoted(at)))
     }
 
+    // The members' line with `gap` after the comma that ends its first member.
+    fn gapped_line(members: &[(&str, String)], gap: &str) -> String {
+        let joined: Vec<String> = members
+            .iter()
+            .enumerate()
+            .map(|(place, (name, value))| match place {
+                1 => format!("{gap}\"{name}\":{value}"),
+                _ => format!("\"{name}\":{value}"),
+            })
+            .collect();
+        format!("{{{}}}", joined.join(","))
+    }
+
+    // The members' line with spaces after its first comma, as many as make it `length` bytes.
+    fn line_of_length(members: &[(&str, String)], length: usize) -> String {
+        let spaces = " ".repeat(length - member_line(members).len());
+        let line = gapped_line(members, &spaces);
+        assert_eq!(line.len(), length);
+        line
+    }
+
+    // The list without the named member, which must be in it once.
+    fn without_member(
+        members: &[(&'static str, String)],
+        name: &str,
+    ) -> Vec<(&'static str, String)> {
+        let mut kept = members.to_vec();
+        kept.retain(|(member, _)| *member != name);
+        assert_eq!(kept.len() + 1, members.len(), "no single member {name}");
+        kept
+    }
+
+    // What each of the four readers makes of the line: its refusal, or none where it reads.
+    fn refusals_of(line: &[u8]) -> [Option<Refusal>; 4] {
+        [
+            parse_request(line).err(),
+            parse_answer(line).err(),
+            parse_close(line).err(),
+            parse_close_answer(line).err(),
+        ]
+    }
+
+    // The request that `request_members` lists.
+    fn listed_request() -> Request {
+        let listed = |text: &str| Token::new(text).expect("a listed token");
+        Request {
+            work: listed("w-1"),
+            class: listed("build"),
+            agent: listed("claude"),
+            model: Name::of("claude-opus"),
+            expected: None,
+            session: None,
+        }
+    }
+
     #[test]
     fn a_token_is_one_to_128_listed_characters() {
         let longest = "t".repeat(128);
@@ -1155,5 +1210,122 @@ mod tests {
         };
         assert_eq!(read.reason.as_str(), "budget-spent:night");
         assert_eq!(Answer::Wait(read).render(), wait);
+    }
+
+    #[test]
+    fn a_line_over_the_limit_is_line_too_long_whatever_it_holds() {
+        let request = line_of_length(&request_members(), MAX_LINE_BYTES + 1);
+        let lines = [
+            ("0xff bytes", vec![0xff; MAX_LINE_BYTES + 1]),
+            ("spaces", vec![b' '; MAX_LINE_BYTES + 1]),
+            ("a padded request", request.into_bytes()),
+        ];
+        for (what, line) in lines {
+            assert_eq!(line.len(), MAX_LINE_BYTES + 1, "{what}");
+            let refused = refusals_of(&line);
+            assert_eq!(refused, [Some(Refusal::LineTooLong); 4], "{what}");
+        }
+    }
+
+    #[test]
+    fn a_line_of_exactly_the_limit_is_read() {
+        let request = request_members();
+        let line = line_of_length(&request, MAX_LINE_BYTES);
+        let read = parse_request(line.as_bytes());
+        assert_eq!(read, Ok(listed_request()));
+        let line = line_of_length(&request, MAX_LINE_BYTES + 1);
+        let read = parse_request(line.as_bytes());
+        assert_eq!(read, Err(Refusal::LineTooLong));
+    }
+
+    #[test]
+    fn bytes_that_are_not_utf8_are_unreadable() {
+        // The `?` stands for the one byte that is not UTF-8.
+        let members = owned_members(&[("protocol", "2"), ("ignored", "\"?\"")]);
+        let mut line = member_line(&members).into_bytes();
+        for byte in &mut line {
+            if *byte == b'?' {
+                *byte = 0xff;
+            }
+        }
+        assert!(from_utf8(&line).is_err());
+        assert_eq!(refusals_of(&line), [Some(Refusal::Unreadable); 4]);
+    }
+
+    #[test]
+    fn a_line_break_anywhere_is_unreadable() {
+        let request = request_members();
+        let line = member_line(&request);
+        assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
+        let broken = [
+            format!("\r{line}"),
+            format!("{line}\n"),
+            format!("{line}\r\n"),
+            gapped_line(&request, "\n"),
+        ];
+        for line in broken {
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn text_that_is_not_one_json_object_is_unreadable() {
+        let request = member_line(&request_members());
+        let unclosed = request.strip_suffix('}').expect("a closed line");
+        let version_one = member_line(&owned_members(&[("protocol", "1")]));
+        let lines = [
+            String::from("[2]"),
+            format!("[{version_one}]"),
+            format!("{request}{request}"),
+            quoted("request"),
+            String::new(),
+            String::from("   "),
+            unclosed.to_owned(),
+        ];
+        for line in lines {
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line:?}");
+        }
+    }
+
+    #[test]
+    fn a_version_that_cannot_be_read_is_unreadable() {
+        let request = request_members();
+        let unread = [
+            "1.0",
+            "1e0",
+            "-0",
+            "-1",
+            "\"1\"",
+            "null",
+            "4294967296",
+            "18446744073709551616",
+        ];
+        let mut lists: Vec<_> = unread
+            .iter()
+            .map(|raw| with_member(&request, "protocol", raw))
+            .collect();
+        lists.push(without_member(&request, "protocol"));
+        let mut twice = request.clone();
+        twice.push(("protocol", String::from("1")));
+        lists.push(twice);
+        for members in lists {
+            let line = member_line(&members);
+            let refused = refusals_of(line.as_bytes());
+            assert_eq!(refused, [Some(Refusal::Unreadable); 4], "{line}");
+        }
+    }
+
+    #[test]
+    fn another_version_is_refused_as_that_before_type_or_members_are_judged() {
+        let newer = owned_members(&[("protocol", "2"), ("type", "7"), ("new", "true")]);
+        let zero = owned_members(&[("protocol", "0")]);
+        let last = owned_members(&[("protocol", "4294967295"), ("type", "\"request\"")]);
+        for (members, found) in [(newer, 2), (zero, 0), (last, u32::MAX)] {
+            let line = member_line(&members);
+            let refused = Some(Refusal::UnsupportedVersion { found });
+            assert_eq!(refusals_of(line.as_bytes()), [refused; 4], "{line}");
+        }
     }
 }
