@@ -663,14 +663,25 @@ mod tests {
             ("QXZ_SYNTHETIC_NAME_THREE", "qxz-synthetic-value-three"),
         ];
         let marker = "qxz-synthetic-repository";
-        let root = std::env::temp_dir().join(marker);
+        let cached = "qxz-synthetic-cached-path";
+        let (common, include) = if cfg!(windows) {
+            (
+                r"C:\qxz-synthetic-repository\.git",
+                r"C:\qxz-synthetic-repository\include",
+            )
+        } else {
+            (
+                "/qxz-synthetic-repository/.git",
+                "/qxz-synthetic-repository/include",
+            )
+        };
         let repository = ManagedRepository::matching(
-            &root.join(".git"),
-            &root.join("include"),
+            Path::new(common),
+            Path::new(include),
             GitdirRule::native(),
             |_, _| Ok(false),
         )
-        .expect("the temporary directory gives a path Git can read in a key");
+        .expect("a fixed absolute path Git can read in a key");
         for count in [0, inherited.len()] {
             let base: Vec<(OsString, OsString)> = inherited[..count]
                 .iter()
@@ -679,15 +690,35 @@ mod tests {
             let environment = HostEnvironment::with_base(base, KeyCase::Sensitive)
                 .reading(ObjectGraph::RecordedIn(repository.clone()));
             let runner = super::super::HostRunner::new().with_environment(environment);
+            let composed = [(OsString::from("PATH"), OsString::from(cached))];
+            let _ = runner.program_for("./qxz-synthetic-probe", &composed);
             let compact = format!("{runner:?}");
             let pretty = format!("{runner:#?}");
-            assert!(
-                compact.ends_with(&format!(", inherited_entries: {count}, .. }}")),
-                "the compact form's last field is not `inherited_entries: {count}`"
+            let policy = runner.policy();
+            let digest = runner.policy_digest();
+            assert_eq!(
+                compact,
+                format!(
+                    "HostRunner {{ policy: {policy:?}, digest: {digest:?}, \
+                     inherited_entries: {count}, .. }}"
+                ),
+                "the compact form of a runner with {count} inherited entries is not exactly its \
+                 policy, digest and count"
             );
-            assert!(
-                pretty.ends_with(&format!("\n    inherited_entries: {count},\n    ..\n}}")),
-                "the pretty form's last field is not `inherited_entries: {count}`"
+            let indented = format!("{policy:#?}").replace('\n', "\n    ");
+            assert_eq!(
+                pretty,
+                [
+                    "HostRunner {".to_owned(),
+                    format!("    policy: {indented},"),
+                    format!("    digest: {digest:?},"),
+                    format!("    inherited_entries: {count},"),
+                    "    ..".to_owned(),
+                    "}".to_owned(),
+                ]
+                .join("\n"),
+                "the pretty form of a runner with {count} inherited entries is not exactly its \
+                 policy, digest and count"
             );
             for (form, shown) in [("compact", &compact), ("pretty", &pretty)] {
                 for (name, value) in inherited {
@@ -701,6 +732,11 @@ mod tests {
                     !shown.contains(marker),
                     "the {form} form of a runner with {count} inherited entries shows a path of \
                      its managed repository"
+                );
+                assert!(
+                    !shown.contains(cached),
+                    "the {form} form of a runner with {count} inherited entries shows the PATH \
+                     of a program lookup it cached"
                 );
             }
         }
