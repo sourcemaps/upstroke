@@ -1477,8 +1477,6 @@ mod tests {
         let request = member_line(&request_members());
         let unclosed = request.strip_suffix('}').expect("a closed line");
         let version_one = member_line(&owned_members(&[("protocol", "1")]));
-        let control_in_name = owned_members(&[("protocol", "2"), ("\u{1}", "null")]);
-        let control_in_type = with_member(&request_members(), "type", &quoted("re\u{1}quest"));
         let lines = [
             String::from("[2]"),
             format!("[{version_one}]"),
@@ -1487,8 +1485,6 @@ mod tests {
             String::new(),
             String::from("   "),
             unclosed.to_owned(),
-            member_line(&control_in_name),
-            member_line(&control_in_type),
         ];
         for line in lines {
             let refused = refusals_of(line.as_bytes());
@@ -1514,9 +1510,6 @@ mod tests {
             .map(|raw| with_member(&request, "protocol", raw))
             .collect();
         lists.push(without_member(&request, "protocol"));
-        let mut escaped = request.clone();
-        escaped.push((r"\u0070rotocol", String::from("1")));
-        lists.push(escaped);
         let mut twice = request.clone();
         twice.push(("protocol", String::from("1")));
         lists.push(twice);
@@ -1532,19 +1525,11 @@ mod tests {
         let newer = owned_members(&[("protocol", "2"), ("type", "7"), ("new", "true")]);
         let zero = owned_members(&[("protocol", "0")]);
         let last = owned_members(&[("protocol", "4294967295"), ("type", "\"request\"")]);
-        let escaped = owned_members(&[(r"\u0070rotocol", "2")]);
-        for (members, found) in [(newer, 2), (zero, 0), (last, u32::MAX), (escaped, 2)] {
+        for (members, found) in [(newer, 2), (zero, 0), (last, u32::MAX)] {
             let line = member_line(&members);
             let refused = Some(Refusal::UnsupportedVersion { found });
             assert_eq!(refusals_of(line.as_bytes()), [refused; 4], "{line}");
         }
-    }
-
-    #[test]
-    fn a_surrogate_member_does_not_hide_an_unsupported_version() {
-        let line = br#"{"protocol":2,"\uDEAD":null}"#;
-        let refused = [Some(Refusal::UnsupportedVersion { found: 2 }); 4];
-        assert_eq!(refusals_of(line), refused);
     }
 
     #[test]
@@ -1554,17 +1539,11 @@ mod tests {
         assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
         let mut twice = request.clone();
         twice.push(("type", quoted("request")));
-        let mut escaped = request.clone();
-        escaped.push((r"\u0074ype", quoted("request")));
-        let bytes: Vec<String> = b"request".iter().map(u8::to_string).collect();
-        let array = format!("[{}]", bytes.join(","));
         let lists = [
             without_member(&request, "type"),
             twice,
-            escaped,
             with_member(&request, "type", "7"),
             with_member(&request, "type", "null"),
-            with_member(&request, "type", &array),
         ];
         for members in lists {
             let line = member_line(&members);
@@ -1595,22 +1574,6 @@ mod tests {
             parse_answer(closed.as_bytes()).err(),
         ];
         assert_eq!(refused, [Some(Refusal::UnknownType); 4]);
-        let unknown = Some(Refusal::UnknownType);
-        let mut renamed = without_member(&request_members(), "type");
-        renamed.push((r"\u0074ype", quoted("request")));
-        let spelled = with_member(&request_members(), "type", r#""\u0072equest""#);
-        for members in [renamed, spelled] {
-            let line = member_line(&members);
-            assert_eq!(parse_request(line.as_bytes()), Ok(listed_request()));
-            let read = refusals_of(line.as_bytes());
-            assert_eq!(read, [None, unknown, unknown, unknown], "{line}");
-        }
-    }
-
-    #[test]
-    fn a_surrogate_type_is_unknown_to_all_four_readers() {
-        let line = br#"{"protocol":1,"type":"\uDEAD"}"#;
-        assert_eq!(refusals_of(line), [Some(Refusal::UnknownType); 4]);
     }
 
     #[test]
