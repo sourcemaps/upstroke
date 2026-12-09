@@ -335,7 +335,6 @@ fn os_string(bytes: Vec<u8>) -> Option<OsString> {
     String::from_utf8(bytes).ok().map(OsString::from)
 }
 
-#[derive(Debug)]
 pub struct HostEnvironment {
     base: Vec<(OsString, OsString)>,
     case: KeyCase,
@@ -654,5 +653,71 @@ mod tests {
         .expect_err("Git matches a path with no `..` in it")
         .to_string();
         assert!(refused.contains("`..`"), "{refused}");
+    }
+
+    #[test]
+    fn runner_debug_counts_inherited_entries_without_names_or_values() {
+        let inherited = [
+            ("QXZ_SYNTHETIC_NAME_ONE", "qxz-synthetic-value-one"),
+            ("QXZ_SYNTHETIC_NAME_TWO", "qxz-synthetic-value-two"),
+            ("QXZ_SYNTHETIC_NAME_THREE", "qxz-synthetic-value-three"),
+        ];
+        for count in [0, inherited.len()] {
+            let base: Vec<(OsString, OsString)> = inherited[..count]
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect();
+            let runner = super::super::HostRunner::new()
+                .with_environment(HostEnvironment::with_base(base, KeyCase::Sensitive));
+            let compact = format!("{runner:?}");
+            let pretty = format!("{runner:#?}");
+            assert!(
+                compact.ends_with(&format!(", inherited_entries: {count}, .. }}")),
+                "the compact form's last field is not `inherited_entries: {count}`"
+            );
+            assert!(
+                pretty.ends_with(&format!("\n    inherited_entries: {count},\n    ..\n}}")),
+                "the pretty form's last field is not `inherited_entries: {count}`"
+            );
+            for (form, shown) in [("compact", &compact), ("pretty", &pretty)] {
+                for (name, value) in inherited {
+                    assert!(
+                        !shown.contains(name) && !shown.contains(value),
+                        "the {form} form of a runner with {count} inherited entries shows \
+                         `{name}` or its value"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn host_environment_does_not_implement_debug() {
+        trait LacksDebug {
+            const IMPLEMENTS_DEBUG: bool = false;
+        }
+
+        impl<T: ?Sized> LacksDebug for T {}
+
+        struct DebugProbe<T: ?Sized>(std::marker::PhantomData<T>);
+
+        impl<T: std::fmt::Debug> DebugProbe<T> {
+            const IMPLEMENTS_DEBUG: bool = true;
+        }
+
+        struct NoForm;
+
+        let answers = [
+            <DebugProbe<KeyCase>>::IMPLEMENTS_DEBUG,
+            <DebugProbe<NoForm>>::IMPLEMENTS_DEBUG,
+            <DebugProbe<HostEnvironment>>::IMPLEMENTS_DEBUG,
+        ];
+        assert_eq!(
+            answers,
+            [true, false, false],
+            "the trait system's answers for `KeyCase` (derives `Debug`), `NoForm` (has none) and \
+             `HostEnvironment`, in that order: a `Debug` form on `HostEnvironment` would print \
+             every inherited name and value through anything that formats it"
+        );
     }
 }
