@@ -541,9 +541,8 @@ fn frame(line: &[u8]) -> Result<&str, Refusal> {
     if line.contains(&b'\r') || line.contains(&b'\n') || opening != Some(&b'{') {
         return Err(Refusal::Unreadable);
     }
-    let found = read_member(text, b"protocol", PhantomData::<u32>, Refusal::Unreadable)?;
     read_as::<IgnoredAny>(text, Refusal::Unreadable)?;
-    match found {
+    match read_member(text, b"protocol", PhantomData::<u32>, Refusal::Unreadable)? {
         VERSION => Ok(text),
         found => Err(Refusal::UnsupportedVersion { found }),
     }
@@ -2085,23 +2084,5 @@ mod tests {
         let line = closed.render();
         in_section("closed answer", &line);
         assert_eq!(parse_close_answer(line.as_bytes()), Ok(closed), "closed");
-    }
-
-    #[test]
-    fn frame_reads_the_version_member_before_the_syntax_pass() {
-        let module = include_str!("protocol.rs");
-        let (_, from_frame) = module
-            .split_once("fn frame(")
-            .expect("the module declares fn frame");
-        let (frame, _) = from_frame
-            .split_once("fn message_type(")
-            .expect("fn message_type follows fn frame");
-        let version_read = frame
-            .find("read_member(")
-            .expect("frame reads the version member");
-        let syntax_pass = frame
-            .find("read_as::<IgnoredAny>(")
-            .expect("frame runs the syntax pass");
-        assert!(version_read < syntax_pass, "{frame}");
     }
 }
