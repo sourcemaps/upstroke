@@ -225,6 +225,13 @@ pub struct Closed {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseDeny {
+    pub reason: Token,
+    pub at: Time,
+    pub as_of: Option<Time>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
     Grant(Grant),
     Wait(Wait),
@@ -234,7 +241,7 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloseAnswer {
     Closed(Closed),
-    Deny(Deny),
+    Deny(CloseDeny),
 }
 
 impl Request {
@@ -311,13 +318,23 @@ impl Wait {
 
 impl Deny {
     fn line(&self) -> String {
-        let mut line = Line::open("deny");
-        line.text("work", self.work.as_ref().map(Token::as_str));
-        line.text("reason", Some(self.reason.as_str()));
-        line.time("at", Some(self.at));
-        line.time("as_of", self.as_of);
-        line.close()
+        deny_line(self.work.as_ref(), &self.reason, self.at, self.as_of)
     }
+}
+
+impl CloseDeny {
+    fn line(&self) -> String {
+        deny_line(None, &self.reason, self.at, self.as_of)
+    }
+}
+
+fn deny_line(work: Option<&Token>, reason: &Token, at: Time, as_of: Option<Time>) -> String {
+    let mut line = Line::open("deny");
+    line.text("work", work.map(Token::as_str));
+    line.text("reason", Some(reason.as_str()));
+    line.time("at", Some(at));
+    line.time("as_of", as_of);
+    line.close()
 }
 
 impl Closed {
@@ -498,7 +515,15 @@ pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
         }
         "deny" => {
             let raw: RawDeny = read_as(text, Refusal::Malformed)?;
-            raw.checked().map(CloseAnswer::Deny)
+            let deny = raw.checked()?;
+            if deny.work.is_some() {
+                return Err(Refusal::Malformed);
+            }
+            Ok(CloseAnswer::Deny(CloseDeny {
+                reason: deny.reason,
+                at: deny.at,
+                as_of: deny.as_of,
+            }))
         }
         _ => Err(Refusal::UnknownType),
     }
@@ -864,6 +889,17 @@ mod tests {
         ])
     }
 
+    fn close_deny_members() -> Vec<(&'static str, String)> {
+        owned_members(&[
+            ("protocol", "1"),
+            ("type", "\"deny\""),
+            ("work", "null"),
+            ("reason", "\"unknown-grant\""),
+            ("at", "\"2026-12-08T05:10:00Z\""),
+            ("as_of", "null"),
+        ])
+    }
+
     fn close_members() -> Vec<(&'static str, String)> {
         owned_members(&[
             ("protocol", "1"),
@@ -938,29 +974,36 @@ mod tests {
         }
     }
 
-    fn members_of_each_type() -> [Vec<(&'static str, String)>; 6] {
+    fn members_of_each_type() -> [Vec<(&'static str, String)>; 7] {
         [
             request_members(),
             grant_members(),
             wait_members(),
             deny_members(),
+            close_deny_members(),
             close_members(),
             closed_members(),
         ]
     }
 
     fn type_refusals(members: &[(&str, String)], own: Option<Refusal>) -> [Option<Refusal>; 4] {
-        let kind = members.iter().find(|(name, _)| *name == "type");
-        let reads = match kind.map(|(_, raw)| raw.as_str()) {
-            Some("\"request\"") => [true, false, false, false],
-            Some("\"grant\"" | "\"wait\"") => [false, true, false, false],
-            Some("\"deny\"") => [false, true, false, true],
-            Some("\"close\"") => [false, false, true, false],
-            Some("\"closed\"") => [false, false, false, true],
-            other => panic!("no reader reads the type {other:?}"),
+        let raw_of = |wanted: &str| {
+            let member = members.iter().find(|(name, _)| *name == wanted);
+            member.map(|(_, raw)| raw.as_str())
         };
         let unknown = Some(Refusal::UnknownType);
-        reads.map(|read| if read { own } else { unknown })
+        let closing = match raw_of("work") {
+            Some("null") => own,
+            _ => Some(Refusal::Malformed),
+        };
+        match raw_of("type") {
+            Some("\"request\"") => [own, unknown, unknown, unknown],
+            Some("\"grant\"" | "\"wait\"") => [unknown, own, unknown, unknown],
+            Some("\"deny\"") => [unknown, own, unknown, closing],
+            Some("\"close\"") => [unknown, unknown, own, unknown],
+            Some("\"closed\"") => [unknown, unknown, unknown, own],
+            other => panic!("no reader reads the type {other:?}"),
+        }
     }
 
     fn with_markers(members: &[(&'static str, String)]) -> Vec<(&'static str, String)> {
@@ -1004,6 +1047,14 @@ mod tests {
             work: Some(listed_token("w-1")),
             reason: listed_token("work-open"),
             at: listed_time(1_796_706_000),
+            as_of: None,
+        }
+    }
+
+    fn listed_close_deny() -> CloseDeny {
+        CloseDeny {
+            reason: listed_token("unknown-grant"),
+            at: listed_time(1_796_706_600),
             as_of: None,
         }
     }
@@ -1256,17 +1307,58 @@ mod tests {
         };
         assert_eq!(read.reason.as_str(), "budget-spent:night");
         assert_eq!(Answer::Deny(read).render(), deny);
-        let Ok(CloseAnswer::Deny(read)) = parse_close_answer(deny.as_bytes()) else {
+        let close_deny = member_line(&with_member(&close_deny_members(), "reason", &reason));
+        let Ok(CloseAnswer::Deny(read)) = parse_close_answer(close_deny.as_bytes()) else {
             panic!("the deny close answer reads");
         };
         assert_eq!(read.reason.as_str(), "budget-spent:night");
-        assert_eq!(CloseAnswer::Deny(read).render(), deny);
+        assert_eq!(CloseAnswer::Deny(read).render(), close_deny);
         let wait = member_line(&with_member(&wait_members(), "reason", &reason));
         let Ok(Answer::Wait(read)) = parse_answer(wait.as_bytes()) else {
             panic!("the wait answer reads");
         };
         assert_eq!(read.reason.as_str(), "budget-spent:night");
         assert_eq!(Answer::Wait(read).render(), wait);
+    }
+
+    #[test]
+    fn a_close_deny_refuses_non_null_work() {
+        let with_work = concat!(
+            r#"{"protocol":1,"type":"deny","work":"w-1","reason":"unknown-grant","#,
+            r#""at":"1970-01-01T00:00:00Z","as_of":null}"#,
+        );
+        let refused = parse_close_answer(with_work.as_bytes());
+        assert_eq!(refused, Err(Refusal::Malformed));
+        let deny = Deny {
+            work: Some(listed_token("w-1")),
+            reason: listed_token("unknown-grant"),
+            at: listed_time(0),
+            as_of: None,
+        };
+        let read = parse_answer(with_work.as_bytes()).expect("a deny");
+        assert_eq!(read, Answer::Deny(deny));
+        assert_eq!(read.render(), with_work);
+        let workless = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unknown-grant","#,
+            r#""at":"1970-01-01T00:00:00Z","as_of":null}"#,
+        );
+        let close_deny = CloseDeny {
+            reason: listed_token("unknown-grant"),
+            at: listed_time(0),
+            as_of: None,
+        };
+        let answer = CloseAnswer::Deny(close_deny);
+        assert_eq!(answer.render(), workless);
+        assert_eq!(parse_close_answer(workless.as_bytes()), Ok(answer));
+        let deny = Deny {
+            work: None,
+            reason: listed_token("unknown-grant"),
+            at: listed_time(0),
+            as_of: None,
+        };
+        let read = parse_answer(workless.as_bytes()).expect("a deny");
+        assert_eq!(read, Answer::Deny(deny));
+        assert_eq!(read.render(), workless);
     }
 
     #[test]
@@ -1461,6 +1553,8 @@ mod tests {
             (wait_members(), "as_of"),
             (deny_members(), "work"),
             (deny_members(), "as_of"),
+            (close_deny_members(), "work"),
+            (close_deny_members(), "as_of"),
             (close_members(), "cost_usd_micros"),
             (close_members(), "resets_at"),
         ];
@@ -1614,6 +1708,11 @@ mod tests {
             at: last,
             as_of: Some(last),
         };
+        let workless = CloseDeny {
+            reason: token.clone(),
+            at: last,
+            as_of: Some(last),
+        };
         let pool = name;
         let answers = [
             Answer::Grant(Grant {
@@ -1630,7 +1729,7 @@ mod tests {
                 at: last,
                 as_of: Some(last),
             }),
-            Answer::Deny(deny.clone()),
+            Answer::Deny(deny),
         ];
         for answer in answers {
             let line = one_line(answer.render());
@@ -1648,7 +1747,7 @@ mod tests {
             grant: token,
             at: last,
         };
-        for answer in [CloseAnswer::Closed(closed), CloseAnswer::Deny(deny)] {
+        for answer in [CloseAnswer::Closed(closed), CloseAnswer::Deny(workless)] {
             let line = one_line(answer.render());
             assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer));
         }
@@ -1692,12 +1791,17 @@ mod tests {
             work: None,
             ..listed_deny()
         };
+        answers.push(Answer::Deny(listed_deny()));
+        answers.push(Answer::Deny(workless));
+        let reading = Some(listed_time(1_796_704_200));
         let mut close_answers = Vec::new();
-        for deny in [listed_deny(), workless] {
-            answers.push(Answer::Deny(deny.clone()));
+        for as_of in [None, reading] {
+            let deny = CloseDeny {
+                as_of,
+                ..listed_close_deny()
+            };
             close_answers.push(CloseAnswer::Deny(deny));
         }
-        let reading = Some(listed_time(1_796_704_200));
         for answer in answers {
             for as_of in [None, reading] {
                 let answer = answer_as_of(answer.clone(), as_of);
