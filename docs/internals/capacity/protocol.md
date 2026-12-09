@@ -42,9 +42,8 @@ Its public items, in source order:
 
 Everything else is private: the last second a `Time` may hold (`LAST_SECOND`),
 a name's two forms (`NameForm`), the writer (`Line`, `push_string`,
-`deny_line`), and the readers' steps, their one-member reads (`read_member`,
-its visitor `Member`, and `Word` with its `WordVisitor`) and the raw structs
-they read into.
+`deny_line`), and the readers' steps, their two probes and the raw structs they
+read into.
 
 ### Limits
 
@@ -265,8 +264,7 @@ found, the one value any refusal holds. `reason` builds its token directly,
 since each code is already a token (`every_refusal_has_its_own_reason`).
 
 A refusal holds no text of the line it refused, and never serde's message:
-`read_as` and `read_member` drop serde's error and give the step's refusal in
-its place. Serde's
+`read_as` drops serde's error and gives the step's refusal in its place. Serde's
 messages quote what they read, such as an unknown member's name or a value of
 the wrong type, and a line may come from any program and hold anything. A
 refusal is meant to be answered and shown, so it is kept to the codes the
@@ -303,30 +301,22 @@ The order is built so:
   a line over 1,048,576 bytes is `line-too-long` whatever it holds, bytes that
   are not UTF-8 included.
 - **UTF-8, line breaks and the opening brace before serde** (steps 2 to 4),
-  as plain checks on the bytes. The brace is checked before any serde read, so
-  a JSON array such as `[2]` is `unreadable` whatever a later read would make
-  of it: a derived struct, such as step 9's, reads an array as a struct too,
-  taking its elements as the members in order. UTF-8 is checked over the whole
-  line, so bytes that are not UTF-8 are refused even inside a member that steps
-  5 and 7 pass over. A CR or an LF is refused anywhere, though JSON allows one
-  between members, because a line holds neither.
-- **The JSON syntax, then `protocol` read alone** (steps 5 and 6). `read_as`
-  first reads the whole line as serde's `IgnoredAny`, which checks JSON's
-  grammar and keeps nothing: one value with no text after it, so after step 4
-  one object; every escape well formed; and no control character unescaped in
-  any string, a member's name included. Then `read_member` reads `protocol`
-  alone and passes over the rest, as `src/capacity/usage.rs` reads a report's
-  `schema` before the report. So a line of another version is refused as
-  `unsupported-version`, and not as whatever member or type its version added:
-  to a reader of version 1, a line of version 2 with a new member or a new type
-  is neither `malformed` nor `unknown-type`, even where the member's name or
-  the type is an escape that no Rust string can hold, such as a lone surrogate.
-  A line that fails the syntax pass, or whose `protocol` is missing, repeated
-  or not a `u32` in digits, is `unreadable`.
-- **Then `type`** (steps 7 and 8), through `message_type`, so that a line of a
-  type this reader does not read is `unknown-type` before its members are
-  judged. The type is compared as bytes, so a type string no Rust string can
-  hold is a type no reader reads, and `unknown-type`.
+  as plain checks on the bytes. A derived struct reads a JSON array as a struct
+  too, taking its elements as the members in order, so without that check `[2]`
+  would be a line of version 2. UTF-8 is checked over the whole line, so bytes
+  that are not UTF-8 are refused even inside a member the probes pass over.
+  A CR or an LF is refused anywhere, though JSON allows one between members,
+  because a line holds neither.
+- **`protocol` read alone** (steps 5 and 6), through `VersionProbe`, which reads
+  that one member and passes over the rest, as `src/capacity/usage.rs` reads
+  a report's `schema` before the report. So a line of another version is refused
+  as `unsupported-version`, and not as whatever member or type its version
+  added: to a reader of version 1, a line of version 2 with a new member or a
+  new type is neither `malformed` nor `unknown-type`. The probe still requires
+  one JSON object with no text after it, and `protocol` in it once, a `u32` in
+  digits; anything else is `unreadable`.
+- **Then `type`** (steps 7 and 8), through `TypeProbe`, so that a line of a type
+  this reader does not read is `unknown-type` before its members are judged.
 - **Then the whole line, strictly** (step 9), into a raw struct under
   `deny_unknown_fields`: a member unknown, repeated, of the wrong JSON type or
   missing is `malformed`. Every nullable member is read through
@@ -334,7 +324,7 @@ The order is built so:
   even where null is allowed; serde alone would take a missing `Option` as null.
 - **Then each value against its kind** (step 10), through the kinds' own
   constructors, and the two rules between members. `header` checks `protocol`
-  and `type` again; it cannot refuse a line steps 5 to 8 passed, and is there so
+  and `type` again; it cannot refuse a line the probes passed, and is there so
   that no field serde fills is left unread. Last, `parse_close_answer` checks
   that a deny's `work` is null, after `RawDeny::checked` has passed it, and
   refuses a non-null one as `malformed`. That check is §27's deny row, and the
@@ -342,61 +332,26 @@ The order is built so:
   its own `if` in the reader, so that taking it out would let a close's deny
   that names a work read.
 
-Whatever the step, the refusal is the step's code alone: `read_as` and
-`read_member` drop serde's error, and no text of the line reaches a refusal.
+Whatever the step, the refusal is the step's code alone: `read_as` drops serde's
+error, and no text of the line reaches a refusal.
 
 Once its six steps pass, `frame` gives back the line as text, the `&str` that
 steps 7 and 9 read.
 
-## `fn message_type(text: &str) -> Result<Vec<u8>, Refusal> {`
+## `fn message_type(text: &str) -> Result<String, Refusal> {`
 
-`message_type` (step 7) reads the `type` member alone and gives back its bytes,
-escapes decoded, and each reader compares them with the byte strings of the
-types it reads (step 8). An ordinary type keeps its meaning however it is
-spelled: a type whose letters are written as escapes decodes to the same bytes.
-A type string that holds a lone surrogate decodes to bytes that are not UTF-8,
-and so to no type a reader reads: `unknown-type`, where reading it as text would
-fail and make it `malformed`.
+`message_type` (step 7) reads the `type` member alone and gives it back as text.
 
 ## `fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {`
 
-`read_as` reads the whole line into one type with serde_json's `from_str`, which
-refuses any text after the value. Steps 5 and 9 go through it: step 5's syntax
-pass into `IgnoredAny`, and step 9 into the type's raw struct.
+`read_as` reads the whole line into one of the derived structs, and steps 5, 7
+and 9 each go through it: step 5 into `VersionProbe`, step 7 into `TypeProbe`,
+and step 9 into the type's raw struct.
 
-## `fn read_member<'a, T: Deserialize<'a>>(`
+## `struct VersionProbe {`
 
-`read_member` reads one member alone, for step 5 (`protocol`, a `u32`) and
-step 7 (`type`, a `Word`). It hands serde_json's deserializer the map visitor
-`Member`, then calls its `end`, so text after the object is refused here too.
-`Member::visit_map` reads every name in the object as a `Word` and compares it
-with the one it was given. The chosen member's value is read as `T`, and every
-other value is passed over as `IgnoredAny`, which serde_json skips with a loop,
-not by recursion, and which builds nothing. It reads the whole object, so a
-repeated member is found wherever it repeats, and keeps nothing for any other
-name.
-
-Names are compared as decoded bytes. A name spelled with escapes is the name
-they decode to: `protocol` with an escaped letter is `protocol`, and a second
-`protocol` in any spelling is a repeat. A name whose escape no Rust string can
-hold, such as a lone surrogate, decodes to bytes no chosen name has, and is
-passed over like any other unknown member. A chosen member given twice or not
-at all is an error, and so is a value that is not a `T`; `read_member` gives
-each the step's refusal, `unreadable` at step 5 and `malformed` at step 7.
-
-## `struct Word(Vec<u8>);`
-
-A `Word` is a JSON string's decoded bytes, read through `deserialize_bytes`.
-serde_json answers that call for a string with its bytes, a lone surrogate's
-escape included, and for an array by handing its elements to the visitor's
-sequence method. `WordVisitor` has only `visit_bytes`, so an array, like a
-number, `null`, a boolean or an object, is refused: `type` must be a string
-(step 7). A name is always a string, since serde_json refuses any other key.
-
-serde_json reads such bytes without its check for control characters, so a raw
-control character inside a string would pass `Word` alone. Step 5's syntax pass,
-which runs first, refuses it, in a name or a value: the line is `unreadable`
-before any member is read.
+The two probes each read one member, `VersionProbe` the `protocol` and
+`TypeProbe` the `type`, and pass over every other, which must still be JSON.
 
 ## `impl RawClose` › `fn checked(self) -> Result<Close, Refusal> {`
 
