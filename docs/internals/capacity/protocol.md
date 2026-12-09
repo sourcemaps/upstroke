@@ -43,8 +43,8 @@ Its public items, in source order:
 Everything else is private: the last second a `Time` may hold (`LAST_SECOND`),
 a name's two forms (`NameForm`), the writer (`Line`, `push_string`,
 `deny_line`), and the readers' steps, their one-member reads (`read_member`,
-its visitor `Member`, and `Word`, which reads a name or a type) and the raw
-structs they read into.
+its visitor `Member`, and `Word` with its `WordVisitor`) and the raw structs
+they read into.
 
 ### Limits
 
@@ -348,14 +348,11 @@ Whatever the step, the refusal is the step's code alone: `read_as` and
 Once its six steps pass, `frame` gives back the line as text, the `&str` that
 steps 7 and 9 read.
 
-## `fn message_type(text: &str) -> Result<&'static [u8], Refusal> {`
+## `fn message_type(text: &str) -> Result<Vec<u8>, Refusal> {`
 
-`message_type` (step 7) reads the `type` member alone, through a `Word` of the
-six types. Where the value's decoded bytes equal one of them, it gives back that
-type's own static byte string, and where they equal none, the empty byte string:
-never a copy of the value. Each reader compares the answer with the byte strings
-of the types it reads (step 8); the empty one is none of them, so a type outside
-the six is `unknown-type`. An ordinary type keeps its meaning however it is
+`message_type` (step 7) reads the `type` member alone and gives back its bytes,
+escapes decoded, and each reader compares them with the byte strings of the
+types it reads (step 8). An ordinary type keeps its meaning however it is
 spelled: a type whose letters are written as escapes decodes to the same bytes.
 A type string that holds a lone surrogate decodes to bytes that are not UTF-8,
 and so to no type a reader reads: `unknown-type`, where reading it as text would
@@ -367,49 +364,34 @@ fail and make it `malformed`.
 refuses any text after the value. Steps 5 and 9 go through it: step 5's syntax
 pass into `IgnoredAny`, and step 9 into the type's raw struct.
 
-## `fn read_member<'a, S: DeserializeSeed<'a> + Copy>(`
+## `fn read_member<'a, T: Deserialize<'a>>(`
 
-`read_member` reads one member alone, for step 5 (`protocol`) and step 7
-(`type`), and reads its value through the seed it is given:
-`PhantomData::<u32>`, which reads a `u32`, for `protocol`, and a `Word` of the
-six types for `type`. It hands serde_json's deserializer the map visitor
+`read_member` reads one member alone, for step 5 (`protocol`, a `u32`) and
+step 7 (`type`, a `Word`). It hands serde_json's deserializer the map visitor
 `Member`, then calls its `end`, so text after the object is refused here too.
-`Member::visit_map` reads every name in the object through a `Word` of the
-chosen name alone, which answers the chosen name where the decoded name equals
-it and `None` where it does not, copying nothing. The chosen member's value is
-read through the seed, and every other value is passed over as `IgnoredAny`,
-which serde_json skips with a loop, not by recursion, and which builds nothing.
-The seed is `Copy` because `next_value_seed` consumes it inside the loop.
-
-`visit_map` refuses a repeat at its name: the second time it reads the chosen
-name, it returns its error without reading the value after it, so the refusal
-costs the same however long that value is. Otherwise it reads the whole object,
-so a repeat is found wherever it comes, and keeps nothing for any other name.
+`Member::visit_map` reads every name in the object as a `Word` and compares it
+with the one it was given. The chosen member's value is read as `T`, and every
+other value is passed over as `IgnoredAny`, which serde_json skips with a loop,
+not by recursion, and which builds nothing. It reads the whole object, so a
+repeated member is found wherever it repeats, and keeps nothing for any other
+name.
 
 Names are compared as decoded bytes. A name spelled with escapes is the name
 they decode to: `protocol` with an escaped letter is `protocol`, and a second
 `protocol` in any spelling is a repeat. A name whose escape no Rust string can
 hold, such as a lone surrogate, decodes to bytes no chosen name has, and is
 passed over like any other unknown member. A chosen member given twice or not
-at all is an error, and so is a value the seed cannot read; `read_member` gives
+at all is an error, and so is a value that is not a `T`; `read_member` gives
 each the step's refusal, `unreadable` at step 5 and `malformed` at step 7.
 
-## `struct Word<'w>(&'w [&'static [u8]]);`
+## `struct Word(Vec<u8>);`
 
-A `Word` reads one JSON string, a name or a value, through `deserialize_bytes`.
+A `Word` is a JSON string's decoded bytes, read through `deserialize_bytes`.
 serde_json answers that call for a string with its bytes, a lone surrogate's
 escape included, and for an array by handing its elements to the visitor's
-sequence method. As a visitor, `Word` has only `visit_bytes`, so an array, like
-a number, `null`, a boolean or an object, is refused: `type` must be a string
+sequence method. `WordVisitor` has only `visit_bytes`, so an array, like a
+number, `null`, a boolean or an object, is refused: `type` must be a string
 (step 7). A name is always a string, since serde_json refuses any other key.
-
-`visit_bytes` compares the decoded bytes with each byte string the `Word` holds,
-and answers the one they equal, a static byte string, or `None` where they equal
-none. It copies nothing: serde_json hands it a string with no escape as a slice
-of the line, and one with an escape decoded into serde_json's own buffer, so a
-string the `Word` does not hold needs no buffer of the reader's own, however
-long it is. `Member` reads each name through a `Word` of the chosen name, and
-`message_type` the type through a `Word` of the six types.
 
 serde_json reads such bytes without its check for control characters, so a raw
 control character inside a string would pass `Word` alone. Step 5's syntax pass,
