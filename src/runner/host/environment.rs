@@ -662,13 +662,23 @@ mod tests {
             ("QXZ_SYNTHETIC_NAME_TWO", "qxz-synthetic-value-two"),
             ("QXZ_SYNTHETIC_NAME_THREE", "qxz-synthetic-value-three"),
         ];
+        let marker = "qxz-synthetic-repository";
+        let root = std::env::temp_dir().join(marker);
+        let repository = ManagedRepository::matching(
+            &root.join(".git"),
+            &root.join("include"),
+            GitdirRule::native(),
+            |_, _| Ok(false),
+        )
+        .expect("the temporary directory gives a path Git can read in a key");
         for count in [0, inherited.len()] {
             let base: Vec<(OsString, OsString)> = inherited[..count]
                 .iter()
                 .map(|&(name, value)| (name.into(), value.into()))
                 .collect();
-            let runner = super::super::HostRunner::new()
-                .with_environment(HostEnvironment::with_base(base, KeyCase::Sensitive));
+            let environment = HostEnvironment::with_base(base, KeyCase::Sensitive)
+                .reading(ObjectGraph::RecordedIn(repository.clone()));
+            let runner = super::super::HostRunner::new().with_environment(environment);
             let compact = format!("{runner:?}");
             let pretty = format!("{runner:#?}");
             assert!(
@@ -687,6 +697,11 @@ mod tests {
                          `{name}` or its value"
                     );
                 }
+                assert!(
+                    !shown.contains(marker),
+                    "the {form} form of a runner with {count} inherited entries shows a path of \
+                     its managed repository"
+                );
             }
         }
     }
@@ -715,9 +730,8 @@ mod tests {
         assert_eq!(
             answers,
             [true, false, false],
-            "the trait system's answers for `KeyCase` (derives `Debug`), `NoForm` (has none) and \
-             `HostEnvironment`, in that order: a `Debug` form on `HostEnvironment` would print \
-             every inherited name and value through anything that formats it"
+            "the trait system's answers, in order: `KeyCase` implements `Debug`, `NoForm` lacks \
+             it, and `HostEnvironment` must not implement `Debug`"
         );
     }
 }
