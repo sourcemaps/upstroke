@@ -10,7 +10,7 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::str::from_utf8;
 
-use serde::de::{self, IgnoredAny, MapAccess, Visitor};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -482,7 +482,7 @@ pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
 pub fn parse_answer(line: &[u8]) -> Result<Answer, Refusal> {
     let text = frame(line)?;
     let kind = message_type(text)?;
-    match kind.as_slice() {
+    match kind {
         b"grant" => {
             let raw: RawGrant = read_as(text, Refusal::Malformed)?;
             raw.checked().map(Answer::Grant)
@@ -511,7 +511,7 @@ pub fn parse_close(line: &[u8]) -> Result<Close, Refusal> {
 pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
     let text = frame(line)?;
     let kind = message_type(text)?;
-    match kind.as_slice() {
+    match kind {
         b"closed" => {
             let raw: RawClosed = read_as(text, Refusal::Malformed)?;
             raw.checked().map(CloseAnswer::Closed)
@@ -542,28 +542,29 @@ fn frame(line: &[u8]) -> Result<&str, Refusal> {
         return Err(Refusal::Unreadable);
     }
     read_as::<IgnoredAny>(text, Refusal::Unreadable)?;
-    match read_member::<u32>(text, b"protocol", Refusal::Unreadable)? {
+    match read_member(text, b"protocol", PhantomData::<u32>, Refusal::Unreadable)? {
         VERSION => Ok(text),
         found => Err(Refusal::UnsupportedVersion { found }),
     }
 }
 
-fn message_type(text: &str) -> Result<Vec<u8>, Refusal> {
-    let Word(kind) = read_member::<Word>(text, b"type", Refusal::Malformed)?;
-    Ok(kind)
+fn message_type(text: &str) -> Result<&'static [u8], Refusal> {
+    let types = Word(&[b"request", b"grant", b"wait", b"deny", b"close", b"closed"]);
+    let kind = read_member(text, b"type", types, Refusal::Malformed)?;
+    Ok(kind.unwrap_or_default())
 }
 
 fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {
     serde_json::from_str(text).map_err(|_| refusal)
 }
 
-fn read_member<'a, T: Deserialize<'a>>(
+fn read_member<'a, S: DeserializeSeed<'a> + Copy>(
     text: &'a str,
     name: &'static [u8],
+    value: S,
     refusal: Refusal,
-) -> Result<T, Refusal> {
+) -> Result<S::Value, Refusal> {
     let mut reader = serde_json::Deserializer::from_str(text);
-    let value = PhantomData;
     let member = reader.deserialize_map(Member { name, value });
     match (member, reader.end()) {
         (Ok(member), Ok(())) => Ok(member),
@@ -571,24 +572,26 @@ fn read_member<'a, T: Deserialize<'a>>(
     }
 }
 
-struct Member<T> {
+struct Member<S> {
     name: &'static [u8],
-    value: PhantomData<T>,
+    value: S,
 }
 
-impl<'de, T: Deserialize<'de>> Visitor<'de> for Member<T> {
-    type Value = T;
+impl<'de, S: DeserializeSeed<'de> + Copy> Visitor<'de> for Member<S> {
+    type Value = S::Value;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("an object")
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
-        let mut found: Option<T> = None;
-        while let Some(Word(name)) = map.next_key::<Word>()? {
-            if name != self.name {
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<S::Value, A::Error> {
+        let mut found: Option<S::Value> = None;
+        while let Some(word) = map.next_key_seed(Word(&[self.name]))? {
+            if word.is_none() {
                 map.next_value::<IgnoredAny>()?;
-            } else if found.replace(map.next_value()?).is_some() {
+            } else if found.is_none() {
+                found = Some(map.next_value_seed(self.value)?);
+            } else {
                 return Err(de::Error::custom("a repeated member"));
             }
         }
@@ -596,25 +599,26 @@ impl<'de, T: Deserialize<'de>> Visitor<'de> for Member<T> {
     }
 }
 
-struct Word(Vec<u8>);
+#[derive(Clone, Copy)]
+struct Word<'w>(&'w [&'static [u8]]);
 
-impl<'de> Deserialize<'de> for Word {
-    fn deserialize<D: Deserializer<'de>>(reader: D) -> Result<Self, D::Error> {
-        reader.deserialize_bytes(WordVisitor)
+impl<'de> DeserializeSeed<'de> for Word<'_> {
+    type Value = Option<&'static [u8]>;
+
+    fn deserialize<D: Deserializer<'de>>(self, reader: D) -> Result<Self::Value, D::Error> {
+        reader.deserialize_bytes(self)
     }
 }
 
-struct WordVisitor;
-
-impl Visitor<'_> for WordVisitor {
-    type Value = Word;
+impl Visitor<'_> for Word<'_> {
+    type Value = Option<&'static [u8]>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a string")
     }
 
-    fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Word, E> {
-        Ok(Word(bytes.to_vec()))
+    fn visit_bytes<E: de::Error>(self, bytes: &[u8]) -> Result<Self::Value, E> {
+        Ok(self.0.iter().copied().find(|&word| word == bytes))
     }
 }
 
