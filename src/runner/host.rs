@@ -150,7 +150,7 @@ impl std::fmt::Debug for HostRunner {
         f.debug_struct("HostRunner")
             .field("policy", &self.policy)
             .field("digest", &self.digest)
-            .field("environment", &self.environment)
+            .field("inherited_entries", &self.environment.base().len())
             .finish_non_exhaustive()
     }
 }

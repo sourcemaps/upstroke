@@ -335,7 +335,6 @@ fn os_string(bytes: Vec<u8>) -> Option<OsString> {
     String::from_utf8(bytes).ok().map(OsString::from)
 }
 
-#[derive(Debug)]
 pub struct HostEnvironment {
     base: Vec<(OsString, OsString)>,
     case: KeyCase,
@@ -654,5 +653,121 @@ mod tests {
         .expect_err("Git matches a path with no `..` in it")
         .to_string();
         assert!(refused.contains("`..`"), "{refused}");
+    }
+
+    #[test]
+    fn runner_debug_counts_inherited_entries_without_names_or_values() {
+        let inherited = [
+            ("QXZ_SYNTHETIC_NAME_ONE", "qxz-synthetic-value-one"),
+            ("QXZ_SYNTHETIC_NAME_TWO", "qxz-synthetic-value-two"),
+            ("QXZ_SYNTHETIC_NAME_THREE", "qxz-synthetic-value-three"),
+        ];
+        let marker = "qxz-synthetic-repository";
+        let cached = "qxz-synthetic-cached-path";
+        let (common, include) = if cfg!(windows) {
+            (
+                r"C:\qxz-synthetic-repository\.git",
+                r"C:\qxz-synthetic-repository\include",
+            )
+        } else {
+            (
+                "/qxz-synthetic-repository/.git",
+                "/qxz-synthetic-repository/include",
+            )
+        };
+        let repository = ManagedRepository::matching(
+            Path::new(common),
+            Path::new(include),
+            GitdirRule::native(),
+            |_, _| Ok(false),
+        )
+        .expect("a fixed absolute path Git can read in a key");
+        for count in [0, inherited.len()] {
+            let base: Vec<(OsString, OsString)> = inherited[..count]
+                .iter()
+                .map(|&(name, value)| (name.into(), value.into()))
+                .collect();
+            let environment = HostEnvironment::with_base(base, KeyCase::Sensitive)
+                .reading(ObjectGraph::RecordedIn(repository.clone()));
+            let runner = super::super::HostRunner::new().with_environment(environment);
+            let composed = [(OsString::from("PATH"), OsString::from(cached))];
+            let _ = runner.program_for("./qxz-synthetic-probe", &composed);
+            let compact = format!("{runner:?}");
+            let pretty = format!("{runner:#?}");
+            let policy = runner.policy();
+            let digest = runner.policy_digest();
+            assert_eq!(
+                compact,
+                format!(
+                    "HostRunner {{ policy: {policy:?}, digest: {digest:?}, \
+                     inherited_entries: {count}, .. }}"
+                ),
+                "the compact form of a runner with {count} inherited entries is not exactly its \
+                 policy, digest and count"
+            );
+            let indented = format!("{policy:#?}").replace('\n', "\n    ");
+            assert_eq!(
+                pretty,
+                [
+                    "HostRunner {".to_owned(),
+                    format!("    policy: {indented},"),
+                    format!("    digest: {digest:?},"),
+                    format!("    inherited_entries: {count},"),
+                    "    ..".to_owned(),
+                    "}".to_owned(),
+                ]
+                .join("\n"),
+                "the pretty form of a runner with {count} inherited entries is not exactly its \
+                 policy, digest and count"
+            );
+            for (form, shown) in [("compact", &compact), ("pretty", &pretty)] {
+                for (name, value) in inherited {
+                    assert!(
+                        !shown.contains(name) && !shown.contains(value),
+                        "the {form} form of a runner with {count} inherited entries shows \
+                         `{name}` or its value"
+                    );
+                }
+                assert!(
+                    !shown.contains(marker),
+                    "the {form} form of a runner with {count} inherited entries shows a path of \
+                     its managed repository"
+                );
+                assert!(
+                    !shown.contains(cached),
+                    "the {form} form of a runner with {count} inherited entries shows the PATH \
+                     of a program lookup it cached"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn host_environment_does_not_implement_debug() {
+        trait LacksDebug {
+            const IMPLEMENTS_DEBUG: bool = false;
+        }
+
+        impl<T: ?Sized> LacksDebug for T {}
+
+        struct DebugProbe<T: ?Sized>(std::marker::PhantomData<T>);
+
+        impl<T: std::fmt::Debug> DebugProbe<T> {
+            const IMPLEMENTS_DEBUG: bool = true;
+        }
+
+        struct NoForm;
+
+        let answers = [
+            <DebugProbe<KeyCase>>::IMPLEMENTS_DEBUG,
+            <DebugProbe<NoForm>>::IMPLEMENTS_DEBUG,
+            <DebugProbe<HostEnvironment>>::IMPLEMENTS_DEBUG,
+        ];
+        assert_eq!(
+            answers,
+            [true, false, false],
+            "the trait system's answers, in order: `KeyCase` implements `Debug`, `NoForm` lacks \
+             it, and `HostEnvironment` must not implement `Debug`"
+        );
     }
 }

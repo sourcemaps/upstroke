@@ -82,6 +82,9 @@ installed — production's — takes no `hooks` guard, and its invocations run a
 on return or unwind; a poisoned lock retains its inner state. The process funnel's RAII owners
 handle child cleanup.
 
+`HostRunner`'s `Debug` form prints the fixed `policy`, its `digest` and `inherited_entries`, the
+number of entries in the environment's base, never a name or value from it.
+
 ### `ProgramQuestion`
 
 The key of `HostRunner::resolved`; see `ProgramQuestion` below.
