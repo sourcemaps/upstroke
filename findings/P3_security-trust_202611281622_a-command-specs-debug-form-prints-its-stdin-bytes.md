@@ -71,9 +71,9 @@ is latent (above).
 
 ## Related, not the same
 
-- `HOST-RUNNER-DEBUG-PRINTS-ENVIRONMENT`
-  (`findings/P3_security-trust_202611281621_a-host-runners-debug-form-prints-every-inherited-value.md`):
-  a runner's `Debug` form, which prints every inherited value.
+- `HOST-RUNNER-DEBUG-PRINTS-ENVIRONMENT`, resolved: its record was deleted with the fix and is
+  readable at commit `0b6dac9affe5fe0e8e3a6cf0bb55b40c392f8559`. It recorded a runner's `Debug`
+  form, which printed every inherited value.
 - `PR271-R4-CONFIG-KEY-CARRIES-A-CREDENTIAL`
   (`findings/P2_security-trust_202609120316_an-indexed-config-key-can-carry-a-credential-the-redaction-misses.md:18-21`):
   a fixture's diagnostic that prints a credential carried in a Git configuration key.
