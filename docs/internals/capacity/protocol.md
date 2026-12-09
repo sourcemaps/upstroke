@@ -310,19 +310,25 @@ The order is built so:
   line, so bytes that are not UTF-8 are refused even inside a member that steps
   5 and 7 pass over. A CR or an LF is refused anywhere, though JSON allows one
   between members, because a line holds neither.
-- **The JSON syntax, then `protocol` read alone** (steps 5 and 6). `read_as`
-  first reads the whole line as serde's `IgnoredAny`, which checks JSON's
-  grammar and keeps nothing: one value with no text after it, so after step 4
-  one object; every escape well formed; and no control character unescaped in
-  any string, a member's name included. Then `read_member` reads `protocol`
-  alone and passes over the rest, as `src/capacity/usage.rs` reads a report's
-  `schema` before the report. So a line of another version is refused as
-  `unsupported-version`, and not as whatever member or type its version added:
-  to a reader of version 1, a line of version 2 with a new member or a new type
-  is neither `malformed` nor `unknown-type`, even where the member's name or
-  the type is an escape that no Rust string can hold, such as a lone surrogate.
-  A line that fails the syntax pass, or whose `protocol` is missing, repeated
-  or not a `u32` in digits, is `unreadable`.
+- **`protocol` read alone, then the JSON syntax** (steps 5 and 6). `read_member`
+  first reads `protocol` alone and passes over the rest, as
+  `src/capacity/usage.rs` reads a report's `schema` before the report. When that
+  read succeeds, `read_as` reads the whole line again, in a pass of its own, as
+  serde's `IgnoredAny`, which checks JSON's grammar and keeps nothing: one value
+  with no text after it, so after step 4 one object; every escape well formed;
+  and no control character unescaped in any string, a member's name included.
+  Only then is the version found compared with `VERSION` (step 6). So a line of
+  another version is refused as `unsupported-version`, and not as whatever
+  member or type its version added: to a reader of version 1, a line of version
+  2 with a new member or a new type is neither `malformed` nor `unknown-type`,
+  even where the member's name or the type is an escape that no Rust string can
+  hold, such as a lone surrogate. A line whose `protocol` is missing, repeated
+  or not a `u32` in digits is `unreadable`, and so is a line that fails the
+  syntax pass. Both reads give that one refusal, so their order changes no
+  line's refusal, and `frame_reads_the_version_member_before_the_syntax_pass`
+  holds the order in `frame`'s source text, since no refusal shows it. The
+  version is read first so that a repeated `protocol` is refused at its second
+  name, before any read visits the value after it.
 - **Then `type`** (steps 7 and 8), through `message_type`, so that a line of a
   type this reader does not read is `unknown-type` before its members are
   judged. The type is compared as bytes, so a type string no Rust string can
@@ -378,13 +384,16 @@ six types for `type`. It hands serde_json's deserializer the map visitor
 chosen name alone, which answers the chosen name where the decoded name equals
 it and `None` where it does not, copying nothing. The chosen member's value is
 read through the seed, and every other value is passed over as `IgnoredAny`,
-which serde_json skips with a loop, not by recursion, and which builds nothing.
+which serde_json skips with a loop, not by recursion, and which builds no value.
 The seed is `Copy` because `next_value_seed` consumes it inside the loop.
 
 `visit_map` refuses a repeat at its name: the second time it reads the chosen
-name, it returns its error without reading the value after it, so the refusal
-costs the same however long that value is. Otherwise it reads the whole object,
-so a repeat is found wherever it comes, and keeps nothing for any other name.
+name, it returns its error without reading the value after it. Otherwise it
+reads the whole object, so a repeat is found wherever it comes, and keeps
+nothing for any other name. Since `frame` reads `protocol` before its syntax
+pass, no read of the line visits the value after a repeated `protocol`, while a
+repeated `type` is found only after step 5's two reads have passed over the
+whole line.
 
 Names are compared as decoded bytes. A name spelled with escapes is the name
 they decode to: `protocol` with an escaped letter is `protocol`, and a second
@@ -412,9 +421,14 @@ long it is. `Member` reads each name through a `Word` of the chosen name, and
 `message_type` the type through a `Word` of the six types.
 
 serde_json reads such bytes without its check for control characters, so a raw
-control character inside a string would pass `Word` alone. Step 5's syntax pass,
-which runs first, refuses it, in a name or a value: the line is `unreadable`
-before any member is read.
+control character inside a string would pass `Word` alone. Step 5's two reads
+refuse it wherever it is: the version read in a value, since it reads
+`protocol`'s as a `u32` and passes over the rest with that check, and the syntax
+pass after it in a member's name, which the version read takes through `Word`.
+Either way the line is `unreadable` before `type` is read. Where a nested value
+follows such a name, the version read passes over that value, as over any
+unknown member's, and may allocate serde_json's nesting scratch for it, growing
+with its depth, before the syntax pass refuses the name.
 
 ## `impl RawClose` › `fn checked(self) -> Result<Close, Refusal> {`
 
