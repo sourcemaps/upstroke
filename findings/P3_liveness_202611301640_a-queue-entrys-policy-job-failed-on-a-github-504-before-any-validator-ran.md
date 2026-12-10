@@ -89,9 +89,7 @@ has the same parents and tree as `b7c7f6c7`: `f71d591a`, `1e2c3549`, `7103deb5`.
   (`findings/P2_security-trust_202609142320_pr-policy-skips-its-validations-on-a-large-body.md:16-19`,
   `:28-30`) records the same step stopped by a pull request body over 131072 bytes, with steps 4
   and 5 then skipped.
-- `PR207-MERGE-GROUP-PATH-UNEXERCISED`
-  (`findings/P3_docs-contract_202609061504_merge-group-path-unexercised-until-ruleset.md:20`)
-  records that if a queued entry's policy job fails, "the entry leaves the queue and the fix is a
+- The former `PR207-MERGE-GROUP-PATH-UNEXERCISED` record, closed by [the first P3 sweep closure PR](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-first-p3-sweep-batch), explained that if a queued entry's policy job fails, "the entry leaves the queue and the fix is a
   follow-up to `pr-policy.yml`".
 
 ## What the change that takes this up should do
