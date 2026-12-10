@@ -6,17 +6,21 @@
     clippy::disallowed_macros
 )]
 
-/// One assembled line with control characters made visible or replaced by
-/// spaces. Clean text keeps its allocation. Persisted values are unchanged.
+fn needs_sanitizing(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
+/// One assembled line with line breaks and control characters made visible or
+/// replaced by spaces. Clean text keeps its allocation. Persisted values are unchanged.
 pub fn one_line(text: String) -> String {
-    if !text.chars().any(char::is_control) {
+    if !text.chars().any(needs_sanitizing) {
         return text;
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
             '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() => out.extend(c.escape_default()),
+            c if needs_sanitizing(c) => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
@@ -46,11 +50,19 @@ mod tests {
     #[test]
     fn only_the_line_builder_introduces_terminal_layout() {
         let mut lines = TerminalLines::default();
-        lines.push(format_args!("value: {}", "a\nb\r\t\u{1b}\u{85}\u{7f}"));
-        lines.push(format_args!("second line"));
+        lines.push(format_args!(
+            "value: {}",
+            "a\nb\r\t\u{b}\u{c}\u{1b}\u{1c}\u{1d}\u{1e}\u{85}\u{7f}"
+        ));
+        lines.push(format_args!("line\u{2028}separator"));
+        lines.push(format_args!("paragraph\u{2029}separator"));
+        lines.push(format_args!("second line: café"));
         assert_eq!(
             lines.into_string(),
-            "value: a b  \\u{1b}\\u{85}\\u{7f}\nsecond line\n"
+            "value: a b  \\u{b}\\u{c}\\u{1b}\\u{1c}\\u{1d}\\u{1e}\\u{85}\\u{7f}\n\
+             line\\u{2028}separator\n\
+             paragraph\\u{2029}separator\n\
+             second line: café\n"
         );
     }
 }
