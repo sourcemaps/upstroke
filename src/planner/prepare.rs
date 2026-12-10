@@ -42,8 +42,8 @@ pub struct PlanOptions {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutTarget {
-    pub dir: PathBuf,
-    pub name: OsString,
+    dir: PathBuf,
+    name: OsString,
 }
 
 impl OutTarget {
@@ -54,13 +54,13 @@ impl OutTarget {
 
 #[derive(Debug, Clone)]
 pub struct Prepared {
-    pub binding: PassBinding,
-    pub effort: Effort,
-    pub pool: Option<String>,
-    pub prompt: String,
-    pub brief_bytes: usize,
-    pub out: OutTarget,
-    pub warnings: Vec<String>,
+    binding: PassBinding,
+    effort: Effort,
+    pool: Option<String>,
+    prompt: String,
+    brief_bytes: usize,
+    out: OutTarget,
+    warnings: Vec<String>,
 }
 
 impl Prepared {
@@ -106,7 +106,8 @@ pub fn prepare(options: &PlanOptions) -> Result<Prepared, UpstrokeError> {
         &options.cwd,
         options.pools.as_deref(),
         &mut warnings,
-    )?;
+    )
+    .map_err(unloaded)?;
     if cfg.runner.kind == RunnerKind::Container {
         return Err(refused(CONTAINER));
     }
@@ -152,6 +153,12 @@ fn read_brief<R: Read>(reader: R) -> Result<String, UpstrokeError> {
 
 fn unread(error: std::io::Error) -> UpstrokeError {
     refused(&format!("the brief could not be read: {error}"))
+}
+
+fn unloaded(error: UpstrokeError) -> UpstrokeError {
+    let said = error.to_string();
+    let reason = said.strip_suffix('.').unwrap_or(&said);
+    refused(&visible(reason))
 }
 
 pub fn out_target(out: &Path, cwd: &Path) -> Result<OutTarget, UpstrokeError> {
