@@ -986,9 +986,9 @@ or is a root), the field is compared with the whole path by the platform's arm,
 compared as a `Path`.
 
 It reads no filesystem: it compares the bytes it is given, so there is no error for it to
-drop. A match only ever fails the attempt, so it cannot let a failed removal pass; for a
-destination never registered no field ends in its name, and the attempt succeeds as
-before.
+drop. A match only ever fails the attempt, so it cannot let a failed removal pass. For a
+destination that was never registered, the attempt succeeds as before only if no listed
+worktree has the same last path component.
 
 Its limit: the cleanup refuses wherever Git lists the name. That includes a registration
 left where the store has since moved from: the reclaim of a snapshot whose name Git lists
