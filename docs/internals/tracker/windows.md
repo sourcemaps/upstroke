@@ -66,18 +66,21 @@ do not tie a reason to a state: either variant holds any of the twenty.
 
 ## `pub struct Reading {`
 
-A read pool's `Reading` holds `received_at`, when upstroke received the CLI's output; `as_of`, the
-one time the answer carries; `windows`, the account's two windows; and `model_windows`, the model
-windows the answer listed, with the list's own state.
+A read pool's `Reading` holds `received_at` (when upstroke received the CLI's output), `as_of`
+(the time in a Claude Code answer, `None` for Codex), `windows` (the account's two windows), and
+`model_windows` (the state of the model windows and any model windows the judge kept).
 
 `Windows` has both of its windows, always: `five_hour`, then `week`, each a `WindowState`. So a
-read pool always has the five-hour window, then the week, each with its state, then the model
-windows the answer listed. `ModelWindows` is that list and its state:
+read pool always has the five-hour window, then the week, each with its state, then `model_windows`.
+For Claude Code, the `ModelWindows` variants describe the model-window list.
 
 - `Read(Vec<Window>)`: the list the answer gave, which may be empty;
 - `Truncated(Vec<Window>)`: the first windows of a list longer than the judge keeps (16);
 - `Absent`: the answer gave no list, or gave it as null;
-- `Unreadable`: the answer gave something other than a list.
+- `Unreadable`: the answer gave a non-null, non-list value.
+
+For Codex, [rule (g)](windows/codex.md) determines `ModelWindows` from `result.rateLimitsByLimitId`.
+It supplies only the state, either `Absent` or `Unreadable`.
 
 A `Window` is a `Model` and its `WindowState`.
 
@@ -372,7 +375,8 @@ The reader's limits:
   runner does not say whether the stream ended, and a process that outlives the CLI is cut off
   after the runner's grace.
 - One line that is not a JSON object, a repeated name, or a number no float holds voids the read.
-- `100.00000000000000001` reads as 100.
+- `100.00000000000000001` reads as 100 for Claude Code. Codex requires a JSON integer from 0 to 100,
+  so this value makes the window `unreadable` under [rule (e)](windows/codex.md).
 - `limits` is not read.
 - `ordinaryUsageAllowed` is not read.
 - The 20 seconds is the runner's deadline, counted from just before the process is created (on
