@@ -17,8 +17,8 @@ task with `id=`, read by `plan::markdown::parse_edit_file`. The record asked abo
 `plan_amended` holding one `edit_spec` op per section, in file order. Its other fields are
 fixed: amendment `dry-run`, author `human` via `dry-run`, and an empty basis. The author and the
 basis are not judged, but the id is, as every amendment's is: if the run's log already holds an
-applied amendment named `dry-run`, the fold refuses the record as `AlreadyApplied` before it
-reads an op.
+applied amendment named `dry-run` and the run is unfinished, the fold refuses the record as
+`AlreadyApplied` before it reads an op. The fold rejects a finished run first as `RunIsOver`.
 
 **It asks the fold and adds no rule of its own.** The fold's `plan_transition` is what decides
 at append time whether a `plan_amended` record is admitted (`EmptyId`, `KeyTwice`, `Unchanged`,
