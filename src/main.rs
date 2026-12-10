@@ -1430,17 +1430,16 @@ mod tests {
         assert_eq!(no_out.kind(), ErrorKind::MissingRequiredArgument);
     }
 
+    const PLAN_DRY_RUN_SCRATCH: &str = "UPSTROKE_PLAN_DRY_RUN_SCRATCH";
+
     #[test]
-    fn plan_dry_run_resolves_no_program() {
-        let dir = std::env::temp_dir().join(format!(
-            "plan_dry_run_resolves_no_program-{}",
-            upstroke::ulid::ulid()
-        ));
-        std::fs::create_dir(&dir).expect("make a fresh directory");
-        let config = dir.join("repo.toml");
-        let pin = "[[pins]]\ntier = \"frontier\"\nagent = \"codex\"\nmodel = \"gpt-6.2-astra\"\n";
-        std::fs::write(&config, pin).expect("write the configuration");
-        let out = dir.join("plan.md");
+    #[ignore = "subprocess helper"]
+    fn plan_dry_run_helper() {
+        let Some(scratch) = std::env::var_os(PLAN_DRY_RUN_SCRATCH) else {
+            return;
+        };
+        let scratch = PathBuf::from(scratch);
+        let out = scratch.join("plan.md");
         let before = upstroke::runner::host::program_resolutions();
         let argv: [std::ffi::OsString; 8] = [
             "upstroke".into(),
@@ -1448,25 +1447,109 @@ mod tests {
             "--out".into(),
             out.clone().into_os_string(),
             "--config".into(),
-            config.into_os_string(),
+            scratch.join("repo.toml").into_os_string(),
             "--dry-run".into(),
             "a brief".into(),
         ];
         let command = Cli::try_parse_from(argv).expect("parse").command;
         let code =
             run_wired(command, &mut upstroke::agent::proc::NoHooks).expect("the dry run succeeds");
+        let resolutions = upstroke::runner::host::program_resolutions();
+        let wrote = out.exists();
         assert_eq!(
             format!("{code:?}"),
             format!("{:?}", ExitCode::SUCCESS),
             "the dry run did not exit with success"
         );
-        assert_eq!(
-            upstroke::runner::host::program_resolutions(),
-            before,
-            "the dry run resolved a program"
+        assert_eq!(resolutions, before, "the dry run resolved a program");
+        assert!(!wrote, "the dry run wrote {}", out.display());
+        let record = format!("{code:?} {resolutions} {wrote}");
+        std::fs::write(scratch.join("record"), record).expect("write the record");
+    }
+
+    #[test]
+    fn plan_dry_run_resolves_no_program() {
+        fn log_text(log: &std::path::Path) -> String {
+            match std::fs::read(log) {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(error) => format!("<the log could not be read: {error}>"),
+            }
+        }
+
+        let scratch = std::env::temp_dir().join(format!(
+            "plan_dry_run_resolves_no_program-{}",
+            upstroke::ulid::ulid()
+        ));
+        std::fs::create_dir(&scratch).expect("make a fresh directory");
+        let config = concat!(
+            "[runner]\nkind = \"host\"\n\n",
+            "[[pins]]\ntier = \"frontier\"\nagent = \"codex\"\nmodel = \"gpt-6.2-astra\"\n\n",
+            "[routing]\nreview = { tier = \"frontier\" }\n\n",
+            "[routing.effort]\nreview = \"max\"\n",
         );
-        assert!(!out.exists(), "the dry run wrote {}", out.display());
-        std::fs::remove_dir_all(&dir).expect("remove the directory");
+        std::fs::write(scratch.join("repo.toml"), config).expect("write the configuration");
+        let home = scratch.join("home");
+        std::fs::create_dir(&home).expect("make an empty home directory");
+        let log = scratch.join("helper.log");
+        let file = std::fs::File::create(&log).expect("create the log");
+        let exe = std::env::current_exe().expect("test executable");
+        let mut child = std::process::Command::new(exe)
+            .args(["tests::plan_dry_run_helper", "--ignored", "--exact"])
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env(PLAN_DRY_RUN_SCRATCH, &scratch)
+            .stdin(std::process::Stdio::null())
+            .stdout(file.try_clone().expect("share the log"))
+            .stderr(file)
+            .spawn()
+            .expect("spawn the plan dry-run helper");
+        let started = std::time::Instant::now();
+        let mut polled = child.try_wait();
+        while matches!(polled, Ok(None)) && started.elapsed() < Duration::from_secs(300) {
+            std::thread::sleep(Duration::from_millis(20));
+            polled = child.try_wait();
+        }
+        let Ok(Some(status)) = polled else {
+            let killed = child.kill();
+            let killed_at = std::time::Instant::now();
+            let mut collected = child.try_wait();
+            while matches!(collected, Ok(None)) && killed_at.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(20));
+                collected = child.try_wait();
+            }
+            panic!(
+                "the plan dry-run helper was not collected: after {:?} of its 300 seconds the \
+                 last poll gave {polled:?}; killing it gave {killed:?}, and ten more seconds of \
+                 polling {collected:?}; its log is {}:\n{}",
+                started.elapsed(),
+                log.display(),
+                log_text(&log)
+            );
+        };
+        let recorded = std::fs::read_to_string(scratch.join("record")).ok();
+        let logged = log_text(&log);
+        let removed = std::fs::remove_dir_all(&scratch);
+        assert!(
+            status.success(),
+            "the plan dry-run helper failed ({status}); its log:\n{logged}"
+        );
+        let recorded = recorded.unwrap_or_else(|| {
+            panic!(
+                "the plan dry-run helper left no record: it exited 0 without running, which is \
+                 what a libtest filter that matches no test does; its log:\n{logged}"
+            )
+        });
+        assert_eq!(
+            recorded,
+            format!("{:?} 0 false", ExitCode::SUCCESS),
+            "the record holds the dry run's exit code, its program resolutions and whether it \
+             wrote the plan; its log:\n{logged}"
+        );
+        assert!(
+            removed.is_ok(),
+            "the scratch directory {} was not removed: {removed:?}; its log:\n{logged}",
+            scratch.display()
+        );
     }
 
     #[test]
