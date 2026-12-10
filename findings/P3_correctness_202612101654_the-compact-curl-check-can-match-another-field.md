@@ -27,9 +27,9 @@ lens's id. Every source line cited below is at #502's reviewed head `b4958a2c`; 
    `\n    workspace: {:#?},\n` (`:465`), splits the rendering once at the needle's first occurrence
    (`:474-476`), and asserts that the secret and its packed decimal bytes are absent from both
    halves (`:477-487`).
-2. The pretty needle starts with a line feed and the field's indentation, so it matches only a
-   whole top-level field. The compact needle has no left boundary: `split_once` takes the first
-   `workspace: "<path>"` text, wherever it starts. So the split can land in another field whose
+2. Both archived pretty `alias` cases failed at the missing-field check with exit 101. The compact
+   needle has no left boundary: `split_once` takes the first `workspace: "<path>"` text, wherever
+   it starts. So the split can land in another field whose
    name ends with `workspace` and whose value is the same path, such as `previous_workspace` or
    `fallback_workspace`: a marker in that path is then in neither half, even when the real
    `workspace` field hides its value. A field whose name is a marker's start followed by
@@ -37,9 +37,10 @@ lens's id. Every source line cited below is at #502's reviewed head `b4958a2c`; 
    the matched text, so a marker that spans the split is in neither half either.
 3. Master `3fbb71c7`, the control, asserted that the recorded workspace equals the probe workspace
    and that the secret is absent from the whole layout. It failed every renamed-directory case at
-   that equality and the stationary overlap at the secret check. The repair `4ae533bc` dropped the
-   equality to end the rename red and moved the secret checks onto the two halves, which lost the
-   overlap's detection (`~/selfhost-rulings-20261113/r270-pr502-merge-decision/decision.md:53`).
+   that equality and the stationary overlap at the secret check. The repair `1c74e190` dropped the
+   equality to end the rename red. The later repair `4ae533bc` moved the secret checks onto the two
+   halves, which lost the overlap's detection
+   (`~/selfhost-rulings-20261113/r270-pr502-merge-decision/decision.md:53`).
 
 ## Witnesses
 
