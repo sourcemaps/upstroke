@@ -12,7 +12,7 @@ use crate::planner::{CLOSE, OPEN, Problem, Rule};
 const LISTED_PROBLEMS: usize = 20;
 const PROBLEM_BYTES: usize = 200;
 const QUOTED_BYTES: usize = 32;
-const CUT_MARK: &str = "\u{2026}";
+const CUT_MARK: &str = " \u{2026}";
 const UNWIRED: &str = "` but does not depend on it (directly or transitively)";
 
 const READ_ONLY: &str = concat!(
@@ -360,8 +360,8 @@ mod tests {
         let unknown = reask_of(&format!("depends={d}"));
         let unwired = reask_of(&format!("depends= needs={b}"));
         assert_ne!(unknown, unwired);
-        let abbr = |id: &str, n: usize| format!("{}\u{2026}", id.get(..n).unwrap_or_default());
-        let [a, b, c, d] = [abbr(&a, 29), abbr(&b, 29), abbr(&c, 45), abbr(&d, 133)];
+        let abbr = |id: &str, n: usize| format!("{} \u{2026}", id.get(..n).unwrap_or_default());
+        let [a, b, c, d] = [abbr(&a, 28), abbr(&b, 28), abbr(&c, 44), abbr(&d, 132)];
         let unknown_line = format!("- task `{a}` depends on unknown id `{d}`");
         let reason = "but does not depend on it (directly or transitively)";
         let unwired_line = format!("- `{a}` needs artifact `{b}` produced by `{c}` {reason}");
@@ -377,7 +377,7 @@ mod tests {
         let id = "e".repeat(200);
         let mut duplicate = problem(format!("duplicate task id `{id}` (2 tasks share it)"));
         duplicate.rule = Rule::Graph;
-        let shown = abbr(&id, 158);
+        let shown = abbr(&id, 157);
         let kept = format!("- duplicate task id `{shown}` (2 tasks share it)");
         assert_eq!(reask(&[duplicate]).lines().nth(1), Some(kept.as_str()));
     }
@@ -432,13 +432,13 @@ mod tests {
         let exact = maker.get(..89).unwrap_or_default();
         let (text, fits) = line("c", "conventions-brief", exact);
         assert_eq!(fits, format!("- task {text}"));
-        let (long, mark) = ("b".repeat(200), "\u{2026}");
+        let (long, mark) = ("b".repeat(200), " \u{2026}");
         let (_, near) = line("c", "x`", &format!("{other}{long}"));
-        let producer = format!("{other}{}{mark}", long.get(..74).unwrap_or_default());
+        let producer = format!("{other}{}{mark}", long.get(..73).unwrap_or_default());
         assert_eq!(near, format!("- {}", said("c", "x`", &producer)));
         assert!(!near.contains(&format!("`{other}`")), "{near}");
         let (_, far) = line("c", &format!("x`{long}"), "p");
-        let artifact = format!("x`{}{mark}", long.get(..27).unwrap_or_default());
+        let artifact = format!("x`{}{mark}", long.get(..26).unwrap_or_default());
         assert_eq!(far, format!("- {}", said("c", &artifact, "p")));
     }
 
@@ -448,5 +448,66 @@ mod tests {
         let accepted = crate::planner::reply::judge(&reply).expect("the example is accepted");
         assert_eq!(accepted.tasks.len(), 2, "{:?}", accepted.tasks);
         assert_eq!(accepted.assumptions, 1);
+    }
+
+    #[test]
+    fn a_literal_ellipsis_in_a_judged_field_differs_from_an_abbreviation() {
+        let task = |id: &str, attributes: &str| {
+            let annotation = format!("<!-- upstroke: id={id} kind=test {attributes} -->");
+            format!("## Task {id}\n{annotation}\nDo it.\n\nAcceptance:\n- done\n\n")
+        };
+        let bullets = |tasks: &str, reason: &str| {
+            let reply = format!("{OPEN}\nAssumptions: none\n\n{tasks}{CLOSE}\n");
+            let found = crate::planner::reply::judge(&reply).expect_err("two graph problems");
+            let rules: Vec<Rule> = found.iter().map(|problem| problem.rule).collect();
+            assert_eq!(rules, [Rule::Graph, Rule::Graph], "{found:?}");
+            assert!(found.iter().all(|p| p.text.contains(reason)), "{found:?}");
+            assert_ne!(found.first(), found.last(), "{found:?}");
+            let shown = reask(&found);
+            let lines: Vec<&str> = shown.lines().collect();
+            assert_eq!(lines.len(), 4, "{shown}");
+            assert_eq!([lines[0], lines[3]], [OPENS, CLOSES]);
+            assert_ne!(lines[1], lines[2], "{shown}");
+            [lines[1], lines[2]].map(str::to_owned)
+        };
+        let (literal, mark) = ("\u{2026}", " \u{2026}");
+        let m = "m".repeat(133);
+        let plan = task(&"c".repeat(33), &format!("depends={m}{literal},{m}zzzz"));
+        let consumer = format!("{}{mark}", "c".repeat(28));
+        let unknown = |id: &str| format!("- task `{consumer}` depends on unknown id `{id}`");
+        let whole = unknown(&format!("{m}{literal}"));
+        let abbreviated = unknown(&format!("{}{mark}", "m".repeat(132)));
+        assert_eq!([whole.len(), abbreviated.len()], [202, 202]);
+        let reason = "depends on unknown id";
+        assert_eq!(bullets(&plan, reason), [whole, abbreviated]);
+        let a = "a".repeat(29);
+        let names = format!("{a}{literal},{a}zzzz");
+        let maker = task(&"p".repeat(90), &format!("depends= out={names}"));
+        let plan = maker + &task("c", &format!("depends= needs={names}"));
+        let reason = "but does not depend on it (directly or transitively)";
+        let tail = format!("` produced by `{}{mark}` {reason}", "p".repeat(75));
+        let wiring = |artifact: &str| format!("- `c` needs artifact `{artifact}{tail}");
+        let whole = wiring(&format!("{a}{literal}"));
+        let abbreviated = wiring(&format!("{}{mark}", "a".repeat(28)));
+        assert_eq!([whole.len(), abbreviated.len()], [202, 202]);
+        assert_eq!(bullets(&plan, reason), [whole, abbreviated]);
+    }
+
+    #[test]
+    fn a_long_cycle_uses_the_borrowed_problem_prefix() {
+        let ids: Vec<String> = (0..=40).map(|n| format!("step-{}", n % 40)).collect();
+        let text = format!("dependency cycle: {}", ids.join(" -> "));
+        assert!(text.len() > 200, "{text}");
+        let cycle = Problem {
+            rule: Rule::Graph,
+            text: text.clone(),
+        };
+        let rewritten = graph_line(&cycle);
+        assert!(rewritten.is_none(), "{rewritten:?}");
+        let kept = text.get(..200).unwrap_or_default();
+        assert_eq!(
+            reask(&[cycle]).lines().collect::<Vec<_>>(),
+            [OPENS, format!("- {kept}").as_str(), CLOSES]
+        );
     }
 }
