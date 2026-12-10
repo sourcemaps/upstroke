@@ -384,6 +384,49 @@ mod tests {
     }
 
     #[test]
+    fn command_payload_debug_hides_recorded_curl_input() {
+        let secret = "synth-curl-secret-zq4w";
+        let asked = request(secret);
+        let runner = Scripted::answering(Some(0), "{\"data\":[]}\n200", "");
+        let transport = CurlTransport::new(&runner);
+        assert!(
+            transport.get(&asked).is_ok(),
+            "the transport call returns no error"
+        );
+        let seen = runner.seen();
+        let ran = seen.first().expect("no request was recorded");
+        let stdin = String::from_utf8_lossy(&ran.command.stdin);
+        assert!(
+            stdin.contains(secret),
+            "the recorded stdin contains the supplied secret"
+        );
+        let decimal = secret
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for layout in [format!("{ran:?}"), format!("{ran:#?}")] {
+            assert!(
+                !layout.contains(secret),
+                "the secret text is absent from the layout"
+            );
+            assert!(
+                !layout.contains(&asked.url),
+                "the request address is absent from the layout"
+            );
+            assert!(
+                !layout.contains("api.example.test"),
+                "the request host is absent from the layout"
+            );
+            let packed: String = layout.split_whitespace().collect();
+            assert!(
+                !packed.contains(&decimal),
+                "the decimal secret bytes are absent from the layout without whitespace"
+            );
+        }
+    }
+
+    #[test]
     fn the_arguments_disable_curlrc_first_and_allow_nothing_but_https() {
         let arguments = arguments();
         assert_eq!(arguments.first().map(String::as_str), Some("-q"));
