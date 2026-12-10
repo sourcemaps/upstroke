@@ -630,11 +630,15 @@ pub(crate) mod tests {
             .arg("-q")
             .arg("-v")
             .env("OTHER_NAME", "other-value")
-            .stdin(b"abc".to_vec())
+            .stdin("€".as_bytes().to_vec())
             .settings_file(Some(PathBuf::from("other")));
         assert!(
             other.args.len() != other.env.len(),
             "the second spec's argument count differs from its overlay entry count"
+        );
+        assert!(
+            other.stdin.len() != String::from_utf8_lossy(&other.stdin).chars().count(),
+            "the second spec's stdin byte count differs from its character count"
         );
         let expected_other = concat!(
             "CommandSpec { program: \"other\", args: [\"-q\", \"-v\"], ",

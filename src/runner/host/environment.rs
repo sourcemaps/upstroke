@@ -696,19 +696,27 @@ mod tests {
             let pretty = format!("{runner:#?}");
             let policy = runner.policy();
             let digest = runner.policy_digest();
-            assert_eq!(
-                compact,
-                format!(
+            let compact_is_exact = compact
+                == format!(
                     "HostRunner {{ policy: {policy:?}, digest: {digest:?}, \
                      inherited_entries: {count}, .. }}"
-                ),
-                "the compact form of a runner with {count} inherited entries is not exactly its \
-                 policy, digest and count"
-            );
+                );
+            if count == 0 {
+                assert!(
+                    compact_is_exact,
+                    "the compact form of a runner with 0 inherited entries is not exactly its \
+                     policy, digest and count"
+                );
+            } else {
+                assert!(
+                    compact_is_exact,
+                    "the compact form of a runner with 3 inherited entries is not exactly its \
+                     policy, digest and count"
+                );
+            }
             let indented = format!("{policy:#?}").replace('\n', "\n    ");
-            assert_eq!(
-                pretty,
-                [
+            let pretty_is_exact = pretty
+                == [
                     "HostRunner {".to_owned(),
                     format!("    policy: {indented},"),
                     format!("    digest: {digest:?},"),
@@ -716,10 +724,20 @@ mod tests {
                     "    ..".to_owned(),
                     "}".to_owned(),
                 ]
-                .join("\n"),
-                "the pretty form of a runner with {count} inherited entries is not exactly its \
-                 policy, digest and count"
-            );
+                .join("\n");
+            if count == 0 {
+                assert!(
+                    pretty_is_exact,
+                    "the pretty form of a runner with 0 inherited entries is not exactly its \
+                     policy, digest and count"
+                );
+            } else {
+                assert!(
+                    pretty_is_exact,
+                    "the pretty form of a runner with 3 inherited entries is not exactly its \
+                     policy, digest and count"
+                );
+            }
             for (form, shown) in [("compact", &compact), ("pretty", &pretty)] {
                 for (name, value) in inherited {
                     assert!(
