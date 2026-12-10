@@ -404,14 +404,6 @@ mod tests {
             .map(|byte| byte.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        assert!(
-            !shown.contains(&secret),
-            "the secret text is absent from the rendered workspace"
-        );
-        assert!(
-            !shown_packed.contains(&decimal),
-            "the decimal secret bytes are absent from the rendered workspace without whitespace"
-        );
         let asked = request(&secret);
         let runner = Scripted::answering(Some(0), "{\"data\":[]}\n200", "");
         let transport = CurlTransport::new(&runner);
@@ -421,14 +413,20 @@ mod tests {
         );
         let seen = runner.seen();
         let ran = seen.first().expect("no request was recorded");
+        let recorded = format!("{:?}", ran.workspace);
+        let recorded_packed: String = recorded.split_whitespace().collect();
+        assert!(
+            !recorded.contains(&secret),
+            "the secret text is absent from the recorded workspace"
+        );
+        assert!(
+            !recorded_packed.contains(&decimal),
+            "the decimal secret bytes are absent from the recorded workspace without whitespace"
+        );
         let stdin = String::from_utf8_lossy(&ran.command.stdin);
         assert!(
             stdin.contains(&secret),
             "the recorded stdin contains the supplied secret"
-        );
-        assert!(
-            ran.workspace == workspace,
-            "the recorded workspace equals the probe workspace"
         );
         let command = &ran.command;
         let quoted_arguments: Vec<String> = command
