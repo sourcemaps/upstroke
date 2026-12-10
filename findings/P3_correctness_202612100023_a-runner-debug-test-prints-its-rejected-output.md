@@ -16,10 +16,12 @@ guard: the change that turns both assert_eq! calls in runner::host::environment:
 ## Failure sequence
 
 Test-only diagnostic: no production line is involved. #498 merged at master `83a04d8c` on 2026-12-09
-at 23:55:50Z with this row deferred under ruling r264's exception (1)
-(`~/selfhost-rulings-20261113/r264-pr498-final-merge-decision/decision.md:6`), which leaves its
-record to the next findings pull request. Every line cited below is at #498's reviewed head
-`15303505`, the commit of r4's t-layout task; the test is at the same lines on master `83a04d8c`.
+at 23:55:50Z with this row deferred under ruling r264's exception (1); under its exception (2), the
+driver files both outstanding rows in the next findings pull request (both exceptions are on
+`~/selfhost-rulings-20261113/r264-pr498-final-merge-decision/decision.md:6`). This file is the
+record of one of those rows. The source line numbers in the failure sequence refer to #498's
+reviewed head `15303505`, the commit of r4's t-layout task; the test is at the same lines on master
+`83a04d8c`.
 
 1. The test
    `runner::host::environment::tests::runner_debug_counts_inherited_entries_without_names_or_values`
@@ -76,7 +78,9 @@ head each failed the test at `src/runner/host/environment.rs:699:13` (line 16), 
 
 Raised as P3 by the frontier lens of #498's third review pair at `15303505`, with no security label
 ([frontier verdict](https://github.com/sourcemaps/upstroke/pull/498#issuecomment-7568916974)); the
-regression lens passed with no findings. The lane's triage reproduced it on all three revisions
+regression lens passed with no findings. The lane's driver ran the mutation on all three revisions,
+and only the reviewed head logged the three synthetic fixture values: the previous head failed
+without logging them, and master selected zero matching tests
 (`~/selfhost-host-debug-20261209/evidence/triage-pair3.md:7`). Ruling r264 holds it test-only: the
 values in the log are the fixture's literals, and no inherited value can reach it (r264's
 `decision.md:26`).
