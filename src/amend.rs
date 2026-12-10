@@ -1556,9 +1556,11 @@ mod tests {
             };
             assert!(Instant::now() < deadline, "{missing} within {bound:?}");
         }
+        #[deny(clippy::unreachable)]
         let Some(([full, short, parser_only], answer)) = reply else {
-            unreachable!("the wait ends only once the dry run has answered")
+            panic!("the wait ends only once the dry run has answered")
         };
+        assert!(written, "the FIFO writer must finish before the wait ends");
         assert_eq!(full, whole, "the whole bytes");
         assert_ne!(short, whole, "the bytes without their last byte");
         assert_ne!(parser_only, whole, "the bytes cut where the padding ends");
