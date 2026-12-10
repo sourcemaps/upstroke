@@ -139,10 +139,11 @@ forms that `crate::validate::graph::check_graph` writes is rewritten by
 the reason off the line: the graph check quotes task ids and artifacts, and a
 test below judges ids and an artifact of 200 bytes. The form's own words are
 kept whole. A field no longer than the bytes it is given is kept whole;
-`shortened` gives a longer one as its longest prefix of at most 3 bytes fewer,
-then `…` (`CUT_MARK`, U+2026, 3 bytes), so the field with its mark takes at most
-its bytes. `fill` gives the form's last field what is left of the 200 bytes, so
-the rewritten text is at most 200 bytes and `cut` keeps it whole. The forms:
+`shortened` gives a longer one as its longest prefix of at most 4 bytes fewer,
+then a space followed by `…` (`CUT_MARK`, U+0020 and U+2026, 4 bytes), inside
+the field's backticks, so the field with its mark takes at most its bytes.
+`fill` gives the form's last field what is left of the 200 bytes, so the
+rewritten text is at most 200 bytes and `cut` keeps it whole. The forms:
 
 - `` duplicate task id `<id>` (<n> tasks share it) ``: the words take 38 bytes
   and the digits of `<n>`, and the id the rest, 161 bytes when two to nine tasks
@@ -159,31 +160,43 @@ the rewritten text is at most 200 bytes and `cut` keeps it whole. The forms:
   `` ` produced by ` `` before them, so a backtick in the artifact stays in the
   artifact, among its 32 bytes.
 
-In a rewritten line a field with no `…` at its end is whole. Every task id a
-graph problem quotes has passed step 7 of the judge, which holds it to the
-lower-case letters `a` to `z`, the digits and the hyphen, so no task id holds a
-backtick or `…`, and a task id shown with `…` was shortened: the id in the plan
-is longer and starts with the bytes before the mark. Those bytes can be another
-task's whole id, and that task is not the one named. With the task `c`, the
-artifact `conventions-brief` and a producer of 90 bytes whose first 32 bytes are
-another task's id, the warning is 201 bytes and is rewritten, and the producer,
-given 94 bytes, is named in full. A producer is named in full whenever its
-warning is at most 200 bytes, and in a longer one whenever its id fits in the
-rest, which is at least 48 bytes. A longer producer is shown as its first bytes
-and `…`: look in the plan for the ids that start with those bytes and are
-longer, and take the task among them that makes the artifact.
+In a rewritten line of a graph problem `judge` returns, a field that ends in the
+mark, a space and `…`, was shortened, and every other field is whole. Each field
+is a task's id, a dependency or an artifact as the plan reader read it from an
+annotation, which it splits on whitespace before it splits a list on commas, so
+no field holds a space, and no whole field ends in the mark. Step 7 of the judge
+holds each task's own id to the lower-case letters `a` to `z`, the digits and
+the hyphen, so no task's id holds a backtick or `…`, but of a task's
+dependencies it checks only that `depends=` is stated, and it reads no artifact:
+an unknown dependency or an artifact may hold `…`, and a `…` at its end with no
+space before it is part of the whole value. A field shown with the mark stands
+for a value in the plan that is longer and starts with the bytes before the
+mark. Those bytes can be another task's whole id, and that task is not the one
+named. Two shortened values that share the bytes kept before the mark are shown
+alike, as `cut` shows alike two texts that share their first 200 bytes. The mark
+is read this way only in the texts `judge` returns: a `Problem` built by hand
+may quote a whole field that ends in a space and `…`.
+
+With the task `c`, the artifact `conventions-brief` and a producer of 90 bytes
+whose first 32 bytes are another task's id, the warning is 201 bytes and is
+rewritten, and the producer, given 94 bytes, is named in full. A producer is
+named in full whenever its warning is at most 200 bytes, and in a longer one
+whenever its id fits in the rest, which is at least 48 bytes. A longer producer
+is shown as its first bytes and the mark: look in the plan for the ids that
+start with those bytes and are longer, and take the task among them that makes
+the artifact.
 
 `a_long_quoted_id_is_cut_so_each_graph_problem_keeps_its_reason` judges two
 plans of two tasks with 200-byte ids. In both, the first task makes a 200-byte
 artifact; the second has an unknown dependency of 200 bytes in one plan, and in
 the other needs the artifact and does not depend on the first. The two re-asks
 differ, and each is the opening line, one problem line of 202 bytes and the
-closing line. The first names the task's id by its first 29 bytes and `…` and
-the unknown id by its first 133 and `…`. The second starts with the task's id,
-not `task`, names it and the artifact by their first 29 bytes and `…` each and
-the producer by its first 45 and `…`, and keeps the reason whole. The test also
-gives the re-ask a duplicate id of 200 bytes that two tasks share, shown as its
-first 158 bytes and `…`.
+closing line. The first names the task's id by its first 28 bytes and the mark
+and the unknown id by its first 132 and the mark. The second starts with the
+task's id, not `task`, names it and the artifact by their first 28 bytes and the
+mark each and the producer by its first 44 and the mark, and keeps the reason
+whole. The test also gives the re-ask a duplicate id of 200 bytes that two tasks
+share, shown as its first 157 bytes and the mark.
 
 `a_reask_keeps_unstructured_text_to_one_line_and_200_bytes` gives one re-ask six
 problems and finds eight lines: a 200-byte text that opens with a 40-byte quoted
@@ -193,17 +206,36 @@ bytes with its backticks as they were; 198 ASCII bytes and `€`, cut to the 198
 `one`, a line feed and `- two`, on one line with a space for the line feed; and
 a dependency cycle of 50 ids, cut to its first 200 bytes.
 
+`a_long_cycle_uses_the_borrowed_problem_prefix` gives the re-ask a graph problem
+built by hand, a dependency cycle through 40 ids and over 200 bytes long, and
+finds that `graph_line` gives nothing for it and that its problem line is its
+first 200 bytes. A `graph_line` that gave a cycle back, copied whole, would fail
+it, though the line sent would be the same.
+
 `a_wiring_reask_keeps_backticks_in_the_artifact_and_identifies_the_producer`
 writes the wiring warning by hand for the task `c`. With `conventions-brief` and
 the 90-byte producer above, the 201-byte warning is rewritten with every field
 whole, and the producer's first 32 bytes never stand alone between backticks;
 with that producer's first 89 bytes, the 200-byte warning is sent as it is,
 `task` included. With the artifact `` x` `` and a producer of those 32 bytes and
-200 more, the producer is shown as its first 106 bytes and `…`, and again its
-first 32 never stand alone between backticks. With an artifact of `` x` `` and
-200 more bytes and the producer `p`, the artifact is shown as its first 29 bytes
-and `…`, its backtick kept, and the producer whole. Each of these re-asks is
-three lines, its problem line at most 202 bytes and its reason whole.
+200 more, the producer is shown as its first 105 bytes and the mark, and again
+its first 32 never stand alone between backticks. With an artifact of `` x` ``
+and 200 more bytes and the producer `p`, the artifact is shown as its first 28
+bytes and the mark, its backtick kept, and the producer whole. Each of these
+re-asks is three lines, its problem line at most 202 bytes and its reason whole.
+
+`a_literal_ellipsis_in_a_judged_field_differs_from_an_abbreviation` judges two
+plans, each refused with two different graph problems of one reason, and finds
+their two problem lines different, each of 202 bytes. In the first, a task whose
+id is 33 bytes, shown as its first 28 and the mark, depends on two unknown ids
+that start with the same 133 bytes, one ending in `…` and the other in `zzzz`:
+the first is shown whole, with no space before its `…`, and the second as its
+first 132 bytes and the mark. In the second, a task whose id is 90 bytes makes
+two artifacts that start with the same 29 bytes, one ending in `…` and the other
+in `zzzz`, and the task `c` needs both and does not depend on it: the first is
+shown whole and the second as its first 28 bytes and the mark, the producer in
+both as its first 75 and the mark. With a mark of `…` alone, each pair of lines
+would be the same.
 
 `a_long_problem_is_cut_on_a_character_boundary` cuts a text of 199 ASCII bytes
 followed by `é` to the 199 bytes, and keeps a text of exactly 200 bytes whole.
@@ -217,7 +249,7 @@ as long as what it quotes. With both caps the problem lines take at most 4,060
 bytes (20 lines of `- `, 200 bytes and a line feed), and the count tells the
 agent how many problems it was not shown. The cut counts bytes, as the judge's
 limits do, so the bound holds whatever characters a text holds. Cutting only
-drops characters, a shortened field gains only `…`, which `refused_character`
+drops characters, the mark adds only a space and `…`, which `refused_character`
 does not refuse, and each line feed is written as a space, so each problem takes
 one line and holds no refused character its text did not hold.
 
