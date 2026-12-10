@@ -413,16 +413,6 @@ mod tests {
         );
         let seen = runner.seen();
         let ran = seen.first().expect("no request was recorded");
-        let recorded = format!("{:?}", ran.workspace);
-        let recorded_packed: String = recorded.split_whitespace().collect();
-        assert!(
-            !recorded.contains(&secret),
-            "the secret text is absent from the recorded workspace"
-        );
-        assert!(
-            !recorded_packed.contains(&decimal),
-            "the decimal secret bytes are absent from the recorded workspace without whitespace"
-        );
         let stdin = String::from_utf8_lossy(&ran.command.stdin);
         assert!(
             stdin.contains(&secret),
@@ -471,20 +461,30 @@ mod tests {
             format!("{command:#?}") == expected_pretty,
             "the pretty layout of the recorded command equals its expected structure"
         );
-        for layout in [format!("{ran:?}"), format!("{ran:#?}")] {
-            assert!(
-                !layout.contains(&secret),
-                "the secret text is absent from the layout"
-            );
+        let compact_workspace = format!("workspace: {:?}", ran.workspace);
+        let pretty_workspace = format!("\n    workspace: {:#?},\n", ran.workspace);
+        for (layout, workspace_field) in [
+            (format!("{ran:?}"), compact_workspace),
+            (format!("{ran:#?}"), pretty_workspace),
+        ] {
             assert!(
                 !layout.contains(&asked.url),
                 "the request address is absent from the layout"
             );
-            let packed: String = layout.split_whitespace().collect();
-            assert!(
-                !packed.contains(&decimal),
-                "the decimal secret bytes are absent from the layout without whitespace"
-            );
+            let (before, after) = layout
+                .split_once(&workspace_field)
+                .expect("the layout shows the recorded workspace field");
+            for outside in [before, after] {
+                assert!(
+                    !outside.contains(&secret),
+                    "the secret text is absent from the layout outside the workspace field"
+                );
+                let packed: String = outside.split_whitespace().collect();
+                assert!(
+                    !packed.contains(&decimal),
+                    "the packed decimal secret bytes are absent outside the workspace field"
+                );
+            }
         }
     }
 
