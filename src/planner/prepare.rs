@@ -401,10 +401,19 @@ mod tests {
         usual(other);
         let cased = other.join(".UPSTROKE");
         create_dir(&cased);
+        let linked_tree = scratch("prepare-kept-out-named");
+        let linked = linked_tree.path();
+        usual(linked);
+        let state = linked.join("state");
+        create_dir(&state);
+        let named = linked.join(".upstroke");
+        link_directory(&state, &named);
+        assert_eq!(resolved(&named), resolved(&state));
         let outs = [
             (root, answers.join("q.json")),
             (root, link.join("q.json")),
             (other, cased.join("q.json")),
+            (linked, named.join("q.json")),
         ];
         for (cwd, out) in outs {
             let expected = format!("--out {} {UNDER}", spelt(&out));
@@ -419,10 +428,27 @@ mod tests {
         usual(root);
         let plans = root.join("plans");
         create_dir(&plans);
-        let out = plans.join("..");
-        let path = spelt(&out);
-        let expected = format!("--out {path} names no file. Nothing was asked or spent");
-        assert_eq!(refusal(&options(root, text("a brief"), out)), expected);
+        let absent = root.join("missing").join("line\nfeed");
+        let shown = spelt(&absent);
+        assert!(shown.ends_with("line<U+000A>feed"), "{shown}");
+        let mut separators = vec![std::path::MAIN_SEPARATOR, '/'];
+        separators.dedup();
+        let mut outs = Vec::new();
+        for separator in separators {
+            for last in ["", ".", ".."] {
+                for dir in [&plans, &absent] {
+                    let mut spelling = dir.as_os_str().to_os_string();
+                    spelling.push(format!("{separator}{last}"));
+                    outs.push(PathBuf::from(spelling));
+                }
+            }
+        }
+        let brief = BriefSource::File(root.join("no-brief.md"));
+        for out in outs {
+            let path = spelt(&out);
+            let expected = format!("--out {path} names no file. Nothing was asked or spent");
+            assert_eq!(refusal(&options(root, brief.clone(), out)), expected);
+        }
     }
 
     #[test]
@@ -432,6 +458,32 @@ mod tests {
         configured(root, RUNNER, "");
         let given = options(root, text("a brief"), root.join("plan.md"));
         assert_eq!(refusal(&given), IN_A_CONTAINER);
+    }
+
+    #[test]
+    fn an_absent_configuration_with_a_line_feed_in_its_name_is_refused_on_one_line() {
+        let tree = scratch("prepare-unloaded-config");
+        let root = tree.path();
+        usual(root);
+        let config = root.join("line\nfeed.toml");
+        let path = spelt(&config);
+        assert!(path.ends_with("line<U+000A>feed.toml"), "{path}");
+        let given = PlanOptions {
+            config: Some(config),
+            ..options(root, text("a brief"), root.join("plan.md"))
+        };
+        let said = refusal(&given);
+        assert!(!said.contains('\n'), "{said}");
+        let ends = ". Nothing was asked or spent";
+        let Some((_, reason)) = said.split_once(&format!("{path}: ")) else {
+            panic!("{said}");
+        };
+        assert!(reason.ends_with(ends), "{said}");
+        assert!(reason.len() > ends.len(), "{said}");
+        if cfg!(unix) {
+            let expected = format!("config error in {path}: file not found{ends}");
+            assert_eq!(said, expected);
+        }
     }
 
     #[test]
