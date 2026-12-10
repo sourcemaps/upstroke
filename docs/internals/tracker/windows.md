@@ -382,8 +382,8 @@ The reader's limits:
 - When no line of a Codex request's output holds the marker, its input stays open until the app
   server ends or the 20 seconds pass, and an app server still running then reads `cli-timed-out`.
   Claude Code is asked first, so that wait ages no Claude Code answer at its receipt, where its
-  age is judged. The document is printed after every pool is asked, so by then an answer is older
-  by up to that wait, and a reset it gives may have passed.
+age is judged. The document is printed after every pool is asked, so each answer ages while the
+remaining calls run, and a reset it gives may have passed by printing.
 - The profile checks are checks, not guards: what a directory changed after them reads as is
   whatever the CLI then does.
 - Accounts are told apart by the directory's text, so two spellings of one directory are asked
