@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha: a2fe09c2414996485a95c0b916f057ece8201ed7
-location: src/runner/container/tests.rs:4114
+location: src/runner/container/tests.rs:5698
 provenance: pre_existing
 first_bad:
 guard: the change that next takes up `real_docker_prints_the_transcribed_unreachable_diagnostics` or the fixture's denied-socket root; the test should build its unusable socket at a path short enough for `sun_path` whatever `TMPDIR` holds, or assert on the classifier's answer for the diagnostic it actually provoked
