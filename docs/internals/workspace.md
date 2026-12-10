@@ -992,7 +992,10 @@ before.
 
 Its limit: the cleanup refuses wherever Git lists the name. That includes a registration
 left where the store has since moved from: the reclaim of a snapshot whose name Git lists
-there refuses until `git worktree prune` takes that registration.
+there refuses while that registration remains. `git worktree prune` skips locked registrations
+even with `--expire=now`. Unlock the old registration before pruning, or run
+`git worktree repair <moved-path>` followed by `git worktree unlock <moved-path>` before
+retrying the reclaim.
 
 ## `fn sparse_checkout_is_refused_before_worker_spend()` › `run_git(&repo, &["update-index", "--skip-worktree", "README.md"]);`
 
