@@ -696,28 +696,28 @@ mod tests {
             let pretty = format!("{runner:#?}");
             let policy = runner.policy();
             let digest = runner.policy_digest();
-            assert_eq!(
-                compact,
-                format!(
-                    "HostRunner {{ policy: {policy:?}, digest: {digest:?}, \
-                     inherited_entries: {count}, .. }}"
-                ),
-                "the compact form of a runner with {count} inherited entries is not exactly its \
+            assert!(
+                compact
+                    == format!(
+                        "HostRunner {{ policy: {policy:?}, digest: {digest:?}, \
+                         inherited_entries: {count}, .. }}"
+                    ),
+                "the compact form of a runner with {{count}} inherited entries is not exactly its \
                  policy, digest and count"
             );
             let indented = format!("{policy:#?}").replace('\n', "\n    ");
-            assert_eq!(
-                pretty,
-                [
-                    "HostRunner {".to_owned(),
-                    format!("    policy: {indented},"),
-                    format!("    digest: {digest:?},"),
-                    format!("    inherited_entries: {count},"),
-                    "    ..".to_owned(),
-                    "}".to_owned(),
-                ]
-                .join("\n"),
-                "the pretty form of a runner with {count} inherited entries is not exactly its \
+            assert!(
+                pretty
+                    == [
+                        "HostRunner {".to_owned(),
+                        format!("    policy: {indented},"),
+                        format!("    digest: {digest:?},"),
+                        format!("    inherited_entries: {count},"),
+                        "    ..".to_owned(),
+                        "}".to_owned(),
+                    ]
+                    .join("\n"),
+                "the pretty form of a runner with {{count}} inherited entries is not exactly its \
                  policy, digest and count"
             );
             for (form, shown) in [("compact", &compact), ("pretty", &pretty)] {
