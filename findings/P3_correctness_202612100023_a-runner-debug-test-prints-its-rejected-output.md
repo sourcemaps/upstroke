@@ -8,7 +8,7 @@ reviewed_sha: 1530350564be326aa20e62f36f08cd012e954520
 location: src/runner/host/environment.rs:709
 provenance: fix_regression
 first_bad: 1530350564be326aa20e62f36f08cd012e954520
-guard: the change that turns both assert_eq! calls in runner::host::environment::tests::runner_debug_counts_inherited_entries_without_names_or_values into assert!(left == right, <the same fixed message>), checked by three mutations; the frontier's pretty mutation still fails it and logs none of the three fixture values, and neither compact objects mutation logs the repository path
+guard: the change that turns both assert_eq! calls in runner::host::environment::tests::runner_debug_counts_inherited_entries_without_names_or_values into assert!(left == right, <the same fixed message>), checked by three replays covering two distinct edits; the frontier's pretty mutation still fails it and logs none of the three fixture values, and neither compact objects replay logs the repository path
 ---
 
 # A runner Debug test prints its rejected output
@@ -69,12 +69,16 @@ each revision's return code and how many of the three fixture values its log hol
   `src/runner/host/environment.rs:709:13` (line 13), and its `left` operand (line 15) holds all
   three fixture values.
 
-The compact assertion copies its operands the same way. The lane's two compact objects mutations,
-the frontier's and the regression lens's, each restore the runner's `objects` field. On the reviewed
-head each failed the test at `src/runner/host/environment.rs:699:13` (line 16), and each log's
-`left` operand (line 18) holds the synthetic repository path. The receipts, rc 101 (line 30), are
+The compact assertion copies its operands the same way. The lane's two compact objects controls, the
+frontier's and the regression lens's, are two runs of one edit. Each patch adds a top-level `objects`
+field to the runner's formatter (`HostRunner`'s `fmt`); it restores no earlier top-level field. The
+two patches are byte-identical, and the two logs record the same command (line 5). The runs were
+separate, started at 22:09:30Z and 22:10:17Z on 2026-12-09 (line 4). On the reviewed head each
+failed the test at `src/runner/host/environment.rs:699:13` (line 16), and each log's `left` operand
+(line 18) holds the synthetic repository path. The receipts, rc 101 (line 30), are
 `~/selfhost-host-debug-20261209/evidence/controls-r4/frontier-objects.log` and
-`regression-objects.log` there.
+`regression-objects.log` there, each beside its patch, `frontier-objects.diff` and
+`regression-objects.diff`.
 
 Raised as P3 by the frontier lens of #498's third review pair at `15303505`, with no security label
 ([frontier verdict](https://github.com/sourcemaps/upstroke/pull/498#issuecomment-7568916974)); the
@@ -92,9 +96,10 @@ calls (`src/runner/host/environment.rs:699` and `:709` at `15303505`) to
 `assert!(left == right, <the same fixed message>)`, each call keeping its present fixed message,
 so that each layout is still compared as a whole string and a mismatch prints neither operand.
 
-Then replay the three mutations above against the changed test:
+Then make the three replays above against the changed test, covering two distinct edits (both
+compact replays apply the same patch):
 
 1. The frontier's pretty mutation, run by `command.txt`'s command, still fails the test, and its log
    holds none of the three fixture values.
-2. The frontier's compact objects mutation does not log the repository path.
-3. The regression lens's compact objects mutation does not log the repository path.
+2. The frontier's compact objects replay does not log the repository path.
+3. The regression lens's compact objects replay does not log the repository path.
