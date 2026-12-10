@@ -881,6 +881,8 @@ mod tests {
 
     #[test]
     fn every_dispatch_arm_is_classified_by_the_packets_rule() {
+        use clap::FromArgMatches;
+
         let declared: BTreeSet<String> = Cli::command()
             .get_subcommands()
             .map(|sub| sub.get_name().to_owned())
@@ -897,7 +899,15 @@ mod tests {
         assert_eq!(DISPATCH.len(), 10, "ten rows, one per subcommand");
 
         for (name, argv, expected) in DISPATCH {
-            let cli = Cli::try_parse_from(*argv)
+            let matches = Cli::command()
+                .try_get_matches_from(*argv)
+                .unwrap_or_else(|error| panic!("`{name}` does not parse from {argv:?}: {error}"));
+            assert_eq!(
+                matches.subcommand_name(),
+                Some(*name),
+                "the row labelled `{name}` selects another subcommand: {argv:?}"
+            );
+            let cli = Cli::from_arg_matches(&matches)
                 .unwrap_or_else(|error| panic!("`{name}` does not parse from {argv:?}: {error}"));
             assert_eq!(
                 command_class(&cli.command),
