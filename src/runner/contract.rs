@@ -25,7 +25,7 @@ use crate::workspace_manager::ComposedCommonDir;
 use super::container::ContainerHooks;
 use super::invocation::InvocationId;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -534,6 +534,18 @@ impl SpawnHooks for HarnessHooks {
 
     fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
         self.harness.hook(EffectSiteId::Process(site), phase)
+    }
+}
+
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_entries", &self.env.len())
+            .field("stdin_bytes", &self.stdin.len())
+            .field("settings_file", &self.settings_file)
+            .finish()
     }
 }
 
