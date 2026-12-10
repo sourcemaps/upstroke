@@ -58,11 +58,11 @@ corrections head `26f4534c`
 
 ## On master
 
-At `b87a43ac`, `src/plan/markdown.rs:149` is `.windows(2)` inside `parser_source` (`:145`), and no
-file under `src` names `checklist_lines` (`git grep`). Master turns task lists on in `md_options`
-(`:139-143`, `ENABLE_TASKLISTS` at `:141`), and its draft reader matches `Event::TaskListMarker`
-(`src/plan/markdown/drafts.rs:248`). Master had no planner judge then, so neither spelling was
-judged there.
+At `b87a43ac`, `src/plan/markdown.rs:149` was `.windows(2)` inside `parser_source` (`:145`), and no
+file under `src` named `checklist_lines` (`git grep`). Master then turned task lists on in
+`md_options` (`src/plan/markdown.rs:139-143` at `b87a43ac`, `ENABLE_TASKLISTS` at `:141` of the same
+revision), and its draft reader matched `Event::TaskListMarker` (`src/plan/markdown/drafts.rs:248`
+at `b87a43ac`). Master had no planner judge at that revision, so neither spelling was judged there.
 
 ## Provenance and what stands
 
