@@ -106,7 +106,6 @@ fn markers(reply: &str) -> Result<&str, Vec<Problem>> {
         }
         start += line.len();
     }
-    counts::counter_type(&(opens, closes));
     let mut texts = Vec::new();
     for (line, count) in [(OPEN, opens), (CLOSE, closes)] {
         let text = match count {
@@ -471,8 +470,6 @@ mod counts {
     pub(super) fn read() {}
 
     pub(super) fn folded(_bytes: usize) {}
-
-    pub(super) fn counter_type<T>(_counters: &T) {}
 }
 
 #[cfg(test)]
@@ -483,7 +480,6 @@ mod counts {
         static LINES: Cell<usize> = const { Cell::new(0) };
         static READS: Cell<usize> = const { Cell::new(0) };
         static FOLDED: Cell<usize> = const { Cell::new(0) };
-        static COUNTER_TYPE: Cell<&'static str> = const { Cell::new("") };
     }
 
     pub(super) fn line() {
@@ -498,10 +494,6 @@ mod counts {
         FOLDED.set(FOLDED.get() + bytes);
     }
 
-    pub(super) fn counter_type<T>(_counters: &T) {
-        COUNTER_TYPE.set(std::any::type_name::<T>());
-    }
-
     pub(super) fn take_lines() -> usize {
         LINES.replace(0)
     }
@@ -512,10 +504,6 @@ mod counts {
 
     pub(super) fn take_folded() -> usize {
         FOLDED.replace(0)
-    }
-
-    pub(super) fn take_counter_type() -> &'static str {
-        COUNTER_TYPE.replace("")
     }
 }
 
@@ -740,12 +728,7 @@ mod tests {
         let opens = format!("{OPEN}\n").repeat(65_537);
         let reply = format!("{opens}{}{CLOSE}\n", good_plan());
         let text = format!("the reply holds 65537 lines that are exactly {OPEN}; one is accepted");
-        counts::take_counter_type();
         refused(&reply, Rule::Markers, &text);
-        assert_eq!(
-            counts::take_counter_type(),
-            std::any::type_name::<(usize, usize)>()
-        );
     }
 
     #[test]
