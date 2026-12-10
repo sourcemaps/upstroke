@@ -84,9 +84,17 @@ in bytes too, so the agent is told the unit the judge measures in.
 edit file finds, which are the tasks the engine would run, and the judge holds a
 plan to it before the plan reader is asked.
 
-`MAX_BRIEF_BYTES` (65,536) is the most bytes a brief may hold. No code reads it
-yet: `request::prompt` fences whatever brief it is given. It is the bound the
-command that takes a brief will hold that brief to.
+`MAX_BRIEF_BYTES` (65,536) is the most bytes a brief may hold, and `prepare`'s
+`read_brief` holds every brief to it, a `--brief` file and the text given on the
+command line alike. It accepts at most 65,536 bytes and refuses a longer brief,
+and it reads at most 65,537: the one byte past the limit is how it tells a brief
+of exactly the limit from a longer one, which is never read whole.
+`request::prompt` applies no limit and fences whatever brief it is given, so the
+bound is held before the prompt is written. Two of `prepare`'s tests hold it:
+`a_brief_of_exactly_the_limit_is_read_and_one_byte_more_is_refused_from_a_file_and_from_the_argument`
+reads a brief of 65,536 bytes and refuses one of 65,537, from a file and from
+the text, and `a_brief_is_read_through_one_bounded_read` gives `read_brief` a
+reader that would hand out 100 KiB and finds it handed out at most 65,537 bytes.
 
 `tells` returns a `&'static str`, so rules 2 and 7 write 65536, 1000 and 40 as
 literals, and a change to one of those constants has to be made there too.
@@ -280,3 +288,7 @@ check. A problem's text is then one line with no refused character in it,
 whatever the reply held, and the re-ask, which sends the problems back to the
 agent, carries no such character back to it. The judge's test
 `every_problem_is_one_line_of_visible_text_whatever_the_reply_held` holds that.
+
+`prepare` writes through `visible` too: every path, agent, model, pool and
+warning it prints, in a refusal or in the dry run, and the whole text of an
+error the configuration loader returns, which it refuses with on one line.

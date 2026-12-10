@@ -17,12 +17,14 @@ It reads the brief, the configuration files and the pools file, and looks at
 process and probes no adapter: of the agent's adapter it asks only whether this
 build has one.
 
-Every refusal is `UpstrokeError::Refused`, its message made by `refused`, which
-ends it with a full stop and the sentence `Nothing was asked or spent`, with no
-full stop after that. Every path a refusal or the dry run prints goes through
-`shown`, the path's `display()` through `crate::planner::visible`, so a line
-feed or another control character in a path is spelled out and never breaks a
-line.
+Every error `prepare` returns is a refusal, `UpstrokeError::Refused`, its
+message made by `refused`, which ends it with a full stop and the sentence
+`Nothing was asked or spent`, with no full stop after that; an error of the
+configuration loader's is made into one by `unloaded`. Every path a refusal of
+its own or the dry run prints goes through `shown`, the path's `display()`
+through `crate::planner::visible`, and the loader's error goes through `visible`
+whole, the path it names included, so a line feed or another control character
+in a path is spelled out and never breaks a line.
 
 ## `out_target`
 
@@ -32,8 +34,11 @@ steps run in this order, and it refuses at the first that fails:
 
 1. The given path is `--out` when it is absolute, else the working directory
    joined with `--out`. Every refusal prints `--out` as the given path.
-2. A given path with no file name (`Path::file_name` gives none, as for a last
-   component `..`) or no parent is refused: `--out <path> names no file`.
+2. A path that names no file is refused before anything on disk is looked at:
+   `--out <path> names no file`. `--out` as written names no file when it is
+   empty, when it ends in a path separator, or when its last part is `.` or
+   `..`; the given path names none when `Path::file_name` or `Path::parent`
+   gives none for it.
 3. `std::fs::symlink_metadata` looks at the given path, and the private `absent`
    alone decides from its result. A path that is found is refused: `--out <path>
    exists; upstroke plan never replaces a file`. An error of the kind `NotFound`
@@ -45,10 +50,39 @@ steps run in this order, and it refuses at the first that fails:
    `<dir>` is the parent as the given path has it and `<cause>` the error's
    `Display` or `it is not a directory`. A path in a directory that does not
    exist is not found at step 3 and refused here.
-5. If any component of the resolved directory, or the file name, is `.upstroke`
-   in any ASCII case, it refuses: `--out <path> is under a .upstroke directory,
-   where runs and this machine's records are kept; upstroke plan writes no plan
-   there`.
+5. If any component of `--out` as written, of the given path or of the
+   resolved directory, or the file name, is `.upstroke` in any ASCII case, it
+   refuses: `--out <path> is under a .upstroke directory, where runs and this
+   machine's records are kept; upstroke plan writes no plan there`.
+
+Step 2 reads `--out` as written, in `ends_in_a_name`: it splits the encoded
+bytes at each byte `std::path::is_separator` takes as a character, `/` on Unix
+and `/` or `\` on Windows, and looks at the part after the last separator, which
+is empty when `--out` is empty or ends in a separator. A spelling whose last part
+is empty, `.` or `..` names a directory and no file in it, and `Path::file_name`
+does not always show it: `Path::components`, which it reads, drops a trailing
+separator and a last `.`, so `Path::file_name` gives `plans` for `plans/` and
+for `plans/.`, and the dry run would report a file `plans` that `--out` never
+named. Of the spellings that end in a name, `Path::file_name` still gives none
+on Windows for a drive or a share given alone, such as `C:` or
+`\\server\share`, and those are refused too. Once step 2 has passed, the given
+path ends in the name `OutTarget` keeps, so the entry step 3 looks at is the one
+`OutTarget::path` names and the dry run reports.
+
+`an_out_that_names_no_file_is_refused` gives an existing directory and an
+absent path whose last name holds a line feed, each followed by a separator and
+then by nothing, `.` or `..`, once with each separator of the platform (`/`, and
+on Windows `\` as well), with a brief file that does not exist. Each is refused
+with the whole `names no file` text, the line feed written `<U+000A>`, so
+neither step 3's refusal of an existing path, step 4's of a missing directory
+nor the brief's came first.
+
+The name checks of steps 2 and 5 read a path's encoded bytes,
+`OsStr::as_encoded_bytes`, and never `display()`, which writes a name that is
+not UTF-8 with replacement characters and is for printing alone: a name that is
+not UTF-8, which Unix allows, is judged by its own bytes. Each separator is an
+ASCII character, and in the encoded bytes an ASCII byte is always that
+character, so no byte of a longer character is taken for a separator.
 
 Step 3 asks `symlink_metadata` and not `Path::exists`. `Path::exists` follows a
 link, so it answers `false` for a link that points nowhere, and it answers
@@ -64,12 +98,23 @@ taken for absence. The tests give `absent` each of the three answers, and on
 Unix an `--out` under a regular file, which `symlink_metadata` answers with an
 error that is not `NotFound`.
 
-Step 5 tests the resolved directory and not the path as given. `canonicalize`
-follows every link on the way, so an `--out` given through a link to a directory
-under `.upstroke` is refused too, though the path as given holds no `.upstroke`.
-The comparison is `eq_ignore_ascii_case(b".upstroke")` on each component's
-encoded bytes, so `.UPSTROKE` and every other mix of case is refused as well: on
-a file system that ignores case, that is the same directory.
+Step 5 tests the path both as given and as resolved. `canonicalize` follows
+every link on the way, so the resolved directory catches an `--out` given
+through a link to a directory under `.upstroke`, though the path as given holds
+no `.upstroke`. The path as given catches the other way round, a link named
+`.upstroke` to a directory with another name, which the resolved directory no
+longer names: a `.upstroke` directory may itself be such a link. `--out` as
+written is tested beside the given path, which for a relative `--out` holds the
+working directory's components too. The comparison is
+`eq_ignore_ascii_case(b".upstroke")` on each component's encoded bytes, so
+`.UPSTROKE` and every other mix of case is refused as well: on a file system
+that ignores case, that is the same directory.
+
+`an_out_under_a_dot_upstroke_directory_is_refused_through_a_link_and_in_any_case`
+refuses four `--out`s with the whole text: one in a directory under
+`.upstroke`, one through a link to that directory, one under `.UPSTROKE`, and
+one under a directory link named `.upstroke` to an ordinary directory `state`,
+which the test first finds resolves to `state`.
 
 ## `read_brief`
 
@@ -97,6 +142,10 @@ text, and `a_brief_that_is_not_utf8_or_is_only_whitespace_is_refused` checks
 that neither of its two refusals holds the path. A brief that passes is kept as
 read, untrimmed, and its length in bytes is `brief_bytes`.
 
+Only a brief file can be refused as not UTF-8: `BriefSource::Text` holds a
+`String`, which is UTF-8, and on the command line a prompt that is not UTF-8 is
+clap's refusal, made before `prepare` is called, as `prepare`'s section says.
+
 ## `prepare`
 
 `prepare` takes five steps in this order. A refusal returns at once, through `?`
@@ -108,8 +157,9 @@ or an early `return`, so a later step never runs when an earlier one refuses.
    read's refusal instead.
 2. The brief, read by `read_brief` from the text or from the opened file.
 3. The configuration: `crate::config::load` with `--config`, the working
-   directory and the pools file, and a fresh list of warnings. A configuration
-   whose runner kind is `RunnerKind::Container` is refused.
+   directory and the pools file, and a fresh list of warnings. An error the
+   loader returns is refused through `unloaded`, and a configuration whose
+   runner kind is `RunnerKind::Container` is refused.
 4. The model: `crate::review::primary_binding(&cfg)`, then the effort,
    `cfg.review_effort()`, and the name of the pool `crate::capacity::pool_for`
    finds for the agent, or none. If `crate::agent::adapter::by_id` gives no
@@ -118,8 +168,42 @@ or an early `return`, so a later step never runs when an earlier one refuses.
    through `visible`. Only the adapter's presence is asked: nothing is started.
 5. The prompt: `crate::planner::request::prompt(&brief)`.
 
+That order holds once the command line has been parsed. For `upstroke plan`,
+clap parses it before `prepare` is called, and a command line clap refuses ends
+there, with exit status 2, before `--out` is checked. The prompt is a `String`
+argument, so a prompt that is not UTF-8 is clap's refusal; `--out`, `--brief`
+and `--config` are paths, which clap does not ask to be UTF-8 but refuses when
+empty. The bytes of a brief file are no argument: they reach `prepare`, and a
+brief file that is not UTF-8 is refused at step 2, after `--out` has passed, as
+`the brief is not UTF-8 text`.
+
 It returns a `Prepared` with the binding, the effort, the pool, the prompt, the
 brief's length in bytes, the `OutTarget` and the configuration's warnings.
+
+Every field of `Prepared` (`binding`, `effort`, `pool`, `prompt`,
+`brief_bytes`, `out` and `warnings`) and of `OutTarget` (`dir` and `name`) is
+private, and none has an accessor: the one method of `Prepared` is
+`render_dry_run`, and the one of `OutTarget` is `path`, which joins its two
+fields. Outside this module a `Prepared` is made only by `prepare` and an
+`OutTarget` only by `out_target`, and no code outside it can name a field of
+either, to read it or to change it. So a caller holds only values the checks
+passed, and the dry run reports what was checked: its `out:` line names the
+entry `out_target`'s step 3 found absent.
+
+An error the configuration loader returns is refused through `unloaded`. It
+takes the error's whole `Display` text, drops one full stop from its end if
+there is one, so that a reason that ends in a full stop is not given a second,
+and writes the rest through `visible`; `refused` then adds the full stop and
+`Nothing was asked or spent`, once. The loader's reason is kept, any line feed
+or other control character in it, a path's included, is spelled out as
+`<U+XXXX>`, and the refusal is one line that ends as the planner's other
+refusals do. The loader's own error would reach `main` without that ending, and
+`main`'s `error_text` starts a new line at each line feed a message holds.
+`an_absent_configuration_with_a_line_feed_in_its_name_is_refused_on_one_line`
+gives an explicit `--config` that does not exist and whose name holds a line
+feed. Its refusal holds no line feed, gives a reason after the path written
+visibly, and ends with `. Nothing was asked or spent`; on Unix it is exactly
+`config error in <path>: file not found. Nothing was asked or spent`.
 
 The container refusal is `this configuration runs its agents in a container;
 upstroke plan starts its agent on the host, with the host's sign-in and not the
@@ -153,6 +237,9 @@ pool was found. `<N>` is the prompt's length in bytes and `<M>` the brief's.
 `<path>` is `OutTarget::path`, the resolved directory joined with the file name,
 so the line shows where the plan would be written and not `--out` as given. The
 last two lines are fixed text.
+`the_dry_run_names_the_review_plans_primary_binding_its_effort_and_its_pool`
+holds the last five lines of each render it makes to these, and each line before
+them to a `warning: ` line.
 
 Every agent, model, pool name, warning and path goes through `planner::visible`
 before it is pushed, so a line feed in a path is written `<U+000A>`. Every line
