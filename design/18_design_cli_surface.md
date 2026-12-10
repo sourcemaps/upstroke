@@ -25,11 +25,19 @@ accepted. It starts no run, appends no event and takes no lock. Drafting is not 
 `--dry-run` is, and without it the command refuses before it reads anything.
 
 Before any call it refuses: an `--out` that exists, cannot be looked at, names no file, has no
-directory, or lies under a `.upstroke` directory, a link to one included; a brief that is empty,
-not UTF-8 or longer than 65,536 bytes; a configuration whose runner is a container, because the
-call is made on the host with the host's sign-in; a reviewer agent this build has no adapter for.
-`--dry-run` makes these checks, prints the model, effort and pool it would ask, the prompt's size,
-the resolved `--out` and the limit of two calls in one 30-minute budget, and starts nothing. It
+directory, or whose path, as given or with its links resolved, has a component named `.upstroke`; a
+brief that is empty, not UTF-8 or longer than 65,536 bytes; a configuration whose runner is a
+container, because the call is made on the host with the host's sign-in; a reviewer agent this
+build has no adapter for. An `--out` that, as written, ends in a path separator or has `.` or `..`
+as its last component names no file, and is refused before anything on disk is looked at. The
+checks of `--out` come first, then those of the brief, the configuration and the reviewer agent,
+and the first refusal ends the command with an `error:` line and exit status 1. The checks begin
+once the command line is parsed. A prompt argument that is not UTF-8 is refused by the argument
+parser, with exit status 2, before `--out` is looked at; a `--brief` file is read by the checks,
+and one that is not UTF-8 is refused after `--out` has passed. `--dry-run` makes these checks and
+starts nothing. It prints a `warning:` line for each warning the configuration gave, then five
+lines: the model, effort and pool it would ask, the prompt's size, the resolved `--out`, the limit
+of two calls in one 30-minute budget, and that nothing was asked, written or spent. It
 reads the brief, the repository configuration, the machine's own configuration and the pools file,
 and looks at `--out` and its directory. The checks a run's pre-flight makes of credential profiles
 and sign-in, and of an inherited `GIT_COMMON_DIR`, belong to drafting, and the dry run does not

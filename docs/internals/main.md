@@ -255,6 +255,15 @@ What to plan, in your own words (or give --brief)
 Exactly one of the prompt and `--brief` is given, and clap refuses a command
 line that gives both or neither.
 
+The prompt is a `String`, so clap also refuses a prompt argument that is not
+UTF-8. A command line clap refuses ends there, with clap's error and exit
+status 2, before the `plan` arm runs and so before any of `prepare`'s
+checks: such a prompt is refused even when `--out` exists. The bytes of a
+`--brief` file are no argument. They reach `prepare`, which reads them only
+after `--out` has passed, and a file that is not UTF-8 is refused there as
+`the brief is not UTF-8 text`, through `main`'s `error:` line, with exit
+status 1.
+
 ## `enum Command` › `brief: Option<PathBuf>,`
 
 A UTF-8 file that holds the prompt instead; at most 64 KiB
@@ -536,10 +545,23 @@ it reads the current directory, the brief or the configuration, and its
 refusal says that nothing was read, asked or written. With `--dry-run` it
 hands the brief (the `--brief` file, else the prompt), `--out`, `--config`
 and the current directory to the planner's `prepare`, with no pools file, so
-that the configuration finds the machine's own, and prints `render_dry_run`.
+that the configuration finds the machine's own, and prints `render_dry_run`:
+a `warning:` line for each warning the configuration gave, then five lines.
 It probes no adapter and starts no process, which
 `plan_dry_run_resolves_no_program` holds.
 `plan_without_dry_run_refuses_before_it_reads` holds the order.
+
+The arm runs only once clap has parsed the command line: a command line clap
+refuses, such as one whose prompt is not UTF-8 (see
+`prompt: Option<String>,` above), ends with exit status 2 before the arm
+runs. With `--dry-run`, the checks that follow, their order and each
+refusal's text are `prepare`'s, as [its notes](planner/prepare.md) set out:
+`--out` first, then the brief, the configuration and the reviewer's adapter.
+An `--out` that ends in a separator, or whose last component is `.` or `..`,
+names a directory and no file: it is refused as written, before anything on
+disk is looked at, so the dry run never reports a file `--out` did not name.
+A refusal of `prepare`'s ends the command through `main`'s `error:` line,
+with exit status 1.
 
 ## `const IDLE_POLLS_BEFORE_GIVING_UP: u32 = 240;`
 
@@ -579,7 +601,7 @@ trims and treats the whole thing as the operator's words.
 ## `mod tests` › `const DISPATCH: &[(&str, &[&str], CommandClass)] = &[`
 
 Every subcommand this binary dispatches, with an invocation that parses
-and the class the packet gives it.
+as that subcommand, and the class the packet gives it.
 
 Written here by hand from `decisions.sequential_substrate.startup_census`
 ("every topology write command (run, resume)"), so it is an oracle
@@ -598,6 +620,17 @@ fails in a way nothing else produces.
 The whole point of the table: a new subcommand cannot reach the dispatch
 without a classification, and cannot be classified in production without
 being classified here too.
+
+Each row is held to its label too. Its invocation is parsed, and the
+name of the subcommand clap selected, `subcommand_name`, must be the
+row's label before the row's class is compared: the name comes from
+clap's parse, not from a second list of names or a position in the
+invocation. A row whose invocation parses as another command, such as a
+`status` invocation in the row labelled `plan`, fails on its name.
+Without that check the labels could still be the ten subcommands while
+every test that reads the rows' invocations runs `status` twice and
+`plan` not at all. The counts held here are ten subcommands and ten
+rows, the write commands `run` and `resume`, and eight read-only ones.
 
 ## `mod tests` › `fn the_dry_run_preview_is_classified_with_its_arm() {`
 
@@ -823,3 +856,56 @@ Named with a ULID, not the pid: a later process under a recycled pid computed th
 again, which the old code answered with a discarded `remove_file` before anything had a claim on
 it (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`). The test build's scratch-tree token is not reachable
 from the binary's tests: the library they link is built without `cfg(test)`.
+
+## `mod tests` › `fn plan_dry_run_helper() {`
+
+The child half of `plan_dry_run_resolves_no_program`: it runs the wired
+`plan --dry-run` in a process of its own, under the home its parent gave it,
+and records what it saw.
+
+It is ignored, so an ordinary test run skips it, and it returns at once
+unless `UPSTROKE_PLAN_DRY_RUN_SCRATCH` names its parent's scratch directory.
+Then it parses `upstroke plan` with `--out` as `plan.md` and `--config` as
+`repo.toml` in that directory, `--dry-run` and the prompt `a brief`, runs
+the command through `run_wired` with `NoHooks`, and asserts that it exits
+with success, that `runner::host::program_resolutions` has not moved and
+that nothing is at `--out`. The count is thread-local, and the command runs
+on the helper's own thread. Its last statement writes the three values, the
+exit code, the count and whether `--out` exists, on one line, to the file
+`record` in the scratch directory.
+
+## `mod tests` › `fn plan_dry_run_resolves_no_program() {`
+
+The wired `plan --dry-run` succeeds, resolves no program and writes no plan,
+and the machine's own configuration plays no part: the command runs in
+`plan_dry_run_helper`, in a child of the test executable whose home is a
+fresh empty directory.
+
+The arm gives `prepare` no pools file, so the pools file, and the machine's
+configuration beside it, are looked for in `.upstroke` under `HOME` or
+`USERPROFILE`. Run in the test's own process, the command would read the
+developer's own files there, and a valid machine configuration that names a
+container runner and its image makes the dry run refuse before anything is
+counted: the loader refuses the repository's `kind = "host"` together with
+the machine's `image`. No variable of the test's own process is set, since
+its other tests run beside it on other threads; the child alone is given a
+home, through `Command::env`.
+
+It makes one scratch directory in the temporary directory, named with a
+ULID, holding `repo.toml` and an empty directory `home`. `repo.toml` states
+every setting the dry run reads: the runner kind `host`, a frontier pin of
+`codex` with `gpt-6.2-astra`, the review tier `frontier` and the review
+effort `max`. The child is the test executable run with
+`tests::plan_dry_run_helper --ignored --exact`, given `HOME` and
+`USERPROFILE` as `home` and `UPSTROKE_PLAN_DRY_RUN_SCRATCH` as the scratch
+directory; its stdin is null, and its stdout and stderr go to one log file
+there.
+
+It collects the child with `try_wait` alone, every 20 ms, under one bound of
+300 seconds. A child not collected by then is killed and polled for ten
+seconds more, and the test fails, naming the log and quoting it. Once the
+child is collected, it reads the record and the log, removes the scratch
+directory, and asserts, each message quoting the log: that the child exited
+0; that the record exists, since a libtest filter that matches no test exits
+0 too; that it reads the success code's `Debug` text, `0` and `false`; and
+that the scratch directory was removed.
