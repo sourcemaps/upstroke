@@ -25,7 +25,7 @@ use crate::workspace_manager::ComposedCommonDir;
 use super::container::ContainerHooks;
 use super::invocation::InvocationId;
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CommandSpec {
     pub program: String,
     pub args: Vec<String>,
@@ -537,6 +537,18 @@ impl SpawnHooks for HarnessHooks {
     }
 }
 
+impl std::fmt::Debug for CommandSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandSpec")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env_entries", &self.env.len())
+            .field("stdin_bytes", &self.stdin.len())
+            .field("settings_file", &self.settings_file)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::super::host;
@@ -571,6 +583,111 @@ pub(crate) mod tests {
             )]
         );
         assert_eq!(spec.stdin, b"prompt".to_vec());
+    }
+
+    #[test]
+    fn command_payload_debug_shows_counts_in_both_layouts() {
+        let names = ["SYNTH_NAME_ALPHA", "SYNTH_NAME_BRAVO"];
+        let values = ["synth-value-alpha", "synth-value-bravo"];
+        let stdin = "SYNTH-STDIN-MARKER";
+        let spec = CommandSpec::new("prog")
+            .arg("-p")
+            .arg("--verbose")
+            .env(names[0], values[0])
+            .env(names[1], values[1])
+            .stdin(stdin.as_bytes())
+            .settings_file(Some(PathBuf::from("settings")));
+        let expected_compact = concat!(
+            "CommandSpec { program: \"prog\", args: [\"-p\", \"--verbose\"], ",
+            "env_entries: 2, stdin_bytes: 18, settings_file: Some(\"settings\") }"
+        );
+        let expected_pretty = concat!(
+            "CommandSpec {\n",
+            "    program: \"prog\",\n",
+            "    args: [\n",
+            "        \"-p\",\n",
+            "        \"--verbose\",\n",
+            "    ],\n",
+            "    env_entries: 2,\n",
+            "    stdin_bytes: 18,\n",
+            "    settings_file: Some(\n",
+            "        \"settings\",\n",
+            "    ),\n",
+            "}"
+        );
+        let compact = format!("{spec:?}");
+        let pretty = format!("{spec:#?}");
+        assert!(
+            compact == expected_compact,
+            "the compact spec layout equals its complete literal"
+        );
+        assert!(
+            pretty == expected_pretty,
+            "the pretty spec layout equals its complete literal"
+        );
+
+        let other = CommandSpec::new("other")
+            .arg("-q")
+            .arg("-v")
+            .env("OTHER_NAME", "other-value")
+            .stdin(b"abc".to_vec())
+            .settings_file(Some(PathBuf::from("other")));
+        assert!(
+            other.args.len() != other.env.len(),
+            "the second spec's argument count differs from its overlay entry count"
+        );
+        let expected_other = concat!(
+            "CommandSpec { program: \"other\", args: [\"-q\", \"-v\"], ",
+            "env_entries: 1, stdin_bytes: 3, settings_file: Some(\"other\") }"
+        );
+        assert!(
+            format!("{other:?}") == expected_other,
+            "the compact layout of a spec with other lengths equals its complete literal"
+        );
+
+        let request = worker_request(
+            spec,
+            PathBuf::from("workspace"),
+            AgentId::new("claude-code"),
+            Duration::from_secs(11),
+            InvocationId::attempt(
+                TaskKey(1),
+                GenerationId(0),
+                AttemptNumber(2),
+                AttemptRole::Worker,
+                0,
+            ),
+        );
+        let request_compact = format!("{request:?}");
+        let request_pretty = format!("{request:#?}");
+        let decimal = stdin
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        for layout in [compact, pretty, request_compact, request_pretty] {
+            for name in names {
+                assert!(
+                    !layout.contains(name),
+                    "an overlay name is absent from the layout"
+                );
+            }
+            for value in values {
+                assert!(
+                    !layout.contains(value),
+                    "an overlay value is absent from the layout"
+                );
+            }
+            assert!(
+                !layout.contains(stdin),
+                "the stdin text is absent from the layout"
+            );
+            let packed: String = layout.split_whitespace().collect();
+            assert!(
+                !packed.contains(&decimal),
+                "the decimal stdin bytes are absent from the layout without whitespace"
+            );
+        }
     }
 
     #[test]
