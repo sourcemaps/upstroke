@@ -161,7 +161,8 @@ pub fn out_target(out: &Path, cwd: &Path) -> Result<OutTarget, UpstrokeError> {
         cwd.join(out)
     };
     let path = shown(&given);
-    let (Some(name), Some(parent)) = (given.file_name(), given.parent()) else {
+    let named = given.file_name().zip(given.parent());
+    let Some((name, parent)) = named.filter(|_| ends_in_a_name(out)) else {
         return Err(refused(&format!("--out {path} names no file")));
     };
     absent(&given, std::fs::symlink_metadata(&given))?;
@@ -170,7 +171,9 @@ pub fn out_target(out: &Path, cwd: &Path) -> Result<OutTarget, UpstrokeError> {
         Ok(_) => return Err(unresolved(&path, parent, "it is not a directory")),
         Err(error) => return Err(unresolved(&path, parent, &error.to_string())),
     };
-    if dir.components().any(|c| is_upstroke(c.as_os_str())) || is_upstroke(name) {
+    let as_given = out.components().chain(given.components());
+    let mut parts = as_given.chain(dir.components());
+    if parts.any(|c| is_upstroke(c.as_os_str())) || is_upstroke(name) {
         let said = format!("--out {path} is under a .upstroke directory, {KEPT}");
         return Err(refused(&said));
     }
@@ -178,6 +181,12 @@ pub fn out_target(out: &Path, cwd: &Path) -> Result<OutTarget, UpstrokeError> {
         dir,
         name: name.to_os_string(),
     })
+}
+
+fn ends_in_a_name(out: &Path) -> bool {
+    let bytes = out.as_os_str().as_encoded_bytes();
+    let mut parts = bytes.rsplit(|byte| std::path::is_separator(char::from(*byte)));
+    !matches!(parts.next(), None | Some(b"" | b"." | b".."))
 }
 
 fn absent<T>(out: &Path, looked: std::io::Result<T>) -> Result<(), UpstrokeError> {
