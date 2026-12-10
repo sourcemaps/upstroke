@@ -93,7 +93,13 @@ followed one completion: sample 7, aimed at 2.566476 ms, completed in 2.754485 m
 [148652157709](https://github.com/sourcemaps/upstroke/actions/runs/48398434414/job/148652157709),
 checked out the same commit (lines 123 and 126 of its log, read the same way, SHA-256
 `0d20eff22f526fd9dfde6f80904f0d3c977564acc7cb01a1fa4de24b81bb35a7`), and its line 1600 reports the
-test `ok`. Established: after each of the ten kills, as after the completed pick, the classifier
+test `ok`. In the successful CI run `48408364970`, for a later edit of #498's body, the hosted Linux
+shard 5 of 5, job
+[148676804384](https://github.com/sourcemaps/upstroke/actions/runs/48408364970/job/148676804384),
+checked out the same commit, `b9e26b4636ebd4b4291d6dbe6493e4923376ac23` (lines 123 and 126 of its
+log, read the same way, SHA-256 `c9e20d870423b647998c85f755c078f98c21678e8751c88125df70a75ad05519`),
+and its line 1600 reports the same test `ok`. Established: after each of the ten kills, as after the
+completed pick, the classifier
 found the after-phase state, `After`, so no kill left `None` or `Internal`. Not established: when
 each kill was delivered, or when each pick published its index; the log gives when each kill was
 aimed (306.054 µs to 2.245666 ms) and when it returned (2.322543 ms to 2.646842 ms), and times
