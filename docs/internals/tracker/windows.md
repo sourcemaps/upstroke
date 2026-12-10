@@ -66,8 +66,8 @@ do not tie a reason to a state: either variant holds any of the twenty.
 
 ## `pub struct Reading {`
 
-A read pool's `Reading` holds `received_at`, when upstroke received the CLI's output; `as_of`, the
-one time the answer carries; `windows`, the account's two windows; and `model_windows`, the model
+A read pool's `Reading` holds `received_at` (CLI output receipt time), `as_of` (Claude Code's
+answer timestamp, null for Codex), `windows` (the two account windows), and `model_windows`, the model
 windows the answer listed, with the list's own state.
 
 `Windows` has both of its windows, always: `five_hour`, then `week`, each a `WindowState`. So a
@@ -77,7 +77,8 @@ windows the answer listed. `ModelWindows` is that list and its state:
 - `Read(Vec<Window>)`: the list the answer gave, which may be empty;
 - `Truncated(Vec<Window>)`: the first windows of a list longer than the judge keeps (16);
 - `Absent`: the answer gave no list, or gave it as null;
-- `Unreadable`: the answer gave something other than a list.
+- `Unreadable`: for Claude Code, the answer gave something other than a list. For Codex, see
+  [rule (g) for model window buckets](windows/codex.md).
 
 A `Window` is a `Model` and its `WindowState`.
 
@@ -372,7 +373,8 @@ The reader's limits:
   runner does not say whether the stream ended, and a process that outlives the CLI is cut off
   after the runner's grace.
 - One line that is not a JSON object, a repeated name, or a number no float holds voids the read.
-- `100.00000000000000001` reads as 100.
+- Claude Code's reader accepts `100.00000000000000001` as 100. Codex requires a JSON integer
+  from 0 to 100. See [Codex rule (e)](windows/codex.md).
 - `limits` is not read.
 - `ordinaryUsageAllowed` is not read.
 - The 20 seconds is the runner's deadline, counted from just before the process is created (on
