@@ -10304,6 +10304,17 @@ fn no_read_only_public_entry_point_establishes_containment() {
     let scratch = private_root_for(&repo);
     fs::create_dir_all(&scratch).expect("scratch");
     let absent = repo.join("absent-plan.md");
+    fs::write(
+        scratch.join("repo.toml"),
+        concat!(
+            "[runner]\nkind = \"host\"\n\n",
+            "[[pins]]\ntier = \"frontier\"\nagent = \"codex\"\nmodel = \"gpt-6.2-astra\"\n\n",
+            "[routing]\nreview = { tier = \"frontier\" }\n\n",
+            "[routing.effort]\nreview = \"max\"\n",
+        ),
+    )
+    .expect("the planner's repository configuration");
+    fs::write(scratch.join("plan-pools.toml"), "").expect("the planner's pools file");
 
     type Call<'a> = Box<dyn Fn() + 'a>;
     let read_only: Vec<(&str, Call<'_>)> = vec![
@@ -10364,12 +10375,29 @@ fn no_read_only_public_entry_point_establishes_containment() {
                 );
             }),
         ),
+        (
+            "planner::prepare::prepare",
+            Box::new(|| {
+                let options = crate::planner::prepare::PlanOptions {
+                    brief: crate::planner::prepare::BriefSource::Text("a brief".to_owned()),
+                    out: scratch.join("plan.md"),
+                    config: Some(scratch.join("repo.toml")),
+                    cwd: repo.clone(),
+                    pools: Some(scratch.join("plan-pools.toml")),
+                };
+                let refused = crate::planner::prepare::prepare(&options).err();
+                assert!(
+                    refused.is_none(),
+                    "the planner's dry run refused this test's fixture: {refused:?}"
+                );
+            }),
+        ),
     ];
     assert_eq!(
         read_only.len(),
-        6,
-        "one library entry point per read-only subcommand — the same six \
-         `src/main.rs` counts on the dispatch side"
+        7,
+        "one library entry point per read-only subcommand but `amend` — `src/main.rs` counts \
+         eight read-only CLI entries, and `amend` currently lacks a corresponding library entry"
     );
 
     for (name, call) in &read_only {
