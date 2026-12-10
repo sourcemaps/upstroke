@@ -628,11 +628,16 @@ pub(crate) mod tests {
 
         let other = CommandSpec::new("other")
             .arg("-q")
+            .arg("-v")
             .env("OTHER_NAME", "other-value")
             .stdin(b"abc".to_vec())
             .settings_file(Some(PathBuf::from("other")));
+        assert!(
+            other.args.len() != other.env.len(),
+            "the second spec's argument count differs from its overlay entry count"
+        );
         let expected_other = concat!(
-            "CommandSpec { program: \"other\", args: [\"-q\"], ",
+            "CommandSpec { program: \"other\", args: [\"-q\", \"-v\"], ",
             "env_entries: 1, stdin_bytes: 3, settings_file: Some(\"other\") }"
         );
         assert!(
