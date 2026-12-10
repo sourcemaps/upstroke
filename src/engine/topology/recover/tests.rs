@@ -376,6 +376,32 @@ impl Drop for Predecessor {
 
 #[test]
 fn a_fixture_never_builds_on_a_root_a_crashed_process_under_this_pid_left() {
+    // The old helper used ordinal zero only for the process's first fixture.
+    let spec = this_binary_running("engine::topology::recover::tests::recycled_pid_child");
+    let invocation = crate::runner::InvocationId::probe(crate::runner::ProbeTarget::Shell, 0)
+        .expect("a probe identity for the spawned child");
+    let request = crate::runner::gate_request(
+        spec,
+        std::env::temp_dir(),
+        Duration::from_secs(120),
+        invocation,
+    );
+    let output = crate::runner::host::HostRunner::new()
+        .run_blocking(&request)
+        .expect("the recycled PID fixture child runs");
+    let passed_one_test = output
+        .stdout
+        .lines()
+        .any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+    assert!(
+        !output.timed_out && output.code == Some(0) && passed_one_test,
+        "the recycled PID fixture child must run exactly one test and pass: {output:?}"
+    );
+}
+
+#[test]
+#[ignore = "spawned as a subprocess by the recycled PID fixture witness"]
+fn recycled_pid_child() {
     let tag = format!("recycled-{}", crate::ulid::ulid());
     let predecessor = Predecessor {
         root: the_root_the_pid_keyed_helper_gave_a_first_fixture(&tag),
