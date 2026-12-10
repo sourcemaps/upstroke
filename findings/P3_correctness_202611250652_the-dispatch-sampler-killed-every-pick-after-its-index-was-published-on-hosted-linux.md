@@ -71,9 +71,7 @@ Read from the job's log as GitHub's API serves it, with ANSI escape sequences re
 records the same test failing its next assertion, at line 1578, on hosted Windows; this red is a
 different assertion, and that file is not edited.
 
-## What the change that takes this up should do
-
-Not proposed here (ruling r39 step 7); the guard names the change that takes it up.
+## December 9 sighting
 
 **2026-12-09, #498.** This finding's test failed its assertion again, with the same message, on the
 Linux shard 5 of 5 of CI run `48398434414`, attempt 1, job
@@ -101,3 +99,7 @@ each kill was delivered, or when each pick published its index; the log gives wh
 aimed (306.054 µs to 2.245666 ms) and when it returned (2.322543 ms to 2.646842 ms), and times
 neither. For this sighting too, each of the two readings above is *inferred, not established*. These
 readings are not exhaustive. Not established: the rate.
+
+## What the change that takes this up should do
+
+Not proposed here (ruling r39 step 7); the guard names the change that takes it up.
