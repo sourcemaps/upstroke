@@ -688,6 +688,48 @@ pub(crate) mod tests {
                 "the decimal stdin bytes are absent from the layout without whitespace"
             );
         }
+
+        let overlay_name = "SYNTH_OVERLAY_ONLY_NAME";
+        let overlay_value = "synth-overlay-only-value";
+        let solo = CommandSpec::new("solo")
+            .arg("--first")
+            .arg("--second")
+            .env(overlay_name, overlay_value);
+        let expected_solo = concat!(
+            "CommandSpec { program: \"solo\", args: [\"--first\", \"--second\"], ",
+            "env_entries: 1, stdin_bytes: 0, settings_file: None }"
+        );
+        let solo_compact = format!("{solo:?}");
+        let solo_pretty = format!("{solo:#?}");
+        assert!(
+            solo_compact == expected_solo,
+            "the compact layout of a spec without stdin equals its complete literal"
+        );
+        let held = worker_request(
+            solo,
+            PathBuf::from("solo-workspace"),
+            AgentId::new("solo-agent"),
+            Duration::from_secs(7),
+            InvocationId::attempt(
+                TaskKey(3),
+                GenerationId(1),
+                AttemptNumber(1),
+                AttemptRole::Worker,
+                0,
+            ),
+        );
+        let held_compact = format!("{held:?}");
+        let held_pretty = format!("{held:#?}");
+        for layout in [solo_compact, solo_pretty, held_compact, held_pretty] {
+            assert!(
+                !layout.contains(overlay_name),
+                "the overlay name of a spec without stdin is absent from the layout"
+            );
+            assert!(
+                !layout.contains(overlay_value),
+                "the overlay value of a spec without stdin is absent from the layout"
+            );
+        }
     }
 
     #[test]
