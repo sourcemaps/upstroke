@@ -4440,6 +4440,7 @@ impl WorkspaceManager {
     /// # Errors
     ///
     /// A slot refusal, [`Refusal::AddWithoutIntent`], the containment refusals,
+    /// [`UpstrokeError::Io`] for intent metadata errors other than `NotFound`,
     /// a Git error for a destination that could not be made or was not an empty
     /// directory, or [`UpstrokeError::RegistryRefused`].
     pub fn add_worktree(
