@@ -2645,16 +2645,18 @@ so it corroborates the count above rather than replacing it.)
 ## `#[test]`
 
 The other side of the same census: a public entry point that is *not* a
-write coordinator does not establish containment, and there are six of them.
+write coordinator does not establish containment, and seven are measured.
 
 `crash_reconstruction` anchors the ambient job at "every **write** command",
 and `src/main.rs`'s `command_class` is the CLI's half of that split
 (`every_write_command_establishes_containment_and_no_read_only_one_does`,
-which asserts `skipped == 6`, "the six read-only subcommands"). This is the
-library's half, and the six rows below are **the functions those six arms
-call** — one per read-only subcommand, so the two censuses count the same
-six things from opposite ends and the distinction survives when the CLI is
-not involved at all.
+which asserts `skipped == 8`, "the eight read-only subcommands"). This is
+the library's half, and the seven rows below are **the functions those arms
+call** — one per read-only subcommand but `amend`, which has no library row.
+`plan` is measured: its row calls `planner::prepare::prepare` and asserts
+that it succeeds. So the two censuses count the same seven commands from
+opposite ends, with `amend` in the CLI's count alone, and the distinction
+survives when the CLI is not involved at all.
 
 `connect` and `capacity` are the interesting rows — they *do* spawn agent
 CLIs — and they are still not coordinators, so INV-18's "the

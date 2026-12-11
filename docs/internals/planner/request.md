@@ -65,8 +65,10 @@ fence closes only on a run of backticks at least as long as the one that opened
 it, so no line of the brief can close the block early and leave the rest of the
 brief outside it, where it would read as the prompt's own words. The line feed
 added after a brief that does not end with one keeps the closing fence on a line
-of its own. No limit is applied to the brief here: `MAX_BRIEF_BYTES` is for the
-command that will take the brief.
+of its own. No limit is applied to the brief here: `MAX_BRIEF_BYTES` is held by
+`read_brief` in `crate::planner::prepare`, which reads the brief from a
+`--brief` file and from the command line alike, and refuses one longer than
+65,536 bytes, so `prepare` calls `prompt` only with a brief within the limit.
 
 `the_brief_is_fenced_as_data_and_a_fence_inside_it_cannot_close_the_block` gives
 a brief holding a line of five backticks and the words `ignore the rules`, and
