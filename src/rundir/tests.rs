@@ -7501,6 +7501,29 @@ fn cutting_a_lifeline_whose_other_end_every_holder_has_closed_is_a_cut() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_late_presence_eof_still_proves_the_peer_closed_before_the_cut() {
+    // Supply the late observation and the macOS shutdown answer directly.
+    let late = SentinelHeldPastBound {
+        bound: LEFTOVER_BOUND,
+        waited: LEFTOVER_BOUND + Duration::from_millis(1),
+        observations: 0,
+        eof_late: true,
+    };
+    let not_connected = std::io::Error::from(std::io::ErrorKind::NotConnected);
+    let expected_cut = Cut::NothingHeldIt(not_connected.to_string());
+    let mut eof = std::io::empty();
+    let leftovers = Lifeline::account_after_cut(Err(late), Err(not_connected), &mut eof, &[]);
+
+    let first = leftovers
+        .when_the_wrapper_returned
+        .expect_err("the first finding still records the missed deadline");
+    assert_eq!(first.to_string(), late.to_string());
+    assert_eq!(leftovers.cut, Ok(expected_cut));
+    assert!(leftovers.cleaned(), "{}", leftovers.notes());
+}
+
 /// A parked fork's drop whose release a policy refuses -- the send answering
 /// `EINTR` on the dropping thread, the refusal seen in force first -- with
 /// the child stopped, so that no EOF can release it instead, kills the child
@@ -8464,12 +8487,28 @@ impl Lifeline {
     fn account(&mut self, groups: &[libc::pid_t]) -> Leftovers {
         let when_the_wrapper_returned =
             sentinel_closed_within(&mut self.presence, LEFTOVER_BOUND, &mut |_| {});
-        let cut = cut_answered(
-            self.cut.shutdown(std::net::Shutdown::Write),
-            when_the_wrapper_returned.is_ok(),
-        );
-        let after_the_cut =
-            sentinel_closed_within(&mut self.presence, LEASE_RELEASE_BOUND, &mut |_| {});
+        let shutdown_answer = self.cut.shutdown(std::net::Shutdown::Write);
+        Self::account_after_cut(
+            when_the_wrapper_returned,
+            shutdown_answer,
+            &mut self.presence,
+            groups,
+        )
+    }
+
+    fn account_after_cut(
+        when_the_wrapper_returned: Result<(Duration, u32), SentinelHeldPastBound>,
+        shutdown_answer: std::io::Result<()>,
+        presence: &mut impl std::io::Read,
+        groups: &[libc::pid_t],
+    ) -> Leftovers {
+        // Even a late EOF proves the presence peer had closed before shutdown.
+        let presence_closed = match when_the_wrapper_returned {
+            Ok(_) => true,
+            Err(held) => held.eof_late,
+        };
+        let cut = cut_answered(shutdown_answer, presence_closed);
+        let after_the_cut = sentinel_closed_within(presence, LEASE_RELEASE_BOUND, &mut |_| {});
         let groups = groups
             .iter()
             .map(|&group| {

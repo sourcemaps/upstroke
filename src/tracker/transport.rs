@@ -384,6 +384,111 @@ mod tests {
     }
 
     #[test]
+    fn command_payload_debug_hides_recorded_curl_input() {
+        let workspace = crate::agent::probe_workspace();
+        let shown = format!("{workspace:?}");
+        let shown_packed: String = shown.split_whitespace().collect();
+        let short_secret = "synth-curl-secret-zq4w";
+        let short_decimal = short_secret
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let secret = if shown.contains(short_secret) || shown_packed.contains(&short_decimal) {
+            format!("synth-curl-secret-{}", "q".repeat(shown.len()))
+        } else {
+            short_secret.to_owned()
+        };
+        let decimal = secret
+            .bytes()
+            .map(|byte| byte.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let asked = request(&secret);
+        let runner = Scripted::answering(Some(0), "{\"data\":[]}\n200", "");
+        let transport = CurlTransport::new(&runner);
+        assert!(
+            transport.get(&asked).is_ok(),
+            "the transport call returns no error"
+        );
+        let seen = runner.seen();
+        let ran = seen.first().expect("no request was recorded");
+        let stdin = String::from_utf8_lossy(&ran.command.stdin);
+        assert!(
+            stdin.contains(&secret),
+            "the recorded stdin contains the supplied secret"
+        );
+        let command = &ran.command;
+        let quoted_arguments: Vec<String> = command
+            .args
+            .iter()
+            .map(|argument| format!("{argument:?}"))
+            .collect();
+        let expected_compact = [
+            format!("CommandSpec {{ program: {:?}", command.program),
+            format!("args: [{}]", quoted_arguments.join(", ")),
+            format!("env_entries: {}", command.env.len()),
+            format!("stdin_bytes: {}", command.stdin.len()),
+            format!("settings_file: {:?} }}", command.settings_file),
+        ]
+        .join(", ");
+        let pretty_arguments: Vec<String> = quoted_arguments
+            .iter()
+            .map(|argument| format!("        {argument},"))
+            .collect();
+        let pretty_settings = format!("{:#?}", command.settings_file).replace('\n', "\n    ");
+        let expected_pretty = [
+            "CommandSpec {".to_owned(),
+            format!("    program: {:?},", command.program),
+            "    args: [".to_owned(),
+        ]
+        .into_iter()
+        .chain(pretty_arguments)
+        .chain([
+            "    ],".to_owned(),
+            format!("    env_entries: {},", command.env.len()),
+            format!("    stdin_bytes: {},", command.stdin.len()),
+            format!("    settings_file: {pretty_settings},"),
+            "}".to_owned(),
+        ])
+        .collect::<Vec<_>>()
+        .join("\n");
+        assert!(
+            format!("{command:?}") == expected_compact,
+            "the compact layout of the recorded command equals its expected structure"
+        );
+        assert!(
+            format!("{command:#?}") == expected_pretty,
+            "the pretty layout of the recorded command equals its expected structure"
+        );
+        let compact_workspace = format!("workspace: {:?}", ran.workspace);
+        let pretty_workspace = format!("\n    workspace: {:#?},\n", ran.workspace);
+        for (layout, workspace_field) in [
+            (format!("{ran:?}"), compact_workspace),
+            (format!("{ran:#?}"), pretty_workspace),
+        ] {
+            assert!(
+                !layout.contains(&asked.url),
+                "the request address is absent from the layout"
+            );
+            let (before, after) = layout
+                .split_once(&workspace_field)
+                .expect("the layout shows the recorded workspace field");
+            for outside in [before, after] {
+                assert!(
+                    !outside.contains(&secret),
+                    "the secret text is absent from the layout outside the workspace field"
+                );
+                let packed: String = outside.split_whitespace().collect();
+                assert!(
+                    !packed.contains(&decimal),
+                    "the packed decimal secret bytes are absent outside the workspace field"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn the_arguments_disable_curlrc_first_and_allow_nothing_but_https() {
         let arguments = arguments();
         assert_eq!(arguments.first().map(String::as_str), Some("-q"));

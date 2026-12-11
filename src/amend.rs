@@ -490,6 +490,7 @@ mod tests {
     use crate::events::BudgetKind;
     use crate::plan::PlanAdapter;
     use crate::topology::fold::{AmendmentRefusal, FoldError};
+    use crate::util::terminal::one_line;
 
     const RUN: &str = "01AMENDSCHEMA4000000000001";
 
@@ -843,18 +844,12 @@ mod tests {
         dry_run(repo, RUN, &file).expect("the dry run answers")
     }
 
+    fn expected_path(path: &Path) -> String {
+        one_line(path.display().to_string())
+    }
+
     fn expected(run: &Schema4Run, answer: &[&str]) -> String {
-        let mut text = format!(
-            "amend --dry-run: run {RUN}, {} committed line(s) of {}\n",
-            run.committed,
-            run.path.display()
-        );
-        for line in answer {
-            text.push_str(line);
-            text.push('\n');
-        }
-        text.push_str("nothing was appended or written\n");
-        text
+        expected_for(RUN, run, answer)
     }
 
     fn refused(refusal: AmendmentRefusal) -> String {
@@ -869,7 +864,7 @@ mod tests {
         let header = format!(
             "not an edit this run can be asked about: {} problem(s) in {}",
             problems.len(),
-            file.display()
+            expected_path(file)
         );
         let mut owned = vec![header];
         owned.extend(problems.iter().map(|problem| format!("  {problem}")));
@@ -896,7 +891,7 @@ mod tests {
         let mut text = format!(
             "amend --dry-run: run {run_id}, {} committed line(s) of {}\n",
             run.committed,
-            run.path.display()
+            expected_path(&run.path)
         );
         for line in answer {
             text.push_str(line);
@@ -1309,16 +1304,22 @@ mod tests {
             ]
         );
 
-        let dry = dry_run_of(repo, "escapes.md", &[titled, named]);
+        let name = if cfg!(unix) {
+            "escapes\tedit\nfile.md"
+        } else {
+            "escapes edit file.md"
+        };
+        let dry = dry_run_of(repo, name, &[titled, named]);
         let render = dry.render();
         assert!(!render.contains('\u{1b}'), "{render:?}");
         assert!(!render.contains('\r'), "{render:?}");
         assert_eq!(render.lines().count(), 5, "{render:?}");
+        assert!(render.contains("escapes edit file.md\n"), "{render:?}");
         let problems = [
             "section `Build \\u{1b}[31mthe lexer` names no task: its id= is missing or empty",
             "section `Check the tokens`: id=\\u{1b}[2Jlexer is not a task of this run",
         ];
-        let file = repo.join("escapes.md");
+        let file = repo.join(name);
         assert_eq!(render, not_an_edit(&run, &file, &problems));
         assert!(!dry.admitted());
     }
@@ -1555,9 +1556,11 @@ mod tests {
             };
             assert!(Instant::now() < deadline, "{missing} within {bound:?}");
         }
+        #[deny(clippy::unreachable)]
         let Some(([full, short, parser_only], answer)) = reply else {
-            unreachable!("the wait ends only once the dry run has answered")
+            panic!("the wait ends only once the dry run has answered")
         };
+        assert!(written, "the FIFO writer must finish before the wait ends");
         assert_eq!(full, whole, "the whole bytes");
         assert_ne!(short, whole, "the bytes without their last byte");
         assert_ne!(parser_only, whole, "the bytes cut where the padding ends");
@@ -1588,9 +1591,9 @@ mod tests {
             format!(
                 "resume --amend: run {RUN}, {} committed line(s) of {}",
                 run.committed,
-                run.path.display()
+                expected_path(&run.path)
             ),
-            format!("offering 2 edit(s) from {}:", file.display()),
+            format!("offering 2 edit(s) from {}:", expected_path(&file)),
             "  parser (task 0): title, body".to_owned(),
             "  lexer (task 1): body, acceptance, path hints".to_owned(),
             "the resume checks that each task is still as this offer read it, then offers the \
@@ -1769,8 +1772,8 @@ mod tests {
              {tier}\n\
              nothing was appended or dispatched\n",
             run.committed,
-            run.path.display(),
-            file.display()
+            expected_path(&run.path),
+            expected_path(&file)
         );
         assert_eq!(offered.render(), expected);
 
@@ -1805,7 +1808,7 @@ mod tests {
         let first = format!(
             "resume --amend: run {PARKED}, {} committed line(s) of {}",
             parked.committed,
-            parked.path.display()
+            expected_path(&parked.path)
         );
         assert_eq!(render.lines().next(), Some(first.as_str()), "{render}");
         assert!(render.contains("offering 1 edit(s)"), "{render}");

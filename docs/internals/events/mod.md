@@ -14,7 +14,7 @@ and `resume` are all folds over this file; `report.json` is a projection of
 the same fold, written for humans and never read back as state.
 
 The load-bearing decision here is that **there is one fold, not two**.
-[`RunState::apply`] is the only thing that mutates run state, and the live
+[`RunState::apply`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/events/mod.rs#L752) is the only thing that mutates run state, and the live
 engine reaches it the same way replay does — by emitting an event and
 applying it. A live run and a replay of its own log cannot drift, because
 neither has a private path to the state. Any bug is a bug in both, which is
@@ -260,7 +260,7 @@ the gates come from — set the standard for the tasks that follow.
 This is the `reviews` contract below, applied to the other half of §14's
 verification: recorded because it is a fact about the run, not about
 today's machine. Budgets stay deliberately re-derived
-([`ResumeOptions::budget_usd`](crate::engine::ResumeOptions)) because a
+([`ResumeOptions::budget_usd`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/engine/options.rs#L130)) because a
 ceiling on one's own spending is not identity.
 
 `None` means the log predates this record and says nothing about the
@@ -309,7 +309,7 @@ run it again, because a resume does exactly that.
 
 All four fields, not just name and command. `shell` is not an operational
 setting a resume may re-read: it is half of what a command *means* (see
-[`ShellKind`](crate::gates::ShellKind)) — the same `cmd = "true"` passes
+[`ShellKind`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/gates.rs#L21)) — the same `cmd = "true"` passes
 always under `sh` and fails always under `cmd.exe`. `timeout` matters in the
 same direction, one step weaker: a gate that was given twenty minutes and is
 given one verifies less.
@@ -466,7 +466,7 @@ the evidence survives anyway. That matters more than it sounds: a run
 that did not record its usage can never be re-measured, and §23.2's
 conclusions about where spend goes were drawn entirely from
 cheap-implementer runs. Adapters parse it into
-[`Outcome::usage`](crate::ir::Outcome).
+[`Outcome::usage`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/ir.rs#L306).
 
 Pure addition, like `pool` above: `#[serde(default)]` means a log
 written before this folds to exactly the state it always did, so
@@ -939,7 +939,7 @@ replay is an attempt the engine died inside.
 ## `#[derive(Debug, Clone, PartialEq)]`
 
 The run state every reader derives and the engine mutates — the only thing
-[`apply`](RunState::apply) touches.
+[`apply`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/events/mod.rs#L752) touches.
 
 ## `pub task_ids: Vec<String>,`
 
