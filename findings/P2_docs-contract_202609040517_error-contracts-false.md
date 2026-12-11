@@ -5,7 +5,7 @@ disposition: deferred
 category: docs-contract
 pr: 128
 reviewed_sha: f161c9e8555c88474f09f89f095737346070d334
-location: src/workspace_manager.rs:2362
+location: src/workspace_manager/residue.rs:203
 provenance: introduced_by_feature
 first_bad: 87c29fc
 guard: the repair is reverted at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the coordinator's final instruction of 2026-09-04 15:35Z, after pass 3 found…
