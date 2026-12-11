@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 128
 reviewed_sha: dfc238c63fd7db4c9f9d8ab5f41113ad8ad56617
-location: src/workspace_manager.rs:8719
+location: src/workspace_manager.rs:3292
 provenance: pre_existing
 first_bad: 7a83e69
 guard: deferred to the sweep of src/workspace_manager.rs, queue row 11, with the reproduction: replace a linked worktree registration's gitdir with a…
