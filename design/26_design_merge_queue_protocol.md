@@ -631,6 +631,9 @@ site's own semantics, not the entry's opinion of them; the format refuses an ent
 that carries executed-hook evidence for a residue class (no parent hook can observe a
 command-internal prefix), or that carries recovery-proven evidence for a hook.
 
+A removal that releases no objects records `Removed` with no residue rows, and resume adopts
+the completed removal.
+
 **The bijection check** (`check_bijection`) takes an inventory, a hook harness, the entries as a
 bare slice, and a host, and returns every way the following fails; an empty answer is the claim
 holding **over that inventory and that host** and nothing wider. For every claimed site in the
