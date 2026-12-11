@@ -21,10 +21,11 @@ Every error `prepare` returns is a refusal, `UpstrokeError::Refused`, its
 message made by `refused`, which ends it with a full stop and the sentence
 `Nothing was asked or spent`, with no full stop after that; an error of the
 configuration loader's is made into one by `unloaded`. Every path a refusal of
-its own or the dry run prints goes through `shown`, the path's `display()`
-through `crate::planner::visible`, and the loader's error goes through `visible`
-whole, the path it names included, so a line feed or another control character
-in a path is spelled out and never breaks a line.
+its own or the dry run prints goes through `shown`, which writes each byte that
+is not UTF-8 as a mark such as `<0xFF>` and the rest of the path through
+`crate::planner::visible`, and the loader's error goes through `visible` whole,
+the path it names included, so a line feed or another control character in a
+path is spelled out and never breaks a line.
 
 ## `out_target`
 
@@ -79,10 +80,10 @@ nor the brief's came first.
 
 The name checks of steps 2 and 5 read a path's encoded bytes,
 `OsStr::as_encoded_bytes`, and never `display()`, which writes a name that is
-not UTF-8 with replacement characters and is for printing alone: a name that is
-not UTF-8, which Unix allows, is judged by its own bytes. Each separator is an
-ASCII character, and in the encoded bytes an ASCII byte is always that
-character, so no byte of a longer character is taken for a separator.
+not UTF-8 with replacement characters: a name that is not UTF-8, which Unix
+allows, is judged by its own bytes. Each separator is an ASCII character, and in
+the encoded bytes an ASCII byte is always that character, so no byte of a longer
+character is taken for a separator.
 
 Step 3 asks `symlink_metadata` and not `Path::exists`. `Path::exists` follows a
 link, so it answers `false` for a link that points nowhere, and it answers
@@ -122,9 +123,10 @@ Both sources of the brief go through `read_brief`: `BriefSource::Text` hands it
 the string's bytes, and `BriefSource::File` the file `std::fs::File::open`
 opened. It reads them in one bounded read, so it takes at most one byte past the
 limit whatever the source holds: `reader.take(MAX_BRIEF_BYTES as u64 + 1)` and
-`read_to_end`. A longer file is never read whole, and that one byte tells a
-brief of exactly `MAX_BRIEF_BYTES` from a longer one. `MAX_BRIEF_BYTES` is the
-parent module's constant, 65,536. `a_brief_is_read_through_one_bounded_read`
+`read_to_end`. `MAX_BRIEF_BYTES` is the parent module's constant, 65,536, so it
+may read 65,537 bytes, and that one byte tells a brief of exactly the limit from
+a longer one. A brief of 65,537 bytes is read whole and refused; only a file
+over 65,537 bytes has an unread tail. `a_brief_is_read_through_one_bounded_read`
 hands it a reader of its own that would give 100 KiB, and finds that it handed
 out at most `MAX_BRIEF_BYTES + 1` bytes.
 
@@ -155,9 +157,11 @@ or an early `return`, so a later step never runs when an earlier one refuses.
    is read. `an_existing_out_is_refused_before_the_brief_is_read` gives a brief
    file that does not exist, so a check made after the read would show the
    read's refusal instead.
-2. The brief, read by `read_brief` from the text or from the opened file.
+2. The brief, read by `read_brief` from the text or from the file opened at
+   `options.cwd.join(path)`.
 3. The configuration: `crate::config::load` with `--config`, the working
-   directory and the pools file, and a fresh list of warnings. An error the
+   directory and the pools file, each file joined onto the working directory
+   when given, as the brief file is, and a fresh list of warnings. An error the
    loader returns is refused through `unloaded`, and a configuration whose
    runner kind is `RunnerKind::Container` is refused.
 4. The model: `crate::review::primary_binding(&cfg)`, then the effort,
@@ -189,6 +193,24 @@ fields. Outside this module a `Prepared` is made only by `prepare` and an
 either, to read it or to change it. So a caller holds only values the checks
 passed, and the dry run reports what was checked: its `out:` line names the
 entry `out_target`'s step 3 found absent.
+
+`prepare` joins each name it is given onto the working directory, `options.cwd`,
+as `out_target` joins `--out` at its step 1: a `--brief` file is opened at
+`options.cwd.join(path)`, and `--config` and the pools file reach the loader as
+`options.cwd.join(path)` too, through `Option::map`, so a name that was not
+given stays `None`. `Path::join` gives an absolute path back as it is, so a name
+such as `brief.md` is taken from the working directory and an absolute name is
+used as given. The loader reads each path as it is handed, so a relative
+`--config` that does not exist is refused naming the joined path, the working
+directory's components included. `upstroke plan` passes the directory it was
+started in, which it looks up before it calls `prepare`; a caller that passes
+another directory, as the tests do, has its names joined onto that one.
+`relative_brief_config_and_pools_names_are_taken_from_the_working_directory`
+gives the brief file, the configuration and the pools file as the bare names
+`brief.md`, `repo.toml` and `pools.toml`, and as the working directory a scratch
+tree it first finds is not the test process's directory. It holds the dry run's
+last five lines whole: the model and the effort `repo.toml` gives, the pool
+`pools.toml` names and the length of the brief `brief.md` holds.
 
 An error the configuration loader returns is refused through `unloaded`. It
 takes the error's whole `Display` text, drops one full stop from its end if
@@ -241,8 +263,9 @@ last two lines are fixed text.
 holds the last five lines of each render it makes to these, and each line before
 them to a `warning: ` line.
 
-Every agent, model, pool name, warning and path goes through `planner::visible`
-before it is pushed, so a line feed in a path is written `<U+000A>`. Every line
+Every agent, model, pool name and warning goes through `planner::visible` before
+it is pushed, and the path through `shown`, so a line feed in a path is written
+`<U+000A>` and a byte that is not UTF-8 as a mark such as `<0xFF>`. Every line
 goes through `TerminalLines`, one `push` each, and the text is its
 `into_string()`: the builder puts each line through `one_line`, which turns a
 line feed, a carriage return or a tab into a space and spells out any other
@@ -252,3 +275,48 @@ holds can start a new line, and a path with a line feed stays on its line.
 On Unix, a test of the module gives a directory whose name holds a line feed,
 and finds it spelled `<U+000A>` on the `out:` line, with no line feed in the
 render but the ends of its lines.
+
+`render_dry_run` returns the text and prints none of it. The `Plan` arm of
+`execute` in `src/main.rs` writes it with `write_all` on `std::io::stdout()`,
+then calls `flush`, and returns an error from either through `?` with the
+context `printing the plan report`, so a write or a flush that fails ends the
+command with exit status 1 and `error: printing the plan report: <cause>` on
+standard error, where `print!` would panic. The arm prints nothing through
+`print!` or `println!`.
+
+`the_plan_arm_writes_its_report_returning_the_write_and_flush_errors` reads the
+arm's source and holds it to one `write_all` and one `flush`, each with that
+context and `?`, and to no `print!` or `println!`, and finds that its check
+refuses each of five changes to the arm: the report printed with `print!`, the
+write's or the flush's error dropped, and a second print of the report through
+`print!` or `println!`.
+
+## `shown`
+
+`shown` writes a path for a refusal of the module's own or for the dry run's
+`out:` line. It reads the path's encoded bytes, `OsStr::as_encoded_bytes`, in
+the chunks `utf8_chunks` gives: the valid text of each chunk goes through
+`crate::planner::visible`, and then each byte of its invalid part is written on
+its own as `format!("<0x{byte:02X}>")` writes it: `<0x`, the byte in two
+upper-case hexadecimal digits, and `>`. So the byte 0xFF is written `<0xFF>`,
+and the two bytes 0xE2 0x82 of a character cut short are written `<0xE2><0x82>`.
+A path that is UTF-8 throughout is written as `visible` writes it, and a name
+that is not, which Unix allows, keeps each valid character and shows each other
+byte by its value.
+
+`display()` writes bytes that are not UTF-8 as the replacement character U+FFFD,
+which `visible` keeps, so a name holding the byte 0xFF and a name holding U+FFFD
+itself would print alike, and a person reading a refusal or the `out:` line
+could not tell which of the two it names. With the marks the two print apart.
+
+A path the configuration loader's error names is not written by `shown`:
+`config error in <path>` writes it with `display()`, and `unloaded` puts that
+text through `visible` alone, so there bytes that are not UTF-8 read as U+FFFD.
+
+`an_out_name_with_an_invalid_byte_prints_apart_from_one_with_the_replacement_character`,
+on Unix, gives two absent `--out`s beside the test executable, one whose name
+holds the byte 0xFF and one whose name holds U+FFFD. It finds that `shown` ends
+the first with `-<0xFF>.md` and the second with the character itself, and that
+the line `prepare` gives for each, the dry run's `out:` line or, where the file
+system will not look such a name up, the refusal, holds that spelling and
+differs from the other's.

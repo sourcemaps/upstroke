@@ -88,7 +88,8 @@ plan to it before the plan reader is asked.
 `read_brief` holds every brief to it, a `--brief` file and the text given on the
 command line alike. It accepts at most 65,536 bytes and refuses a longer brief,
 and it reads at most 65,537: the one byte past the limit is how it tells a brief
-of exactly the limit from a longer one, which is never read whole.
+of exactly the limit from a longer one. A brief of 65,537 bytes is read whole
+and refused; only a file over 65,537 bytes keeps a tail that is never read.
 `request::prompt` applies no limit and fences whatever brief it is given, so the
 bound is held before the prompt is written. Two of `prepare`'s tests hold it:
 `a_brief_of_exactly_the_limit_is_read_and_one_byte_more_is_refused_from_a_file_and_from_the_argument`
@@ -289,6 +290,8 @@ whatever the reply held, and the re-ask, which sends the problems back to the
 agent, carries no such character back to it. The judge's test
 `every_problem_is_one_line_of_visible_text_whatever_the_reply_held` holds that.
 
-`prepare` writes through `visible` too: every path, agent, model, pool and
-warning it prints, in a refusal or in the dry run, and the whole text of an
-error the configuration loader returns, which it refuses with on one line.
+`prepare` writes through `visible` too: every agent, model, pool and warning it
+prints, in a refusal or in the dry run, and the whole text of an error the
+configuration loader returns, which it refuses with on one line. A path it
+prints goes through its `shown`, which writes the path's UTF-8 text through
+`visible` and each byte that is not UTF-8 as a mark such as `<0xFF>`.
