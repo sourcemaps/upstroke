@@ -998,6 +998,15 @@ mod tests {
         [AnswerRecord::unattributed(answer), convicted]
     }
 
+    fn noncanonical_answer_bytes(record: &AnswerRecord) -> Vec<u8> {
+        let mut value = serde_json::to_value(record).expect("serialize the answer record");
+        let fields = value
+            .as_object_mut()
+            .expect("the answer record is an object");
+        fields.insert("external_publisher".to_owned(), serde_json::json!(true));
+        serde_json::to_vec(&value).expect("serialize compact JSON with the extra field")
+    }
+
     fn assert_read_never_took(path: &Path, published: &[u8], read: &str) {
         assert!(
             path.is_file(),
@@ -1020,9 +1029,9 @@ mod tests {
         }) {
             let tree = scratch("poll-read");
             let dir = tree.path().to_path_buf();
-            write_answer(&dir, &question().id, &record).expect("publish");
             let path = answer_path(&dir, &question().id);
-            let published = std::fs::read(&path).expect("the published answer");
+            let published = noncanonical_answer_bytes(&record);
+            std::fs::write(&path, &published).expect("publish the answer fixture");
 
             let idle = CountingSleeper::default();
             let answers = EventLogAnswers::new(dir, Duration::from_secs(60), &idle);
@@ -1036,9 +1045,9 @@ mod tests {
         for record in both_shapes(Answer::Declined) {
             let tree = scratch("resolve-read");
             let dir = tree.path().to_path_buf();
-            write_answer(&dir, &question().id, &record).expect("publish");
             let path = answer_path(&dir, &question().id);
-            let published = std::fs::read(&path).expect("the published answer");
+            let published = noncanonical_answer_bytes(&record);
+            std::fs::write(&path, &published).expect("publish the answer fixture");
 
             let counting = CountingSleeper::default();
             let answers = EventLogAnswers::new(dir, Duration::from_secs(60), &counting);
@@ -1057,6 +1066,21 @@ mod tests {
 
     #[test]
     fn an_answer_published_during_the_wait_is_read_by_the_loop_and_left_byte_identical() {
+        struct PublishOnSleep<'a> {
+            path: &'a Path,
+            bytes: &'a [u8],
+        }
+
+        impl Sleeper for PublishOnSleep<'_> {
+            fn sleep(&self, _duration: Duration) {
+                assert!(
+                    !self.path.exists(),
+                    "the answer fixture is already published"
+                );
+                std::fs::write(self.path, self.bytes).expect("publish the arriving answer fixture");
+            }
+        }
+
         for record in both_shapes(Answer::Answered {
             text: "opaque cursors".to_owned(),
         }) {
@@ -1064,16 +1088,10 @@ mod tests {
             let dir = tree.path().to_path_buf();
             let path = answer_path(&dir, &question().id);
 
-            let reference = scratch("wait-read-bytes");
-            write_answer(reference.path(), &question().id, &record).expect("publish the reference");
-            let published = std::fs::read(answer_path(reference.path(), &question().id))
-                .expect("the bytes `write_answer` publishes for the arriving record");
-
-            let arriving = ArrivingSleeper {
-                dir: dir.clone(),
-                id: question().id,
-                record,
-                after: std::cell::Cell::new(1),
+            let published = noncanonical_answer_bytes(&record);
+            let arriving = PublishOnSleep {
+                path: &path,
+                bytes: &published,
             };
             let answers = EventLogAnswers::with_poll(
                 dir,
@@ -1087,7 +1105,7 @@ mod tests {
             );
             assert_eq!(
                 answers.resolve(&question()).expect("resolve"),
-                arriving.record.answer
+                record.answer
             );
             assert_read_never_took(&path, &published, "`resolve`'s waiting read");
         }
@@ -1246,7 +1264,6 @@ mod tests {
     fn an_attributed_answer_file_is_read_back_with_its_ruling() {
         let tree = scratch("ruling");
         let dir = tree.path().to_path_buf();
-        let id = QuestionId::from("q-RULED");
         let convicted = AnswerRecord::convicted(
             Answer::Answered {
                 text: "use base64 cursors".to_owned(),
@@ -1254,12 +1271,11 @@ mod tests {
             CITATION.to_owned(),
         )
         .expect("a cited conviction is writable");
-        write_answer(&dir, &id, &convicted).expect("write");
-        let path = answer_path(&dir, &id);
-        let published = std::fs::read(&path).expect("the published answer");
-
-        let on_disk: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).expect("file")).expect("json");
+        let canonical_id = QuestionId::from("q-CANONICAL");
+        write_answer(&dir, &canonical_id, &convicted).expect("write");
+        let canonical_path = answer_path(&dir, &canonical_id);
+        let canonical = std::fs::read(canonical_path).expect("the canonical answer");
+        let on_disk: serde_json::Value = serde_json::from_slice(&canonical).expect("json");
         let mut keys: Vec<&str> = on_disk
             .as_object()
             .expect("an object")
@@ -1273,6 +1289,11 @@ mod tests {
             "the ruling sits beside the answer, on the answered record: {on_disk}"
         );
         assert_eq!(on_disk["attribution"], "design_defect");
+
+        let id = QuestionId::from("q-RULED");
+        let path = answer_path(&dir, &id);
+        let published = noncanonical_answer_bytes(&convicted);
+        std::fs::write(&path, &published).expect("publish the answer fixture");
 
         let back = read_answer_record(&dir, &id)
             .expect("read")
