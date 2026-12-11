@@ -71,6 +71,41 @@ Read from the job's log as GitHub's API serves it, with ANSI escape sequences re
 records the same test failing its next assertion, at line 1578, on hosted Windows; this red is a
 different assertion, and that file is not edited.
 
+## December 9 sighting
+
+**2026-12-09, #498.** This finding's test failed its assertion again, with the same message, on the
+Linux shard 5 of 5 of CI run `48398434414`, attempt 1, job
+[148641484257](https://github.com/sourcemaps/upstroke/actions/runs/48398434414/job/148641484257).
+Its log as GitHub's API serves it, with ANSI escape sequences removed, is
+`~/selfhost-host-debug-20261209/evidence/repair-ci-red/ubuntu5.stripped.log`, SHA-256
+`fe09cd2d03b442e8113a77abb451eafe1d67254a9eebbd2f8a42ad0ab1fe2d57`. Line 17 gives the hosted image,
+`ubuntu-26.04`. Lines 123 and 126: the job checked out `b9e26b4636ebd4b4291d6dbe6493e4923376ac23`,
+GitHub's merge of #498's head `29c54529c823baae7ac35c6104e6f9fa189ce512` into
+`0b6dac9affe5fe0e8e3a6cf0bb55b40c392f8559`. Line 1600 reports `FAILED` for
+`engine::topology::dispatch::tests::sampled_repair_materialization_child_kills_every_residue_classified_and_recovered`.
+Lines 3540 and 3541, at 20:36:35Z: the panic at `src/engine/topology/dispatch/tests.rs:1570:5`, the
+assertion at line 1570 of the `engine::topology::dispatch::tests` module in `b9e26b46` that at least
+one killed pick was classed other than `ObjectResidue::After`. Its message reads "every one of the
+10 kills landed after the index was published, so the sample interrupted no materialization the site
+registers", lists ten `After` classes, and says the probe measured 2.887285 ms and the ladder
+followed one completion: sample 7, aimed at 2.566476 ms, completed in 2.754485 ms and was classed
+`After`. Line 3547: `2972 passed; 1 failed`. The failed-jobs-only attempt 2, job
+[148652157709](https://github.com/sourcemaps/upstroke/actions/runs/48398434414/job/148652157709),
+checked out the same commit (lines 123 and 126 of its log, read the same way, SHA-256
+`0d20eff22f526fd9dfde6f80904f0d3c977564acc7cb01a1fa4de24b81bb35a7`), and its line 1600 reports the
+test `ok`. In the successful CI run `48408364970`, for a later edit of #498's body, the hosted Linux
+shard 5 of 5, job
+[148676804384](https://github.com/sourcemaps/upstroke/actions/runs/48408364970/job/148676804384),
+checked out the same commit, `b9e26b4636ebd4b4291d6dbe6493e4923376ac23` (lines 123 and 126 of its
+log, read the same way, SHA-256 `c9e20d870423b647998c85f755c078f98c21678e8751c88125df70a75ad05519`),
+and its line 1600 reports the same test `ok`. Established: after each of the ten kills, as after the
+completed pick, the classifier
+found the after-phase state, `After`, so no kill left `None` or `Internal`. Not established: when
+each kill was delivered, or when each pick published its index; the log gives when each kill was
+aimed (306.054 µs to 2.245666 ms) and when it returned (2.322543 ms to 2.646842 ms), and times
+neither. For this sighting too, each of the two readings above is *inferred, not established*. These
+readings are not exhaustive. Not established: the rate.
+
 ## What the change that takes this up should do
 
 Not proposed here (ruling r39 step 7); the guard names the change that takes it up.

@@ -35,6 +35,11 @@ Data only, and that is load-bearing rather than stylistic: it knows nothing
 about where it will run, so the same value is executed by the host runner
 and (PR6) by the container runner without an adapter ever learning which.
 
+Its `Debug` form, and so that of a `RunnerRequest` whose `command` holds
+it, shows `stdin` only as `stdin_bytes`, its length in bytes, and `env`
+only as `env_entries`, the number of overlay entries, and never the stdin
+contents or any overlay name or value.
+
 ## `pub struct CommandSpec` › `pub program: String,`
 
 The program to execute, as the **adapter** names it — and the runner

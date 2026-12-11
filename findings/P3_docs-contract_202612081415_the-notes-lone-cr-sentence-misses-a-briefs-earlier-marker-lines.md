@@ -45,8 +45,9 @@ The pass's witness is the test `terminal_cr_preserves_earlier_marker_lines` in
 `~/selfhost-plan-prompt-20261201/pr1/evidence/review-26f4534/regression/witness/PR473-BRIEF-EARLIER-MARKERS/files/tests/pr473_brief_markers.rs`,
 a scratch file in the lane's kit, not in the repository (SHA-256 of it and of every kit file cited
 here: `~/selfhost-findings8-20261208/evidence/e-pr473-pass/witness-files.txt`). It builds the brief
-as `format!("{OPEN}\n{OPEN}\r")` (`:5`). It asserts that `judge` of the brief alone gives one
-problem, "the reply holds no line that is exactly" the closing marker (`:6-8`), where a count of two
+as `format!("{OPEN}\n{OPEN}\r")` (`pr473_brief_markers.rs:5`). It asserts that `judge` of the brief
+alone gives one problem, "the reply holds no line that is exactly" the closing marker
+(`pr473_brief_markers.rs:6-8`), where a count of two
 or more opening lines would give a problem of its own (`src/planner/reply.rs:110-116`); and that
 `judge` of `prompt(&brief)` gives one problem, "the reply holds 3 lines that are exactly" the
 opening marker "; one is accepted" (`pr473_brief_markers.rs:9-11`). The test asserts the fault, so a

@@ -5,7 +5,7 @@ disposition: deferred
 category: docs-contract
 pr: 7
 reviewed_sha:
-location: src/topology/effects.rs:1696
+location: src/topology/effects/sites.rs:370
 provenance: undetermined
 first_bad:
 guard: project owner — the post-v0.2 pass over PR3's layer

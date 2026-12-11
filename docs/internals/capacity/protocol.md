@@ -31,7 +31,8 @@ Its public items, in source order:
 - five value kinds, `Token`, `Name`, `Profile`, `UsdMicros` and `Time`;
 - the messages: `Request`; `Grant` (with its `Binding`), `Wait` and `Deny`,
   the answers to a request, gathered in `Answer`; `Close` (with its `Outcome`);
-  and `Closed` and `Deny`, the answers to a close, gathered in `CloseAnswer`;
+  and `Closed` and `CloseDeny`, the answers to a close, gathered in
+  `CloseAnswer`;
 - `render` on `Request`, `Answer`, `Close` and `CloseAnswer`, which writes a
   message's line;
 - four readers, `parse_request`, `parse_answer`, `parse_close` and
@@ -40,8 +41,9 @@ Its public items, in source order:
   `Refusal::reason`, its code as a reason token.
 
 Everything else is private: the last second a `Time` may hold (`LAST_SECOND`),
-a name's two forms (`NameForm`), the writer (`Line`, `push_string`), and the
-readers' steps, their two probes and the raw structs they read into.
+a name's two forms (`NameForm`), the writer (`Line`, `push_string`,
+`deny_line`), and the readers' steps, their two probes and the raw structs they
+read into.
 
 ### Limits
 
@@ -197,10 +199,18 @@ exactly the times the writer can write.
 
 `Request` is the line a caller sends to ask; `Grant`, `Wait` and `Deny` are the
 answers to it, gathered in `Answer`. `Close` is the line a caller sends when the
-work under a grant ends; `Closed` and `Deny` are the answers to it, gathered in
-`CloseAnswer`. A `Deny` is one type, written and read the same in both. The
-fields are public and of the value kinds, so a message is built as a plain
-struct.
+work under a grant ends; `Closed` and `CloseDeny` are the answers to it,
+gathered in `CloseAnswer`. The fields are public and of the value kinds, so a
+message is built as a plain struct.
+
+A deny line has one type on the wire, `deny`, and two types here. §27's deny
+row makes `work` null for a deny that answers a close, while a deny that
+answers a request names its work or, for a line that could not be read, holds
+null. So `Deny` keeps `work: Option<Token>`, and `CloseDeny` has `reason`, `at`
+and `as_of` and no `work` field: a close's deny that names a work cannot be
+built. The two share everything else: `deny_line` writes both lines, and
+`RawDeny::checked` checks both lines' members. `parse_close_answer` then checks
+that `work` is null and makes a `CloseDeny` of the rest.
 
 The messages carry §27's two rules between members in their types, so neither
 can be broken by a message that is built. A grant's pool and profile are one
@@ -222,7 +232,9 @@ kind.
 The members are added by `Line`, a private builder: `Line::open` writes the
 brace, `protocol` and `type`; `text`, `number` and `time` add one member each,
 and `name` adds a name's two (the text and null, null and the digest, or two
-nulls); `close` adds the closing brace.
+nulls); `close` adds the closing brace. `deny_line` writes a deny's line
+through it for both `Deny` and `CloseDeny`; a `CloseDeny` passes no work, so
+its line always holds `"work":null`, first after `type` as in every deny.
 
 ## `fn push_string(line: &mut String, text: &str) {`
 
@@ -269,9 +281,13 @@ with its LF, or with the CR a writer ending its lines with CR LF would leave,
 is `unreadable` (`a_line_break_anywhere_is_unreadable`).
 
 `parse_answer` reads `grant`, `wait` and `deny`, and `parse_close_answer` reads
-`closed` and `deny`; a deny line reads the same through either. A type the
-reader does not read, another exchange's included, is `unknown-type`: a close
-handed to `parse_request` is refused, not read as something else.
+`closed` and `deny`. A deny line with a null `work` reads through either, as a
+`Deny` or as a `CloseDeny`. A deny line that names a work reads only through
+`parse_answer`: `parse_close_answer` refuses it as `malformed`, because §27's
+deny row makes `work` null for a deny answering a close
+(`a_close_deny_refuses_non_null_work`). A type the reader does not read, another
+exchange's included, is `unknown-type`: a close handed to `parse_request` is
+refused, not read as something else.
 
 ## `fn frame(line: &[u8]) -> Result<&str, Refusal> {`
 
@@ -309,7 +325,12 @@ The order is built so:
 - **Then each value against its kind** (step 10), through the kinds' own
   constructors, and the two rules between members. `header` checks `protocol`
   and `type` again; it cannot refuse a line the probes passed, and is there so
-  that no field serde fills is left unread.
+  that no field serde fills is left unread. Last, `parse_close_answer` checks
+  that a deny's `work` is null, after `RawDeny::checked` has passed it, and
+  refuses a non-null one as `malformed`. That check is §27's deny row, and the
+  only one a reader makes that another reader of the same type does not: it is
+  its own `if` in the reader, so that taking it out would let a close's deny
+  that names a work read.
 
 Whatever the step, the refusal is the step's code alone: `read_as` drops serde's
 error, and no text of the line reaches a refusal.
@@ -353,15 +374,21 @@ The two probes each read one member, `VersionProbe` the `protocol` and
 - `refusals_of` gives what each of the four readers makes of a line: its
   refusal, or `None` where the reader reads it.
 - `listed_request` is the request that `request_members` lists.
-- `members_of_each_type` gives a valid line's members for each of the six types.
+- `close_deny_members` lists a deny with a null `work`, as it answers a close;
+  `deny_members` lists one that names its work, as it answers a request.
+- `members_of_each_type` gives a valid line's members for each of the six types,
+  a deny twice: `deny_members` and `close_deny_members`.
 - `type_refusals` gives what the four readers make of a line of the list's type:
-  `own` from each reader of that type, and `UnknownType` from the others.
+  `own` from each reader of that type, and `UnknownType` from the others. The
+  one exception is a deny whose `work` is not null: `parse_close_answer` gives it
+  `Malformed`, whatever `own` is.
 - `with_markers` gives the list with one more member, whose name and value are
   the two marker texts.
 - `listed_token` and `listed_time` build a token or a time the tests list, which
   must be a valid one.
-- `listed_grant`, `listed_wait` and `listed_deny` are the grant, wait and deny
-  that `grant_members`, `wait_members` and `deny_members` list.
+- `listed_grant`, `listed_wait`, `listed_deny` and `listed_close_deny` are the
+  grant, wait and two denies that `grant_members`, `wait_members`,
+  `deny_members` and `close_deny_members` list.
 - `answer_as_of` gives the answer with the given `as_of` in place of its own.
 - `one_line` gives back the rendered line, checked to be one line: no CR or LF,
   and no longer than `MAX_LINE_BYTES`.

@@ -328,6 +328,8 @@ POSIX single quoting, as Git's `sq_quote_buf` writes it.
 `host-v1`'s environment contract. It holds its base explicitly so a test can compose against a
 base it wrote rather than whatever is set on the machine running the suite.
 
+It has no `Debug` implementation, so no debug form of it can print an inherited name or value.
+
 ## `impl HostEnvironment` › `pub fn from_process() -> Self {`
 
 The Upstroke process environment, under this platform's name rule.

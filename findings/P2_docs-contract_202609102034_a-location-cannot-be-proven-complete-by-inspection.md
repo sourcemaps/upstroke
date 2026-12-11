@@ -23,7 +23,7 @@ guard: the findings-sweep owner — whoever schedules against this directory
 | 3 `da014f8a` | `PR5-R2-OBJECT-GROUP-TAKES-NO-SITE` | `src/engine/topology` | review |
 | 3 `da014f8a` | `PR7-R3-ATTEMPT-003-RESIDUE-DISCARD-UNREACHED` | `src/engine/topology` | review |
 | — | `PR5-R2-LEGACY-ENGINE-APPEND-FAILURE` | `src/engine/resume` | generated text scan |
-| — | `PR5-C-LEGACY-APPEND-ERROR-CENSUS` | `src/engine/resume` | generated text scan |
+| — | `PR5-C-LEGACY-APPEND-ERROR-CENSUS` (closed by [the first P3 sweep closure PR](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-first-p3-sweep-batch)) | `src/engine/resume` | generated text scan |
 | 4 `a0561268` | `PR7-WRAPPERS-EMPTY-DOMAIN` | `effects/wrappers.toml` | review, by compiled probe |
 | 4 `a0561268` | `PR3-REPORT-DOUBLE-NAME` | `src/effects`, `effect_sites.json` | review |
 | 5 `a0f936c7` | `PR3-REPORT-DOUBLE-NAME` | `effects/funnel-modules.json` | review |
