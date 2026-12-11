@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 119
 reviewed_sha: 43a9acdcdc0227e2daa2d69f32d73bc68147fa84
-location: src/workspace_manager/hooks.rs:194
+location: src/observations.rs:112
 provenance: pre_existing
 first_bad: 7a83e69 (the adapters' `unwrap_or_else(PoisonError::into_inner)` shape predates this pull request)
 guard: the claim is fixed at 0d09ca4df07728d55fcb637e2508cd4145aaf1d2 to what holds, HarnessEffects alone, and the type's doc names the four adapters…
