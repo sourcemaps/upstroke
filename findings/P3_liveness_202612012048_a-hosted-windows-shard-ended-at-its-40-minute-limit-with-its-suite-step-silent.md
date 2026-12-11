@@ -224,10 +224,7 @@ master `0b414313`; the three files are unchanged on `ee38957d`.
   records a hosted Windows job whose harnesses had all reported a pass. Its step then produced no
   output for about 88 minutes, and the job's limit cancelled it.
 
-`PR322-RG2-QUEUE-WINDOWS-LANE-AT-ITS-TIMEOUT`
-(`findings/P3_liveness_202609260218_the-queue-windows-lane-runs-at-its-timeout.md:16-18`, on
-`ee38957d`) records that the hosted runner of `test (windows-latest)`, a lane with a 45-minute
-limit, had taken 28m14s and 35m29s on the suite, and 45m06s when it was cancelled.
+The [the final sweep closure PR](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-p2-sweep-batch-two) closed `PR322-RG2-QUEUE-WINDOWS-LANE-AT-ITS-TIMEOUT` after the single hosted job was split into shards. The [original timing record](https://github.com/sourcemaps/upstroke/blob/ee38957d7bcf6b569deeeebdd54cb92608a423fb/findings/P3_liveness_202609260218_the-queue-windows-lane-runs-at-its-timeout.md#L16-L18) reports that the 45-minute job had run the full suite in 28m14s and 35m29s, and was cancelled after 45m06s.
 
 ## What the change that takes this up should do
 
