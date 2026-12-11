@@ -197,9 +197,7 @@ Other open findings, as facts and not as causes:
   (`findings/P3_correctness_202611212300_the-kill-sampler-refused-a-torn-reflog-on-hosted-windows.md:14-24`)
   records this test failing on a hosted Windows runner at its refusals assertion, after `fsck`
   reported an invalid reflog entry.
-- `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL`
-  (`findings/P2_correctness_202609131201_the-recover-sampler-cold-probe-sibling.md:42-46`) records
-  the recovery sampler, a different test in a different module, and names this test beside it.
+- `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL` recorded the recovery sampler, a different test in a different module. The [P2 sweep closure pull request](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-p2-sweep-batch-one) closed it after the repaired recovery sampler passed its macOS observation window.
 - `CI-FLAKE-CHERRY-PICK-SAMPLER-NO-PICK-UNDER-WAY`
   (`findings/P3_correctness_202611120400_the-cherry-pick-sampler-interrupted-no-pick-under-way-on-macos.md:18-49`)
   records, for the recovery sampler, a different test, a `test (macos-latest)` job of 2026-11-11 in
