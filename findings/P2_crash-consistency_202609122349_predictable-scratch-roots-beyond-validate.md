@@ -50,7 +50,7 @@ files** by A2's count and by the honest one, for two different reasons.
 A pid is not a unique key. It repeats across containers and after wraparound, which is why
 `PR7-SCRATCH-FIXTURE-LEAK` records a Windows suite failing on a "fresh" fixture that was not fresh,
 and why `PR245-WINGUEST-IMAGE-SHIPS-FIXTURE-RESIDUE` measured 25,187 `upstroke-*` roots already in
-the frozen Windows image.
+the frozen Windows image. The guest was retired, and the [P2 sweep closure pull request](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-p2-sweep-batch-one) closed that record.
 
 **B. A pre-clean whose result is thrown away.** A line matching
 `let _ = <path>remove_dir_all(`.
