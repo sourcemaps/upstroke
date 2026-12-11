@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: TBD
 reviewed_sha: 7da321c02cd9d8177174abed7633d2e0520c8276
-location: src/engine/topology/run.rs:1320
+location: src/engine/topology/attempt.rs:1025
 provenance: pre_existing
 first_bad: PR8-R2-SPEND-REPLAY — the same failure direction on the attempt path rather than the integration terminal
 guard: the change that gives the attempt path a live review account, or that records a returned pass on `attempt_interrupted`; it needs a second Class C field and the branch `fix-P1/correctness_the-unavailable-terminal-carries-no-spend` deliberately did not take it
