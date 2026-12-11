@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 158
 reviewed_sha: 105c9e1509efe6cbfbe6d93e8d930c289056f041
-location: .github/scripts/validate-internals-notes.sh:105
+location: .github/scripts/test-internals-notes.sh:102
 provenance: introduced_by_feature
 first_bad: e711a5c227987ea3ea93fdef8bbd9c124478f75d
 guard: "A future shared-gate repair should recognize usable Markdown backlinks and preserve positive controls plus the hidden-path, bare-parentheses, inline-code and fenced-code witnesses. Owner-authorized deferred under the 2026-09-05 limited-impact stop rule: the demonstrated consequence is missing internal navigation. Keep this P2/correctness finding visible; deferral does not claim a fix or waive required green CI and independent review."

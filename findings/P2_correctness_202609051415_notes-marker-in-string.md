@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 162
 reviewed_sha: a408608703fa34ea4e5de857bc20dd76626ac9b6
-location: .github/scripts/validate-internals-notes.sh:56
+location: .github/scripts/test-internals-notes.sh:56
 provenance: introduced_by_feature
 first_bad: e711a5c227987ea3ea93fdef8bbd9c124478f75d
 guard: test-internals-notes.sh
