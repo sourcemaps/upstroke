@@ -185,9 +185,7 @@ ANSI escape sequences removed:
   its kill's return.
 - **Not established:** the cause.
 - **Not established: the rate.**
-- `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL`
-  (`findings/P2_correctness_202609131201_the-recover-sampler-cold-probe-sibling.md:16-19`) records
-  this test failing the other assertion, "no sample died by the kill".
+- `PR281-RECOVER-SAMPLER-NO-SAMPLE-DIED-BY-THE-KILL` recorded this test failing the “no sample died by the kill” assertion. The [P2 sweep closure pull request](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-p2-sweep-batch-one) closed that record after the repaired schedule passed its macOS observation window.
 - `PR247-SAMPLER-REFUSED-A-LOCKED-INDEX-ON-WINDOWS`
   (`findings/P3_correctness_202609072359_sampler-refused-a-locked-index-on-windows.md:16-26`)
   records this test failing on CI's winguest leg, where its classifier refused 1 of 8 samples after
