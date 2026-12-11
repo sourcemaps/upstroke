@@ -78,10 +78,14 @@ is asked about it, and its `RunIsOver` refusal is the true answer.
 
 **Nothing is written.** The module reads through `rundir::resolve_run_id`, the observer's
 `observe` and `std::fs::read`, and through nothing else. It appends no record and
-writes no file. It takes no lock of its own, but the observer's liveness probe
-(`rundir::is_running`) takes one on Unix: before and after each attempt at a stable read of the
-log, when the run's lock exists and no process holds it, the probe takes the exclusive side of
-the run's cleanup lock without waiting and releases it at once. The observer's read is the
+writes no file. It takes no lock of its own. The observer probes liveness (`rundir::is_running`)
+before each stable-read attempt and again only if both reads succeed. Either read error ends the
+attempt immediately. On Unix, if the probe finds the run's lock unheld, it checks the cleanup
+lock. If the cleanup lock file opens for reading and writing, the probe tries to acquire the lock
+exclusively without waiting. If it acquires the lock, it releases it immediately and reports no
+live run. A missing cleanup lock file also means no live run. Any other open error or failed
+acquisition, including contention from a shared holder, makes the probe report the run as live.
+The observer's read is the
 stable reread `upstroke status` uses (`engine::topology::observe`), and a run another process
 holds is reported as live, because
 its log may have grown since. The module's `#![forbid]` of `clippy::disallowed_methods`,
