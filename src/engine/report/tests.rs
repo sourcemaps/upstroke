@@ -858,6 +858,44 @@ fn a_schema_4_report_lists_each_amendment_of_its_log_in_order() {
 }
 
 #[test]
+fn descending_amendment_ids_keep_log_order() {
+    use crate::engine::topology::settle::tests::{ALEPH, ev, started};
+    use crate::topology::events::{
+        AmendOp, AmendmentAuthor, AmendmentId, PlanAmended, TopologyEventBody,
+    };
+
+    let higher_id = "a-44444444444444444444444444444444";
+    let lower_id = "a-33333333333333333333333333333333";
+    let events = [higher_id, lower_id].map(|id| {
+        ev(TopologyEventBody::PlanAmended {
+            data: PlanAmended {
+                amendment: AmendmentId(id.to_owned()),
+                author: AmendmentAuthor::Human {
+                    via: "resume --amend".to_owned(),
+                },
+                basis: String::new(),
+                ops: vec![AmendOp::EditSpec {
+                    key: ALEPH,
+                    title: String::new(),
+                    body: String::new(),
+                    acceptance: Vec::new(),
+                    path_hints: Vec::new(),
+                }],
+            },
+        })
+    });
+
+    let report = RunReport::from_topology(&started(), &events, Vec::new());
+    assert_eq!(
+        report.amendments,
+        [
+            format!("\"{higher_id}\" [human via \"resume --amend\"] \"aleph\""),
+            format!("\"{lower_id}\" [human via \"resume --amend\"] \"aleph\""),
+        ]
+    );
+}
+
+#[test]
 fn a_report_with_no_amendment_prints_and_serializes_what_master_did() {
     use crate::engine::topology::settle::tests::started;
 
