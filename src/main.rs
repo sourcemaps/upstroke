@@ -1470,14 +1470,22 @@ mod tests {
         let code =
             run_wired(command, &mut upstroke::agent::proc::NoHooks).expect("the dry run succeeds");
         let resolutions = upstroke::runner::host::program_resolutions();
-        let wrote = out.exists();
+        let looked = std::fs::symlink_metadata(&out);
+        let wrote = match &looked {
+            Ok(_) => true,
+            Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+        };
         assert_eq!(
             format!("{code:?}"),
             format!("{:?}", ExitCode::SUCCESS),
             "the dry run did not exit with success"
         );
         assert_eq!(resolutions, before, "the dry run resolved a program");
-        assert!(!wrote, "the dry run wrote {}", out.display());
+        assert!(
+            !wrote,
+            "the dry run wrote {}, or it could not be shown absent: {looked:?}",
+            out.display()
+        );
         let record = format!("{code:?} {resolutions} {wrote}");
         std::fs::write(scratch.join("record"), record).expect("write the record");
     }
@@ -1906,6 +1914,75 @@ mod tests {
             let injected = source.replacen(line, replacement, 1);
             assert_ne!(injected, source, "nothing was injected");
             assert!(!prints_through_print_offer(&injected), "{what} went unseen");
+        }
+    }
+
+    fn plan_arm(source: &str) -> Option<(String, String)> {
+        let code = upstroke::effects::production_code(source);
+        let start = code.find("Command::Plan {\n")?;
+        let end = start + code.get(start..)?.find("Ok(ExitCode::SUCCESS)")?;
+        let joined = |text: &str| text.lines().map(str::trim).collect::<String>();
+        let arm = joined(code.get(start..end)?);
+        Some((arm, joined(source.get(start..end)?)))
+    }
+
+    fn returns_the_plan_report_errors(source: &str) -> bool {
+        let write = ".write_all(prepared.render_dry_run().as_bytes()).context(\"printing the plan report\")?;";
+        let flush = ".flush().context(\"printing the plan report\")?;";
+        plan_arm(source).is_some_and(|(code, text)| {
+            text.matches(write).count() == 1
+                && text.matches(flush).count() == 1
+                && !code.contains("print!(")
+                && !code.contains("println!(")
+        })
+    }
+
+    #[test]
+    fn the_plan_arm_writes_its_report_returning_the_write_and_flush_errors() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            returns_the_plan_report_errors(&source),
+            "the plan arm prints its report other than by write_all and flush returning errors"
+        );
+
+        let write = "stdout\n                .write_all(prepared.render_dry_run().as_bytes())\n                .context(\"printing the plan report\")?;";
+        let flush = "stdout.flush().context(\"printing the plan report\")?;";
+        let print = "print!(\"{}\", prepared.render_dry_run());";
+        let print_line = "println!(\"{}\", prepared.render_dry_run());";
+        let dropped = "let _ = stdout.write_all(prepared.render_dry_run().as_bytes());";
+        for (injected, what) in [
+            (
+                source.replacen(write, print, 1),
+                "the report printed with print!",
+            ),
+            (
+                source.replacen(write, dropped, 1),
+                "the write's error dropped",
+            ),
+            (
+                source.replacen(flush, "let _ = stdout.flush();", 1),
+                "the flush's error dropped",
+            ),
+            (
+                source.replacen(flush, &format!("{flush}\n            {print}"), 1),
+                "a second print of the report",
+            ),
+            (
+                source.replacen(flush, &format!("{flush}\n            {print_line}"), 1),
+                "a second println of the report",
+            ),
+        ] {
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !returns_the_plan_report_errors(&injected),
+                "{what} went unseen"
+            );
         }
     }
 
