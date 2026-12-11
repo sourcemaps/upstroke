@@ -32,7 +32,9 @@ build has no adapter for. An `--out` that, as written, ends in a path separator 
 as its last component names no file, and is refused before anything on disk is looked at. The
 checks of `--out` come first, then those of the brief, the configuration and the reviewer agent,
 and the first refusal ends the command with an `error:` line and exit status 1. The checks begin
-once the command line is parsed. A prompt argument that is not UTF-8 is refused by the argument
+once the command line is parsed. The command first resolves the directory it was started in, as
+every command does; when that fails it ends with that error, exit status 1, and makes no check. A
+prompt argument that is not UTF-8 is refused by the argument
 parser, with exit status 2, before `--out` is looked at; a `--brief` file is read by the checks,
 and one that is not UTF-8 is refused after `--out` has passed. `--dry-run` makes these checks and
 starts nothing. It prints a `warning:` line for each warning the configuration gave, then five

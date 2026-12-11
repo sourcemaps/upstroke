@@ -376,7 +376,8 @@ line of its own.
 
 ## `fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {`
 
-One of the file's two writes that return their error; the other is
+One of the file's three writes that return their error; the others are
+the `Plan` arm's write of its report and
 `print_windows`. A standard stream reports a descriptor it cannot write
 (`EBADF`) as success, so this write, like every print here, says nothing
 of an offer such a stdout lost. The file's other prints are unchanged.
@@ -554,7 +555,10 @@ It probes no adapter and starts no process, which
 The arm runs only once clap has parsed the command line: a command line clap
 refuses, such as one whose prompt is not UTF-8 (see
 `prompt: Option<String>,` above), ends with exit status 2 before the arm
-runs. With `--dry-run`, the checks that follow, their order and each
+runs. With `--dry-run`, the arm first looks up the directory it was started
+in, `std::env::current_dir`; when that fails, the command ends with that
+error, `error: resolving current directory: <cause>`, and exit status 1, and
+makes no check. The checks that follow, their order and each
 refusal's text are `prepare`'s, as [its notes](planner/prepare.md) set out:
 `--out` first, then the brief, the configuration and the reviewer's adapter.
 An `--out` that ends in a separator, or whose last component is `.` or `..`,
@@ -562,6 +566,37 @@ names a directory and no file: it is refused as written, before anything on
 disk is looked at, so the dry run never reports a file `--out` did not name.
 A refusal of `prepare`'s ends the command through `main`'s `error:` line,
 with exit status 1.
+
+`prepare` takes a relative name from the directory the arm looked up: it
+joins a relative `--out`, `--brief` file or `--config` onto it, and
+`Path::join` keeps an absolute one as given. So a relative `--config` that
+does not exist is refused naming the joined path, and the arm gives no pools
+file to join. Each path that `prepare`'s own refusals and the dry run's
+`out:` line print is written by `shown`: its valid text as
+`planner::visible` writes it, and each byte that is not UTF-8 as a mark of
+its own, `<0x`, its value in two upper-case hexadecimal digits and `>`, such
+as `<0xFF>`. clap takes `--out`, `--brief` and `--config` as paths, which
+need not be UTF-8, and an `--out` whose name holds the byte 0xFF prints
+apart from one whose name holds U+FFFD. A path the configuration loader's
+error names is written with `display()`, where such a byte reads as U+FFFD.
+
+The arm writes the report with `write_all` on `std::io::stdout()`, then
+calls `flush`, and returns an error from either through `?` with the context
+`printing the plan report`. A write or a flush that fails ends the command
+through `main`'s `error:` line, `error: printing the plan report: <cause>`,
+with exit status 1, where `print!` would panic; a part of the report may
+have been written by then. Exit 0 does not show that the report was
+delivered: as for `print_offer`, Rust's standard output takes a bad
+descriptor, `EBADF`, as written, so a standard output that is closed, or
+open for reading only, reports no error, and the command then exits 0 having
+written nothing.
+
+`the_plan_arm_writes_its_report_returning_the_write_and_flush_errors` reads
+the arm from this file's source and holds it to one `write_all` of the
+report and one `flush`, each with that context and `?`, and to no `print!`
+or `println!`. It refuses each of five planted faults: the report printed
+with `print!`, the write's or the flush's error dropped, and a second print
+of the report through `print!` or `println!`.
 
 ## `const IDLE_POLLS_BEFORE_GIVING_UP: u32 = 240;`
 
@@ -869,10 +904,19 @@ Then it parses `upstroke plan` with `--out` as `plan.md` and `--config` as
 `repo.toml` in that directory, `--dry-run` and the prompt `a brief`, runs
 the command through `run_wired` with `NoHooks`, and asserts that it exits
 with success, that `runner::host::program_resolutions` has not moved and
-that nothing is at `--out`. The count is thread-local, and the command runs
+that `--out` is absent. The count is thread-local, and the command runs
 on the helper's own thread. Its last statement writes the three values, the
-exit code, the count and whether `--out` exists, on one line, to the file
-`record` in the scratch directory.
+exit code, the count and whether `--out` was not absent, on one line, to the
+file `record` in the scratch directory.
+
+`--out` is absent only when `std::fs::symlink_metadata` on it fails with the
+kind `NotFound`, the one answer that says nothing has the name, as for
+`prepare`'s own look at `--out`. An entry there, a link that points nowhere
+included, fails the assertion, and so does a look that fails in any other
+way, such as a permission refused, since it does not show that nothing is
+there; the assertion's message quotes the look's result. `Path::exists`
+follows a link and answers `false` for any error, so it would take a link to
+nothing, or a look that failed, for absence.
 
 ## `mod tests` › `fn plan_dry_run_resolves_no_program() {`
 
