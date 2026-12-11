@@ -858,18 +858,16 @@ fn the_lock_answers_at_once_rather_than_waiting_to_be_sure() {
         assert!(running);
     }
     let waited = started.elapsed();
-    assert!(
-        waited < Duration::from_millis(100),
-        "{}",
-        run_lock_probe_failure(waited, &probe_durations)
-    );
+    assert_run_lock_probe_time(waited, &probe_durations);
 }
 
-fn run_lock_probe_failure(waited: Duration, probe_durations: &[Duration]) -> String {
-    format!(
+#[track_caller]
+fn assert_run_lock_probe_time(waited: Duration, probe_durations: &[Duration; 20]) {
+    assert!(
+        waited < Duration::from_millis(100),
         "twenty probes of a live run took {waited:?} — something is waiting again. \
          Individual probe times in order were {probe_durations:?}"
-    )
+    );
 }
 
 #[test]
@@ -878,7 +876,13 @@ fn the_run_lock_probe_failure_reports_each_duration() {
         1, 2, 3, 4, 5, 6, 7, 8, 9, 135, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
     ]
     .map(Duration::from_millis);
-    let failure = run_lock_probe_failure(Duration::from_millis(325), &probe_durations);
+    let payload = std::panic::catch_unwind(|| {
+        assert_run_lock_probe_time(Duration::from_millis(325), &probe_durations);
+    })
+    .expect_err("the timing assertion must reject 325 ms");
+    let failure = payload
+        .downcast_ref::<String>()
+        .expect("the timing assertion must emit a formatted diagnostic");
 
     assert!(
         failure.ends_with(concat!(
