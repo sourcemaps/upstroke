@@ -10300,7 +10300,7 @@ fn every_public_write_coordinator_entry_point_establishes_containment() {
 
 #[test]
 fn no_read_only_public_entry_point_establishes_containment() {
-    let (_tree, repo) = temp_engine_repo("containment-readonly");
+    let (tree, repo) = temp_engine_repo("containment-readonly");
     let scratch = private_root_for(&repo);
     fs::create_dir_all(&scratch).expect("scratch");
     let absent = repo.join("absent-plan.md");
@@ -10315,6 +10315,12 @@ fn no_read_only_public_entry_point_establishes_containment() {
     )
     .expect("the planner's repository configuration");
     fs::write(scratch.join("plan-pools.toml"), "").expect("the planner's pools file");
+    let exe = std::env::current_exe().expect("the test executable has a path");
+    let beside = exe.parent().expect("the test executable has a directory");
+    let base = tree.path().file_name().expect("a scratch tree has a name");
+    let mut plan = base.to_os_string();
+    plan.push("-plan.md");
+    let out = beside.join(plan);
 
     type Call<'a> = Box<dyn Fn() + 'a>;
     let read_only: Vec<(&str, Call<'_>)> = vec![
@@ -10380,7 +10386,7 @@ fn no_read_only_public_entry_point_establishes_containment() {
             Box::new(|| {
                 let options = crate::planner::prepare::PlanOptions {
                     brief: crate::planner::prepare::BriefSource::Text("a brief".to_owned()),
-                    out: scratch.join("plan.md"),
+                    out: out.clone(),
                     config: Some(scratch.join("repo.toml")),
                     cwd: repo.clone(),
                     pools: Some(scratch.join("plan-pools.toml")),
@@ -10409,6 +10415,12 @@ fn no_read_only_public_entry_point_establishes_containment() {
             "`{name}` is not a write coordinator and established containment anyway"
         );
     }
+
+    let looked = fs::symlink_metadata(&out).map_err(|error| error.kind());
+    assert!(
+        matches!(looked, Err(std::io::ErrorKind::NotFound)),
+        "the planner's dry run must leave {out:?} absent: {looked:?}"
+    );
 }
 
 #[test]
