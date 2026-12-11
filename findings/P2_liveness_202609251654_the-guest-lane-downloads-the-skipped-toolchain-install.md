@@ -56,7 +56,10 @@ ran can pass. The two conditions are pinned to one comparison of the picker's an
 two values, `guest` and `hosted`, so on a run whose picker succeeded exactly one job runs.
 `the_aggregate_requires_exactly_one_windows_suite_job_and_every_other_gate` executes the
 aggregate's script over every pair of the four results and every other gate failing; escape rows
-`MUT-AGGREGATE-ACCEPTS-BOTH-WINDOWS-JOBS-SKIPPED` and `-RUN` are refused. The picker could send a run to the twin, where the suite ran on a different machine. The [P2 sweep closure pull request](https://github.com/sourcemaps/upstroke/pulls?q=is%3Apr+head%3Afindings%2Fclose-p2-sweep-batch-one) closed `PR299-HOSTED-QUEUE-DOES-NOT-PROVE-GUEST-BEHAVIOUR` after the guest was retired.
+`MUT-AGGREGATE-ACCEPTS-BOTH-WINDOWS-JOBS-SKIPPED` and `-RUN` are refused. What the rule does not
+judge is whether the picker chose well: a run it sends to the twin is a real run of the suite on
+another machine, which is `PR299-HOSTED-QUEUE-DOES-NOT-PROVE-GUEST-BEHAVIOUR`'s risk, not a false
+green.
 
 **What of this finding remains.** Its failure sequence has not been reachable since `d3434ace`
 (2026-10-26) removed the hosted lane's install step from `test-windows`: the guest's job carries
@@ -68,3 +71,5 @@ and `upstroke-ci` is red. The picker answers `guest` on any API error it sees, s
 failure, or a read that stalls to its 5-minute timeout (fix-check review of #375 at `873ff8c7`,
 finding 4), reds a run that way -- red, never a false green. Whether this row closes, or carries
 that dependency forward, is the owner's call; #375 records it here and deletes nothing.
+
+**2026-11-20 follow-up.** Commit `b45c49972` retired the guest and its picker. Pull requests, merge-queue entries and master pushes now use the same hosted Windows test job. [PR #511](https://github.com/sourcemaps/upstroke/pull/511) closes `PR299-HOSTED-QUEUE-DOES-NOT-PROVE-GUEST-BEHAVIOUR` on that change.
