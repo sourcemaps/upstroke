@@ -297,14 +297,14 @@ mod tests {
     }
 
     fn existing(out: &Path) -> String {
-        let path = spelt(out);
+        let path = shown(out);
         format!(
             "--out {path} exists; upstroke plan never replaces a file. Nothing was asked or spent"
         )
     }
 
     fn out_line(path: &Path) -> String {
-        let path = spelt(path);
+        let path = shown(path);
         format!("out: {path} does not exist; its directory does")
     }
 
@@ -325,6 +325,15 @@ mod tests {
             assert!(warning.starts_with("warning: "), "{render}");
         }
         last.to_vec()
+    }
+
+    fn beside_the_executable(tree: &Path, tail: &OsStr) -> PathBuf {
+        let exe = std::env::current_exe().expect("the test executable has a path");
+        let dir = exe.parent().expect("the test executable has a directory");
+        let base = tree.file_name().expect("a scratch tree has a name");
+        let mut name = base.to_os_string();
+        name.push(tail);
+        resolved(dir).join(name)
     }
 
     #[test]
@@ -356,8 +365,8 @@ mod tests {
         usual(root);
         let missing = root.join("missing");
         let given = missing.join("plan.md");
-        let out = spelt(&given);
-        let dir = spelt(&missing);
+        let out = shown(&given);
+        let dir = shown(&missing);
         let begins = format!("--out {out}: its directory {dir} could not be resolved: ");
         let ends = "; upstroke plan creates no directory. Nothing was asked or spent";
         let said = refusal(&options(root, text("a brief"), given));
@@ -372,7 +381,7 @@ mod tests {
         let root = tree.path();
         usual(root);
         let out = root.join("plan.md");
-        let path = spelt(&out);
+        let path = shown(&out);
         let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
         let cause = denied.to_string();
         let error = absent::<()>(&out, Err(denied)).expect_err("a denied look refuses");
@@ -387,7 +396,7 @@ mod tests {
             let file = root.join("file.md");
             write_file(&file, b"a file\n");
             let under = file.join("plan.md");
-            let looked = format!("--out {} could not be looked at: ", spelt(&under));
+            let looked = format!("--out {} could not be looked at: ", shown(&under));
             let said = refusal(&options(root, text("a brief"), under));
             assert!(said.starts_with(&looked), "{said}");
             assert!(said.ends_with(". Nothing was asked or spent"), "{said}");
@@ -428,7 +437,7 @@ mod tests {
             (linked, named.join("q.json")),
         ];
         for (cwd, out) in outs {
-            let expected = format!("--out {} {UNDER}", spelt(&out));
+            let expected = format!("--out {} {UNDER}", shown(&out));
             assert_eq!(refusal(&options(cwd, text("a brief"), out)), expected);
         }
     }
@@ -441,8 +450,8 @@ mod tests {
         let plans = root.join("plans");
         create_dir(&plans);
         let absent = root.join("missing").join("line\nfeed");
-        let shown = spelt(&absent);
-        assert!(shown.ends_with("line<U+000A>feed"), "{shown}");
+        let fed = shown(&absent);
+        assert!(fed.ends_with("line<U+000A>feed"), "{fed}");
         let mut separators = vec![std::path::MAIN_SEPARATOR, '/'];
         separators.dedup();
         let mut outs = Vec::new();
@@ -457,7 +466,7 @@ mod tests {
         }
         let brief = BriefSource::File(root.join("no-brief.md"));
         for out in outs {
-            let path = spelt(&out);
+            let path = shown(&out);
             let expected = format!("--out {path} names no file. Nothing was asked or spent");
             assert_eq!(refusal(&options(root, brief.clone(), out)), expected);
         }
@@ -566,10 +575,10 @@ mod tests {
         let blank = root.join("blank.md");
         write_file(&blank, b"  \t\n \t \n\n");
         for (brief, expected) in [(bytes, NOT_UTF8), (blank, EMPTY)] {
-            let shown = brief.display().to_string();
+            let path = shown(&brief);
             let said = refusal(&options(root, BriefSource::File(brief), out.clone()));
             assert_eq!(said, expected);
-            assert!(!said.contains(&shown), "{said}");
+            assert!(!said.contains(&path), "{said}");
         }
         let said = refusal(&options(root, text("  \t\n \t \n\n"), out));
         assert_eq!(said, EMPTY);
@@ -605,7 +614,7 @@ mod tests {
         let spaced = root.join("with space");
         create_dir(&spaced);
         let render = rendered(&options(root, text("a brief"), spaced.join("plan.md")));
-        let whole = resolved(&spaced).join("plan.md").display().to_string();
+        let whole = shown(&resolved(&spaced).join("plan.md"));
         let expected = format!("out: {whole} does not exist; its directory does");
         assert!(expected.contains("with space"), "{expected}");
         assert!(render.lines().any(|line| line == expected), "{render}");
@@ -629,5 +638,64 @@ mod tests {
         let render = rendered(&options(root, text("a brief"), PathBuf::from("plan.md")));
         let expected = out_line(&resolved(root).join("plan.md"));
         assert!(render.lines().any(|line| line == expected), "{render}");
+    }
+
+    #[test]
+    fn relative_brief_config_and_pools_names_are_taken_from_the_working_directory() {
+        let tree = scratch("prepare-relative-inputs");
+        let root = tree.path();
+        let here = std::env::current_dir().expect("the test process has a working directory");
+        assert_ne!(resolved(&here), resolved(root));
+        usual(root);
+        let brief = "a brief named relative to the working directory";
+        write_file(&root.join("brief.md"), brief.as_bytes());
+        let out = beside_the_executable(root, OsStr::new(".md"));
+        let size = crate::planner::request::prompt(brief).len();
+        let bytes = brief.len();
+        let expected = [
+            "planner: would ask codex gpt-6.2-astra at max effort, pool work".to_owned(),
+            format!("prompt: {size} bytes (brief {bytes} bytes)"),
+            out_line(&out),
+            "limit: 2 calls and one 30-minute budget for the probe and both calls".to_owned(),
+            "dry run: nothing was asked, written or spent".to_owned(),
+        ];
+        let given = PlanOptions {
+            brief: BriefSource::File(PathBuf::from("brief.md")),
+            out,
+            config: Some(PathBuf::from("repo.toml")),
+            cwd: root.to_path_buf(),
+            pools: Some(PathBuf::from("pools.toml")),
+        };
+        assert_eq!(closing(&rendered(&given)), expected);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_out_name_with_an_invalid_byte_prints_apart_from_one_with_the_replacement_character() {
+        use std::os::unix::ffi::OsStrExt;
+        let tree = scratch("prepare-two-names");
+        let root = tree.path();
+        usual(root);
+        let byte = beside_the_executable(root, OsStr::from_bytes(b"-\xff.md"));
+        let character = beside_the_executable(root, OsStr::new("-\u{FFFD}.md"));
+        let mut told = Vec::new();
+        for (out, mark) in [(byte, "-<0xFF>.md"), (character, "-\u{FFFD}.md")] {
+            let path = shown(&out);
+            assert!(path.ends_with(mark), "{path}");
+            let looked = std::fs::symlink_metadata(&out);
+            assert!(looked.is_err(), "{path} is taken");
+            let expected = match absent(&out, looked) {
+                Ok(()) => out_line(&out),
+                Err(error) => format!("{error}"),
+            };
+            assert!(expected.contains(&format!("{path} ")), "{expected}");
+            let said = match prepare(&options(root, text("a brief"), out)) {
+                Ok(prepared) => prepared.render_dry_run(),
+                Err(error) => format!("{error}"),
+            };
+            assert!(said.lines().any(|line| line == expected), "{said}");
+            told.push(expected);
+        }
+        assert_ne!(told.first(), told.last());
     }
 }
