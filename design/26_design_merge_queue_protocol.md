@@ -634,6 +634,9 @@ command-internal prefix), or that carries recovery-proven evidence for a hook.
 A removal that releases no objects records `Removed` with no residue rows, and resume adopts
 the completed removal.
 
+A read-only site's after phase records `NoEffectPerformed` with no residue rows, and resume
+repeats the observation.
+
 **The bijection check** (`check_bijection`) takes an inventory, a hook harness, the entries as a
 bare slice, and a host, and returns every way the following fails; an empty answer is the claim
 holding **over that inventory and that host** and nothing wider. For every claimed site in the
