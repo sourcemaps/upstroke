@@ -5,7 +5,7 @@ disposition: deferred
 category: compatibility
 pr: 40
 reviewed_sha:
-location: src/lib.rs
+location: src/agent/adapter.rs:114
 provenance: undetermined
 first_bad:
 guard: project owner, carried by G2 W4

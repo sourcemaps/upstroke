@@ -71,3 +71,5 @@ and `upstroke-ci` is red. The picker answers `guest` on any API error it sees, s
 failure, or a read that stalls to its 5-minute timeout (fix-check review of #375 at `873ff8c7`,
 finding 4), reds a run that way -- red, never a false green. Whether this row closes, or carries
 that dependency forward, is the owner's call; #375 records it here and deletes nothing.
+
+**2026-11-20 follow-up.** Commit `b45c49972` retired the guest and its picker. Pull requests, merge-queue entries and master pushes now use the same hosted Windows test job. [PR #511](https://github.com/sourcemaps/upstroke/pull/511) closes `PR299-HOSTED-QUEUE-DOES-NOT-PROVE-GUEST-BEHAVIOUR` on that change.
