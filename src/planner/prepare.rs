@@ -98,13 +98,18 @@ pub fn prepare(options: &PlanOptions) -> Result<Prepared, UpstrokeError> {
     let out = out_target(&options.out, &options.cwd)?;
     let brief = match &options.brief {
         BriefSource::Text(text) => read_brief(text.as_bytes())?,
-        BriefSource::File(path) => read_brief(std::fs::File::open(path).map_err(unread)?)?,
+        BriefSource::File(path) => {
+            let file = std::fs::File::open(options.cwd.join(path)).map_err(unread)?;
+            read_brief(file)?
+        }
     };
     let mut warnings = Vec::new();
+    let config = options.config.as_ref().map(|path| options.cwd.join(path));
+    let pools = options.pools.as_ref().map(|path| options.cwd.join(path));
     let cfg = crate::config::load(
-        options.config.as_deref(),
+        config.as_deref(),
         &options.cwd,
-        options.pools.as_deref(),
+        pools.as_deref(),
         &mut warnings,
     )
     .map_err(unloaded)?;
@@ -216,7 +221,14 @@ fn is_upstroke(part: &OsStr) -> bool {
 }
 
 fn shown(path: &Path) -> String {
-    crate::planner::visible(&path.display().to_string())
+    let mut text = String::new();
+    for chunk in path.as_os_str().as_encoded_bytes().utf8_chunks() {
+        text.push_str(&visible(chunk.valid()));
+        for byte in chunk.invalid() {
+            text.push_str(&format!("<0x{byte:02X}>"));
+        }
+    }
+    text
 }
 
 fn refused(said: &str) -> UpstrokeError {

@@ -594,7 +594,12 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 cwd,
                 pools: None,
             })?;
-            print!("{}", prepared.render_dry_run());
+            use std::io::Write as _;
+            let mut stdout = std::io::stdout();
+            stdout
+                .write_all(prepared.render_dry_run().as_bytes())
+                .context("printing the plan report")?;
+            stdout.flush().context("printing the plan report")?;
             Ok(ExitCode::SUCCESS)
         }
     }
