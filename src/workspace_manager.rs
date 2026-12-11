@@ -1089,10 +1089,7 @@ impl From<Refusal> for UpstrokeError {
 // R18: the repository key and the execution root
 // ---------------------------------------------------------------------------
 
-/// The domain-separation prefix of `repo_key` v1.
-///
-/// `decisions.workspace_candidates.execution_root`: "repo_key v1 =
-/// hex16(sha256('upstroke-repo-key-v1' NUL canonical common git dir bytes))".
+/// The domain-separation prefix of `repo_key` v1 (`DESIGN.md` §15).
 const REPO_KEY_V1_DOMAIN: &[u8] = b"upstroke-repo-key-v1";
 
 /// How many hex characters `hex16` keeps.
@@ -1105,7 +1102,7 @@ const REPO_KEY_V1_DOMAIN: &[u8] = b"upstroke-repo-key-v1";
 /// count it produces.
 const REPO_KEY_HEX_CHARS: usize = 16;
 
-/// `hex16(sha256(...))` of `decisions.workspace_candidates.execution_root`.
+/// The v1 key for the canonical common Git directory (`DESIGN.md` §15).
 #[must_use]
 pub fn repo_key_v1(canonical_common_git_dir: &Path) -> String {
     let mut hasher = Sha256::new();
@@ -4440,6 +4437,7 @@ impl WorkspaceManager {
     /// # Errors
     ///
     /// A slot refusal, [`Refusal::AddWithoutIntent`], the containment refusals,
+    /// [`UpstrokeError::Io`] for intent metadata errors other than `NotFound`,
     /// a Git error for a destination that could not be made or was not an empty
     /// directory, or [`UpstrokeError::RegistryRefused`].
     pub fn add_worktree(

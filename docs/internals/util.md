@@ -15,7 +15,7 @@ run-artifact writes, and event timestamps.
 Last `max` bytes of trimmed text, cut on a char boundary, with an ellipsis
 marker when truncated.
 
-## `let start = (start..trimmed.len())`
+## `pub fn tail(text: &str, max: usize) -> String` › `let start = (start..trimmed.len())`
 
 No boundary in range (possible only for a tiny `max` landing inside the
 final multibyte char) means the whole tail is unusable — keep nothing.
@@ -70,7 +70,7 @@ Resolve a bare program name against PATH. Empty PATH segments are skipped:
 they mean "current directory" to some shells, and resolving a program
 against the repo under automation would execute repo-controlled code.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]`
+## `pub enum DurableStep {`
 
 One durability primitive, as a funnel actually performed it.
 
@@ -90,31 +90,31 @@ The rename is in the ledger beside the two syncs because the claims are
 **fsync the directory**" — and an ordering is not expressible over a trace
 that holds only one of the three things being ordered.
 
-## `Wrote,`
+## `pub enum DurableStep` › `Wrote,`
 
 A `write_all` of `len` bytes was performed.
 
-## `Flushed,`
+## `pub enum DurableStep` › `Flushed,`
 
 A `flush` was performed.
 
-## `SyncedData,`
+## `pub enum DurableStep` › `SyncedData,`
 
 A `sync_data` was performed — the append's own durability barrier, as
 distinct from [`Self::SyncedFile`]'s `sync_all`.
 
-## `Truncated,`
+## `pub enum DurableStep` › `Truncated,`
 
 A file was truncated to `len` bytes.
 
-## `Staged,`
+## `pub enum DurableStep` › `Staged,`
 
 A staged file was created, empty, at the mode it will carry its bytes at
 (`rundir::stage_json`; PR10's round 5). No barrier: the entry exists so a
 test can read the record's `mode` from before the first byte rather than
 from the source order of a create and a `chmod`.
 
-## `DirectoryCreated,`
+## `pub enum DurableStep` › `DirectoryCreated,`
 
 A directory was created, exclusively, for a staged file to be written in
 (`rundir::begin_report_staging`; PR10's round 10): the report's staging
@@ -126,7 +126,7 @@ immediately before it — so a creation ahead of its record shows on the
 record as `present: false` (the recipe `staging-created-before-its-record`).
 No barrier.
 
-## `GroupGiven,`
+## `pub enum DurableStep` › `GroupGiven,`
 
 A staged file was given the group of the file it replaces
 (`rundir::give_group`; PR10's rounds 8 and 9): one entry per `fchown`,
@@ -141,22 +141,22 @@ the first is in `mode`, a widening between them is in `mode_after` (round
 `chmod` inserted after that record and before the syscall showed in
 neither; the round-9 fix-check lens, P1). No barrier.
 
-## `SyncedFile,`
+## `pub enum DurableStep` › `SyncedFile,`
 
 A staged file's own bytes were made durable (`fsync` / `FlushFileBuffers`).
 
-## `Renamed,`
+## `pub enum DurableStep` › `Renamed,`
 
 A staged file was renamed onto its published name.
 
-## `SyncedDirectory,`
+## `pub enum DurableStep` › `SyncedDirectory,`
 
 A directory entry was made durable. Unix only: `sync_dir` is a
 documented no-op on Windows, so a Windows trace has the file syncs and
 the renames and no directory syncs, and a reader of the evidence can
 see which platform produced it.
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub struct DurableRecord {`
 
 One entry in a [`DurabilityLedger`].
 
@@ -166,15 +166,15 @@ makes about an entered append (`invariants[1]`), and a ledger that recorded
 only successes could not distinguish one attempt from a retry that failed
 twice.
 
-## `pub step: DurableStep,`
+## `pub struct DurableRecord` › `pub step: DurableStep,`
 
 What was done.
 
-## `pub path: PathBuf,`
+## `pub struct DurableRecord` › `pub path: PathBuf,`
 
 What it was done to.
 
-## `pub len: u64,`
+## `pub struct DurableRecord` › `pub len: u64,`
 
 How much of it. For a sync or a truncation this is the **filesystem's
 own answer** rather than a number the funnel carried along — a ledger
@@ -184,7 +184,7 @@ number of bytes handed to `write_all`, which is the quantity the claim
 "one `write_all` containing both the JSON and its LF commit marker" is
 about. Zero when the path has no length to report.
 
-## `pub mode: Option<u32>,`
+## `pub struct DurableRecord` › `pub mode: Option<u32>,`
 
 The permission bits (`st_mode & 0o7777`) the path had when the entry was
 taken, read from the filesystem by `record` itself — or, for an entry taken
@@ -196,7 +196,7 @@ were written was readable at the umask's mode in between, and every
 observation taken after the publication read the mode as preserved (the
 round-5 regression lens, P2).
 
-## `pub mode_after: Option<u32>,`
+## `pub struct DurableRecord` › `pub mode_after: Option<u32>,`
 
 For an entry taken by `record_transition` — [`DurableStep::GroupGiven`]
 today — the mode the funnel read off the descriptor in the statement
@@ -205,7 +205,7 @@ it brackets the syscall, so a test of the ledger can hold the transition
 to what it saw on both sides rather than to the source order of a record
 and a call (PR10's round 9).
 
-## `pub entry: Option<EntryObserved>,`
+## `pub struct DurableRecord` › `pub entry: Option<EntryObserved>,`
 
 For a directory barrier taken by `record_entry`, the entry the barrier was
 taken for and whether it was present, read by `symlink_metadata` in the
@@ -233,7 +233,7 @@ creation saw of the record that names it: the entry's path, as the funnel
 bound it, and whether it was present at the instant before the barrier or
 the creation.
 
-## `#[derive(Debug, Clone, Default)]`
+## `pub struct DurabilityLedger(Option<std::sync::Arc<std::sync::Mutex<Vec<DurableRecord>>>>);`
 
 An ordered record of the durability primitives a funnel performed.
 
@@ -246,48 +246,48 @@ record first, with a `metadata` of the path on Unix, so every schema-3
 append through the off ledger did a pathname lookup; the round-10
 regression lens, P3, restored the order).
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn off() -> Self {`
 
 A ledger that records nothing. What production passes.
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn recording() -> Self {`
 
 A ledger that records. What a test passes.
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn is_recording(&self) -> bool {`
 
 Whether this ledger records at all.
 
-## `pub fn record(&self, step: DurableStep, path: &Path, len: u64) {`
+## `impl DurabilityLedger` › `pub fn record(&self, step: DurableStep, path: &Path, len: u64) {`
 
 Append one entry, with the mode the path has at that moment.
 
-## `pub fn record_transition(`
+## `impl DurabilityLedger` › `pub fn record_transition(`
 
 Append one entry for a transition the funnel bracketed with two reads of
 its own: the mode before and the mode after, as the funnel read them off
 the descriptor (`rundir::give_group`); the length is not the transition's
 to report.
 
-## `pub fn record_entry(&self, step: DurableStep, path: &Path, entry: EntryObserved) {`
+## `impl DurabilityLedger` › `pub fn record_entry(&self, step: DurableStep, path: &Path, entry: EntryObserved) {`
 
 Append one entry for a directory barrier, with the mode the directory has
 at that moment and the [`EntryObserved`] the funnel read in the statement
 before the barrier (`workspace_manager::sync_checkout_removed`).
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn records(&self) -> Vec<DurableRecord> {`
 
 Everything recorded so far, in order.
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn records_for(&self, path: &Path) -> Vec<DurableRecord> {`
 
 Everything recorded so far about `path`, in order.
 
-## `#[must_use]`
+## `impl DurabilityLedger` › `pub fn steps(&self) -> Vec<DurableStep> {`
 
 The steps recorded so far, in order, with their paths discarded.
 
-## `pub fn clear(&self) {`
+## `impl DurabilityLedger` › `pub fn clear(&self) {`
 
 Forget everything recorded so far, so a later sequence can be read on
 its own rather than as a suffix of a cumulative log.
@@ -350,7 +350,7 @@ file would truncate the **production region** every source census in
 is a census reading half a module and reporting clean, which is the exact
 failure this project has a reconciliation table for.
 
-## `#[cfg_attr(not(test), allow(dead_code))]`
+## `pub(crate) fn barriers_performed() -> u64 {`
 
 How many times [`fsync_file`] or [`fsync_dir`] has been entered.
 
@@ -368,7 +368,7 @@ The *counter* stays unconditional; see [`BARRIERS`] for why a
 `#[cfg(test)]` item here would truncate every source census's production
 region.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]`
+## `pub struct BarrierCounts {`
 
 The same two counts, **per thread and per half**.
 
@@ -393,15 +393,15 @@ are two independently droppable predicates — "write `<name>.tmp`, fsync,
 rename, **fsync the directory**" — and one counter cannot tell which of them
 went away.
 
-## `pub file: u64,`
+## `pub struct BarrierCounts` › `pub file: u64,`
 
 Entries into [`fsync_file`].
 
-## `pub directory: u64,`
+## `pub struct BarrierCounts` › `pub directory: u64,`
 
 Entries into [`fsync_dir`].
 
-## `#[cfg_attr(not(test), allow(dead_code))]`
+## `pub(crate) fn barriers_on_this_thread() -> BarrierCounts {`
 
 What this **thread** has entered so far, file half and directory half.
 
@@ -410,7 +410,7 @@ counters themselves are unconditional; see [`BARRIERS`] for why a
 `#[cfg(test)]` item in this file would truncate every source census's
 production region.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq)]`
+## `enum BarrierHalf {`
 
 Which half of the barrier was entered.
 
@@ -437,7 +437,7 @@ the file half either way.
 
 The injected fault, or [`fsync_file`]'s.
 
-## `static ARMED_BARRIER_FAULTS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());`
+## `static ARMED_BARRIER_FAULTS: std::sync::Mutex<Vec<(PathBuf, FaultScope)>> =`
 
 The paths whose barrier a test has made fail (`PR10`'s round 4, the crash
 and fix-check lenses: `let _ = stage_json(...)` and a fresh-report branch
@@ -458,14 +458,14 @@ production region stops at.
 How many faults are armed; zero is the production reading and the only
 one a barrier consults before returning to its syscall.
 
-## `#[cfg_attr(not(test), allow(dead_code))]`
+## `pub(crate) struct BarrierFault {`
 
 The guard [`fail_barriers_at`] and [`fail_file_barriers_within`] hand back:
 the fault is armed while it is held and disarmed by its `drop`, so a test
 that panics disarms it too. It remembers its scope beside its path, so a
 guard for a directory's file barriers disarms only that.
 
-## `#[cfg_attr(not(test), allow(dead_code))]`
+## `pub(crate) fn fail_barriers_at(path: &Path) -> BarrierFault {`
 
 Arm a barrier fault at `path`: every [`fsync_dir`] of that directory and
 every [`fsync_file_at`] of that file returns an `io::Error` naming the path
@@ -490,7 +490,7 @@ staged file's sync.
 
 Disarms the one entry this guard armed.
 
-## `fn injected_barrier_fault(path: &Path) -> Option<std::io::Error> {`
+## `fn injected_barrier_fault(path: &Path, half: BarrierHalf) -> Option<std::io::Error> {`
 
 The fault for `path`, if one is armed; `None` at the cost of one relaxed
 load when none is.
@@ -523,7 +523,7 @@ way through it is the Win32 call std does not expose.
 [`std::io::Error`] from the open or from the flush, verbatim, so a caller can
 still tell a missing directory from a refused barrier.
 
-## `#[cfg(windows)]`
+## `const WINDOWS_DIRECTORY_ACCESS: u32 =`
 
 The access mask [`fsync_dir`] opens a directory with on Windows.
 
@@ -534,11 +534,11 @@ Named rather than inlined so that
 [`the_directory_barrier_needs_exactly_the_access_it_asks_for`] can drive the
 same code path with a mask that is *not* enough and show which half refuses.
 
-## `#[cfg(windows)]`
+## `fn windows_fsync_dir(dir: &Path, access: u32) -> std::io::Result<()> {`
 
 [`fsync_dir`]'s Windows body, over any access mask.
 
-## `let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();`
+## `fn windows_fsync_dir(dir: &Path, access: u32) -> std::io::Result<()>` › `let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();`
 
 `CreateFileW` takes a NUL-terminated UTF-16 string, and an interior NUL
 would silently truncate the path — so it is refused rather than trimmed.
@@ -593,7 +593,7 @@ Crate-visible for the reset parser in `agent::adapter`, which needs the year
 of "now" and checks that a date it was given exists (see
 [`days_from_civil`]).
 
-## `let month = if shifted_month < 10 {`
+## `pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64)` › `let month = if shifted_month < 10 {`
 
 March is month 0 in the shifted era; roll January and February into the
 following calendar year.
@@ -612,7 +612,7 @@ exactly that. The arithmetic is plain `i64`, exact for any year whose day
 count fits with room to spare: a year derived from a clock in seconds that
 fits in a `u64` is below 6 × 10¹¹, far inside it.
 
-## `#[cfg(test)]`
+## `pub(crate) fn same_path(left: &Path, right: &Path) -> bool {`
 
 Whether `left` and `right` name the same directory or file on disk.
 
@@ -648,25 +648,25 @@ When *neither* side resolves. Nothing can be concluded from comparing two
 absent paths, and answering `false` there would be the same silent pass
 this helper exists to remove.
 
-## `assert_eq!(tail("é", 1), "…");`
+## `fn tail_never_slices_mid_char_for_tiny_limits()` › `assert_eq!(tail("é", 1), "…");`
 
 Cut lands inside the trailing multibyte char: keep nothing rather
 than panic on a non-boundary index.
 
-## `assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");`
+## `fn timestamps_are_rfc3339_utc()` › `assert_eq!(rfc3339_utc(1_709_164_800), "2024-02-29T00:00:00Z");`
 
 Both leap rules: 2024 by the /4 rule, 2000 by the /400 exception.
 
-## `assert_eq!(rfc3339_utc(86_399), "1970-01-01T23:59:59Z");`
+## `fn timestamps_are_rfc3339_utc()` › `assert_eq!(rfc3339_utc(86_399), "1970-01-01T23:59:59Z");`
 
 A day boundary and the last second before one.
 
-## `let mut stamps = [`
+## `fn timestamps_sort_chronologically_as_strings()` › `let mut stamps = [`
 
 The log is read back with a plain string compare in places; the
 zero-padded fixed-width form is what makes that legitimate.
 
-## `fn days_from_civil_gives_known_day_counts() {`
+## `mod tests` › `fn days_from_civil_gives_known_day_counts() {`
 
 Day counts written here, not derived: the epoch and the day either side of
 it, 2000-01-01 (`946_684_800 / 86_400`), both leap rules on 2000-02-29 and
@@ -675,7 +675,7 @@ of 2026 and the day the five-hour message was seen, and both century years
 that are not leap years, 1900 and 2100, on either side of where their
 29 February would be.
 
-## `fn days_from_civil_inverts_civil_from_days_across_leap_years_and_centuries() {`
+## `mod tests` › `fn days_from_civil_inverts_civil_from_days_across_leap_years_and_centuries() {`
 
 Every day count from -100 000 to 100 000, roughly 1696 to 2243, survives
 `civil_from_days` then `days_from_civil`. That range holds 1700, 1800, 1900,
@@ -683,7 +683,7 @@ Every day count from -100 000 to 100 000, roughly 1696 to 2243, survives
 go the other way, a date to a count and back, on the leap days and century
 boundaries from 1600 to 2400.
 
-## `fn a_day_the_month_does_not_have_fails_the_round_trip() {`
+## `mod tests` › `fn a_day_the_month_does_not_have_fails_the_round_trip() {`
 
 What the round trip is for. A day the month does not have (29 February
 outside a leap year, 31 November, 31 April, day 0) comes back as a different
@@ -691,17 +691,17 @@ date, so comparing the round trip with the input refuses it. This is the
 check the reset parser relies on, and it is why `days_from_civil` itself can
 stay a plain formula.
 
-## `let tree = scratch("util-path");`
+## `fn probe_extensions_never_resolves_a_bare_relative_name()` › `let tree = scratch("util-path");`
 
 The empty-PATH-segment guard in find_program rests on this: a bare
 name must not resolve against the process CWD. Verified by probing
 a file that exists in a scratch dir under its bare name.
 
-## `assert!(find_program("bait.txt").is_none());`
+## `fn probe_extensions_never_resolves_a_bare_relative_name()` › `assert!(find_program("bait.txt").is_none());`
 
 find_program must not consult any directory-less candidate.
 
-## `#[test]`
+## `mod tests` › `fn same_path_compares_directories_rather_than_spellings() {`
 
 Two spellings of one directory are one directory, and two directories
 are not.
@@ -714,7 +714,7 @@ this helper exists for cannot be built on demand anywhere else. It is
 the same mechanism either way: `canonicalize` resolves the path to the
 object, and the object is what the assertion means.
 
-## `#[test]`
+## `mod tests` › `fn the_directory_barrier_runs_on_this_platform() {`
 
 The directory barrier runs, and runs on **this** platform
 (`PR5-CONF-013`).
@@ -732,18 +732,18 @@ call — so this drives the primitive directly, and drives it against a
 directory that has just changed, which is the only state the barrier is
 ever asked about.
 
-## `let staged = root.join("record.tmp");`
+## `fn the_directory_barrier_runs_on_this_platform()` › `let staged = root.join("record.tmp");`
 
 A directory entry that was just created, then just renamed: the two
 changes `run_creation` asks to be made durable.
 
-## `let absent = fsync_dir(&root.join("absent"));`
+## `fn the_directory_barrier_runs_on_this_platform()` › `let absent = fsync_dir(&root.join("absent"));`
 
 A directory that is not there is an error rather than a silent
 success, so a caller cannot be told a name is durable when nothing
 was opened at all — which is exactly what the non-unix arm used to do.
 
-## `#[cfg(windows)]`
+## `mod tests` › `fn the_directory_barrier_needs_exactly_the_access_it_asks_for() {`
 
 The Windows access mask is the one the barrier actually needs, and a
 weaker one is refused (`PR5-CONF-013`).

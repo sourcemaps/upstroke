@@ -53,13 +53,11 @@ Fresh runs therefore say `3` in `run_started`; when this binary resumes an
 older run it appends `run_schema_upgraded` before another attempt, so older
 binaries refuse the changed verification standard rather than misread it.
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
-
 ---------------------------------------------------------------------------
 Envelope
 ---------------------------------------------------------------------------
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
+## `pub struct Event {`
 
 One line of `events.jsonl`, in §15's shape:
 `{ts, event, task?, attempt?, rung?, profile?, data}`.
@@ -68,15 +66,15 @@ One line of `events.jsonl`, in §15's shape:
 raw file greppable — `rung` and `profile` in particular answer "what ran
 where" without a JSON parser.
 
-## `pub fn now(body: EventBody) -> Self {`
+## `impl Event` › `pub fn now(body: EventBody) -> Self {`
 
 Stamp a body with the current time.
 
-## `pub fn task(&self) -> Option<&str> {`
+## `impl Event` › `pub fn task(&self) -> Option<&str> {`
 
 The task this event concerns, if any.
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
+## `pub enum EventBody {`
 
 Every transition the engine records.
 
@@ -92,34 +90,34 @@ fight. And **an unreachable answer channel** is process-local — a question
 nobody could answer at 2am is exactly the one the operator answers when they
 come back, so `resume` must be free to ask again.
 
-## `RunSchemaUpgraded {`
+## `pub enum EventBody` › `RunSchemaUpgraded {`
 
 Append-only downgrade barrier for a run whose `run_started` cannot be
 rewritten from an older schema. Schema-1 binaries fail on the unknown
 event tag; schema-2 binaries understand the tag but reject a transition
 to schema 3 before they can apply the old partial-review contract.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub enum EventBody` › `AttemptFinished` › `parking: Option<Box<AttemptParking>>,`
 
 A policy refusal that must finish the paid attempt and park the
 task atomically. Without this, a crash between `attempt_finished`
 and the separate question/parking events can replay the task as
 pending and pay for the same known-unreviewable attempt again.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub enum EventBody` › `AttemptFinished` › `transition: Option<Box<AttemptTransition>>,`
 
 The ladder decision caused by this failed attempt. It is part of
 the same durable append as the attempt record: a crash must not
 replay a known failure as pending work on its old rung.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub enum EventBody` › `AttemptFinished` › `prepared_commit: Option<Box<PreparedCommit>>,`
 
 The exact commit object prepared from the reviewed index for a
 successful attempt. Creating the object does not move a ref; the
 event is therefore durable before the branch advances, and resume
 can finish either side of that CAS without re-running paid work.
 
-## `AttemptInterrupted {`
+## `pub enum EventBody` › `AttemptInterrupted {`
 
 The `attempt_finished` a dead process never got to write.
 
@@ -128,23 +126,23 @@ merely derived in memory: a settlement that lives only in a reader's
 head is lost the moment the log is replayed by someone else, taking the
 ledger line *and* the rung's refunded allowance with it.
 
-## `LadderRetry {`
+## `pub enum EventBody` › `LadderRetry {`
 
 §11.4: feed the failure back and try the same rung again.
 
-## `LadderEscalated {`
+## `pub enum EventBody` › `LadderEscalated {`
 
 §11.4: next rung, fresh session, accumulated feedback.
 
-## `TaskDeferred {`
+## `pub enum EventBody` › `TaskDeferred {`
 
 §19: an outage, so the attempt is given back rather than spent.
 
-## `DeferWaitElapsed {`
+## `pub enum EventBody` › `DeferWaitElapsed {`
 
 The scheduler waited out a deferral and made that work runnable again.
 
-## `DesignDefect {`
+## `pub enum EventBody` › `DesignDefect {`
 
 §5's attribution loop: every question that reaches a human at runtime is
 logged, with the question, the answer and an attribution — `discovered_hole`
@@ -152,7 +150,7 @@ by default, `design_defect` only by citation — so the designer prompt learns
 from honestly labelled data. The tag is a historical name; the record carries
 the judgment (`48f2af7a:reviews/2026-09-14-o3-attribution-record.md`).
 
-## `CapacitySnapshot {`
+## `pub enum EventBody` › `CapacitySnapshot {`
 
 §14's pre-flight capacity snapshot, taken again after every `run_resumed`
 because a resume re-establishes everything a fresh run does (§15).
@@ -162,7 +160,7 @@ read-only (§13), so nothing routes on it and recording it as state would
 imply otherwise. It is in the log because "what did the pools look like
 when this run made its choices" is unanswerable afterwards.
 
-## `PoolExhausted {`
+## `pub enum EventBody` › `PoolExhausted {`
 
 §15: a rate-limit signal attributed to a pool — §13's source 1, and the
 only thing in v0.1 that can say a pool is empty rather than unmeasured.
@@ -172,7 +170,7 @@ different facts with different lifetimes: the deferral is about one
 task's next move, while this is about a subscription, and a later fold
 reads it back as ground truth for every pool estimate ([`crate::capacity::observe`]).
 
-## `BudgetExceeded {`
+## `pub enum EventBody` › `BudgetExceeded {`
 
 §13's budget ceiling stopped the run before an attempt was spawned.
 
@@ -182,37 +180,35 @@ budget-stopped log fails on an unknown variant — a loud refusal naming
 the log, never a silent misread. That is the trade the version contract
 is written around.
 
-## `pub fn kind(&self) -> &'static str {`
+## `impl EventBody` › `pub fn kind(&self) -> &'static str {`
 
 The `event` tag as it appears in the log — for status rendering.
-
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
 
 ---------------------------------------------------------------------------
 Payloads
 ---------------------------------------------------------------------------
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
+## `pub struct RunStarted {`
 
 Everything `resume` needs to decide whether continuing is still safe, plus
 enough context that the log explains itself without the repo beside it.
 
-## `pub base_sha: String,`
+## `pub struct RunStarted` › `pub base_sha: String,`
 
 Full sha of the commit the run branched from — the expected HEAD until
 the first task commits.
 
-## `pub plan_path: String,`
+## `pub struct RunStarted` › `pub plan_path: String,`
 
 Plan path as given, relative to the repo root where possible so the
 record survives the repo moving.
 
-## `pub plan_hash: String,`
+## `pub struct RunStarted` › `pub plan_hash: String,`
 
 Content hash of the plan text (`ir::content_hash`). A run is bound to
 the plan it froze; a different hash means the task graph moved under it.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub struct RunStarted` › `pub normalized_plan_digest: Option<String>,`
 
 Digest of the exact bytes written to `plan.normalized.json`.
 
@@ -222,17 +218,17 @@ itself. Fresh schema-3 runs record this independent byte digest; legacy
 runs establish it on their first schema-3 resume after comparing the
 old snapshot with a canonical serialization of the validated source.
 
-## `pub private_dir: String,`
+## `pub struct RunStarted` › `pub private_dir: String,`
 
 Where the agent-authored half of this run lives (§15 split).
 
-## `pub chains: Vec<ChainSummary>,`
+## `pub struct RunStarted` › `pub chains: Vec<ChainSummary>,`
 
 The resolved chain per task, in plan order. Recorded so resume can tell
 that config moved: `Progress.rung` is an index into this chain, and
 re-resolving a different one would silently point it at another tier.
 
-## `#[serde(default)]`
+## `pub struct RunStarted` › `pub effort_policy: Option<ResolvedEffortPolicy>,`
 
 The concrete effort standard this run resolved at pre-flight.
 
@@ -242,7 +238,7 @@ of a resumed run think harder or less hard than the front half. `None`
 means a legacy log predating this record; its first resume re-derives,
 warns, and establishes the value in [`RunResumed::effort_policy`].
 
-## `#[serde(default)]`
+## `pub struct RunStarted` › `pub gate_cmds: Option<Vec<GateSummary>>,`
 
 The effective gates in full, as the run resolved them at pre-flight —
 **the gates a resume runs**, not merely a fingerprint it compares.
@@ -269,7 +265,7 @@ exactly as an absent `reviews` does. Pure addition otherwise:
 `#[serde(default)]` folds an old log to the state it always had, so
 `SCHEMA_VERSION` does not move.
 
-## `#[serde(default)]`
+## `pub struct RunStarted` › `pub reviews: Option<crate::review::ReviewPlan>,`
 
 Who judges this run's code (§11.2–§11.3), resolved at pre-flight.
 
@@ -286,23 +282,23 @@ default-constructed plan has no primary, and every reader treats that as
 finish the run with verification silently switched off. Absent means
 re-derive and say so.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct ChainSummary {`
 
 One task's resolved escalation chain, as it stood when the run started.
 
-## `#[serde(default)]`
+## `pub struct ChainSummary` › `pub bindings: Option<Vec<BindingSummary>>,`
 
 The exact binding each rung resolved to at pre-flight, aligned with
 `tiers`. `None` means a schema-1 log predating this snapshot; its first
 schema-2 resume re-derives once, warns, and records the result on
 [`RunResumed::chains`]. `Some([])` is a real empty chain list.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct BindingSummary {`
 
 One rung's execution identity. `pinned` remains explicit so the event log
 preserves why the binding was fixed as well as which adapter/model ran it.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct GateSummary {`
 
 One effective gate as it stood when the run started — everything needed to
 run it again, because a resume does exactly that.
@@ -318,22 +314,22 @@ The portability this costs is smaller than it looks. Resuming a run on a
 machine whose shell it never had is already impossible for an unrelated
 reason — `run_started.private_dir` records an absolute host path.
 
-## `pub head_sha: String,`
+## `pub struct RunResumed` › `pub head_sha: String,`
 
 HEAD at the moment the run was picked up — the sha the continued work
 builds on.
 
-## `pub interrupted_attempts: u32,`
+## `pub struct RunResumed` › `pub interrupted_attempts: u32,`
 
 Attempts that were in flight when the previous process died.
 
-## `#[serde(default)]`
+## `pub struct RunResumed` › `pub discarded: Vec<String>,`
 
 Uncommitted paths this resume threw away: a dead agent's half-written
 edits (§14). Recorded rather than only warned about, so someone reading
 the run tomorrow can still see that work was discarded and what it was.
 
-## `#[serde(default)]`
+## `pub struct RunResumed` › `pub gates: Option<Vec<GateSummary>>,`
 
 The gates this resume **established**, for a run whose log had none.
 
@@ -356,7 +352,7 @@ worth warning about rather than a silent new standard.
 Folds to no state, like `capacity_snapshot`: its reader is the *next*
 resume, which takes it from the log directly ([`recorded_gates`]).
 
-## `#[serde(default)]`
+## `pub struct RunResumed` › `pub effort_policy: Option<ResolvedEffortPolicy>,`
 
 The effort policy established by the first resume of a legacy log.
 
@@ -364,7 +360,7 @@ Current runs record this on `run_started`, so ordinary resumes leave it
 `None`. Once an old log establishes a value here, later resumes use the
 first recorded value and never re-derive it again.
 
-## `#[serde(default)]`
+## `pub struct RunResumed` › `pub reviews: Option<crate::review::ReviewPlan>,`
 
 The review plan established by the first current-binary resume of a
 legacy log.
@@ -375,68 +371,68 @@ every later resume silently adopt a different reviewer or timeout.
 The first resume therefore appends the plan it established; later
 resumes read the first recorded value and leave this `None`.
 
-## `#[serde(default)]`
+## `pub struct RunResumed` › `pub chains: Option<Vec<ChainSummary>>,`
 
 The resolved chain bindings established by the first schema-2 resume of
 a schema-1 log. Current runs carry them on `run_started`; later resumes
 use the first recorded snapshot and leave this `None`.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub struct RunResumed` › `pub normalized_plan_digest: Option<String>,`
 
 Exact normalized-plan byte digest established by the first schema-3
 resume of a legacy run. Current runs carry it in `run_started`, and
 subsequent resumes leave this absent so the first authority wins.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct RunSchemaUpgraded {`
 
 A schema transition appended to an old run without rewriting its beginning.
 
-## `#[serde(default)]`
+## `pub struct AttemptStarted` › `pub adapter: Option<String>,`
 
 Adapter id used for this attempt. `agent` remains for wire compatibility.
 
-## `#[serde(default)]`
+## `pub struct AttemptStarted` › `pub preflight_cli_version: Option<String>,`
 
 CLI version observed during pre-flight; this is not a per-attempt probe.
 
-## `#[serde(default)]`
+## `pub struct AttemptStarted` › `pub effort: Option<Effort>,`
 
 Resolved effort passed to the adapter.
 
-## `#[serde(default)]`
+## `pub struct AttemptStarted` › `pub selection_origin: Option<SelectionOrigin>,`
 
 Why this binding was selected. `None` means an old log did not record
 this fact; `unknown` deliberately is not a value writers can emit.
 
-## `#[serde(default)]`
+## `pub struct AttemptStarted` › `pub pool: Option<String>,`
 
 The capacity pool this attempt draws on (§13), recorded before the
 spawn so an attempt the engine died inside can still be attributed: it
 really ran and really drained a subscription, and the settlement record
 has no other way to know which.
 
-## `pub resume_session: Option<String>,`
+## `pub struct AttemptStarted` › `pub resume_session: Option<String>,`
 
 The session this attempt resumed, if any (§11.4).
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
+## `pub struct AttemptRecord {`
 
 One attempt's ledger line: which rung it ran on, what it cost, and what
 went wrong. Shared by the log and `report.json` so the ledger has exactly
 one shape.
 
-## `#[serde(default)]`
+## `pub struct AttemptRecord` › `pub pool: Option<String>,`
 
 Which capacity pool this attempt drained (§13), where the pools file
 names one for its agent. Pure addition: `#[serde(default)]` means a log
 written before step 10 folds to exactly the same state it always did,
 which is why `SCHEMA_VERSION` did not move for it.
 
-## `pub resumed: bool,`
+## `pub struct AttemptRecord` › `pub resumed: bool,`
 
 Whether this attempt resumed the previous one's session (§11.4).
 
-## `#[serde(default)]`
+## `pub struct AttemptRecord` › `pub reviews: Vec<ReviewRecord>,`
 
 The review passes that actually ran, in order (§11.3). Empty when the
 gates failed first and nothing was reviewed.
@@ -447,7 +443,7 @@ second-opinion verdict has to be attributable to the model that gave it.
 Logs written before step 9 read back with this empty — their review
 spend does not replay, which is the price of the shape being right.
 
-## `#[serde(default)]`
+## `pub struct AttemptRecord` › `pub usage: Option<crate::ir::Usage>,`
 
 Token accounting as the CLI reported it, where it reports any.
 
@@ -472,23 +468,23 @@ Pure addition, like `pool` above: `#[serde(default)]` means a log
 written before this folds to exactly the state it always did, so
 `SCHEMA_VERSION` does not move.
 
-## `pub failure: Option<FailureRecord>,`
+## `pub struct AttemptRecord` › `pub failure: Option<FailureRecord>,`
 
 `None` when the attempt passed.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct PreparedCommit {`
 
 A hook-free commit object prepared from the exact staged tree that gates
 and reviewers accepted. The event log records the owning full branch ref as
 well as every object identity because a subject, parent, and mutable HEAD do
 not distinguish an amended tree or the ref the run is authorized to move.
 
-## `pub pin_ref: String,`
+## `pub struct PreparedCommit` › `pub pin_ref: String,`
 
 Private ref that keeps the prepared object reachable until HEAD has
 advanced. Its target is CAS-created and CAS-deleted.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub enum AttemptTransition {`
 
 The non-parking state transition settled by one failed attempt.
 
@@ -497,7 +493,7 @@ both move to the next rung and ask for spend approval atomically. Legacy
 standalone ladder events remain readable, but new attempts record their
 decision with the attempt they settle.
 
-## `#[must_use]`
+## `impl AttemptRecord` › `pub fn is_successful(&self) -> bool {`
 
 Whether this record says the attempt **succeeded**.
 
@@ -512,8 +508,6 @@ about the code", which is not the same as approving it.
 predicate rather than each deciding for itself — the same "one derivation,
 not two" that the rung allowance needed.
 
-## `pub fn review_cost_usd(&self) -> Option<f64> {`
-
 **There is deliberately no `is_failed`.** Every reader of this question is
 asking whether a record *claims success* — the schema-3 boundary,
 `check_candidate_prepared`, and both arms of `check_attempt_finished` — and
@@ -521,13 +515,13 @@ each asks [`Self::is_successful`] directly, which is the question it is
 actually asking. A named complement would put the same predicate under
 two spellings, which is how two readers of one rule begin to disagree.
 
-## `pub fn review_cost_usd(&self) -> Option<f64> {`
+## `impl AttemptRecord` › `pub fn review_cost_usd(&self) -> Option<f64> {`
 
 Total review spend for this attempt, or `None` when nothing reported any
 — which is not the same as nothing costing anything (§13: the Copilot
 route reports no spend at all).
 
-## `pub fn review_cost_incomplete(&self) -> bool {`
+## `impl AttemptRecord` › `pub fn review_cost_incomplete(&self) -> bool {`
 
 Whether any pass that ran reported nothing, making the total above a
 floor rather than a figure.
@@ -538,52 +532,52 @@ paths §11.3 covers, and the Copilot route reports no spend at all — so
 as the whole. `render_ledger`'s own contract is that a ledger which
 cannot tell free from unreported is worse than no ledger.
 
-## `pub fn review_models(&self) -> Vec<String> {`
+## `impl AttemptRecord` › `pub fn review_models(&self) -> Vec<String> {`
 
 The models that judged this attempt, in pass order.
 
-## `#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]`
+## `pub struct ReviewRecord {`
 
 One review pass's ledger line (§11.2–§11.3).
 
-## `pub pass: String,`
+## `pub struct ReviewRecord` › `pub pass: String,`
 
 The lens that ran — `review` or `second-opinion`.
 
-## `#[serde(default)]`
+## `pub struct ReviewRecord` › `pub adapter: Option<String>,`
 
 Adapter id used for this pass. `agent` remains for wire compatibility.
 
-## `#[serde(default)]`
+## `pub struct ReviewRecord` › `pub preflight_cli_version: Option<String>,`
 
 CLI version observed during pre-flight; this is not a per-pass probe.
 
-## `#[serde(default)]`
+## `pub struct ReviewRecord` › `pub effort: Option<Effort>,`
 
 Resolved review effort passed to the adapter.
 
-## `#[serde(default)]`
+## `pub struct ReviewRecord` › `pub pool: Option<String>,`
 
 Which capacity pool this pass drained (§13). A cross-vendor second
 opinion draws on a *different* subscription than the implementer, so a
 per-pool ledger that read only the implementer's line would attribute
 the whole attempt to one pool that did not pay for all of it.
 
-## `pub cost_usd: Option<f64>,`
+## `pub struct ReviewRecord` › `pub cost_usd: Option<f64>,`
 
 `None` where the agent's route reports no spend.
 
-## `pub outcome: ReviewPassOutcome,`
+## `pub struct ReviewRecord` › `pub outcome: ReviewPassOutcome,`
 
 What this pass concluded. A later pass only exists because every earlier
 one approved, so at most the last entry is ever anything else.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub enum SelectionOrigin {`
 
 Where the worker binding came from. The latter two variants are reserved
 for future selectors and deliberately have no producer yet.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub enum ReviewPassOutcome {`
 
 How one review pass ended.
 
@@ -592,11 +586,11 @@ the code, and the ladder dispatches on that distinction. Recording it as a plain
 rejection in the ledger against a model that never read the diff — and the
 ledger is what a person reads when deciding whether to trust a run.
 
-## `Unavailable,`
+## `pub enum ReviewPassOutcome` › `Unavailable,`
 
 Rate-limited, timed out, or otherwise never reached a verdict.
 
-## `#[serde(default)]`
+## `pub struct FailureRecord` › `pub detail: Option<String>,`
 
 What the next attempt is told, verbatim — §11.4's feedback.
 
@@ -627,7 +621,7 @@ the legacy coordinator and the two engines answer differently.
 The retired record `decisions/2026-08-26-durable-retry-feedback.md` authorized this field;
 DESIGN.md's retired-records table places its substance in §15.
 
-## `#[must_use]`
+## `impl FailureRecord` › `pub const fn shape(&self) -> crate::ladder::FailureShape {`
 
 The two fields that decide what this failure cost.
 
@@ -635,48 +629,48 @@ The durable half of [`crate::ladder::FailureShape`]: a settlement holds
 a record rather than the live failure, and the allowance decision is
 the same decision either way.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct LadderRetry {`
 
 What the next attempt is told. Carried on the ladder events rather than on
 the attempt record because this is the full text — a gate log tail runs to
 kilobytes, and `report.json` should not grow one per attempt.
 
-## `pub resume: bool,`
+## `pub struct LadderRetry` › `pub resume: bool,`
 
 §14: a resumed retry keeps the working tree, so the *cumulative* diff
 is what gets re-gated.
 
-## `pub to_rung: u32,`
+## `pub struct LadderEscalated` › `pub to_rung: u32,`
 
 The rung index being moved to. Recorded rather than derived as "+1" so
 replay lands where the run actually went.
 
-## `pub defers: u32,`
+## `pub struct TaskDeferred` › `pub defers: u32,`
 
 Deferrals this task has taken, after this one.
 
-## `pub refund_attempt: bool,`
+## `pub struct TaskParked` › `pub refund_attempt: bool,`
 
 Whether the rung's allowance is given back. A worker or reviewer that
 stopped to ask never had its code judged (§12), so it costs nothing.
 
-## `pub sha: String,`
+## `pub struct TaskCommitted` › `pub sha: String,`
 
 Full sha. `resume` compares this against HEAD, and `--short` length
 varies with `core.abbrev`.
 
-## `pub halts_run: bool,`
+## `pub struct TaskFailed` › `pub halts_run: bool,`
 
 Whether this failure halts the run (`[engine] on_task_failure`).
 Recorded rather than re-derived so a config edit between a run and its
 resume cannot rewrite which task the report blames.
 
-## `#[serde(default, skip_serializing_if = "Option::is_none")]`
+## `pub struct QuestionAnswered` › `pub decline_halts_run: Option<bool>,`
 
 The halt policy frozen when a decline became durable. `None` is a
 legacy answer whose older writer did not record the policy.
 
-## `pub via: String,`
+## `pub struct QuestionAnswered` › `pub via: String,`
 
 Which channel produced it — a terminal, an out-of-band `upstroke answer`,
 or a resume picking up an answer written while the run was dead.
@@ -753,7 +747,7 @@ siblings, and the topology writer that is still to come. No
 `deny_unknown_fields`, so an older reader tolerates the two columns, and the
 schema-4 decoder reads them through its informational-tolerance path.
 
-## `pub context: String,`
+## `pub struct DesignDefect` › `pub context: String,`
 
 The decision execution had to stop for — review material for the
 designer prompt (§5).
@@ -785,17 +779,17 @@ A conviction, with the citation that convicts; a blank one is
 The reader method every projection uses (`status/render.rs` renders through
 it); see `EffectiveAttribution::derive`.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct CapacitySnapshot {`
 
 §14's pre-flight capacity snapshot: what every pool looked like at the
 moment the run made its choices.
 
-## `pub strategy: String,`
+## `pub struct CapacitySnapshot` › `pub strategy: String,`
 
 `[routing.strategy] mode`, echoed because what a snapshot *means*
 depends on which strategy was reading it.
 
-## `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub struct PoolSnapshot {`
 
 One pool's line in a snapshot, already rendered.
 
@@ -803,154 +797,152 @@ Strings rather than the [`crate::capacity`] enums: this is a record of what
 a past run believed, and pinning it to today's variants would make a future
 rename either break old logs or silently re-interpret them.
 
-## `pub reset_at: Option<String>,`
+## `pub struct PoolSnapshot` › `pub reset_at: Option<String>,`
 
 When the signal said the window reopens, where it said so at all.
 
-## `pub detail: String,`
+## `pub struct PoolExhausted` › `pub detail: String,`
 
 The CLI's own words, quoted — the evidence for calling the pool empty.
 
-## `#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]`
+## `pub enum BudgetKind {`
 
 Which ceiling stopped the run (§17 `[budgets]`).
 
-## `pub spent_usd: f64,`
+## `pub struct BudgetExceeded` › `pub spent_usd: f64,`
 
 Reported spend to date. A floor where any attempt's route reports no
 spend at all (§13) — which is why the ceiling is checked against
 *reported* dollars and the report says so.
 
-## `pub task: String,`
+## `pub struct BudgetExceeded` › `pub task: String,`
 
 The task whose next attempt was refused. Not a failed task: nothing
 judged it, and nothing was spent on it.
 
-## `BudgetExceeded,`
+## `pub enum RunOutcome` › `BudgetExceeded,`
 
 §13's ceiling stopped the run. Distinct from `Halted` because `resume`
 means something different afterwards — raise the ceiling and continue —
 and CI needs to tell "your budget stopped it" from "a task failed".
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
-
 ---------------------------------------------------------------------------
 Derived state
 ---------------------------------------------------------------------------
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub enum TaskState {`
 
 Scheduler state for one task. Readiness is derived (deps all `Done`), not
 stored, so it can never drift from the graph.
 
-## `Pending,`
+## `pub enum TaskState` › `Pending,`
 
 Runnable once its dependencies are done — the state a task returns to
 after an answer un-parks it.
 
-## `Deferred,`
+## `pub enum TaskState` › `Deferred,`
 
 A pool was busy. No attempt was spent; try again after a wait (§19).
 
-## `AwaitingInput(QuestionId),`
+## `pub enum TaskState` › `AwaitingInput(QuestionId),`
 
 Parked on a question (§12). Exactly this task, never its neighbours.
 
-## `Blocked(String),`
+## `pub enum TaskState` › `Blocked(String),`
 
 Settlement only: derived when a run ends, never applied from an event,
 because an answered question has to make these runnable again.
 
-## `Skipped,`
+## `pub enum TaskState` › `Skipped,`
 
 Settlement only: the run stopped before this task got its turn.
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub struct InFlight {`
 
 An attempt that started and never reported back — the shape a killed
 process leaves in the log.
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub struct InterruptedAttempt {`
 
 A dangling attempt, with the task it belongs to.
 
-## `pub fn event(&self) -> EventBody {`
+## `impl InterruptedAttempt` › `pub fn event(&self) -> EventBody {`
 
 The event that stands in for the `attempt_finished` never written.
 
-## `pool: self.flight.pool.clone(),`
+## `pub fn event(&self) -> EventBody` › `pool: self.flight.pool.clone(),`
 
 Its spend is unknown, but which subscription it drew on is
 not: the pool was recorded before the spawn precisely so this
 line does not have to shrug.
 
-## `reviews: Vec::new(),`
+## `pub fn event(&self) -> EventBody` › `reviews: Vec::new(),`
 
 Nothing judged the code, so nothing is attributed to a
 reviewer.
 
-## `usage: None,`
+## `pub fn event(&self) -> EventBody` › `usage: None,`
 
 Same reason as `cost_usd` above: the process died before the
 CLI reported anything, so the tokens it spent are as unknown
 as the dollars.
 
-## `detail: None,`
+## `pub fn event(&self) -> EventBody` › `detail: None,`
 
 Nothing produced feedback: the process died before any
 gate ran or any reviewer read the diff, which is the same
 reason `reviews` and `cost_usd` above are empty.
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub struct Feedback {`
 
 One thing the next attempt should know. `human` matters: an operator's
 answer is an instruction, while a gate log or a reviewer's demand is
 tool-authored text quoted back.
 
-## `#[derive(Debug, Clone, Default, PartialEq)]`
+## `pub struct Progress {`
 
 Everything one task accumulates across its attempts.
 
-## `pub rung: usize,`
+## `pub struct Progress` › `pub rung: usize,`
 
 Index into the resolved chain.
 
-## `pub attempts_on_rung: u32,`
+## `pub struct Progress` › `pub attempts_on_rung: u32,`
 
 Attempts spent on the current rung.
 
-## `pub attempts: u32,`
+## `pub struct Progress` › `pub attempts: u32,`
 
 Total attempts, which also numbers this task's run artifacts.
 
-## `pub session: Option<String>,`
+## `pub struct Progress` › `pub session: Option<String>,`
 
 Session id from the most recent attempt, for §11.4's resume.
 
-## `pub resume_next: bool,`
+## `pub struct Progress` › `pub resume_next: bool,`
 
 Whether the next attempt should resume `session`.
 
-## `pub in_flight: Option<InFlight>,`
+## `pub struct Progress` › `pub in_flight: Option<InFlight>,`
 
 Set while an attempt is running; a value that survives to the end of a
 replay is an attempt the engine died inside.
 
-## `#[derive(Debug, Clone, PartialEq)]`
+## `pub struct RunState {`
 
 The run state every reader derives and the engine mutates — the only thing
 [`apply`](https://github.com/sourcemaps/upstroke/blob/60973b48a2d69e261b73ee487ac1ba57201baba9/src/events/mod.rs#L752) touches.
 
-## `pub task_ids: Vec<String>,`
+## `pub struct RunState` › `pub task_ids: Vec<String>,`
 
 Task ids in plan order; every other vector here is aligned to it.
 
-## `pub order: Vec<usize>,`
+## `pub struct RunState` › `pub order: Vec<usize>,`
 
 Task indices in the order they first ran, so a report reads as the run
 happened.
 
-## `pub budget_stop: Option<BudgetExceeded>,`
+## `pub struct RunState` › `pub budget_stop: Option<BudgetExceeded>,`
 
 The ceiling that stopped the run (§13), if one did. Folded from the
 event rather than recomputed by each reader, so a `status` looking at a
@@ -960,11 +952,11 @@ the reader has no config and could not recompute it anyway.
 First stop wins, like `halted_at`: the scheduler stops scheduling once
 this is set, so a second one would describe a spawn that never happened.
 
-## `pub fn new(task_ids: Vec<String>) -> Self {`
+## `impl RunState` › `pub fn new(task_ids: Vec<String>) -> Self {`
 
 A fresh state for a plan's tasks, before any event.
 
-## `pub fn apply(&mut self, event: &Event) {`
+## `impl RunState` › `pub fn apply(&mut self, event: &Event) {`
 
 Fold one event in.
 
@@ -973,15 +965,11 @@ calls it for every event in the file. Unknown tasks are skipped rather
 than panicking: a log paired with a plan that no longer contains the
 task is a resume refusal, caught before this is ever reached.
 
-## `EventBody::RunStarted { .. }`
+## `pub fn apply(&mut self, event: &Event)` › `EventBody::RunStarted { .. }`
 
 Metadata for the reader; contributes no task state.
 
-## `EventBody::RunStarted { .. }`
-
-
-
-## `EventBody::RunStarted { .. }`
+## `pub fn apply(&mut self, event: &Event)` › `| EventBody::CapacitySnapshot { .. }`
 
 `capacity_snapshot` and `pool_exhausted` sit here for opposite
 reasons. The snapshot folds to nothing because nothing routes on
@@ -992,25 +980,25 @@ out of the log directly ([`crate::capacity::observe`]); the task
 consequence of the same rate limit rides on `task_deferred`,
 which is where the scheduler already looks.
 
-## `EventBody::BudgetExceeded { data } => {`
+## `pub fn apply(&mut self, event: &Event)` › `EventBody::BudgetExceeded { data } => {`
 
 §13: the run's ceiling refused the next attempt. It stops the
 drain but fails nothing — the task it names never ran, and the
 tasks behind it settle as skipped exactly as they do after a halt.
 
-## `EventBody::RunResumed { .. } => {`
+## `pub fn apply(&mut self, event: &Event)` › `EventBody::RunResumed { .. } => {`
 
 §14: a resumed run cannot trust a session that believed it left
 edits in a tree that has since been rolled back, and deferred
 work has by definition already waited.
 
-## `self.finished = None;`
+## `pub fn apply(&mut self, event: &Event)` › `self.finished = None;`
 
 `run_finished` describes the previous driver invocation, not
 an immutable terminal once a later resume is durable. Status,
 follow, and crash reporting must project the latest epoch.
 
-## `self.budget_stop = None;`
+## `pub fn apply(&mut self, event: &Event)` › `self.budget_stop = None;`
 
 A budget stop is cleared here for the same reason deferred
 work wakes: it describes a *ceiling a previous process was
@@ -1021,14 +1009,14 @@ nothing — the run would replay straight back into the stop it
 was resumed to get past. If the new ceiling is still too low,
 the very next `step_task` records a fresh stop and says so.
 
-## `progress.session = data.resume_session.clone();`
+## `pub fn apply(&mut self, event: &Event)` › `progress.session = data.resume_session.clone();`
 
 A fresh attempt has no conversation paired with its fresh
 tree. Replace, rather than preserve, the previous identity;
 otherwise a sessionless failure can resurrect a discarded
 session on the following retry.
 
-## `EventBody::AttemptInterrupted { task, data, .. } => {`
+## `pub fn apply(&mut self, event: &Event)` › `EventBody::AttemptInterrupted { task, data, .. } => {`
 
 The attempt nobody was alive to finish. Recorded — it really ran
 and really drained a pool, and a ledger that hides that is lying
@@ -1036,55 +1024,49 @@ and really drained a pool, and a ledger that hides that is lying
 judged the code. That is the rule §19 applies to an outage and
 `refund_attempt` applies to a worker that stopped to ask.
 
-## `EventBody::AttemptInterrupted { task, data, .. } => {`
-
-
-
-## `EventBody::AttemptInterrupted { task, data, .. } => {`
-
 `attempts` is deliberately not rolled back: it numbers this
 task's artifacts, and reusing the interrupted attempt's number
 would overwrite its transcript with the retry's.
 
-## `progress.session = None;`
+## `pub fn apply(&mut self, event: &Event)` › `EventBody::AttemptInterrupted { task, data, .. } => {` › `progress.session = None;`
 
 §14: whatever session that attempt held described a working
 tree that has since been rolled back.
 
-## `self.progress[index].session = None;`
+## `pub fn apply(&mut self, event: &Event)` › `if let Some(parking) = parking {` › `self.progress[index].session = None;`
 
 Parking discards the attempt's working tree. Its model
 session therefore describes edits that no longer exist
 and must not survive as a candidate for a later retry.
 
-## `progress.session = None;`
+## `fn apply_ladder_escalated(&mut self, task: &str, attempt: u32, data: &LadderEscalated)` › `progress.session = None;`
 
 §11.4: a different model cannot inherit another's conversation; the
 accumulated feedback carries the history.
 
-## `progress.attempts_on_rung = progress.attempts_on_rung.saturating_sub(1);`
+## `fn apply_task_deferred(&mut self, task: &str, data: &TaskDeferred)` › `progress.attempts_on_rung = progress.attempts_on_rung.saturating_sub(1);`
 
 No attempt was spent on the work itself (§19), and the discarded tree
 makes every session that described it invalid.
 
-## `self.halted_at.get_or_insert_with(|| task.to_owned());`
+## `fn apply_task_failed(&mut self, task: &str, data: &TaskFailed)` › `self.halted_at.get_or_insert_with(|| task.to_owned());`
 
 First failure wins: `halted_at` is what the report and CLI name
 as the cause.
 
-## `fn answer_question(&mut self, data: &QuestionAnswered) {`
+## `impl RunState` › `fn answer_question(&mut self, data: &QuestionAnswered) {`
 
 Record an answer and un-park what it releases.
 
 A decline changes no task state here — the caller emits `task_failed`
 for that, so the halt policy lives in exactly one place.
 
-## `if !self.questions[position].is_open() {`
+## `fn answer_question(&mut self, data: &QuestionAnswered)` › `if !self.questions[position].is_open() {`
 
 An answer that arrives twice — a late file alongside a terminal
 reply — must not push the operator's words into the prompt twice.
 
-## `let canned = self.questions[position]`
+## `fn answer_question(&mut self, data: &QuestionAnswered)` › `let canned = self.questions[position]`
 
 An `ApproveSpend` answer is a yes/no about money, and its whole
 meaning was consumed by the un-park above. Pushing it as feedback
@@ -1093,12 +1075,6 @@ prompt under `feedback_section`'s human framing — "an instruction
 from a person, and it takes precedence over your earlier
 assumptions" — handing a coding agent a billing decision as task
 guidance.
-
-## `let canned = self.questions[position]`
-
-
-
-## `let canned = self.questions[position]`
 
 The same objection applies to any canned option, whatever the
 kind: the options are the engine's instructions *to the operator*,
@@ -1111,16 +1087,10 @@ decision from a person… a change that departs from it is a defect
 however well argued". A judge grading a diff against meta-UI text
 can only reject it, every attempt, until the ladder runs out.
 
-## `let canned = self.questions[position]`
-
-
-
-## `let canned = self.questions[position]`
-
 An operator's own words are guidance. A label they picked off a
 list is the un-park, and nothing more.
 
-## `if kind == crate::ir::QuestionKind::Unblock {`
+## `fn answer_question(&mut self, data: &QuestionAnswered)` › `if kind == crate::ir::QuestionKind::Unblock {`
 
 An unblock answer buys a fresh allowance on the rung the task is
 standing on. It never moves the rung: if the chain exhausted, the
@@ -1128,18 +1098,18 @@ task is already at the top of it. The deferrals a pool outage
 racked up are cleared for every answer that un-parks a task, not
 only an unblock.
 
-## `progress.resume_next = false;`
+## `fn answer_question(&mut self, data: &QuestionAnswered)` › `progress.resume_next = false;`
 
 Never resume out of a park, however warm the session looks:
 parking always discards the working tree, so the session's
 account of what it wrote no longer matches the repository (§14).
 
-## `pub fn interrupted_attempts(&self) -> Vec<InterruptedAttempt> {`
+## `impl RunState` › `pub fn interrupted_attempts(&self) -> Vec<InterruptedAttempt> {`
 
 Attempts this log ends mid-flight — one per process that died inside
 an attempt without a resume having settled it since.
 
-## `pub fn settle_interrupted(&mut self) -> u32 {`
+## `impl RunState` › `pub fn settle_interrupted(&mut self) -> u32 {`
 
 Settle dangling attempts *in memory*, for readers.
 
@@ -1149,11 +1119,11 @@ events instead, so the settlement lands in the log where the next
 reader will find it. Both go through [`RunState::apply`], so what a
 reader sees and what a resume records cannot disagree.
 
-## `pub fn open_questions(&self) -> Vec<&QuestionRecord> {`
+## `impl RunState` › `pub fn open_questions(&self) -> Vec<&QuestionRecord> {`
 
 Open questions, oldest first.
 
-## `#[derive(Debug)]`
+## `pub struct Replay {`
 
 The result of folding a log: the state, plus the run metadata a reader
 needs but that is not task state.
@@ -1162,7 +1132,7 @@ The state is **not** settled — attempts left mid-flight are still marked as
 such. Settling is the caller's decision, because a reader does it in memory
 and a resume records it (see [`RunState::settle_interrupted`]).
 
-## `pub resumes: u32,`
+## `pub struct Replay` › `pub resumes: u32,`
 
 How many times this run has been picked up again.
 
@@ -1253,12 +1223,12 @@ Refuses unsupported schemas, incomplete verification identity, and
 inconsistent schema-3 settlements. A non-passing review must carry its
 failure record and decision; it cannot authorize a prepared commit.
 
-## `let mut pending_prepared: Option<(&str, &PreparedCommit)> = None;`
+## `pub(crate) fn ensure_supported_schema(` › `let mut pending_prepared: Option<(&str, &PreparedCommit)> = None;`
 
 Both identities remain owned by the immutable event slice throughout
 this validation walk, including the following-event comparison.
 
-## `#[derive(Debug, Clone, PartialEq, Eq)]`
+## `pub(crate) struct LegacyUnsettledFailure {`
 
 A failed attempt written before schema 3 was settled in two appends: first
 `attempt_finished`, then its ladder/parking decision. A process can die
@@ -1267,66 +1237,66 @@ runnable again, spending another attempt under a decision the log never
 durably recorded. New writers avoid the gap by embedding the decision; old
 prefixes must be refused when their second append is absent.
 
-## `latest_escalations.retain(|failure| failure.task != *task);`
+## `pub(crate) fn legacy_unsettled_failure(` › `EventBody::AttemptStarted { task, .. } => {`
 
 A next attempt proves an escalation with no approval question
 was complete. It does not excuse a question raised without
 the TaskParked append that made the approval binding.
 
-## `if failure.kind == FailureKind::NeedsHuman {`
+## `fn valid_attempt_decision(` › `if failure.kind == FailureKind::NeedsHuman {`
 
 These categories have policy-independent semantics. Accepting a generic
 retry/escalation here would turn a request for a person, an outage, or an
 unreviewable diff into spend the ladder explicitly forbids.
 
-## `let event = Event::now(attempt_started("t1", 2, 1, "mid"));`
+## `fn the_envelope_matches_the_shape_the_spec_documents()` › `let event = Event::now(attempt_started("t1", 2, 1, "mid"));`
 
 §15: {ts, event, task?, attempt?, rung?, profile?, data}. The
 routing fields are hoisted so the raw file is greppable.
 
-## `let plain = Event::now(EventBody::DeferWaitElapsed {`
+## `fn the_envelope_matches_the_shape_the_spec_documents()` › `let plain = Event::now(EventBody::DeferWaitElapsed {`
 
 An event with no task omits the field rather than nulling it.
 
-## `let event = Event::now(attempt_finished("t1", 1, 0, "small"));`
+## `fn durations_are_milliseconds_not_a_struct()` › `let event = Event::now(attempt_finished("t1", 1, 0, "small"));`
 
 Readability in the log, and it survives serde's internally-tagged
 buffering, which the default Duration shape does not reliably do.
 
-## `let torn = format!("{good}\n{also_good}\n{{\"ts\":\"2026-01-0");`
+## `fn a_torn_final_line_is_dropped_but_committed_invalid_events_are_errors()` › `let torn = format!("{good}\n{also_good}\n{{\"ts\":\"2026-01-0");`
 
 A kill mid-write: the last line stops partway through.
 
-## `let mut invalid_utf8_tail = format!("{good}\n").into_bytes();`
+## `fn a_torn_final_line_is_dropped_but_committed_invalid_events_are_errors()` › `let mut invalid_utf8_tail = format!("{good}\n").into_bytes();`
 
 `serde_json` may write Unicode from a recorded reason or path. A kill
 can split that code point, but bytes after the commit newline are no
 less recoverable merely because they are not yet valid UTF-8.
 
-## `let corrupt = format!("{good}\nnot json at all\n{also_good}\n");`
+## `fn a_torn_final_line_is_dropped_but_committed_invalid_events_are_errors()` › `let corrupt = format!("{good}\nnot json at all\n{also_good}\n");`
 
 Damage anywhere else means the file was rewritten, not interrupted.
 
-## `let mut invalid: serde_json::Value =`
+## `fn a_torn_final_line_is_dropped_but_committed_invalid_events_are_errors()` › `let mut invalid: serde_json::Value =`
 
 Being last is not enough to make an event recoverable. This record is
 complete JSON and newline-terminated, but its domain value is invalid.
 
-## `let mut warnings = Vec::new();`
+## `fn appending_after_a_torn_line_discards_it_rather_than_splicing()` › `let mut log = EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings).expect("open");`
 
 Splicing would have lost both the fragment and the new event;
 newline-terminating the fragment would have left an unparseable
 line in the middle, which the reader must refuse outright.
 
-## `let tree = scratch("alltorn");`
+## `fn a_log_that_is_nothing_but_a_torn_line_opens_empty()` › `let tree = scratch("alltorn");`
 
 The pathological case: killed while writing the very first event.
 
-## `let committed = EventBody::TaskCommitted {`
+## `fn schema_three_binds_task_committed_to_the_immediately_prepared_object()` › `let committed = EventBody::TaskCommitted {`
 
 The subsequent event owns the exact identity being promoted.
 
-## `let EventBody::RunStarted { mut data } = started() else {`
+## `fn a_run_started_without_gate_commands_reads_as_unrecorded()` › `let EventBody::RunStarted { mut data } = started() else {`
 
 The shape every log written before the gate record has. `None`, not
 an empty list: "said nothing about the gates" and "said there were
@@ -1334,41 +1304,41 @@ none" must stay distinguishable — the same rule `reviews` follows for
 logs that predate step 9, and the difference between re-deriving with
 a warning and running a run with verification switched off.
 
-## `let EventBody::RunStarted { data } = started() else {`
+## `fn a_recorded_gate_survives_the_wire_intact_enough_to_run_again()` › `let EventBody::RunStarted { data } = started() else {`
 
 Resume rebuilds its gates from this record and executes them, so a
 field that does not round-trip is a gate that runs differently the
 second time. `shell` in particular: the same `cmd` is an always-pass
 builtin under one and not a program at all under another.
 
-## `assert_eq!(json["data"]["gate_cmds"][0]["timeout_ms"], 600_000);`
+## `fn a_recorded_gate_survives_the_wire_intact_enough_to_run_again()` › `assert_eq!(json["data"]["gate_cmds"][0]["timeout_ms"], 600_000);`
 
 Readable in the raw log, like every other duration in it.
 
-## `let recorded = read_back.gate_cmds.expect("gates");`
+## `fn a_recorded_gate_survives_the_wire_intact_enough_to_run_again()` › `let recorded = read_back.gate_cmds.expect("gates");`
 
 And the shell spells the same way in the log as in `upstroke.toml`, so
 an operator comparing the two is comparing like with like.
 
-## `let events = vec![`
+## `fn an_interrupted_attempt_is_recorded_but_does_not_spend_the_rung()` › `let events = vec![`
 
 Decision 3, and the property a killed run depends on: the attempt
 shows up in the ledger, the allowance does not.
 
-## `let events = vec![`
+## `fn resuming_drops_the_session_and_wakes_deferred_work()` › `let events = vec![`
 
 §14's pairing: tree retention and session resume travel together, so
 a resume that discards the tree must also drop the session.
 
-## `let mut state = RunState::new(vec!["t1".to_owned()]);`
+## `fn an_answer_that_arrives_twice_is_applied_once()` › `let mut state = RunState::new(vec!["t1".to_owned()]);`
 
 A terminal reply racing an out-of-band answer file must not push the
 operator's words into the prompt twice.
 
-## `let mut state = RunState::new(vec!["t1".to_owned()]);`
+## `fn a_decline_leaves_the_task_to_the_failure_event()` › `let mut state = RunState::new(vec!["t1".to_owned()]);`
 
 The halt policy lives in exactly one place: task_failed.
 
-## `let mut file = OpenOptions::new().append(true).open(&path).expect("open");`
+## `fn a_tail_never_yields_half_an_event()` › `let mut file = OpenOptions::new().append(true).open(&path).expect("open");`
 
 A partial line is left for the next poll rather than parsed.
