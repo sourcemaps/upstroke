@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
+  it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
+  `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `LANG` and `LC_ALL`, and on Windows also `SystemRoot`, `windir`, `TEMP`, `TMP`
+  and `PATHEXT`. On Windows a name is matched whatever its ASCII case; elsewhere only as written
+  here, so an upper-case `HTTP_PROXY` is not kept and `PATHEXT` is not kept at all. Each kept entry
+  is passed as it is, in its order. The runner supplies its own `GIT_NO_REPLACE_OBJECTS`, with the
+  value `1`, in place of any exported one. Any other variable `curl` reads, such as
+  `SSLKEYLOGFILE`, no longer applies to a refresh, and no setting restores it. A credential stored
+  under one of the names kept, such as a user and password in a proxy's address, still reaches
+  `curl`. The address, the headers and the billing credential still reach it on standard input,
+  the operator's proxy and certificate settings still apply, and its first argument is still `-q`,
+  so it reads no `.curlrc`.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
