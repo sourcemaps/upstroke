@@ -452,6 +452,10 @@ mod tests {
             ran.command.env.is_empty(),
             "nothing is added to the environment"
         );
+        assert!(
+            ran.credential_profile.is_none(),
+            "curl is started with no credential profile"
+        );
         for argument in &ran.command.args {
             assert!(!argument.contains("s3cr3t"), "{argument}");
             assert!(!argument.contains("example.test"), "{argument}");
@@ -779,5 +783,247 @@ mod tests {
     fn what_curl_wrote_to_stderr_is_one_bounded_printable_line() {
         assert_eq!(one_line("  a\nb\u{1b}[2Jc  ", 300), "a b [2Jc");
         assert_eq!(one_line(&"x".repeat(400), 300).chars().count(), 301);
+    }
+
+    #[test]
+    fn billing_curl_filters_the_snapshot_by_platform() {
+        let text = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        #[cfg(unix)]
+        let nontext = || {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"/qxz/tls/certs-\xff\xfe".to_vec())
+        };
+        #[cfg(windows)]
+        let nontext = || {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x2f, 0x71, 0xd800, 0x78])
+        };
+        let snapshot = |omitted: &[&str]| -> Vec<(OsString, OsString)> {
+            [
+                text("QXZ_ORDINARY_NAME", "qxz-ordinary-value"),
+                text("PATH", "/qxz/bin:/qxz/usr/bin"),
+                text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+                text("HOME", "/qxz/home"),
+                text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+                text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+                text("USERPROFILE", r"C:\Users\qxz"),
+                text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+                text("QXZ_SYNTHETIC_API_KEY", "qxz-synthetic-secret"),
+                text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+                text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+                text("SSLKEYLOGFILE", "/qxz/tls/keys.log"),
+                text("no_proxy", ""),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("GIT_CONFIG_PARAMETERS", "'qxz.key'='qxz-value'"),
+                text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+                text("GIT_WORK_TREE", "/qxz/tree"),
+                text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+                (OsString::from("SSL_CERT_DIR"), nontext()),
+                text("GIT_NO_REPLACE_OBJECTS", "0"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("LC_ALL", "qx_QZ"),
+                text("SystemRoot", r"C:\QxzWindows"),
+                text("windir", r"C:\QxzWindows"),
+                text("TEMP", r"C:\QxzTemp"),
+                text("TMP", r"C:\QxzTmp"),
+                text("PATHEXT", ".QXZ;.EXE"),
+                text("Path", r"C:\qxz\bin"),
+                text("LANG", "qz_QX.UTF-8"),
+            ]
+            .into_iter()
+            .filter(|(name, _)| {
+                !omitted
+                    .iter()
+                    .any(|left_out| name.as_os_str() == OsStr::new(left_out))
+            })
+            .collect()
+        };
+        let omitted = ["https_proxy", "CURL_CA_BUNDLE", "windir"];
+        let has_pathext = |kept: &[(OsString, OsString)]| {
+            kept.iter()
+                .any(|(name, _)| name.as_os_str() == OsStr::new("PATHEXT"))
+        };
+
+        let with_case_full = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept = retained(snapshot(&[]), KeyCase::Sensitive);
+        assert!(
+            kept == with_case_full,
+            "where names compare with case, the full snapshot keeps other than exactly the \
+             entries of the thirteen names as spelled, in order, both LANG entries and each value \
+             as given"
+        );
+        assert!(
+            !has_pathext(&kept),
+            "where names compare with case, PATHEXT is kept"
+        );
+
+        let with_case_partial = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        assert!(
+            retained(snapshot(&omitted), KeyCase::Sensitive) == with_case_partial,
+            "where names compare with case, a snapshot without three of the names keeps other \
+             than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            retained(Vec::new(), KeyCase::Sensitive).is_empty(),
+            "where names compare with case, an empty snapshot keeps an entry"
+        );
+
+        let without_case_full = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+            text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("windir", r"C:\QxzWindows"),
+            text("TEMP", r"C:\QxzTemp"),
+            text("TMP", r"C:\QxzTmp"),
+            text("PATHEXT", ".QXZ;.EXE"),
+            text("Path", r"C:\qxz\bin"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept = retained(snapshot(&[]), KeyCase::Insensitive);
+        assert!(
+            kept == without_case_full,
+            "where names compare without case, the full snapshot keeps other than exactly the \
+             entries of the eighteen names in every spelling, in order, both LANG entries and \
+             each value as given"
+        );
+        assert!(
+            has_pathext(&kept),
+            "where names compare without case, PATHEXT is dropped"
+        );
+
+        let without_case_partial = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("TEMP", r"C:\QxzTemp"),
+            text("TMP", r"C:\QxzTmp"),
+            text("PATHEXT", ".QXZ;.EXE"),
+            text("Path", r"C:\qxz\bin"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        assert!(
+            retained(snapshot(&omitted), KeyCase::Insensitive) == without_case_partial,
+            "where names compare without case, a snapshot without three of the names keeps \
+             other than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            retained(Vec::new(), KeyCase::Insensitive).is_empty(),
+            "where names compare without case, an empty snapshot keeps an entry"
+        );
+    }
+
+    #[test]
+    fn billing_curl_composes_the_filtered_request() {
+        let text = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        let transport = CurlTransport::from_snapshot(vec![
+            text("QXZ_UNRELATED_NAME", "qxz-unrelated-value"),
+            text("https_proxy", "http://proxy.qxz.invalid:3128"),
+            text("PATH", "/qxz/bin"),
+            text("QXZ_SYNTHETIC_API_KEY", "qxz-synthetic-secret"),
+            text("HOME", "/qxz/home"),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("GIT_NO_REPLACE_OBJECTS", "0"),
+            text("GIT_WORK_TREE", "/qxz/tree"),
+            text("SSLKEYLOGFILE", "/qxz/tls/keys.log"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("GIT_CONFIG_PARAMETERS", "'qxz.key'='qxz-value'"),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+        ]);
+        let asked = transport
+            .runner_request(&request("qxz-synthetic-key"))
+            .expect("the request is sendable");
+        let environment = transport.runner.environment();
+        assert!(
+            environment.case() == KeyCase::current(),
+            "the transport's environment compares names other than as this platform does"
+        );
+        let composed = environment
+            .compose(
+                &asked.role,
+                asked.agent.as_ref(),
+                asked.credential_profile.as_deref(),
+                &asked.command.env,
+            )
+            .expect("the request's overlay sets no reserved name");
+        let expected = match KeyCase::current() {
+            KeyCase::Sensitive => vec![
+                text("https_proxy", "http://proxy.qxz.invalid:3128"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("PATH", "/qxz/bin"),
+                text("GIT_NO_REPLACE_OBJECTS", "1"),
+            ],
+            KeyCase::Insensitive => vec![
+                text("https_proxy", "http://proxy.qxz.invalid:3128"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("SystemRoot", r"C:\QxzWindows"),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("PATH", "/qxz/bin"),
+                text("GIT_NO_REPLACE_OBJECTS", "1"),
+            ],
+        };
+        assert!(
+            composed == expected,
+            "curl's environment is other than exactly the retained entries in order, then the \
+             PATH the composer reserves, then the runner's own GIT_NO_REPLACE_OBJECTS"
+        );
+        assert!(
+            composed
+                .iter()
+                .filter(|(name, _)| name.as_os_str() == OsStr::new("GIT_NO_REPLACE_OBJECTS"))
+                .map(|(_, value)| value.as_os_str())
+                .eq([OsStr::new("1")]),
+            "curl's environment holds other than one GIT_NO_REPLACE_OBJECTS, the runner's 1"
+        );
     }
 }
