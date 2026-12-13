@@ -79,9 +79,14 @@ caller: `upstroke::tracker::refresh` is on the effect denylist, this file's
 allowance of `disallowed_methods` is what admits the call, and
 `tracker::tests::only_the_cli_reaches_the_tracker` fails if any other
 production file names the module. The arm supplies the two things the tracker
-is deliberately not given the means to reach for itself: a host Runner to
-start `curl` through, and the one read of the process environment, for the
-variable a pool names in `usage_token_env`.
+is deliberately not given the means to reach for itself, both from the process
+environment: one snapshot of it, `std::env::vars_os().collect()`, handed to
+`tracker::CurlTransport::from_snapshot`, and a separate read of the variable a
+pool's configuration names in `usage_token_env`, through the credential
+closure. The arm builds no Runner. The transport owns its host Runner, built
+over the entries of the snapshot it keeps, so `curl` starts with those and
+what the Runner reserves, and with no other variable of the process
+environment.
 
 ## `enum Command` › `windows: bool,`
 
@@ -572,7 +577,9 @@ installed agent CLIs through the adapter probes in `connect::run_with` and
 `capacity::report`; neither
 drives a run, so neither is the "coordinator" whose ambient job INV-18
 names. Since 2026-11-23 `capacity --refresh` also starts `curl`, once per
-pool that names a usage provider, through the same host Runner, and since
+pool that names a usage provider, through a host Runner the transport owns,
+built over the entries it keeps of the process snapshot the arm hands it, and
+since
 2026-12 `capacity --windows` starts Claude Code or Codex, at most once per
 account their subscription pools use, through a host Runner too: it is the
 same command, so the count stands at two. upstroke's own network requests
