@@ -461,7 +461,7 @@ mod tests {
             assert!(!argument.contains("example.test"), "{argument}");
         }
         assert_eq!(
-            String::from_utf8(ran.command.stdin.clone()).expect("the config is text"),
+            std::str::from_utf8(&ran.command.stdin).expect("the config is text"),
             "url = \"https://api.example.test/v1/usage?starting_at=2026-11-01T00:00:00Z&limit=31\"\n\
              header = \"anthropic-version: 2026-10-21\"\n\
              header = \"x-api-key: sk-admin-s3cr3t\"\n"
@@ -838,10 +838,23 @@ mod tests {
             })
             .collect()
         };
-        let omitted = ["https_proxy", "CURL_CA_BUNDLE", "windir"];
+        let omitted = ["https_proxy", "HTTPS_PROXY", "CURL_CA_BUNDLE", "windir"];
         let has_pathext = |kept: &[(OsString, OsString)]| {
             kept.iter()
                 .any(|(name, _)| name.as_os_str() == OsStr::new("PATHEXT"))
+        };
+        // How many names `full` keeps an entry of and `rest` keeps none of, comparing names as
+        // `case` does: a name counts once, however many entries or spellings it has.
+        let lost = |case: KeyCase, full: &[(OsString, OsString)], rest: &[(OsString, OsString)]| {
+            let mut names: Vec<&OsString> = Vec::new();
+            for (name, _) in full {
+                if !rest.iter().any(|(kept, _)| case.same_key(kept, name))
+                    && !names.iter().any(|counted| case.same_key(counted, name))
+                {
+                    names.push(name);
+                }
+            }
+            names.len()
         };
 
         let with_case_full = vec![
@@ -875,7 +888,6 @@ mod tests {
         let with_case_partial = vec![
             text("PATH", "/qxz/bin:/qxz/usr/bin"),
             text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
-            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
             text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
             text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
             text("no_proxy", ""),
@@ -886,10 +898,17 @@ mod tests {
             text("LC_ALL", "qx_QZ"),
             text("LANG", "qz_QX.UTF-8"),
         ];
+        let kept_partial = retained(snapshot(&omitted), KeyCase::Sensitive);
         assert!(
-            retained(snapshot(&omitted), KeyCase::Sensitive) == with_case_partial,
+            kept_partial == with_case_partial,
             "where names compare with case, a snapshot without three of the names keeps other \
              than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            !kept_partial.is_empty() && lost(KeyCase::Sensitive, &kept, &kept_partial) == 3,
+            "where names compare with case, the partial snapshot keeps no entry or lacks other \
+             than exactly three of the names the full one keeps, a name counted once however \
+             many entries it has"
         );
         assert!(
             retained(Vec::new(), KeyCase::Sensitive).is_empty(),
@@ -923,7 +942,7 @@ mod tests {
         assert!(
             kept == without_case_full,
             "where names compare without case, the full snapshot keeps other than exactly the \
-             entries of the eighteen names in every spelling, in order, both LANG entries and \
+             entries of the fifteen names in every spelling, in order, both LANG entries and \
              each value as given"
         );
         assert!(
@@ -935,7 +954,6 @@ mod tests {
             text("PATH", "/qxz/bin:/qxz/usr/bin"),
             text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
             text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
-            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
             text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
             text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
             text("no_proxy", ""),
@@ -951,10 +969,17 @@ mod tests {
             text("Path", r"C:\qxz\bin"),
             text("LANG", "qz_QX.UTF-8"),
         ];
+        let kept_partial = retained(snapshot(&omitted), KeyCase::Insensitive);
         assert!(
-            retained(snapshot(&omitted), KeyCase::Insensitive) == without_case_partial,
+            kept_partial == without_case_partial,
             "where names compare without case, a snapshot without three of the names keeps \
              other than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            !kept_partial.is_empty() && lost(KeyCase::Insensitive, &kept, &kept_partial) == 3,
+            "where names compare without case, the partial snapshot keeps no entry or lacks \
+             other than exactly three of the names the full one keeps, a name counted once \
+             however many entries or spellings it has"
         );
         assert!(
             retained(Vec::new(), KeyCase::Insensitive).is_empty(),
