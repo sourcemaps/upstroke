@@ -376,7 +376,6 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 return Ok(ExitCode::SUCCESS);
             }
             if refresh {
-                let runner = upstroke::runner::host::HostRunner::new();
                 let refreshed = tracker::refresh(
                     &tracker::RefreshOptions {
                         config_path: config.clone(),
@@ -384,7 +383,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                         repo_root: repo_root.clone(),
                         now_unix: None,
                     },
-                    &tracker::CurlTransport::new(&runner),
+                    &tracker::CurlTransport::from_snapshot(std::env::vars_os().collect()),
                     &|variable| std::env::var(variable).ok(),
                 )?;
                 print!("{}", refreshed.render());
