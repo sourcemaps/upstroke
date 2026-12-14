@@ -94,10 +94,12 @@
 #     line (a file naming two ids is two findings in one file, and `multi-id-file` for each of
 #     them, in either arm) -- or, when the
 #     finding's severity is one `may_accept_for` answers for the lane (P3, in every lane, by the
-#     owner's ruling of 2026-11-13), whose disposition is accepted-risk, which needs that same
-#     one file (an accepted finding is still open, and findings/ is the whole of the open work)
-#     and a row recording the review's own severity: a row whose severity differs is
-#     `severity-mismatch`, NOT-READY. Every other accepted-risk row, and every rejected row, is
+#     owner's ruling of 2026-11-13, amended 2026-12-14), whose disposition is accepted-risk, which
+#     needs a row recording the review's own severity (a row whose severity differs is
+#     `severity-mismatch`, NOT-READY) and lives in the PR body's ledger table alone for non-
+#     `security-trust` findings (no findings/ file required; if filed anyway, multi-id and duplicate
+#     files still block), while `security-trust` findings still require that same one file under
+#     findings/. Every other accepted-risk row, and every rejected row, is
 #     the owner's call and sends the pull request to MANUAL. A witnessed or MUST P3 never reaches
 #     its row: both are blocked first, whatever the row says (the two hard rules, below)
 #   - the audit's OWN run of .github/scripts/validate-pr-body.sh, on the pull request's title and
@@ -1004,8 +1006,9 @@ audit_one() {
   may_accept="$(may_accept_for "$lane")" || may_accept_status=$?
   blockers=()
   state=READY
-  # THE SEVERITIES THIS LANE MAY ACCEPT WITHOUT A MANUAL READ (owner, 2026-11-13) -- on a ledger
-  # row recording the review's severity and one finding file, not on the row alone -- and a lane it
+  # THE SEVERITIES THIS LANE MAY ACCEPT WITHOUT A MANUAL READ (owner, 2026-11-13; amended
+  # 2026-12-14) -- on a ledger row recording the review's severity (plus one finding file when
+  # category is `security-trust`) -- and a lane it
   # cannot answer for is not a lane that accepts nothing quietly: it is a blocker, so the pull
   # request is NOT-READY and says why. The set is emptied as well, so no `accepted-risk` row below
   # is read as accepted on an answer that never came.
@@ -1231,10 +1234,13 @@ audit_one() {
   # anything that had decided what to do about it. What the audit does is stated here instead, and
   # the lookup itself is an expansion, so there is no command in it left to fail.
   #
-  # Three fields per row: its id, its severity and its disposition. The severity is the ROW'S, and
+  # Four fields per row: its id, its severity, its category and its disposition. The severity is
+  # the ROW'S, and
   # it is read so an `accepted-risk` row is held to the severity the review gave: judged on the
   # review's alone, a review P3 whose row recorded P2 and `accepted-risk` read READY, though a P2
-  # recorded so is the owner's call.
+  # recorded so is the owner's call. The category is read so `security-trust` P3 `accepted-risk`
+  # rows still require a file under findings/ (and any unrecognised or missing category fails
+  # closed to requiring a file as well).
   #
   # AND THE SAME BYTES ARE JUDGED BY THE BODY POLICY, by the audit's own run of
   # validate-pr-body.sh (`run_body_validator`). The body is fetched ONCE, into one file, and that
@@ -1244,9 +1250,9 @@ audit_one() {
   # `body-policy-failed:<status>`. The validator judges the title too, so the title is read here;
   # a title that could not be read is `title-lookup-failed`, and the validator is not run on a
   # title that was never read, since its refusal would then be the read's and not the body's.
-  local body_file ledger_file ledger_status=0 ledger_body_status=0 disposition row_severity nfiles j k
+  local body_file ledger_file ledger_status=0 ledger_body_status=0 disposition row_severity row_category nfiles j k
   local title title_status=0 policy_status=0
-  ledger_id=(); ledger_severity=(); ledger_disposition=()
+  ledger_id=(); ledger_severity=(); ledger_category=(); ledger_disposition=()
   title="$(gh pr view "$pr" --repo "$repo" --json title --jq .title)" || title_status=$?
   if ((title_status != 0)); then blockers+=("title-lookup-failed"); fi
   body_file="$(mktemp)"
@@ -1263,13 +1269,14 @@ audit_one() {
     run_review_parser ledger "$body_file" "$ledger_file" || ledger_status=$?
     if ((ledger_status != 0)); then
       blockers+=("ledger-parse-failed:$ledger_status")
-    elif ! read_parser_fields "$ledger_file" ledger 2 3; then
+    elif ! read_parser_fields "$ledger_file" ledger 2 4; then
       blockers+=("ledger-parse-incomplete")
     else
-      for ((j = 2; j < ${#fields[@]}; j += 3)); do
+      for ((j = 2; j < ${#fields[@]}; j += 4)); do
         ledger_id+=("${fields[j]}")
         ledger_severity+=("${fields[j + 1]}")
-        ledger_disposition+=("${fields[j + 2]}")
+        ledger_category+=("${fields[j + 2]}")
+        ledger_disposition+=("${fields[j + 3]}")
       done
     fi
   fi
@@ -1347,10 +1354,13 @@ audit_one() {
     # `accepted-risk` row stood in for the real ledger's. Compared by expansion: a here-string bash
     # could not spill left the previous finding's disposition in place, which is a deferred row
     # standing in for a finding that has none.
-    disposition=""; row_severity=""
+    disposition=""; row_severity=""; row_category=""
     for ((j = 0; j < ${#ledger_id[@]}; j++)); do
       if [[ "${ledger_id[j]}" == "$id" ]]; then
-        disposition="${ledger_disposition[j]}"; row_severity="${ledger_severity[j]}"; break
+        disposition="${ledger_disposition[j]}"
+        row_severity="${ledger_severity[j]}"
+        row_category="${ledger_category[j]}"
+        break
       fi
     done
     case "$disposition" in
@@ -1366,9 +1376,9 @@ audit_one() {
           *) blockers+=("duplicate-file:$id") ;;
         esac ;;
       accepted-risk)
-        # A P3 ACCEPTED WITHOUT A MANUAL READ (owner, 2026-11-13), and on three conditions, every
-        # one of which must hold. Only an unwitnessed, non-MUST finding gets here at all: the two
-        # hard rules are applied above and `continue`, and that order is what keeps them.
+        # A P3 ACCEPTED WITHOUT A MANUAL READ (owner, 2026-11-13; amended 2026-12-14). Only an
+        # unwitnessed, non-MUST finding gets here at all: the two hard rules are applied above and
+        # `continue`, and that order is what keeps them.
         #
         #   - THE ROW RECORDS THE REVIEW'S SEVERITY. Tested on the review's severity alone, a
         #     review P3 whose row said P2 read READY, though a P2 recorded as accepted-risk is the
@@ -1376,11 +1386,13 @@ audit_one() {
         #     there is nothing for the owner to rule on until the row says what the review said.
         #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE. Any other severity
         #     recorded as accepted-risk is still the owner's call, not the audit's.
-        #   - EXACTLY ONE FILE UNDER findings/ AT THE HEAD CARRIES THE ID, AND NO OTHER, by the same
-        #     count and with the same blockers as a deferred finding. An accepted finding is still
-        #     open, and findings/ is the whole of the outstanding work: the release and integration
-        #     re-triage reads it, and a finding the row alone recorded dropped out of that queue --
-        #     as did the second of two accepted P3s filed in one file between them.
+        #   - LEDGER-ONLY FOR NON-`security-trust` P3 `accepted-risk` (2026-12-14): an unwitnessed,
+        #     non-MUST P3 whose category is one of the seven non-`security-trust` categories (and
+        #     whose review JSON does not tag it `security-trust`, bit 4 of `wit`) is recorded in
+        #     the pull request body's ledger table alone and needs no file under findings/ (0 or 1
+        #     file passes; multi-id or duplicate files still block). A `security-trust` finding --
+        #     or any unrecognised or missing category, failing closed -- still requires exactly one
+        #     file under findings/, as a deferred finding does.
         if [[ "$row_severity" != "$sev" ]]; then
           blockers+=("severity-mismatch:$id")
         elif [[ " $may_accept " != *" $sev "* ]]; then
@@ -1388,12 +1400,30 @@ audit_one() {
         elif ! nfiles="$(finding_file_count "$id" "$head")"; then
           blockers+=("finding-file-lookup-failed:$id")
         else
-          case "$nfiles" in
-            1) ;;
-            0) blockers+=("no-file:$id") ;;
-            multi) blockers+=("multi-id-file:$id") ;;
-            *) blockers+=("duplicate-file:$id") ;;
-          esac
+          if (( (wit & 4) == 0 )); then
+            case "$row_category" in
+              correctness|crash-consistency|portability|liveness|performance|compatibility|docs-contract)
+                case "$nfiles" in
+                  0|1) ;;
+                  multi) blockers+=("multi-id-file:$id") ;;
+                  *) blockers+=("duplicate-file:$id") ;;
+                esac ;;
+              *)
+                case "$nfiles" in
+                  1) ;;
+                  0) blockers+=("no-file:$id") ;;
+                  multi) blockers+=("multi-id-file:$id") ;;
+                  *) blockers+=("duplicate-file:$id") ;;
+                esac ;;
+            esac
+          else
+            case "$nfiles" in
+              1) ;;
+              0) blockers+=("no-file:$id") ;;
+              multi) blockers+=("multi-id-file:$id") ;;
+              *) blockers+=("duplicate-file:$id") ;;
+            esac
+          fi
         fi ;;
       rejected) blockers+=("manual:disposition-$disposition:$id") ;;   # the owner's call, not the audit's
       fixed)

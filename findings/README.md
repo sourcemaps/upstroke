@@ -1,9 +1,10 @@
 # The finding ledger: one file per open finding
 
-**Every finding gets its own file. One per finding — never one per pull request, and never one
-per review pass.** A pass that returns six findings produces six files. A P3 recorded as
-`accepted-risk` is filed here like every other open finding, and accepted without the owner's read
-when its ledger row records the review's severity (below).
+**Every tracked open finding gets its own file. One per finding — never one per pull request, and
+never one per review pass.** A pass that returns six deferred findings produces six files. An
+unwitnessed, non-`MUST`, non-`security-trust` P3 recorded as `accepted-risk` needs no file here —
+its pull request body ledger row is its permanent record (below). `deferred` findings,
+`security-trust` findings, and P2+ `accepted-risk` findings are filed here.
 
 **When a finding is resolved, delete the file.** This directory is the outstanding work and
 nothing else. An `ls` is the queue, worst first, with nothing to run and nothing to filter.
@@ -69,12 +70,15 @@ what the change that takes it up must keep and must make observable.
 `scripts/pr-ready-audit.sh` counts it as the file for neither, and blocks each id it names as
 `multi-id-file`, whether the finding is deferred or accepted.
 
-**An accepted P3 is filed, and accepted without a manual read.** A P3, in every lane, may be
-recorded as `accepted-risk`, by the owner's ruling of 2026-11-13. It is still open, so it is filed
-here like every other open finding, with `disposition: accepted-risk`; what the ruling changes is
-that `scripts/pr-ready-audit.sh` accepts it without the owner's read, provided its ledger row
-records the review's severity. A P2 or higher recorded as `accepted-risk` is still the owner's
-call. A P3 carrying a failing test, reproduction or mutation witness, or a
+**An accepted P3 needs no file here (unless `security-trust`), and is accepted without a manual
+read.** A P3, in every lane, may be recorded as `accepted-risk`, by the owner's ruling of
+2026-11-13 (amended 2026-12-14). For non-`security-trust` P3s, `accepted-risk` means the nit is
+consciously accepted rather than queued as backlog work, so its ledger row in the pull request body
+is the sole record and `scripts/pr-ready-audit.sh` accepts it with zero files here (if filed
+anyway, one file is still allowed and multi-id or duplicate files still block), provided the ledger
+row records the review's severity. A `security-trust` P3 recorded as `accepted-risk` is still filed
+here like every other open finding, and a P2 or higher recorded as `accepted-risk` is still the
+owner's call. A P3 carrying a failing test, reproduction or mutation witness, or a
 `MUST` deviation, is still fixed whatever its row says (`MAINTAINING.md` step 5).
 
 ## Deleting is safe, and where the permanent record lives

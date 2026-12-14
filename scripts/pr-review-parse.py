@@ -541,10 +541,11 @@ def finding(one):
             must = True
         if isinstance(value, str) and MUST_WORD.search(value):
             must = True
+    security_trust = str(one.get("category") or "").strip(C_SPACE).lower() == "security-trust"
     return {
         "severity": severity,
         "id": identifier,
-        "flags": int(witness) + 2 * int(must),
+        "flags": int(witness) + 2 * int(must) + 4 * int(security_trust),
     }
 
 
@@ -1112,10 +1113,11 @@ def ledger_result(args):
     table's rows by both. `validate-pr-ledger-evidence.sh` does not look at the heading: it reads
     from the first canonical header line anywhere in the body, and does not look for a repeated id.
 
-    IN EACH ROW THIS READS THREE CELLS, AND A BODY IT READS IS NOT A BODY THE POLICY PASSES. This
+    IN EACH ROW THIS READS FOUR CELLS, AND A BODY IT READS IS NOT A BODY THE POLICY PASSES. This
     used to call itself stricter than the validators and never looser, and it is not. It returns
-    each row's id, severity and disposition, holds them to none of the validator's rules -- its id
-    pattern, `P0`-`P3`, its dispositions -- and reads no other column at all. So a body the
+    each row's id, severity, category and disposition, holds them to none of the validator's rules
+    -- its id pattern, `P0`-`P3`, its category vocabulary, its dispositions -- and reads no other
+    column at all. So a body the
     validator refuses can be read here whole: a guard cell of `—`, or a row beside `None yet`. READY
     needs the validator's pass on the same bytes, and the audit checks that: it runs
     `validate-pr-body.sh` itself, on the one file it hands this.
@@ -1184,6 +1186,7 @@ def ledger_result(args):
             {
                 "id": identifier,
                 "severity": (cells[2] if len(cells) > 2 else "").strip(C_SPACE),
+                "category": (cells[6] if len(cells) > 6 else "").strip(C_SPACE),
                 "disposition": (cells[9] if len(cells) > 9 else "").strip(C_SPACE),
             }
         )
@@ -1193,11 +1196,11 @@ def ledger_result(args):
 
 
 def ledger_fields(result):
-    """The ledger as flat fields: two, the second of which is the row count, then three per row --
-    its id, its severity and its disposition, in that order."""
+    """The ledger as flat fields: two, the second of which is the row count, then four per row --
+    its id, its severity, its category and its disposition, in that order."""
     fields = ["ledger", str(len(result["rows"]))]
     for row in result["rows"]:
-        fields += [row["id"], row["severity"], row["disposition"]]
+        fields += [row["id"], row["severity"], row["category"], row["disposition"]]
     return fields
 
 

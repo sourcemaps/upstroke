@@ -968,10 +968,16 @@ ledger_policy_body() {  # ledger_policy_body FILE LEDGER-TEXT: the required sect
     printf '%s\n' "$2"; } > "$1"
   policy_bodies+=("$1")
 }
-ledger_row() {  # ledger_row ID:SEVERITY:DISPOSITION: one row the body validator accepts
-  local id="${1%%:*}" rest="${1#*:}"
-  printf '| %s | %s | %s / src/x.rs:1 | a reviewed failure -> a wrong answer | pre_existing | correctness | — | `guard` | %s |\n' \
-    "$id" "${rest%%:*}" "$enqueue_head" "${rest#*:}"
+ledger_row() {  # ledger_row ID:SEVERITY:DISPOSITION[:CATEGORY]: one row the body validator accepts
+  local id="${1%%:*}" rest="${1#*:}" sev disp cat="correctness"
+  sev="${rest%%:*}"; rest="${rest#*:}"
+  if [[ "$rest" == *:* ]]; then
+    disp="${rest%%:*}"; cat="${rest#*:}"
+  else
+    disp="$rest"
+  fi
+  printf '| %s | %s | %s / src/x.rs:1 | a reviewed failure -> a wrong answer | pre_existing | %s | — | `guard` | %s |\n' \
+    "$id" "$sev" "$enqueue_head" "$cat" "$disp"
 }
 ledger_table() {  # ledger_table ID:SEVERITY:DISPOSITION...: the canonical header, separator and rows
   local row
@@ -8213,23 +8219,24 @@ ledger_rows() {  # ledger_rows FILE: "<status>|<id>:<severity>:<disposition>;...
 expect MUT-LEDGER-HEADER-AS-ROW "$(ledger_rows "$tmp/body.md")" \
   '0|A-DEFERRABLE:P3:deferred;B-FIXED:P2:fixed'
 # The payload the audit reads, whose second field is the row count: the same rule as the review's,
-# so a ledger that stopped arriving is not a pull request with fewer rows in it. THREE FIELDS PER
-# ROW -- id, severity, disposition -- because the audit holds an `accepted-risk` row's own severity
-# against the review's, and a payload without it leaves the audit nothing to hold.
+# so a ledger that stopped arriving is not a pull request with fewer rows in it. FOUR FIELDS PER
+# ROW -- id, severity, category, disposition -- because the audit holds an `accepted-risk` row's
+# own severity against the review's and requires a file under findings/ when category is
+# `security-trust` (or missing/unrecognised, failing closed).
 expect MUT-PARSE-PAYLOAD-COUNT "$(parse_nul ledger "$tmp/body.md")" \
-  '0|ledger|2|A-DEFERRABLE|P3|deferred|B-FIXED|P2|fixed|'
+  '0|ledger|2|A-DEFERRABLE|P3|correctness|deferred|B-FIXED|P2|liveness|fixed|'
 expect MUT-LEDGER-SEVERITY-DROPPED "$(parse_nul ledger "$tmp/body.md")" \
-  '0|ledger|2|A-DEFERRABLE|P3|deferred|B-FIXED|P2|fixed|'
-# and the audit's own read of it takes three per row: two would read this payload's five records'
-# worth of fields as the wrong length and refuse it, which is the point -- a reader and a writer
-# that disagree about the shape fail closed rather than pairing an id with a severity.
+  '0|ledger|2|A-DEFERRABLE|P3|correctness|deferred|B-FIXED|P2|liveness|fixed|'
+# and the audit's own read of it takes four per row: three would read this payload's records
+# as the wrong length and refuse it, which is the point -- a reader and a writer
+# that disagree about the shape fail closed rather than pairing misaligned cells.
 "$parser_python" scripts/pr-review-parse.py ledger --nul --out "$tmp/ledger.payload" "$tmp/body.md"
 expect MUT-LEDGER-SEVERITY-DROPPED "$(
-  fields=(); read_parser_fields "$tmp/ledger.payload" ledger 2 3 && echo "${#fields[@]}"
-)" 8
-ledger_two_status=0
-( fields=(); read_parser_fields "$tmp/ledger.payload" ledger 2 2 ) || ledger_two_status=$?
-expect "MUT-LEDGER-SEVERITY-DROPPED two per row refused" "$ledger_two_status" 1
+  fields=(); read_parser_fields "$tmp/ledger.payload" ledger 2 4 && echo "${#fields[@]}"
+)" 10
+ledger_three_status=0
+( fields=(); read_parser_fields "$tmp/ledger.payload" ledger 2 3 ) || ledger_three_status=$?
+expect "MUT-LEDGER-SEVERITY-DROPPED three per row refused" "$ledger_three_status" 1
 # A row too short to reach the severity column reports it empty, which equals no severity a review
 # gives, rather than shifting the disposition or another cell into its place.
 cat > "$tmp/short-row-body.md" <<'EOF'
@@ -8320,7 +8327,7 @@ expect "MUT-LEDGER-NONCANONICAL-HEADING canonical policy" \
 expect "MUT-LEDGER-NONCANONICAL-HEADING canonical" "$(ledger_rows "$tmp/heading-canonical.md")" \
   '0|ACCEPT-P3:P3:accepted-risk'
 expect "MUT-LEDGER-NONCANONICAL-HEADING canonical payload" \
-  "$(parse_nul ledger "$tmp/heading-canonical.md")" '0|ledger|1|ACCEPT-P3|P3|accepted-risk|'
+  "$(parse_nul ledger "$tmp/heading-canonical.md")" '0|ledger|1|ACCEPT-P3|P3|correctness|accepted-risk|'
 # A trailing space, a trailing tab -- the two the witness named -- and the other ways a line can be
 # the heading but for whitespace: a leading space, a doubled or tabbed gap, and a no-break space,
 # vertical tab or form feed at the end, written as bytes so what is tested does not depend on the
@@ -8408,7 +8415,7 @@ ledger_policy_body "$tmp/tabbed-row.md" "$(
 expect "MUT-LEDGER-TABBED-CELL policy" "$(body_policy "$tmp/tabbed-row.md")" pass
 expect MUT-LEDGER-TABBED-CELL "$(ledger_rows "$tmp/tabbed-row.md")" '0|ACCEPT-P3:P3:accepted-risk'
 expect MUT-LEDGER-TABBED-CELL "$(parse_nul ledger "$tmp/tabbed-row.md")" \
-  '0|ledger|1|ACCEPT-P3|P3|accepted-risk|'
+  '0|ledger|1|ACCEPT-P3|P3|correctness|accepted-risk|'
 
 # EXACTLY THE SIX CHARACTERS THE VALIDATOR TRIMS, AND NO OTHERS. The audit runs validate-pr-body.sh
 # under `LC_ALL=C`, where its `trim`'s `[[:space:]]` is space, tab, newline, vertical tab, form feed
@@ -8439,7 +8446,8 @@ trim_case() {  # trim_case pass|fail CELL NAME|CHAR: the body as $tmp/trim-CELL-
   fi
   expect "$label policy" "$(body_policy "$file")" "$1"
   expect "$label" "$(ledger_rows "$file")" "0|$row"
-  expect "$label payload" "$(parse_nul ledger "$file")" "0|ledger|1|${row//:/|}|"
+  expect "$label payload" "$(parse_nul ledger "$file")" \
+    "0|ledger|1|${row%%:*}|$(cut -d: -f2 <<< "$row")|correctness|$(cut -d: -f3 <<< "$row")|"
 }
 trim_cells=(id severity disposition)
 trimmed_chars=($'tab|\t' $'vtab|\v' $'formfeed|\f')
@@ -8496,7 +8504,7 @@ ledger_policy_body "$tmp/id-row.md" "$(
 expect "MUT-LEDGER-HEADER-BY-CONTENT policy" "$(body_policy "$tmp/id-row.md")" pass
 expect MUT-LEDGER-HEADER-BY-CONTENT "$(ledger_rows "$tmp/id-row.md")" '0|ID:P3:accepted-risk'
 expect MUT-LEDGER-HEADER-BY-CONTENT "$(parse_nul ledger "$tmp/id-row.md")" \
-  '0|ledger|1|ID|P3|accepted-risk|'
+  '0|ledger|1|ID|P3|correctness|accepted-risk|'
 # THE FIRST TWO `|` LINES ARE THE HEADER AND THE SEPARATOR, or the section is refused. A `|` line
 # above the canonical header -- which the body validator steps over, finding its header by content
 # -- and a header whose next line is not the separator, and a heading with no table under it.
@@ -8639,8 +8647,10 @@ accept_review() {  # accept_review FILE FINDING-JSON [HEAD]: a review of HEAD wi
 # four missing sections, the short commit and the short sequence -- harmless while nothing but the
 # parser read it, and `body-policy-failed:1` on every case below once the audit runs the validator,
 # READY ones included.
-accept_ledger() {  # accept_ledger FILE ID SEVERITY DISPOSITION: a body whose ledger is that one row
-  ledger_policy_body "$1" "$(printf '## Review finding ledger\n\n'; ledger_table "$2:$3:$4")"
+accept_ledger() {  # accept_ledger FILE ID SEVERITY DISPOSITION [CATEGORY]: a body whose ledger is that one row
+  local spec="$2:$3:$4"
+  if (($# >= 5)); then spec+=":$5"; fi
+  ledger_policy_body "$1" "$(printf '## Review finding ledger\n\n'; ledger_table "$spec")"
 }
 accept_run() {  # accept_run BRANCH REVIEW BODY [HEAD]: "<status>|<the audit's output, on one line>"
   local out status=0
@@ -8706,20 +8716,66 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "severity-mismatch:ACCEPT-P3"
 done
 
-# AN ACCEPTED P3 IS STILL OPEN, SO IT IS FILED, ONCE. The same review and the same row as the READY
-# case above, on a head that files nothing and on one that files the id twice: findings/ is the
-# whole of the outstanding work, and a finding its row alone recorded dropped out of the queue the
-# release and integration re-triage reads. Each is NOT-READY and names the blocker a deferred
-# finding in the same state gets.
+# NON-`security-trust` P3 `accepted-risk` LIVES IN THE LEDGER ONLY (owner, 2026-12-14): 0 files
+# under findings/ is READY (and 1 file remains READY if voluntarily filed), while 2 files still
+# block as `duplicate-file`. `deferred` P3 and `security-trust` P3 `accepted-risk` (whether named
+# `security-trust` in the ledger row OR in the review JSON) STILL require exactly one file under
+# findings/ (`no-file` when unfiled, READY when filed once).
+accept_review "$tmp/accept-p3-sec-json-no-file.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"security-trust"}' "$accept_head_none"
+accept_review "$tmp/accept-p3-sec-json-one-file.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"security-trust"}' "$accept_head_one"
+accept_ledger "$tmp/accept-p3-sec-row.md" ACCEPT-P3 P3 accepted-risk security-trust
+accept_ledger "$tmp/accept-p3-sec-tabbed-row.md" ACCEPT-P3 P3 accepted-risk $'\tsecurity-trust\t'
+accept_ledger "$tmp/accept-p3-cat-nbsp-row.md" ACCEPT-P3 P3 accepted-risk $'\xc2\xa0correctness\xc2\xa0'
+accept_ledger "$tmp/defer-p3-row.md" ACCEPT-P3 P3 deferred
+expect "MUT-BODY-POLICY-DIVERGES [accept-p3-sec-row] policy" "$(body_policy "$tmp/accept-p3-sec-row.md")" pass
+expect "MUT-BODY-POLICY-DIVERGES [accept-p3-sec-tabbed-row] policy" "$(body_policy "$tmp/accept-p3-sec-tabbed-row.md")" pass
+expect "MUT-BODY-POLICY-DIVERGES [accept-p3-cat-nbsp-row] policy" "$(body_policy "$tmp/accept-p3-cat-nbsp-row.md")" fail
+expect "MUT-BODY-POLICY-DIVERGES [defer-p3-row] policy" "$(body_policy "$tmp/defer-p3-row.md")" pass
 for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  # Non-security-trust P3 accepted-risk with 0 files: READY (ledger-only)
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_none")"
-  contains "MUT-P3-ACCEPT-UNFILED no file [$accept_branch]" "$got" " NOT-READY "
-  contains "MUT-P3-ACCEPT-UNFILED no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY no file [$accept_branch]" "$got" " READY "
+  expect "MUT-P3-ACCEPT-LEDGER-ONLY status [$accept_branch]" "${got%%|*}" 0
+  [[ "$got" == *no-file:* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
+    && error "MUT-P3-ACCEPT-LEDGER-ONLY: non-security-trust P3 accepted-risk blocked unfiled on [$accept_branch]: [$got]"
+  # Duplicate files still block even for non-security-trust P3 accepted-risk
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-two-files.md" "$tmp/accept-p3-row.md" \
     "$accept_head_two")"
   contains "MUT-P3-ACCEPT-UNFILED two files [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-UNFILED two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
+  # Deferred P3 with 0 files still blocks with no-file
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/defer-p3-row.md" \
+    "$accept_head_none")"
+  contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  # security-trust P3 accepted-risk (ledger row category, plain or tabbed) with 0 files: NOT-READY
+  for sec_body in accept-p3-sec-row accept-p3-sec-tabbed-row; do
+    got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/$sec_body.md" \
+      "$accept_head_none")"
+    contains "MUT-P3-ACCEPT-SECURITY-TRUST $sec_body no file [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-P3-ACCEPT-SECURITY-TRUST $sec_body no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  done
+  # security-trust P3 accepted-risk filed once: READY
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/accept-p3-sec-row.md" \
+    "$accept_head_one")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST one file [$accept_branch]" "$got" " READY "
+  # security-trust tagged in review JSON overrides non-security-trust ledger category: 0 files blocks
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-no-file.md" "$tmp/accept-p3-row.md" \
+    "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json no file [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-one-file.md" "$tmp/accept-p3-row.md" \
+    "$accept_head_one")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json one file [$accept_branch]" "$got" " READY "
+  # Kept non-ASCII whitespace around category fails closed both on body policy AND as unallowlisted category
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-cat-nbsp-row.md" \
+    "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" "body-policy-failed:1"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" "no-file:ACCEPT-P3"
 done
 
 # A LINE ENDS LF OR CRLF, through main. The READY case above with its one finding file written
@@ -8958,30 +9014,35 @@ expect "MUT-LEDGER-DOC-EXEMPTION-OVERREACH filed tree" \
 accept_review "$tmp/doc-readme-p3.md" '{"id":"DOC-P3","severity":"P3"}' "$doc_readme_head"
 accept_review "$tmp/doc-process-p3.md" '{"id":"DOC-P3","severity":"P3"}' "$doc_process_head"
 accept_review "$tmp/doc-filed-p3.md" '{"id":"DOC-P3","severity":"P3"}' "$doc_filed_head"
-accept_ledger "$tmp/doc-p3-row.md" DOC-P3 P3 accepted-risk
-expect "MUT-BODY-POLICY-DIVERGES [doc-p3-row] policy" "$(body_policy "$tmp/doc-p3-row.md")" pass
+accept_ledger "$tmp/doc-p3-deferred-row.md" DOC-P3 P3 deferred
+accept_ledger "$tmp/doc-p3-sec-row.md" DOC-P3 P3 accepted-risk security-trust
+expect "MUT-BODY-POLICY-DIVERGES [doc-p3-deferred-row] policy" "$(body_policy "$tmp/doc-p3-deferred-row.md")" pass
+expect "MUT-BODY-POLICY-DIVERGES [doc-p3-sec-row] policy" "$(body_policy "$tmp/doc-p3-sec-row.md")" pass
 for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
-  for doc_name in readme process; do
-    case "$doc_name" in
-      readme)  doc_head="$doc_readme_head" ;;
-      process) doc_head="$doc_process_head" ;;
-    esac
-    # The id in the document alone: no file, so NOT-READY, `no-file`.
-    got="$(accept_run "$accept_branch" "$tmp/doc-$doc_name-p3.md" "$tmp/doc-p3-row.md" "$doc_head")"
-    [[ "$got" == *" READY "* ]] \
-      && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: an id filed only in the $doc_name read READY on [$accept_branch]: [$got]"
-    contains "MUT-LEDGER-DOC-COUNTED-AS-FINDING $doc_name [$accept_branch]" "$got" " NOT-READY "
-    contains "MUT-LEDGER-DOC-COUNTED-AS-FINDING $doc_name [$accept_branch]" "$got" "no-file:DOC-P3"
-    [[ "$got" == *GH-UNSTUBBED* ]] \
-      && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: the audit made a call this case does not model: [$got]"
+  for doc_row_kind in deferred sec; do
+    doc_row_file="$tmp/doc-p3-$doc_row_kind-row.md"
+    for doc_name in readme process; do
+      case "$doc_name" in
+        readme)  doc_head="$doc_readme_head" ;;
+        process) doc_head="$doc_process_head" ;;
+      esac
+      # The id in the document alone: no file, so NOT-READY, `no-file`.
+      got="$(accept_run "$accept_branch" "$tmp/doc-$doc_name-p3.md" "$doc_row_file" "$doc_head")"
+      [[ "$got" == *" READY "* ]] \
+        && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: an id filed only in the $doc_name ($doc_row_kind) read READY on [$accept_branch]: [$got]"
+      contains "MUT-LEDGER-DOC-COUNTED-AS-FINDING $doc_row_kind $doc_name [$accept_branch]" "$got" " NOT-READY "
+      contains "MUT-LEDGER-DOC-COUNTED-AS-FINDING $doc_row_kind $doc_name [$accept_branch]" "$got" "no-file:DOC-P3"
+      [[ "$got" == *GH-UNSTUBBED* ]] \
+        && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: the audit made a call this case does not model: [$got]"
+    done
+    # A proper file beside the README carrying the same id: one file, READY.
+    got="$(accept_run "$accept_branch" "$tmp/doc-filed-p3.md" "$doc_row_file" "$doc_filed_head")"
+    contains "MUT-LEDGER-DOC-EXEMPTION-OVERREACH $doc_row_kind [$accept_branch]" "$got" " READY "
+    expect "MUT-LEDGER-DOC-EXEMPTION-OVERREACH $doc_row_kind status [$accept_branch]" "${got%%|*}" 0
+    [[ "$got" == *no-file:* || "$got" == *duplicate-file:* || "$got" == *NOT-READY* \
+       || "$got" == *GH-UNSTUBBED* ]] \
+      && error "MUT-LEDGER-DOC-EXEMPTION-OVERREACH: a properly filed P3 beside the README ($doc_row_kind) blocked on [$accept_branch]: [$got]"
   done
-  # A proper file beside the README carrying the same id: one file, READY.
-  got="$(accept_run "$accept_branch" "$tmp/doc-filed-p3.md" "$tmp/doc-p3-row.md" "$doc_filed_head")"
-  contains "MUT-LEDGER-DOC-EXEMPTION-OVERREACH [$accept_branch]" "$got" " READY "
-  expect "MUT-LEDGER-DOC-EXEMPTION-OVERREACH status [$accept_branch]" "${got%%|*}" 0
-  [[ "$got" == *no-file:* || "$got" == *duplicate-file:* || "$got" == *NOT-READY* \
-     || "$got" == *GH-UNSTUBBED* ]] \
-    && error "MUT-LEDGER-DOC-EXEMPTION-OVERREACH: a properly filed P3 beside the README blocked on [$accept_branch]: [$got]"
 done
 
 # --- one id is one finding, in the review too, through main ------------------------------------------

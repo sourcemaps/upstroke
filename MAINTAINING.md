@@ -134,11 +134,14 @@ source, documentation, workflows, release machinery and this file.
    - A relevant finding that is not serious is fixed at the author's discretion or logged as tech
      debt: a ledger row with a stable id, an honest failure sequence, and disposition `deferred`
      or `accepted-risk`. A P3, in every lane, may be recorded as `accepted-risk`, by the owner's
-     ruling of 2026-11-13: it is filed under `findings/` like every open finding, with
-     `disposition: accepted-risk`, and the audit accepts it without the owner's read, provided its
-     ledger row records the review's severity. A P2 or higher recorded as `accepted-risk` is still
-     the owner's call. The two rules that
-     outrank the label (below) are unchanged, so a witnessed or `MUST` P3 is still fixed.
+     ruling of 2026-11-13 (amended 2026-12-14): for non-`security-trust` P3s, the ledger row in the
+     pull request body is the permanent record and no file under `findings/` is required (keep
+     `findings/` for `deferred` backlog work and `security-trust` findings); the audit accepts it
+     without the owner's read, provided its ledger row records the review's severity. A
+     `security-trust` P3 recorded as `accepted-risk` is still filed under `findings/` like every
+     other open finding. A P2 or higher recorded as `accepted-risk` is still the owner's call. The
+     two rules that outrank the label (below) are unchanged, so a witnessed or `MUST` P3 is still
+     fixed.
    - A finding that is **not relevant to the change** — pre-existing, out of scope, or against an
      unswept file under a transitional standard (`standards/SWEEP.md`) — is logged the same way or
      `rejected` with the reason, and blocks nothing.
@@ -148,11 +151,13 @@ source, documentation, workflows, release machinery and this file.
      showing the evidence invalid: a `MUST` the code does not breach, a witness that does not
      reproduce on the head.
 
-   **Every open finding gets its own file, and the file is deleted when it is resolved.** One file
+   **Every deferred finding (and every `security-trust` or P2+ `accepted-risk` finding) gets its
+   own file, and the file is deleted when it is resolved.** One file
    per finding, never one per pull request and never one per review pass: a pass that returns six
-   findings produces six files. Severity leads the filename so `findings/` sorts worst
+   deferred findings produces six files. Severity leads the filename so `findings/` sorts worst
    first and an `ls` is the outstanding work; name and shape them as `findings/README.md`
-   states. A finding fixed before merge needs no file at all — the body's ledger row is its
+   states. A finding fixed before merge, or an unwitnessed, non-`MUST`, non-`security-trust` P3
+   recorded `accepted-risk`, needs no file at all — the body's ledger row is its
    permanent record, and that row is required whatever the disposition. The same ledger up to
    2026-09-04, closed to new sections, left master on 2026-11-24 and is read at
    `48f2af7a:reviews/FINDINGS.md` since; its section numbers are cited from source and design and
@@ -597,8 +602,9 @@ request's lane from its branch prefix alone, counts only the owner's review comm
 bound to that head is the enqueue itself, which names the commit), and with `--enqueue` adds
 each ready pull request to the queue in the order its arguments give, so the caller states the
 priority. A finding a lane need not fix is filed, one file per finding under `findings/`, with a
-`deferred` ledger row, or, for an unwitnessed, non-`MUST` P3, an `accepted-risk` row recording the
-review's own severity, which the audit accepts without the owner's read. A witnessed defect or a
+`deferred` ledger row; an unwitnessed, non-`MUST` P3 may instead take an `accepted-risk` row
+recording the review's own severity, which the audit accepts without the owner's read (ledger-only
+with no `findings/` file required unless the category is `security-trust`). A witnessed defect or a
 `MUST` deviation is fixed whatever its label, as step 5 says.
 
 **Trust boundary.** There is one trusted same-repository writer: the owner. A pull request can
