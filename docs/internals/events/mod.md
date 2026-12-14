@@ -103,12 +103,16 @@ A policy refusal that must finish the paid attempt and park the
 task atomically. Without this, a crash between `attempt_finished`
 and the separate question/parking events can replay the task as
 pending and pay for the same known-unreviewable attempt again.
+Defaults to `None` when absent on deserialization and is omitted from
+serialized JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub enum EventBody` › `AttemptFinished` › `transition: Option<Box<AttemptTransition>>,`
 
 The ladder decision caused by this failed attempt. It is part of
 the same durable append as the attempt record: a crash must not
 replay a known failure as pending work on its old rung.
+Defaults to `None` when absent on deserialization and is omitted from
+serialized JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub enum EventBody` › `AttemptFinished` › `prepared_commit: Option<Box<PreparedCommit>>,`
 
@@ -116,6 +120,8 @@ The exact commit object prepared from the reviewed index for a
 successful attempt. Creating the object does not move a ref; the
 event is therefore durable before the branch advances, and resume
 can finish either side of that CAS without re-running paid work.
+Defaults to `None` when absent on deserialization and is omitted from
+serialized JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub enum EventBody` › `AttemptInterrupted {`
 
@@ -217,6 +223,8 @@ inside the normalized plan. It cannot authenticate that file against
 itself. Fresh schema-3 runs record this independent byte digest; legacy
 runs establish it on their first schema-3 resume after comparing the
 old snapshot with a canonical serialization of the validated source.
+Defaults to `None` when absent on deserialization and is omitted from
+serialized JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub struct RunStarted` › `pub private_dir: String,`
 
@@ -237,6 +245,7 @@ execution identity: changing today's config must not make the back half
 of a resumed run think harder or less hard than the front half. `None`
 means a legacy log predating this record; its first resume re-derives,
 warns, and establishes the value in [`RunResumed::effort_policy`].
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct RunStarted` › `pub gate_cmds: Option<Vec<GateSummary>>,`
 
@@ -280,7 +289,8 @@ which is emphatically **not** the same as saying there were none. A
 default-constructed plan has no primary, and every reader treats that as
 `review = { enabled = false }`; a resume that made that mistake would
 finish the run with verification silently switched off. Absent means
-re-derive and say so.
+re-derive and say so. Defaults to `None` when absent on deserialization
+(`#[serde(default)]`).
 
 ## `pub struct ChainSummary {`
 
@@ -291,7 +301,8 @@ One task's resolved escalation chain, as it stood when the run started.
 The exact binding each rung resolved to at pre-flight, aligned with
 `tiers`. `None` means a schema-1 log predating this snapshot; its first
 schema-2 resume re-derives once, warns, and records the result on
-[`RunResumed::chains`]. `Some([])` is a real empty chain list.
+[`RunResumed::chains`]. `Some([])` is a real empty chain list. Defaults
+to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct BindingSummary {`
 
@@ -328,6 +339,8 @@ Attempts that were in flight when the previous process died.
 Uncommitted paths this resume threw away: a dead agent's half-written
 edits (§14). Recorded rather than only warned about, so someone reading
 the run tomorrow can still see that work was discarded and what it was.
+Defaults to an empty list (`[]`) when absent on deserialization
+(`#[serde(default)]`).
 
 ## `pub struct RunResumed` › `pub gates: Option<Vec<GateSummary>>,`
 
@@ -351,6 +364,7 @@ worth warning about rather than a silent new standard.
 
 Folds to no state, like `capacity_snapshot`: its reader is the *next*
 resume, which takes it from the log directly ([`recorded_gates`]).
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct RunResumed` › `pub effort_policy: Option<ResolvedEffortPolicy>,`
 
@@ -358,7 +372,8 @@ The effort policy established by the first resume of a legacy log.
 
 Current runs record this on `run_started`, so ordinary resumes leave it
 `None`. Once an old log establishes a value here, later resumes use the
-first recorded value and never re-derive it again.
+first recorded value and never re-derive it again. Defaults to `None`
+when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct RunResumed` › `pub reviews: Option<crate::review::ReviewPlan>,`
 
@@ -369,19 +384,23 @@ Current runs record this on `run_started`. An older run has to derive
 the missing plan once, but leaving that derivation only in memory lets
 every later resume silently adopt a different reviewer or timeout.
 The first resume therefore appends the plan it established; later
-resumes read the first recorded value and leave this `None`.
+resumes read the first recorded value and leave this `None`. Defaults
+to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct RunResumed` › `pub chains: Option<Vec<ChainSummary>>,`
 
 The resolved chain bindings established by the first schema-2 resume of
 a schema-1 log. Current runs carry them on `run_started`; later resumes
-use the first recorded snapshot and leave this `None`.
+use the first recorded snapshot and leave this `None`. Defaults to
+`None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct RunResumed` › `pub normalized_plan_digest: Option<String>,`
 
 Exact normalized-plan byte digest established by the first schema-3
 resume of a legacy run. Current runs carry it in `run_started`, and
 subsequent resumes leave this absent so the first authority wins.
+Defaults to `None` when absent on deserialization and is omitted from
+serialized JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub struct RunSchemaUpgraded {`
 
@@ -390,26 +409,31 @@ A schema transition appended to an old run without rewriting its beginning.
 ## `pub struct AttemptStarted` › `pub adapter: Option<String>,`
 
 Adapter id used for this attempt. `agent` remains for wire compatibility.
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct AttemptStarted` › `pub preflight_cli_version: Option<String>,`
 
 CLI version observed during pre-flight; this is not a per-attempt probe.
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct AttemptStarted` › `pub effort: Option<Effort>,`
 
-Resolved effort passed to the adapter.
+Resolved effort passed to the adapter. Defaults to `None` when absent
+on deserialization (`#[serde(default)]`).
 
 ## `pub struct AttemptStarted` › `pub selection_origin: Option<SelectionOrigin>,`
 
 Why this binding was selected. `None` means an old log did not record
 this fact; `unknown` deliberately is not a value writers can emit.
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct AttemptStarted` › `pub pool: Option<String>,`
 
 The capacity pool this attempt draws on (§13), recorded before the
 spawn so an attempt the engine died inside can still be attributed: it
 really ran and really drained a subscription, and the settlement record
-has no other way to know which.
+has no other way to know which. Defaults to `None` when absent on
+deserialization (`#[serde(default)]`).
 
 ## `pub struct AttemptStarted` › `pub resume_session: Option<String>,`
 
@@ -440,8 +464,9 @@ gates failed first and nothing was reviewed.
 A list rather than the single `review_model`/`review_cost_usd` pair it
 replaces: §11.5 generalizes review into a list of passes, and a
 second-opinion verdict has to be attributable to the model that gave it.
-Logs written before step 9 read back with this empty — their review
-spend does not replay, which is the price of the shape being right.
+Logs written before step 9 (where this field is absent) read back with
+an empty list (`[]`, via `#[serde(default)]`) — their review spend does
+not replay, which is the price of the shape being right.
 
 ## `pub struct AttemptRecord` › `pub usage: Option<crate::ir::Usage>,`
 
@@ -547,21 +572,25 @@ The lens that ran — `review` or `second-opinion`.
 ## `pub struct ReviewRecord` › `pub adapter: Option<String>,`
 
 Adapter id used for this pass. `agent` remains for wire compatibility.
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct ReviewRecord` › `pub preflight_cli_version: Option<String>,`
 
 CLI version observed during pre-flight; this is not a per-pass probe.
+Defaults to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct ReviewRecord` › `pub effort: Option<Effort>,`
 
-Resolved review effort passed to the adapter.
+Resolved review effort passed to the adapter. Defaults to `None` when
+absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct ReviewRecord` › `pub pool: Option<String>,`
 
 Which capacity pool this pass drained (§13). A cross-vendor second
 opinion draws on a *different* subscription than the implementer, so a
 per-pool ledger that read only the implementer's line would attribute
-the whole attempt to one pool that did not pay for all of it.
+the whole attempt to one pool that did not pay for all of it. Defaults
+to `None` when absent on deserialization (`#[serde(default)]`).
 
 ## `pub struct ReviewRecord` › `pub cost_usd: Option<f64>,`
 
@@ -668,7 +697,9 @@ resume cannot rewrite which task the report blames.
 ## `pub struct QuestionAnswered` › `pub decline_halts_run: Option<bool>,`
 
 The halt policy frozen when a decline became durable. `None` is a
-legacy answer whose older writer did not record the policy.
+legacy answer whose older writer did not record the policy. Defaults to
+`None` when absent on deserialization and is omitted from serialized
+JSON when `None` (`#[serde(default, skip_serializing_if = "Option::is_none")]`).
 
 ## `pub struct QuestionAnswered` › `pub via: String,`
 
