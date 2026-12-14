@@ -149,20 +149,23 @@ Every question raised, with its answer where one arrived (§12).
 
 ## `pub struct RunReport` › `pub budget_stop: Option<events::BudgetExceeded>,`
 
-The §13 ceiling that stopped the run, if one did.
+The §13 ceiling that stopped the run, if one did. Defaults to `None` when
+absent in an older `report.json` (`#[serde(default)]`).
 
 ## `pub struct RunReport` › `pub pool_drain: Vec<PoolDrainRow>,`
 
 What each pool drained (§13), folded from this run's own attempts: each
 attempt record, and each review pass it carries, in the pool it names
 (`capacity::drain_of`). A schema-4 report also counts each integration review
-pass that names a pool, once (`from_topology`, below).
+pass that names a pool, once (`from_topology`, below). Defaults to an empty
+list (`[]`) when absent in an older `report.json` (`#[serde(default)]`).
 
 ## `pub struct RunReport` › `pub running: bool,`
 
 Whether an engine is driving this run right now. A live run must not be
 rendered as a finished one: its in-flight attempt has not failed, and
-the tasks queued behind it have not been skipped.
+the tasks queued behind it have not been skipped. Defaults to `false` when
+absent in an older `report.json` (`#[serde(default)]`).
 
 ## `pub struct RunReport` › `pub interrupted: bool,`
 
@@ -176,6 +179,7 @@ rather than derived, exactly as `running` is.
 
 Not to be confused with `RunStatus::interrupted`, which is a `u32`
 counting the attempts that were cut off mid-flight. This is the yes/no.
+Defaults to `false` when absent in an older `report.json` (`#[serde(default)]`).
 
 ## `pub struct RunReport` › `pub questions_in_log: bool,`
 
