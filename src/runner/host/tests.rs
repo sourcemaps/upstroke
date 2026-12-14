@@ -1422,7 +1422,10 @@ fn every_credential_supplied_role_composes_one_environment_per_binding() {
         }
     }
     let _ = std::fs::remove_dir_all(&workspace);
-    assert_eq!(cells, 9, "three bound roles x three shipped bindings");
+    assert_eq!(
+        cells, 9,
+        "three bound roles x three bindings with a credential location"
+    );
 }
 
 #[test]
@@ -3711,11 +3714,14 @@ fn every_production_invocation_identity_reaches_the_containment_points() {
 #[test]
 fn every_shipped_agent_binding_reaches_the_containment_points() {
     let points = per_spawn_points();
-    let roster: Vec<&str> = CREDENTIAL_LOCATIONS.iter().map(|(id, _)| *id).collect();
+    let roster: Vec<&str> = crate::agent::ADAPTERS
+        .iter()
+        .map(|adapter| adapter.id())
+        .collect();
     assert_eq!(
         roster.len(),
-        3,
-        "the shipped adapters host-v1 supplies credentials for: {roster:?}"
+        4,
+        "the shipped adapters, as the adapter registry lists them: {roster:?}"
     );
     assert!(
         roster.contains(&claude::ADAPTER_ID),
@@ -5854,7 +5860,7 @@ fn a_program_is_resolved_once_per_spawn_before_any_of_it_and_never_before_compos
 
 #[test]
 fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 9] = [
         "cmd",
         "sh",
         "bash",
@@ -5863,6 +5869,7 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
         "claude",
         "codex",
         "copilot",
+        "agy",
     ];
     for shell in [
         ShellKind::Cmd,
@@ -5881,6 +5888,16 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
         assert!(
             NAMES.contains(&shell.spec("exit 0").program.as_str()),
             "a shell ships a program this grid does not carry: {shell:?}"
+        );
+    }
+    for adapter in crate::agent::ADAPTERS {
+        let id = adapter.id();
+        let command = adapter
+            .build(&transparency_run(id, None))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert!(
+            NAMES.contains(&command.program.as_str()),
+            "the {id} adapter ships a program this grid does not carry"
         );
     }
 
@@ -5908,7 +5925,7 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
     assert_eq!(
         resolved.len(),
         NAMES.len(),
-        "eight names reached fewer than eight files: {resolved:?}"
+        "nine names reached fewer than nine files: {resolved:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
