@@ -1132,7 +1132,7 @@ pub(crate) mod tests {
         const ATTEMPTS: u32 = 3;
         const GATES: u32 = 4;
         const SEQUENCES: u32 = 2;
-        const AGENTS: [&str; 3] = ["claude-code", "copilot", "codex"];
+        const AGENTS: [&str; 4] = ["claude-code", "copilot", "codex", "antigravity"];
 
         fn run_requests() -> Vec<RunnerRequest> {
             let mut requests: Vec<RunnerRequest> = Vec::new();
@@ -1163,7 +1163,7 @@ pub(crate) mod tests {
             }
             for task in 0..TASKS {
                 for attempt in 1..=ATTEMPTS {
-                    let agent = AgentId::new(AGENTS[((task + attempt) % 3) as usize]);
+                    let agent = AgentId::new(AGENTS[(task + attempt) as usize % AGENTS.len()]);
                     let key = TaskKey(task);
                     let generation = GenerationId(0);
                     let attempt_no = AttemptNumber(attempt);
@@ -1206,7 +1206,7 @@ pub(crate) mod tests {
                 );
                 push(
                     ExecutionRole::Review,
-                    Some(AgentId::new(AGENTS[(sequence % 3) as usize])),
+                    Some(AgentId::new(AGENTS[sequence as usize % AGENTS.len()])),
                     InvocationId::sequence(SequenceId(sequence), SequenceRole::ReviewPass(0), 0),
                 );
             }
@@ -1219,7 +1219,7 @@ pub(crate) mod tests {
             + (TASKS * ATTEMPTS * (1 + GATES + 1)) as usize
             + (SEQUENCES * 2) as usize;
         assert_eq!(requests.len(), expected, "the grid is the size it claims");
-        assert_eq!(expected, 134, "a run's worth of processes, not a handful");
+        assert_eq!(expected, 135, "a run's worth of processes, not a handful");
 
         let ids: std::collections::BTreeSet<String> = requests
             .iter()
@@ -1970,6 +1970,7 @@ pub(crate) mod tests {
             "src/agent/claude.rs",
             "src/agent/copilot.rs",
             "src/agent/codex.rs",
+            "src/agent/antigravity.rs",
             "src/agent/bin.rs",
             "src/capacity.rs",
             "src/connect.rs",
@@ -2022,6 +2023,7 @@ pub(crate) mod tests {
             "src/agent/claude.rs",
             "src/agent/copilot.rs",
             "src/agent/codex.rs",
+            "src/agent/antigravity.rs",
         ] {
             let source = std::fs::read_to_string(root.join(adapter)).expect("read adapter");
             let code = crate::effects::production_code(&source);
@@ -2884,17 +2886,19 @@ fn charge_allowance(&mut self) {}
             Vec::new(),
             vec!["app-server".to_owned()],
         ];
-        for id in ["claude-code", "codex", "copilot"] {
+        for id in ["claude-code", "codex", "copilot", "antigravity"] {
             for resume in [None, Some("session-1")] {
                 argument_vectors.push(match id {
                     "claude-code" => crate::agent::claude::build_args(&run(id, resume)),
                     "codex" => crate::agent::codex::build_args(&run(id, resume)),
+                    "antigravity" => crate::agent::antigravity::build_args(&run(id, resume))
+                        .expect("valid fixture"),
                     _ => crate::agent::copilot::build_args(&run(id, resume)),
                 });
             }
         }
         assert!(
-            argument_vectors.len() >= 14,
+            argument_vectors.len() >= 16,
             "the argument vectors are production's own: {}",
             argument_vectors.len()
         );

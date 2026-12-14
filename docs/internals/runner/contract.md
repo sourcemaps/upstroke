@@ -721,7 +721,7 @@ role, ordinal)".
 Integration transactions — the packet's second form,
 "(sequence, role, ordinal)", whose roles exclude worker.
 
-## `fn run_requests() -> Vec<RunnerRequest>` › `Some(AgentId::new(AGENTS[(sequence % 3) as usize])),`
+## `fn run_requests() -> Vec<RunnerRequest>` › `Some(AgentId::new(AGENTS[sequence as usize % AGENTS.len()])),`
 
 A reviewer is an agent CLI in this form too, so it
 carries its agent. A grid whose sequence reviews bound
