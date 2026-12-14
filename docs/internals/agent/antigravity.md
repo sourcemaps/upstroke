@@ -9,11 +9,158 @@ history. Search each backticked heading fragment separately in the source.
 
 ## Module
 
-Antigravity CLI (`agy`) adapter for Gemini models (DESIGN.md §16). The prompt goes on stdin, with
-no `--print` or `-p`, and the permissions travel as one inline `--settings` object, so this module
-writes no file. An effort level the pinned Gemini 4 model does not support is refused when the
-command is built, before anything is spent.
+Antigravity CLI (`agy`) adapter for Gemini models (DESIGN.md §16). What these notes say the CLI
+does was measured on `agy 1.5.30` on Linux in December 2026.
 
-`agy 1.5.30` writes its `--help` text to stderr and nothing to stdout, so `checked_help` reads
-stderr when stdout is blank. Its `--input-format` line also mentions `--output-format stream-json`,
-so `option_advertises` looks for an option's value only in the block that declares that option.
+**The prompt goes on stdin, and there is no `--print` or `-p`.** Those flags take the prompt as
+their value: `--print` placed before `--output-format` took that flag for the prompt and exited 2.
+With neither, `--output-format stream-json --input-format text --disable-slash-commands` reads the
+whole prompt from stdin, a leading `-` or `/` included, on a fresh and on a resumed conversation.
+`build` leaves the command's stdin empty; the payload is the trait's default `stdin_payload`.
+
+The permissions are one inline `--settings` object, so this module writes no file and can `forbid`
+the three governed lints. `discover` starts no process: `agy models` fetches its list over the
+network, so the auth state stays `Unknown` and no model is listed.
+
+## `const REQUIRED_FLAGS: [&str; 7] = [`
+
+Every flag `build_args` adds of its own. One that a release dropped refuses the run at pre-flight,
+rather than failing attempts once the run is spending (§19).
+
+## `const REQUIRED_VALUES: [(&str, &str); 2] = [`
+
+The option values those flags must still offer: a flag that is advertised without the value this
+adapter passes breaks an attempt just as a missing flag does. `--effort` is checked against every
+level of the shared enum, by `super::missing_effort_levels`. That list is the CLI's, not a model's:
+`resolve_effort` holds what each model takes.
+
+## `mod probe_ordinal {`
+
+Which pre-flight process each identity is, named rather than counted, for the reason
+[`super::probe_request`] gives: `VERSION` is 0 and `HELP` is 1, and no other process is started.
+Copilot's adapter also keeps a `#[cfg(test)]` table of its ordinals here. This one has nothing
+test-only above `mod tests`: `every_early_stop_is_at_a_module` lists the files whose first
+`#[cfg(test)]` is on something other than a module, and this file stays off that list. So
+`the_version_and_help_probes_carry_distinct_identities_in_order` compares the two constants itself.
+
+## `fn checked_help(program: &str, help: &ProcessOutput) -> Result<String, UpstrokeError> {`
+
+`agy --help` exits 0 with all of its usage text on stderr and 0 bytes on stdout. So stdout is read
+when it holds text and stderr when stdout is blank, and both blank is a refusal. A help call that
+hit the output limit, timed out or exited non-zero is refused before either is read.
+
+## `fn option_advertises(help: &str, flag: &str, value: &str) -> bool {`
+
+Looks for a value only in the block that declares the option: the line whose first word is the
+flag, and the more deeply indented lines under it. The `--input-format` entry says it "requires
+--output-format stream-json", so a search of the whole help would still find `stream-json` after
+`--output-format` itself had lost it.
+
+## `fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>, UpstrokeError> {`
+
+Refuses, before the attempt's process starts, an effort the model would reject. `agy --help` offers
+one list of levels for every model, but the CLI exits 1 for `max` on `gemini-4-neon` and
+`gemini-4-hydrogen`, and for `xhigh` and `max` on `gemini-4-carbon`. The refusal names the levels
+the model has, and nothing is lowered in silence, so the effort a run records for these models is
+the one it used. This happens when a command is built, not at pre-flight: earlier attempts of the
+same run may already have spent.
+
+A name with the effort in it, such as `gemini-4-neon-high`, fixes that effort, and the CLI exits 1
+when `--effort` disagrees. Such a pin is refused if the profile asks for another level, or if the
+model lacks the pinned one, and the message recommends the unsuffixed base model. When the profile
+asks for the same level or for none, the pin goes through without `--effort`.
+
+A model this table does not know is passed on with `--effort` as given, and the CLI decides.
+
+## `struct SessionSettings {`
+
+The permission surface of one attempt (§20), passed inline and never saved by the CLI.
+`toolPermission` is `request-review` in both modes; with nobody to ask, the CLI denies what it
+would have asked about.
+
+- `ReadOnly` denies `write_file(*)` and `command(*)`. Such rules stopped writes inside and outside
+  the working directory and every command, while reading files still worked.
+- `Edit` allows `command(<gate>)` for each gate command, and denies `command(curl)` and
+  `command(wget)`. File edits need no rule. A command with no allow rule is denied anyway; the two
+  deny rules name the network tools outright.
+
+This adapter never adds `--dangerously-skip-permissions`, `--mode plan` or `--mode auto`. The first
+overrides `--settings`. Plan mode has no effect beside `--disable-slash-commands`: writes and
+commands both ran. Auto mode fell back to the default mode on a host that restricts user
+namespaces. A profile's `extra_args` are appended as they are, and nothing checks what they hold.
+
+## What these settings do not do
+
+- **Stop web searches.** The built-in `search_web` tool ran under `request-review`, and ran again
+  with a `search_web(*)` deny rule. This adapter therefore writes no rule for it; assume that a run
+  in either mode can send a query out.
+- **Keep `Edit` writes in the working directory.** A write to an absolute path outside it
+  succeeded. Confining an implementer is left to a boundary outside the CLI, such as the container
+  runner.
+- **Report every blocked action.** An action that an explicit deny rule stopped was missing from
+  `denied_actions`, and the run still ended `SUCCESS`. So a reviewer that tries to write is
+  stopped, but its attempt is not failed for trying.
+- **Leave an audit file.** The other adapters write `settings/<task>-<attempt>.json` (§15). This
+  one inherits the default `materialize_permissions`, which writes nothing and returns `None`.
+  Writing the file through a `RunDir` funnel is deferred to a follow-up, which keeps this module
+  under `#![forbid(` and out of `effects/allowlist.toml` and `CLASSIFIED_MODULES`.
+
+## `enum Conversation {`
+
+The session a later attempt may resume, read from the `conversation_id` of the `init` and `result`
+events. A blank id is ignored: when the CLI refuses a call before its conversation starts (an
+unknown model, or an effort the model lacks), the error result carries an empty one. The one error
+measured after `init` kept its id. Two different ids are a conflict, and a conflict gives
+`session_id: None`: a fresh start is safer than resuming a conversation that may be another one.
+
+## `fn parse_output(out: &ProcessOutput) -> Outcome {`
+
+Stdout is NDJSON: `init`, then `step_update` events, then a terminal `result`. A line that does not
+parse as an event is skipped, and the last `result` with a payload is the one read. The output limit
+and the timeout are answered first, whatever the stream says. The CLI reports tokens and no price,
+so `cost_usd` is `None`. On a resumed conversation its `usage` and `num_turns` were found to cover
+the earlier turns too, and they are recorded as reported.
+
+## `fn classify(`
+
+**A denied action fails the attempt.** When the CLI denies an action for want of approval it still
+exits 0 with `status: "SUCCESS"`, and lists the action in `result.denied_actions`. That is
+`AgentError`, naming the actions, and never `Completed`.
+
+**A failure never carries the response.** `result.response` reaches `Outcome.detail` only with
+`Completed`. `run_review` looks for a verdict in `detail` before it looks at the status, so a
+passing verdict inside a failed run would otherwise be accepted. A failure's detail comes from
+`result.error`, stderr or a fixed sentence.
+
+## `fn is_rate_limited(text: &str) -> bool {`
+
+`looks_rate_limited`, plus `resource exhausted` and `resource_exhausted` in any letter case. It is
+asked only about a failed run's `result.error` and stderr, so a successful task about rate limits
+does not read as an exhausted pool. No limit was reached while measuring, so the two added phrases
+are expected wording, not observed. No reset time is read: only Claude Code's messages have a reader
+for one, so a limited attempt is deferred without a known reset.
+
+## Credentials and runner scope
+
+**Host runs use the ambient `HOME`.** The CLI looks for its sign-in in the system keyring first
+and falls back to a file under `$HOME/.gemini/antigravity-cli`, and it has no variable of its own
+for that directory, so `credential_location` gives `None` for this agent. The measured host had no
+keyring service, so there another account meant starting upstroke with another `HOME`. A host with
+a working keyring was not measured, and another `HOME` may not change the account there. On Unix,
+another `HOME` also moves `util::user_upstroke_dir`: the default pools file, the machine's
+`upstroke.toml` beside it and the default private root. Pooling accounts this way needs those paths
+given explicitly. `connect` and `capacity` take `--pools`, and `--config` names the repository's
+configuration, but `upstroke run` and `upstroke resume` have no flag for the pools file or the
+private root; only `pools_path` and `private_root` in `RunOptions` and `ResumeOptions` set those.
+
+A pool's `profile` does not help: pre-flight refuses one for any agent but Claude Code.
+
+**The host runner is not an isolation boundary.** `HOST-ROLES-GET-EVERY-AMBIENT-CREDENTIAL` is an
+open finding: every role of a host run inherits the credential values the operator exported. `HOME`
+goes to every role as well, so a gate can read `.gemini` too.
+
+**Containers are not signed in by a credential volume alone.** `.gemini` is in
+`DEFAULT_CREDENTIAL_HOMES`, so a configured mount that would expose the host's copy is refused. A
+credential volume for `antigravity` is mounted at `/upstroke/credentials/antigravity`, but the
+runner sets no variable that points the CLI there. Unless the image itself maps `$HOME/.gemini` to
+that path, this is unsupported.

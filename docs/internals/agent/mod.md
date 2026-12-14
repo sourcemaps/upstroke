@@ -18,9 +18,11 @@ is the living design authority.
 Agent adapters (DESIGN.md §8, §16): turn a `TaskRun` into a subprocess of
 an official agent CLI and parse what came back. Adapters never commit and
 never speak HTTP. Besides building commands and reading process output,
-each adapter's `materialize_permissions` writes a JSON file (`util::write_json`): Claude Code's is the
-settings file its command references; Copilot's and Codex's is an audit-only record, their permissions
-being argv flags. One file per agent.
+the three legacy adapters write a JSON file in `materialize_permissions` (`util::write_json`):
+Claude Code's is the settings file its command references; Copilot's and Codex's is an audit-only
+record, their permissions being argv flags. The Antigravity adapter writes no file: it passes its
+permissions inline, as session-only `--settings` JSON, and inherits the default
+`materialize_permissions`, which does nothing and returns `None`. One source file per agent.
 
 ## `#![deny(`
 
