@@ -7741,6 +7741,69 @@ fn a_budget_stop_records_a_ceiling_its_own_recorded_spend_reached() {
 }
 
 #[test]
+fn a_budget_exceeded_with_a_zero_or_negative_ceiling_is_refused() {
+    let fold = started();
+    let breach = |budget: BudgetKind, limit_usd: f64, spent_usd: f64| {
+        ev(TopologyEventBody::BudgetExceeded {
+            data: BudgetExceeded4 {
+                epoch: Epoch(0),
+                budget,
+                limit_usd,
+                spent_usd,
+                key: Some(ZETA),
+            },
+        })
+    };
+
+    for (budget, label, limit_usd, spent_usd) in [
+        (BudgetKind::Run, "zero run ceiling", 0.0, 0.0),
+        (BudgetKind::Run, "negative zero run ceiling", -0.0, 0.0),
+        (
+            BudgetKind::Run,
+            "negative run ceiling with zero spend",
+            -1.0,
+            0.0,
+        ),
+        (
+            BudgetKind::Run,
+            "negative run ceiling with equal spend",
+            -1.0,
+            -1.0,
+        ),
+        (
+            BudgetKind::Run,
+            "negative run ceiling with lower spend",
+            -1.0,
+            -2.0,
+        ),
+        (BudgetKind::Task, "zero task ceiling", 0.0, 0.0),
+        (BudgetKind::Task, "negative task ceiling", -0.5, 0.0),
+    ] {
+        let FoldError::InconsistentRecord { kind, detail } =
+            refuse(&fold, &breach(budget, limit_usd, spent_usd))
+        else {
+            panic!("{label} is refused as an inconsistent record");
+        };
+        assert_eq!(kind, "budget_exceeded");
+        assert_eq!(
+            detail,
+            format!(
+                "it records a `{budget}` ceiling of {limit_usd}, and a budget ceiling is a \
+                 positive finite number of dollars"
+            ),
+            "{label}"
+        );
+    }
+
+    accepts(
+        &fold,
+        &breach(BudgetKind::Run, f64::MIN_POSITIVE, f64::MIN_POSITIVE),
+    );
+    accepts(&fold, &breach(BudgetKind::Run, 1.0, 1.0));
+    accepts(&fold, &breach(BudgetKind::Task, 1.0, 1.0));
+}
+
+#[test]
 fn a_wait_never_elapses_under_a_halt_or_a_budget_stop() {
     let base = sha("base");
     let elapsed = ev(TopologyEventBody::DeferWaitElapsed {
