@@ -123,7 +123,12 @@ The v0.2 execution root is deliberately non-authoritative. A container receives 
 
 The `<repo-key>` is the first sixteen lowercase hexadecimal characters of the SHA-256 digest over
 `upstroke-repo-key-v1`, one NUL byte, and the encoded path bytes (`OsStr::as_encoded_bytes`) of the
-repository's canonical common Git directory, concatenated in that order.
+repository's canonical common Git directory, concatenated in that order. That directory is the path
+`git rev-parse --path-format=absolute --git-common-dir` prints in the managed base, resolved by
+`fs::canonicalize`. On Windows that resolution is a verbatim path, and its verbatim prefix comes off
+before the bytes are taken: `\\?\C:\repos\upstroke\.git` is hashed as `C:\repos\upstroke\.git`,
+`\\?\UNC\server\share\upstroke\.git` as `\\server\share\upstroke\.git`, and a path with any other
+prefix as resolved. Elsewhere the resolved path is hashed unchanged.
 
 The execution root is created only when the managed base is a real directory, the chain from the authorized private root down to the root carries no symlink or reparse point and no regular file, the canonical root is inside no repository worktree, and no foreign worktree is inside it. A run id is one plain path component, so the path recorded above is the only one it can name. Every create, reclaim and delete revalidates all of that before entering its effect funnel, and re-checks the chain inside the funnel, after its before-hook and immediately before the effect.
 
