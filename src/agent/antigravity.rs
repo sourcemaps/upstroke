@@ -8,14 +8,15 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::bin::{self, Invocation};
 use super::proc::ProcessOutput;
-use super::{AgentAdapter, Caps, Discovery, TaskRun, probe_request};
+use super::{AgentAdapter, Caps, Discovery, TaskRun, looks_rate_limited, probe_request};
 use crate::error::UpstrokeError;
-use crate::ir::{Effort, Outcome, OutcomeStatus, PermissionMode};
+use crate::ir::{Effort, Outcome, OutcomeStatus, PermissionMode, Usage};
 use crate::runner::{CommandSpec, Runner};
+use crate::util;
 
 pub const ADAPTER_ID: &str = "antigravity";
 
@@ -322,8 +323,70 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
     })
 }
 
+#[derive(Deserialize)]
+struct StreamEvent {
+    event: Option<String>,
+    conversation_id: Option<String>,
+    result: Option<ResultPayload>,
+}
+
+#[derive(Deserialize)]
+struct ResultPayload {
+    conversation_id: Option<String>,
+    status: Option<String>,
+    response: Option<String>,
+    error: Option<String>,
+    num_turns: Option<u32>,
+    usage: Option<RawUsage>,
+    denied_actions: Option<Vec<DeniedAction>>,
+}
+
+#[derive(Deserialize)]
+struct RawUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    cache_read_tokens: Option<u64>,
+    thinking_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct DeniedAction {
+    action: Option<String>,
+    display_name: Option<String>,
+}
+
+enum Conversation {
+    Unset,
+    Seen(String),
+    Conflict,
+}
+
+impl Conversation {
+    fn observe(self, id: Option<&str>) -> Self {
+        let Some(id) = present(id) else {
+            return self;
+        };
+        match self {
+            Self::Unset => Self::Seen(id.to_owned()),
+            Self::Seen(seen) if seen == id => Self::Seen(seen),
+            Self::Seen(_) | Self::Conflict => Self::Conflict,
+        }
+    }
+
+    fn resumable(self) -> Option<String> {
+        match self {
+            Self::Seen(id) => Some(id),
+            Self::Unset | Self::Conflict => None,
+        }
+    }
+}
+
+fn present(text: Option<&str>) -> Option<&str> {
+    text.map(str::trim).filter(|text| !text.is_empty())
+}
+
 fn parse_output(out: &ProcessOutput) -> Outcome {
-    Outcome {
+    let mut outcome = Outcome {
         status: OutcomeStatus::AgentError,
         diff: String::new(),
         detail: None,
@@ -332,5 +395,132 @@ fn parse_output(out: &ProcessOutput) -> Outcome {
         cost_usd: None,
         transcript_path: PathBuf::new(),
         duration: out.duration,
+    };
+
+    if out.output_limited {
+        outcome.status = OutcomeStatus::AgentError;
+        outcome.detail = Some("agent exceeded the stdout/stderr output limit".to_owned());
+        return outcome;
+    }
+
+    if out.timed_out {
+        outcome.status = OutcomeStatus::Timeout;
+        outcome.detail = Some("attempt exceeded its wall-clock timeout".to_owned());
+        return outcome;
+    }
+
+    let (conversation, result) = read_stream(&out.stdout);
+    outcome.session_id = conversation.resumable();
+    outcome.usage = result.as_ref().and_then(reported_usage);
+    (outcome.status, outcome.detail) = classify(out, result.as_ref());
+    outcome
+}
+
+fn read_stream(stdout: &str) -> (Conversation, Option<ResultPayload>) {
+    let mut conversation = Conversation::Unset;
+    let mut terminal = None;
+    let events = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter_map(|line| serde_json::from_str::<StreamEvent>(line).ok());
+    for event in events {
+        let result = match event.event.as_deref() {
+            Some("init") => None,
+            Some("result") => event.result,
+            _ => continue,
+        };
+        conversation = conversation.observe(event.conversation_id.as_deref());
+        if let Some(result) = result {
+            conversation = conversation.observe(result.conversation_id.as_deref());
+            terminal = Some(result);
+        }
+    }
+    (conversation, terminal)
+}
+
+fn reported_usage(result: &ResultPayload) -> Option<Usage> {
+    let raw = result.usage.as_ref();
+    if raw.is_none() && result.num_turns.is_none() {
+        return None;
+    }
+    Some(Usage {
+        input_tokens: raw.and_then(|usage| usage.input_tokens),
+        output_tokens: raw.and_then(|usage| usage.output_tokens),
+        cache_creation_input_tokens: None,
+        cache_read_input_tokens: raw.and_then(|usage| usage.cache_read_tokens),
+        num_turns: result.num_turns,
+        reasoning_output_tokens: raw.and_then(|usage| usage.thinking_tokens),
+    })
+}
+
+fn classify(
+    out: &ProcessOutput,
+    result: Option<&ResultPayload>,
+) -> (OutcomeStatus, Option<String>) {
+    let stderr = out.stderr.trim();
+    let error = result.and_then(|result| present(result.error.as_deref()));
+    if out.code != Some(0) {
+        return failed(error, stderr, format!("{CLI} exited with {:?}", out.code));
+    }
+
+    let Some(result) = result else {
+        let missing = format!("missing terminal result event in `{CLI}` output");
+        let detail = if stderr.is_empty() {
+            missing
+        } else {
+            format!("{missing}: {}", util::tail(stderr, 2000))
+        };
+        return (failure_status(None, stderr), Some(detail));
+    };
+
+    let denied = result.denied_actions.as_deref().unwrap_or_default();
+    if !denied.is_empty() {
+        let names: Vec<String> = denied.iter().map(denied_name).collect();
+        let detail = format!("{CLI} denied the agent's actions: {}", names.join(", "));
+        return (OutcomeStatus::AgentError, Some(detail));
+    }
+
+    if result.status.as_deref() != Some("SUCCESS") {
+        let status = present(result.status.as_deref()).unwrap_or("none");
+        let fallback = format!("{CLI} reported result status `{status}`, not `SUCCESS`");
+        return failed(error, stderr, fallback);
+    }
+
+    let response = present(result.response.as_deref()).map(str::to_owned);
+    (OutcomeStatus::Completed, response)
+}
+
+fn failed(error: Option<&str>, stderr: &str, fallback: String) -> (OutcomeStatus, Option<String>) {
+    let detail = match error {
+        Some(error) => error.to_owned(),
+        None if stderr.is_empty() => fallback,
+        None => util::tail(stderr, 2000),
+    };
+    (failure_status(error, stderr), Some(detail))
+}
+
+fn failure_status(error: Option<&str>, stderr: &str) -> OutcomeStatus {
+    if error.is_some_and(is_rate_limited) || is_rate_limited(stderr) {
+        OutcomeStatus::RateLimited
+    } else {
+        OutcomeStatus::AgentError
+    }
+}
+
+fn is_rate_limited(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    looks_rate_limited(text)
+        || lower.contains("resource exhausted")
+        || lower.contains("resource_exhausted")
+}
+
+fn denied_name(denied: &DeniedAction) -> String {
+    let action = present(denied.action.as_deref());
+    let display_name = present(denied.display_name.as_deref());
+    match (action, display_name) {
+        (Some(action), Some(display_name)) => format!("{action} ({display_name})"),
+        (Some(name), None) | (None, Some(name)) => name.to_owned(),
+        (None, None) => "an unnamed action".to_owned(),
     }
 }

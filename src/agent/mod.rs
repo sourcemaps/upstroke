@@ -7,6 +7,7 @@
 )]
 
 pub mod adapter;
+pub mod antigravity;
 pub mod bin;
 pub mod claude;
 pub mod codex;
