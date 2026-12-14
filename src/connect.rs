@@ -993,7 +993,7 @@ mod tests {
             .filter(|(_, held)| !held)
             .map(|(key, _)| *key)
             .collect();
-        let names: Vec<(&str, &str)> = ["claude-code", "copilot", "codex"]
+        let names: Vec<(&str, &str)> = ["claude-code", "copilot", "codex", "antigravity"]
             .map(|agent| (agent, default_pool_name(agent)))
             .to_vec();
 
@@ -1006,6 +1006,7 @@ mod tests {
                     ("claude-code", "claude-code"),
                     ("copilot", "copilot"),
                     ("codex", "codex"),
+                    ("antigravity", "antigravity"),
                 ],
             ),
             "{rule}: (pool keys the reader no longer reads, its warnings, the default pool \
