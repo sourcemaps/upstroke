@@ -563,7 +563,7 @@ every source census (`PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN`).
 
 ## `mod tests` › `const VOLUMES: &[(&str, &str)] = &[`
 
-The three shipped adapters, and a volume name per adapter. Every value
+Three of the shipped adapters, and a volume name per adapter. Every value
 distinct, so a swap between two of them is visible.
 
 ## `mod tests` › `fn image_base() -> Vec<(String, String)> {`
