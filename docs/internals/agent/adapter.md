@@ -11,7 +11,7 @@ as it is in the source, so the heading is the grep string that finds the code.
 The agent adapter contract and its registry: `AuthState`, `Discovery`, `Caps` and `TaskRun`;
 `probe_workspace` and `probe_request`; the `AgentAdapter` and `AdapterSource` traits,
 `BuiltinAdapters`, `ADAPTERS` and `by_id`; the help-text readers; the rate-limit and reset readers;
-and the tests that hold the three shipped adapters to one supervision table. `src/agent/mod.rs`
+and the tests that hold the four shipped adapters to one supervision table. `src/agent/mod.rs`
 re-exports it (`pub use adapter::*`), so `upstroke::agent::AgentAdapter` and the rest resolve at
 the root.
 
@@ -44,7 +44,8 @@ a credential (invariants 2 and 5).
 
 ## `pub struct Discovery` › `pub models: Vec<String>,`
 
-The models the CLI itself advertises. Empty on Claude Code and Copilot, whose adapters list none.
+The models the CLI itself advertises. Empty on Claude Code, Copilot and Antigravity, whose adapters
+list none.
 Codex's adapter reads its local roster from `debug models` and reports the slugs here; `connect`
 and `capacity` check a listing against the shipped catalog.
 
@@ -574,7 +575,7 @@ checks would still report `AgentError` and the cells would pass for the wrong re
 
 ## `mod tests` › `fn every_adapter_maps_every_supervision_result_the_same_way() {`
 
-Each adapter in `ADAPTERS` maps each of the grid's six supervision shapes to the same status (18
+Each adapter in `ADAPTERS` maps each of the grid's six supervision shapes to the same status (24
 cells, three distinct statuses). The supervisor's two flags are inputs to parsing: `output_limited`
 means stdout or stderr exceeded the output limit (the supervisor terminates a tree still running when
 that happens; a drain can also report it after the process has exited), and `timed_out` that the tree
@@ -612,7 +613,7 @@ whose identity said `shell` would be a non-slotted process wearing a slotted rol
 
 ## `fn an_agent_probe_request_is_slotted_names_its_agent_and_carries_the_probe_identity` › `let ids: std::collections::BTreeSet<String> = ADAPTERS`
 
-Each of the three shipped adapter ids gives a probe request, and the three are distinct identities
+Each of the four shipped adapter ids gives a probe request, and the four are distinct identities
 at the same ordinal: the target is a field, not decoration.
 
 ## `fn an_agent_probe_request_is_slotted_names_its_agent_and_carries_the_probe_identity` › `let ordinals: std::collections::BTreeSet<String> = (0..4)`
@@ -623,7 +624,7 @@ pre-flight that starts several processes, such as `--version` and then `--help`.
 ## `mod tests` › `fn a_probe_request_refuses_an_agent_id_that_would_not_survive_a_container_name() {`
 
 An id that could not survive in an invocation identity is refused rather than carried:
-`claude.code`, `clau de`, the empty id and `codex/../etc` are refused, and the three shipped ids and
+`claude.code`, `clau de`, the empty id and `codex/../etc` are refused, and the four shipped ids and
 `aider_2` accepted. An invocation id names a container and an intent file (`validate` in
 `src/runner/invocation.rs`), and `.` is the identity's own field separator.
 
@@ -1022,7 +1023,7 @@ A CLI this coordinator host does not have certifies anyway, because the boundary
 container case is "an image with version-pinned CLIs". For each adapter whose CLI `find_program`
 does not find here, `probe` certifies `9.9.9` and `build` succeeds.
 
-The premise is asserted rather than hoped for: with all three CLIs installed here the absence half
+The premise is asserted rather than hoped for: with all four CLIs installed here the absence half
 is unobservable, and a silent skip would measure nothing while looking green, so the test fails
 instead.
 
@@ -1034,8 +1035,8 @@ operator is told so, by name and by boundary. The runner's own refusal is assert
 It must name the CLI, the boundary that lacks it and the remedy. A bare `NotFound` names no boundary
 and no remedy, and cannot be diagnosed from a log.
 
-The premise, that this machine lacks at least one of the three, is asserted as in the sibling above,
-so a machine with all three installed fails instead of passing vacuously.
+The premise, that this machine lacks at least one of the four, is asserted as in the sibling above,
+so a machine with all four installed fails instead of passing vacuously.
 
 ## `fn a_cli_this_host_does_not_have_is_refused_by_name_and_by_boundary` › `assert!(`
 
@@ -1074,14 +1075,14 @@ on": **nothing is cached, so there is no key.** A cell keyed on nothing would, w
 one process, hand one boundary's answer to the other, and a cache of a constant is
 indistinguishable from no cache to a *behavioural* test even with two runners. So the claim is
 structural: an adapter that starts remembering an answer in a `static`, `thread_local!`, `OnceLock`
-or `LazyLock` written in `bin.rs` or one of the three adapters' source files fails here on that
+or `LazyLock` written in `bin.rs` or one of the four adapters' source files fails here on that
 line, before any behaviour depends on it. State held another way, such as a `Mutex` field added to
 an adapter struct, or declared in a file the checker does not read, such as `adapter.rs`, is not
 seen.
 
 The checker uses `effects::production_code`, which blanks comments and literals and removes
 test-only items, so a string constant containing `OnceLock` does not declare state. It reads
-`bin.rs` and the three adapters' source files, and first runs controls: inert comments and
+`bin.rs` and the four adapters' source files, and first runs controls: inert comments and
 literals, excluded test-only state, and four real holder declarations, alone and after the inert and
 test-only text, so a production declaration after a test-only item remains visible. The `static `
 needle skips a match preceded by an apostrophe, so a `'static` lifetime does not count as a static
@@ -1126,17 +1127,17 @@ test lives beside the resolution because writing a shim needs the effect allowan
 
 Each agent probe names **its own** agent, in its role, its `agent` field and its rendered identity.
 A fixture that probes one agent cannot tell this from a `probe_request` that filled the target with
-the first configured adapter's name, so this builds three, each checked against the name it was
+the first configured adapter's name, so this builds four, each checked against the name it was
 asked for rather than against another request. Both iteration orders, because "the first configured
 agent" is a property of order.
 
-## `fn each_agent_probe_request_names_its_own_agent_in_every_field` › `const NAMES: [&str; 3] = ["claude-code", "codex", "copilot"];`
+## `fn each_agent_probe_request_names_its_own_agent_in_every_field` › `const NAMES: [&str; 4] = ["antigravity", "claude-code", "codex", "copilot"];`
 
 Written here, not read from the adapter registry: the names are the expected values.
 
-## `fn each_agent_probe_request_names_its_own_agent_in_every_field` › `assert_eq!(roles.len(), 3, "{roles:?}");`
+## `fn each_agent_probe_request_names_its_own_agent_in_every_field` › `assert_eq!(roles.len(), 4, "{roles:?}");`
 
-Hostility as counts: three names in, three distinct values out of each field that carries one.
+Hostility as counts: four names in, four distinct values out of each field that carries one.
 
 ## `mod probe_identity_tests` › `fn use_sites(source: &str) -> Vec<String> {`
 
@@ -1199,6 +1200,7 @@ whose identity came from somewhere else.
 
 The number of source lines that contain `probe_request(`, rather than a number read from the table.
 
-## `fn every_probe_call_site_passes_its_own_ordinal_constant()` › `assert_eq!(total_sites, 12, "the adapters' probe call sites moved");`
+## `fn every_probe_call_site_passes_its_own_ordinal_constant()` › `assert_eq!(total_sites, 14, "the adapters' probe call sites moved");`
 
-Hostility as a count: 3 + 2 + 7 `probe_request(` lines across the three adapters.
+Hostility as a count: 3 + 2 + 7 + 2 `probe_request(` lines across the four adapters, in the order
+of the test's table: Claude Code, Copilot, Codex and Antigravity.
