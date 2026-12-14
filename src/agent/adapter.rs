@@ -19,7 +19,7 @@ use crate::runner::invocation::InvocationId;
 use crate::runner::{AgentId, CommandSpec, ExecutionRole, ProbeTarget, Runner, RunnerRequest};
 
 use super::proc::ProcessOutput;
-use super::{claude, codex, copilot};
+use super::{antigravity, claude, codex, copilot};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthState {
@@ -157,6 +157,7 @@ pub static ADAPTERS: &[&dyn AgentAdapter] = &[
     &claude::ClaudeCodeAdapter,
     &copilot::CopilotAdapter,
     &codex::CodexAdapter,
+    &antigravity::AntigravityAdapter,
 ];
 
 pub fn by_id(id: &str) -> Option<&'static dyn AgentAdapter> {
@@ -438,6 +439,7 @@ mod tests {
         assert!(by_id("claude-code").is_some());
         assert!(by_id("copilot").is_some());
         assert!(by_id("codex").is_some());
+        assert!(by_id("antigravity").is_some());
         assert!(by_id("aider").is_none(), "aider arrives in v0.2");
     }
 
@@ -452,6 +454,11 @@ mod tests {
                 r#"{"type":"thread.started","thread_id":"th-1"}"#,
                 r#"{"type":"item.completed","item":{"type":"agent_message","text":"done"}}"#,
                 r#"{"type":"turn.completed","usage":{"input_tokens":11,"output_tokens":7}}"#,
+            ]
+            .join("\n"),
+            "antigravity" => [
+                r#"{"event":"init","conversation_id":"c-1"}"#,
+                r#"{"event":"result","result":{"status":"SUCCESS","response":"done"}}"#,
             ]
             .join("\n"),
             other => panic!("an adapter shipped without an answer shape here: {other}"),
@@ -555,7 +562,7 @@ mod tests {
         }
 
         assert_eq!(GRID.len(), 6, "six supervision shapes");
-        assert_eq!(cells, 18, "every shipped adapter crossed with every shape");
+        assert_eq!(cells, 24, "every shipped adapter crossed with every shape");
         assert_eq!(
             statuses.len(),
             3,
@@ -618,7 +625,7 @@ mod tests {
             })
             .collect();
         assert_eq!(ids.len(), ADAPTERS.len());
-        assert_eq!(ids.len(), 3, "claude-code, copilot, codex");
+        assert_eq!(ids.len(), 4, "claude-code, copilot, codex, antigravity");
 
         let ordinals: std::collections::BTreeSet<String> = (0..4)
             .map(|ordinal| {
@@ -644,7 +651,7 @@ mod tests {
                 "`{id}` must not become an invocation identity"
             );
         }
-        for id in ["claude-code", "copilot", "codex", "aider_2"] {
+        for id in ["claude-code", "copilot", "codex", "antigravity", "aider_2"] {
             assert!(
                 probe_request(id, CommandSpec::new("x"), 0, Duration::from_secs(1)).is_ok(),
                 "`{id}` is a legal agent id"
@@ -1463,6 +1470,7 @@ mod built_program_tests {
             "claude-code" => "claude",
             "copilot" => "copilot",
             "codex" => "codex",
+            "antigravity" => "agy",
             other => panic!("an adapter shipped without a name in this table: {other}"),
         }
     }
@@ -1501,6 +1509,16 @@ mod built_program_tests {
                  --allow-tool <tool>\n  --deny-tool <tool>\n  --no-ask-user\n"
             }
             "codex" => "--json --sandbox --model -c, --config",
+            "agy" => {
+                "Usage of agy:\n  \
+                 --disable-slash-commands  Disable slash command and skill expansion\n  \
+                 --effort                  Reasoning effort (none|low|medium|high|xhigh|max)\n  \
+                 --input-format            Input format (text, stream-json)\n  \
+                 --model                   Model for the current CLI session\n  \
+                 --output-format           Output format (text, json, stream-json)\n  \
+                 --resume                  Alias for --conversation\n  \
+                 --settings                Settings for this session only, never saved\n"
+            }
             other => panic!("a CLI shipped without a help script: {other}"),
         }
     }
@@ -1813,6 +1831,7 @@ mod built_program_tests {
         const HOLDERS: [&str; 4] = ["static ", "thread_local!", "OnceLock", "LazyLock"];
 
         let sources = [
+            ("src/agent/antigravity.rs", include_str!("antigravity.rs")),
             ("src/agent/bin.rs", include_str!("bin.rs")),
             ("src/agent/claude.rs", include_str!("claude.rs")),
             ("src/agent/codex.rs", include_str!("codex.rs")),
@@ -1954,7 +1973,7 @@ mod probe_identity_tests {
             }
         }
 
-        const NAMES: [&str; 3] = ["claude-code", "codex", "copilot"];
+        const NAMES: [&str; 4] = ["antigravity", "claude-code", "codex", "copilot"];
         for order in [
             NAMES.to_vec(),
             NAMES.iter().rev().copied().collect::<Vec<_>>(),
@@ -1985,9 +2004,9 @@ mod probe_identity_tests {
                 agents.insert(request.agent.map(|agent| agent.as_str().to_owned()));
                 identities.insert(rendered);
             }
-            assert_eq!(roles.len(), 3, "{roles:?}");
-            assert_eq!(agents.len(), 3, "{agents:?}");
-            assert_eq!(identities.len(), 3, "{identities:?}");
+            assert_eq!(roles.len(), 4, "{roles:?}");
+            assert_eq!(agents.len(), 4, "{agents:?}");
+            assert_eq!(identities.len(), 4, "{identities:?}");
         }
     }
 
@@ -2068,6 +2087,13 @@ mod probe_identity_tests {
                 block_parts: &["CONFIG_BASE", "CONFIG_PER_SURFACE"],
                 call_sites: 7,
             },
+            Adapter {
+                name: "antigravity",
+                source: include_str!("antigravity.rs"),
+                declared: &["VERSION", "HELP"],
+                block_parts: &[],
+                call_sites: 2,
+            },
         ];
 
         let mut total_sites = 0_usize;
@@ -2144,6 +2170,6 @@ mod probe_identity_tests {
             );
             total_sites += calls;
         }
-        assert_eq!(total_sites, 12, "the adapters' probe call sites moved");
+        assert_eq!(total_sites, 14, "the adapters' probe call sites moved");
     }
 }

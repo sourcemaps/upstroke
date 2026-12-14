@@ -1756,6 +1756,7 @@ fn the_credential_location_is_the_bound_agents_and_no_others_value() {
         }
     }
     assert_eq!(credential_location(&AgentId::new("gemini")), None);
+    assert_eq!(credential_location(&AgentId::new("antigravity")), None);
 }
 
 fn handed_config_dirs(environment: &[String]) -> Vec<&str> {
@@ -2256,11 +2257,11 @@ fn the_runner_returns_the_childs_whole_output_for_every_production_request_shape
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(
-        cells, 16,
-        "3 adapters x 2 shapes x 2 roles, 3 probes, 1 gate"
+        cells, 21,
+        "4 adapters x 2 shapes x 2 roles, 4 probes, 1 gate"
     );
     assert_eq!(roles.len(), 4, "four roles: {roles:?}");
-    assert_eq!(agents.len(), 3, "all three shipped bindings: {agents:?}");
+    assert_eq!(agents.len(), 4, "all four shipped bindings: {agents:?}");
     assert!(
         argv_heads.contains("exec"),
         "Codex's own subcommand must be among the argument vectors sent: {argv_heads:?}"
@@ -2277,6 +2278,9 @@ fn build_args_for(id: &str, resume: Option<&str>) -> Vec<String> {
         "claude-code" => crate::agent::claude::build_args(&run),
         "codex" => crate::agent::codex::build_args(&run),
         "copilot" => crate::agent::copilot::build_args(&run),
+        "antigravity" => {
+            crate::agent::antigravity::build_args(&run).expect("valid transparency fixture")
+        }
         other => panic!("an adapter shipped without an entry here: {other}"),
     }
 }
