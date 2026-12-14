@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- `upstroke` can run Google's Antigravity CLI (`agy`) as the `antigravity` agent, and the catalog
+  holds `gemini-4-neon`, `gemini-4-carbon` and `gemini-4-hydrogen` for it at the frontier, mid and
+  small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions
+  go inline, as settings for that session only. An action the CLI reports as denied fails the
+  attempt, and `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks
+  is refused when the attempt's command is built, naming the levels it has. Limits: those settings
+  cannot turn off the CLI's built-in web search, in either a read-only or an edit profile; an edit
+  profile's writes are not confined to the working directory on the host runner; no reset time is
+  read from a rate-limit message; a pool's `profile` is refused for this agent; and in a container,
+  a credential volume alone does not sign the CLI in. `.gemini` under the home directory joins the
+  host credential locations a configured container mount may not expose.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
