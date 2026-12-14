@@ -524,3 +524,439 @@ fn denied_name(denied: &DeniedAction) -> String {
         (None, None) => "an unnamed action".to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{Sender, channel};
+
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::agent::AuthState;
+    use crate::ir::WorkerProfile;
+    use crate::runner::contract::tests::InlineRunner;
+    use crate::runner::{RunnerError, RunnerRequest};
+
+    const HELP: &str = concat!(
+        "Usage of agy:\n",
+        "  --disable-slash-commands        Disable slash command and skill expansion ",
+        "in print mode\n",
+        "  --effort                        Reasoning effort for the current CLI session ",
+        "(none|low|medium|high|xhigh|max)\n",
+        "  --input-format                  Input format for print mode (text, stream-json). ",
+        "stream-json reads one NDJSON message per line from stdin and runs a turn for each; ",
+        "it requires --output-format stream-json (default text)\n",
+        "  --model                         Model for the current CLI session\n",
+        "  --output-format                 Output format for print mode ",
+        "(text, json, stream-json) (default text)\n",
+        "  --resume                        Alias for --conversation\n",
+        "  --settings                      Settings for this session only, never saved: ",
+        "a JSON object of settings.json keys, inline or as a file path\n",
+        "\nAvailable subcommands:\n",
+        "  acp             Start the Agent Client Protocol (ACP) stdio server\n",
+        "  models          List available models\n",
+    );
+
+    struct ScriptedAgy {
+        version: Option<ProcessOutput>,
+        help: ProcessOutput,
+        asked: Sender<RunnerRequest>,
+    }
+
+    impl InlineRunner for ScriptedAgy {
+        fn run_inline(&self, request: &RunnerRequest) -> Result<ProcessOutput, RunnerError> {
+            self.asked
+                .send(request.clone())
+                .expect("the test still holds the receiver");
+            assert_eq!(request.command.program, "agy");
+            let answer = match request.command.args.join(" ").as_str() {
+                "--version" => self.version.clone(),
+                "--help" => Some(self.help.clone()),
+                other => panic!("`agy {other}` is not scripted"),
+            };
+            answer.ok_or_else(|| {
+                let cause = UpstrokeError::Agent {
+                    message: "nothing of that name is in this boundary".to_owned(),
+                };
+                RunnerError::never_started(&request.invocation, cause)
+            })
+        }
+    }
+
+    fn answered(stdout: &str, stderr: &str) -> ProcessOutput {
+        ProcessOutput {
+            code: Some(0),
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            duration: Duration::from_millis(7),
+            timed_out: false,
+            output_limited: false,
+        }
+    }
+
+    fn known_version() -> Option<ProcessOutput> {
+        Some(answered("1.5.30\n", ""))
+    }
+
+    fn certified() -> Caps {
+        Caps {
+            version: "1.5.30".to_owned(),
+            json_output: true,
+            session_resume: true,
+            cost_reporting: false,
+            read_only_mode: true,
+            acp: true,
+            model_list: true,
+        }
+    }
+
+    fn probe(
+        version: Option<ProcessOutput>,
+        help: ProcessOutput,
+    ) -> (Result<Caps, UpstrokeError>, Vec<RunnerRequest>) {
+        let (asked, requests) = channel();
+        let agy = ScriptedAgy {
+            version,
+            help,
+            asked,
+        };
+        let caps = AntigravityAdapter.probe(&agy);
+        (caps, requests.try_iter().collect())
+    }
+
+    fn refusal(version: Option<ProcessOutput>, help: ProcessOutput, asked: usize) -> String {
+        let (caps, requests) = probe(version, help);
+        assert_eq!(requests.len(), asked, "a refused probe asks nothing more");
+        caps.expect_err("this probe must be refused").to_string()
+    }
+
+    fn assert_missing(help: &str, missing: &str) {
+        let message = refusal(known_version(), answered("", help), 2);
+        assert!(message.contains("agy 1.5.30 does not"), "{message}");
+        let expected = format!("this adapter requires: {missing}. Refusing");
+        assert!(message.contains(&expected), "{message}");
+    }
+
+    #[test]
+    fn the_version_and_help_probes_carry_distinct_identities_in_order() {
+        assert_ne!(probe_ordinal::VERSION, probe_ordinal::HELP);
+        let (caps, requests) = probe(known_version(), answered("", HELP));
+        caps.expect("the scripted CLI certifies");
+        let ids: Vec<String> = requests
+            .iter()
+            .map(|request| request.invocation.render())
+            .collect();
+        assert_eq!(ids, ["p.agent-antigravity.o0", "p.agent-antigravity.o1"]);
+        let flags: Vec<String> = requests
+            .iter()
+            .map(|request| request.command.args.join(" "))
+            .collect();
+        assert_eq!(flags, ["--version", "--help"]);
+    }
+
+    #[test]
+    fn help_printed_only_on_stderr_certifies_the_cli() {
+        for help in [
+            answered("", HELP),
+            answered(" \n", HELP),
+            answered(HELP, "a warning"),
+        ] {
+            let (caps, _) = probe(known_version(), help);
+            assert_eq!(caps.expect("this help certifies"), certified());
+        }
+
+        let renamed = HELP
+            .replace("  acp ", "  agent ")
+            .replace("  models ", "  plugin ");
+        let (caps, _) = probe(known_version(), answered("", &renamed));
+        let caps = caps.expect("neither subcommand is required");
+        assert!(!caps.acp && !caps.model_list, "{caps:?}");
+    }
+
+    #[test]
+    fn a_boundary_without_the_cli_is_refused_by_name() {
+        let message = refusal(None, answered("", HELP), 1);
+        for said in [
+            "`agy` could not be executed by the runner this run uses",
+            "nothing of that name is in this boundary",
+            "installed inside the boundary that executes it",
+            INSTALL_HINT,
+        ] {
+            assert!(message.contains(said), "{message}");
+        }
+    }
+
+    fn unfinished(stdout: &str, stderr: &str) -> [(ProcessOutput, &'static str); 4] {
+        let out = || answered(stdout, stderr);
+        let (mut limited, mut late, mut failed, mut killed) = (out(), out(), out(), out());
+        limited.output_limited = true;
+        late.timed_out = true;
+        failed.code = Some(2);
+        killed.code = None;
+        [
+            (limited, "exceeded the output limit"),
+            (late, "timed out"),
+            (failed, "exited with Some(2)"),
+            (killed, "exited with None"),
+        ]
+    }
+
+    #[test]
+    fn a_probe_command_that_does_not_finish_cleanly_is_refused() {
+        for (version, why) in unfinished("1.5.30\n", "") {
+            let message = refusal(Some(version), answered("", HELP), 1);
+            let expected = format!("`agy` --version {why}");
+            assert!(message.contains(&expected), "{message}");
+        }
+        for (help, why) in unfinished("", HELP) {
+            let message = refusal(known_version(), help, 2);
+            let expected = format!("`agy` --help {why}");
+            assert!(message.contains(&expected), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_probe_command_that_prints_nothing_is_refused() {
+        for silent in [answered("", "1.5.30"), answered(" \n", "")] {
+            let message = refusal(Some(silent), answered("", HELP), 1);
+            assert!(message.contains("printed no version"), "{message}");
+        }
+        for silent in [answered("", ""), answered(" \n", "\n")] {
+            let message = refusal(known_version(), silent, 2);
+            assert!(message.contains("--help printed nothing"), "{message}");
+        }
+    }
+
+    #[test]
+    fn help_without_a_required_flag_is_refused_by_name() {
+        for (flag, also) in [
+            ("--output-format", ", --output-format stream-json"),
+            ("--input-format", ", --input-format text"),
+            ("--disable-slash-commands", ""),
+            ("--model", ""),
+            (
+                "--effort",
+                ", --effort low, --effort medium, --effort high, --effort xhigh, --effort max",
+            ),
+            ("--settings", ""),
+            ("--resume", ""),
+        ] {
+            let help = HELP.replace(flag, "--other");
+            assert_missing(&help, &format!("{flag}{also}"));
+        }
+        for level in ["low", "medium", "high", "xhigh", "max"] {
+            let narrowed = HELP.replace(&format!("|{level}"), "");
+            assert_missing(&narrowed, &format!("--effort {level}"));
+        }
+    }
+
+    #[test]
+    fn an_option_must_advertise_its_value_in_its_own_block() {
+        let narrowed = HELP.replace("(text, json, stream-json)", "(text, json)");
+        assert!(narrowed.contains("requires --output-format stream-json"));
+        assert_missing(&narrowed, "--output-format stream-json");
+        let wrapped = narrowed.replace("requires --output", "requires\n        --output");
+        assert_missing(&wrapped, "--output-format stream-json");
+
+        let no_text = HELP
+            .replace("(text, stream-json)", "(stream-json)")
+            .replace("stream-json (default text)", "stream-json");
+        assert_missing(&no_text, "--input-format text");
+
+        let own_block = HELP.replace("Output format", "\n        Output format");
+        validate_help("1.5.30", &own_block).expect("a wrapped description is the option's own");
+    }
+
+    fn task_run(permissions: PermissionMode) -> TaskRun {
+        TaskRun {
+            prompt: "Do the thing.".to_owned(),
+            profile: WorkerProfile {
+                name: "impl-mid".to_owned(),
+                agent: ADAPTER_ID.to_owned(),
+                model: "gemini-4-carbon".to_owned(),
+                pool: "antigravity".to_owned(),
+                permissions,
+                effort: Some(Effort::Medium),
+                max_turns: Some(30),
+                extra_args: Vec::new(),
+            },
+            workspace: PathBuf::from("."),
+            gate_cmds: vec!["cargo test".to_owned()],
+            resume_session: None,
+            settings_path: None,
+        }
+    }
+
+    fn built(run: &TaskRun) -> Vec<String> {
+        build_args(run).expect("this run builds")
+    }
+
+    fn flags_and_settings(run: &TaskRun) -> (Vec<String>, Value) {
+        let mut args = built(run);
+        let settings = args.pop().expect("an argument vector is never empty");
+        let settings = serde_json::from_str(&settings).expect("the settings are JSON");
+        (args, settings)
+    }
+
+    #[test]
+    fn an_edit_run_is_granted_exactly_its_gate_commands() {
+        let mut run = task_run(PermissionMode::Edit);
+        let (flags, settings) = flags_and_settings(&run);
+        let expected = "--output-format stream-json --input-format text --disable-slash-commands \
+                        --model gemini-4-carbon --effort medium --settings";
+        assert_eq!(flags, expected.split(' ').collect::<Vec<_>>());
+        let mut expected = json!({
+            "toolPermission": "request-review",
+            "permissions": {
+                "allow": ["command(cargo test)"],
+                "deny": ["command(curl)", "command(wget)"],
+            },
+        });
+        assert_eq!(settings, expected);
+
+        run.gate_cmds.clear();
+        expected["permissions"]["allow"] = json!([]);
+        assert_eq!(flags_and_settings(&run).1, expected);
+    }
+
+    #[test]
+    fn a_read_only_run_may_neither_write_nor_run_commands() {
+        let (_, settings) = flags_and_settings(&task_run(PermissionMode::ReadOnly));
+        let expected = json!({
+            "toolPermission": "request-review",
+            "permissions": { "deny": ["write_file(*)", "command(*)"] },
+        });
+        assert_eq!(settings, expected, "and nothing is allowed");
+    }
+
+    #[test]
+    fn no_run_bypasses_permissions_or_takes_its_prompt_from_a_flag() {
+        for permissions in [PermissionMode::Edit, PermissionMode::ReadOnly] {
+            let args = built(&task_run(permissions));
+            for flag in ["--dangerously-skip-permissions", "--mode", "--print", "-p"] {
+                let emitted = args.iter().any(|arg| arg.split('=').next() == Some(flag));
+                assert!(!emitted, "{permissions:?} emitted {flag}: {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_prompt_travels_on_stdin_and_not_in_the_built_command() {
+        let run = task_run(PermissionMode::Edit);
+        assert_eq!(AntigravityAdapter.stdin_payload(&run), "Do the thing.");
+        let spec = AntigravityAdapter.build(&run).expect("this run builds");
+        assert!(spec.stdin.is_empty(), "the runner adds the payload");
+        assert_eq!(spec.program, "agy");
+        assert_eq!(spec.args, built(&run));
+        assert!(!spec.args.contains(&run.prompt), "{spec:?}");
+    }
+
+    #[test]
+    fn a_resumed_session_and_extra_arguments_follow_the_settings() {
+        let mut run = task_run(PermissionMode::Edit);
+        let mut expected = built(&run);
+        assert!(!expected.contains(&"--resume".to_owned()), "{expected:?}");
+
+        run.resume_session = Some("conversation-7".to_owned());
+        expected.extend(["--resume", "conversation-7"].map(str::to_owned));
+        assert_eq!(built(&run), expected);
+
+        run.profile.extra_args = vec!["--add-dir".to_owned(), "a shared dir".to_owned()];
+        expected.extend_from_slice(&run.profile.extra_args);
+        assert_eq!(built(&run), expected);
+    }
+
+    fn model_flags(model: &str, effort: Option<Effort>) -> Result<String, UpstrokeError> {
+        let mut run = task_run(PermissionMode::Edit);
+        run.profile.model = model.to_owned();
+        run.profile.effort = effort;
+        let args = AntigravityAdapter.build(&run)?.args;
+        Ok(args[5..args.len() - 2].join(" "))
+    }
+
+    fn effort_refusal(model: &str, effort: Option<Effort>) -> String {
+        match model_flags(model, effort) {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => panic!("{model} with {effort:?} was not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn each_effort_a_model_supports_is_forwarded_verbatim() {
+        let spelled = ["low", "medium", "high", "xhigh", "max"];
+        for (model, supported) in [
+            ("gemini-4-neon", 4),
+            ("gemini-4-hydrogen", 4),
+            ("gemini-4-carbon", 3),
+            ("a-model", 5),
+        ] {
+            let flags = model_flags(model, None).expect("no effort is asked for");
+            assert_eq!(flags, format!("--model {model}"));
+            for (effort, level) in Effort::ALL.into_iter().zip(spelled).take(supported) {
+                let flags = model_flags(model, Some(effort)).expect("a supported effort");
+                assert_eq!(flags, format!("--model {model} --effort {level}"));
+            }
+        }
+        for effort in [None, Some(Effort::High)] {
+            let flags = model_flags("gemini-4-neon-high", effort).expect("the pinned effort");
+            assert_eq!(flags, "--model gemini-4-neon-high");
+        }
+    }
+
+    #[test]
+    fn an_effort_a_model_lacks_is_refused_with_the_levels_it_has() {
+        for (base, effort, levels) in [
+            ("gemini-4-neon", Effort::Max, "low, medium, high, xhigh"),
+            ("gemini-4-hydrogen", Effort::Max, "low, medium, high, xhigh"),
+            ("gemini-4-carbon", Effort::XHigh, "low, medium, high"),
+            ("gemini-4-carbon", Effort::Max, "low, medium, high"),
+        ] {
+            let pin = format!("{base}-{effort}");
+            for (model, asked) in [(base, Some(effort)), (pin.as_str(), None)] {
+                let message = effort_refusal(model, asked);
+                let expected = format!(
+                    "model `{model}` does not support effort `{effort}`; supported levels: \
+                     {levels}. Pin `{base}` with effort "
+                );
+                assert!(message.contains(&expected), "{message}");
+            }
+        }
+        let message = effort_refusal("gemini-4-neon", Some(Effort::Max));
+        assert!(message.ends_with("xhigh or high instead."), "{message}");
+    }
+
+    #[test]
+    fn a_request_that_contradicts_a_pinned_effort_is_refused() {
+        let message = effort_refusal("gemini-4-neon-high", Some(Effort::Low));
+        for said in [
+            "model `gemini-4-neon-high` fixes effort `high`",
+            "requested effort `low`",
+            "Pin the unsuffixed base model `gemini-4-neon` instead",
+        ] {
+            assert!(message.contains(said), "{message}");
+        }
+    }
+
+    #[test]
+    fn discovery_asks_nothing_and_permissions_need_no_file() {
+        let (asked, requests) = channel();
+        let agy = ScriptedAgy {
+            version: None,
+            help: answered("", ""),
+            asked,
+        };
+        let discovery = AntigravityAdapter
+            .discover(&agy, &certified())
+            .expect("discovery answers without the CLI");
+        assert_eq!(requests.try_iter().count(), 0, "no process was requested");
+        assert_eq!(discovery.auth, AuthState::Unknown);
+        assert!(discovery.models.is_empty(), "{:?}", discovery.models);
+        assert!(discovery.notes.iter().any(|note| !note.trim().is_empty()));
+
+        let run = task_run(PermissionMode::Edit);
+        let written = AntigravityAdapter
+            .materialize_permissions(&run.profile, &run.gate_cmds, &run.workspace, "stem")
+            .expect("nothing is written, so nothing fails");
+        assert_eq!(written, None);
+    }
+}
