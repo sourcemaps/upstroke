@@ -959,4 +959,194 @@ mod tests {
             .expect("nothing is written, so nothing fails");
         assert_eq!(written, None);
     }
+
+    fn opened(id: &str) -> Value {
+        json!({ "event": "init", "conversation_id": id })
+    }
+
+    fn ended(result: &Value) -> Value {
+        json!({ "event": "result", "result": result })
+    }
+
+    fn streamed(events: &[Value]) -> ProcessOutput {
+        let lines: Vec<String> = events.iter().map(Value::to_string).collect();
+        answered(&lines.join("\n"), "")
+    }
+
+    fn succeeded(response: &str) -> ProcessOutput {
+        let result = json!({ "status": "SUCCESS", "response": response });
+        streamed(&[opened("c-1"), ended(&result)])
+    }
+
+    fn parsed(out: &ProcessOutput) -> (Outcome, String) {
+        let outcome = AntigravityAdapter.parse(out).expect("any output parses");
+        let detail = outcome.detail.clone().unwrap_or_default();
+        (outcome, detail)
+    }
+
+    #[test]
+    fn a_successful_stream_is_read_through_diagnostic_noise() {
+        let init = opened("c-1");
+        let step = json!({ "event": "step_update", "step_update": { "text": "Reading." } });
+        let result = ended(&json!({
+            "conversation_id": "c-1",
+            "status": "SUCCESS",
+            "response": "\n  Added the parser.\n",
+            "num_turns": 3,
+            "usage": {
+                "input_tokens": 1200,
+                "output_tokens": 340,
+                "cache_read_tokens": 900,
+                "thinking_tokens": 75,
+            },
+        }));
+        for stdout in [
+            format!("{init}\n{step}\n{result}\n"),
+            format!("Loading settings...\nwarning: {{not json\n\n{init}\n{step}\n{result}\n"),
+            format!("{init}\nretrying\n{step}\n{{\"event\": \"result\"\n{result}\ngoodbye\n"),
+        ] {
+            let (outcome, _) = parsed(&answered(&stdout, "a warning"));
+            assert_eq!(outcome.status, OutcomeStatus::Completed, "{stdout}");
+            assert_eq!(outcome.detail.as_deref(), Some("Added the parser."));
+            assert_eq!(outcome.session_id.as_deref(), Some("c-1"));
+            assert!(outcome.cost_usd.is_none(), "{:?}", outcome.cost_usd);
+            let usage = Usage {
+                input_tokens: Some(1200),
+                output_tokens: Some(340),
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(900),
+                num_turns: Some(3),
+                reasoning_output_tokens: Some(75),
+            };
+            assert_eq!(outcome.usage, Some(usage), "{stdout}");
+            assert_eq!(outcome.duration, Duration::from_millis(7));
+        }
+    }
+
+    #[test]
+    fn a_stream_without_a_terminal_result_is_an_agent_error_on_exit_zero() {
+        let bare = json!({ "event": "result" });
+        for events in [vec![opened("c-1")], vec![opened("c-1"), bare]] {
+            let (outcome, detail) = parsed(&streamed(&events));
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{events:?}");
+            assert!(detail.contains("missing terminal result"), "{detail}");
+        }
+    }
+
+    #[test]
+    fn an_error_result_reports_its_error_and_never_its_response() {
+        for (error, said) in [
+            (json!(" the stream broke\n"), "the stream broke"),
+            (Value::Null, "agy reported result status `ERROR`"),
+        ] {
+            let result = json!({ "status": "ERROR", "error": error, "response": "half done" });
+            let (outcome, detail) = parsed(&streamed(&[opened("c-1"), ended(&result)]));
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+            assert!(detail.contains(said), "{detail}");
+            assert!(!detail.contains("half done"), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_passing_verdict_from_a_failed_process_is_not_reported() {
+        let verdict = "```json\n{\"pass\": true, \"reasons\": [\"ok\"]}\n```";
+        let mut out = succeeded(verdict);
+        let (clean, detail) = parsed(&out);
+        assert_eq!(clean.status, OutcomeStatus::Completed);
+        assert_eq!(detail, verdict, "only the exit code differs below");
+
+        out.code = Some(1);
+        for (stderr, said) in [("", "agy exited with Some(1)"), ("it broke", "it broke")] {
+            out.stderr = stderr.to_owned();
+            let (outcome, detail) = parsed(&out);
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+            assert!(detail.contains(said), "{detail}");
+            assert!(!detail.contains("pass"), "{detail}");
+            assert!(!detail.contains(verdict), "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_denied_action_fails_a_run_that_reports_success() {
+        for response in ["", "All checks are green."] {
+            let (outcome, detail) = parsed(&streamed(&[ended(&json!({
+                "status": "SUCCESS",
+                "response": response,
+                "denied_actions": [{ "action": "command", "display_name": "Bash" }],
+            }))]));
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+            assert!(detail.contains("command"), "{detail}");
+            assert!(detail.contains("Bash"), "{detail}");
+            assert!(!detail.contains("All checks are green."), "{detail}");
+        }
+    }
+
+    #[test]
+    fn only_one_unambiguous_conversation_is_resumable() {
+        for (first, last, session) in [
+            ("c-1", "c-1", Some("c-1")),
+            ("c-1", "c-2", None),
+            ("c-1", "", Some("c-1")),
+            ("c-1", " \t", Some("c-1")),
+            ("", "c-2", Some("c-2")),
+            ("", "", None),
+            (" ", "\n", None),
+        ] {
+            let inner = ended(&json!({ "conversation_id": last, "status": "SUCCESS" }));
+            let mut outer = ended(&json!({ "status": "SUCCESS" }));
+            outer["conversation_id"] = json!(last);
+            for result in [inner, outer] {
+                let (outcome, _) = parsed(&streamed(&[opened(first), result]));
+                assert_eq!(outcome.status, OutcomeStatus::Completed);
+                let resumable = outcome.session_id.as_deref();
+                assert_eq!(resumable, session, "{first:?} then {last:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_exhausted_resource_is_a_rate_limit_only_when_the_run_failed() {
+        for text in ["RESOURCE_EXHAUSTED", "Resource exhausted, retry later"] {
+            assert!(!looks_rate_limited(text), "only this adapter reads {text}");
+            let failure = |error: &str, stderr: &str| {
+                let result = ended(&json!({ "status": "ERROR", "error": error }));
+                answered(&format!("{}\n{result}\n", opened("c-1")), stderr)
+            };
+            let cut_short = answered(&opened("c-1").to_string(), text);
+            for mut out in [failure(text, ""), failure("it broke", text), cut_short] {
+                for code in [Some(0), Some(1)] {
+                    out.code = code;
+                    let (outcome, _) = parsed(&out);
+                    assert_eq!(outcome.status, OutcomeStatus::RateLimited, "{out:?}");
+                }
+            }
+        }
+
+        let answer = "HTTP 429 RESOURCE_EXHAUSTED quota exceeded";
+        let mut out = succeeded(answer);
+        for stderr in ["", answer] {
+            out.stderr = stderr.to_owned();
+            let (outcome, detail) = parsed(&out);
+            assert_eq!(outcome.status, OutcomeStatus::Completed, "{out:?}");
+            assert_eq!(detail, answer);
+        }
+    }
+
+    #[test]
+    fn supervision_outranks_a_successful_stream() {
+        let (mut limited, mut late) = (succeeded("Done."), succeeded("Done."));
+        assert_eq!(parsed(&late).0.status, OutcomeStatus::Completed);
+        limited.output_limited = true;
+        late.timed_out = true;
+        for (out, status, said) in [
+            (limited, OutcomeStatus::AgentError, "output limit"),
+            (late, OutcomeStatus::Timeout, "wall-clock timeout"),
+        ] {
+            assert_eq!(out.code, Some(0));
+            let (outcome, detail) = parsed(&out);
+            assert_eq!(outcome.status, status, "{detail}");
+            assert!(detail.contains(said), "{detail}");
+            assert!(!detail.contains("Done."), "{detail}");
+        }
+    }
 }
