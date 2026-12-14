@@ -388,13 +388,15 @@ stderr is kept by the same rule in `review::run_review` and carried by
 ## `pub(super) fn worker_question(detail: Option<&str>) -> Option<String> {`
 
 §12: a worker may flag a decision it should not make alone. Everything from
-the marker onward is taken, so a multi-line question survives.
+the matched marker onward is taken, so a multi-line question survives.
 
-The LAST marker wins, matching the prompt's "end your message with it" and
-`review.rs`'s rule for verdicts: models restate an instruction before acting
-on it, so an earlier occurrence is an echo, not the question. The engine
-itself puts the marker in front of the agent — the empty-diff feedback names
-it verbatim — so an echo is the expected case, not a rare one.
+Matching follows the worker prompt contract ("a line beginning
+`UPSTROKE-QUESTION:` followed by the decision"): only a column-0 line outside a
+Markdown fenced code block (` ``` ` or `~~~`) that starts with
+`UPSTROKE-QUESTION:` and carries non-empty text on that line matches. Inline
+mentions, backticked citations, blockquotes (`>`), list items, indented
+examples, empty marker lines, and fenced code blocks do not park a completed
+attempt. When multiple valid marker lines appear, the last one wins.
 
 ## `pub(super) fn materialize_prompt(`
 

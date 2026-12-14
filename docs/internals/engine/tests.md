@@ -1116,10 +1116,13 @@ with the question buried at the end.
 ## `let quoting = "I will end with the UPSTROKE-QUESTION: marker if I get stuck.";`
 
 `detail` carries the agent's partial output on every failure path,
-and that output routinely quotes the prompt. Reading the marker
+and that output may contain either an inline quote or a genuine
+column-0 `UPSTROKE-QUESTION:` line (`genuine`). Reading the marker
 before the status would turn a rate limit into a parked question —
 silently defeating "RateLimited defers rather than burning an
-attempt", and losing the timeout's transcript-tail feedback.
+attempt", and losing the timeout's transcript-tail feedback. Testing
+both shapes keeps the outage-precedence check non-vacuous now that
+inline mentions no longer parse as questions.
 
 ## `let mut asked = fake_outcome(`
 

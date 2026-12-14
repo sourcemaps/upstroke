@@ -4598,14 +4598,77 @@ fn a_worker_question_is_read_from_the_marker_onward() {
         worker_question(Some("Did some work.\nUPSTROKE-QUESTION: opaque or signed?")).as_deref(),
         Some("opaque or signed?")
     );
-
+    assert_eq!(
+        worker_question(Some(
+            "Did some work.\r\nUPSTROKE-QUESTION: opaque or signed?\r\n"
+        ))
+        .as_deref(),
+        Some("opaque or signed?")
+    );
     assert_eq!(
         worker_question(Some("UPSTROKE-QUESTION: which store?\nRedis or Postgres?")).as_deref(),
         Some("which store?\nRedis or Postgres?")
     );
     assert_eq!(worker_question(Some("UPSTROKE-QUESTION:   ")), None);
+    assert_eq!(
+        worker_question(Some("UPSTROKE-QUESTION:\nAll changes verified.")),
+        None
+    );
     assert_eq!(worker_question(Some("no marker here")), None);
     assert_eq!(worker_question(None), None);
+}
+
+#[test]
+fn inline_quoted_and_fenced_marker_mentions_do_not_trigger_a_question() {
+    assert_eq!(
+        worker_question(Some(
+            "Updated section 28 citing `UPSTROKE-QUESTION:` handling at src/engine/attempt.rs:592."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "I will end with the UPSTROKE-QUESTION: marker if I get stuck."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Quoted prompt rule:\n> UPSTROKE-QUESTION: should cursors be opaque?"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Summary:\n- UPSTROKE-QUESTION: not a live question\n  UPSTROKE-QUESTION: indented example"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Documented protocol:\n```text\nUPSTROKE-QUESTION: should we proceed?\n```\nAll tests pass."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Tilde block:\n~~~\nUPSTROKE-QUESTION: ignored inside tilde fence\n~~~\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Nested fence:\n````markdown\n```\nUPSTROKE-QUESTION: still inside 4-tick fence\n````\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Inline ```UPSTROKE-QUESTION:``` mention.\nUPSTROKE-QUESTION: real question after inline ticks?"
+        ))
+        .as_deref(),
+        Some("real question after inline ticks?")
+    );
 }
 
 #[test]
@@ -4623,6 +4686,7 @@ fn an_echoed_marker_does_not_swallow_the_real_question() {
 #[test]
 fn an_outage_is_never_reclassified_as_a_question() {
     let quoting = "I will end with the UPSTROKE-QUESTION: marker if I get stuck.";
+    let genuine = "Partial output.\nUPSTROKE-QUESTION: opaque or signed?";
     let output = crate::agent::ProcessOutput {
         stdout: String::new(),
         stderr: String::new(),
@@ -4631,14 +4695,16 @@ fn an_outage_is_never_reclassified_as_a_question() {
         output_limited: false,
         duration: Duration::ZERO,
     };
-    for (status, expected) in [
-        (OutcomeStatus::RateLimited, FailureKind::RateLimited),
-        (OutcomeStatus::Timeout, FailureKind::Timeout),
-        (OutcomeStatus::AgentError, FailureKind::AgentError),
-    ] {
-        let outcome = fake_outcome(status, Some(quoting.to_owned()), "s0", None, Duration::ZERO);
-        let failure = evaluate_outcome(&outcome, &output).expect("still a failure");
-        assert_eq!(failure.kind, expected, "{status:?} must keep its own kind");
+    for detail in [quoting, genuine] {
+        for (status, expected) in [
+            (OutcomeStatus::RateLimited, FailureKind::RateLimited),
+            (OutcomeStatus::Timeout, FailureKind::Timeout),
+            (OutcomeStatus::AgentError, FailureKind::AgentError),
+        ] {
+            let outcome = fake_outcome(status, Some(detail.to_owned()), "s0", None, Duration::ZERO);
+            let failure = evaluate_outcome(&outcome, &output).expect("still a failure");
+            assert_eq!(failure.kind, expected, "{status:?} must keep its own kind");
+        }
     }
 
     let mut asked = fake_outcome(

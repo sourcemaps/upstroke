@@ -496,10 +496,70 @@ pub(super) fn evaluate_outcome(
     }
 }
 
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len().saturating_sub(trimmed.len());
+    if leading_spaces > 3 {
+        return None;
+    }
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let run = trimmed.bytes().take_while(|&b| b == first).count();
+    (run >= 3).then_some((first, run))
+}
+
+fn is_opening_fence(line: &str) -> Option<(u8, usize)> {
+    let (ch, run) = fence_marker(line)?;
+    if ch == b'`'
+        && line
+            .trim_start_matches(' ')
+            .get(run..)
+            .is_some_and(|info| info.contains('`'))
+    {
+        return None;
+    }
+    Some((ch, run))
+}
+
+fn is_closing_fence(line: &str, ch: u8, open_len: usize) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    let leading_spaces = line.len().saturating_sub(trimmed.len());
+    if leading_spaces > 3 {
+        return false;
+    }
+    let run = trimmed.bytes().take_while(|&b| b == ch).count();
+    run >= open_len
+        && trimmed
+            .get(run..)
+            .is_some_and(|rest| rest.trim().is_empty())
+}
+
 pub(super) fn worker_question(detail: Option<&str>) -> Option<String> {
     let detail = detail?;
-    let start = detail.rfind(QUESTION_MARKER)?;
-    let text = detail[start + QUESTION_MARKER.len()..].trim();
+    let mut fence: Option<(u8, usize)> = None;
+    let mut offset = 0usize;
+    let mut last_match: Option<usize> = None;
+
+    for raw_line in detail.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        if let Some((ch, open_len)) = fence {
+            if is_closing_fence(line, ch, open_len) {
+                fence = None;
+            }
+        } else if let Some(opened) = is_opening_fence(line) {
+            fence = Some(opened);
+        } else if let Some(after_marker) = line.strip_prefix(QUESTION_MARKER) {
+            if !after_marker.trim().is_empty() {
+                last_match = Some(offset.saturating_add(QUESTION_MARKER.len()));
+            }
+        }
+        offset = offset.saturating_add(raw_line.len());
+    }
+
+    let start = last_match?;
+    let text = detail.get(start..)?.trim();
     (!text.is_empty()).then(|| util::head(text, 2000))
 }
 
