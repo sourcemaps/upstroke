@@ -475,22 +475,72 @@ pub(super) const RUSTFLAGS_KEY: &str = "RUSTFLAGS";
 pub(super) const RUSTFLAGS_VALUE: &str = "-D warnings";
 pub(super) const ENCODED_RUSTFLAGS_KEY: &str = "CARGO_ENCODED_RUSTFLAGS";
 
+pub(super) const CLASSIFY_JOB: &str = "classify";
+pub(super) const CLASSIFY_RUNNER: &str = "ubuntu-latest";
+pub(super) const CLASSIFY_TIMEOUT_MINUTES: i64 = 5;
+pub(super) const CLASSIFY_OUTPUT_EXPR: &str = "${{ steps.classify.outputs.mode }}";
+pub(super) const CLASSIFY_SCRIPT: &str = "bash .github/scripts/classify-ci-paths.sh";
+pub(super) const CLASSIFY_STEP_ID: &str = "classify";
+pub(super) const CLASSIFY_STEP_ENV: [(&str, &str); 3] = [
+    ("EVENT_NAME", "${{ github.event_name }}"),
+    ("PR_BASE_SHA", "${{ github.event.pull_request.base.sha }}"),
+    ("PR_HEAD_SHA", "${{ github.event.pull_request.head.sha }}"),
+];
+pub(super) const CLASSIFY_JOB_FIELDS: [&str; 5] =
+    ["name", "outputs", "runs-on", "steps", "timeout-minutes"];
+pub(super) const CLASSIFY_RUN_STEP_FIELDS: [&str; 5] = ["env", "id", "name", "run", "shell"];
+
+pub(super) const FINDINGS_GATES_JOB: &str = "findings-gates";
+pub(super) const FINDINGS_GATES_RUNNER: &str = "ubuntu-latest";
+pub(super) const FINDINGS_GATES_TIMEOUT_MINUTES: i64 = 15;
+pub(super) const FINDINGS_GATES_CONDITION: &str =
+    "github.event_name == 'pull_request' && needs.classify.outputs.mode == 'findings_only'";
+pub(super) const FINDINGS_GATES_JOB_FIELDS: [&str; 6] =
+    ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
+
+pub(super) const HEAVY_GATE_CONDITION: &str =
+    "github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'";
+
 pub(super) const AGGREGATE_JOB: &str = "merge-gate";
 pub(super) const REQUIRED_CONTEXT: &str = "upstroke-ci";
+pub(super) const AGGREGATE_EXTRA_ENV: [(&str, &str); 2] = [
+    ("EVENT_NAME", "${{ github.event_name }}"),
+    ("CLASSIFY_MODE", "${{ needs.classify.outputs.mode }}"),
+];
 
 pub(super) const AGGREGATE_SCRIPT: &str = r#"failed=0
-for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
-  result_var="${gate}_RESULT"
-  result="${!result_var}"
-  if [[ "$result" != "success" ]]; then
-    echo "$gate did not succeed: $result" >&2
+if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+  echo "CLASSIFY did not succeed: $CLASSIFY_RESULT" >&2
+  failed=1
+fi
+if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "findings_only" ]]; then
+  if [[ "$FINDINGS_GATES_RESULT" != "success" ]]; then
+    echo "FINDINGS_GATES did not succeed: $FINDINGS_GATES_RESULT" >&2
     failed=1
   fi
-done
+  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+    result_var="${gate}_RESULT"
+    result="${!result_var}"
+    if [[ "$result" != "skipped" && "$result" != "success" ]]; then
+      echo "$gate did not skip or succeed on findings_only PR: $result" >&2
+      failed=1
+    fi
+  done
+else
+  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+    result_var="${gate}_RESULT"
+    result="${!result_var}"
+    if [[ "$result" != "success" ]]; then
+      echo "$gate did not succeed: $result" >&2
+      failed=1
+    fi
+  done
+fi
 exit "$failed"
 "#;
 
-pub(super) const GATE_JOB_FIELDS: [&str; 4] = ["name", "runs-on", "steps", "timeout-minutes"];
+pub(super) const GATE_JOB_FIELDS: [&str; 6] =
+    ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
 
 pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];
 
@@ -505,14 +555,35 @@ pub(super) const AGGREGATE_STEP_FIELDS: [&str; 4] = ["env", "name", "run", "shel
 pub(super) const AGGREGATE_JOB_FIELDS: [&str; 6] =
     ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
 
-pub(super) const TEST_JOB_FIELDS: [&str; 5] =
-    ["name", "runs-on", "steps", "strategy", "timeout-minutes"];
+pub(super) const TEST_JOB_FIELDS: [&str; 7] = [
+    "if",
+    "name",
+    "needs",
+    "runs-on",
+    "steps",
+    "strategy",
+    "timeout-minutes",
+];
 
-pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 5] =
-    ["name", "runs-on", "steps", "strategy", "timeout-minutes"];
+pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 7] = [
+    "if",
+    "name",
+    "needs",
+    "runs-on",
+    "steps",
+    "strategy",
+    "timeout-minutes",
+];
 
-pub(super) const MSRV_JOB_FIELDS: [&str; 5] =
-    ["name", "runs-on", "steps", "strategy", "timeout-minutes"];
+pub(super) const MSRV_JOB_FIELDS: [&str; 7] = [
+    "if",
+    "name",
+    "needs",
+    "runs-on",
+    "steps",
+    "strategy",
+    "timeout-minutes",
+];
 
 pub(super) const OPTIONAL_DEFAULTS_FIELD: [&str; 1] = ["defaults"];
 

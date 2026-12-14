@@ -186,18 +186,15 @@ The binding, not its existence. `LINT_MACOS_RESULT: ${{ needs.lint-windows
 passing sibling, and reports the required context green over a red leaf.
 Measured: an earlier version of this assertion accepted exactly that.
 
-## `fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -> Vec<String> {` › `let expected_stems: BTreeSet<String> = wired.iter().map(|job| gate_stem(job)).collect();`
+## `fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -> Vec<String> {` › `let expected_stems: BTreeSet<String> = wired`
 
-Re-derived from `needs`, so the pin above is checked against the job graph
-rather than trusted as a copy. `for gate in LINT LINT_WINDOWS MSRV
-TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do : LINT_MACOS` is the
+Re-derived from `needs` (excluding `classify` and `findings-gates`, which have dedicated checks),
+so both loops in the pin above (the `findings_only` PR branch and the full/`merge_group`/`push`
+branch) are checked against the job graph rather than trusted as a copy. `for gate in LINT
+LINT_WINDOWS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do : LINT_MACOS` is the
 enumerated escape: it satisfies a search for the omitted name while the loop
-never reads it. The Linux and macOS test jobs are two gates since
-2026-11-24, `test-linux` and `test-macos`, read as `TEST_LINUX_RESULT` and
-`TEST_MACOS_RESULT` where the one `test` job was `TEST_RESULT`; nothing here
-names them, since `needs`, the bindings and the loop are all derived from
-the job graph. Measured, `MUT-AGGREGATE-DROPS-TEST-MACOS`, under
-`aggregate-needs`.
+never reads it. Measured, `MUT-AGGREGATE-DROPS-TEST-MACOS`, under
+`aggregate-needs`, and `MUT-AGGREGATE-LOOP-DECOY`, under `aggregate-loop`.
 
 ## `pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {`
 

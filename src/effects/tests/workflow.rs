@@ -12,21 +12,26 @@ use std::fs;
 use yaml_rust2::{Yaml, YamlLoader};
 
 use super::ci_model::{
-    ACTION_INPUTS, AGGREGATE_JOB, AGGREGATE_JOB_FIELDS, AGGREGATE_SCRIPT, AGGREGATE_SHELL,
-    AGGREGATE_STEP_FIELDS, CACHE_ACTION, CAPABILITY_OBSERVATION, CAPABILITY_STEP_FIELDS,
-    CAPABILITY_STEP_TIMEOUT_MINUTES, CAPABILITY_WINDOWS_OBSERVATION, CI_TARGETS, CI_WORKFLOW,
-    CLIPPY_GATE, CiTarget, DEFAULTS_FIELDS, DEFAULTS_RUN_FIELDS, ENCODED_RUSTFLAGS_KEY,
-    GATE_JOB_FIELDS, GATE_SCRIPTS, GOLDEN_IMAGE_TOOLCHAIN, HOST_ACCEPTANCE_CAPTURE,
-    HOST_ACCEPTANCE_WINDOWS_CAPTURE, KNOWN_SHELLS, MSRV_COMMAND, MSRV_ENTRY_KEYS, MSRV_JOB,
-    MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON, MSRV_TOOLCHAIN_TARGETS,
-    OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, REQUIRED_CONTEXT, RETIRED_TEST_JOB, RUSTFLAGS_KEY,
-    RUSTFLAGS_VALUE, STABLE_TOOLCHAIN, STEP_FIELDS, TEST_COMMAND, TEST_JOB_FIELDS, TEST_JOB_NAME,
-    TEST_JOBS, TEST_SCRIPTS, TEST_SHARD_COMMAND, TEST_STEP_FIELDS, TEST_TIMEOUT_MINUTES,
-    TEST_WINDOWS_HOSTED_JOB, TEST_WINDOWS_HOSTED_JOB_FIELDS, TEST_WINDOWS_HOSTED_NAME,
-    TEST_WINDOWS_HOSTED_SCRIPTS, TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES, TEST_WINDOWS_PLATFORM,
-    TEST_WINDOWS_STEP_ENV, TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS, TOOLCHAIN_TARGETS, TestJob,
-    WINDOWS_BUILD_WITNESS, WINDOWS_SHARD_FILTERS, WINDOWS_SHARD_FLOORS, WINDOWS_SHARD_WITNESS,
-    WORKFLOW_ENV, WORKFLOW_FIELDS, WORKFLOW_PERMISSIONS,
+    ACTION_INPUTS, AGGREGATE_EXTRA_ENV, AGGREGATE_JOB, AGGREGATE_JOB_FIELDS, AGGREGATE_SCRIPT,
+    AGGREGATE_SHELL, AGGREGATE_STEP_FIELDS, CACHE_ACTION, CAPABILITY_OBSERVATION,
+    CAPABILITY_STEP_FIELDS, CAPABILITY_STEP_TIMEOUT_MINUTES, CAPABILITY_WINDOWS_OBSERVATION,
+    CI_TARGETS, CI_WORKFLOW, CLASSIFY_JOB, CLASSIFY_JOB_FIELDS, CLASSIFY_OUTPUT_EXPR,
+    CLASSIFY_RUN_STEP_FIELDS, CLASSIFY_RUNNER, CLASSIFY_SCRIPT, CLASSIFY_STEP_ENV,
+    CLASSIFY_STEP_ID, CLASSIFY_TIMEOUT_MINUTES, CLIPPY_GATE, CiTarget, DEFAULTS_FIELDS,
+    DEFAULTS_RUN_FIELDS, ENCODED_RUSTFLAGS_KEY, FINDINGS_GATES_CONDITION, FINDINGS_GATES_JOB,
+    FINDINGS_GATES_JOB_FIELDS, FINDINGS_GATES_RUNNER, FINDINGS_GATES_TIMEOUT_MINUTES,
+    GATE_JOB_FIELDS, GATE_SCRIPTS, GOLDEN_IMAGE_TOOLCHAIN, HEAVY_GATE_CONDITION,
+    HOST_ACCEPTANCE_CAPTURE, HOST_ACCEPTANCE_WINDOWS_CAPTURE, KNOWN_SHELLS, MSRV_COMMAND,
+    MSRV_ENTRY_KEYS, MSRV_JOB, MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON,
+    MSRV_TOOLCHAIN_TARGETS, OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, REQUIRED_CONTEXT,
+    RETIRED_TEST_JOB, RUSTFLAGS_KEY, RUSTFLAGS_VALUE, SHELL_GATES, STABLE_TOOLCHAIN, STEP_FIELDS,
+    TEST_COMMAND, TEST_JOB_FIELDS, TEST_JOB_NAME, TEST_JOBS, TEST_SCRIPTS, TEST_SHARD_COMMAND,
+    TEST_STEP_FIELDS, TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB,
+    TEST_WINDOWS_HOSTED_JOB_FIELDS, TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS,
+    TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES, TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV,
+    TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS, TOOLCHAIN_TARGETS, TestJob, WINDOWS_BUILD_WITNESS,
+    WINDOWS_SHARD_FILTERS, WINDOWS_SHARD_FLOORS, WINDOWS_SHARD_WITNESS, WORKFLOW_ENV,
+    WORKFLOW_FIELDS, WORKFLOW_PERMISSIONS,
 };
 use super::repo_root;
 
@@ -204,6 +209,33 @@ pub(super) fn cross_target(command: &str) -> Option<&str> {
     words.next()
 }
 
+fn heavy_gate_dependency_complaints(
+    job: &Yaml,
+    named: &str,
+    needs_code: &str,
+    condition_code: &str,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let expected_needs: BTreeSet<String> = [CLASSIFY_JOB.to_owned()].into_iter().collect();
+    let needs = field(job, "needs").and_then(scalar_set);
+    if needs.as_ref() != Some(&expected_needs) {
+        out.push(format!(
+            "[{needs_code}] `{named}` declares `needs: {needs:?}`, not exactly \
+             {expected_needs:?}, so its fast-path condition cannot read `{CLASSIFY_JOB}`'s \
+             output reliably"
+        ));
+    }
+    if scalar(job, "if") != Some(HEAVY_GATE_CONDITION) {
+        out.push(format!(
+            "[{condition_code}] `{named}` runs under `if: {:?}`, not exactly \
+             `{HEAVY_GATE_CONDITION}`. Any other condition can skip this gate on `merge_group`, \
+             `push`, or a non-findings pull request, or disable it outright (`if: false`).",
+            field(job, "if")
+        ));
+    }
+    out
+}
+
 fn ci_gate_complaints(doc: &Yaml) -> Vec<String> {
     let mut out = Vec::new();
     for complaint in field_complaints(doc, &WORKFLOW_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
@@ -284,10 +316,16 @@ fn ci_gate_complaints(doc: &Yaml) -> Vec<String> {
         for complaint in field_complaints(job, &GATE_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
             out.push(format!(
                 "[unexpected-job-field] `{gate}` {complaint}. A field this contract does not \
-                 model can disable the job (`if:`) or absolve its failure \
-                 (`continue-on-error:`) while every other check here still passes."
+                 model can absolve its failure (`continue-on-error:`) while every other check \
+                 here still passes."
             ));
         }
+        out.extend(heavy_gate_dependency_complaints(
+            job,
+            gate,
+            "gate-needs",
+            "gate-condition",
+        ));
         for (index, step) in steps_of(job).iter().enumerate() {
             let names = field_names(step);
             let strange = unexpected(&names, &STEP_FIELDS);
@@ -385,7 +423,7 @@ fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -
     }
     let wired = needs.unwrap_or(expected_needs);
 
-    let expected_env: BTreeMap<String, String> = wired
+    let mut expected_env: BTreeMap<String, String> = wired
         .iter()
         .map(|job| {
             (
@@ -394,6 +432,9 @@ fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -
             )
         })
         .collect();
+    for (key, value) in AGGREGATE_EXTRA_ENV {
+        expected_env.insert(key.to_owned(), value.to_owned());
+    }
 
     let steps = steps_of(aggregate);
     if steps.len() != 1 {
@@ -448,36 +489,46 @@ fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -
         ));
     }
 
-    let expected_stems: BTreeSet<String> = wired.iter().map(|job| gate_stem(job)).collect();
+    let expected_stems: BTreeSet<String> = wired
+        .iter()
+        .filter(|job| job.as_str() != CLASSIFY_JOB && job.as_str() != FINDINGS_GATES_JOB)
+        .map(|job| gate_stem(job))
+        .collect();
     let headers: Vec<&str> = script
         .unwrap_or_default()
         .lines()
         .map(str::trim)
         .filter(|line| line.starts_with("for "))
         .collect();
-    if headers.len() != 1 {
+    if headers.len() != 2 {
         out.push(format!(
             "[aggregate-loop] `{AGGREGATE_JOB}`'s script has {} `for` headers, not exactly \
-             one: {headers:?}",
+             two (one for `findings_only` PRs and one for full runs): {headers:?}",
             headers.len()
         ));
-    } else if let Some(listed) = headers[0]
-        .strip_prefix("for gate in ")
-        .and_then(|rest| rest.strip_suffix("; do"))
-    {
-        let named: BTreeSet<String> = listed.split_whitespace().map(str::to_owned).collect();
-        if named != expected_stems {
-            out.push(format!(
-                "[aggregate-loop] the required-gate loop names {named:?}, not exactly \
-                 {expected_stems:?} -- the stems of every job in `needs:`. A gate in `needs` \
-                 that the loop never reads can fail without failing the aggregate."
-            ));
-        }
     } else {
-        out.push(format!(
-            "[aggregate-loop] the loop header is not `for gate in <gates>; do`: {:?}",
-            headers[0]
-        ));
+        for header in &headers {
+            if let Some(listed) = header
+                .strip_prefix("for gate in ")
+                .and_then(|rest| rest.strip_suffix("; do"))
+            {
+                let named: BTreeSet<String> =
+                    listed.split_whitespace().map(str::to_owned).collect();
+                if named != expected_stems {
+                    out.push(format!(
+                        "[aggregate-loop] the required-gate loop names {named:?}, not exactly \
+                         {expected_stems:?} -- the stems of every heavy gate in `needs:`. A gate \
+                         in `needs` that the loop never reads can fail without failing the \
+                         aggregate."
+                    ));
+                }
+            } else {
+                out.push(format!(
+                    "[aggregate-loop] the loop header is not `for gate in <gates>; do`: {:?}",
+                    header
+                ));
+            }
+        }
     }
 
     out
@@ -512,6 +563,12 @@ pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {
         for complaint in field_complaints(job, &TEST_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
             out.push(format!("[unexpected-job-field] `{id}` {complaint}"));
         }
+        out.extend(heavy_gate_dependency_complaints(
+            job,
+            id,
+            "test-job-needs",
+            "test-job-condition",
+        ));
         let host = runner_target(row.runner);
         if host.is_none() {
             out.push(format!(
@@ -842,6 +899,12 @@ pub(super) fn ci_test_windows_hosted_job_complaints(doc: &Yaml) -> Vec<String> {
             "[unexpected-job-field] `{TEST_WINDOWS_HOSTED_JOB}` {complaint}"
         ));
     }
+    out.extend(heavy_gate_dependency_complaints(
+        job,
+        TEST_WINDOWS_HOSTED_JOB,
+        "test-windows-hosted-needs",
+        "test-windows-hosted-condition",
+    ));
     if scalar(job, "name") != Some(TEST_WINDOWS_HOSTED_NAME) {
         out.push(format!(
             "[test-windows-hosted-name] `{TEST_WINDOWS_HOSTED_JOB}` is named {:?}, not \
@@ -1576,10 +1639,15 @@ pub(super) fn ci_msrv_job_complaints(doc: &Yaml) -> Vec<String> {
     for complaint in field_complaints(job, &MSRV_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
         out.push(format!(
             "[msrv-job-field] `{MSRV_JOB}` {complaint}. `continue-on-error:` reports success \
-             over a failed check -- which the aggregate then reads as success -- and `if:` \
-             stops the leg running at all."
+             over a failed check -- which the aggregate then reads as success."
         ));
     }
+    out.extend(heavy_gate_dependency_complaints(
+        job,
+        MSRV_JOB,
+        "msrv-job-needs",
+        "msrv-job-condition",
+    ));
     for (index, step) in steps_of(job).iter().enumerate() {
         let strange = unexpected(&field_names(step), &STEP_FIELDS);
         if !strange.is_empty() {
@@ -1907,8 +1975,217 @@ fn rustflags_override_complaints(node: &Yaml, named: &str) -> Vec<String> {
         .collect()
 }
 
+fn ci_classify_job_complaints(doc: &Yaml) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(jobs) = field(doc, "jobs") else {
+        return vec!["[jobs] the workflow declares no `jobs:` mapping".to_owned()];
+    };
+    let Some(job) = field(jobs, CLASSIFY_JOB) else {
+        return vec![format!(
+            "[classify-missing] no `{CLASSIFY_JOB}` job to classify pull-request diffs"
+        )];
+    };
+    for complaint in field_complaints(job, &CLASSIFY_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
+        out.push(format!(
+            "[unexpected-job-field] `{CLASSIFY_JOB}` {complaint}"
+        ));
+    }
+    if scalar(job, "runs-on") != Some(CLASSIFY_RUNNER) {
+        out.push(format!(
+            "[classify-runner] `{CLASSIFY_JOB}` runs on {:?}, not `{CLASSIFY_RUNNER}`",
+            field(job, "runs-on")
+        ));
+    }
+    let minutes = field(job, "timeout-minutes").and_then(Yaml::as_i64);
+    if minutes != Some(CLASSIFY_TIMEOUT_MINUTES) {
+        out.push(format!(
+            "[classify-timeout] `{CLASSIFY_JOB}` is bounded at {minutes:?} minutes, not \
+             {CLASSIFY_TIMEOUT_MINUTES}"
+        ));
+    }
+    let expected_outputs: BTreeMap<String, String> =
+        [("mode".to_owned(), CLASSIFY_OUTPUT_EXPR.to_owned())]
+            .into_iter()
+            .collect();
+    let outputs = field(job, "outputs").and_then(scalar_map);
+    if outputs.as_ref() != Some(&expected_outputs) {
+        out.push(format!(
+            "[classify-outputs] `{CLASSIFY_JOB}` declares outputs {outputs:?}, not exactly \
+             {expected_outputs:?}"
+        ));
+    }
+    let steps = steps_of(job);
+    if steps.len() != 2 {
+        out.push(format!(
+            "[classify-steps] `{CLASSIFY_JOB}` has {} steps, not exactly 2 (checkout + classify)",
+            steps.len()
+        ));
+        return out;
+    }
+    // Step 0: pinned actions/checkout with exact fetch-depth: 0 and persist-credentials: false
+    let checkout = &steps[0];
+    let checkout_fields = field_names(checkout);
+    let expected_checkout_fields: BTreeSet<String> =
+        ["uses".to_owned(), "with".to_owned()].into_iter().collect();
+    if checkout_fields != expected_checkout_fields {
+        out.push(format!(
+            "[classify-checkout] `{CLASSIFY_JOB}` step 0 declares {checkout_fields:?}, not \
+             {expected_checkout_fields:?}"
+        ));
+    }
+    let uses = scalar(checkout, "uses");
+    if uses != Some(PINNED_ACTIONS[0]) {
+        out.push(format!(
+            "[classify-checkout] `{CLASSIFY_JOB}` step 0 uses {uses:?}, not `{}`",
+            PINNED_ACTIONS[0]
+        ));
+    }
+    if let Some(with) = field(checkout, "with") {
+        let with_keys = field_names(with);
+        let expected_with: BTreeSet<String> =
+            ["fetch-depth".to_owned(), "persist-credentials".to_owned()]
+                .into_iter()
+                .collect();
+        if with_keys != expected_with
+            || field(with, "fetch-depth").and_then(Yaml::as_i64) != Some(0)
+            || field(with, "persist-credentials").and_then(Yaml::as_bool) != Some(false)
+        {
+            out.push(format!(
+                "[classify-checkout] `{CLASSIFY_JOB}` step 0 checkout `with:` must bind only \
+                 `fetch-depth: 0` and `persist-credentials: false`, got {with:?}"
+            ));
+        }
+    }
+    // Step 1: pinned classify script with pinned env and bash shell
+    let run_step = &steps[1];
+    for complaint in field_complaints(run_step, &CLASSIFY_RUN_STEP_FIELDS, &[]) {
+        out.push(format!(
+            "[unexpected-step-field] `{CLASSIFY_JOB}` step 1 {complaint}"
+        ));
+    }
+    if scalar(run_step, "id") != Some(CLASSIFY_STEP_ID) {
+        out.push(format!(
+            "[classify-step-id] `{CLASSIFY_JOB}` step 1 id is {:?}, not `{CLASSIFY_STEP_ID}`",
+            scalar(run_step, "id")
+        ));
+    }
+    if scalar(run_step, "run") != Some(CLASSIFY_SCRIPT) {
+        out.push(format!(
+            "[classify-script] `{CLASSIFY_JOB}` step 1 runs {:?}, not `{CLASSIFY_SCRIPT}`",
+            scalar(run_step, "run")
+        ));
+    }
+    out.extend(step_env_complaints(
+        run_step,
+        "`classify` step 1",
+        "classify-step-env",
+        &CLASSIFY_STEP_ENV,
+    ));
+    if let Some(host) = runner_target(CLASSIFY_RUNNER) {
+        out.extend(shell_complaints(
+            doc,
+            job,
+            run_step,
+            host,
+            "`classify` step 1",
+            "bash",
+        ));
+    }
+    out
+}
+
+fn ci_findings_gates_job_complaints(doc: &Yaml) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(jobs) = field(doc, "jobs") else {
+        return vec!["[jobs] the workflow declares no `jobs:` mapping".to_owned()];
+    };
+    let Some(job) = field(jobs, FINDINGS_GATES_JOB) else {
+        return vec![format!(
+            "[findings-gates-missing] no `{FINDINGS_GATES_JOB}` job to run shell gates on \
+             findings-only pull requests"
+        )];
+    };
+    for complaint in field_complaints(job, &FINDINGS_GATES_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
+        out.push(format!(
+            "[unexpected-job-field] `{FINDINGS_GATES_JOB}` {complaint}"
+        ));
+    }
+    let expected_needs: BTreeSet<String> = [CLASSIFY_JOB.to_owned()].into_iter().collect();
+    if field(job, "needs").and_then(scalar_set).as_ref() != Some(&expected_needs) {
+        out.push(format!(
+            "[findings-gates-needs] `{FINDINGS_GATES_JOB}` must need exactly {expected_needs:?}"
+        ));
+    }
+    if scalar(job, "if") != Some(FINDINGS_GATES_CONDITION) {
+        out.push(format!(
+            "[findings-gates-condition] `{FINDINGS_GATES_JOB}` runs under {:?}, not \
+             `{FINDINGS_GATES_CONDITION}`",
+            field(job, "if")
+        ));
+    }
+    if scalar(job, "runs-on") != Some(FINDINGS_GATES_RUNNER) {
+        out.push(format!(
+            "[findings-gates-runner] `{FINDINGS_GATES_JOB}` runs on {:?}, not \
+             `{FINDINGS_GATES_RUNNER}`",
+            field(job, "runs-on")
+        ));
+    }
+    if field(job, "timeout-minutes").and_then(Yaml::as_i64) != Some(FINDINGS_GATES_TIMEOUT_MINUTES)
+    {
+        out.push(format!(
+            "[findings-gates-timeout] `{FINDINGS_GATES_JOB}` timeout is {:?}, not \
+             {FINDINGS_GATES_TIMEOUT_MINUTES}",
+            field(job, "timeout-minutes")
+        ));
+    }
+    out.extend(checkout_complaints(
+        job,
+        FINDINGS_GATES_JOB,
+        "findings-gates-checkout",
+    ));
+    out.extend(step_pin_complaints(
+        job,
+        FINDINGS_GATES_JOB,
+        "findings-gates-run-script",
+        &SHELL_GATES,
+    ));
+    let host = runner_target(FINDINGS_GATES_RUNNER);
+    let mut ran_gates: BTreeSet<String> = BTreeSet::new();
+    for (index, step) in steps_of(job).iter().enumerate() {
+        let strange = unexpected(&field_names(step), &STEP_FIELDS);
+        if !strange.is_empty() {
+            out.push(format!(
+                "[unexpected-step-field] `{FINDINGS_GATES_JOB}` step {index} declares {strange:?}"
+            ));
+        }
+        if let Some(script) = scalar(step, "run") {
+            ran_gates.insert(script.to_owned());
+            if let Some(target) = host {
+                out.extend(shell_complaints(
+                    doc,
+                    job,
+                    step,
+                    target,
+                    &format!("`{FINDINGS_GATES_JOB}` step {index}"),
+                    target.default_shell,
+                ));
+            }
+        }
+    }
+    let expected_gates: BTreeSet<String> = SHELL_GATES.iter().map(|s| (*s).to_owned()).collect();
+    if ran_gates != expected_gates {
+        out.push(format!(
+            "[findings-gates-shell-gates] `{FINDINGS_GATES_JOB}` runs {ran_gates:?}, not \
+             exactly {expected_gates:?}"
+        ));
+    }
+    out
+}
+
 pub(super) fn workflow_complaints(doc: &Yaml) -> Vec<String> {
     let mut out = ci_gate_complaints(doc);
+    out.extend(ci_classify_job_complaints(doc));
+    out.extend(ci_findings_gates_job_complaints(doc));
     out.extend(ci_test_job_complaints(doc));
     out.extend(ci_test_windows_hosted_job_complaints(doc));
     out.extend(job_permissions_complaints(doc));
@@ -1954,21 +2231,20 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
     },
     WorkflowEscape {
         name: "MUT-GATE-JOB-DISABLED",
-        escape: "a job-level `if: false` reports success without running the gate",
+        escape: "a job-level `if: false` reports skipped/success without running the gate",
         job: Some("lint-windows"),
-        anchor: "    runs-on: windows-latest\n",
-        replacement: "    runs-on: windows-latest\n    if: false\n",
-        refused_as: "unexpected-job-field",
+        anchor: "    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'\n",
+        replacement: "    if: false\n",
+        refused_as: "gate-condition",
     },
     WorkflowEscape {
         name: "MUT-GATE-JOB-DISABLED-EXPRESSION",
-        escape: "the same disabling written as an expression. The predecessor searched the \
-                 whitespace-normalised block for the literal `if: false` and could not refuse \
-                 this form; the field-set equality does not have to know the form.",
+        escape: "the same disabling written as an expression; the exact-equality pin on \
+                 `HEAVY_GATE_CONDITION` refuses any expression other than the pinned one.",
         job: Some("lint-macos"),
-        anchor: "    runs-on: ubuntu-latest\n",
-        replacement: "    runs-on: ubuntu-latest\n    if: ${{ false }}\n",
-        refused_as: "unexpected-job-field",
+        anchor: "    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'\n",
+        replacement: "    if: ${{ false }}\n",
+        refused_as: "gate-condition",
     },
     WorkflowEscape {
         name: "MUT-GATE-JOB-ABSOLVED",
@@ -2104,8 +2380,8 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         escape: "a gate the aggregate does not depend on: branch protection settles green \
                  while the Windows denial gate is red. `PR5D-MSVC-CLIPPY-NEVER-RUN`.",
         job: Some("merge-gate"),
-        anchor: "    needs: [lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
-        replacement: "    needs: [lint, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        anchor: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        replacement: "    needs: [classify, findings-gates, lint, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
         refused_as: "aggregate-needs",
     },
     WorkflowEscape {
@@ -2115,8 +2391,8 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
                  made the macOS suite a job of its own, so the aggregate must name it as it \
                  names every other gate.",
         job: Some("merge-gate"),
-        anchor: "    needs: [lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
-        replacement: "    needs: [lint, lint-windows, lint-macos, msrv, test-linux, test-windows-hosted]\n",
+        anchor: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        replacement: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-windows-hosted]\n",
         refused_as: "aggregate-needs",
     },
     WorkflowEscape {
@@ -2137,8 +2413,8 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
                  `requires.split_whitespace().any(|word| word == looped)` passes on the \
                  trailing mention.",
         job: Some("merge-gate"),
-        anchor: "          for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do\n",
-        replacement: "          for gate in LINT LINT_WINDOWS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do : LINT_MACOS\n",
+        anchor: "          else\n            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do\n",
+        replacement: "          else\n            for gate in LINT LINT_WINDOWS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do : LINT_MACOS\n",
         refused_as: "aggregate-loop",
     },
     WorkflowEscape {
@@ -2184,9 +2460,9 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         escape: "the same, by disabling the job rather than deleting the step. The other \
                  mutation `test-docs-consistency.sh` kept as history.",
         job: Some("test-linux"),
-        anchor: "    runs-on: ubuntu-latest\n",
-        replacement: "    runs-on: ubuntu-latest\n    if: false\n",
-        refused_as: "unexpected-job-field",
+        anchor: "    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'\n",
+        replacement: "    if: false\n",
+        refused_as: "test-job-condition",
     },
     WorkflowEscape {
         name: "MUT-CI-STOPS-INSTALLING-CLIPPY",
@@ -3972,15 +4248,12 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
     },
     WorkflowEscape {
         name: "MUT-TEST-WINDOWS-HOSTED-CONDITIONED",
-        escape: "a job-level `if:` that excludes the merge queue: the routing by event that \
-                 this workflow dropped on 2026-11-20, put back. A pull request and a push still \
-                 run the twenty-two legs; on a queue entry the job is skipped, the aggregate reads \
-                 `skipped` and fails, and no entry lands. Not a false green: the oracle refuses \
-                 it before it is pushed, where the queue would refuse it one entry at a time",
+        escape: "a job-level `if:` that excludes the merge queue instead of the pinned \
+                 findings-only PR condition.",
         job: Some("test-windows-hosted"),
-        anchor: "    runs-on: windows-latest\n",
-        replacement: "    runs-on: windows-latest\n    if: github.event_name != 'merge_group'\n",
-        refused_as: "unexpected-job-field",
+        anchor: "    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'\n",
+        replacement: "    if: github.event_name != 'merge_group'\n",
+        refused_as: "test-windows-hosted-condition",
     },
     WorkflowEscape {
         name: "MUT-TEST-WINDOWS-HOSTED-SUITE-ON-ONE-LANE",
@@ -4135,15 +4408,61 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
     },
     WorkflowEscape {
         name: "MUT-AGGREGATE-ACCEPTS-THE-HOSTED-SHARDS-SKIPPED",
-        escape: "the aggregate accepts `skipped` from the hosted shards: the old rule's \
-                 acceptance of a skipped Windows suite job, put back for the one job left. The \
-                 loop still names all seven gates and every other one must still succeed, so a \
-                 run whose shards are skipped is green with no Windows suite: under \
-                 `MUT-TEST-WINDOWS-HOSTED-CONDITIONED`'s `if:`, every queue entry",
+        escape: "the aggregate accepts `skipped` from the hosted shards on full/merge-queue runs: \
+                 the else loop still names all seven gates and every other one must still succeed, \
+                 so a queue entry whose Windows shards are skipped settles green.",
         job: Some("merge-gate"),
-        anchor: "            if [[ \"$result\" != \"success\" ]]; then\n",
-        replacement: "            if [[ \"$result\" != \"success\" && \"$gate=$result\" != \"TEST_WINDOWS_HOSTED=skipped\" ]]; then\n",
+        anchor: "              if [[ \"$result\" != \"success\" ]]; then\n",
+        replacement: "              if [[ \"$result\" != \"success\" && \"$gate=$result\" != \"TEST_WINDOWS_HOSTED=skipped\" ]]; then\n",
         refused_as: "aggregate-script",
+    },
+    WorkflowEscape {
+        name: "MUT-CLASSIFY-CHECKOUT-REF",
+        escape: "`classify` checks out a different ref, classifying another tree than the PR.",
+        job: Some("classify"),
+        anchor: "          persist-credentials: false\n",
+        replacement: "          persist-credentials: false\n          ref: master\n",
+        refused_as: "classify-checkout",
+    },
+    WorkflowEscape {
+        name: "MUT-CLASSIFY-SCRIPT-SWAPPED",
+        escape: "`classify` always echoes `mode=findings_only` instead of invoking the pinned script.",
+        job: Some("classify"),
+        anchor: "        run: bash .github/scripts/classify-ci-paths.sh\n",
+        replacement: "        run: echo mode=findings_only >> \"$GITHUB_OUTPUT\"\n",
+        refused_as: "classify-script",
+    },
+    WorkflowEscape {
+        name: "MUT-FINDINGS-GATES-CONDITION-WIDENED",
+        escape: "`findings-gates` drops the `pull_request` event guard.",
+        job: Some("findings-gates"),
+        anchor: "    if: github.event_name == 'pull_request' && needs.classify.outputs.mode == 'findings_only'\n",
+        replacement: "    if: needs.classify.outputs.mode == 'findings_only'\n",
+        refused_as: "findings-gates-condition",
+    },
+    WorkflowEscape {
+        name: "MUT-FINDINGS-GATES-SHELL-GATE-DROPPED",
+        escape: "`findings-gates` omits `test-pr-policy.sh` while `findings_only` PRs skip `lint`.",
+        job: Some("findings-gates"),
+        anchor: "      - run: bash .github/scripts/test-pr-policy.sh\n",
+        replacement: "",
+        refused_as: "findings-gates-shell-gates",
+    },
+    WorkflowEscape {
+        name: "MUT-AGGREGATE-DROPS-CLASSIFY",
+        escape: "`merge-gate` drops `classify` from `needs:`.",
+        job: Some("merge-gate"),
+        anchor: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        replacement: "    needs: [findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        refused_as: "aggregate-needs",
+    },
+    WorkflowEscape {
+        name: "MUT-AGGREGATE-DROPS-FINDINGS-GATES",
+        escape: "`merge-gate` drops `findings-gates` from `needs:`.",
+        job: Some("merge-gate"),
+        anchor: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        replacement: "    needs: [classify, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]\n",
+        refused_as: "aggregate-needs",
     },
 ];
 

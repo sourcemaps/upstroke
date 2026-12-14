@@ -1542,16 +1542,15 @@ turn failed, cancelled, skipped or abandoned. Measured, by that test on the
 workflow's own script and, as a pin, by
 `MUT-AGGREGATE-ACCEPTS-THE-HOSTED-SHARDS-SKIPPED`.
 
-## `pub(super) const GATE_JOB_FIELDS: [&str; 4] = ["name", "runs-on", "steps", "timeout-minutes"];`
+## `pub(super) const GATE_JOB_FIELDS: [&str; 6] =`
 
 The fields a platform Clippy job may declare -- an equality, not a denylist.
 
-`if:` and `continue-on-error:` are absent by construction rather than by
-enumeration, which is the difference between this and the whitespace-
-normalised `if: false` search it replaces: that search could not refuse
-`if: ${{ false }}`, an `env`-driven expression, or any disabling form nobody
-had thought of. An unknown field is refused, so the next one costs a review
-rather than a finding.
+`needs:` and `if:` are pinned by value (`[classify]` and [`HEAVY_GATE_CONDITION`]) so a finding-record-only
+`pull_request` may run [`FINDINGS_GATES_JOB`] instead of the heavy Rust matrix while `merge_group`,
+`push`, and all non-`findings_only` pull requests unconditionally run every platform gate.
+`continue-on-error:` remains absent by construction rather than by enumeration, and any `if:` other
+than [`HEAVY_GATE_CONDITION`] is refused outright (`MUT-GATE-JOB-DISABLED`, `MUT-GATE-JOB-DISABLED-EXPRESSION`).
 
 ## `pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];`
 
@@ -1652,33 +1651,33 @@ The fields the aggregate declares. `if:` is *required* here and pinned to
 `always()` below: without it a failed dependency skips the aggregate, which
 leaves the required context missing rather than red.
 
-## `pub(super) const TEST_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const TEST_JOB_FIELDS: [&str; 7] = [`
 
 The fields each of [`TEST_JOBS`]' jobs declares. Each is pinned by value as
-well: `name` by [`TEST_JOB_NAME`], `runs-on` by the row's runner, a literal,
+well: `needs` by `[classify]`, `if` by [`HEAVY_GATE_CONDITION`], `name` by [`TEST_JOB_NAME`],
+`runs-on` by the row's runner, a literal,
 `timeout-minutes` by [`TEST_TIMEOUT_MINUTES`], `strategy`, whole, by the
 legs the row derives, and the steps' scripts by [`TEST_SCRIPTS`].
 
-## `pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 7] = [`
 
-The fields [`TEST_WINDOWS_HOSTED_JOB`] declares: the same five as `test-linux`
-and `test-macos`, each pinned by value as well. `name` is held to
+The fields [`TEST_WINDOWS_HOSTED_JOB`] declares: the same seven as `test-linux`
+and `test-macos`, each pinned by value as well. `needs` is held to `[classify]`, `if` to
+[`HEAVY_GATE_CONDITION`], `name` to
 [`TEST_WINDOWS_HOSTED_NAME`], `runs-on` to [`TEST_WINDOWS_PLATFORM`] and
 `timeout-minutes` to [`TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES`]. `strategy`
 carries the twenty-two legs and is required, not admitted: without it the job is
 one leg whose `matrix` expressions are empty. Its contents are pinned whole
 by `windows_shard_matrix_complaints` in `super::workflow`.
 
-`needs:` and `if:` are refused like any field the set leaves out. Until
-2026-11-20 the set had seven fields and required both, pinned to the
-picker's `hosted` answer. The job now waits for no answer, and an `if:` on
-it is a Windows suite some event does not run. `continue-on-error:` is
-absent by construction, as everywhere in this contract. Measured,
+`continue-on-error:` is absent by construction, as everywhere in this contract, and any `if:` other
+than [`HEAVY_GATE_CONDITION`] (which keeps `merge_group`, `push`, and non-`findings_only` PRs
+unconditional) is refused. Measured,
 `MUT-TEST-WINDOWS-HOSTED-CONDITIONED`, and
 `MUT-JOB-PERMISSIONS-ON-THE-HOSTED-SHARDS`, whose key this set refuses as
 well as the permission scan.
 
-## `pub(super) const MSRV_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const MSRV_JOB_FIELDS: [&str; 7] = [`
 
 The fields the MSRV leg declares. The same shape as the Linux and macOS test jobs, and named
 separately because the reason one of its absences matters is its own.

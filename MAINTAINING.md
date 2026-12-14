@@ -420,8 +420,18 @@ requirement stands, and step 7 is the owner's merge commit on a head whose own c
 green; auto-merge is enabled on the repository in the same change as the queue rule. A tag ruleset on `refs/tags/v*` blocks updates and deletions
 with no bypass. Required-check names are API: to rename one, land the replacement, observe it on a
 pull request, update the ruleset, then remove the old requirement. The workflow trigger contract
-is fixed too: `ci.yml` runs on `push`, `pull_request` and `merge_group`, and `pr-policy.yml` on
-`pull_request` and `merge_group`, each with the branch list exactly `[master]` and nothing else. A
+is fixed too: `ci.yml` runs on `push`, `pull_request` (`types: [opened, synchronize, reopened]` —
+omitting `edited` so PR title/body edits re-run `pr-policy.yml` without cancelling or repeating
+full CI on an unchanged commit) and `merge_group`, and `pr-policy.yml` on
+`pull_request` (including `edited` and `ready_for_review`) and `merge_group`, each with the branch
+list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` runs a fail-closed
+`classify` job (`.github/scripts/classify-ci-paths.sh`): as the sole narrow exception to running
+every native Rust/OS leg pre-review, when every changed path in the diff is a regular top-level
+severity-named finding record (`findings/P[0-3]_<category>_<timestamp>_<slug>.md`, excluding
+`findings/README.md`, `findings/PROCESS.md`, symlinks, executables, and cross-directory renames),
+`findings-gates` runs all six shell gates in place of the Rust compile and OS test jobs while
+`upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
+`master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull
 request and every queue entry whose base is `master`, and a pull request targeting any other branch
 receives neither and, if they are required there, waits on checks that never arrive.
