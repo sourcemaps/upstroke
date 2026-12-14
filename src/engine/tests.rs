@@ -4609,9 +4609,23 @@ fn a_worker_question_is_read_from_the_marker_onward() {
         worker_question(Some("UPSTROKE-QUESTION: which store?\nRedis or Postgres?")).as_deref(),
         Some("which store?\nRedis or Postgres?")
     );
+    assert_eq!(
+        worker_question(Some(
+            "Did some work.\nUPSTROKE-QUESTION:\nShould cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("Should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "UPSTROKE-QUESTION:\r\n\r\nWhich store?\r\nRedis or Postgres?"
+        ))
+        .as_deref(),
+        Some("Which store?\r\nRedis or Postgres?")
+    );
     assert_eq!(worker_question(Some("UPSTROKE-QUESTION:   ")), None);
     assert_eq!(
-        worker_question(Some("UPSTROKE-QUESTION:\nAll changes verified.")),
+        worker_question(Some("Did some work.\nUPSTROKE-QUESTION:\n   \n")),
         None
     );
     assert_eq!(worker_question(Some("no marker here")), None);
@@ -4652,6 +4666,24 @@ fn inline_quoted_and_fenced_marker_mentions_do_not_trigger_a_question() {
     );
     assert_eq!(
         worker_question(Some(
+            "Documented protocol:\n```text\nUPSTROKE-QUESTION: should we proceed?\n```"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Documented protocol:\r\n```text\r\nUPSTROKE-QUESTION: should we proceed?\r\n```   \r\n"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Trailing text does not close:\n```text\nUPSTROKE-QUESTION: first\n``` not a closing fence\nUPSTROKE-QUESTION: second\n```\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
             "Tilde block:\n~~~\nUPSTROKE-QUESTION: ignored inside tilde fence\n~~~\nDone."
         )),
         None
@@ -4664,10 +4696,83 @@ fn inline_quoted_and_fenced_marker_mentions_do_not_trigger_a_question() {
     );
     assert_eq!(
         worker_question(Some(
+            "What I ran:\n\n- ```sh\n  cargo test\n  ```\n\n```\nUPSTROKE-QUESTION: quoted example after list fence\n```"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
             "Inline ```UPSTROKE-QUESTION:``` mention.\nUPSTROKE-QUESTION: real question after inline ticks?"
         ))
         .as_deref(),
         Some("real question after inline ticks?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "```UPSTROKE-QUESTION:```\nUPSTROKE-QUESTION: real question after backtick-in-info line?"
+        ))
+        .as_deref(),
+        Some("real question after backtick-in-info line?")
+    );
+}
+
+#[test]
+fn fences_in_lists_blockquotes_and_unclosed_blocks_do_not_hide_a_question() {
+    assert_eq!(
+        worker_question(Some(
+            "What I ran:\n\n- ```sh\n  cargo test\n  ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "What I ran:\n\n1. ```sh\n   cargo test\n   ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "> ```sh\n> cargo test\n> ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Here is the output:\n```text\nerror[E0308]: mismatched types\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "````markdown\nsome code\n```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "```markdown\nRun:\n```sh\ncargo test\n```\n```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "    ```text\nUPSTROKE-QUESTION: four-space indent is not a fence?"
+        ))
+        .as_deref(),
+        Some("four-space indent is not a fence?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "UPSTROKE-QUESTION: option A or B?\n\n```text\nUPSTROKE-QUESTION: fenced example inside question\n```"
+        ))
+        .as_deref(),
+        Some("option A or B?\n\n```text\nUPSTROKE-QUESTION: fenced example inside question\n```")
     );
 }
 
@@ -4680,6 +4785,14 @@ fn an_echoed_marker_does_not_swallow_the_real_question() {
         worker_question(Some(reply)).as_deref(),
         Some("should cursors be opaque or signed?"),
         "last marker wins, matching the prompt and review.rs's verdict rule"
+    );
+
+    let two_markers = "UPSTROKE-QUESTION: earlier draft question?\n\n\
+                       UPSTROKE-QUESTION: should cursors be opaque or signed?";
+    assert_eq!(
+        worker_question(Some(two_markers)).as_deref(),
+        Some("should cursors be opaque or signed?"),
+        "when two column-0 markers appear outside fences, the last marker wins"
     );
 }
 

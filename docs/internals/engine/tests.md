@@ -1109,9 +1109,11 @@ Multi-line questions survive, because the prompt asks for it last.
 
 The engine hands the agent this marker in every fresh prompt, and
 the empty-diff feedback names it verbatim — so an agent mentioning
-it before asking is the expected shape, not a corner case. Taking
-the first occurrence would hand the operator the agent's reasoning
-with the question buried at the end.
+it before asking is the expected shape, not a corner case. Inline
+mentions are already ignored by the column-0 parser, so `two_markers`
+pins the last-marker-wins rule directly with two column-0 markers
+outside closed fences: taking the first occurrence would hand the
+operator the earlier draft with the final question buried at the end.
 
 ## `let quoting = "I will end with the UPSTROKE-QUESTION: marker if I get stuck.";`
 
