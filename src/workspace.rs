@@ -1716,29 +1716,22 @@ impl Workspace {
                 ),
             });
         }
-        let written = OpenOptions::new()
-            .write(true)
-            .open(partial)
-            .map_err(|source| UpstrokeError::Io {
-                path: partial.to_path_buf(),
-                source,
-            })?;
-        crate::util::fsync_file_at(&written, partial).map_err(|source| UpstrokeError::Io {
-            path: partial.to_path_buf(),
-            source,
-        })?;
-        drop(written);
+        sync_file_at(partial)?;
         fs::rename(partial, copy).map_err(|source| UpstrokeError::Io {
             path: copy.to_path_buf(),
             source,
         })?;
-        let parent = copy.parent().ok_or_else(|| UpstrokeError::Git {
-            message: format!("the kept pin's copy {} has no parent", copy.display()),
-        })?;
-        crate::util::fsync_dir(parent).map_err(|source| UpstrokeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })
+        #[cfg(unix)]
+        {
+            let parent = copy.parent().ok_or_else(|| UpstrokeError::Git {
+                message: format!("the kept pin's copy {} has no parent", copy.display()),
+            })?;
+            crate::util::fsync_dir(parent).map_err(|source| UpstrokeError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        Ok(())
     }
 
     fn relative_to_root(&self, path: &Path) -> Result<String, UpstrokeError> {
@@ -2381,6 +2374,18 @@ fn create_snapshot_intent(path: &Path) -> Result<(), UpstrokeError> {
         source,
     })?;
     sync_parent(path)
+}
+
+fn sync_file_at(path: &Path) -> Result<(), UpstrokeError> {
+    let io = |source| UpstrokeError::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    crate::util::fsync_file_at(
+        &OpenOptions::new().write(true).open(path).map_err(io)?,
+        path,
+    )
+    .map_err(io)
 }
 
 fn sync_parent(path: &Path) -> Result<(), UpstrokeError> {
@@ -6425,6 +6430,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn write_copy_refuses_exact_partial_file_barrier_failure_before_rename() {
+        let (_tree, repo) = temp_repo("copy-barrier-exact-partial");
+        run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb0"]);
+        let workspace = Workspace::open(&repo).expect("the workspace");
+        workspace.ensure_run_exclusions().expect("exclusions");
+        let copies_dir = repo.join(".upstroke").join("runs").join("cb0");
+        fs::create_dir_all(&copies_dir).expect("copies dir");
+        fs::write(repo.join("agent-output.txt"), "paid output\n").expect("uncommitted output");
+        let candidate = workspace.capture_candidate().expect("capture");
+        let pin_ref = "refs/upstroke/prepared/cb0/0-1-kept";
+        let kept = workspace
+            .prepare_commit_from_candidate(
+                &candidate.branch_ref,
+                &candidate.parent_oid,
+                &candidate.tree_oid,
+                "[upstroke] kept: t1 attempt 1",
+                pin_ref,
+            )
+            .expect("kept pin");
+
+        let partial = copies_dir.join("kept-0-1-exact.partial");
+        let copy = copies_dir.join("kept-0-1-exact.bundle");
+        let fault = crate::util::fail_barriers_at(&partial);
+        let error = workspace
+            .write_copy(
+                &partial,
+                &copy,
+                pin_ref,
+                &candidate.parent_oid,
+                &kept.commit_sha,
+            )
+            .expect_err("exact partial barrier fault must refuse write_copy");
+        drop(fault);
+
+        match error {
+            UpstrokeError::Io { path, source } => {
+                assert_eq!(
+                    path, partial,
+                    "file barrier must target the exact partial path"
+                );
+                assert!(
+                    source.to_string().contains("injected barrier fault"),
+                    "unexpected io error: {source}"
+                );
+            }
+            other => panic!("expected UpstrokeError::Io on exact partial path, got {other:?}"),
+        }
+        assert!(
+            partial.is_file(),
+            "write_copy must leave .partial in place when the file barrier fails before rename"
+        );
+        assert!(
+            !copy.exists(),
+            "write_copy must not publish .bundle when the file barrier fails"
+        );
+    }
+
+    #[cfg(unix)]
     #[test]
     fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout() {
         let (_tree, repo) = temp_repo("copy-barrier-dir-half");
