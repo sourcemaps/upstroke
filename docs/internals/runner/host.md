@@ -10,8 +10,8 @@ require, and keeps above its `#![allow]` the two-line marker naming the funnel s
 `effects/allowlist.toml` (see "Allowlist placement" below). The item contracts below are the API
 documentation; the sections after them give the rationale.
 
-Section headings are the item names as they are spelled in the source, so a heading is the grep
-string that finds the code.
+For a `Type::item` heading, look up `item:` in the type declaration for fields and `fn item(`
+in its `impl` block for methods. Search each backticked source fragment separately.
 
 ## Module overview
 
