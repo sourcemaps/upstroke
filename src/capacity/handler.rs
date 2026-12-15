@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 use thiserror::Error;
 
 use super::protocol::{
-    Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Refusal, Request, Time,
-    Token, parse_close, parse_request,
+    Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Name, Outcome, Refusal,
+    Request, Time, Token, Wait, parse_close, parse_request,
 };
 
 pub const UNKNOWN_RESET_HOLD_SECONDS: u64 = 600;
@@ -134,11 +134,25 @@ impl Ledger {
             return Record::Asked { request, answer };
         }
         let next = self.grants_given.saturating_add(1);
-        let listed = pools.iter().find(|entry| entry.agent == request.agent);
+        let agent = &request.agent;
+        let mine = pools.iter().filter(|entry| entry.agent == *agent);
+        let held = |entry: &Listed| self.held_until(agent, &entry.binding.pool, now);
+        let free = mine.clone().find(|entry| held(entry).is_none());
+        let earliest = mine.filter_map(held).min_by_key(|end| end.unix_seconds());
+        if let (None, Some(until)) = (free, earliest) {
+            let answer = Answer::Wait(Wait {
+                work: work.clone(),
+                until,
+                reason: reason_token("pools-busy"),
+                at: now,
+                as_of: None,
+            });
+            return Record::Asked { request, answer };
+        }
         let answer = Answer::Grant(Grant {
             work: work.clone(),
             grant: grant_id(next),
-            binding: listed.map(|entry| entry.binding.clone()),
+            binding: free.map(|entry| entry.binding.clone()),
             at: now,
             as_of: None,
         });
@@ -218,6 +232,12 @@ impl Ledger {
         if !follows {
             return Err(Unfollowed);
         }
+        if let Some(binding) = &grant.binding {
+            let held = self.held_until(&request.agent, &binding.pool, grant.at);
+            if held.is_some() {
+                return Err(Unfollowed);
+            }
+        }
         self.grants_given = next;
         self.open.push(OpenGrant {
             seq: next,
@@ -225,6 +245,39 @@ impl Ledger {
             grant: grant.clone(),
         });
         Ok(())
+    }
+
+    fn held_until(&self, agent: &Token, pool: &Name, at: Time) -> Option<Time> {
+        let end = self.hold_end(agent, pool)?;
+        (end.unix_seconds() > at.unix_seconds()).then_some(end)
+    }
+
+    fn hold_end(&self, agent: &Token, pool: &Name) -> Option<Time> {
+        let mine = |entry: &&ClosedGrant| match &entry.grant.binding {
+            Some(binding) => entry.request.agent == *agent && same_name(&binding.pool, pool),
+            None => false,
+        };
+        let ends = self.closed.iter().filter(mine).filter_map(close_hold_end);
+        ends.max_by_key(|end| end.unix_seconds())
+    }
+}
+
+fn same_name(a: &Name, b: &Name) -> bool {
+    a.sha256() == b.sha256()
+}
+
+fn close_hold_end(entry: &ClosedGrant) -> Option<Time> {
+    let resets_at = match entry.close.outcome {
+        Outcome::Limited { resets_at } if entry.grant.binding.is_some() => resets_at,
+        _ => return None,
+    };
+    let closed_at = entry.closed.at.unix_seconds();
+    match resets_at {
+        Some(reset) if reset.unix_seconds() > closed_at => Some(reset),
+        Some(_) | None => {
+            let end = closed_at.checked_add(UNKNOWN_RESET_HOLD_SECONDS)?;
+            Time::from_unix(end)
+        }
     }
 }
 
