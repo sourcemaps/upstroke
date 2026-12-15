@@ -262,6 +262,7 @@ fn pool_for_agent(agent: &str, discovery: &Discovery) -> Pool {
 
 #[derive(Debug, Default, PartialEq)]
 struct OperatorKeys {
+    agent: Option<String>,
     profile: Option<String>,
     monthly_allowance: Option<toml::Value>,
     endpoint: Option<String>,
@@ -283,6 +284,10 @@ impl OperatorKeys {
             None => None,
         };
         Self {
+            agent: pool
+                .get("agent")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
             profile: string("profile"),
             monthly_allowance: pool.get("monthly_allowance").cloned(),
             endpoint: string("endpoint"),
@@ -294,6 +299,11 @@ impl OperatorKeys {
     }
 
     fn apply(self, pool: &mut Pool) -> Vec<String> {
+        if let Some(agent) = self.agent.filter(|agent| *agent != pool.agent) {
+            return vec![format!(
+                "its operator settings belong to agent `{agent}` and were not carried"
+            )];
+        }
         let mut problems: Vec<String> = self
             .mistyped
             .iter()
@@ -1641,14 +1651,73 @@ mod tests {
     }
 
     #[test]
+    fn force_carries_nothing_from_a_pool_that_names_another_agent() {
+        for name in ["antigravity", "copilot"] {
+            let tree = scratch("another-agent");
+            let path = tree.path().join("pools.toml");
+            let saved = OTHER_POOL.replace("pools.claude-code", &format!("pools.{name}"));
+            fs::write(&path, format!("{saved}usage_provider = 42\n")).expect("a renamed pool");
+            let found = |id| FakeAdapter {
+                id,
+                discovery: Some(Discovery::unknown()),
+            };
+            let forced = run_with(
+                &ConnectOptions {
+                    pools_path: Some(path.clone()),
+                    force: true,
+                },
+                &Machine {
+                    adapters: vec![found("claude-code"), found(name)],
+                },
+                ["claude-code", name],
+            )
+            .expect("connect runs");
+            assert_eq!(forced.outcome, Wrote::Written);
+            assert_eq!(
+                forced.warnings,
+                [format!(
+                    "pool `{name}`: its operator settings belong to agent `claude-code` and were \
+                     not carried"
+                )],
+                "one warning, and none about the mistyped `usage_provider`"
+            );
+            let pools = crate::config::load(None, tree.path(), Some(&path), &mut Vec::new())
+                .expect("the file --force wrote loads")
+                .pools;
+            assert!(pools.iter().all(|pool| pool.profile.is_none()), "{pools:?}");
+            assert_eq!(
+                pools,
+                ["claude-code", name].map(|id| pool_for_agent(id, &Discovery::unknown())),
+                "nothing was carried: each pool is as discovered"
+            );
+        }
+    }
+
+    #[test]
+    fn force_carries_the_keys_of_a_pool_that_names_the_same_agent_or_none() {
+        let (head, keys) = OTHER_POOL
+            .split_once("agent = \"claude-code\"\n")
+            .expect("the fixture names its agent");
+        for agent in ["agent = \"claude-code\"\n", "agent = 42\n", ""] {
+            let tree = scratch("same-agent");
+            let path = tree.path().join("pools.toml");
+            fs::write(&path, format!("{head}{agent}{keys}")).expect("a hand-written file");
+            let forced = connect(&path, true);
+            assert_eq!(forced.outcome, Wrote::Written, "{agent}");
+            assert!(forced.warnings.is_empty(), "{agent}{:?}", forced.warnings);
+            assert_the_other_pool_kept_its_keys(&[the_one_pool(&path)]);
+        }
+    }
+
+    #[test]
     fn operator_keys_are_read_pool_by_pool_and_key_by_key() {
         let read = operator_keys(
             "[pools]\nnot-a-table = 7\n\
              [pools.mistyped]\nkind = \"credits\"\nprofile = 42\nendpoint = [\"http://a/v1\"]\n\
              monthly_allowance = \"auto\"\nusage_provider = \"anthropic-cost\"\n\
-             usage_account = { name = \"LEAK\" }\n\
+             usage_account = { name = \"LEAK\" }\nagent = 7\n\
              [pools.valid]\nprofile = \"/profiles/valid\"\nendpoint = \"http://b/v1\"\n\
-             monthly_allowance = 300\n\
+             monthly_allowance = 300\nagent = \"codex\"\n\
              [pools.no-operator-keys]\nkind = \"credits\"\nagent = \"copilot\"\n",
         );
         assert_eq!(
@@ -1657,6 +1726,7 @@ mod tests {
                 (
                     "mistyped".to_owned(),
                     OperatorKeys {
+                        agent: None,
                         monthly_allowance: Some(toml::Value::String("auto".to_owned())),
                         usage_provider: Some("anthropic-cost".to_owned()),
                         mistyped: vec!["profile", "endpoint", "usage_account"],
@@ -1666,6 +1736,7 @@ mod tests {
                 (
                     "valid".to_owned(),
                     OperatorKeys {
+                        agent: Some("codex".to_owned()),
                         profile: Some("/profiles/valid".to_owned()),
                         monthly_allowance: Some(toml::Value::Integer(300)),
                         endpoint: Some("http://b/v1".to_owned()),
