@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/proc/hooks.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -51,6 +49,13 @@ pub(super) fn apply_phase(
     }
 }
 
+/// Do what a hook answered.
+///
+/// [`Injection::Kill`] calls `std::process::abort` — not `panic!` (`panic!`
+/// unwinds and runs stack destructors, dismantling our own containment handles)
+/// and not `std::process::exit` (which runs **no** stack destructors, but still
+/// runs registered process-exit handlers). `std::process::abort` runs neither:
+/// no clean-up is performed and no destructors run.
 pub(super) fn apply(injection: Injection, point: SubEffectPoint) -> Result<(), UpstrokeError> {
     match injection {
         Injection::Proceed => Ok(()),

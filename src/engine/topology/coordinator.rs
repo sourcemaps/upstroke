@@ -1,4 +1,12 @@
-//! Extended notes: `docs/internals/engine/topology/coordinator.md`
+//! Concurrent schema-4 topology coordinator.
+//!
+//! ### Budget overshoot
+//!
+//! `select` checks the ceiling against settled spend only. When a settlement
+//! crosses the ceiling, live pipelines are drained rather than killed, so each
+//! finishes the rest of its body (worker, gates, review passes and their
+//! re-asks). A run can therefore overrun its ceiling by the remaining spend of
+//! every pipeline admitted before the stop — not a count of invocations.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -9231,11 +9239,13 @@ mod tests {
 
     #[test]
     fn the_overshoot_notes_bound_the_remaining_spend_of_every_pipeline_live_at_the_stop() {
-        const NOTES: &str = include_str!("../../../docs/internals/engine/topology/coordinator.md");
-        let section = NOTES
-            .split("\n### ")
-            .find(|section| section.starts_with("Budget overshoot"))
-            .expect("the notes carry the `Budget overshoot` section")
+        const SOURCE: &str = include_str!("coordinator.rs");
+        let section = SOURCE
+            .lines()
+            .take_while(|line| line.starts_with("//!"))
+            .map(|line| line.trim_start_matches("//!"))
+            .collect::<Vec<_>>()
+            .join(" ")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");

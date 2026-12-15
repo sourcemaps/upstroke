@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods)]
@@ -2072,16 +2070,16 @@ fn windows_orphan_window_documented() {
     );
 
     let raw = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/internals/runner/container.md"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner/container.rs"),
     )
-    .expect("the funnel's notes");
+    .expect("src/runner/container.rs");
     let region = {
         let start = raw
-            .find("## `pub enum OrphanWindow {`")
-            .expect("the enum's section in the notes");
+            .find("/// Who closes the window between a coordinator's death")
+            .expect("OrphanWindow's rustdoc in src/runner/container.rs");
         let end = raw
-            .find("## `impl OrphanWindow`")
-            .expect("the impl's first section in the notes");
+            .find("impl OrphanWindow {")
+            .expect("`impl OrphanWindow {` in src/runner/container.rs");
         assert!(start < end);
         &raw[start..end]
     };
@@ -4526,9 +4524,9 @@ fn the_readiness_allowance_names_the_paths_it_is_written_against() {
         .split("[[")
         .find(|block| block.contains("path = \"src/agent/proc/test_support/readiness.rs\""))
         .expect("the readiness row");
-    let notes =
-        fs::read_to_string(root.join("docs/internals/agent/proc/test_support/readiness.md"))
-            .expect("the readiness notes");
+    let readiness_source =
+        fs::read_to_string(root.join("src/agent/proc/test_support/readiness.rs"))
+            .expect("the readiness module");
     for (record, text, phrase) in [
         (
             "effects/allowlist.toml",
@@ -4536,8 +4534,8 @@ fn the_readiness_allowance_names_the_paths_it_is_written_against() {
             "FIVE DISTINCT DENIED PATHS ACROSS SIX SITES",
         ),
         (
-            "docs/internals/agent/proc/test_support/readiness.md",
-            notes.as_str(),
+            "src/agent/proc/test_support/readiness.rs",
+            readiness_source.as_str(),
             "five distinct denied paths across six sites",
         ),
     ] {
@@ -6872,47 +6870,6 @@ fn a_release_whose_cleanup_fails_still_attempts_every_remaining_step() {
         4,
         "four armed steps, four distinct errors — an error that did not name the step would \
          collapse these"
-    );
-}
-
-/// `PR163-ASTRA-RUSTDOC-LINKS`. `runtime.md` carries Rustdoc shortcut
-/// references like `` [`RuntimeOp`] `` with no Markdown reference
-/// definition. A CommonMark parser renders that as literal text around an
-/// inline-code span — never a link — losing the cross-reference. Detect that
-/// exact failure shape (a text run ending in `[`, an inline-code span, then a
-/// text run starting with `]`, with no link in between) rather than counting
-/// links, so the test still catches a reference that loses its definition
-/// even if the surrounding prose changes.
-#[test]
-fn runtime_notes_rustdoc_shortcuts_resolve_to_links() {
-    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
-    const NOTES: &str = include_str!("../../../docs/internals/runner/container/runtime.md");
-
-    let events: Vec<Event> = Parser::new(NOTES).collect();
-    let mut broken = Vec::new();
-    let mut depth = 0i32;
-    for window in events.windows(3) {
-        if let Event::Start(Tag::Link { .. }) = window[0] {
-            depth += 1;
-        }
-        if let Event::End(TagEnd::Link) = window[0] {
-            depth -= 1;
-        }
-        if depth > 0 {
-            continue;
-        }
-        if let (Event::Text(before), Event::Code(name), Event::Text(after)) =
-            (&window[0], &window[1], &window[2])
-        {
-            if before.ends_with('[') && after.starts_with(']') {
-                broken.push(name.to_string());
-            }
-        }
-    }
-    assert!(
-        broken.is_empty(),
-        "unresolved Rustdoc shortcut reference(s) with no Markdown link target: {broken:?}"
     );
 }
 

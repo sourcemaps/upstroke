@@ -12,11 +12,11 @@ source, documentation, workflows, release machinery and this file.
    Review evidence, Risk and rollback, Review finding ledger — and
    `.github/scripts/validate-pr-body.sh` rejects anything else. Run it against your body before
    pushing.
-3. **Run the ten-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
+3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
    the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
    test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
-   the MSRV matrix, and the six Bash gates on every push, merge-queue entry, and non-findings-only
-   pull request; on a finding-record-only pull request, `classify` + `findings-gates` run the six
+   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and non-findings-only
+   pull request; on a finding-record-only pull request, `classify` + `findings-gates` run the five
    Bash gates while the merge queue still runs the full native matrix, Repository rules) and
    `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
@@ -453,7 +453,7 @@ list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` run
 every native Rust/OS leg pre-review, when every changed path in the diff is a regular top-level
 severity-named finding record (`findings/P[0-3]_<category>_<timestamp>_<slug>.md`, excluding
 `findings/README.md`, `findings/PROCESS.md`, symlinks, executables, and cross-directory renames),
-`findings-gates` runs all six shell gates in place of the Rust compile and OS test jobs while
+`findings-gates` runs all five shell gates in place of the Rust compile and OS test jobs while
 `upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
 `master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull

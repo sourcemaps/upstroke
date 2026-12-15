@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/proc/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(
@@ -4487,15 +4485,25 @@ fn a_reaped_child_makes_the_racing_kill_error_irrelevant() {
 /// separate reasons; `src/export.rs` pins design sentences the same way.
 #[test]
 fn the_kill_hook_rationale_separates_unwinding_exit_handlers_and_abort() {
-    const NOTES: &str = include_str!("../../../docs/internals/agent/proc/hooks.md");
+    const SOURCE: &str = include_str!("hooks.rs");
 
-    let rationale = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with("`pub(super) fn apply("))
-        .expect("the notes carry the `apply` heading the kill rationale sits under");
-    // Match on the prose, not on where its line breaks fall: a reflow must not
-    // break the pin, only a changed claim.
-    let rationale = rationale.split_whitespace().collect::<Vec<_>>().join(" ");
+    let before_apply = SOURCE
+        .split_once("pub(super) fn apply(")
+        .expect("hooks.rs carries `pub(super) fn apply(`")
+        .0;
+    let rationale: String = before_apply
+        .lines()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| line.trim_start().trim_start_matches("///"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
 
     for (proposition, pin) in [
         (

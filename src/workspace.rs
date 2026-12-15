@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/workspace.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -48,6 +46,15 @@ pub(crate) const KEPT_PIN_SUFFIX: &str = "-kept";
 
 const CAPTURE_CONTROLS: [&str; 2] = ["-c", "core.sparseCheckout=false"];
 
+/// Private-index split controls (`-c core.splitIndex=false -c
+/// splitIndex.sharedIndexExpire=never`): avoid unlinking the checkout's own
+/// shared index. If `GIT_TEST_SPLIT_INDEX` still splits it, Git removes an
+/// orphan only at a later split write of the checkout's own index that creates
+/// a shared index file, and only once the orphan is older than the checkout's
+/// configured `splitIndex.sharedIndexExpire`. With the default, `2.weeks.ago`,
+/// an orphan stays until it is older than two weeks and such a write follows;
+/// with `never`, automatic expiry never reclaims it; and repeated captures can
+/// accumulate them; the variable is O3's class, with FUD-D4-ENV's.
 const PRIVATE_INDEX_CONTROLS: [&str; 4] = [
     "-c",
     "core.splitIndex=false",
@@ -6315,13 +6322,25 @@ mod tests {
 
     #[test]
     fn the_private_index_notes_tie_an_orphan_shared_index_to_the_checkouts_expiry() {
-        const NOTES: &str = include_str!("../docs/internals/workspace.md");
+        const SOURCE: &str = include_str!("workspace.rs");
 
-        let section = NOTES
-            .split("\n## ")
-            .find(|section| section.starts_with("`const PRIVATE_INDEX_CONTROLS: [&str; 4] = [`"))
-            .expect("the notes carry the `PRIVATE_INDEX_CONTROLS` heading");
-        let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        let before = SOURCE
+            .split_once("const PRIVATE_INDEX_CONTROLS: [&str; 4] = [")
+            .expect("workspace.rs carries `PRIVATE_INDEX_CONTROLS`")
+            .0;
+        let section = before
+            .lines()
+            .rev()
+            .take_while(|line| line.trim_start().starts_with("///"))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .map(|line| line.trim_start().trim_start_matches("///"))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
 
         for (proposition, pin) in [
             (

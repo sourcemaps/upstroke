@@ -37,12 +37,13 @@
 #       attestation workflows that record once pinned were retired with the App
 #       check (decisions/2026-08-23-retire-app-attestation.md); there is no
 #       privileged workflow left to pin.
-#   C5  No tracked path exists under reviews/findings/. The finding ledger
-#       moved to findings/ on 2026-09-12 (pull request #276), and git tracks
-#       files rather than directories: a branch cut before the move that adds
-#       a finding under the old prefix merges with no conflict and recreates
-#       the directory, holding findings no gate, lane rule or ledger reads.
-#       The prefix is matched case-sensitively and with its trailing slash, so
+#   C5  No tracked path exists under reviews/findings/ or docs/internals/, and
+#       no Rust source file under src/ carries a retired `//! Extended notes:`
+#       pointer. The finding ledger moved to findings/ on 2026-09-12 (pull
+#       request #276) and docs/internals/ was retired on 2026-12-15; git tracks
+#       files rather than directories, so a branch cut before either retirement
+#       merges with no conflict and recreates the retired directory.
+#       The prefixes are matched case-sensitively and with trailing slashes, so
 #       reviews/FINDINGS.md, the closed ledger that differs from the moved
 #       directory only in case, never matches. AND THE LISTING MUST BOTH
 #       SUCCEED AND BE READ TO ITS END: where `git ls-files` cannot answer, or
@@ -403,12 +404,33 @@ fi
 # READ IS AN `error` HERE AND NEVER AN EMPTY RESULT. Both regression tests are
 # at the foot of this file.
 old_ledger_paths=''
+retired_internals_paths=''
+src_rs_paths=()
 tracked_paths="$(mktemp)"
 trap 'rm -f -- "$tracked_paths"' EXIT
+
+# Scan a list of files for retired `//! Extended notes:` pointers. Fails closed
+# if grep exits > 1 (read error, missing file, tool error) or if any match is
+# found. Returns 0 when clean, 1 on match or scan failure (having called error).
+c5_scan_retired_markers() {
+  local marker_status=0 retired_markers=''
+  retired_markers="$(grep -nH -E '^//![[:space:]]*Extended notes:' -- "$@")" \
+    || marker_status=$?
+  if (( marker_status > 1 )); then
+    error "C5 could not scan tracked src/*.rs files for retired \`//! Extended notes:\` pointers: grep exited $marker_status"
+    return 1
+  elif (( marker_status == 0 )) || [[ -n "$retired_markers" ]]; then
+    error "C5: retired \`//! Extended notes:\` pointer(s) found under src/ (docs/internals/ is retired):"
+    error "$retired_markers"
+    return 1
+  fi
+  return 0
+}
+
 ls_files_status=0
 git ls-files -z > "$tracked_paths" || ls_files_status=$?
 if (( ls_files_status != 0 )); then
-  error "C5 could not read this head's tracked paths: git ls-files -z exited $ls_files_status, so the old finding-ledger prefix is UNCHECKED; that is a failure and not a pass"
+  error "C5 could not read this head's tracked paths: git ls-files -z exited $ls_files_status, so the retired prefixes are UNCHECKED; that is a failure and not a pass"
 else
   # One NUL per record is what the producer wrote, so this is the count the loop
   # below has to reach. It is taken from the file BEFORE the loop reads it, and
@@ -429,19 +451,33 @@ else
   records_parsed=0
   while IFS= read -r -d '' path; do
     records_parsed=$(( records_parsed + 1 ))
-    [[ "$path" == reviews/findings/* ]] || continue
-    old_ledger_paths+="  $path"$'\n'
+    if [[ "$path" == reviews/findings/* ]]; then
+      old_ledger_paths+="  $path"$'\n'
+    elif [[ "$path" == docs/internals/* ]]; then
+      retired_internals_paths+="  $path"$'\n'
+    elif [[ "$path" == src/*.rs ]]; then
+      src_rs_paths+=("$path")
+    fi
   done < "$tracked_paths"
   if (( count_status != 0 )); then
-    error "C5 could not measure this head's tracked-path listing: counting its NUL-terminated records exited $count_status, so the old finding-ledger prefix is UNCHECKED; that is a failure and not a pass"
+    error "C5 could not measure this head's tracked-path listing: counting its NUL-terminated records exited $count_status, so the retired prefixes are UNCHECKED; that is a failure and not a pass"
   elif (( records_parsed != records_written )); then
-    error "C5 read $records_parsed of the $records_written records git ls-files -z wrote: the listing was not consumed to its end, so the old finding-ledger prefix is UNCHECKED. A short read is an error here and never an empty result"
+    error "C5 read $records_parsed of the $records_written records git ls-files -z wrote: the listing was not consumed to its end, so the retired prefixes are UNCHECKED. A short read is an error here and never an empty result"
+  elif (( ${#src_rs_paths[@]} == 0 )); then
+    error "C5 found no tracked src/*.rs files in git ls-files -z, so retired \`//! Extended notes:\` pointers are UNCHECKED"
+  else
+    c5_scan_retired_markers "${src_rs_paths[@]}" || true
   fi
 fi
 if [[ -n "$old_ledger_paths" ]]; then
   error "reviews/findings/ was moved to findings/ in pull request #276 (2026-09-12) and must not come back. This head tracks these paths under the old prefix:"
   error "${old_ledger_paths%$'\n'}"
   error "Rebase onto master and move them under findings/ with git mv: nothing reads reviews/findings/ any more, so a finding left there is filed nowhere."
+fi
+if [[ -n "$retired_internals_paths" ]]; then
+  error "docs/internals/ was retired on 2026-12-15 and must not come back. This head tracks these paths under the retired prefix:"
+  error "${retired_internals_paths%$'\n'}"
+  error "Remove docs/internals/ files and keep concise Rustdoc inline in src/ (CODING_STANDARDS.md §13)."
 fi
 
 # --- C1's regression test: a qualifier belongs to its own paragraph, and the
@@ -796,6 +832,29 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
 
     rm -rf "$cls_tmp"
   fi
+
+  # C5 retired-marker scanner regression check: clean file passes, a retired
+  # `//! Extended notes:` pointer fails closed naming the retired pointer, and
+  # a grep read error fails closed naming the grep exit status. Each probe runs
+  # in a subshell so `error` inside `c5_scan_retired_markers` does not alter
+  # the parent's `failed` count.
+  c5_clean="$(mktemp)"
+  c5_dirty="$(mktemp)"
+  printf '%s\n' '//! Regular module documentation.' > "$c5_clean"
+  printf '%s\n' '//! Extended notes: docs/internals/example.md' > "$c5_dirty"
+  c5_clean_status=0
+  c5_clean_out="$(c5_scan_retired_markers "$c5_clean" 2>&1)" || c5_clean_status=$?
+  (( c5_clean_status == 0 )) \
+    || error "C5 retired-marker scanner rejected a clean source fixture: ${c5_clean_out//$'\n'/ | }"
+  c5_dirty_status=0
+  c5_dirty_out="$(c5_scan_retired_markers "$c5_dirty" 2>&1)" || c5_dirty_status=$?
+  (( c5_dirty_status != 0 )) && [[ "$c5_dirty_out" == *'retired `//! Extended notes:` pointer'* ]] \
+    || error "C5 retired-marker scanner failed to refuse a retired pointer fixture (status=$c5_dirty_status): ${c5_dirty_out//$'\n'/ | }"
+  c5_err_status=0
+  c5_err_out="$(c5_scan_retired_markers "$c5_clean.missing" 2>&1)" || c5_err_status=$?
+  (( c5_err_status != 0 )) && [[ "$c5_err_out" == *'grep exited '* ]] \
+    || error "C5 retired-marker scanner failed to fail closed on unreadable input (status=$c5_err_status): ${c5_err_out//$'\n'/ | }"
+  rm -f "$c5_clean" "$c5_dirty"
 fi
 
 if (( failed )); then

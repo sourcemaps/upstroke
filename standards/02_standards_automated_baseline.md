@@ -11,13 +11,12 @@ bash .github/scripts/test-release-record.sh
 bash .github/scripts/test-pr-policy.sh
 bash .github/scripts/test-pr-ledger-evidence.sh
 bash .github/scripts/test-docs-consistency.sh
-bash .github/scripts/test-internals-notes.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
-CI splits the ten across jobs on every push to `master`, every merge-queue entry, and every
+CI splits the nine across jobs on every push to `master`, every merge-queue entry, and every
 non-findings-only pull request: `classify` inspects the diff first; `lint` runs rustfmt, Clippy
-and the six Bash gates; `test-linux` runs
+and the five Bash gates; `test-linux` runs
 the suite on Linux in five legs, `test (ubuntu-latest, k of 5)`, and `test-macos` on macOS in
 twelve, `test (macos-latest, k of 12)`, each leg
 under 30 minutes, and `test-windows-hosted` runs it on Windows, on `windows-latest` in twenty-two
@@ -27,7 +26,7 @@ the locked check for each of the three targets, each
 checked natively on its own platform; `lint (windows)` runs Clippy natively and builds every
 target as the hosted Windows compile witness; `lint (macos)` runs Clippy on Linux for
 `aarch64-apple-darwin`. On a finding-record-only pull request (`classify` emits `findings_only`),
-`findings-gates` runs all six Bash gates in place of the Rust/OS matrix while the merge queue still
+`findings-gates` runs all five Bash gates in place of the Rust/OS matrix while the merge queue still
 runs every native job (`MAINTAINING.md`, Repository rules). `upstroke-ci` aggregates every leg and
 is the required context. The
 `--locked` MSRV check is what proves the floor against the dependency set a release ships.
@@ -53,4 +52,4 @@ Lints:
   misspelt control. A per-site `#[expect]` of a governed lint may stand below module level only in
   a file whose `effects/allowlist.toml` row records the lint and the exact annotation count.
 
-Enforced by: the ten commands; `[lints]`; `clippy.toml` with the effects census.
+Enforced by: the nine commands; `[lints]`; `clippy.toml` with the effects census.

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/schema.md`
-
 use std::fmt;
 
 use serde::Deserialize;

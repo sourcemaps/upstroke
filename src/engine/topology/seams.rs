@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/seams.md`
-
 use std::sync::{Arc, Mutex};
 
 use crate::agent::proc::SpawnHooks;

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -254,7 +252,6 @@ fn wrappers_from(text: &str) -> Wrappers {
 #[test]
 fn the_readiness_expectations_are_per_site_and_both_records_say_so() {
     const READINESS: &str = "src/agent/proc/test_support/readiness.rs";
-    const NOTES: &str = "docs/internals/agent/proc/test_support/readiness.md";
     const LINT: &str = "clippy::disallowed_methods";
     const SITES: usize = 6;
     const DECISION: &str = "standards/02_standards_automated_baseline.md";
@@ -317,9 +314,8 @@ fn the_readiness_expectations_are_per_site_and_both_records_say_so() {
     let shouted = phrase.to_uppercase();
     let allowlist_text =
         fs::read_to_string(repo_root().join(ALLOWLIST_TOML)).expect("the allowlist");
-    let notes = fs::read_to_string(repo_root().join(NOTES)).expect("the readiness notes");
     for (record, text, needle) in [
-        (NOTES, notes.as_str(), phrase.as_str()),
+        (READINESS, source.as_str(), phrase.as_str()),
         (ALLOWLIST_TOML, allowlist_text.as_str(), shouted.as_str()),
     ] {
         for spelling in [text.to_owned(), text.replace('\n', "\r\n")] {
@@ -337,39 +333,6 @@ fn the_readiness_expectations_are_per_site_and_both_records_say_so() {
     assert!(
         repo_root().join(DECISION).is_file(),
         "`{DECISION}` is cited by both records and is not in the tree"
-    );
-}
-
-#[test]
-fn the_internals_readme_names_the_records_that_carry_the_readiness_statement() {
-    const README: &str = "docs/internals/README.md";
-    const NOTES: &str = "docs/internals/agent/proc/test_support/readiness.md";
-    const READINESS: &str = "src/agent/proc/test_support/readiness.rs";
-    const SECTION: &str = "\n## What moves\n";
-
-    let readme = fs::read_to_string(repo_root().join(README))
-        .expect("the internals README")
-        .replace("\r\n", "\n");
-    let (_, below) = readme
-        .split_once(SECTION)
-        .unwrap_or_else(|| panic!("{README} no longer has a `What moves` section"));
-    let what_moves = below
-        .split_once("\n## ")
-        .map_or(below, |(section, _)| section);
-
-    for record in [NOTES, ALLOWLIST_TOML] {
-        assert!(
-            what_moves.contains(record),
-            "{README}'s `What moves` section does not name `{record}`, which is one of the two \
-             records `the_readiness_expectations_are_per_site_and_both_records_say_so` reads the \
-             per-site allowance statement from"
-        );
-    }
-    assert!(
-        !what_moves.contains(READINESS),
-        "{README}'s `What moves` section names `{READINESS}` as prose a census reads. The \
-         statement moved to `{NOTES}` and `{ALLOWLIST_TOML}`; the module keeps its marker and \
-         nothing else, so a maintainer sent to the source finds no such sentence"
     );
 }
 

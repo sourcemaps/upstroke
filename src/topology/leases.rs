@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/leases.md`
-
 use std::collections::BTreeMap;
 
 use crate::topology::events::{GenerationId, LeaseDisposition};

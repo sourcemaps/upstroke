@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/proc/worker.md`
-
 //! Cancellation and joining for a worker whose individual operations cannot
 //! wait for an external peer. The owner releases before joining on every path.
 //! A finite park and the retained unpark token cover the check-to-park race.

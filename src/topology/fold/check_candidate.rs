@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_candidate.md`
-
 use super::*;
 
 const CANDIDATE_PREPARED: &str = "candidate_prepared";

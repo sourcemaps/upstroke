@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_integration.md`
-
 use super::region::{ineligible_detail, ordinal};
 use super::*;
 use crate::topology::registry::Lineage;

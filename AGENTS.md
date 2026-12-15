@@ -44,7 +44,7 @@ records are in the private lab repository.
 ## Gates
 
 CI enforces all ten on every non-findings-only pull request, push to `master`, and merge-queue
-entry (finding-record-only pull requests run the six Bash gates via `findings-gates` and still run
+entry (finding-record-only pull requests run the five Bash gates via `findings-gates` and still run
 the full native matrix in the merge queue). Run them from the repository root, and invoke
 the scripts by path from there:
 
@@ -57,13 +57,12 @@ bash .github/scripts/test-release-record.sh
 bash .github/scripts/test-pr-policy.sh
 bash .github/scripts/test-pr-ledger-evidence.sh
 bash .github/scripts/test-docs-consistency.sh
-bash .github/scripts/test-internals-notes.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
 The crate defines no features today, so `--all-features` is a no-op; use the CI form regardless.
 `1.85.0` is the MSRV and CI pins it; there is **no** `rust-toolchain.toml`, so toolchain selection
-is explicit at call sites. The 6 `test-*.sh` gates in `.github/scripts/` run in CI's `lint` job.
+is explicit at call sites. The 5 `test-*.sh` gates in `.github/scripts/` run in CI's `lint` job.
 `test-release-record.sh` needs `jq`. These are CI's commands; a shared build machine may wrap
 `cargo` and assign target directories itself, and its wrapper is the way to run them there.
 
@@ -89,7 +88,7 @@ Read the `standards/` sections a change touches. In particular:
 
 ## How a change lands
 
-`MAINTAINING.md` is authoritative. In outline: draft PR early; the ten gates and both required
+`MAINTAINING.md` is authoritative. In outline: draft PR early; the nine gates and both required
 contexts (`upstroke-ci`, `upstroke-pr-policy`) green; one frontier review of the exact green head
 (`gpt-6.2-astra` at `max`, the verdict posted to the PR as one SHA-bound comment); triage: serious
 P1s relevant to the change are fixed and re-reviewed; a `MUST` deviation in touched code and any
@@ -144,8 +143,8 @@ the owner's read of that PR's diff. `MAINTAINING.md` step 7 governs.
 | `CODING_STANDARDS.md`, `standards/` | Implementation standards, one section per file; `standards/SWEEP.md` |
 | `MAINTAINING.md` | Change lifecycle, trust boundary, release contract |
 | `CONTRIBUTING.md` | Contributor rules and CLA |
-| `docs/internals/` | Internal module notes, one file per module mirroring `src/`. A module with notes carries a single `Extended notes:` pointer in its header and no other prose (§13), held both ways by `test-internals-notes.sh`. `docs/` is the GitHub Pages source for upstroke.rs, so anything added there is published |
-| `.github/scripts/` | The 6 `test-*.sh` gates and the `validate-*` helpers they exercise |
+| `docs/` | GitHub Pages source for upstroke.rs (anything added there is published). Per-module internal notes were retired on 2026-12-15; concise Rustdoc lives inline in `src/` (§13), and historical essays remain in git history |
+| `.github/scripts/` | The 5 `test-*.sh` gates and the `validate-*` helpers they exercise |
 | `scripts/pr-ready-audit.sh` | Lane readiness audit: maintains `lane:*` and `ready-to-merge`, enqueues with `--enqueue` |
 | `findings/` | The standing finding ledger, one file per tracked open finding (`deferred`, `security-trust`, uncategorised-review P3 `accepted-risk`, and P2+ `accepted-risk`; unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay in their PR body ledger); `findings/README.md` names and shapes a finding, `findings/PROCESS.md` is how the ledger is worked |
 | `effects/` | The effect-governance allowlists the `src/effects/tests.rs` census enforces |
@@ -172,6 +171,8 @@ the owner's read of that PR's diff. `MAINTAINING.md` step 7 governs.
   `MAINTAINING.md`, `design/15_design_event_log_resume_run_layout.md` and
   `design/25_design_export_decisions_schema.md`; a rewording there fails the suite.
 
-- **`reviews/findings/` must not exist.** A branch cut before the finding ledger moved to
-  `findings/` can recreate it with no merge conflict, and `test-docs-consistency.sh` (C5) fails on
-  any tracked path under it; rebase onto `master` and `git mv` the file under `findings/`.
+- **`reviews/findings/` and `docs/internals/` must not exist.** A branch cut before the finding
+  ledger moved to `findings/` or before internal module notes were retired can recreate either
+  directory with no merge conflict, and `test-docs-consistency.sh` (C5) fails on any tracked path
+  under either prefix (or any retired `//! Extended notes:` header under `src/`); rebase onto
+  `master`, move findings under `findings/`, and remove retired notes/markers.

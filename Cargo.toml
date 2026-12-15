@@ -27,8 +27,7 @@ categories = ["command-line-utilities", "development-tools"]
 # package -- 340 files, 876,384 bytes of internal working records -- with no
 # line to rewrite and no occurrence of the old path for a gate or a grep to
 # catch, which is why neither found it.
-# Module notes under docs/internals stay in the crate with the source they
-# document. Parser fixtures stay because the tests read them.
+# Parser fixtures stay because the tests read them.
 exclude = [
     "reviews/",
     "findings/",

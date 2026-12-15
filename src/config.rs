@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/config.md`
-
 // LEGACY-EFFECT: this module is in the **frozen legacy section** of
 // `effects/allowlist.toml`, which carries its justification and the condition
 

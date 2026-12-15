@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/plan/markdown/hints.md`
-
 const HINT_EXTENSIONS: &[&str] = &[
     ".rs", ".md", ".toml", ".json", ".yml", ".yaml", ".txt", ".py", ".ts", ".js", ".lock",
 ];

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -711,9 +709,21 @@ pub fn observe_terminated(
     })
 }
 
+/// Who closes the window between a coordinator's death and its containers being
+/// reclaimed (`decisions.admission_and_leases.permits.os_matrix`):
+///
+/// - Linux and macOS (`cfg(unix)`): the cleanup reaper survives coordinator
+///   death and kills labeled containers, closing the **orphan window**.
+/// - Windows: **no reaper**; ambient and per-invocation Job Objects end host
+///   descendants, and containers are reclaimed at the **next write-command
+///   start** (orphan window until then; **a portable watchdog is deferred**).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OrphanWindow {
+    /// `cfg(unix)`: the cleanup reaper outlives the coordinator and kills its
+    /// labeled containers.
     ClosedByTheUnixReaper,
+    /// Windows: containers survive until the next write command's startup
+    /// census.
     UntilNextWriteCommandStart,
 }
 

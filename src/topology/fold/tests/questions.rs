@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/tests/questions.md`
-
 use super::*;
 
 struct Trace {

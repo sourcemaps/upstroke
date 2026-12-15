@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/repair/tests.md`
-
 use crate::engine::topology::scaffold::{ALPHA, Run};
 use crate::ir::Tier;
 use crate::topology::events::{RejectionLeaseEffect, SequenceId, SpawnAdmission};

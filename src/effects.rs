@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects.md`
-
 #![cfg_attr(
     not(test),
     forbid(
@@ -98,6 +96,15 @@ pub fn is_rustc_whitespace(character: char) -> bool {
     RUSTC_WHITESPACE.contains(&character)
 }
 
+/// `source` with every comment removed and every string literal kept verbatim.
+/// Comment newlines survive so line numbers do, while non-newline comment bytes
+/// are deleted rather than padded (length preservation is
+/// [`blank_comments_and_strings`]'s contract, not this one's).
+///
+/// ```text
+/// in: /*why*/let x = "docker";
+/// out: let x = "docker";
+/// ```
 #[must_use]
 pub fn blank_comments(source: &str) -> String {
     let bytes = source.as_bytes();
@@ -222,6 +229,15 @@ fn literal_end(bytes: &[u8], from: usize) -> Option<usize> {
     Some((j + 1).min(bytes.len()))
 }
 
+/// `source` with every comment and string literal replaced by spaces of the same
+/// length (newlines preserved) and non-ASCII rustc whitespace written as spaces
+/// of its own byte length. Blanking rather than deleting keeps every byte offset
+/// and line number exact.
+///
+/// ```text
+/// in: /*why*/let x = "docker";
+/// out:        let x =         ;
+/// ```
 #[must_use]
 pub fn blank_comments_and_strings(source: &str) -> String {
     let code = code_bytes_only(source);

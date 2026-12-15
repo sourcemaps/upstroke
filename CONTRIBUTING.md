@@ -14,7 +14,7 @@ lifecycle.
 
 ## Before a change is sent
 
-CI enforces all ten of these, verbatim, from the repository root:
+CI enforces all nine of these, verbatim, from the repository root:
 
 ```bash
 cargo fmt --check
@@ -25,7 +25,6 @@ bash .github/scripts/test-release-record.sh
 bash .github/scripts/test-pr-policy.sh
 bash .github/scripts/test-pr-ledger-evidence.sh
 bash .github/scripts/test-docs-consistency.sh
-bash .github/scripts/test-internals-notes.sh
 bash .github/scripts/test-pr-ready-audit.sh
 ```
 
@@ -37,7 +36,7 @@ SHA, review model and effort, evidence link, risk and rollback. Resolve every re
 merge commits are the only accepted merge method.
 
 Before changing Rust, read the sections of [`CODING_STANDARDS.md`](CODING_STANDARDS.md) the change
-touches: the ten commands above are the automated baseline, not the whole standard.
+touches: the nine commands above are the automated baseline, not the whole standard.
 
 ## Contributor Licence Agreement
 

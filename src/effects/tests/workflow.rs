@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects/tests/workflow.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -3438,7 +3436,7 @@ pub(super) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
       # local image inspections, never a pull -- through the product's
       # process path, reduces every endpoint-sensitive answer in memory, and
       # prints the reduced record as numbered hex lines between BEGIN and END
-      # (`docs/internals/runner/container/tests.md`). Every capability class
+      # (`src/runner/container/tests.rs`). Every capability class
       # passes, an absent Docker included; an unresolved process, a binding
       # failure or a record its own decoder refuses fails the test.
       # `pipefail` carries Cargo's exit through `tee`; the step then refuses

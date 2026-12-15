@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/observations.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

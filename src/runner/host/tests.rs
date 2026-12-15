@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/host/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 
 #![allow(
@@ -7051,15 +7049,6 @@ fn the_lock_protocol_stays_beside_the_host_runner_fields() {
         "the retired claim that the whole execution system is sequential must \
          not come back beside `{ITEM}`: `resolved` serialises the lookups of \
          one runner, which is a different proposition:\n{block}"
-    );
-
-    const NOTES: &str = include_str!("../../../docs/internals/runner/host.md");
-    let notes = NOTES.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        notes.contains("retains its pointer and the lock protocol beside `HostRunner`"),
-        "the notes must record the retained placement exception, so the reader \
-         who starts in the prose is sent to the site instead of being told that \
-         the whole of this module's prose lives in the notes"
     );
 }
 

@@ -1,4 +1,46 @@
-//! Extended notes: `docs/internals/events/log.md`
+//! Append-only JSONL event log funnel (`EventLog`, `LogTail`, `read_all`).
+//!
+//! Compile-time boundaries (verified by `every_declared_build_refusal_fails_for_the_reason_it_declares`):
+//!
+//! ```compile_fail,E0616
+//! use std::path::Path;
+//! use upstroke::events::EventLog;
+//! use upstroke::topology::effects::EventSite;
+//!
+//! let mut warnings = Vec::new();
+//! let log = EventLog::open(EventSite::OpenLog, Path::new("events.jsonl"), &mut warnings)
+//!     .expect("open");
+//! let mut handle = log.file;
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use std::path::Path;
+//! use upstroke::events::EventLog;
+//! use upstroke::topology::effects::EventSite;
+//! use upstroke::topology::events::{DeferWaitElapsed4, TopologyEvent, TopologyEventBody};
+//!
+//! let event = TopologyEvent {
+//!     ts: "2026-08-20T09:41:02Z".to_owned(),
+//!     body: TopologyEventBody::DeferWaitElapsed {
+//!         data: DeferWaitElapsed4 { waited_ms: 1, round: 1 },
+//!     },
+//! };
+//! let mut warnings = Vec::new();
+//! let mut log = EventLog::open(EventSite::LegacyOpenLog, Path::new("events.jsonl"), &mut warnings)
+//!     .expect("open");
+//! log.append(EventSite::LegacyAppend, event).expect("append");
+//! ```
+//!
+//! ```compile_fail,E0451
+//! use upstroke::events::log::TopologyLine;
+//! use upstroke::topology::effects::EventSite;
+//!
+//! let line = TopologyLine {
+//!     committed: "{\"ts\":\"now\"}\n".to_owned(),
+//!     kind: "run_started",
+//!     site: EventSite::AppendFirst,
+//! };
+//! ```
 
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects/tests/source_oracles.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -909,15 +907,28 @@ pub(super) mod oracles {
         );
     }
 
-    fn notes_section(notes: &str, heading: &str) -> String {
-        let after = notes
-            .split_once(&format!("\n{heading}\n"))
-            .map(|(_, rest)| rest)
-            .unwrap_or_else(|| panic!("{heading} is not a heading in the effects notes"));
-        after
-            .split_once("\n## ")
-            .map_or(after, |(section, _)| section)
-            .to_owned()
+    fn item_doc(source: &str, signature: &str) -> String {
+        let before = source
+            .split_once(signature)
+            .map(|(prefix, _)| prefix)
+            .unwrap_or_else(|| panic!("{signature} is not in src/effects.rs"));
+        let mut docs: Vec<&str> = Vec::new();
+        for line in before.lines().rev() {
+            let trimmed = line.trim_start();
+            if let Some(rest) = trimmed.strip_prefix("///") {
+                docs.push(rest.strip_prefix(' ').unwrap_or(rest));
+            } else if trimmed.starts_with("#[") && docs.is_empty() {
+                continue;
+            } else {
+                break;
+            }
+        }
+        assert!(
+            !docs.is_empty(),
+            "{signature} carries no `///` rustdoc in src/effects.rs"
+        );
+        docs.reverse();
+        docs.join("\n")
     }
 
     fn worked_example(section: &str, heading: &str) -> (String, String) {
@@ -944,19 +955,19 @@ pub(super) mod oracles {
     }
 
     pub(in crate::effects::tests) fn the_notes_give_each_blanker_its_own_contract() {
-        const NOTES: &str = "docs/internals/effects.md";
-        const DELETING: &str = "## `pub fn blank_comments(source: &str) -> String {`";
-        const BLANKING: &str = "## `pub fn blank_comments_and_strings(source: &str) -> String {`";
+        const SOURCE: &str = "src/effects.rs";
+        const DELETING: &str = "pub fn blank_comments(source: &str) -> String {";
+        const BLANKING: &str = "pub fn blank_comments_and_strings(source: &str) -> String {";
         const LENGTH_CLAIMS: [&str; 2] = [
             "replaced by spaces of the same length",
             "keeps every byte offset",
         ];
 
-        let notes = fs::read_to_string(repo_root().join(NOTES))
-            .expect("the effects notes")
+        let source = fs::read_to_string(repo_root().join(SOURCE))
+            .expect("src/effects.rs")
             .replace("\r\n", "\n");
-        let deleting = notes_section(&notes, DELETING);
-        let blanking = notes_section(&notes, BLANKING);
+        let deleting = item_doc(&source, DELETING);
+        let blanking = item_doc(&source, BLANKING);
         let (deleting_in, deleting_out) = worked_example(&deleting, DELETING);
         let (blanking_in, blanking_out) = worked_example(&blanking, BLANKING);
 

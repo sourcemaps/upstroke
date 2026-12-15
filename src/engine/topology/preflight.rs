@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/preflight.md`
-
 use std::borrow::BorrowMut;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -199,6 +197,13 @@ impl<'a> RunPreflight<'a> {
 }
 
 impl RunnerPreflight for RunPreflight<'_> {
+    /// Certify every configured pool profile before starting or resuming a run.
+    ///
+    /// Every invocation registered before a refusal is settled with one
+    /// exception: a probe whose process the Runner could not establish as ended
+    /// (`ProcessFate::Unresolved`) is not settled; its registration stays
+    /// running and keeps its pair until this process exits, so the ledger does
+    /// not balance.
     fn certify(&self, policy: &RunnerPolicy) -> Result<(), UpstrokeError> {
         refuse_unusable_profiles(&self.pools, policy, self.environment)?;
         let registering = self.registering();

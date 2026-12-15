@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/outcome.md`
-
 use super::*;
 
 impl RunState {

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/integrate.md`
-
 use thiserror::Error;
 
 use crate::error::UpstrokeError;

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/tests/amend.md`
-
 use super::*;
 
 fn amendment(id: &str, ops: Vec<AmendOp>) -> TopologyEvent {

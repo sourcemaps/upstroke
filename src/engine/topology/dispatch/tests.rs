@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/dispatch/tests.md`
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 

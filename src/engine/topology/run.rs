@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/run.md`
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{ProcessFate, UpstrokeError};
@@ -890,6 +888,19 @@ pub fn verified(
             }),
             ProcessFate::Unresolved => Err(error.into()),
         },
+        // Foreign Git state observed by verification maps to `Verified::Unavailable`.
+        // A registry another process is half-way through writing never reaches this
+        // arm: every manager access is attempted again until its deadline, and a
+        // registration still in the way refuses as `UpstrokeError::RegistryRefused`,
+        // so the command ends resumably, with the transaction open and nothing
+        // appended (`PR11-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`). A
+        // genuine checkout failure after takeover also refuses
+        // (`PR329-A-GENUINE-CHECKOUT-FAILURE-AFTER-THE-TAKEOVER-REFUSES`). What still
+        // reaches this arm is an external prune deleting a registration after add
+        // (`PR329-AN-EXTERNAL-PRUNE-DELETES-AN-ENGINE-WORKTREES-REGISTRATION`, e.g.
+        // `PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD`). An attempt's judgement is not
+        // mapped here: its Git error is the pipeline's, and the command ends
+        // resumably.
         Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {
             kind: InfrastructureKind::Other {
                 detail: format!(
@@ -1106,6 +1117,8 @@ pub enum Disposition {
         slice: &'static str,
         citation: &'static str,
     },
+    /// No branch is `PartlyImplemented` today; the variant stays for future
+    /// half-built branches.
     #[allow(dead_code)]
     PartlyImplemented {
         performs: &'static str,
@@ -1140,10 +1153,22 @@ impl LoopBranch {
     #[must_use]
     pub const fn disposition(self) -> Disposition {
         match self {
+            // The concurrent half of closure is PR11 phase 4's, done in the
+            // same `close_run`: a halt's vouched identities settles interrupted
+            // with their residue; a budget stop drains its pipelines before the
+            // closure runs; what is still refused is in-flight work nothing
+            // vouches for.
             Self::Closure => Disposition::Performed,
             Self::Integration => Disposition::Performed,
             Self::DeferBackoff => Disposition::Performed,
+            // All four clauses: ceiling check, provisional dispatch
+            // reservation, dispatch, run one attempt through the Runner and
+            // settle.
             Self::ReadyDispatch => Disposition::Performed,
+            // "{pipeline} reservation, next attempt in the retained
+            // generation", whole: the reservation, `Worktree.Verify`, the
+            // retry's `attempt_started`, the attempt itself and its settlement,
+            // reached through the same `attempt` and `settle`.
             Self::ReadyRetry => Disposition::Performed,
             Self::HardBlock => Disposition::Performed,
             Self::IngestAnswers => Disposition::Performed,
@@ -1361,6 +1386,11 @@ pub enum Retrying {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Progress {
+    /// One attempt ran, was judged, and its settlement is durable. Which
+    /// settlement is appended depends on `accepted`: a rejected attempt ends at
+    /// `attempt_finished`, while an accepted attempt never appends
+    /// `attempt_finished` and instead ends at `candidate_prepared` followed by
+    /// `task_candidate_created`.
     Settled {
         key: TaskKey,
         accepted: bool,

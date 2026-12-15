@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/closure.md`
-
 use std::collections::BTreeSet;
 
 use crate::error::UpstrokeError;

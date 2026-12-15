@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/exec/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods)]
