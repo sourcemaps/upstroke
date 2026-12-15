@@ -4,8 +4,8 @@
 [![license](https://img.shields.io/github/license/sourcemaps/upstroke.svg)](LICENSE)
 
 `upstroke` runs a written plan through the coding-agent CLIs you already use (Claude Code, Codex,
-GitHub Copilot), unattended, and commits a task's work only after it passes the run's gates (your
-build and test commands) and, by default, a model review.
+GitHub Copilot, Antigravity's `agy`), unattended, and commits a task's work only after it passes
+the run's gates (your build and test commands) and, by default, a model review.
 
 A coding agent will tell you a task is done. Whether it is, you find out yourself: run the tests,
 read the diff, send it back with the failure, try a stronger model, then again for the next task.
@@ -116,10 +116,14 @@ cmd = "cargo test"
   captured.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. On the host runner a Codex worker runs in Codex's
-  workspace-write sandbox, which limits what it writes, not which commands it runs. No worker gets
-  a skip-all-permissions flag; the design's one exception is Codex under the container runner,
-  where the container is the boundary ([design/20](design/20_design_safety_and_permissions.md)).
+  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
+  holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
+  writes inside the working directory or turn off its built-in web search
+  ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
+  a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
+  commands it runs. No worker gets a skip-all-permissions flag; the design's one exception is Codex
+  under the container runner, where the container is the boundary
+  ([design/20](design/20_design_safety_and_permissions.md)).
 - **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
   A task that ran on the reviewer's own CLI and model is reviewed by a model from another family;
   the same model pinned through a different CLI is not detected. A fresh run is not created if

@@ -108,6 +108,19 @@ pub const CATALOG: &[CatalogEntry] = &[
     entry("codex", "gpt-5.6-sol", Tier::Frontier, Family::OpenAI),
     entry("codex", "gpt-6.2-sol", Tier::Frontier, Family::OpenAI),
     entry("codex", "gpt-6.2-astra", Tier::Frontier, Family::OpenAI),
+    entry(
+        "antigravity",
+        "gemini-4-neon",
+        Tier::Frontier,
+        Family::Google,
+    ),
+    entry("antigravity", "gemini-4-carbon", Tier::Mid, Family::Google),
+    entry(
+        "antigravity",
+        "gemini-4-hydrogen",
+        Tier::Small,
+        Family::Google,
+    ),
 ];
 
 pub fn lookup(agent: &str, model: &str) -> Option<CatalogEntry> {
@@ -370,6 +383,84 @@ mod tests {
                 "{agent}/{model} must stay unknown"
             );
         }
+    }
+
+    #[test]
+    fn the_three_gemini_4_base_models_are_catalogued_exactly_and_change_no_pick() {
+        assert_eq!(
+            known_models("antigravity"),
+            ["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"]
+        );
+
+        let antigravity_only = |agent: &str| agent == "antigravity";
+        let pick = |tier, not_family, reachable: fn(&str) -> bool| {
+            different_family_at(tier, not_family, reachable).map(|e| (e.agent, e.model))
+        };
+        for (model, tier) in [
+            ("gemini-4-neon", Tier::Frontier),
+            ("gemini-4-carbon", Tier::Mid),
+            ("gemini-4-hydrogen", Tier::Small),
+        ] {
+            assert_eq!(
+                lookup("antigravity", model).map(|e| (e.tier, e.family)),
+                Some((tier, Family::Google)),
+                "antigravity/{model} is filed under its own tier and family"
+            );
+            for family in [Family::Anthropic, Family::OpenAI] {
+                assert_eq!(
+                    pick(tier, family, antigravity_only),
+                    Some(("antigravity", model)),
+                    "the {tier} partner of a {family} primary when only antigravity is reachable"
+                );
+            }
+            assert_eq!(
+                pick(tier, Family::Google, antigravity_only),
+                None,
+                "antigravity alone offers a google primary no {tier} partner"
+            );
+        }
+
+        for (agent, model) in [
+            ("antigravity", "gemini-4-neon-xhigh"),
+            ("antigravity", "gemini-4-neon-high"),
+            ("antigravity", "gemini-4-carbon-high"),
+            ("antigravity", "gemini-4-hydrogen-low"),
+            ("claude-code", "gemini-4-neon"),
+        ] {
+            assert!(
+                lookup(agent, model).is_none(),
+                "{agent}/{model} must stay unknown"
+            );
+        }
+
+        for (tier, model) in [
+            (Tier::Small, "claude-haiku-4-5"),
+            (Tier::Mid, "claude-sonnet-4-5"),
+            (Tier::Frontier, "claude-opus-5"),
+        ] {
+            assert_eq!(
+                pick(tier, Family::Google, everything),
+                Some(("claude-code", model)),
+                "a google primary crosses to a non-google {tier} model on the shipped build"
+            );
+        }
+
+        for (tier, agent, model) in [
+            (Tier::Small, "copilot", "gpt-5-mini"),
+            (Tier::Mid, "copilot", "gemini-3.1-pro"),
+            (Tier::Frontier, "codex", "gpt-6-astra"),
+        ] {
+            assert_eq!(
+                pick(tier, Family::Anthropic, everything),
+                Some((agent, model)),
+                "the {tier} partner of an anthropic primary is the one it had before"
+            );
+        }
+        assert_eq!(
+            pick(Tier::Frontier, Family::OpenAI, everything),
+            Some(("claude-code", "claude-opus-5")),
+            "the frontier partner of an openai primary is still the default Opus"
+        );
     }
 
     #[test]

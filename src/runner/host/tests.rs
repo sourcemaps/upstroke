@@ -1420,7 +1420,10 @@ fn every_credential_supplied_role_composes_one_environment_per_binding() {
         }
     }
     let _ = std::fs::remove_dir_all(&workspace);
-    assert_eq!(cells, 9, "three bound roles x three shipped bindings");
+    assert_eq!(
+        cells, 9,
+        "three bound roles x three bindings with a credential location"
+    );
 }
 
 #[test]
@@ -1754,6 +1757,7 @@ fn the_credential_location_is_the_bound_agents_and_no_others_value() {
         }
     }
     assert_eq!(credential_location(&AgentId::new("gemini")), None);
+    assert_eq!(credential_location(&AgentId::new("antigravity")), None);
 }
 
 fn handed_config_dirs(environment: &[String]) -> Vec<&str> {
@@ -2254,11 +2258,11 @@ fn the_runner_returns_the_childs_whole_output_for_every_production_request_shape
     let _ = std::fs::remove_dir_all(&root);
 
     assert_eq!(
-        cells, 16,
-        "3 adapters x 2 shapes x 2 roles, 3 probes, 1 gate"
+        cells, 21,
+        "4 adapters x 2 shapes x 2 roles, 4 probes, 1 gate"
     );
     assert_eq!(roles.len(), 4, "four roles: {roles:?}");
-    assert_eq!(agents.len(), 3, "all three shipped bindings: {agents:?}");
+    assert_eq!(agents.len(), 4, "all four shipped bindings: {agents:?}");
     assert!(
         argv_heads.contains("exec"),
         "Codex's own subcommand must be among the argument vectors sent: {argv_heads:?}"
@@ -2275,6 +2279,9 @@ fn build_args_for(id: &str, resume: Option<&str>) -> Vec<String> {
         "claude-code" => crate::agent::claude::build_args(&run),
         "codex" => crate::agent::codex::build_args(&run),
         "copilot" => crate::agent::copilot::build_args(&run),
+        "antigravity" => {
+            crate::agent::antigravity::build_args(&run).expect("valid transparency fixture")
+        }
         other => panic!("an adapter shipped without an entry here: {other}"),
     }
 }
@@ -3705,11 +3712,14 @@ fn every_production_invocation_identity_reaches_the_containment_points() {
 #[test]
 fn every_shipped_agent_binding_reaches_the_containment_points() {
     let points = per_spawn_points();
-    let roster: Vec<&str> = CREDENTIAL_LOCATIONS.iter().map(|(id, _)| *id).collect();
+    let roster: Vec<&str> = crate::agent::ADAPTERS
+        .iter()
+        .map(|adapter| adapter.id())
+        .collect();
     assert_eq!(
         roster.len(),
-        3,
-        "the shipped adapters host-v1 supplies credentials for: {roster:?}"
+        4,
+        "the shipped adapters, as the adapter registry lists them: {roster:?}"
     );
     assert!(
         roster.contains(&claude::ADAPTER_ID),
@@ -5865,7 +5875,7 @@ fn a_program_is_resolved_once_per_spawn_before_any_of_it_and_never_before_compos
 
 #[test]
 fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
-    const NAMES: [&str; 8] = [
+    const NAMES: [&str; 9] = [
         "cmd",
         "sh",
         "bash",
@@ -5874,6 +5884,7 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
         "claude",
         "codex",
         "copilot",
+        "agy",
     ];
     for shell in [
         ShellKind::Cmd,
@@ -5892,6 +5903,16 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
         assert!(
             NAMES.contains(&shell.spec("exit 0").program.as_str()),
             "a shell ships a program this grid does not carry: {shell:?}"
+        );
+    }
+    for adapter in crate::agent::ADAPTERS {
+        let id = adapter.id();
+        let command = adapter
+            .build(&transparency_run(id, None))
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+        assert!(
+            NAMES.contains(&command.program.as_str()),
+            "the {id} adapter ships a program this grid does not carry"
         );
     }
 
@@ -5919,7 +5940,7 @@ fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {
     assert_eq!(
         resolved.len(),
         NAMES.len(),
-        "eight names reached fewer than eight files: {resolved:?}"
+        "nine names reached fewer than nine files: {resolved:?}"
     );
     let _ = std::fs::remove_dir_all(&root);
 }
