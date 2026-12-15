@@ -760,9 +760,9 @@ changed_paths="${5:-}"
 added_findings="${6:-}"
 
 slug_re='[a-z0-9]+(-[a-z0-9]+)*'
-# The eight categories, and the THIRD copy of this list: .github/scripts/validate-pr-body.sh's
-# category case and scripts/lane.sh's effort_for hold the other two, and all three move
-# together. Each of them says so.
+# The eight categories, shared across four files: .github/scripts/validate-pr-body.sh's category
+# case, scripts/lane.sh's effort_for / is_non_security_category, scripts/pr-review-parse.py's
+# CATEGORIES, and this pattern. All four move together; each of them says so.
 category_re='(correctness|crash-consistency|security-trust|portability|liveness|performance|compatibility|docs-contract)'
 
 # The vocabulary is held in a variable rather than written by `cat`, which is an

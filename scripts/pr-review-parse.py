@@ -160,6 +160,19 @@ NUL = "\0"
 SHA = re.compile(r"[0-9a-fA-F]{7,40}\Z")
 VERDICT_WORD = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,39}\Z")
 SEVERITY = re.compile(r"P[0-3]\Z")
+# The eight canonical finding categories. Shared with .github/scripts/validate-pr-body.sh,
+# .github/scripts/validate-pr-branch.sh, and scripts/lane.sh; all four files must move together,
+# and each of them says so.
+CATEGORIES = frozenset((
+    "correctness",
+    "crash-consistency",
+    "security-trust",
+    "portability",
+    "liveness",
+    "performance",
+    "compatibility",
+    "docs-contract",
+))
 # A field of the protocol holds no control character. This is the old parsers' `field()` rule and
 # it is kept as it was: an id or a commit that carries one is not narrowed to "absent", because
 # absent is a MANUAL line for a person to read and this is a value that would have written rows.
@@ -351,8 +364,8 @@ NUMBERED_FINDING = re.compile(r"[0-9]+\. \*\*(P[0-3])")
 
 USAGE = (
     "usage: pr-review-parse.py {review|ledger} [--nul] [--out FILE] FILE\n"
-    "  review: the review's kind, reviewed commit, verdict, base, stray token and findings\n"
-    "  ledger: the pull-request body's ledger rows, each as its id, severity and disposition"
+    "  review: the review's kind, reviewed commit, verdict, base, stray token and findings (severity, id, flags, category)\n"
+    "  ledger: the pull-request body's ledger rows, each as its id, severity, category and disposition"
 )
 
 
@@ -524,16 +537,25 @@ def finding(one):
     complete result that names which one. The audit blocks on every `ERR` row it reads.
     """
     if not isinstance(one, dict):
-        return {"severity": "ERR", "id": "unparsed", "flags": 0}
+        return {"severity": "ERR", "id": "unparsed", "flags": 0, "category": None}
     severity = str(one.get("severity", "")).strip()
     raw_id = one.get("id")
     identifier = clean(raw_id)
     if identifier is None and raw_id is not None and str(raw_id).strip():
         # An id that cannot be a protocol field is not narrowed to "no id": no id is a MANUAL line
         # for a person to read, and this is an id that would have written rows.
-        return {"severity": "ERR", "id": "bad-id", "flags": 0}
+        return {"severity": "ERR", "id": "bad-id", "flags": 0, "category": None}
     if not SEVERITY.match(severity):
-        return {"severity": "ERR", "id": "bad-severity:" + (identifier or "-"), "flags": 0}
+        return {"severity": "ERR", "id": "bad-severity:" + (identifier or "-"), "flags": 0, "category": None}
+    raw_category = one.get("category")
+    category = None
+    if raw_category is not None:
+        if not isinstance(raw_category, str):
+            return {"severity": "ERR", "id": "bad-category:" + (identifier or "-"), "flags": 0, "category": None}
+        stripped_category = raw_category.strip(C_SPACE)
+        if stripped_category not in CATEGORIES:
+            return {"severity": "ERR", "id": "bad-category:" + (identifier or "-"), "flags": 0, "category": None}
+        category = stripped_category
     witness = any(present(one.get(key)) for key in WITNESS_KEYS)
     must = False
     for key, value in one.items():
@@ -541,11 +563,11 @@ def finding(one):
             must = True
         if isinstance(value, str) and MUST_WORD.search(value):
             must = True
-    security_trust = str(one.get("category") or "").strip(C_SPACE).lower() == "security-trust"
     return {
         "severity": severity,
         "id": identifier,
-        "flags": int(witness) + 2 * int(must) + 4 * int(security_trust),
+        "flags": int(witness) + 2 * int(must),
+        "category": category,
     }
 
 
@@ -899,7 +921,7 @@ def parse_json_review(text, candidates):
             "verdict": None,
             "base_sha": None,
             "stray": stray_summary(text),
-            "findings": [{"severity": "ERR", "id": "unparsed", "flags": 0}],
+            "findings": [{"severity": "ERR", "id": "unparsed", "flags": 0, "category": None}],
         }
     outside = outside_block(text, block)
     return {
@@ -935,7 +957,7 @@ def parse_prose_review(text):
         # rejected it.
         verdict = whole.group(1) if whole is not None else runs[-1]
     numbered = [
-        {"severity": found.group(1), "id": None, "flags": 0}
+        {"severity": found.group(1), "id": None, "flags": 0, "category": None}
         for found in (NUMBERED_FINDING.match(line) for line in text.split("\n"))
         if found is not None
     ]
@@ -999,7 +1021,7 @@ def review_result(args):
 
 
 def review_fields(result):
-    """The review as flat fields: seven, the last of which is the finding count, then three each.
+    """The review as flat fields: seven, the last of which is the finding count, then four each.
 
     The count is what lets the shell tell a payload that arrived whole from one that stopped part
     way -- `read` ends a loop at end of input and at a failed read alike -- and it is computed
@@ -1015,7 +1037,7 @@ def review_fields(result):
         str(len(result["findings"])),
     ]
     for one in result["findings"]:
-        fields += [one["severity"], one["id"] or "-", str(one["flags"])]
+        fields += [one["severity"], one["id"] or "-", str(one["flags"]), one["category"] or "-"]
     return fields
 
 
@@ -1041,7 +1063,7 @@ C_SPACE = " \t\n\v\f\r"
 
 
 def ledger_result(args):
-    """ledger FILE: the id, severity and disposition of every row of the body's finding ledger.
+    """ledger FILE: the id, severity, category and disposition of every row of the body's finding ledger.
 
     THE TABLE IS THE VALIDATOR'S TABLE, AND ITS PARTS ARE FOUND BY POSITION. This reads exactly the
     table `validate-pr-body.sh` checks (see below for how the two walks meet). After the heading,

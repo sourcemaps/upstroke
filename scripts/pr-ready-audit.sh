@@ -1042,7 +1042,7 @@ audit_one() {
 
   # The latest review by the trusted account: its posting time, its form, and its parse.
   local review_id review_at review_file kind="" reviewed="" verdict="" review_base="-"
-  finding_sev=(); finding_id=(); finding_flags=()
+  finding_sev=(); finding_id=(); finding_flags=(); finding_category=()
   # Three outcomes, kept apart. A lookup that failed is not a pull request without a review: the
   # audit does not know what the reviewer said, so it says so and blocks, rather than proceeding
   # on whatever survived the failure.
@@ -1077,7 +1077,7 @@ audit_one() {
       run_review_parser review "$review_file" "$parse_file" || parse_status=$?
       if ((parse_status != 0)); then
         blockers+=("review-parse-failed:$parse_status")
-      elif ! read_parser_fields "$parse_file" review 7 3; then
+      elif ! read_parser_fields "$parse_file" review 7 4; then
         # Belt and braces: the parser renames its payload into place whole or not at all, so this
         # cannot fire unless something outside it truncated the file between the two. A payload
         # that did not arrive whole is a findings list short by an unknown amount, and every
@@ -1097,13 +1097,14 @@ audit_one() {
           [[ "$kind" == json ]] && where=verdict-object
           blockers+=("manual:$stray-outside-the-$where")
         fi
-        # Three fields per finding, at a fixed offset, because `read_parser_fields` has already
+        # Four fields per finding, at a fixed offset, because `read_parser_fields` has already
         # established that there are exactly as many as the payload declared. No `read`, and so
         # no here-string whose failure would leave the previous finding's severity standing.
-        for ((i = 7; i < ${#fields[@]}; i += 3)); do
+        for ((i = 7; i < ${#fields[@]}; i += 4)); do
           finding_sev+=("${fields[i]}")
           finding_id+=("${fields[i + 1]}")
           finding_flags+=("${fields[i + 2]}")
+          finding_category+=("${fields[i + 3]}")
         done
       fi
     fi
@@ -1282,7 +1283,7 @@ audit_one() {
   fi
   rm -f "$body_file" "$ledger_file"
 
-  local sev id wit unwitnessed_p3=0 repeated=()
+  local sev id wit rev_category need_file unwitnessed_p3=0 repeated=()
   # ONE ID IS ONE FINDING, IN THE REVIEW AS IN findings/. The parser hands the review's findings
   # over as given, duplicates included, and everything below judges a finding against the ledger BY
   # ITS ID -- so two distinct unwitnessed P3s sharing `DUP-P3` were both satisfied by the one
@@ -1311,8 +1312,9 @@ audit_one() {
   done
 
   for ((k = 0; k < ${#finding_sev[@]}; k++)); do
-    sev="${finding_sev[k]}"; id="${finding_id[k]}"; wit="${finding_flags[k]}"
+    sev="${finding_sev[k]}"; id="${finding_id[k]}"; wit="${finding_flags[k]}"; rev_category="${finding_category[k]}"
     [[ "$id" == "-" ]] && id=""   # "-" is how the parser says the finding recorded no id
+    [[ "$rev_category" == "-" ]] && rev_category=""   # "-" is how the parser says the review recorded no category
     # Counted before any `continue` below, and with an explicit comparison rather than `(( wit & 1 ))`
     # as a statement: bit 1 clear is status 1, which `set -e` would read as a failure.
     if [[ "$sev" == P3 ]] && (( (wit & 1) == 0 )); then unwitnessed_p3=$((unwitnessed_p3 + 1)); fi
@@ -1325,9 +1327,9 @@ audit_one() {
     # THESE TWO RUN BEFORE THE LEDGER IS CONSULTED, AND `continue`, AND THAT ORDER IS WHAT KEEPS
     # STEP 5'S TWO HARD RULES. A witnessed finding and a MUST deviation are fixed whatever their
     # severity, so a witnessed or MUST P3 is blocked here and never reaches the `accepted-risk` arm
-    # below, where a P3 is otherwise accepted on its row and its one finding file. Moving the
-    # ledger lookup above these, or dropping a `continue`, lets that row accept what step 5 says is
-    # fixed.
+    # below, where an unwitnessed non-MUST P3 is otherwise accepted without a manual read. Moving
+    # the ledger lookup above these, or dropping a `continue`, lets that row accept what step 5
+    # says is fixed.
     if (( wit & 2 )); then
       blockers+=("must-deviation:${id:-unnamed}")
       continue
@@ -1384,46 +1386,42 @@ audit_one() {
         #     review P3 whose row said P2 read READY, though a P2 recorded as accepted-risk is the
         #     owner's call. The row and the finding disagree, so this is NOT-READY, not MANUAL:
         #     there is nothing for the owner to rule on until the row says what the review said.
+        #   - THE ROW RECORDS THE REVIEW'S CATEGORY WHEN THE REVIEW NAMED ONE. When the review JSON
+        #     declares a canonical `category`, a row naming a different category blocks as
+        #     `category-mismatch:<id>` (whether filed or not), so the author cannot lower a
+        #     `security-trust` finding into the ledger-only arm or leave the wrong category in the
+        #     permanent record.
         #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE. Any other severity
         #     recorded as accepted-risk is still the owner's call, not the audit's.
         #   - LEDGER-ONLY FOR NON-`security-trust` P3 `accepted-risk` (2026-12-14): an unwitnessed,
-        #     non-MUST P3 whose category is one of the seven non-`security-trust` categories (and
-        #     whose review JSON does not tag it `security-trust`, bit 4 of `wit`) is recorded in
-        #     the pull request body's ledger table alone and needs no file under findings/ (0 or 1
-        #     file passes; multi-id or duplicate files still block). A `security-trust` finding --
-        #     or any unrecognised or missing category, failing closed -- still requires exactly one
-        #     file under findings/, as a deferred finding does.
+        #     non-MUST P3 may omit its file under findings/ ONLY when the review JSON explicitly
+        #     classifies it in one of the seven non-`security-trust` categories (checked via
+        #     `is_non_security_category` from scripts/lane.sh) AND the ledger row agrees (0 or 1
+        #     file passes; multi-id or duplicate files still block). An uncategorised review
+        #     (legacy JSON without `category`, or prose), a `security-trust` finding, or any
+        #     unrecognised or missing row category fails closed to requiring exactly one file under
+        #     findings/, as a deferred finding does. One `case "$nfiles"` handles both arms so
+        #     `multi` and duplicate checks cannot diverge.
         if [[ "$row_severity" != "$sev" ]]; then
           blockers+=("severity-mismatch:$id")
+        elif [[ -n "$rev_category" && "$row_category" != "$rev_category" ]]; then
+          blockers+=("category-mismatch:$id")
         elif [[ " $may_accept " != *" $sev "* ]]; then
           blockers+=("manual:disposition-$disposition:$id")
         elif ! nfiles="$(finding_file_count "$id" "$head")"; then
           blockers+=("finding-file-lookup-failed:$id")
         else
-          if (( (wit & 4) == 0 )); then
-            case "$row_category" in
-              correctness|crash-consistency|portability|liveness|performance|compatibility|docs-contract)
-                case "$nfiles" in
-                  0|1) ;;
-                  multi) blockers+=("multi-id-file:$id") ;;
-                  *) blockers+=("duplicate-file:$id") ;;
-                esac ;;
-              *)
-                case "$nfiles" in
-                  1) ;;
-                  0) blockers+=("no-file:$id") ;;
-                  multi) blockers+=("multi-id-file:$id") ;;
-                  *) blockers+=("duplicate-file:$id") ;;
-                esac ;;
-            esac
-          else
-            case "$nfiles" in
-              1) ;;
-              0) blockers+=("no-file:$id") ;;
-              multi) blockers+=("multi-id-file:$id") ;;
-              *) blockers+=("duplicate-file:$id") ;;
-            esac
+          need_file=1
+          if [[ -n "$rev_category" ]] && is_non_security_category "$rev_category" \
+             && is_non_security_category "$row_category"; then
+            need_file=0
           fi
+          case "$nfiles" in
+            0) (( need_file == 0 )) || blockers+=("no-file:$id") ;;
+            1) ;;
+            multi) blockers+=("multi-id-file:$id") ;;
+            *) blockers+=("duplicate-file:$id") ;;
+          esac
         fi ;;
       rejected) blockers+=("manual:disposition-$disposition:$id") ;;   # the owner's call, not the audit's
       fixed)

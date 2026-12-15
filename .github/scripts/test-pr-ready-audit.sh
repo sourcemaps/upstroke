@@ -47,9 +47,11 @@
 #                                unwitnessed
 #   MUT-P3-LANE-DEFERS           the P3 lane let a P3 be deferred
 #   MUT-P3-ACCEPT-MANUAL         an unwitnessed P3 recorded `accepted-risk` on a ledger row giving
-#                                its own severity, with its one finding file, was still sent to a
-#                                manual read, or `may_accept_for` failed to answer P3 for a lane
-#                                `lane_for` returns -- the owner's ruling of 2026-11-13 not applied
+#                                its own severity (filed once when uncategorised or `security-trust`,
+#                                or ledger-only when both review JSON and row agree on a non-
+#                                `security-trust` category) was still sent to a manual read, or
+#                                `may_accept_for` failed to answer P3 for a lane `lane_for` returns
+#                                -- the owner's ruling of 2026-11-13 (amended 2026-12-14) not applied
 #   MUT-P3-ACCEPT-WIDENED        the acceptance reached past what was ruled: a P2 `accepted-risk`
 #                                row, a `rejected` row, a witnessed P3 or a `MUST` P3 stopped
 #                                blocking, or a lane `may_accept_for` cannot answer for was read
@@ -58,10 +60,32 @@
 #                                the row's, so a review P3 whose row recorded P2 read READY -- a
 #                                P2 recorded `accepted-risk` being the owner's call -- instead of
 #                                NOT-READY, `severity-mismatch:<id>`
-#   MUT-P3-ACCEPT-UNFILED        an accepted P3 was read on its row alone, so one with no file
-#                                under findings/ read READY instead of `no-file:<id>`, or one with
-#                                two read READY instead of `duplicate-file:<id>` -- an open finding
-#                                dropped from the queue findings/ is
+#   MUT-P3-ACCEPT-UNFILED        an accepted P3 from an uncategorised review (no review `category`)
+#                                read READY with 0 files instead of `no-file:<id>`, or an accepted
+#                                P3 with two files read READY instead of `duplicate-file:<id>`
+#   MUT-P3-ACCEPT-LEDGER-ONLY    an unwitnessed, non-MUST P3 classified in one of the seven non-
+#                                `security-trust` categories by both the review JSON and its
+#                                `accepted-risk` ledger row still blocked with `no-file:<id>` when
+#                                unfiled, instead of reading READY on the ledger row alone
+#   MUT-P3-DEFER-UNFILED         a `deferred` P3 (even when review JSON carries a non-`security-trust`
+#                                category) read READY with 0 files instead of `no-file:<id>`
+#   MUT-P3-ACCEPT-SECURITY-TRUST a `security-trust` P3 recorded `accepted-risk` read READY with 0
+#                                files instead of `no-file:<id>`, or blocked when filed once
+#   MUT-P3-ACCEPT-CATEGORY-UNBOUND  the `accepted-risk` arm ignored the review JSON's `category` or
+#                                let the row alone unlock ledger-only acceptance, so a row naming a
+#                                different category than the review read READY instead of
+#                                `category-mismatch:<id>`, or an uncategorised review skipped filing
+#   MUT-REVIEW-CATEGORY-INVALID  a non-canonical or non-string review JSON `category` (such as
+#                                `security_trust`, `Security/Trust`, a list, U+2011 hyphen, NBSP,
+#                                empty string, or boolean/integer) failed open to the row instead
+#                                of parsing as `ERR` `bad-category:<id>` and blocking as
+#                                `findings-unparsed:bad-category:<id>`
+#   MUT-P3-ACCEPT-CATEGORY-TRIM  a ledger row's category wrapped in non-ASCII whitespace (such as
+#                                U+00A0) was trimmed into an allowlisted category instead of failing
+#                                closed on both body policy and category matching / filing
+#   MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY  a `security-trust` P3 recorded `accepted-risk` filed
+#                                in two files or in a file shared with another id read READY instead
+#                                of `duplicate-file:<id>` or `multi-id-file:<id>`
 #   MUT-MULTI-ID-FILE-ACCEPTED   a finding file was counted for EACH id its frontmatter names, so two
 #                                unwitnessed P3s recorded `accepted-risk`, whose ids share one file,
 #                                each counted one file and read READY on one file for two open
@@ -76,11 +100,12 @@
 #                                reading as before -- or a file that could not be read hid behind a
 #                                `multi` answer instead of refusing the count
 #   MUT-LEDGER-DOC-COUNTED-AS-FINDING  the finding count read the ledger directory's own documents
-#                                as findings, so an unwitnessed P3 recorded `accepted-risk` whose id
-#                                appeared only in findings/README.md's frontmatter -- or
-#                                findings/PROCESS.md's, or either under reviews/findings/ -- counted
-#                                one file and read READY (PR382-LEDGER-DOC-COUNTS-AS-FINDING) instead
-#                                of NOT-READY, `no-file:<id>`
+#                                as findings, so a file-requiring P3 (`deferred` or `security-trust`
+#                                `accepted-risk`) whose id appeared only in findings/README.md's
+#                                frontmatter -- or findings/PROCESS.md's, or either under
+#                                reviews/findings/ -- counted one file and read READY
+#                                (PR382-LEDGER-DOC-COUNTS-AS-FINDING) instead of NOT-READY,
+#                                `no-file:<id>`
 #   MUT-LEDGER-DOC-EXEMPTION-OVERREACH  the exemption reached past the four exact paths
 #                                validate-pr-branch.sh exempts: a README.md or PROCESS.md one
 #                                directory down, or a lower-case readme, stopped counting as a
@@ -255,11 +280,12 @@
 #                                ordinary "no match" (1) and the caller was handed an answer
 #   MUT-FRONTMATTER-CRLF-AS-MISS  the frontmatter read kept a CRLF line's carriage return, so a
 #                                finding file authored on Windows opened `---\r`, had no
-#                                frontmatter and filed no id: an accepted P3 whose one file is
-#                                CRLF read NOT-READY, `no-file:<id>`, and an LF and a CRLF file
-#                                filing one id counted one and read READY instead of
-#                                `duplicate-file:<id>` -- or a carriage return inside the id line,
-#                                not at its end, was taken off with the line ending
+#                                frontmatter and filed no id: a file-requiring accepted P3 (from an
+#                                uncategorised review) whose one file is CRLF read NOT-READY,
+#                                `no-file:<id>`, and an LF and a CRLF file filing one id counted one
+#                                and read READY instead of `duplicate-file:<id>` -- or a carriage
+#                                return inside the id line, not at its end, was taken off with the
+#                                line ending
 #   MUT-PROSE-VERDICT-SUFFIX     the verdict check was anchored at one end, so it validated the
 #                                TAIL of the token and read `VERDICT: FAIL<U+00C9>PASS` as PASS --
 #                                and read it differently under `C`, in a file whose header
@@ -1462,11 +1488,11 @@ EOF
 expect "MUT-JSON-SPLIT-BY-REGEX/MUT-NULL-WITNESS/MUT-MUST-UNSEEN/MUT-BAD-SEVERITY-PASSES/MUT-STRAY-TOKEN-UNSEEN/MUT-VERDICT-FROM-PROSE/MUT-QUOTED-JSON-IS-JSON" \
   "$(review_rows "$tmp/json.md")" \
   '0|json/4ad962f000000000000000000000000000000001/CHANGES_REQUIRED/5157509000000000000000000000000000000002/P1;P3:A-DEFERRABLE:0;P2:B-WITNESSED:1;P2:C-MUST:2;ERR:bad-severity:D-BAD:0;P3:E.DOTTED:0'
-# The same result as the audit reads it: seven fields, the seventh the finding count, then three
-# per finding. The count is the parser's own and the audit checks the payload against it, so a
-# payload that stopped arriving is not a shorter findings list.
+# The same result as the audit reads it: seven fields, the seventh the finding count, then four
+# per finding (severity, id, flags, category). The count is the parser's own and the audit checks
+# the payload against it, so a payload that stopped arriving is not a shorter findings list.
 expect MUT-PARSE-PAYLOAD-COUNT "$(parse_nul review "$tmp/json.md")" \
-  '0|review|json|4ad962f000000000000000000000000000000001|CHANGES_REQUIRED|5157509000000000000000000000000000000002|P1|5|P3|A-DEFERRABLE|0|P2|B-WITNESSED|1|P2|C-MUST|2|ERR|bad-severity:D-BAD|0|P3|E.DOTTED|0|'
+  '0|review|json|4ad962f000000000000000000000000000000001|CHANGES_REQUIRED|5157509000000000000000000000000000000002|P1|5|P3|A-DEFERRABLE|0|-|P2|B-WITNESSED|1|-|P2|C-MUST|2|-|ERR|bad-severity:D-BAD|0|-|P3|E.DOTTED|0|-|'
 
 # --- an incomplete final verdict is not a licence to take the previous one -----------------------
 # THE LAST BLOCK IS THE VERDICT, AND WHETHER IT IS WHOLE IS ASKED AFTER IT HAS BEEN IDENTIFIED.
@@ -6738,15 +6764,22 @@ printf '%s\n\n| ID | Disposition |\n| --- | --- |\n| PR1-A | fixed |\n' \
     '\*&amp;&notareal;&#110;&#x6a;&#11;'
   printf '1. **P2 -- a finding.** Detail.\n\nVERDICT: CHANGES_REQUIRED\n'
 } > "$tmp/probe-drive-quoted.md"
+{ printf 'Reviewed head: %s\n\n```json\n' "$revived_head"
+  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[{"id":"PR1-CAT","severity":"P3","category":"correctness"}]}\n' \
+    "$revived_head" "$revived_base"
+  printf '```\n'
+} > "$tmp/probe-drive-category.md"
 # Only the verdict line is asserted, and deliberately: which functions refuse and what the drives
 # returned are the parser's own business -- a second decoder that genuinely refuses adds its name
 # to them and must stay green. `decoded=yes` is the limb that makes the rest mean something: a
 # parser with no decode left for the probe to watch satisfies every count and fails here.
+# `probe-drive-category.md` supplies a finding with a string `category` so `finding`'s category
+# validation branches are reached naturally and flipped both ways by the probe.
 got="$(decode_probe scripts/pr-review-parse.py \
   "review|$tmp/one-findings.md" "review --nul|$tmp/one-findings.md" \
   "review|$tmp/dup-findings.md" "review|$tmp/dup-deep.md" "review|$tmp/one-bare.md" \
   "review|$tmp/probe-drive-prose.md" "review|$tmp/probe-drive-quoted.md" \
-  "ledger --nul|$tmp/probe-drive-ledger.md")"
+  "review|$tmp/probe-drive-category.md" "ledger --nul|$tmp/probe-drive-ledger.md")"
 [[ "${got%% | *}" == 'decoded=yes unrefusing=- unproven=- skipped=-' ]] \
   || error "MUT-JSON-REPEATED-NAME-CHOSEN: got [$got], want the verdict [decoded=yes unrefusing=- unproven=- skipped=-]"
 # THAT THE SWEEP IS EMPTY IS NOT ASSERTED, and the reason is round 2's finding: an empty sweep
@@ -7472,7 +7505,7 @@ expect MUT-PARSE-WRITE-UNCHECKED "$(ls "$tmp/denied.out".* 2>/dev/null | wc -l)"
 # The same call with the write allowed writes the whole payload, so the case above is about the
 # denied write and not about the fixture.
 expect MUT-PARSE-WRITE-UNCHECKED "$(parse_nul review "$tmp/prose-numbered-p1.md" "$tmp/denied.out")" \
-  '0|review|prose|c3a6665000000000000000000000000000000003|PASS|-|-|1|P1|-|0|'
+  '0|review|prose|c3a6665000000000000000000000000000000003|PASS|-|-|1|P1|-|0|-|'
 # --- the staging file belongs to the invocation that created it ---------------------------------
 # `OUT + ".part"` is ONE PATHNAME SHARED BY EVERY INVOCATION writing to one destination, and two
 # of them overlapping publishes one's bytes under the other's exit 0: A flushed a blocking review
@@ -7489,7 +7522,7 @@ mkdir -p "$tmp/stage"
 staged_out="$tmp/stage/payload.nul"
 mkdir -p "$staged_out.part"
 expect MUT-STAGING-PATH-SHARED "$(parse_nul review "$tmp/prose-numbered-p1.md" "$staged_out")" \
-  '0|review|prose|c3a6665000000000000000000000000000000003|PASS|-|-|1|P1|-|0|'
+  '0|review|prose|c3a6665000000000000000000000000000000003|PASS|-|-|1|P1|-|0|-|'
 [[ -d "$staged_out.part" ]] \
   || error "MUT-STAGING-PATH-SHARED: the parse wrote through the fixed staging pathname"
 # and it leaves nothing behind beside the destination: a staging file per invocation is not a
@@ -7637,21 +7670,25 @@ contains MUT-REVIEW-KIND-UNREADABLE-IS-PROSE "$got" "open-P1:CRITICAL"
 "$parser_python" scripts/pr-review-parse.py review --nul --out "$tmp/short.payload" "$tmp/json.md"
 truncate -s 60 "$tmp/short.payload"
 short_status=0
-( fields=(); read_parser_fields "$tmp/short.payload" review 7 3 ) || short_status=$?
+( fields=(); read_parser_fields "$tmp/short.payload" review 7 4 ) || short_status=$?
 ((short_status != 0)) \
   || error "MUT-REVIEW-PARSE-TRUNCATED: a payload that stopped arriving was read as a whole one"
-# The whole payload passes the same check, so the case above is about the truncation.
+# The whole payload passes the same check (7 header fields + 5 findings * 4 fields = 27), and a
+# reader still expecting 3 fields per finding fails closed.
 expect MUT-REVIEW-PARSE-TRUNCATED "$(
   "$parser_python" scripts/pr-review-parse.py review --nul --out "$tmp/whole.payload" "$tmp/json.md"
-  fields=(); read_parser_fields "$tmp/whole.payload" review 7 3 && echo "${#fields[@]}"
-)" 22
+  fields=(); read_parser_fields "$tmp/whole.payload" review 7 4 && echo "${#fields[@]}"
+)" 27
+review_three_status=0
+( fields=(); read_parser_fields "$tmp/whole.payload" review 7 3 ) || review_three_status=$?
+expect "MUT-REVIEW-PARSE-TRUNCATED three per finding refused" "$review_three_status" 1
 # A payload of another kind, and one whose declared count does not match what it carries, are both
 # refused: the tag and the count are checked before a field is read as anything.
 printf 'ledger\0' > "$tmp/wrong-tag.payload"
-( fields=(); read_parser_fields "$tmp/wrong-tag.payload" review 7 3 ) \
+( fields=(); read_parser_fields "$tmp/wrong-tag.payload" review 7 4 ) \
   && error "MUT-REVIEW-PARSE-TRUNCATED: a payload of the wrong kind was read as a review"
 printf 'review\0json\0-\0PASS\0-\0-\09\0' > "$tmp/lying-count.payload"
-( fields=(); read_parser_fields "$tmp/lying-count.payload" review 7 3 ) \
+( fields=(); read_parser_fields "$tmp/lying-count.payload" review 7 4 ) \
   && error "MUT-REVIEW-PARSE-TRUNCATED: a payload declaring more records than it carries was read"
 
 # --- a check that failed is the answer, not the input to another attempt --------------------------
@@ -8532,14 +8569,18 @@ got="$(STUB_REVIEW_BODY="$tmp/truncating-review.md" STUB_COMMENTS_STATUS=0 run_s
 [[ "$got" == *ledger-lookup-failed* ]] \
   && error "MUT-LEDGER-LOOKUP-SUPPRESSED: a readable body was reported unreadable"
 
-# --- a P3 accepted on its ledger row and its finding file, through main --------------------------
-# THE OWNER'S RULING OF 2026-11-13: a P3, in every lane, may be recorded `accepted-risk` without a
-# manual read, and the audit accepts it -- on a ledger row that records the review's own severity,
-# P3, and with exactly one file under findings/ at the head carrying its id, as a deferred finding
-# has. An accepted finding is still open, and findings/ is the whole of the outstanding work. A row
-# recording another severity than the review's is NOT-READY, `severity-mismatch`; a P2 or higher
-# recorded `accepted-risk` is still the owner's call, a `rejected` row always is, and the two hard
-# rules outrank the label: a witnessed P3 and a `MUST` P3 are fixed, whatever their row says.
+# --- a P3 accepted on its ledger row (and finding file when required), through main --------------
+# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14): a P3, in every lane, may be recorded
+# `accepted-risk` without a manual read, and the audit accepts it -- on a ledger row that records
+# the review's own severity (P3) and matches any category the review JSON declared. When the review
+# JSON classifies the P3 in one of the seven non-`security-trust` categories and the row agrees, the
+# ledger row is the sole record (0 or 1 file passes; multi-id or duplicate files still block). When
+# the review omits `category` (legacy/prose) or classifies it `security-trust`, the audit still
+# requires exactly one file under findings/, as a deferred finding does. A row recording another
+# severity or category than the review's is NOT-READY (`severity-mismatch` / `category-mismatch`); a
+# P2 or higher recorded `accepted-risk` is still the owner's call, a `rejected` row always is, and
+# the two hard rules outrank the label: a witnessed P3 and a `MUST` P3 are fixed, whatever their row
+# says.
 #
 # Run through main against the enqueue harness's own repository, because READY is the assertion and
 # only that harness can reach it -- its reviewed and base commits are real -- and because the row is
@@ -8659,8 +8700,9 @@ accept_run() {  # accept_run BRANCH REVIEW BODY [HEAD]: "<status>|<the audit's o
     PATH="$accept_gh:$PATH" bash "$root/scripts/pr-ready-audit.sh" 999 2>&1)" || status=$?
   printf '%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")"
 }
-# Every P3 review but the two unfiled ones reads the head that files ACCEPT-P3 exactly once, so a
-# MANUAL or NOT-READY among them is the row's or the hard rules' doing and never a missing file's.
+# Every uncategorised P3 review below except `accept-p3-no-file` and `accept-p3-two-files` reads the
+# head that files ACCEPT-P3 exactly once (the two-file review reads `accept_head_two`), so a MANUAL
+# or NOT-READY among them is the row's or the hard rules' doing and never a missing file's.
 accept_review "$tmp/accept-p3.md" '{"id":"ACCEPT-P3","severity":"P3"}' "$accept_head_one"
 accept_review "$tmp/accept-p3-no-file.md" '{"id":"ACCEPT-P3","severity":"P3"}' "$accept_head_none"
 accept_review "$tmp/accept-p3-two-files.md" '{"id":"ACCEPT-P3","severity":"P3"}' "$accept_head_two"
@@ -8681,9 +8723,9 @@ for accept_body in accept-p3-row accept-p3-row-says-p2 accept-p2-row reject-p3-r
   expect "MUT-BODY-POLICY-DIVERGES [$accept_body] policy" "$(body_policy "$tmp/$accept_body.md")" pass
 done
 
-# The ruling: an unwitnessed P3 on an `accepted-risk` row recording P3, with its one finding file,
-# is READY with no manual read, in a lane that fixes P0-P1 under the fix-P0/fix-P1 prefixes and in
-# the feature lane alike.
+# The ruling: an unwitnessed P3 on an `accepted-risk` row recording P3 (filed once when the review
+# omits `category`, as legacy frontier reviews do), is READY with no manual read, in a lane that
+# fixes P0-P1 under the fix-P0/fix-P1 prefixes and in the feature lane alike.
 for accept_branch in fix-P0/correctness_a-slug fix-P1/correctness_a-slug feature/a-slug; do
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/accept-p3-row.md" "$accept_head_one")"
   contains "MUT-P3-ACCEPT-MANUAL [$accept_branch]" "$got" " READY "
@@ -8716,72 +8758,177 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "severity-mismatch:ACCEPT-P3"
 done
 
-# NON-`security-trust` P3 `accepted-risk` LIVES IN THE LEDGER ONLY (owner, 2026-12-14): 0 files
-# under findings/ is READY (and 1 file remains READY if voluntarily filed), while 2 files still
-# block as `duplicate-file`. `deferred` P3 and `security-trust` P3 `accepted-risk` (whether named
-# `security-trust` in the ledger row OR in the review JSON) STILL require exactly one file under
-# findings/ (`no-file` when unfiled, READY when filed once).
+# NON-`security-trust` P3 `accepted-risk` LIVES IN THE LEDGER ONLY WHEN REVIEW-CLASSIFIED (owner,
+# 2026-12-14): 0 files under findings/ is READY ONLY when the review JSON explicitly classifies the
+# finding in one of the seven non-`security-trust` categories AND the ledger row agrees (1 file
+# remains READY if voluntarily filed; 2 files or a shared multi-id file still block). An
+# uncategorised review (no `category` key), a `deferred` P3, or a `security-trust` P3 STILL requires
+# exactly one file under findings/ (`no-file` when unfiled, READY when filed once, `duplicate-file`
+# / `multi-id-file` when mis-filed). A category mismatch between review JSON and row ALWAYS blocks
+# as `category-mismatch`, and any non-canonical or non-string review `category` parses as `ERR`
+# `bad-category:<id>` and blocks as `findings-unparsed:bad-category:<id>`.
+for non_sec_cat in correctness crash-consistency portability liveness performance compatibility docs-contract; do
+  if ! is_non_security_category "$non_sec_cat"; then
+    error "MUT-P3-ACCEPT-LEDGER-ONLY: is_non_security_category refused [$non_sec_cat]"
+  fi
+done
+for blocked_cat in security-trust "" unknown $'\xc2\xa0correctness\xc2\xa0' security_trust; do
+  if is_non_security_category "$blocked_cat"; then
+    error "MUT-P3-ACCEPT-SECURITY-TRUST: is_non_security_category accepted [$blocked_cat]"
+  fi
+done
+accept_review "$tmp/accept-p3-cat-correctness-no-file.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"correctness"}' "$accept_head_none"
+accept_review "$tmp/accept-p3-cat-correctness-one-file.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"correctness"}' "$accept_head_one"
+accept_review "$tmp/accept-p3-cat-correctness-two-files.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"correctness"}' "$accept_head_two"
+accept_review "$tmp/accept-p3-cat-tabbed-no-file.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"\tcorrectness\t"}' "$accept_head_none"
 accept_review "$tmp/accept-p3-sec-json-no-file.md" \
   '{"id":"ACCEPT-P3","severity":"P3","category":"security-trust"}' "$accept_head_none"
 accept_review "$tmp/accept-p3-sec-json-one-file.md" \
   '{"id":"ACCEPT-P3","severity":"P3","category":"security-trust"}' "$accept_head_one"
+accept_review "$tmp/accept-p3-sec-json-two-files.md" \
+  '{"id":"ACCEPT-P3","severity":"P3","category":"security-trust"}' "$accept_head_two"
 accept_ledger "$tmp/accept-p3-sec-row.md" ACCEPT-P3 P3 accepted-risk security-trust
 accept_ledger "$tmp/accept-p3-sec-tabbed-row.md" ACCEPT-P3 P3 accepted-risk $'\tsecurity-trust\t'
+accept_ledger "$tmp/accept-p3-docs-row.md" ACCEPT-P3 P3 accepted-risk docs-contract
 accept_ledger "$tmp/accept-p3-cat-nbsp-row.md" ACCEPT-P3 P3 accepted-risk $'\xc2\xa0correctness\xc2\xa0'
 accept_ledger "$tmp/defer-p3-row.md" ACCEPT-P3 P3 deferred
 expect "MUT-BODY-POLICY-DIVERGES [accept-p3-sec-row] policy" "$(body_policy "$tmp/accept-p3-sec-row.md")" pass
 expect "MUT-BODY-POLICY-DIVERGES [accept-p3-sec-tabbed-row] policy" "$(body_policy "$tmp/accept-p3-sec-tabbed-row.md")" pass
+expect "MUT-BODY-POLICY-DIVERGES [accept-p3-docs-row] policy" "$(body_policy "$tmp/accept-p3-docs-row.md")" pass
 expect "MUT-BODY-POLICY-DIVERGES [accept-p3-cat-nbsp-row] policy" "$(body_policy "$tmp/accept-p3-cat-nbsp-row.md")" fail
 expect "MUT-BODY-POLICY-DIVERGES [defer-p3-row] policy" "$(body_policy "$tmp/defer-p3-row.md")" pass
 for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
-  # Non-security-trust P3 accepted-risk with 0 files: READY (ledger-only)
+  # Uncategorised review (no review `category`) + 0 files MUST fail closed with no-file: the row
+  # alone cannot unlock ledger-only acceptance.
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-UNFILED uncategorised no file [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-UNFILED uncategorised no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  # Categorised non-security-trust P3 accepted-risk with matching row and 0 files: READY
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_none")"
   contains "MUT-P3-ACCEPT-LEDGER-ONLY no file [$accept_branch]" "$got" " READY "
   expect "MUT-P3-ACCEPT-LEDGER-ONLY status [$accept_branch]" "${got%%|*}" 0
-  [[ "$got" == *no-file:* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
+  [[ "$got" == *no-file:* || "$got" == *category-mismatch:* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-P3-ACCEPT-LEDGER-ONLY: non-security-trust P3 accepted-risk blocked unfiled on [$accept_branch]: [$got]"
-  # Duplicate files still block even for non-security-trust P3 accepted-risk
+  # ASCII C_SPACE padding around canonical review category still normalises and passes
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-tabbed-no-file.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY tabbed review category [$accept_branch]" "$got" " READY "
+  # Categorised non-security-trust P3 accepted-risk with 1 file remains READY
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-one-file.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_one")"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY one file [$accept_branch]" "$got" " READY "
+  # Duplicate files still block (both uncategorised and categorised)
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-two-files.md" "$tmp/accept-p3-row.md" \
     "$accept_head_two")"
   contains "MUT-P3-ACCEPT-UNFILED two files [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-UNFILED two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
-  # Deferred P3 with 0 files still blocks with no-file
-  got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/defer-p3-row.md" \
-    "$accept_head_none")"
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-two-files.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_two")"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY two files [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
+  # Deferred P3 with 0 files still blocks with no-file even when review carries a non-security category
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" \
+    "$tmp/defer-p3-row.md" "$accept_head_none")"
   contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
-  # security-trust P3 accepted-risk (ledger row category, plain or tabbed) with 0 files: NOT-READY
+  # security-trust P3 accepted-risk (matching review + row, plain or tabbed): 0 files blocks,
+  # 1 file is READY, 2 files blocks as duplicate-file.
   for sec_body in accept-p3-sec-row accept-p3-sec-tabbed-row; do
-    got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/$sec_body.md" \
+    got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-no-file.md" "$tmp/$sec_body.md" \
       "$accept_head_none")"
     contains "MUT-P3-ACCEPT-SECURITY-TRUST $sec_body no file [$accept_branch]" "$got" " NOT-READY "
     contains "MUT-P3-ACCEPT-SECURITY-TRUST $sec_body no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
   done
-  # security-trust P3 accepted-risk filed once: READY
-  got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/accept-p3-sec-row.md" \
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-one-file.md" "$tmp/accept-p3-sec-row.md" \
     "$accept_head_one")"
   contains "MUT-P3-ACCEPT-SECURITY-TRUST one file [$accept_branch]" "$got" " READY "
-  # security-trust tagged in review JSON overrides non-security-trust ledger category: 0 files blocks
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-two-files.md" "$tmp/accept-p3-sec-row.md" \
+    "$accept_head_two")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY two files [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
+  # Also uncategorised review + security-trust row with 2 files blocks as duplicate-file
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-two-files.md" "$tmp/accept-p3-sec-row.md" \
+    "$accept_head_two")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY uncategorised two files [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY uncategorised two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
+  # Category mismatch between review JSON and ledger row ALWAYS blocks (even when filed once!)
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-no-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_none")"
-  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json no file [$accept_branch]" "$got" " NOT-READY "
-  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND sec-vs-correctness no file [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND sec-vs-correctness no file [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-one-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_one")"
-  contains "MUT-P3-ACCEPT-SECURITY-TRUST review-json one file [$accept_branch]" "$got" " READY "
-  # Kept non-ASCII whitespace around category fails closed both on body policy AND as unallowlisted category
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND sec-vs-correctness one file [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND sec-vs-correctness one file [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" "$tmp/accept-p3-docs-row.md" \
+    "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND correctness-vs-docs [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND correctness-vs-docs [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
+  # Kept non-ASCII whitespace around row category fails closed on body policy AND category/filing
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-cat-nbsp-row.md" \
     "$accept_head_none")"
-  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" " NOT-READY "
-  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" "body-policy-failed:1"
-  contains "MUT-P3-ACCEPT-CATEGORY-TRIM [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM uncategorised [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM uncategorised [$accept_branch]" "$got" "body-policy-failed:1"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM uncategorised [$accept_branch]" "$got" "no-file:ACCEPT-P3"
+  got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" "$tmp/accept-p3-cat-nbsp-row.md" \
+    "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" "body-policy-failed:1"
+  contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
 done
+# All seven non-security-trust categories work end-to-end as ledger-only (0 files -> READY).
+for non_sec_cat in correctness crash-consistency portability liveness performance compatibility docs-contract; do
+  accept_review "$tmp/accept-p3-cat-$non_sec_cat.md" \
+    "{\"id\":\"ACCEPT-P3\",\"severity\":\"P3\",\"category\":\"$non_sec_cat\"}" "$accept_head_none"
+  accept_ledger "$tmp/accept-p3-row-$non_sec_cat.md" ACCEPT-P3 P3 accepted-risk "$non_sec_cat"
+  got="$(accept_run feature/a-slug "$tmp/accept-p3-cat-$non_sec_cat.md" \
+    "$tmp/accept-p3-row-$non_sec_cat.md" "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY all-seven [$non_sec_cat]" "$got" " READY "
+done
+# Invalid or non-string review JSON `category` values NEVER fail open to the row: the parser emits
+# ERR `bad-category:<id>` and the audit blocks with `findings-unparsed:bad-category:<id>`.
+for bad_cat_case in \
+  'underscore:"security_trust"' \
+  'slash:"Security/Trust"' \
+  'short:"security"' \
+  'case:"Correctness"' \
+  'empty:""' \
+  'nbsp:"correctness\u00a0"' \
+  'nbhyphen:"security\u2011trust"' \
+  'list:["security-trust"]' \
+  'number:123' \
+  'bool:true'
+do
+  bad_cat_name="${bad_cat_case%%:*}"
+  bad_cat_json="${bad_cat_case#*:}"
+  accept_review "$tmp/accept-p3-bad-cat-$bad_cat_name.md" \
+    "{\"id\":\"ACCEPT-P3\",\"severity\":\"P3\",\"category\":$bad_cat_json}" "$accept_head_none"
+  contains "MUT-REVIEW-CATEGORY-INVALID parse [$bad_cat_name]" \
+    "$(review_rows "$tmp/accept-p3-bad-cat-$bad_cat_name.md")" ';ERR:bad-category:ACCEPT-P3:0'
+  got="$(accept_run feature/a-slug "$tmp/accept-p3-bad-cat-$bad_cat_name.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_none")"
+  [[ "$got" == *" READY "* ]] \
+    && error "MUT-REVIEW-CATEGORY-INVALID: invalid review category [$bad_cat_name] read READY: [$got]"
+  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" " NOT-READY "
+  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" \
+    "findings-unparsed:bad-category:ACCEPT-P3"
+done
+accept_review "$tmp/accept-p3-bad-cat-unnamed.md" \
+  '{"severity":"P3","category":"security_trust"}' "$accept_head_none"
+contains "MUT-REVIEW-CATEGORY-INVALID unnamed" \
+  "$(review_rows "$tmp/accept-p3-bad-cat-unnamed.md")" ';ERR:bad-category:-:0'
 
-# A LINE ENDS LF OR CRLF, through main. The READY case above with its one finding file written
-# CRLF: read with the carriage returns on, the file opened `---\r`, had no frontmatter, and an
-# accepted, filed P3 read NOT-READY, `no-file:ACCEPT-P3`. Filed once in LF and once in CRLF, the
-# CRLF copy counted for nothing and the one id filed twice read READY; it is `duplicate-file`.
+# A LINE ENDS LF OR CRLF, through main. The file-requiring READY case above (an uncategorised
+# review, where 0 files blocks with `no-file:ACCEPT-P3`) with its one finding file written CRLF:
+# read with the carriage returns on, the file opened `---\r`, had no frontmatter, and read
+# NOT-READY, `no-file:ACCEPT-P3`. Filed once in LF and once in CRLF, the CRLF copy counted for
+# nothing and the one id filed twice read READY; it is `duplicate-file`.
 accept_review "$tmp/accept-p3-crlf.md" '{"id":"ACCEPT-P3","severity":"P3"}' "$accept_head_crlf_one"
 accept_review "$tmp/accept-p3-crlf-mixed.md" '{"id":"ACCEPT-P3","severity":"P3"}' \
   "$accept_head_crlf_mixed"
@@ -8987,13 +9134,36 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
       && error "MUT-MULTI-ID-FILE-OVERREACH: two findings filed separately blocked on [$accept_branch] ($shared_disposition): [$got]"
   done
 done
+# Also exercise shared multi-id file under `security-trust` accepted-risk (both review and row
+# tagged `security-trust`), confirming `multi-id-file` blocks and split files pass READY.
+shared_sec_findings='{"id":"SHARED-P3-A","severity":"P3","category":"security-trust"},{"id":"SHARED-P3-B","severity":"P3","category":"security-trust"}'
+accept_review "$tmp/shared-sec-p3s.md" "$shared_sec_findings" "$shared_head"
+accept_review "$tmp/split-sec-p3s.md" "$shared_sec_findings" "$split_head"
+ledger_policy_body "$tmp/shared-sec-accepted-rows.md" "$(
+  printf '## Review finding ledger\n\n'
+  ledger_table "SHARED-P3-A:P3:accepted-risk:security-trust" "SHARED-P3-B:P3:accepted-risk:security-trust")"
+expect "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY policy" \
+  "$(body_policy "$tmp/shared-sec-accepted-rows.md")" pass
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  got="$(accept_run "$accept_branch" "$tmp/shared-sec-p3s.md" \
+    "$tmp/shared-sec-accepted-rows.md" "$shared_head")"
+  [[ "$got" == *" READY "* ]] \
+    && error "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY: shared file read READY on [$accept_branch]: [$got]"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY [$accept_branch]" "$got" "multi-id-file:SHARED-P3-A"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY [$accept_branch]" "$got" "multi-id-file:SHARED-P3-B"
+  got="$(accept_run "$accept_branch" "$tmp/split-sec-p3s.md" \
+    "$tmp/shared-sec-accepted-rows.md" "$split_head")"
+  contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY split [$accept_branch]" "$got" " READY "
+done
 
 # --- the ledger directory's own documents, through main ----------------------------------------------
 # PR382-LEDGER-DOC-COUNTS-AS-FINDING. A review reports one unwitnessed P3, DOC-P3, the body records it
-# P3 `accepted-risk`, and the head carries `id: DOC-P3` only in findings/README.md's frontmatter -- or
-# only in findings/PROCESS.md's. Counted as a finding file, that document was DOC-P3's one file and
-# the audit read READY with no finding filed for it. Neither document is a finding, so the head files
-# nothing, and the blocker is the one a missing file always gets: NOT-READY, `no-file:DOC-P3`.
+# as a file-requiring row (`deferred` or `security-trust` `accepted-risk`), and the head carries
+# `id: DOC-P3` only in findings/README.md's frontmatter -- or only in findings/PROCESS.md's. Counted
+# as a finding file, that document was DOC-P3's one file and the audit read READY with no finding
+# filed for it. Neither document is a finding, so the head files nothing, and the blocker is the one
+# a missing required file always gets: NOT-READY, `no-file:DOC-P3`.
 #
 # The control is the same review and row on a head that files DOC-P3 properly AND carries the id in
 # the README: one file, READY -- so the exemption takes the document out of the count and nothing
