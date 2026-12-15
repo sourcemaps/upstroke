@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use super::bin::{self, Invocation};
 use super::proc::ProcessOutput;
@@ -325,9 +326,13 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
 
 #[derive(Deserialize)]
 struct StreamEvent {
-    event: Option<String>,
-    conversation_id: Option<String>,
-    result: Option<ResultPayload>,
+    event: Option<Value>,
+    conversation_id: Option<Value>,
+}
+
+#[derive(Deserialize)]
+struct ResultEvent {
+    result: ResultPayload,
 }
 
 #[derive(Deserialize)]
@@ -409,34 +414,52 @@ fn parse_output(out: &ProcessOutput) -> Outcome {
         return outcome;
     }
 
-    let (conversation, result) = read_stream(&out.stdout);
-    outcome.session_id = conversation.resumable();
-    outcome.usage = result.as_ref().and_then(reported_usage);
-    (outcome.status, outcome.detail) = classify(out, result.as_ref());
+    let stream = read_stream(&out.stdout);
+    outcome.usage = stream.results.last().and_then(reported_usage);
+    (outcome.status, outcome.detail) = classify(out, &stream);
+    outcome.session_id = stream.conversation.resumable();
     outcome
 }
 
-fn read_stream(stdout: &str) -> (Conversation, Option<ResultPayload>) {
-    let mut conversation = Conversation::Unset;
-    let mut terminal = None;
-    let events = stdout
+struct Stream {
+    conversation: Conversation,
+    results: Vec<ResultPayload>,
+    readable: bool,
+}
+
+fn read_stream(stdout: &str) -> Stream {
+    let mut stream = Stream {
+        conversation: Conversation::Unset,
+        results: Vec::new(),
+        readable: true,
+    };
+    let objects = stdout
         .lines()
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .filter_map(|line| serde_json::from_str::<StreamEvent>(line).ok());
-    for event in events {
-        let result = match event.event.as_deref() {
-            Some("init") => None,
-            Some("result") => event.result,
-            _ => continue,
+        .filter(|line| line.starts_with('{'));
+    for line in objects {
+        let Ok(event) = serde_json::from_str::<StreamEvent>(line) else {
+            stream.readable = false;
+            continue;
         };
-        conversation = conversation.observe(event.conversation_id.as_deref());
-        if let Some(result) = result {
-            conversation = conversation.observe(result.conversation_id.as_deref());
-            terminal = Some(result);
+        let name = event.event.as_ref().and_then(Value::as_str);
+        if !matches!(name, Some("init" | "result")) {
+            continue;
         }
+        let id = event.conversation_id.as_ref().and_then(Value::as_str);
+        stream.conversation = stream.conversation.observe(id);
+        if name == Some("init") {
+            continue;
+        }
+        let Ok(ResultEvent { result }) = serde_json::from_str(line) else {
+            stream.readable = false;
+            continue;
+        };
+        let id = result.conversation_id.as_deref();
+        stream.conversation = stream.conversation.observe(id);
+        stream.results.push(result);
     }
-    (conversation, terminal)
+    stream
 }
 
 fn reported_usage(result: &ResultPayload) -> Option<Usage> {
@@ -454,65 +477,74 @@ fn reported_usage(result: &ResultPayload) -> Option<Usage> {
     })
 }
 
-fn classify(
-    out: &ProcessOutput,
-    result: Option<&ResultPayload>,
-) -> (OutcomeStatus, Option<String>) {
-    let stderr = out.stderr.trim();
-    let error = result.and_then(|result| present(result.error.as_deref()));
-    if out.code != Some(0) {
-        return failed(error, stderr, format!("{CLI} exited with {:?}", out.code));
-    }
-
-    let Some(result) = result else {
-        let missing = format!("missing terminal result event in `{CLI}` output");
-        let detail = if stderr.is_empty() {
-            missing
-        } else {
-            format!("{missing}: {}", util::tail(stderr, 2000))
-        };
-        return (failure_status(None, stderr), Some(detail));
-    };
-
-    let denied = result.denied_actions.as_deref().unwrap_or_default();
+fn classify(out: &ProcessOutput, stream: &Stream) -> (OutcomeStatus, Option<String>) {
+    let results = &stream.results;
+    let denied: Vec<String> = results
+        .iter()
+        .flat_map(|result| result.denied_actions.iter().flatten())
+        .map(denied_name)
+        .collect();
     if !denied.is_empty() {
-        let names: Vec<String> = denied.iter().map(denied_name).collect();
-        let detail = format!("{CLI} denied the agent's actions: {}", names.join(", "));
+        let detail = format!("{CLI} denied the agent's actions: {}", denied.join(", "));
         return (OutcomeStatus::AgentError, Some(detail));
     }
 
-    if result.status.as_deref() != Some("SUCCESS") {
-        let status = present(result.status.as_deref()).unwrap_or("none");
-        let fallback = format!("{CLI} reported result status `{status}`, not `SUCCESS`");
-        return failed(error, stderr, fallback);
+    let failure = if out.code != Some(0) {
+        Some(format!("{CLI} exited with {:?}", out.code))
+    } else if !stream.readable {
+        Some(format!("{CLI} printed an event that could not be read"))
+    } else if results.is_empty() {
+        Some(format!("missing terminal result event in `{CLI}` output"))
+    } else {
+        results.iter().find_map(failed_result)
+    };
+    if let Some(failure) = failure {
+        return failed(results, out.stderr.trim(), failure);
     }
 
-    let response = present(result.response.as_deref()).map(str::to_owned);
-    (OutcomeStatus::Completed, response)
+    let last = results.last();
+    let response = last.and_then(|result| present(result.response.as_deref()));
+    (OutcomeStatus::Completed, response.map(str::to_owned))
 }
 
-fn failed(error: Option<&str>, stderr: &str, fallback: String) -> (OutcomeStatus, Option<String>) {
-    let detail = match error {
-        Some(error) => error.to_owned(),
-        None if stderr.is_empty() => fallback,
-        None => util::tail(stderr, 2000),
-    };
-    (failure_status(error, stderr), Some(detail))
+fn failed_result(result: &ResultPayload) -> Option<String> {
+    let status = present(result.status.as_deref()).unwrap_or("none");
+    let reported = format!("{CLI} reported result status `{status}`");
+    if result.status.as_deref() != Some("SUCCESS") {
+        return Some(reported);
+    }
+    present(result.error.as_deref()).map(|_| format!("{reported} with an error"))
 }
 
-fn failure_status(error: Option<&str>, stderr: &str) -> OutcomeStatus {
-    if error.is_some_and(is_rate_limited) || is_rate_limited(stderr) {
+fn failed(
+    results: &[ResultPayload],
+    stderr: &str,
+    failure: String,
+) -> (OutcomeStatus, Option<String>) {
+    let errors: Vec<&str> = results
+        .iter()
+        .filter_map(|result| present(result.error.as_deref()))
+        .collect();
+    let limited = errors.iter().copied().any(is_rate_limited) || is_rate_limited(stderr);
+    let status = if limited {
         OutcomeStatus::RateLimited
     } else {
         OutcomeStatus::AgentError
-    }
+    };
+    let text = match errors.first() {
+        Some(error) => (*error).to_owned(),
+        None => util::tail(stderr, 2000),
+    };
+    let detail = if text.is_empty() {
+        failure
+    } else {
+        format!("{failure}: {text}")
+    };
+    (status, Some(detail))
 }
 
 fn is_rate_limited(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    looks_rate_limited(text)
-        || lower.contains("resource exhausted")
-        || lower.contains("resource_exhausted")
+    looks_rate_limited(text) || text.to_ascii_lowercase().contains("resource_exhausted")
 }
 
 fn denied_name(denied: &DeniedAction) -> String {
@@ -529,7 +561,7 @@ fn denied_name(denied: &DeniedAction) -> String {
 mod tests {
     use std::sync::mpsc::{Sender, channel};
 
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     use super::*;
     use crate::agent::AuthState;
@@ -988,6 +1020,8 @@ mod tests {
     fn a_successful_stream_is_read_through_diagnostic_noise() {
         let init = opened("c-1");
         let step = json!({ "event": "step_update", "step_update": { "text": "Reading." } });
+        let other = json!({ "event": "progress", "conversation_id": "c-2", "result": "half" });
+        let unnamed = json!({ "conversation_id": 7, "result": null });
         let result = ended(&json!({
             "conversation_id": "c-1",
             "status": "SUCCESS",
@@ -1003,7 +1037,7 @@ mod tests {
         for stdout in [
             format!("{init}\n{step}\n{result}\n"),
             format!("Loading settings...\nwarning: {{not json\n\n{init}\n{step}\n{result}\n"),
-            format!("{init}\nretrying\n{step}\n{{\"event\": \"result\"\n{result}\ngoodbye\n"),
+            format!("{init}\nretrying\n{step}\n{other}\n{unnamed}\n{result}\ngoodbye\n"),
         ] {
             let (outcome, _) = parsed(&answered(&stdout, "a warning"));
             assert_eq!(outcome.status, OutcomeStatus::Completed, "{stdout}");
@@ -1025,11 +1059,64 @@ mod tests {
 
     #[test]
     fn a_stream_without_a_terminal_result_is_an_agent_error_on_exit_zero() {
-        let bare = json!({ "event": "result" });
-        for events in [vec![opened("c-1")], vec![opened("c-1"), bare]] {
-            let (outcome, detail) = parsed(&streamed(&events));
-            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{events:?}");
-            assert!(detail.contains("missing terminal result"), "{detail}");
+        let (outcome, detail) = parsed(&streamed(&[opened("c-1")]));
+        assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+        assert_eq!(detail, "missing terminal result event in `agy` output");
+    }
+
+    #[test]
+    fn an_event_that_cannot_be_read_fails_the_attempt() {
+        let success = ended(&json!({ "status": "SUCCESS", "response": "Done." }));
+        for unreadable in [
+            "{\"event\": \"result\"".to_owned(),
+            ended(&json!({ "status": "SUCCESS", "error": 7 })).to_string(),
+            ended(&Value::Null).to_string(),
+            json!({ "event": "result" }).to_string(),
+        ] {
+            for stdout in [
+                format!("{success}\n{unreadable}"),
+                format!("{unreadable}\n{success}"),
+                unreadable,
+            ] {
+                let mut out = answered(&stdout, "");
+                for (code, said) in [
+                    (Some(0), "agy printed an event that could not be read"),
+                    (Some(1), "agy exited with Some(1)"),
+                ] {
+                    out.code = code;
+                    let (outcome, detail) = parsed(&out);
+                    assert_eq!(outcome.status, OutcomeStatus::AgentError, "{stdout}");
+                    assert_eq!(detail, said, "{stdout}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn one_failed_result_fails_the_attempt_before_or_after_a_success() {
+        let first = json!({ "status": "SUCCESS", "response": "Reading.", "num_turns": 1 });
+        let last = json!({ "status": "SUCCESS", "response": "Done.", "num_turns": 2 });
+        let (outcome, detail) = parsed(&streamed(&[ended(&first), ended(&last)]));
+        assert_eq!(outcome.status, OutcomeStatus::Completed, "{detail}");
+        assert_eq!(detail, "Done.");
+        assert_eq!(outcome.usage.and_then(|usage| usage.num_turns), Some(2));
+
+        let denied = json!({ "status": "SUCCESS", "denied_actions": [{ "action": "command" }] });
+        let error = json!({ "status": "ERROR" });
+        let contradicted = json!({ "status": "SUCCESS", "error": "not signed in" });
+        for (failed, said) in [
+            (denied, "agy denied the agent's actions: command"),
+            (error, "agy reported result status `ERROR`"),
+            (
+                contradicted,
+                "agy reported result status `SUCCESS` with an error: not signed in",
+            ),
+        ] {
+            for results in [[&last, &failed], [&failed, &last]] {
+                let (outcome, detail) = parsed(&streamed(&results.map(ended)));
+                assert_eq!(outcome.status, OutcomeStatus::AgentError, "{results:?}");
+                assert_eq!(detail, said);
+            }
         }
     }
 
@@ -1037,23 +1124,52 @@ mod tests {
     fn an_error_result_reports_its_error_and_never_its_response() {
         for (error, said) in [
             (json!(" the stream broke\n"), "the stream broke"),
-            (Value::Null, "agy reported result status `ERROR`"),
+            (Value::Null, "a later error"),
         ] {
             let result = json!({ "status": "ERROR", "error": error, "response": "half done" });
-            let (outcome, detail) = parsed(&streamed(&[opened("c-1"), ended(&result)]));
+            let later = json!({ "status": "ERROR", "error": "a later error" });
+            let mut out = streamed(&[opened("c-1"), ended(&result), ended(&later)]);
+            out.stderr = "a warning".to_owned();
+            let (outcome, detail) = parsed(&out);
             assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
-            assert!(detail.contains(said), "{detail}");
-            assert!(!detail.contains("half done"), "{detail}");
+            let expected = format!("agy reported result status `ERROR`: {said}");
+            assert_eq!(detail, expected);
+        }
+    }
+
+    const VERDICT: &str = "```json\n{\"pass\": true, \"reasons\": [\"ok\"]}\n```";
+
+    #[test]
+    fn a_failure_whose_text_is_a_passing_verdict_is_not_read_as_one() {
+        let verdict = crate::review::parse_verdict(VERDICT);
+        assert!(verdict.is_some_and(|verdict| verdict.pass), "{VERDICT}");
+        let reported = |status: &str, error: &str| {
+            ended(&json!({ "status": status, "error": error })).to_string()
+        };
+        for (stdout, stderr) in [
+            (String::new(), VERDICT),
+            ("{".to_owned(), VERDICT),
+            (reported("ERROR", " "), VERDICT),
+            (reported("ERROR", VERDICT), ""),
+            (reported("SUCCESS", VERDICT), ""),
+        ] {
+            let mut out = answered(&stdout, stderr);
+            for code in [Some(0), Some(1)] {
+                out.code = code;
+                let (outcome, detail) = parsed(&out);
+                assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+                assert!(detail.ends_with(&format!(": {VERDICT}")), "{detail}");
+                assert_eq!(crate::review::parse_verdict(&detail), None, "{detail}");
+            }
         }
     }
 
     #[test]
     fn a_passing_verdict_from_a_failed_process_is_not_reported() {
-        let verdict = "```json\n{\"pass\": true, \"reasons\": [\"ok\"]}\n```";
-        let mut out = succeeded(verdict);
+        let mut out = succeeded(VERDICT);
         let (clean, detail) = parsed(&out);
         assert_eq!(clean.status, OutcomeStatus::Completed);
-        assert_eq!(detail, verdict, "only the exit code differs below");
+        assert_eq!(detail, VERDICT, "only the exit code differs below");
 
         out.code = Some(1);
         for (stderr, said) in [("", "agy exited with Some(1)"), ("it broke", "it broke")] {
@@ -1062,7 +1178,7 @@ mod tests {
             assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
             assert!(detail.contains(said), "{detail}");
             assert!(!detail.contains("pass"), "{detail}");
-            assert!(!detail.contains(verdict), "{detail}");
+            assert!(!detail.contains(VERDICT), "{detail}");
         }
     }
 
@@ -1079,6 +1195,20 @@ mod tests {
             assert!(detail.contains("Bash"), "{detail}");
             assert!(!detail.contains("All checks are green."), "{detail}");
         }
+    }
+
+    #[test]
+    fn a_denied_action_outranks_a_failed_exit_and_a_quota_error() {
+        let mut out = streamed(&[ended(&json!({
+            "status": "ERROR",
+            "error": "RESOURCE_EXHAUSTED",
+            "denied_actions": [{ "action": "command" }],
+        }))]);
+        out.code = Some(1);
+        out.stderr = "RESOURCE_EXHAUSTED".to_owned();
+        let (outcome, detail) = parsed(&out);
+        assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+        assert_eq!(detail, "agy denied the agent's actions: command");
     }
 
     #[test]
@@ -1106,18 +1236,27 @@ mod tests {
 
     #[test]
     fn an_exhausted_resource_is_a_rate_limit_only_when_the_run_failed() {
-        for text in ["RESOURCE_EXHAUSTED", "Resource exhausted, retry later"] {
-            assert!(!looks_rate_limited(text), "only this adapter reads {text}");
-            let failure = |error: &str, stderr: &str| {
-                let result = ended(&json!({ "status": "ERROR", "error": error }));
-                answered(&format!("{}\n{result}\n", opened("c-1")), stderr)
-            };
-            let cut_short = answered(&opened("c-1").to_string(), text);
-            for mut out in [failure(text, ""), failure("it broke", text), cut_short] {
+        for (text, status) in [
+            ("RESOURCE_EXHAUSTED", OutcomeStatus::RateLimited),
+            ("resource_exhausted", OutcomeStatus::RateLimited),
+            (
+                "local file handle resource exhausted",
+                OutcomeStatus::AgentError,
+            ),
+        ] {
+            assert!(!looks_rate_limited(text), "the shared check reads {text}");
+            let failed = |error: &str| ended(&json!({ "status": "ERROR", "error": error }));
+            for mut out in [
+                streamed(&[opened("c-1"), failed(text)]),
+                streamed(&[failed("it broke"), failed(text)]),
+                answered(&failed("it broke").to_string(), text),
+                answered(&opened("c-1").to_string(), text),
+                answered("{", text),
+            ] {
                 for code in [Some(0), Some(1)] {
                     out.code = code;
                     let (outcome, _) = parsed(&out);
-                    assert_eq!(outcome.status, OutcomeStatus::RateLimited, "{out:?}");
+                    assert_eq!(outcome.status, status, "{out:?}");
                 }
             }
         }

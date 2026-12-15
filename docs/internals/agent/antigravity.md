@@ -115,30 +115,56 @@ measured after `init` kept its id. Two different ids are a conflict, and a confl
 
 ## `fn parse_output(out: &ProcessOutput) -> Outcome {`
 
-Stdout is NDJSON: `init`, then `step_update` events, then a terminal `result`. A line that does not
-parse as an event is skipped, and the last `result` with a payload is the one read. The output limit
+Stdout is NDJSON: `init`, then `step_update` events, then a terminal `result`. The output limit
 and the timeout are answered first, whatever the stream says. The CLI reports tokens and no price,
 so `cost_usd` is `None`. On a resumed conversation its `usage` and `num_turns` were found to cover
 the earlier turns too, and they are recorded as reported.
 
-## `fn classify(`
+**An event that cannot be read fails the attempt.** That is a line that starts with `{` and is not a
+JSON object, or a `result` event whose payload is absent, null or of the wrong shape. It may be all
+that is left of a denial or an error, so skipping it could let a success elsewhere in the stream
+answer for the run. A line that does not start with `{` is diagnostic text and is skipped. So is an
+object with no `event`, or with one other than `init` and `result`, whatever its other fields hold.
+
+**Every `result` counts.** No measured run was seen to print more than one. If a run does, a success
+in one does not undo a denial or an error in another, so all of them are kept and the attempt is
+`Completed` only if each is a clean success. The response and the usage come from the last one that
+could be read.
+
+## `fn classify(out: &ProcessOutput, stream: &Stream) -> (OutcomeStatus, Option<String>) {`
+
+The first of these that holds is the answer: a denied action in any result, a non-zero exit, an
+unreadable stream, no result, a result that failed, and then `Completed`. A result has failed when
+its status is not `SUCCESS`, or when it carries an `error` beside `SUCCESS`.
 
 **A denied action fails the attempt.** When the CLI denies an action for want of approval it still
 exits 0 with `status: "SUCCESS"`, and lists the action in `result.denied_actions`. That is
-`AgentError`, naming the actions, and never `Completed`.
+`AgentError`, naming the actions, and never `Completed`. It is looked for first, so a non-zero exit
+or a quota error in the same run neither hides the denial nor marks the pool as exhausted.
 
-**A failure never carries the response.** `result.response` reaches `Outcome.detail` only with
-`Completed`. `run_review` looks for a verdict in `detail` before it looks at the status, so a
-passing verdict inside a failed run would otherwise be accepted. A failure's detail comes from
-`result.error`, stderr or a fixed sentence.
+**A failure never carries the response, and its detail starts with the adapter's own words.**
+`run_review` looks for a verdict in `detail` before it looks at the status, and it accepts a text
+that is exactly one fenced JSON block. A failed reviewer whose response, `error` or stderr is such a
+block would otherwise have judged the change. So `result.response` reaches `Outcome.detail` only
+with `Completed`. A denial names its actions. Any other failure gives a sentence such as
+`agy exited with Some(1)`, and any text from the CLI follows it on the same line: the first `error`
+that is not blank, or else the last 2000 bytes of stderr. With neither, the sentence stands alone.
 
 ## `fn is_rate_limited(text: &str) -> bool {`
 
-`looks_rate_limited`, plus `resource exhausted` and `resource_exhausted` in any letter case. It is
-asked only about a failed run's `result.error` and stderr, so a successful task about rate limits
-does not read as an exhausted pool. No limit was reached while measuring, so the two added phrases
-are expected wording, not observed. No reset time is read: only Claude Code's messages have a reader
-for one, so a limited attempt is deferred without a known reset.
+`looks_rate_limited`, plus `resource_exhausted` in any letter case, the status name Google's APIs
+give an exhausted quota. The same words with a space are not read as a limit, because a local
+failure can use them, as in `local file handle resource exhausted`. No limit was reached while
+measuring, so the added name is expected wording, not observed.
+
+It is asked about every result's `error` and about stderr, but only when the attempt failed, so a
+successful task about rate limits does not read as an exhausted pool. A denial is never read as one.
+
+`looks_rate_limited` is shared by every adapter and still matches a bare `429` anywhere in a
+failure's text. So `authentication failed (request 14290)` reads as a rate limit as well.
+
+No reset time is read: only Claude Code's messages have a reader for one, so a limited attempt is
+deferred without a known reset.
 
 ## Credentials and runner scope
 
