@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# lane.sh: the branch prefix -> lane -> (review effort, must-fix severities) table, defined once.
+# lane.sh: the branch prefix -> lane -> (review lenses, effort, must-fix severities) table, defined once.
 #
-# SOURCE THIS FILE; DO NOT RUN IT. It defines seven functions and does nothing else: no `set`, no
+# SOURCE THIS FILE; DO NOT RUN IT. It defines eight functions and does nothing else: no `set`, no
 # `trap`, no work at load. A caller's `set -e`, `set -u` and `pipefail` are whatever the caller
 # chose, and sourcing this changes none of them.
 #
@@ -19,21 +19,21 @@
 # set. `lane_for` exits non-zero on a name outside the vocabulary and prints the table, so a caller
 # that forgets to check gets no lane at all rather than the loosest one.
 #
-#   prefix                     lane           review effort                    must fix before ready
-#   -------------------------  -------------  -------------------------------  ---------------------
-#   feature/<slug>             feature        max                              P0-P1
-#   refactor/<slug>            refactor       max                              P0-P1
-#   ci/<slug>                  ci             max                              P0-P1
-#   gate/<slug>                gate           max                              P0-P1
-#   standards/<slug>           standards      high                             P0-P2
-#   docs/<slug>                docs           low                              P0-P1
-#   findings/<slug>            findings       low                              P0-P1
-#   fix-P0/<category>_<desc>   fix-p0p1       max                              P0-P1
-#   fix-P1/<category>_<desc>   fix-p0p1       max                              P0-P1
-#   fix-P2/<category>_<desc>   fix-p2         high                             P0-P2
-#   bulk-fix-P2/<slug>         bulk-fix-p2    max                              P0-P2
-#   fix-P3/<category>_<desc>   fix-p3         by category: docs-contract low,  P0-P2, plus the P3
-#   bulk-fix-P3/<slug>         fix-p3           every other category max         rule below
+#   prefix                     lane           lenses                 review effort                    must fix before ready
+#   -------------------------  -------------  ---------------------  -------------------------------  ---------------------
+#   feature/<slug>             feature        frontier + regression  max                              P0-P1 (+ security-trust P2)
+#   refactor/<slug>            refactor       frontier               max                              P0-P1 (+ security-trust P2)
+#   ci/<slug>                  ci             frontier               max                              P0-P1 (+ security-trust P2)
+#   gate/<slug>                gate           frontier               max                              P0-P1 (+ security-trust P2)
+#   standards/<slug>           standards      frontier               high                             P0-P2
+#   docs/<slug>                docs           frontier               low                              P0-P1 (+ security-trust P2)
+#   findings/<slug>            findings       frontier               low                              P0-P1 (+ security-trust P2)
+#   fix-P0/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
+#   fix-P1/<category>_<desc>   fix-p0p1       frontier               max                              P0-P1 (+ security-trust P2)
+#   fix-P2/<category>_<desc>   fix-p2         frontier               high                             P0-P2
+#   bulk-fix-P2/<slug>         bulk-fix-p2    frontier               max                              P0-P2
+#   fix-P3/<category>_<desc>   fix-p3         frontier               by category: docs-contract low,  P0-P2, plus the P3
+#   bulk-fix-P3/<slug>         fix-p3         frontier                 every other category max         rule below
 #
 # A `findings/` pull request touches findings/ and nothing else, which is what makes its
 # `low` review safe -- the limit is enforced by validate-pr-branch.sh and not here. THE REVIEW OF A
@@ -113,32 +113,57 @@ must_fix_for() {
 
 # may_accept_for <lane>: the severities that may be recorded as `accepted-risk` and accepted with
 # no manual read -- accepted only when the ledger row records the review's severity and matches any
-# category the review recorded, with a findings/ file omitted only when both the review JSON and
-# the ledger row classify the finding in one of the seven non-`security-trust` categories -- as a
-# space-separated list, tested by the
-# caller the way `must_fix_for`'s is: `[[ " $may_accept " == *" $sev "* ]]`.
+# category the review recorded, with a findings/ file omitted ONLY for a P3 when both the review
+# JSON and the ledger row classify the finding in one of the seven non-`security-trust` categories
+# -- as a space-separated list, tested by the caller the way `must_fix_for`'s is:
+# `[[ " $may_accept " == *" $sev "* ]]`.
 #
-# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14): a P3, in every lane, recorded with
-# `disposition: accepted-risk` in the pull request body's ledger table, is accepted without the
-# owner's read when its row records the review's severity (and agrees with any category the review
-# JSON records). When the review JSON classifies that P3 in one of the seven non-`security-trust`
-# categories and the ledger row agrees, the ledger row is the sole record and no file under
-# `findings/` is required; uncategorised reviews, `security-trust` findings, and `deferred`
-# findings still require one file each. A P2 or higher recorded as `accepted-risk` is still the
-# owner's call and is not in this answer, and a `rejected` row is never answered here at all.
+# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14 and 2026-12-15):
+# - A P3, in every lane, recorded with `disposition: accepted-risk` in the pull request body's
+#   ledger table, is accepted without the owner's read when its row records the review's severity
+#   (and agrees with any category the review JSON records). When both the review JSON and the
+#   ledger row classify that P3 in one of the seven non-`security-trust` categories, the ledger row
+#   is the sole record and no file under `findings/` is required; uncategorised reviews,
+#   `security-trust` findings, and `deferred` findings still require one file each.
+# - A non-`security-trust` P2, in lanes whose `must_fix_for` is `P0 P1` (`feature`, `refactor`,
+#   `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), recorded with `disposition: accepted-risk`, is
+#   accepted without the owner's read when BOTH the review JSON and the ledger row classify it in
+#   one of the seven non-`security-trust` categories AND it is filed once under `findings/` (so
+#   accepted P2s remain tracked in the open queue and release tech-debt sweep). An uncategorised
+#   review P2 recorded `accepted-risk` still goes to MANUAL (owner's call), a `security-trust` P2
+#   is ALWAYS must-fix (`open-security-P2`) in every lane, and a P2 in a `P0 P1 P2` lane is still
+#   blocked by `must_fix_for` (and excluded from `may_accept_for` here as defence in depth).
+# - A `rejected` row is never answered here at all.
 #
 # THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a finding
 # carrying a failing test, reproduction or mutation witness, and a `MUST` deviation, are fixed
 # whatever their severity (MAINTAINING.md step 5). scripts/pr-ready-audit.sh blocks both, and moves
-# on to the next finding, before it ever asks this -- so a witnessed or `MUST` P3 is never accepted
-# here, and a caller that consulted this first would be accepting what step 5 says is fixed.
+# on to the next finding, before it ever asks this -- so a witnessed or `MUST` P2/P3 is never
+# accepted here, and a caller that consulted this first would be accepting what step 5 says is
+# fixed.
 #
 # A LANE THIS DOES NOT KNOW IS REFUSED, for `must_fix_for`'s reason turned round: an answer invented
 # for a caller that cannot be answered is an acceptance nobody ruled on. Every lane `lane_for`
 # returns is answered below; anything else is non-zero, and the audit blocks on it.
 may_accept_for() {
   case "${1:-}" in
-    feature|refactor|ci|gate|standards|docs|findings|fix-p0p1|fix-p2|bulk-fix-p2|fix-p3) echo "P3" ;;
+    feature|refactor|ci|gate|docs|findings|fix-p0p1) echo "P2 P3" ;;
+    standards|fix-p2|bulk-fix-p2|fix-p3)             echo "P3" ;;
+    *) return 1 ;;
+  esac
+}
+
+# lenses_for <lane>: the default review lens passes for this lane, as a space-separated list
+# (owner, 2026-12-15). `feature` runs both `frontier` and `regression` (two Opus 5.5 `max` passes);
+# the other ten lanes run a single `frontier` pass (extra lenses remain opt-in via
+# `REVIEW_EXTRA_LENSES`). Unknown lanes are refused (non-zero): external drivers that cannot source
+# untrusted pull-request code mirror this table and fail closed to `frontier regression`.
+lenses_for() {
+  case "${1:-}" in
+    feature)
+      echo "frontier regression" ;;
+    refactor|ci|gate|standards|docs|findings|fix-p0p1|fix-p2|bulk-fix-p2|fix-p3)
+      echo "frontier" ;;
     *) return 1 ;;
   esac
 }
@@ -217,19 +242,19 @@ lane_vocabulary() {
   printf '%s\n' >&2 \
     "  the branch prefixes, and the lane each one is audited in:" \
     "" \
-    "    feature/<slug>             feature      review max   fix P0-P1" \
-    "    refactor/<slug>            refactor     review max   fix P0-P1" \
-    "    ci/<slug>                  ci           review max   fix P0-P1" \
-    "    gate/<slug>                gate         review max   fix P0-P1" \
-    "    standards/<slug>           standards    review high  fix P0-P2" \
-    "    docs/<slug>                docs         review low   fix P0-P1" \
-    "    findings/<slug>            findings     review low   fix P0-P1" \
-    "    fix-P0/<category>_<desc>   fix-p0p1     review max   fix P0-P1" \
-    "    fix-P1/<category>_<desc>   fix-p0p1     review max   fix P0-P1" \
-    "    fix-P2/<category>_<desc>   fix-p2       review high  fix P0-P2" \
-    "    bulk-fix-P2/<slug>         bulk-fix-p2  review max   fix P0-P2" \
-    "    fix-P3/<category>_<desc>   fix-p3       review by category, below" \
-    "    bulk-fix-P3/<slug>         fix-p3       review by category, below" \
+    "    feature/<slug>             feature      lenses frontier+regression  review max   fix P0-P1 (+ security-trust P2)" \
+    "    refactor/<slug>            refactor     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
+    "    ci/<slug>                  ci           lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
+    "    gate/<slug>                gate         lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
+    "    standards/<slug>           standards    lenses frontier             review high  fix P0-P2" \
+    "    docs/<slug>                docs         lenses frontier             review low   fix P0-P1 (+ security-trust P2)" \
+    "    findings/<slug>            findings     lenses frontier             review low   fix P0-P1 (+ security-trust P2)" \
+    "    fix-P0/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
+    "    fix-P1/<category>_<desc>   fix-p0p1     lenses frontier             review max   fix P0-P1 (+ security-trust P2)" \
+    "    fix-P2/<category>_<desc>   fix-p2       lenses frontier             review high  fix P0-P2" \
+    "    bulk-fix-P2/<slug>         bulk-fix-p2  lenses frontier             review max   fix P0-P2" \
+    "    fix-P3/<category>_<desc>   fix-p3       lenses frontier             review by category, below" \
+    "    bulk-fix-P3/<slug>         fix-p3       lenses frontier             review by category, below" \
     "" \
     "  A fix-P3 or bulk-fix-P3 name that BEGINS WITH the category docs-contract is reviewed at" \
     "  low effort; every other category, and a name carrying none, is reviewed at max. The" \

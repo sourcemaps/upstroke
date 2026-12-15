@@ -87,24 +87,31 @@
 #     posted, which is checked again just before an enqueue; the prose form records no base, so
 #     it is bound to the base only by that timeline check and counts only on a master-based
 #     pull request
-#   - no finding in that review has a severity the lane must fix
+#   - no finding in that review has a severity the lane must fix, and no P2 is classified
+#     `security-trust` (whether by the review JSON or by its ledger row: a `security-trust` P2
+#     always blocks as `open-security-P2:<id>` in every lane)
 #   - every allowed finding has a ledger row in the body whose disposition is deferred, with
 #     exactly one file under findings/ on the branch whose YAML frontmatter (the block
 #     between the opening --- and the next) carries `id: <the finding id>` as its only `id:`
 #     line (a file naming two ids is two findings in one file, and `multi-id-file` for each of
-#     them, in either arm) -- or, when the
-#     finding's severity is one `may_accept_for` answers for the lane (P3, in every lane, by the
-#     owner's ruling of 2026-11-13, amended 2026-12-14), whose disposition is accepted-risk, which
+#     them, in either arm) -- or, when the finding's severity is one `may_accept_for` answers for
+#     the lane (P3 in every lane, and non-`security-trust` P2 in P0-P1 lanes, by the owner's ruling
+#     of 2026-11-13, amended 2026-12-14 and 2026-12-15), whose disposition is accepted-risk, which
 #     needs a row recording the review's own severity (a row whose severity differs is
 #     `severity-mismatch`, NOT-READY) and matching any category the review JSON declared (a row
-#     whose category differs is `category-mismatch`, NOT-READY). When both the review JSON and the
-#     ledger row classify it in one of the seven non-`security-trust` categories, it lives in the
-#     PR body's ledger table alone (0 or 1 file passes; multi-id and duplicate files still block).
-#     When the review omits `category` (legacy JSON or prose) or classifies it `security-trust`, it
-#     still requires that same one file under findings/. Every other accepted-risk row (after the
-#     severity and category checks), and every rejected row, is
-#     the owner's call and sends the pull request to MANUAL. A witnessed or MUST P3 never reaches
-#     its row: both are blocked first, whatever the row says (the two hard rules, below)
+#     whose category differs is `category-mismatch`, NOT-READY). For a P3 where both the review
+#     JSON and the ledger row classify it in one of the seven non-`security-trust` categories, it
+#     lives in the PR body's ledger table alone (0 or 1 file passes; multi-id and duplicate files
+#     still block); when the review omits `category` (legacy JSON or prose) or classifies a P3
+#     `security-trust`, it still requires that same one file under findings/. For a P2 in a lane
+#     whose `may_accept_for` includes P2, auto-acceptance opens ONLY when both the review JSON and
+#     the ledger row classify it in one of the seven non-`security-trust` categories AND it is
+#     filed once under findings/ (so accepted P2s stay tracked in the open queue and release sweep;
+#     0 files blocks as `no-file:<id>`, and an uncategorised review P2 recorded `accepted-risk`
+#     still goes to MANUAL). Every other accepted-risk row (after the severity, category, and
+#     security-trust P2 checks), and every rejected row, is the owner's call and sends the pull
+#     request to MANUAL. A witnessed or MUST finding never reaches its row: both are blocked first,
+#     whatever the row says (the two hard rules, below)
 #   - the audit's OWN run of .github/scripts/validate-pr-body.sh, on the pull request's title and
 #     on the very bytes the ledger is parsed from -- the body is fetched once and both read that one
 #     copy -- exits 0; any other status is `body-policy-failed:<status>`. A green
@@ -223,7 +230,8 @@ set -euo pipefail
 # a run from any directory finds them beside the audit rather than beside the caller.
 audit_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-# `lane_for`, `lane_list`, `must_fix_for`, `may_accept_for` and `effort_for`, from the one table.
+# `lane_for`, `lane_list`, `must_fix_for`, `may_accept_for`, `lenses_for` and `effort_for`, from
+# the one table.
 # Sourced rather than copied: the copy in this file, the copy in review-poller.sh and the copy in
 # make-fix-brief.sh all read `codex/` prefixes that the branch vocabulary does not contain, and all
 # three disagreed. A table that cannot be read is not a table with no lanes in it, so a failure here
@@ -1010,11 +1018,12 @@ audit_one() {
   blockers=()
   state=READY
   # THE SEVERITIES THIS LANE MAY ACCEPT WITHOUT A MANUAL READ (owner, 2026-11-13; amended
-  # 2026-12-14) -- on a ledger row recording the review's severity and matching any category the
-  # review JSON declared (ledger-only with 0 files when both review JSON and row classify it in a
-  # non-`security-trust` category, and requiring one finding file when uncategorised or
-  # `security-trust`) -- and a lane it
-  # cannot answer for is not a lane that accepts nothing quietly: it is a blocker, so the pull
+  # 2026-12-14 and 2026-12-15) -- on a ledger row recording the review's severity and matching any
+  # category the review JSON declared (ledger-only with 0 files for a non-`security-trust` P3 when
+  # both review JSON and row agree; requiring one finding file for an uncategorised or
+  # `security-trust` P3 and for a categorised non-`security-trust` P2; `security-trust` P2 always
+  # blocks as `open-security-P2`, and uncategorised P2 `accepted-risk` stays MANUAL) -- and a lane
+  # it cannot answer for is not a lane that accepts nothing quietly: it is a blocker, so the pull
   # request is NOT-READY and says why. The set is emptied as well, so no `accepted-risk` row below
   # is read as accepted on an answer that never came.
   if ((may_accept_status != 0)); then
@@ -1241,14 +1250,16 @@ audit_one() {
   # the lookup itself is an expansion, so there is no command in it left to fail.
   #
   # Four fields per row: its id, its severity, its category and its disposition. The severity is
-  # the ROW'S, and
-  # it is read so an `accepted-risk` row is held to the severity the review gave: judged on the
-  # review's alone, a review P3 whose row recorded P2 and `accepted-risk` read READY, though a P2
-  # recorded so is the owner's call. The category is read so an `accepted-risk` row is held to any
-  # category the review JSON declared (`category-mismatch` on disagreement) and so the 0-file path
-  # opens only when both the review JSON and the ledger row classify it in one of the seven
-  # non-`security-trust` categories (uncategorised reviews, `security-trust` rows, and unrecognised
-  # or missing categories fail closed to requiring one file under findings/).
+  # the ROW'S, and it is read so an `accepted-risk` row is held to the severity the review gave:
+  # judged on the review's alone, a review P3 whose row recorded P2 (or a review P2 whose row
+  # recorded P3) read READY instead of blocking as `severity-mismatch`. The category is read so an
+  # `accepted-risk` row is held to any category the review JSON declared (`category-mismatch` on
+  # disagreement), so a `security-trust` P2 always blocks as `open-security-P2` even on an
+  # uncategorised review, so P2 auto-acceptance requires both review JSON and row to agree on one
+  # of the seven non-`security-trust` categories (still requiring one file under findings/), and so
+  # the 0-file path opens ONLY for a P3 when both the review JSON and the ledger row classify it in
+  # one of those seven categories (uncategorised reviews, `security-trust` rows, and unrecognised
+  # or missing categories fail closed).
   #
   # AND THE SAME BYTES ARE JUDGED BY THE BODY POLICY, by the audit's own run of
   # validate-pr-body.sh (`run_body_validator`). The body is fetched ONCE, into one file, and that
@@ -1349,6 +1360,13 @@ audit_one() {
       blockers+=("open-$sev:${id:-unnamed}")
       continue
     fi
+    # A `security-trust` P2 is always must-fix, in every lane (owner, 2026-12-15): it never
+    # defers and never clears as `accepted-risk`. Checked beside `must_fix_for` so an unnamed or
+    # repeated finding blocks in its own words (`open-security-P2`) before the ledger is consulted.
+    if [[ "$sev" == P2 && "$rev_category" == security-trust ]]; then
+      blockers+=("open-security-P2:${id:-unnamed}")
+      continue
+    fi
     if [[ -z "$id" ]]; then
       blockers+=("manual:$sev-without-id")
       continue
@@ -1374,6 +1392,12 @@ audit_one() {
     done
     case "$disposition" in
       deferred)   # the lane rule: an allowed finding is filed and deferred, one file per finding
+        # Even when an uncategorised review omitted `category`, a P2 whose ledger row records
+        # `security-trust` is never deferrable (owner, 2026-12-15).
+        if [[ "$sev" == P2 && "$row_category" == security-trust ]]; then
+          blockers+=("open-security-P2:$id")
+          continue
+        fi
         if ! nfiles="$(finding_file_count "$id" "$head")"; then
           blockers+=("finding-file-lookup-failed:$id")
           continue
@@ -1385,41 +1409,50 @@ audit_one() {
           *) blockers+=("duplicate-file:$id") ;;
         esac ;;
       accepted-risk)
-        # A P3 ACCEPTED WITHOUT A MANUAL READ (owner, 2026-11-13; amended 2026-12-14). Only an
-        # unwitnessed, non-MUST finding gets here at all: the two hard rules are applied above and
+        # ACCEPTED WITHOUT A MANUAL READ (owner, 2026-11-13; amended 2026-12-14 and 2026-12-15).
+        # Only an unwitnessed, non-MUST finding outside `must_fix_for` (and not a review-tagged
+        # `security-trust` P2) gets here at all: the hard rules and must-fix checks ran above and
         # `continue`, and that order is what keeps them.
         #
-        #   - THE ROW RECORDS THE REVIEW'S SEVERITY. Tested on the review's severity alone, a
-        #     review P3 whose row said P2 read READY, though a P2 recorded as accepted-risk is the
-        #     owner's call. The row and the finding disagree, so this is NOT-READY, not MANUAL:
-        #     there is nothing for the owner to rule on until the row says what the review said.
+        #   - THE ROW RECORDS THE REVIEW'S SEVERITY. A row disagreeing with the review's severity
+        #     blocks as `severity-mismatch:<id>` (NOT-READY), never MANUAL and never READY.
         #   - THE ROW RECORDS THE REVIEW'S CATEGORY WHEN THE REVIEW NAMED ONE. When the review JSON
         #     declares a canonical `category`, a row naming a different category blocks as
         #     `category-mismatch:<id>` (whether filed or not), so the author cannot lower a
-        #     `security-trust` finding into the ledger-only arm or leave the wrong category in the
-        #     permanent record.
-        #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE. Any other severity
-        #     recorded as accepted-risk is still the owner's call, not the audit's.
-        #   - LEDGER-ONLY FOR NON-`security-trust` P3 `accepted-risk` (2026-12-14): an unwitnessed,
-        #     non-MUST P3 may omit its file under findings/ ONLY when the review JSON explicitly
-        #     classifies it in one of the seven non-`security-trust` categories (checked via
-        #     `is_non_security_category` from scripts/lane.sh) AND the ledger row agrees (0 or 1
-        #     file passes; multi-id or duplicate files still block). An uncategorised review
-        #     (legacy JSON without `category`, or prose), a `security-trust` finding, or any
-        #     unrecognised or missing row category fails closed to requiring exactly one file under
-        #     findings/, as a deferred finding does. One `case "$nfiles"` handles both arms so
-        #     `multi` and duplicate checks cannot diverge.
+        #     `security-trust` finding or leave the wrong category in the permanent record.
+        #   - A `security-trust` P2 NEVER CLEARS AS `accepted-risk`. Even when an uncategorised
+        #     review omitted `category`, a P2 row naming `security-trust` blocks as
+        #     `open-security-P2:<id>` (NOT-READY).
+        #   - THAT SEVERITY IS ONE `may_accept_for` ANSWERS FOR THIS LANE (`P2 P3` in P0-P1 lanes,
+        #     `P3` in P0-P2 lanes). Any other severity (or an unanswered lane) stays MANUAL.
+        #   - AN UNCATEGORISED P2 STAYS MANUAL. For a P2, auto-acceptance opens ONLY when BOTH the
+        #     review JSON and the ledger row classify it in one of the seven non-`security-trust`
+        #     categories (`is_non_security_category` from scripts/lane.sh); legacy JSON without
+        #     `category` or prose cannot prove a P2 is non-`security-trust` and stays MANUAL.
+        #   - FILING CARDINALITY:
+        #     - Non-`security-trust` P3 `accepted-risk` (2026-12-14): when BOTH the review JSON and
+        #       the ledger row classify a P3 in one of the seven non-`security-trust` categories,
+        #       `need_file=0` (0 or 1 file passes; multi-id or duplicate files still block).
+        #     - Non-`security-trust` P2 `accepted-risk` (2026-12-15), `security-trust` P3, and
+        #       uncategorised P3: `need_file=1` (exactly one file under findings/ is required so
+        #       accepted P2s and security/uncategorised P3s stay in the open queue and release
+        #       tech-debt sweep). One `case "$nfiles"` handles both arms so `multi` and duplicate
+        #       checks cannot diverge.
         if [[ "$row_severity" != "$sev" ]]; then
           blockers+=("severity-mismatch:$id")
         elif [[ -n "$rev_category" && "$row_category" != "$rev_category" ]]; then
           blockers+=("category-mismatch:$id")
+        elif [[ "$sev" == P2 && "$row_category" == security-trust ]]; then
+          blockers+=("open-security-P2:$id")
         elif [[ " $may_accept " != *" $sev "* ]]; then
+          blockers+=("manual:disposition-$disposition:$id")
+        elif [[ "$sev" == P2 ]] && { ! is_non_security_category "$rev_category" || ! is_non_security_category "$row_category"; }; then
           blockers+=("manual:disposition-$disposition:$id")
         elif ! nfiles="$(finding_file_count "$id" "$head")"; then
           blockers+=("finding-file-lookup-failed:$id")
         else
           need_file=1
-          if [[ -n "$rev_category" ]] && is_non_security_category "$rev_category" \
+          if [[ "$sev" == P3 ]] && is_non_security_category "$rev_category" \
              && is_non_security_category "$row_category"; then
             need_file=0
           fi

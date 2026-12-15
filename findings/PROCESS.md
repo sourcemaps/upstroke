@@ -25,17 +25,21 @@ Four roles, fixed models. A session that is not one of these four is not part of
 |---|---|---|---|---|
 | **Orchestrator** | `gpt-6-astra` | `xhigh` | `codex` | OpenAI |
 | **Implementer** | `claude-opus-5` | `xhigh` — `max` for any P1 | `claude` | `cameron` |
-| **Reviewer** | `gpt-6-astra` | `max` | `codex` | OpenAI |
+| **Reviewer** | `claude-opus-5-5` (default per 2026-12-15 ruling; `gpt-6.2-astra` via override when cross-family review is required) | `max` | `claude` | `cameron` |
 | **Repair** | `claude-opus-5` | `max` | `claude` | `cameron` |
 
 One orchestrator. Implementers, reviewers and repair sessions are spawned per batch and are
 **fresh each time** — a session that has already argued for its own patch is not the session to
 judge whether the patch worked.
 
-**Implementer and reviewer are never the same family.** Every batch is written by Claude and
-judged by Codex. This is not a preference; it is the only structural defence the process has
-against a model's own blind spots, and it has already paid: two of the three P1s that PR #258
-needed were *introduced by a previous repair* and found by the other family.
+**Default PR reviewer and cross-family override.** By owner ruling (2026-12-15), default PR
+frontier reviews run on `claude-opus-5-5` at `max` effort through `claude -p` (single `frontier`
+pass on non-feature lanes, `frontier` + `regression` on `feature/` lanes per `scripts/lane.sh`'s
+`lenses_for`). When strict cross-family independence is required (e.g., high-blast-radius changes or
+batches written by Claude where an independent OpenAI-family second opinion is desired), override
+the review provider to `gpt-6.2-astra` through `codex exec` — cross-family review remains a proven
+defence against single-family blind spots (two of the three P1s PR #258 needed were *introduced by
+a previous repair* and found by the other family).
 
 `max` for P1s and for repairs, `xhigh` for ordinary implementation. The distinction is worth its
 cost only where a wrong answer is expensive, and those are the two places it is.
@@ -187,27 +191,30 @@ this process compares what a fix wrote against what its finding reserved.
 
 ## 3. The matrix
 
-Findings per pull request, batches of that lane in flight at once, and the review lenses that lane
-gets. **Every lane gets a regression lens**; the third column is what that lane needs on top.
+Findings per pull request, batches of that lane in flight at once, and the lenses available for
+that lane. Under the 2026-12-15 ruling (`scripts/lane.sh`'s `lenses_for`), non-feature lanes
+(including fix and batch lanes) default to a single `frontier` pass on `claude-opus-5-5` at `max`,
+while `regression` and the specialist lenses below are opt-in via `REVIEW_EXTRA_LENSES` when a batch
+warrants extra coverage (see §7).
 
-| Category | Sev | Findings / PR | In parallel | Lenses |
+| Category | Sev | Findings / PR | In parallel | Optional extra lenses |
 |---|---|---|---|---|
-| `docs-contract` | P3 | 20 | 3 | fix-check + regression |
-| `docs-contract` | P2 | 10 | 2 | fix-check + regression |
-| `correctness` | P3 | 20 | 2 | fix-check + regression |
-| `correctness` | P2 | 5 | 2 | fix-check + regression |
-| `correctness` | P1 | 1 | 1 | fix-check + regression |
-| `performance` | P3 | 10 | 1 | fix-check + regression |
-| `compatibility` | P2 / P3 | 5 | 1 | fix-check + regression |
-| `portability` | P3 | 10 | 1 | + **executed on the platform** |
-| `portability` | P2 | 5 | 1 | + **executed on the platform** |
-| `liveness` | P2 | 3 | 1 | fix-check + regression |
-| `liveness` | P1 | 1 | 1 | fix-check + regression |
-| `crash-consistency` | P3 | 5 | 1 | + **replay** |
-| `crash-consistency` | P2 | 3 | 1 | + **replay** |
-| `crash-consistency` | P1 | 1 | 1 | + **replay** |
-| `security-trust` | P2 | **1** | 2 | + **adversarial** |
-| `security-trust` | P1 | **1** | 1 | + **adversarial** |
+| `docs-contract` | P3 | 20 | 3 | regression |
+| `docs-contract` | P2 | 10 | 2 | regression |
+| `correctness` | P3 | 20 | 2 | regression |
+| `correctness` | P2 | 5 | 2 | regression |
+| `correctness` | P1 | 1 | 1 | regression |
+| `performance` | P3 | 10 | 1 | regression |
+| `compatibility` | P2 / P3 | 5 | 1 | regression |
+| `portability` | P3 | 10 | 1 | regression + **executed on the platform** |
+| `portability` | P2 | 5 | 1 | regression + **executed on the platform** |
+| `liveness` | P2 | 3 | 1 | regression |
+| `liveness` | P1 | 1 | 1 | regression |
+| `crash-consistency` | P3 | 5 | 1 | regression + **replay** |
+| `crash-consistency` | P2 | 3 | 1 | regression + **replay** |
+| `crash-consistency` | P1 | 1 | 1 | regression + **replay** |
+| `security-trust` | P2 | **1** | 2 | regression + **adversarial** |
+| `security-trust` | P1 | **1** | 1 | regression + **adversarial** |
 
 **`security-trust` is never batched, at any severity.** Two security findings in one diff means
 one review pass covering both, and a pass that is looking at two things is looking properly at
@@ -535,13 +542,19 @@ request and no batch branch exists (§2). Every P1 is in that second case, so a 
 only batch branches would make Phase 1 unreviewable. What is never reviewed is a fix branch that
 is not a pull request head: its diff is not what lands.
 
-**Two lenses always, a third by lane.**
+**Default review lenses by lane (owner ruling, 2026-12-15).** Under `scripts/lane.sh`'s
+`lenses_for`, `feature/` pull requests run two default passes (`frontier` + `regression`), while
+all other ten lanes — including fix, batch, refactor, CI, gate, standards, docs, and findings
+branches — default to a single `frontier` pass on `claude-opus-5-5` at `max` effort. Additional
+lenses (`regression`, replay, adversarial, or platform execution as listed in the §3 matrix above)
+remain opt-in via `REVIEW_EXTRA_LENSES` for high-risk or multi-finding sweep batches.
 
-- **Fix-check** — for each finding the pull request closes, by `id`: is it actually closed? It is
-  given the finding files, not a summary of them. On a singleton that is one finding.
-- **Regression** — does the combined diff break anything that worked? This lens exists because the
-  combined diff is a thing no single implementer saw.
-- **Third lens** — per the matrix: executed-on-platform, replay, or adversarial.
+- **Frontier / fix-check** — verifies the diff against the pull request's contract (and, for sweep
+  batches, whether each closed finding is genuinely fixed by `id`).
+- **Regression** — default on `feature/` branches, opt-in elsewhere: does the combined diff break
+  anything that worked?
+- **Specialist third lens** — opt-in per the §3 matrix: executed-on-platform, replay, or
+  adversarial.
 
 Mechanics that are not optional, each of which has cost time:
 
@@ -564,17 +577,26 @@ fixed), the P1/P2 findings lane fixes P0–P2 and files P3,
 feature and sweep work fixes P0–P1 and files P2 and P3 — and which of those a sweep branch selects
 is the open question in §9. On top of whatever that lane requires:
 
-- **P1** → repair round on the same head, by a fresh `claude-opus-5` `max` session, then re-review.
+- **P1 or `security-trust` P2** → repair round on the same head, by a fresh `claude-opus-5` `max`
+  session, then re-review. A `security-trust` P2 always blocks as `open-security-P2:<id>` in every
+  lane (owner ruling, 2026-12-15) and cannot be auto-`deferred` or auto-`accepted-risk`.
 - **Anything the lane is not required to fix** → filed as a new finding with a `deferred` ledger
-  row, one file per finding, and the batch proceeds. A P3 may instead be recorded as
-  `accepted-risk` (owner's ruling, 2026-11-13, amended 2026-12-14, in every lane): when the review
-  JSON classifies an unwitnessed, non-`MUST` P3 in one of the seven non-`security-trust` categories
-  and the pull request body's ledger row records that same severity and category, the ledger row is
-  the sole record (no file under `findings/` is required, and it is outside the release tech-debt
-  sweep), and the audit accepts it without the owner's read; a `security-trust` P3 `accepted-risk`
-  or an accepted P3 from a review omitting `category` is still filed under `findings/`, and on an
-  `accepted-risk` row any category mismatch between review and row blocks. A P2 or higher recorded
-  as `accepted-risk` is still the owner's call. The next bullet outranks both: a witnessed or `MUST` P3 is fixed.
+  row, one file per finding, and the batch proceeds. Alternatively:
+  - A P3 may be recorded as `accepted-risk` (owner's ruling, 2026-11-13, amended 2026-12-14, in
+    every lane): when both the review JSON and the pull request body's ledger row classify an
+    unwitnessed, non-`MUST` P3 in one of the seven non-`security-trust` categories, the ledger row
+    is the sole record (no file under `findings/` is required, and it is outside the release
+    tech-debt sweep), and the audit accepts it without the owner's read; a `security-trust` P3
+    `accepted-risk` or an accepted P3 from a review omitting `category` is still filed under
+    `findings/`.
+  - A non-`security-trust` P2 in a `P0–P1` lane (`feature`, `refactor`, `ci`, `gate`, `docs`,
+    `findings`, `fix-p0p1`) may be recorded as `accepted-risk` without the owner's read (owner
+    ruling, 2026-12-15) when BOTH the review JSON and the ledger row classify it in one of the
+    seven non-`security-trust` categories **and** one file is committed under `findings/` (staying
+    tracked in the open queue and release sweep; an uncategorised P2 `accepted-risk` stays
+    `MANUAL`, and P2 remains must-fix in `standards`, `fix-p2`, `bulk-fix-p2`, and `fix-p3` lanes).
+  - On any `accepted-risk` row, any severity or category mismatch between review JSON and ledger
+    row blocks. The next bullet outranks all of the above: a witnessed or `MUST` P2/P3 is fixed.
 - **Fixed whatever its label, in every lane:** a finding carrying a failing test, a reproduction or
   a mutation witness, **and a deviation from a mandatory standard in code this change touches.**
   That second exception is `MAINTAINING.md`'s and an earlier draft of this section dropped it.
