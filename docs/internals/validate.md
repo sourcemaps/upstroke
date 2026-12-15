@@ -118,6 +118,12 @@ are captured but not consumed. A caller that needs the derivation pinned runs
 this where the worktree cannot move — see the engine's pre-flight, which
 takes its answer under the worktree lease.
 
+Once every chain is resolved, `check_worker_efforts` asks
+`antigravity::validate_effort` about each Antigravity rung of each task, at
+`config.implementation_effort(tier)`. A fresh run takes this analysis before
+it starts any worker, so a level the model lacks stops the run there, and not
+only when an attempt's command is built.
+
 # Errors
 Returns the captured input's read or parse error, a configuration refusal,
 an invalid task graph, an unsupported pinned adapter, or the refusal of an

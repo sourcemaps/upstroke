@@ -278,10 +278,16 @@ is step-6 finding #10 all over again. The implicit anti-self-review rebind
 merely **warns**, because nobody asked for it and refusing would make
 upstroke unusable on a single-vendor install.
 
-A planned Antigravity binding whose model lacks the review effort is an
-**error** in any role, the implicit cross-family one included. The refusal
-names the role, and the task too when the role is a second opinion. When
-review is disabled, no review effort is checked.
+Every planned Antigravity binding is checked at `cfg.review_effort()`, through
+`antigravity::validate_effort`, once the plan is resolved, which in a fresh run
+is before any worker starts. One whose model lacks that effort is an **error**
+in any role, the implicit cross-family one included. The refusal names the
+role, and the task too when the role is a second opinion. When review is
+disabled, no review effort is checked.
+
+Before this check, the refusal came only when the reviewer's command was built,
+after the worker had run. In the finding's witness the worker ran twice, no
+reviewer started and the task parked (PR519-REVIEW-EFFORT-RETRIES-WORKER).
 
 ## `cfg.overrides.iter().find(|ov| {`
 

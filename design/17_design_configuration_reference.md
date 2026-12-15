@@ -51,12 +51,15 @@ pools, and `connect` itself on its next run — and it has this shape:
   `subscription-window` pool; `sources = ["signals", "self"]`, the two sources v0.1 reads, never
   `local-logs` or `provider-endpoint`; `safety_margin = 0.15` and `reserve = 0.20`, §13's defaults.
   Then the operator's own keys, written only when the existing file held them in a pool of the same
-  name that names the same agent or none: `profile`, `monthly_allowance` as a number (`"auto"` is
-  the reader's default and is not written), `endpoint`, and the three usage keys, `usage_provider`,
-  `usage_token_env` and `usage_account`. If the pool of that name names another agent, a warning
-  says they were not carried. `connect` invents none of the six. An allowance must be a positive,
+  name that names the same agent or none, an empty `agent` counting as none: `profile` (for a Claude
+  Code pool only), `monthly_allowance` as a number (`"auto"` is the reader's default and is not
+  written), `endpoint`, and the three usage keys, `usage_provider`, `usage_token_env` and
+  `usage_account`. If the pool of that name names another agent, one warning names that agent, with
+  its control characters escaped, and says they were not carried. A `profile` saved in a pool of any
+  agent but Claude Code is left out with a warning, because a run refuses it (below), and the pool's
+  other keys are still carried. `connect` invents none of the six. An allowance must be a positive,
   finite number or the string `"auto"`. An invalid allowance produces a warning and leaves the
-  discovered `auto` default; valid `profile` and `endpoint` values are still carried. The usage
+  discovered `auto` default; the pool's other keys are carried by their own rules. The usage
   keys are carried as a set or not at all: where the reader would refuse them (below), a warning
   says why, without repeating a value that may be a credential, and none of the three is written.
   `sources` stays the two connect discovers; the reader takes a named `usage_provider` as the
@@ -154,23 +157,25 @@ operation: a change after the comparison and before the write can still be overw
 
 *Should* it be rewritten: if anything but the first generated write-time header differs,
 comments included, so a login between two runs updates the auth comment while an
-unchanged machine leaves the file, and the date on it, alone. `--force` carries `profile`,
-`monthly_allowance`, `endpoint` and the three usage keys over from the pools of the same name in
-the existing file that name the same agent or none, and replaces everything else. For a pool
-of the same name that names another agent, a warning says they were not carried; a file that
-does not parse carries nothing. Invalid allowances are
-omitted with the warning described above. Repeated connects using the same writer leave an
-unchanged machine's file alone once its settings and nonvolatile content match.
+unchanged machine leaves the file, and the date on it, alone. `--force` carries `profile` (for
+Claude Code only), `monthly_allowance`, `endpoint` and the three usage keys over from the pools of
+the same name in the existing file that name the same agent or none, an empty `agent` counting as
+none, and replaces everything else. For a pool of the same name that names another agent, one
+warning names that agent and says they were not carried; for a `profile` in a pool of any agent but
+Claude Code, a warning says it was not carried, and the pool's other keys are carried. A file that
+does not parse carries nothing. Invalid allowances are omitted with the warning described above.
+Repeated connects using the same writer leave an unchanged machine's file alone once its settings
+and nonvolatile content match.
 
 **Frozen across versions** (the owner's rule, r6 answer 4). The pool keys listed above — `kind`,
 `agent`, `window`, `weekly`, `sources`, `safety_margin`, `reserve`, `profile`,
 `monthly_allowance` and `endpoint` — and the default pool name, the agent's id, are frozen. A
 change adds a new key beside the old one, which is still read. The default pool name never
 changes, so carrying an operator's keys from a pool of the same name that names the same agent or
-none keeps working from one version to the next; otherwise a warning says they were not carried.
-The reader still warns on an unknown key and refuses an unknown value. `usage_provider`,
-`usage_token_env` and `usage_account` were added beside the ten on 2026-11-23, under that rule,
-and are frozen with them.
+none (a `profile` for Claude Code only) keeps working from one version to the next; otherwise a
+warning says they were not carried. The reader still warns on an unknown key and refuses an unknown
+value. `usage_provider`, `usage_token_env` and `usage_account` were added beside the ten on
+2026-11-23, under that rule, and are frozen with them.
 
 **Two scopes: the machine level and the repo level.** Every setting below can be written in
 either file. The machine-level `upstroke.toml` sits beside the pools file, `~/.upstroke/upstroke.toml`,

@@ -21,8 +21,9 @@ Two things this deliberately does not do:
   credential profiles, because no vendor lists them: the mechanism is a
   config-directory environment variable, not a registry. So `connect` writes
   one pool per agent, and `profile` is the operator's to add by hand, which
-  `connect` then carries across a `--force`. See [`crate::capacity`]'s module
-  docs for what a run does with a profile.
+  `connect` then carries across a `--force` for Claude Code, the one agent a
+  run supports it for. See [`crate::capacity`]'s module docs for what a run
+  does with a profile.
 - **It never clobbers.** §17 calls the pools file hand-editable, and it is
   the file that says which subscriptions exist. An existing file whose
   *settings* differ is printed and the command exits asking for `--force`;
@@ -118,7 +119,8 @@ requirements fail, the whole file stays byte-for-byte unchanged and the error
 asks for a compatible CLI and retry. Fresh discovery, malformed TOML, genuinely
 absent providers, earlier-contract failures and unrelated-provider failures
 retain ordinary behavior. A valid deliberate force rewrite after restoring the
-full roster still carries the established operator keys by pool name.
+full roster still carries the established operator keys by pool name, all but a
+`profile`, which only a Claude Code pool keeps (see `OperatorKeys`).
 
 ## `Some(path) => path.clone(),`
 
@@ -273,8 +275,17 @@ to the new Antigravity pool, and the next run was refused at pre-flight
 (PR519-CONNECT-REBINDS-CLAUDE-PROFILE). The other keys were written for the old
 pool's agent too, so none of the six is moved.
 
-An old pool with no `agent`, or with one that is not a string, has only its
-name to say whose it is, so its keys are still carried.
+An old pool with no `agent`, with an empty one or with one that is not a string
+has only its name to say whose it is, so its keys are still carried. An empty
+`agent` used to be read as another agent's name, and the pool lost all six
+(PR519-EMPTY-AGENT-DROPS-POOL-SETTINGS).
+
+`profile` has a rule of its own: it is carried only to a Claude Code pool. A
+run supports a profile for no other agent, and pre-flight checks every pool
+that names one, so a profile carried to an Antigravity pool stopped even a run
+that used only Claude Code (PR519-UNOWNED-PROFILE-BLOCKS-OTHER-AGENTS). A pool
+of any other agent loses the key with a warning, and its other five are carried
+as they would be without it.
 
 The struct is no longer deserialized. `read` fills it from one pool's table,
 key by key, because a typed read of the whole `[pools]` table is what let one
@@ -295,9 +306,10 @@ the configuration reader takes for it is carried. That is a string for
 `monthly_allowance`, whose own check in `apply` (`allowance_of`) already says
 what it needs. A key of any other type is left out and its name goes into
 `mistyped`, and the pool's other keys are read as if it were not there. `agent`
-is kept for `apply` to compare, and one that is not a string counts as none and
-is not reported. The other keys `connect` does not carry (`kind`, `sources` and
-the rest) are never looked at, whatever their type.
+is kept for `apply` to compare, an empty one included, which `apply` takes for
+none. One that is not a string counts as none here and is not reported. The
+other keys `connect` does not carry (`kind`, `sources` and the rest) are never
+looked at, whatever their type.
 
 ## `fn apply(self, pool: &mut Pool) -> Vec<String> {`
 
@@ -306,7 +318,16 @@ moved. Each returned line is one problem, worded without the pool's name,
 which the caller adds to make the visible warning.
 
 When the old pool names another agent, nothing is moved and the only line says
-so (see `OperatorKeys`). The rest of this section is about every other pool.
+so (see `OperatorKeys`). An empty `agent` names none. The line shows the old
+agent through `escape_debug`, because it is text from the saved file, and a
+TOML string can hold a line feed or a terminal escape: printed raw, it could
+add lines to the report or move the cursor (PR519-CONNECT-RAW-AGENT-WARNING).
+A name such as `claude-code` is shown as it is. The rest of this section is
+about every other pool.
+
+A `profile` is moved only to a Claude Code pool. For any other agent's pool the
+line is `profile is supported for Claude Code pools only; it was not carried`,
+and the other five keys are moved as they would be without it.
 
 An invalid allowance leaves the discovered Auto default. The usage keys are
 carried as a set or not at all: `capacity::UsageSource::from_keys` is the
@@ -398,10 +419,9 @@ also put a per-agent alias table here, so adding an adapter meant editing
 hand-editable precisely so they can make it.
 
 The name this returns is frozen (§17): it never changes across versions.
-`--force` carries `profile`, `monthly_allowance` and `endpoint` over by pool
-name, so a default that changed would stop carrying an operator's keys into
-the pool it now names. `the_pool_keys_and_the_default_pool_names_are_frozen`
-pins each agent's name.
+`--force` carries the operator's keys over by pool name, so a default that
+changed would stop carrying them into the pool it now names.
+`the_pool_keys_and_the_default_pool_names_are_frozen` pins each agent's name.
 
 ## `pub fn render_report(report: &ConnectReport) -> String {`
 

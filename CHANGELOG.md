@@ -6,17 +6,23 @@
   holds `gemini-4-neon`, `gemini-4-carbon` and `gemini-4-hydrogen` for it at the frontier, mid and
   small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions
   go inline, as settings for that session only. An action the CLI reports as denied fails the
-  attempt, and `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks
-  is refused before the run starts, naming the levels it has. Limits: those settings
-  cannot turn off the CLI's built-in web search, in either a read-only or an edit profile; an edit
-  profile's writes are not confined to the working directory on the host runner; an edit profile's
-  gate command that is blank or holds `*`, `)` or a line break is refused, as is a settings text
-  over 16,384 bytes; an extra argument may not name one of the adapter's own flags; no reset time is
+  attempt, and so does an event that cannot be read, or one that follows the last `result`.
+  `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks is refused
+  before the run starts, naming the levels it has and the settings that choose one. Limits: those
+  settings cannot turn off the CLI's built-in web search, in either a read-only or an edit profile;
+  an edit profile's writes are not confined to the working directory on the host runner; an edit
+  profile's gate command that is blank or holds `*`, `)` or a line break is refused, as is a
+  settings text over 16,384 bytes, or a command line over 32,767 UTF-16 units, the Windows limit,
+  on every system; an extra argument may not name one of the adapter's own flags; no reset time is
   read from a rate-limit message; a pool's `profile` is refused for this agent; and in a container,
   a credential volume alone does not sign the CLI in. `.gemini` under the home directory joins the
   host credential locations a configured container mount may not expose.
 - `upstroke connect --force` no longer carries a pool's settings, such as its `profile`, to a pool
-  of the same name that belongs to another agent; a warning says they were not carried.
+  of the same name that belongs to another agent; a warning names the agent they belong to and says
+  they were not carried. A saved pool whose `agent` is missing or empty still keeps its settings. A
+  `profile` is carried for Claude Code only, the one agent a run supports it for: for any other
+  agent's pool a warning says it was not carried, and the pool's other settings are carried. The
+  header `connect` writes in the pools file now says when it carries a `profile` and the usage keys.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for

@@ -268,13 +268,18 @@ lies under it). A configured target may not be it, under it or above it;
 
 ## `pub const DEFAULT_CREDENTIAL_HOMES: [&str; 5] =`
 
-The agents' default host credential homes under `$HOME`. They are
-withheld from configured mounts as paths only, with no content opened and
-no directory scanned, together with whatever `CLAUDE_CONFIG_DIR`,
-`COPILOT_HOME` and `CODEX_HOME` name in the coordinator's environment. The
-Antigravity CLI has no such variable, so `.gemini` under `$HOME` is the
-only place withheld for it. A per-agent credential volume stays the only
-credential channel into a container.
+The agents' default host credential homes, each a name under the host's
+home directory. They are withheld from configured mounts as paths only,
+with no content opened and no directory scanned, together with whatever
+`CLAUDE_CONFIG_DIR`, `COPILOT_HOME` and `CODEX_HOME` name in the
+coordinator's environment. The Antigravity CLI has no such variable, so
+`.gemini` under the home directory is the only place withheld for it. A
+per-agent credential volume stays the only credential channel into a
+container.
+
+The home directory is the one `util::user_upstroke_dir` takes: on Unix
+`HOME` first, on Windows `USERPROFILE` first, and the other only when the
+first is not set.
 
 ## `pub enum MountExclusion {`
 

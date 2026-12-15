@@ -44,15 +44,35 @@ CLI's, not a model's: `resolve_effort` holds what each model takes.
 
 ## `const MAX_INLINE_SETTINGS_BYTES: usize = 16_384;`
 
-The longest settings text this adapter passes, in bytes. The text is one argument, and it grows
-with the gate commands. Windows limits a whole command line to 32,767 characters, and Linux one
-argument to 128 KiB, so without a bound a long list of gates could keep an attempt's process from
-starting. A longer text is `Refused` when the command is built, and the message gives its length
-and the bound.
+The longest settings text this adapter passes, in UTF-8 bytes. The text is one argument, and it
+grows with the gate commands. Windows limits a whole command line to 32,767 UTF-16 units, and Linux
+one argument to 128 KiB, so without a bound a long list of gates could keep an attempt's process
+from starting. A longer text is `Refused` when the command is built, and the message gives its
+length and the bound, which is the same on every system.
 
-The bound is the same on every system. It is about half of the Windows limit, because the other
-arguments share that command line and quoting there puts a backslash before each `"`. It makes no
-allowance for `cmd.exe`, which takes about 8 KB (DESIGN.md §16), should the CLI be a `.cmd` file.
+This bound alone does not keep the command line within the Windows limit. It is about half of that
+limit, but the other arguments share the line, and quoting can double the text: a gate command that
+is mostly `"` can give settings of 16,383 bytes and a line that is too long. So `build_args` also
+measures the whole line (`MAX_WINDOWS_COMMAND_LINE_UTF16`).
+
+## `const MAX_WINDOWS_COMMAND_LINE_UTF16: usize = 32_767;`
+
+The longest command line this adapter builds, in UTF-16 code units with the NUL that ends it: the
+limit `CreateProcessW` sets. `build_args` measures the line last, once the settings, the session and
+the extra arguments are in it, and a longer one is `Refused` with its length and the limit. The
+bound is the same on every system.
+
+`windows_command_line_utf16_units` counts `agy` and its arguments as Windows quoting writes them, so
+that `CommandLineToArgvW` reads the same arguments back. One space separates two words. A `"` is
+written with a backslash before it, and a run of backslashes just before a `"` is doubled. An
+argument that is empty or holds a space or a tab is put in quotes, and a run of backslashes at its
+end is doubled. Other backslashes stay single. Every other character counts as the UTF-16 units it
+takes: two for one outside the Basic Multilingual Plane, such as most emoji, and one for the rest.
+
+The program is counted as `agy`, the name the command carries, and nothing a runner adds is counted.
+The host runner starts the file that name resolves to, by its path, so the line Windows gets is
+longer, and one just under the bound can still be too long. Neither bound allows for `cmd.exe`,
+which takes about 8 KB (DESIGN.md §16), should the CLI be a `.cmd` file.
 
 ## `mod probe_ordinal {`
 
@@ -78,13 +98,19 @@ whole help would still find `stream-json` after `--output-format` itself had los
 taken from all options and not from the lines that start with this flag, because after a rename
 such a reference, wrapped onto a line of its own, can be the only one left.
 
+`names_value` splits a line into words of ASCII letters, digits, `-` and `_`, and the value must be
+one whole word. The underscore is part of a word so that help which lists only a renamed value, such
+as `stream-json_v2`, does not count as offering `stream-json`.
+
 ## `fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>, UpstrokeError> {`
 
 Refuses, before the attempt's process starts, an effort the model would reject. `agy --help` offers
 one list of levels for every model, but the CLI exits 1 for `max` on `gemini-4-neon` and
 `gemini-4-hydrogen`, and for `xhigh` and `max` on `gemini-4-carbon`. The refusal names the levels
-the model has, and nothing is lowered in silence, so the effort a run records for these models is
-the one it used.
+the model has and sends the operator to `[routing.effort]` or `[[pins]]` to set one. It adds that
+`[routing.effort]` wins when both set an effort, because a pin that names a supported level changes
+nothing while `[routing.effort]` asks for another. Nothing is lowered in silence, so the effort a
+run records for these models is the one it used.
 
 `validate_effort` is this check without the resolved level. It is reached from
 `validate::analyze_captured` for worker rungs, `review::plan_for` for reviewers, and `build_args`
@@ -128,7 +154,8 @@ namespaces.
 `OWNED_FLAGS` gives `Refused`: the flags for permissions, mode, sandbox, model, effort, formats,
 session and prompt, in their long and short names. The CLI reads one dash and two as the same flag,
 and takes a value after `=`, so all of those forms are refused, and the message names the flag
-without its value. Every other argument is passed on unchecked.
+without its value. Every other argument is passed on unchecked, though it counts toward the length
+of the command line (`MAX_WINDOWS_COMMAND_LINE_UTF16`).
 
 ## What these settings do not do
 
@@ -162,26 +189,42 @@ so `cost_usd` is `None`. On a resumed conversation its `usage` and `num_turns` w
 the earlier turns too, and they are recorded as reported.
 
 **An event that cannot be read fails the attempt.** That is a line that starts with `{` and is not a
-JSON object, or a `result` event whose payload is absent, null or of the wrong shape. It may be all
-that is left of a denial or an error, so skipping it could let a success elsewhere in the stream
-answer for the run. A line that does not start with `{` is diagnostic text and is skipped. So is an
-object with no `event`, or with one other than `init` and `result`, whatever its other fields hold.
+JSON object, or a `result` event whose payload is not a JSON object (an absent or null one, or an
+array) or has a malformed value in a field this adapter reads. It may be all that is left of a
+denial or an error, so skipping it could let a success elsewhere in the stream answer for the run. A
+line that does not start with `{` is diagnostic text and is skipped, and so is an object with no
+`event`.
+
+**The payload's fields are read one by one.** A null field counts as absent. A malformed one, such
+as a number where text belongs or a negative count, is dropped and marks the stream unreadable, but
+the others are still read. So a malformed `usage` or `num_turns` fails the attempt without hiding a
+denied action, or an `error` that reports a quota limit. A `usage` with one malformed count is
+dropped whole. An entry of `denied_actions` that cannot be read is still a denial: it is named by
+the part that could be read, or as `an unnamed action`.
+
+**An event after the last `result` fails the attempt.** Any event but a `result`, whatever its name,
+means that a turn went on or another one began, and only a later `result` ends it. Without one, an
+attempt that would otherwise be `Completed` fails with
+``missing terminal result event in `agy` output``, so a turn that did not finish never answers with
+the verdict of the one before it.
 
 **Every `result` counts.** No measured run was seen to print more than one. If a run does, a success
 in one does not undo a denial or an error in another, so all of them are kept and the attempt is
-`Completed` only if each is a clean success. The response and the usage come from the last one that
-could be read.
+`Completed` only if each is a clean success. The response and the usage come from the last one whose
+payload is an object.
 
 ## `fn classify(out: &ProcessOutput, stream: &Stream) -> (OutcomeStatus, Option<String>) {`
 
 The first of these that holds is the answer: a denied action in any result, a non-zero exit, an
-unreadable stream, no result, a result that failed, and then `Completed`. A result has failed when
-its status is not `SUCCESS`, or when it carries an `error` beside `SUCCESS`.
+unreadable stream, a missing terminal `result` (there is none, or another event follows the last
+one), a result that failed, and then `Completed`. A result has failed when its status is not
+`SUCCESS`, or when it carries an `error` beside `SUCCESS`.
 
 **A denied action fails the attempt.** When the CLI denies an action for want of approval it still
 exits 0 with `status: "SUCCESS"`, and lists the action in `result.denied_actions`. That is
-`AgentError`, naming the actions, and never `Completed`. It is looked for first, so a non-zero exit
-or a quota error in the same run neither hides the denial nor marks the pool as exhausted.
+`AgentError`, naming the actions, and never `Completed`. It is looked for first, so a non-zero exit,
+a malformed field or a quota error in the same run neither hides the denial nor marks the pool as
+exhausted.
 
 **A failure never carries the response, and its detail starts with the adapter's own words.**
 `run_review` looks for a verdict in `detail` before it looks at the status, and it accepts a text
@@ -193,10 +236,13 @@ that is not blank, or else the last 2000 bytes of stderr. With neither, the sent
 
 ## `fn is_rate_limited(text: &str) -> bool {`
 
-`looks_rate_limited`, plus `resource_exhausted` in any letter case, the status name Google's APIs
-give an exhausted quota. The same words with a space are not read as a limit, because a local
-failure can use them, as in `local file handle resource exhausted`. No limit was reached while
-measuring, so the added name is expected wording, not observed.
+`looks_rate_limited`, plus `resource_exhausted`, the status name Google's APIs give an exhausted
+quota. The name counts in any letter case, but only as a whole identifier: an ASCII letter or digit,
+or a `_`, on either side makes it another name. So `"code": "RESOURCE_EXHAUSTED"` is a limit, and
+`resource_exhausted_retry`, `my_resource_exhausted` and `resource_exhausted2` are not. Nor are the
+same words with a space, because a local failure can use them, as in
+`local file handle resource exhausted`. No limit was reached while measuring, so the added name is
+expected wording, not observed.
 
 It is asked about every result's `error` and about stderr, but only when the attempt failed, so a
 successful task about rate limits does not read as an exhausted pool. A denial is never read as one.
