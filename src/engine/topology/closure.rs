@@ -372,11 +372,8 @@ pub fn blockers(fold: &TopologyFold) -> Vec<String> {
     found
 }
 
-fn keys(fold: &TopologyFold) -> impl Iterator<Item = TaskKey> + '_ {
-    let len = fold.registry().map_or(0, |registry| {
-        u32::try_from(registry.len()).unwrap_or(u32::MAX)
-    });
-    (0..len).map(TaskKey)
+fn keys(fold: &TopologyFold) -> impl DoubleEndedIterator<Item = TaskKey> {
+    TaskKey::range(fold.registry().map_or(0, |registry| registry.len()))
 }
 
 fn refused(message: &str) -> UpstrokeError {

@@ -87,6 +87,43 @@ fn no_spend() -> Spend {
     Spend::new()
 }
 
+#[test]
+fn selection_and_admissibility_reach_the_last_registered_task() {
+    let unstarted = TopologyFold::new(inputs());
+    assert_eq!(first_ready(&unstarted), None);
+    assert_eq!(first_ready_retry(&unstarted), None);
+    assert!(!unstarted.structurally_admissible());
+    assert_eq!(
+        select(&unstarted, &Ceiling::unlimited(), &no_spend()),
+        Step::NotStarted
+    );
+
+    let mut fold = started();
+    for key in [ALEPH, BET] {
+        in_flight(&mut fold, key, 0);
+        settle_into(&mut fold, &finished(key, 0, 1, Next::Fail));
+    }
+    assert!(fold.structurally_admissible());
+    assert_eq!(
+        select(&fold, &Ceiling::unlimited(), &no_spend()),
+        Step::Dispatch {
+            key: GIMEL,
+            generation: GenerationId(0),
+            continuing: false,
+        }
+    );
+    retained_generation(&mut fold, GIMEL, 0);
+    assert!(fold.structurally_admissible());
+    assert_eq!(
+        select(&fold, &Ceiling::unlimited(), &no_spend()),
+        Step::Retry {
+            key: GIMEL,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(2),
+        }
+    );
+}
+
 fn review_costing(cost: Option<f64>) -> crate::events::ReviewRecord {
     crate::events::ReviewRecord {
         pass: "review".to_owned(),

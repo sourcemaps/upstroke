@@ -498,11 +498,8 @@ fn open_generation(fold: &TopologyFold, key: TaskKey) -> Option<GenerationId> {
         .map(|generation| generation.id)
 }
 
-fn keys(fold: &TopologyFold) -> impl Iterator<Item = TaskKey> + '_ {
-    let len = fold.registry().map_or(0, |registry| {
-        u32::try_from(registry.len()).unwrap_or(u32::MAX)
-    });
-    (0..len).map(TaskKey)
+fn keys(fold: &TopologyFold) -> impl DoubleEndedIterator<Item = TaskKey> {
+    TaskKey::range(fold.registry().map_or(0, |registry| registry.len()))
 }
 
 fn backoff_pending(fold: &TopologyFold) -> bool {

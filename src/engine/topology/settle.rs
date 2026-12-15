@@ -257,11 +257,8 @@ pub const fn run_ending(outcome: RunOutcome) -> GenerationCloseReason {
 }
 
 fn retained_keys(fold: &TopologyFold) -> Vec<TaskKey> {
-    let len = fold.registry().map_or(0, |registry| {
-        u32::try_from(registry.len()).unwrap_or(u32::MAX)
-    });
-    (0..len)
-        .map(TaskKey)
+    let len = fold.registry().map_or(0, |registry| registry.len());
+    TaskKey::range(len)
         .filter(|key| {
             fold.task(*key).is_some_and(|task| {
                 task.generations.iter().any(|generation| {

@@ -600,6 +600,6 @@ pub fn action_label(action: &ResumeAction) -> String {
     }
 }
 
-fn keys(fold: &TopologyFold) -> impl Iterator<Item = TaskKey> + '_ {
-    (0..u32::try_from(fold.task_count()).unwrap_or(u32::MAX)).map(TaskKey)
+fn keys(fold: &TopologyFold) -> impl DoubleEndedIterator<Item = TaskKey> {
+    TaskKey::range(fold.task_count())
 }

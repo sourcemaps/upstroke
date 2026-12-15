@@ -617,7 +617,7 @@ pub fn observe_late(
     process: &ProcessLocal,
 ) -> Ledger {
     let census = take_census(events, late);
-    let keys = || (0..u32::try_from(fold.task_count()).unwrap_or(u32::MAX)).map(TaskKey);
+    let keys = || TaskKey::range(fold.task_count());
     let leases = fold.leases();
 
     let pipeline = fold.pipeline_held();
