@@ -381,7 +381,7 @@ fn grant_id(seq: u64) -> Token {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capacity::protocol::{MAX_LINE_BYTES, Profile, UsdMicros};
+    use crate::capacity::protocol::{MAX_LINE_BYTES, Profile, UsdMicros, parse_close_answer};
 
     const T1: u64 = 1_796_706_000;
     const T2: u64 = 1_796_706_600;
@@ -1797,5 +1797,167 @@ mod tests {
             r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:22:00Z","as_of":null}"#,
         );
         assert_eq!(asked.line(), expected);
+    }
+
+    #[test]
+    fn a_repeated_close_is_answered_with_the_first_closed() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = Close {
+            grant: tok("g-0001"),
+            outcome: limited(Some(T3)),
+            cost: UsdMicros::new(1_250_000),
+        };
+        let close = close.render();
+        let closed = decide_and_apply(&mut ledger, &close, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:00:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let repeated = ledger.decide(close.as_bytes(), ts(T2), &[]);
+        assert_eq!(repeated.line(), expected);
+    }
+
+    #[test]
+    fn a_close_that_differs_is_closed_otherwise_and_changes_nothing() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let first = Close {
+            grant: tok("g-0001"),
+            outcome: limited(Some(T3)),
+            cost: None,
+        };
+        let close = first.render();
+        let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let differing = [
+            Close {
+                outcome: Outcome::Held,
+                ..first.clone()
+            },
+            Close {
+                cost: UsdMicros::new(0),
+                ..first.clone()
+            },
+            Close {
+                outcome: limited(Some(T3 + 3_600)),
+                ..first.clone()
+            },
+            Close {
+                outcome: limited(None),
+                ..first
+            },
+        ];
+        let before = ledger.clone();
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"closed-otherwise","#,
+            r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        for differs in differing {
+            let line = differs.render();
+            let record = ledger.decide(line.as_bytes(), ts(T3), &[]);
+            assert_eq!(record.line(), expected, "{line}");
+            assert_eq!(ledger.apply(&record), Ok(()), "{line}");
+            assert_eq!(ledger, before, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_close_of_a_grant_never_given_is_unknown_grant() {
+        let close = close_line("g-9999", Outcome::Held);
+        let unknown = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unknown-grant","#,
+            r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        let empty = Ledger::new();
+        let denied = empty.decide(close.as_bytes(), ts(T3), &[]);
+        assert_eq!(denied.line(), unknown);
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let line = request_line("w-2", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let first = close_line("g-0001", Outcome::Held);
+        let closed = decide_and_apply(&mut ledger, &first, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let denied = ledger.decide(close.as_bytes(), ts(T3), &[]);
+        assert_eq!(denied.line(), unknown);
+    }
+
+    #[test]
+    fn a_closes_deny_names_no_work() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = close_line("g-0001", Outcome::Held);
+        let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let differs = close_line("g-0001", Outcome::NotHeld);
+        let never_given = close_line("g-9999", Outcome::Held);
+        let otherwise = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"closed-otherwise","#,
+            r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        let unknown = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unknown-grant","#,
+            r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        let denies = [
+            (differs, "closed-otherwise", otherwise),
+            (never_given, "unknown-grant", unknown),
+        ];
+        for (close, reason, expected) in denies {
+            let record = ledger.decide(close.as_bytes(), ts(T3), &[]);
+            let line = record.line();
+            assert!(line.contains(r#""work":null"#), "{line}");
+            assert_eq!(line, expected);
+            let deny = CloseDeny {
+                reason: tok(reason),
+                at: ts(T3),
+                as_of: None,
+            };
+            let parsed = parse_close_answer(line.as_bytes());
+            assert_eq!(parsed, Ok(CloseAnswer::Deny(deny)), "{line}");
+        }
     }
 }
