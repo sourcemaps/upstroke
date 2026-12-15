@@ -47,5 +47,7 @@ returning `PASS`, leaves a `PASS` in the thread, and the audit judges that.
 Decide what a multi-lens review looks like on a pull request, then make the review poster and the
 audit agree on it. One way is a comment per lens that the audit reads together, where a blocker in any
 lens blocks. Another is one combined comment in a form `scripts/pr-review-parse.py` reads, with every
-lens's findings carrying ids. Until one of those exists the audit cannot judge a findings-sweep merge,
-and `MAINTAINING.md` step 4 should say that a sweep review is more than one pass.
+lens's findings carrying ids. Until one of those exists the audit cannot verify multi-lens coverage on `feature/` pull requests
+(which default to `frontier` + `regression` under `scripts/lane.sh`'s `lenses_for` as of
+2026-12-15) or on opt-in multi-lens runs (`REVIEW_EXTRA_LENSES`), so whoever enqueues must verify
+that every required lens reported cleanly (`MAINTAINING.md`, Repository rules).

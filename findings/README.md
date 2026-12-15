@@ -83,10 +83,27 @@ is outside this directory and the release tech-debt sweep (`MAINTAINING.md`, *Te
 and `scripts/pr-ready-audit.sh` accepts it with zero files here (if filed anyway, one file is still
 allowed and multi-id or duplicate files still block). A `security-trust` P3 recorded as
 `accepted-risk` — or an accepted P3 from a review that omitted `category` — is still filed here like
-every other tracked open finding; on an `accepted-risk` row, a category disagreement between the
-review JSON and the ledger row blocks as `category-mismatch`; and a P2 or higher recorded as `accepted-risk` is still the owner's
-call. A P3 carrying a failing test, reproduction or mutation witness, or a `MUST` deviation, is
-still fixed whatever its row says (`MAINTAINING.md` step 5).
+every other tracked open finding; on any `accepted-risk` row, a category disagreement between the
+review JSON and the ledger row blocks as `category-mismatch`.
+
+**A `security-trust` P2 is always must-fix, and a non-`security-trust` P2 `deferred` or
+`accepted-risk` in a `P0–P1` lane is accepted without a manual read when filed once here (owner
+ruling, 2026-12-15).** In every lane, a `security-trust` P2 reported in the newest review (flagged
+by the review JSON or its ledger row, including a review P3 whose row escalates it to `P0`/`P1`/`P2`
+`security-trust`) blocks regardless of disposition (`open-P0`/`open-P1`, or `open-security-P2:<id>`
+in `P0–P1` lanes and `open-P2:<id>` in `P0–P2` lanes) and cannot be auto-`deferred`,
+auto-`accepted-risk`, or self-attested without a fresh pass; any unfixed (`disposition != fixed`)
+`P0`/`P1`/`P2` `security-trust` ledger row also blocks even when omitted from the newest review
+(while `fixed` rows omitted from the newest review are skipped — see `MAINTAINING.md` Repository
+rules for the multi-lens limit). In lanes whose `must_fix_for` is `P0–P1` (`feature`,
+`refactor`, `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), an unwitnessed, non-`MUST` P2 classified
+in one of the seven non-`security-trust` categories by both the review JSON and its ledger row may
+be `deferred` or recorded `accepted-risk` without a manual read **when filed once under
+`findings/`** so it stays visible in this directory and the release tech-debt sweep (0 files blocks
+as `no-file:<id>`, and an uncategorised review P2 recorded `deferred` or `accepted-risk` goes to
+`MANUAL`). A P2 in a `P0–P2` lane (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`), or any finding
+carrying a failing test, reproduction or mutation witness, or a `MUST` deviation, is still fixed
+whatever its row says (`MAINTAINING.md` step 5).
 
 ## Deleting is safe, and where the permanent record lives
 

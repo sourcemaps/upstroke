@@ -1087,8 +1087,9 @@ def ledger_result(args):
 
     THE SEVERITY IS THE ROW'S OWN, the table's second column, and it is reported so the audit can
     hold it against the review's. Without it an `accepted-risk` row was judged on the review's
-    severity alone: a review P3 whose row recorded P2 read READY, though a P2 recorded as
-    `accepted-risk` is the owner's call. A row too short to carry the column reports it empty,
+    severity alone: a review P3 whose row recorded P2 read READY instead of blocking as
+    `severity-mismatch` (or `open-security-P2` when the row names `security-trust`). A row too
+    short to carry the column reports it empty,
     which equals no severity a review can give -- so it, too, can only block.
 
     ONE LEDGER, OPENED ONLY BY ITS HEADING, AND ONE ROW PER ID. A section opened at any line that
