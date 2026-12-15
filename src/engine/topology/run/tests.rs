@@ -153,21 +153,157 @@ fn a_refusal_names_the_branch_and_says_whether_anything_happened() {
     }
 }
 
-#[test]
-fn every_driver_append_propagates_its_error() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/topology/run.rs"),
-    )
-    .expect("the driver's own source");
-    let code = crate::effects::production_code(&source);
-
-    assert!(
-        code.len() * 10 > source.len(),
-        "the production region is {} of {} bytes — a census over a fraction of a \
-         file reports zero for the part it never read",
+fn blanked_bytes(source: &str, code: &str) -> usize {
+    assert_eq!(
+        code.len(),
+        source.len(),
+        "a production region of {} bytes against {} of source did not blank in place, so \
+         every line number derived from an offset into it names a different line",
         code.len(),
         source.len()
     );
+    source
+        .as_bytes()
+        .iter()
+        .zip(code.as_bytes())
+        .filter(|(from, to)| from != to)
+        .count()
+}
+
+fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: usize) {
+    let blanked = blanked_bytes(source, code);
+    assert!(
+        blanked > 0,
+        "nothing was blanked out of {file}'s {} bytes. Either the file carries no comment \
+         and no literal, or the blanker has stopped removing them — and the second reads \
+         exactly like a clean file to every needle below",
+        source.len()
+    );
+    let source_non_ws = source
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    let retained_non_ws = code
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    assert!(
+        retained_non_ws * retained_floor > source_non_ws,
+        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
+         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
+         for the part it never read"
+    );
+}
+
+#[test]
+fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
+    let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+        let payload = result.expect_err("expected assert_blanked_region to panic");
+        if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::new()
+        }
+    };
+
+    for (label, fixture) in [
+        (
+            "line comment",
+            "// a line comment\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "block comment",
+            "/* a block comment */\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "string literal",
+            "fn go() -> &'static str { \"a string literal\" }\n",
+        ),
+        (
+            "cfg(test) item",
+            "fn go() -> usize { 1 }\n#[cfg(test)]\nmod fixture { fn one() -> usize { 1 } }\n",
+        ),
+    ] {
+        let region = crate::effects::production_code(fixture);
+        assert_eq!(
+            region.len(),
+            fixture.len(),
+            "{label}: the region function is length-preserving by contract"
+        );
+        assert!(
+            blanked_bytes(fixture, &region) > 0,
+            "{label}: removable text was left standing: {region:?}"
+        );
+    }
+
+    const NOTHING_REMOVABLE: &str = "fn go() -> usize {\n\
+                                     1 + 1\n\
+                                     }\n";
+    let nothing = crate::effects::production_code(NOTHING_REMOVABLE);
+    assert_eq!(
+        blanked_bytes(NOTHING_REMOVABLE, &nothing),
+        0,
+        "a source with nothing removable in it must count zero, or the guard the censuses \
+         open with is true of every input and proves nothing: {nothing:?}"
+    );
+    assert!(
+        nothing.len() * 10 > NOTHING_REMOVABLE.len(),
+        "the old length ratio is satisfied by a region that blanked nothing, which is \
+         why it could not stand in for a blanked-region count"
+    );
+
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 10);
+    }));
+    assert!(
+        msg.contains("nothing was blanked"),
+        "zero-blanked control must trip the blanked > 0 check, got: {msg}"
+    );
+
+    const ALL_COMMENT: &str = "// only a comment\n";
+    let all_comment = crate::effects::production_code(ALL_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("all_comment.rs", ALL_COMMENT, &all_comment, 10);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "all-comment control must trip the retained-floor check, got: {msg}"
+    );
+
+    const MOSTLY_COMMENT: &str = "// a long comment padding out the file\nfn f(){}\n";
+    let mostly_comment = crate::effects::production_code(MOSTLY_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("mostly_comment.rs", MOSTLY_COMMENT, &mostly_comment, 2);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "partial-retained control must trip the proportional floor check, got: {msg}"
+    );
+
+    const WITH_COMMENT: &str = "// c\nfn go() -> usize { 1 }\n";
+    let mut longer = crate::effects::production_code(WITH_COMMENT);
+    longer.push(' ');
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("longer.rs", WITH_COMMENT, &longer, 10);
+    }));
+    assert!(
+        msg.contains("did not blank in place"),
+        "mismatched-length control must trip the length check, got: {msg}"
+    );
+}
+
+#[test]
+fn every_driver_append_propagates_its_error() {
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
+    let code = crate::effects::production_code(&source);
+
+    assert_blanked_region(FILE, &source, &code, 10);
 
     let needle = "self.emit(";
     let mut sites = 0;
@@ -212,18 +348,14 @@ fn every_driver_append_propagates_its_error() {
 
 #[test]
 fn the_loop_selects_through_one_function() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/topology/run.rs"),
-    )
-    .expect("the driver's own source");
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
     let code = crate::effects::production_code(&source);
 
-    assert!(
-        code.len() * 10 > source.len(),
-        "the production region is {} of {} bytes",
-        code.len(),
-        source.len()
-    );
+    assert_blanked_region(FILE, &source, &code, 10);
 
     let calls = |needle: &str| {
         code.match_indices(needle)
@@ -452,13 +584,7 @@ fn the_frozen_pool_table_is_read_through_one_seam() {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
             .expect("a source file");
     let code = crate::effects::production_code(&source);
-    assert!(
-        code.len() * 2 > source.len(),
-        "the production region of {FILE} is {} of {} bytes, so a count over it says little about \
-         the file",
-        code.len(),
-        source.len()
-    );
+    assert_blanked_region(FILE, &source, &code, 2);
 
     use crate::effects::census_domain::{Call, production_calls};
 
