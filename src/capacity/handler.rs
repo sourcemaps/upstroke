@@ -9,7 +9,7 @@
 use thiserror::Error;
 
 use super::protocol::{
-    Answer, Binding, Close, CloseAnswer, Deny, Grant, Refusal, Request, Time, Token,
+    Answer, Binding, Close, CloseAnswer, Deny, Grant, Refusal, Request, Time, Token, parse_request,
 };
 
 pub const UNKNOWN_RESET_HOLD_SECONDS: u64 = 600;
@@ -91,6 +91,46 @@ impl Ledger {
         Ok(ledger)
     }
 
+    pub fn decide(&self, line: &[u8], now: Time, pools: &[Listed]) -> Record {
+        let request = match parse_request(line) {
+            Ok(request) => request,
+            Err(refusal) => return Record::Refused { refusal, at: now },
+        };
+        let work = &request.work;
+        if let Some(open) = self.open.iter().find(|open| open.grant.work == *work) {
+            if open.request == request {
+                let answer = Answer::Grant(open.grant.clone());
+                return Record::Asked { request, answer };
+            }
+            let answer = Answer::Deny(Deny {
+                work: Some(work.clone()),
+                reason: reason_token("work-open"),
+                at: now,
+                as_of: None,
+            });
+            return Record::Asked { request, answer };
+        }
+        if self.open.len() >= MAX_OPEN_GRANTS {
+            let answer = Answer::Deny(Deny {
+                work: Some(work.clone()),
+                reason: reason_token("grants-full"),
+                at: now,
+                as_of: None,
+            });
+            return Record::Asked { request, answer };
+        }
+        let next = self.grants_given.saturating_add(1);
+        let listed = pools.iter().find(|entry| entry.agent == request.agent);
+        let answer = Answer::Grant(Grant {
+            work: work.clone(),
+            grant: grant_id(next),
+            binding: listed.map(|entry| entry.binding.clone()),
+            at: now,
+            as_of: None,
+        });
+        Record::Asked { request, answer }
+    }
+
     fn apply_grant(&mut self, request: &Request, grant: &Grant) -> Result<(), Unfollowed> {
         let work = &request.work;
         if let Some(open) = self.open.iter().find(|open| open.grant.work == *work) {
@@ -115,5 +155,19 @@ impl Ledger {
             grant: grant.clone(),
         });
         Ok(())
+    }
+}
+
+fn reason_token(text: &str) -> Token {
+    match Token::new(text) {
+        Some(token) => token,
+        None => Refusal::Malformed.reason(),
+    }
+}
+
+fn grant_id(seq: u64) -> Token {
+    match Token::new(&format!("g-{seq:04}")) {
+        Some(token) => token,
+        None => Refusal::Malformed.reason(),
     }
 }
