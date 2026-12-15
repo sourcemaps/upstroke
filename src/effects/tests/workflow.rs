@@ -16,19 +16,20 @@ use super::ci_model::{
     CI_TARGETS, CI_WORKFLOW, CLASSIFY_JOB, CLASSIFY_JOB_FIELDS, CLASSIFY_OUTPUT_EXPR,
     CLASSIFY_RUN_STEP_FIELDS, CLASSIFY_RUNNER, CLASSIFY_SCRIPT, CLASSIFY_STEP_ENV,
     CLASSIFY_STEP_ID, CLASSIFY_TIMEOUT_MINUTES, CLIPPY_GATE, CiTarget, DEFAULTS_FIELDS,
-    DEFAULTS_RUN_FIELDS, ENCODED_RUSTFLAGS_KEY, FAST_GATES_CONDITION, FAST_GATES_JOB,
-    FAST_GATES_JOB_FIELDS, FAST_GATES_RUNNER, FAST_GATES_TIMEOUT_MINUTES, GATE_JOB_FIELDS,
-    GATE_SCRIPTS, GOLDEN_IMAGE_TOOLCHAIN, HEAVY_GATE_CONDITION, HOST_ACCEPTANCE_CAPTURE,
-    HOST_ACCEPTANCE_WINDOWS_CAPTURE, KNOWN_SHELLS, MSRV_COMMAND, MSRV_ENTRY_KEYS, MSRV_JOB,
-    MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON, MSRV_TOOLCHAIN_TARGETS,
-    OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, REQUIRED_CONTEXT, RETIRED_TEST_JOB, RUSTFLAGS_KEY,
-    RUSTFLAGS_VALUE, SHELL_GATES, STABLE_TOOLCHAIN, STEP_FIELDS, TEST_COMMAND, TEST_JOB_FIELDS,
-    TEST_JOB_NAME, TEST_JOBS, TEST_SCRIPTS, TEST_SHARD_COMMAND, TEST_STEP_FIELDS,
-    TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB, TEST_WINDOWS_HOSTED_JOB_FIELDS,
-    TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS, TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES,
-    TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV, TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS,
-    TOOLCHAIN_TARGETS, TestJob, WINDOWS_BUILD_WITNESS, WINDOWS_SHARD_FILTERS, WINDOWS_SHARD_FLOORS,
-    WINDOWS_SHARD_WITNESS, WORKFLOW_ENV, WORKFLOW_FIELDS, WORKFLOW_PERMISSIONS,
+    DEFAULTS_RUN_FIELDS, ENCODED_RUSTFLAGS_KEY, FINDINGS_GATES_CONDITION, FINDINGS_GATES_JOB,
+    FINDINGS_GATES_JOB_FIELDS, FINDINGS_GATES_RUNNER, FINDINGS_GATES_TIMEOUT_MINUTES,
+    GATE_JOB_FIELDS, GATE_SCRIPTS, GOLDEN_IMAGE_TOOLCHAIN, HEAVY_GATE_CONDITION,
+    HOST_ACCEPTANCE_CAPTURE, HOST_ACCEPTANCE_WINDOWS_CAPTURE, KNOWN_SHELLS, MSRV_COMMAND,
+    MSRV_ENTRY_KEYS, MSRV_JOB, MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON,
+    MSRV_TOOLCHAIN_TARGETS, OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, REQUIRED_CONTEXT,
+    RETIRED_TEST_JOB, RUSTFLAGS_KEY, RUSTFLAGS_VALUE, SHELL_GATES, STABLE_TOOLCHAIN, STEP_FIELDS,
+    TEST_COMMAND, TEST_JOB_FIELDS, TEST_JOB_NAME, TEST_JOBS, TEST_SCRIPTS, TEST_SHARD_COMMAND,
+    TEST_STEP_FIELDS, TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB,
+    TEST_WINDOWS_HOSTED_JOB_FIELDS, TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS,
+    TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES, TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV,
+    TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS, TOOLCHAIN_TARGETS, TestJob, WINDOWS_BUILD_WITNESS,
+    WINDOWS_SHARD_FILTERS, WINDOWS_SHARD_FLOORS, WINDOWS_SHARD_WITNESS, WORKFLOW_ENV,
+    WORKFLOW_FIELDS, WORKFLOW_PERMISSIONS,
 };
 use super::repo_root;
 
@@ -488,7 +489,7 @@ fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -
 
     let expected_stems: BTreeSet<String> = wired
         .iter()
-        .filter(|job| job.as_str() != CLASSIFY_JOB && job.as_str() != FAST_GATES_JOB)
+        .filter(|job| job.as_str() != CLASSIFY_JOB && job.as_str() != FINDINGS_GATES_JOB)
         .map(|job| gate_stem(job))
         .collect();
     let headers: Vec<&str> = script
@@ -500,7 +501,7 @@ fn aggregate_complaints(doc: &Yaml, jobs: &Yaml, job_names: &BTreeSet<String>) -
     if headers.len() != 2 {
         out.push(format!(
             "[aggregate-loop] `{AGGREGATE_JOB}`'s script has {} `for` headers, not exactly \
-             two (one for `fast` PRs and one for full runs): {headers:?}",
+             two (one for `findings_only` PRs and one for full runs): {headers:?}",
             headers.len()
         ));
     } else {
@@ -2096,67 +2097,68 @@ fn ci_classify_job_complaints(doc: &Yaml) -> Vec<String> {
     out
 }
 
-fn ci_fast_gates_job_complaints(doc: &Yaml) -> Vec<String> {
+fn ci_findings_gates_job_complaints(doc: &Yaml) -> Vec<String> {
     let mut out = Vec::new();
     let Some(jobs) = field(doc, "jobs") else {
         return vec!["[jobs] the workflow declares no `jobs:` mapping".to_owned()];
     };
-    let Some(job) = field(jobs, FAST_GATES_JOB) else {
+    let Some(job) = field(jobs, FINDINGS_GATES_JOB) else {
         return vec![format!(
-            "[fast-gates-missing] no `{FAST_GATES_JOB}` job to run shell gates on \
-             fast-path pull requests"
+            "[findings-gates-missing] no `{FINDINGS_GATES_JOB}` job to run shell gates on \
+             findings-only pull requests"
         )];
     };
-    for complaint in field_complaints(job, &FAST_GATES_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
+    for complaint in field_complaints(job, &FINDINGS_GATES_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
         out.push(format!(
-            "[unexpected-job-field] `{FAST_GATES_JOB}` {complaint}"
+            "[unexpected-job-field] `{FINDINGS_GATES_JOB}` {complaint}"
         ));
     }
     let expected_needs: BTreeSet<String> = [CLASSIFY_JOB.to_owned()].into_iter().collect();
     if field(job, "needs").and_then(scalar_set).as_ref() != Some(&expected_needs) {
         out.push(format!(
-            "[fast-gates-needs] `{FAST_GATES_JOB}` must need exactly {expected_needs:?}"
+            "[findings-gates-needs] `{FINDINGS_GATES_JOB}` must need exactly {expected_needs:?}"
         ));
     }
-    if scalar(job, "if") != Some(FAST_GATES_CONDITION) {
+    if scalar(job, "if") != Some(FINDINGS_GATES_CONDITION) {
         out.push(format!(
-            "[fast-gates-condition] `{FAST_GATES_JOB}` runs under {:?}, not \
-             `{FAST_GATES_CONDITION}`",
+            "[findings-gates-condition] `{FINDINGS_GATES_JOB}` runs under {:?}, not \
+             `{FINDINGS_GATES_CONDITION}`",
             field(job, "if")
         ));
     }
-    if scalar(job, "runs-on") != Some(FAST_GATES_RUNNER) {
+    if scalar(job, "runs-on") != Some(FINDINGS_GATES_RUNNER) {
         out.push(format!(
-            "[fast-gates-runner] `{FAST_GATES_JOB}` runs on {:?}, not \
-             `{FAST_GATES_RUNNER}`",
+            "[findings-gates-runner] `{FINDINGS_GATES_JOB}` runs on {:?}, not \
+             `{FINDINGS_GATES_RUNNER}`",
             field(job, "runs-on")
         ));
     }
-    if field(job, "timeout-minutes").and_then(Yaml::as_i64) != Some(FAST_GATES_TIMEOUT_MINUTES) {
+    if field(job, "timeout-minutes").and_then(Yaml::as_i64) != Some(FINDINGS_GATES_TIMEOUT_MINUTES)
+    {
         out.push(format!(
-            "[fast-gates-timeout] `{FAST_GATES_JOB}` timeout is {:?}, not \
-             {FAST_GATES_TIMEOUT_MINUTES}",
+            "[findings-gates-timeout] `{FINDINGS_GATES_JOB}` timeout is {:?}, not \
+             {FINDINGS_GATES_TIMEOUT_MINUTES}",
             field(job, "timeout-minutes")
         ));
     }
     out.extend(checkout_complaints(
         job,
-        FAST_GATES_JOB,
-        "fast-gates-checkout",
+        FINDINGS_GATES_JOB,
+        "findings-gates-checkout",
     ));
     out.extend(step_pin_complaints(
         job,
-        FAST_GATES_JOB,
-        "fast-gates-run-script",
+        FINDINGS_GATES_JOB,
+        "findings-gates-run-script",
         &SHELL_GATES,
     ));
-    let host = runner_target(FAST_GATES_RUNNER);
+    let host = runner_target(FINDINGS_GATES_RUNNER);
     let mut ran_gates: BTreeSet<String> = BTreeSet::new();
     for (index, step) in steps_of(job).iter().enumerate() {
         let strange = unexpected(&field_names(step), &STEP_FIELDS);
         if !strange.is_empty() {
             out.push(format!(
-                "[unexpected-step-field] `{FAST_GATES_JOB}` step {index} declares {strange:?}"
+                "[unexpected-step-field] `{FINDINGS_GATES_JOB}` step {index} declares {strange:?}"
             ));
         }
         if let Some(script) = scalar(step, "run") {
@@ -2167,7 +2169,7 @@ fn ci_fast_gates_job_complaints(doc: &Yaml) -> Vec<String> {
                     job,
                     step,
                     target,
-                    &format!("`{FAST_GATES_JOB}` step {index}"),
+                    &format!("`{FINDINGS_GATES_JOB}` step {index}"),
                     target.default_shell,
                 ));
             }
@@ -2176,7 +2178,7 @@ fn ci_fast_gates_job_complaints(doc: &Yaml) -> Vec<String> {
     let expected_gates: BTreeSet<String> = SHELL_GATES.iter().map(|s| (*s).to_owned()).collect();
     if ran_gates != expected_gates {
         out.push(format!(
-            "[fast-gates-shell-gates] `{FAST_GATES_JOB}` runs {ran_gates:?}, not \
+            "[findings-gates-shell-gates] `{FINDINGS_GATES_JOB}` runs {ran_gates:?}, not \
              exactly {expected_gates:?}"
         ));
     }
@@ -2186,7 +2188,7 @@ fn ci_fast_gates_job_complaints(doc: &Yaml) -> Vec<String> {
 pub(super) fn workflow_complaints(doc: &Yaml) -> Vec<String> {
     let mut out = ci_gate_complaints(doc);
     out.extend(ci_classify_job_complaints(doc));
-    out.extend(ci_fast_gates_job_complaints(doc));
+    out.extend(ci_findings_gates_job_complaints(doc));
     out.extend(ci_test_job_complaints(doc));
     out.extend(ci_test_windows_hosted_job_complaints(doc));
     out.extend(job_permissions_complaints(doc));

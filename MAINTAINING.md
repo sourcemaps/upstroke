@@ -17,7 +17,7 @@ source, documentation, workflows, release machinery and this file.
    test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
    the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and full-matrix
    pull request; on a pull request touching exclusively allowlisted non-Rust docs, finding records,
-   or policy/shell-gate scripts, `classify` + `fast-gates` run the five Bash gates while the merge
+   or policy/shell-gate scripts, `classify` + `findings-gates` run the five Bash gates while the merge
    queue still runs the full native matrix, Repository rules) and
    `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
@@ -453,13 +453,17 @@ back-to-back edits and ready transitions queue instead of cancelling an in-fligh
 `merge_group`, each with the branch
 list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` runs a fail-closed
 `classify` job (`.github/scripts/classify-ci-paths.sh`): as the narrow exception to running
-every native Rust/OS leg pre-review, when every changed path in the diff is in the strict non-Rust
+every native Rust/OS leg pre-review, when every changed path in the diff is in the strict
 allowlist (regular 100644 top-level finding records `findings/P[0-3]_*.md`, modified-only core docs
-excluding `README.md`, `standards/*.md` excluding deletion of `02_standards_automated_baseline.md`,
-non-Rust-compiled `design/*.md` excluding `15_*`/`25_*`/`27_*`, or regular `scripts/*.{sh,py}` /
+excluding `README.md` with `MAINTAINING.md` mirrored by `test-docs-consistency.sh` C7,
+`standards/*.md` excluding deletion of `02_standards_automated_baseline.md`,
+design docs excluding the three Rust-compiled files
+`design/15_design_event_log_resume_run_layout.md`, `design/25_design_export_decisions_schema.md`,
+and `design/27_design_capacity_protocol.md`, or regular `scripts/*.{sh,py}` /
 `.github/scripts/*.sh` excluding `classify-ci-paths.sh` itself — never symlinks, executables on
-markdown, `.github/workflows/*`, `fixtures/*`, or Rust files),
-`fast-gates` runs all five shell gates in place of the Rust compile and OS test jobs while
+markdown, Windows reserved device names, `.github/workflows/*`, `fixtures/*`, or Rust files),
+`findings-gates` (emitting `mode=findings_only` for check-name stability) runs all five shell gates
+in place of the Rust compile and OS test jobs while
 `upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
 `master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull

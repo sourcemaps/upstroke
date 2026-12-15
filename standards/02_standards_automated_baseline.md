@@ -25,9 +25,9 @@ Linux and macOS shards, a test running in exactly one shard (`MAINTAINING.md` st
 the locked check for each of the three targets, each
 checked natively on its own platform; `lint (windows)` runs Clippy natively and builds every
 target as the hosted Windows compile witness; `lint (macos)` runs Clippy on Linux for
-`aarch64-apple-darwin`. On a pull request touching exclusively allowlisted non-Rust docs,
-finding records, or policy/shell-gate scripts (`classify` emits `fast`),
-`fast-gates` runs all five Bash gates in place of the Rust/OS matrix while the merge queue still
+`aarch64-apple-darwin`. On a pull request touching exclusively allowlisted docs,
+finding records, or policy/shell-gate scripts (`classify` emits `findings_only`),
+`findings-gates` runs all five Bash gates in place of the Rust/OS matrix while the merge queue still
 runs every native job (`MAINTAINING.md`, Repository rules). `upstroke-ci` aggregates every leg and
 is the required context. The
 `--locked` MSRV check is what proves the floor against the dependency set a release ships.

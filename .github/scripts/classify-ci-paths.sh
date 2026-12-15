@@ -1,50 +1,54 @@
 #!/usr/bin/env bash
 # Fail-closed path classifier for .github/workflows/ci.yml.
 #
-# Decides whether a `pull_request` event touches EXCLUSIVELY allowlisted non-Rust
+# Decides whether a `pull_request` event touches EXCLUSIVELY allowlisted
 # documentation, finding records, or policy/shell-gate scripts so PR-event CI may
-# run `fast-gates` (all five shell gates) instead of the Rust compilation and
-# cross-platform test matrix.
+# run `findings-gates` (all five shell gates) instead of the Rust compilation and
+# cross-platform test matrix. The emitted fast-path token remains
+# `mode=findings_only` (matching the stable `findings-gates` job name expected by
+# downstream head checks).
 #
-# Allowlisted paths for `mode=fast` on `pull_request`:
+# Allowlisted paths for `mode=findings_only` on `pull_request`:
 #   1. Regular 100644 files (A/M/D):
 #      - Top-level severity-named finding records:
 #        `findings/P[0-3]_<category>_<YYYYMMDDHHMM>_<slug>.md`
 #      - Standards docs (`standards/<name>.md`) EXCEPT deleting
-#        `standards/02_standards_automated_baseline.md` (existence asserted by Rust tests).
-#      - Non-Rust-compiled design docs (`design/<name>.md`) EXCEPT the three files
-#        compiled via `include_str!` into Rust tests:
+#        `standards/02_standards_automated_baseline.md` (existence asserted by
+#        `src/effects/tests.rs` and mirrored in `test-docs-consistency.sh` C7).
+#      - Design docs (`design/<name>.md`) EXCEPT (case-insensitively) the three
+#        files compiled via `include_str!` into Rust tests:
 #          `design/15_design_event_log_resume_run_layout.md`
 #          `design/25_design_export_decisions_schema.md`
 #          `design/27_design_capacity_protocol.md`
 #   2. Regular 100644 files (M only — never deleted on the fast path):
 #      - `findings/README.md`, `findings/PROCESS.md`
-#      - Core non-Rust-compiled root docs: `AGENTS.md`, `CLAUDE.md`,
-#        `CODING_STANDARDS.md`, `CONTRIBUTING.md`, `DESIGN.md`, `MAINTAINING.md`
-#        (`MAINTAINING.md`'s Rust-checked category tokens are also checked by
-#        `test-docs-consistency.sh`), `CHANGELOG.md`
+#      - Core root docs: `AGENTS.md`, `CLAUDE.md`, `CODING_STANDARDS.md`,
+#        `CONTRIBUTING.md`, `DESIGN.md`, `CHANGELOG.md`, and `MAINTAINING.md`
+#        (`MAINTAINING.md` is compiled via `include_str!` into `src/export.rs`,
+#        whose full required-and-forbidden token check is mirrored by
+#        `test-docs-consistency.sh` C7 and re-verified on `merge_group`).
 #      - `.github/pull_request_template.md`
 #      (`README.md` is explicitly excluded because `src/export.rs` compiles it via `include_str!`.)
 #   3. Regular 100644 or 100755 script files (A/M/D):
 #      - `scripts/<name>.sh`, `scripts/<name>.py`
 #      - `.github/scripts/<name>.sh` EXCEPT `.github/scripts/classify-ci-paths.sh`
-#        (edits to the classifier itself always run the full native CI matrix).
+#        (edits to the classifier itself force `mode=full` while this guard holds).
 #
 # Invariants:
 #   - Non-`pull_request` events (`merge_group`, `push`, etc.) ALWAYS emit `mode=full`.
 #   - Any missing/unresolvable SHA, git failure, short read, or unexpected raw diff
 #     record exits non-zero (causing `classify` to fail and `upstroke-ci` to settle red).
 #   - Empty diffs, symlinks, submodules, typechanges, executable `.md` files,
-#     subdirectories, path traversal (`..`), `.github/workflows/*`, `fixtures/*`,
-#     `src/*`, `Cargo.*`, `clippy.toml`, `effects/*`, `examples/*`, or any other path
-#     outside the allowlist emit `mode=full`.
+#     subdirectories, path traversal (`..`), Windows reserved device names,
+#     `.github/workflows/*`, `fixtures/*`, `src/*`, `Cargo.*`, `clippy.toml`,
+#     `effects/*`, `examples/*`, or any other path outside the allowlist emit `mode=full`.
 #   - Every common ancestor returned by `git merge-base --all PR_BASE_SHA PR_HEAD_SHA`
-#     must qualify as `fast` (preventing criss-cross merge-base choice from hiding a
-#     non-allowlisted change).
+#     must qualify as `findings_only` (preventing criss-cross merge-base choice from
+#     hiding a non-allowlisted change).
 #   - When `HEAD != PR_HEAD_SHA`: if `HEAD` is a two-parent synthetic PR merge commit
 #     with `HEAD^2 == PR_HEAD_SHA` (and no third parent), `HEAD^1..HEAD` (and every
 #     common ancestor of `HEAD^1` and `PR_HEAD_SHA` to `PR_HEAD_SHA`) must also qualify
-#     as `fast`; any other checkout mismatch emits `mode=full`.
+#     as `findings_only`; any other checkout mismatch emits `mode=full`.
 set -euo pipefail
 export LC_ALL=C
 
@@ -89,6 +93,7 @@ standards_doc_re='^standards/[A-Za-z0-9][A-Za-z0-9._-]*\.md$'
 design_doc_re='^design/[A-Za-z0-9][A-Za-z0-9._-]*\.md$'
 modify_only_doc_re='^(AGENTS|CLAUDE|CODING_STANDARDS|CONTRIBUTING|DESIGN|MAINTAINING|CHANGELOG)\.md$|^findings/(README|PROCESS)\.md$|^\.github/pull_request_template\.md$'
 script_path_re='^(scripts/[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py)|\.github/scripts/[A-Za-z0-9][A-Za-z0-9._-]*\.sh)$'
+win_reserved_stem_re='^(con|prn|aux|nul|com[1-9]|lpt[1-9])$'
 meta_re='^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([A-Z])$'
 
 is_regular_nonexec_amd() {
@@ -113,15 +118,25 @@ is_regular_script_amd() {
 
 is_fast_entry() {
   local old_mode="$1" new_mode="$2" status="$3" path="$4"
+  local lower_path base_name stem
 
   # Reject newlines or path-traversal segments anywhere.
   if [[ "$path" == *$'\n'* || "$path" == *".."* ]]; then
     return 1
   fi
 
+  # Reject Windows reserved device filenames (e.g. standards/aux.md, scripts/con.sh)
+  # so a path that fails checkout on Windows never skips the OS matrix.
+  lower_path="${path,,}"
+  base_name="${lower_path##*/}"
+  stem="${base_name%%.*}"
+  if [[ "$stem" =~ $win_reserved_stem_re ]]; then
+    return 1
+  fi
+
   # Scripts under scripts/ or .github/scripts/ (excluding classify-ci-paths.sh itself).
   if [[ "$path" =~ $script_path_re ]]; then
-    [[ "$path" != ".github/scripts/classify-ci-paths.sh" ]] || return 1
+    [[ "$lower_path" != ".github/scripts/classify-ci-paths.sh" ]] || return 1
     is_regular_script_amd "$old_mode" "$new_mode" "$status"
     return $?
   fi
@@ -139,14 +154,16 @@ is_fast_entry() {
   fi
 
   if [[ "$path" =~ $standards_doc_re ]]; then
-    if [[ "$path" == "standards/02_standards_automated_baseline.md" && "$status" == "D" ]]; then
+    if [[ "$lower_path" == "standards/02_standards_automated_baseline.md" && "$status" == "D" ]]; then
       return 1
     fi
     return 0
   fi
 
   if [[ "$path" =~ $design_doc_re ]]; then
-    case "$path" in
+    # Match case-insensitively so case variants cannot collide with Rust include_str!
+    # targets on case-insensitive macOS/Windows checkouts.
+    case "$lower_path" in
       design/15_design_event_log_resume_run_layout.md|\
       design/25_design_export_decisions_schema.md|\
       design/27_design_capacity_protocol.md)
@@ -160,7 +177,7 @@ is_fast_entry() {
 }
 
 # Returns:
-#   0 -> nonempty range and every entry qualifies for `mode=fast`
+#   0 -> nonempty range and every entry qualifies for `mode=findings_only` (fast path)
 #   1 -> valid diff, but empty or includes a non-fast / non-regular entry (use mode=full)
 #   2 -> producer, read, or parse failure (fail closed: exit non-zero)
 check_range_is_fast() {
@@ -291,5 +308,5 @@ if [[ "$head_cur" != "$head_sha" ]]; then
   fi
 fi
 
-emit_mode fast
+emit_mode findings_only
 exit 0

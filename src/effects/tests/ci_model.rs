@@ -486,16 +486,16 @@ pub(super) const CLASSIFY_JOB_FIELDS: [&str; 5] =
     ["name", "outputs", "runs-on", "steps", "timeout-minutes"];
 pub(super) const CLASSIFY_RUN_STEP_FIELDS: [&str; 5] = ["env", "id", "name", "run", "shell"];
 
-pub(super) const FAST_GATES_JOB: &str = "fast-gates";
-pub(super) const FAST_GATES_RUNNER: &str = "ubuntu-latest";
-pub(super) const FAST_GATES_TIMEOUT_MINUTES: i64 = 15;
-pub(super) const FAST_GATES_CONDITION: &str =
-    "github.event_name == 'pull_request' && needs.classify.outputs.mode == 'fast'";
-pub(super) const FAST_GATES_JOB_FIELDS: [&str; 6] =
+pub(super) const FINDINGS_GATES_JOB: &str = "findings-gates";
+pub(super) const FINDINGS_GATES_RUNNER: &str = "ubuntu-latest";
+pub(super) const FINDINGS_GATES_TIMEOUT_MINUTES: i64 = 15;
+pub(super) const FINDINGS_GATES_CONDITION: &str =
+    "github.event_name == 'pull_request' && needs.classify.outputs.mode == 'findings_only'";
+pub(super) const FINDINGS_GATES_JOB_FIELDS: [&str; 6] =
     ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
 
 pub(super) const HEAVY_GATE_CONDITION: &str =
-    "github.event_name != 'pull_request' || needs.classify.outputs.mode != 'fast'";
+    "github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'";
 
 pub(super) const AGGREGATE_JOB: &str = "merge-gate";
 pub(super) const REQUIRED_CONTEXT: &str = "upstroke-ci";
@@ -509,16 +509,16 @@ if [[ "$CLASSIFY_RESULT" != "success" ]]; then
   echo "CLASSIFY did not succeed: $CLASSIFY_RESULT" >&2
   failed=1
 fi
-if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "fast" ]]; then
-  if [[ "$FAST_GATES_RESULT" != "success" ]]; then
-    echo "FAST_GATES did not succeed: $FAST_GATES_RESULT" >&2
+if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "findings_only" ]]; then
+  if [[ "$FINDINGS_GATES_RESULT" != "success" ]]; then
+    echo "FINDINGS_GATES did not succeed: $FINDINGS_GATES_RESULT" >&2
     failed=1
   fi
   for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
     result_var="${gate}_RESULT"
     result="${!result_var}"
     if [[ "$result" != "skipped" && "$result" != "success" ]]; then
-      echo "$gate did not skip or succeed on fast PR: $result" >&2
+      echo "$gate did not skip or succeed on findings_only PR: $result" >&2
       failed=1
     fi
   done
