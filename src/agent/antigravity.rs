@@ -48,7 +48,7 @@ const REQUIRED_VALUES: [(&str, &str); 2] = [
     ("--input-format", "text"),
 ];
 
-const OWNED_FLAGS: [&str; 19] = [
+const OWNED_FLAGS: [&str; 20] = [
     "dangerously-skip-permissions",
     "settings",
     "mode",
@@ -68,11 +68,14 @@ const OWNED_FLAGS: [&str; 19] = [
     "r",
     "c",
     "i",
+    "m",
 ];
 
-const MAX_INLINE_SETTINGS_BYTES: usize = 16_384;
+const MAX_INLINE_SETTINGS_BYTES: usize = 8_192;
 
-const MAX_WINDOWS_COMMAND_LINE_UTF16: usize = 32_767;
+/// Each argument counts as its UTF-8 length plus 2. Windows quoting at most doubles that, which
+/// leaves room for the program path in the 32,767 characters Windows allows a command line.
+const MAX_ARGUMENT_BYTES: usize = 16_000;
 
 mod probe_ordinal {
     pub const VERSION: u32 = 0;
@@ -209,15 +212,22 @@ fn validate_help(version: &str, help: &str) -> Result<(), UpstrokeError> {
     })
 }
 
+/// Whether `value` is a whole item of the first parenthesised list in the entry that declares
+/// `flag`. The prose around that list and any later list can name a value the option rejects.
 fn option_advertises(help: &str, flag: &str, value: &str) -> bool {
     let column = option_column(help);
-    let mut in_block = false;
-    help.lines().any(|line| {
-        if indent(line) <= column || line.trim_start().starts_with('-') {
-            in_block = declares(line, column, flag);
-        }
-        in_block && names_value(line, value)
-    })
+    let mut lines = help
+        .lines()
+        .skip_while(|line| !declares(line, column, flag));
+    let declaration = lines.next();
+    let continuation =
+        lines.take_while(|line| indent(line) > column && !line.trim_start().starts_with('-'));
+    let entry: Vec<&str> = declaration.into_iter().chain(continuation).collect();
+    entry
+        .join(" ")
+        .split_once('(')
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .is_some_and(|(choices, _)| choices.split([',', '|']).any(|item| item.trim() == value))
 }
 
 fn option_column(help: &str) -> usize {
@@ -228,20 +238,29 @@ fn option_column(help: &str) -> usize {
         .unwrap_or_default()
 }
 
+/// Whether `line` opens an option's entry and `flag` is one of its names: the dash words,
+/// separated by commas, that the entry starts with.
 fn declares(line: &str, column: usize, flag: &str) -> bool {
-    let mut names = line.trim_start().split([' ', '\t', ',', '=', ':']);
-    indent(line) == column && names.next() == Some(flag)
+    if indent(line) != column {
+        return false;
+    }
+    for word in line.split(',').map(str::trim_start) {
+        let name = word
+            .split(|character: char| character.is_whitespace() || matches!(character, '=' | ':'))
+            .next();
+        if name == Some(flag) {
+            return true;
+        }
+        // Another name follows only where a comma ends this one.
+        if !word.starts_with('-') || name != Some(word) {
+            return false;
+        }
+    }
+    false
 }
 
 fn indent(line: &str) -> usize {
     line.len() - line.trim_start().len()
-}
-
-fn names_value(line: &str, value: &str) -> bool {
-    line.split(|character: char| {
-        !character.is_ascii_alphanumeric() && character != '-' && character != '_'
-    })
-    .any(|token| token == value)
 }
 
 fn advertises_subcommand(help: &str, name: &str) -> bool {
@@ -270,9 +289,10 @@ fn advertises_subcommand(help: &str, name: &str) -> bool {
 ///   `--resume` or `-p`, with one dash or two and with or without `=value`;
 /// - an edit run has a gate command that is blank or contains `*`, `)`, a carriage return or a
 ///   line feed;
-/// - the session settings are longer than 16,384 bytes;
-/// - the command line, quoted for Windows and with its terminating NUL, is longer than 32,767
-///   UTF-16 units, which is checked on every system.
+/// - the session settings are longer than 8,192 bytes;
+/// - the arguments come to more than 16,000 bytes, each counted as its UTF-8 length plus 2; the
+///   program path is not counted, and the bound is checked on every system so that Windows quoting
+///   leaves room for it.
 ///
 /// Returns `UpstrokeError::Agent` if the session settings cannot be serialized.
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
@@ -308,51 +328,18 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
         args.push(session.clone());
     }
     args.extend(profile.extra_args.iter().cloned());
-    let units = windows_command_line_utf16_units(CLI, &args);
-    if units > MAX_WINDOWS_COMMAND_LINE_UTF16 {
+    let total: usize = args.iter().map(|arg| arg.len().saturating_add(2)).sum();
+    if total > MAX_ARGUMENT_BYTES {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "the `{CLI}` command line is {units} UTF-16 units long, quoted for Windows and \
-                 with its final NUL, and the Windows limit of {MAX_WINDOWS_COMMAND_LINE_UTF16} \
-                 applies on every system. Shorten the gate commands or `extra_args`, or select a \
-                 different agent."
+                "the `{CLI}` arguments come to {total} bytes, each counted as its length plus 2, \
+                 and at most {MAX_ARGUMENT_BYTES} are passed. The bound applies on every system, \
+                 so that Windows quoting leaves room for the program path. Shorten the gate \
+                 commands or `extra_args`, or select a different agent."
             ),
         });
     }
     Ok(args)
-}
-
-fn windows_command_line_utf16_units(program: &str, args: &[String]) -> usize {
-    let words: usize = std::iter::once(program)
-        .chain(args.iter().map(String::as_str))
-        .map(windows_argument_utf16_units)
-        .sum();
-    let spaces = args.len();
-    let terminating_nul = 1;
-    words + spaces + terminating_nul
-}
-
-fn windows_argument_utf16_units(argument: &str) -> usize {
-    let mut units = 0;
-    let mut backslashes = 0;
-    for character in argument.chars() {
-        match character {
-            '\\' => backslashes += 1,
-            '"' => {
-                units += 2 * backslashes + 2;
-                backslashes = 0;
-            }
-            other => {
-                units += backslashes + other.len_utf16();
-                backslashes = 0;
-            }
-        }
-    }
-    if argument.is_empty() || argument.contains([' ', '\t']) {
-        units + 2 * backslashes + 2
-    } else {
-        units + backslashes
-    }
 }
 
 fn owned_flag(arg: &str) -> Option<&str> {
@@ -937,6 +924,11 @@ mod tests {
         assert!(message.contains(&expected), "{message}");
     }
 
+    fn assert_certified(help: &str) {
+        let (caps, _) = probe(known_version(), answered("", help));
+        assert_eq!(caps.expect("this help certifies"), certified(), "{help}");
+    }
+
     #[test]
     fn the_version_and_help_probes_carry_distinct_identities_in_order() {
         assert_ne!(probe_ordinal::VERSION, probe_ordinal::HELP);
@@ -1081,6 +1073,62 @@ mod tests {
     }
 
     #[test]
+    fn only_an_item_of_the_first_parenthesised_list_advertises_a_value() {
+        let listed = "(text, json, stream-json) (default text)";
+        for described in [
+            "(text, json); stream-json was removed",
+            "(text, json) (default stream-json)",
+            "stream-json was removed (text, json)",
+            "(text, json, once stream-json)",
+            "(text, json, stream-json",
+            "(text, json,\n  stream-json)",
+            "(text, json,\n        --input-format, stream-json)",
+        ] {
+            let help = HELP.replace(listed, described);
+            assert_missing(&help, "--output-format stream-json");
+        }
+
+        let only_the_default = HELP.replace("(text, stream-json)", "(stream-json)");
+        assert!(only_the_default.contains("stream-json (default text)"));
+        assert_missing(&only_the_default, "--input-format text");
+    }
+
+    #[test]
+    fn a_list_wrapped_across_lines_advertises_its_values() {
+        for wrapped in [
+            "\n        (text, json, stream-json)",
+            "(text, json,\n        stream-json)",
+            "(text,\n   json,\n        stream-json\n    )",
+        ] {
+            assert_certified(&HELP.replace("(text, json, stream-json)", wrapped));
+        }
+        assert_certified(&HELP.replace("medium|high", "medium|\n        high"));
+    }
+
+    #[test]
+    fn an_option_is_declared_by_each_comma_separated_name_that_opens_its_entry() {
+        let named = |names: &str| HELP.replace("  --model ", &format!("  {names} "));
+        for names in [
+            "-m, --model",
+            "-m,--model",
+            "--model, -m",
+            "-m, --llm, --model=NAME",
+            "-m, --model: NAME",
+        ] {
+            assert_certified(&named(names));
+        }
+        for names in [
+            "--other --model",
+            "--other, name, --model",
+            "--other NAME, --model",
+            "--other=NAME, --model",
+        ] {
+            assert_missing(&named(names), "--model");
+        }
+        assert_certified(&HELP.replace("  --output-format ", "  -o, --output-format "));
+    }
+
+    #[test]
     fn a_mention_in_another_options_description_declares_nothing() {
         let renamed = HELP
             .replace("--resume ", "--reopen ")
@@ -1214,7 +1262,7 @@ mod tests {
     fn an_extra_argument_may_not_name_a_flag_this_adapter_owns() {
         let owned = "dangerously-skip-permissions settings mode sandbox model effort \
                      output-format input-format disable-slash-commands resume conversation \
-                     continue print prompt prompt-interactive p r c i";
+                     continue print prompt prompt-interactive p r c i m";
         let mut run = task_run(PermissionMode::ReadOnly);
         for name in owned.split(' ') {
             for flag in [format!("--{name}"), format!("-{name}")] {
@@ -1245,83 +1293,75 @@ mod tests {
     #[test]
     fn settings_over_the_inline_bound_are_refused_with_their_length() {
         let mut run = task_run(PermissionMode::Edit);
-        run.gate_cmds = vec!["x".repeat(16_270)];
-        assert_eq!(built(&run).last().map(String::len), Some(16_384));
+        run.gate_cmds = vec!["x".repeat(8_078)];
+        assert_eq!(built(&run).last().map(String::len), Some(8_192));
         run.gate_cmds[0].push('x');
         let one_over = refused(&run);
 
         run.gate_cmds = (0..160)
             .map(|index| format!("echo {index} {}", "x".repeat(900)))
             .collect();
-        for (message, length) in [(one_over, "16385"), (refused(&run), "147352")] {
+        for (message, length) in [(one_over, "8193"), (refused(&run), "147352")] {
             assert!(message.contains(length), "{message}");
-            assert!(message.contains("16384"), "{message}");
+            assert!(message.contains("8192"), "{message}");
         }
     }
 
-    #[test]
-    fn quotes_that_outgrow_the_windows_bound_are_refused_under_the_settings_bound() {
+    fn extra(argument: String) -> TaskRun {
         let mut run = task_run(PermissionMode::Edit);
-        run.gate_cmds = vec![format!("echo {}", "\"\"".repeat(4_066))];
-        let settings = session_settings(&run).expect("the settings fit their own bound");
-        assert_eq!(settings.len(), 16_383);
-        let message = refused(&run);
-        assert!(message.contains("32794"), "{message}");
-        assert!(message.contains("32767"), "{message}");
+        run.profile.extra_args = vec![argument];
+        run
+    }
+
+    fn resumed(session: String) -> TaskRun {
+        let mut run = task_run(PermissionMode::Edit);
+        run.resume_session = Some(session);
+        run
     }
 
     #[test]
-    fn a_command_line_is_passed_at_the_windows_bound_and_refused_one_unit_over() {
-        let extra = |argument: String| {
-            let mut run = task_run(PermissionMode::Edit);
-            run.profile.extra_args = vec![argument];
-            run
-        };
-        let resumed = |session: String| {
-            let mut run = task_run(PermissionMode::Edit);
-            run.resume_session = Some(session);
-            run
-        };
-        let emoji = |count: usize| "\u{1F600}".repeat(count);
+    fn arguments_are_passed_at_their_byte_bound_and_refused_one_byte_over() {
+        let emoji = "\u{1F600}".repeat(3_934);
         for (at_the_bound, one_over) in [
-            (extra("x".repeat(32_495)), extra("x".repeat(32_496))),
-            (extra(emoji(16_247) + "x"), extra(emoji(16_248))),
-            (resumed("x".repeat(32_486)), resumed("x".repeat(32_487))),
+            (extra("x".repeat(15_738)), extra("x".repeat(15_739))),
+            (extra(format!("{emoji}xx")), extra(format!("{emoji}xxx"))),
+            (resumed("x".repeat(15_728)), resumed("x".repeat(15_729))),
         ] {
-            let units = windows_command_line_utf16_units("agy", &built(&at_the_bound));
-            assert_eq!(units, 32_767);
+            let args = built(&at_the_bound);
+            let counted: usize = args.iter().map(|arg| arg.len() + 2).sum();
+            assert_eq!(counted, 16_000);
+
             let message = refused(&one_over);
-            assert!(message.contains("32768"), "{message}");
-            assert!(message.contains("32767"), "{message}");
+            for said in [
+                "16001 bytes",
+                "at most 16000",
+                "on every system",
+                "leaves room for the program path",
+                "Shorten the gate commands or `extra_args`",
+                "select a different agent",
+            ] {
+                assert!(message.contains(said), "{message}");
+            }
         }
     }
 
     #[test]
-    fn a_windows_command_line_is_measured_as_it_is_quoted() {
-        for (argument, quoted) in [
-            ("plain", "plain"),
-            ("", r#""""#),
-            ("a b", r#""a b""#),
-            ("a\tb", "\"a\tb\""),
-            ("a\nb", "a\nb"),
-            (r#"{"a":1}"#, r#"{\"a\":1}"#),
-            (r#"a\"b"#, r#"a\\\"b"#),
-            (r#"a\\"b"#, r#"a\\\\\"b"#),
-            (r"C:\dir\", r"C:\dir\"),
-            (r"C:\a dir\\", r#""C:\a dir\\\\""#),
-            ("\u{e9}", "\u{e9}"),
-            ("\u{1F600}", "\u{1F600}"),
+    fn a_run_that_leaves_no_room_for_a_windows_program_path_is_refused() {
+        let quoted = |pairs: usize| {
+            let mut run = task_run(PermissionMode::Edit);
+            run.gate_cmds = vec![format!("echo {}", "\"\"".repeat(pairs))];
+            run
+        };
+        for (run, length, bound) in [
+            (extra("x".repeat(32_495)), "32757", "16000"),
+            (resumed("x".repeat(32_486)), "32758", "16000"),
+            (quoted(4_062), "16367", "8192"),
+            (quoted(4_066), "16383", "8192"),
         ] {
-            let line = format!("agy {quoted}");
-            let units = windows_command_line_utf16_units("agy", &[argument.to_owned()]);
-            assert_eq!(units, line.encode_utf16().count() + 1, "{line}");
+            let message = refused(&run);
+            assert!(message.contains(length), "{message}");
+            assert!(message.contains(bound), "{message}");
         }
-
-        let args = ["--model", "", "a b"].map(str::to_owned);
-        let units = windows_command_line_utf16_units(r"C:\Program Files\agy.exe", &args);
-        let line = r#""C:\Program Files\agy.exe" --model "" "a b""#;
-        assert_eq!(units, line.encode_utf16().count() + 1);
-        assert_eq!(windows_command_line_utf16_units("agy", &[]), 4);
     }
 
     fn model_flags(model: &str, effort: Option<Effort>) -> Result<String, UpstrokeError> {
