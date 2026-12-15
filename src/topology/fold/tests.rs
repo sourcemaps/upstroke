@@ -7757,6 +7757,12 @@ fn a_budget_exceeded_with_a_zero_or_negative_ceiling_is_refused() {
 
     for (budget, label, limit_usd, spent_usd) in [
         (BudgetKind::Run, "zero run ceiling", 0.0, 0.0),
+        (
+            BudgetKind::Run,
+            "zero run ceiling with positive spend",
+            0.0,
+            0.75,
+        ),
         (BudgetKind::Run, "negative zero run ceiling", -0.0, 0.0),
         (
             BudgetKind::Run,
@@ -7777,7 +7783,25 @@ fn a_budget_exceeded_with_a_zero_or_negative_ceiling_is_refused() {
             -2.0,
         ),
         (BudgetKind::Task, "zero task ceiling", 0.0, 0.0),
+        (
+            BudgetKind::Task,
+            "zero task ceiling with positive spend",
+            0.0,
+            1.25,
+        ),
         (BudgetKind::Task, "negative task ceiling", -0.5, 0.0),
+        (
+            BudgetKind::Task,
+            "negative task ceiling with positive spend",
+            -0.5,
+            2.0,
+        ),
+        (
+            BudgetKind::Task,
+            "negative task ceiling with lower spend",
+            -0.5,
+            -1.0,
+        ),
     ] {
         let FoldError::InconsistentRecord { kind, detail } =
             refuse(&fold, &breach(budget, limit_usd, spent_usd))

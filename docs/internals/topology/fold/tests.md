@@ -2254,10 +2254,12 @@ finiteness refusal that names what is wrong with them.
 ## `fn a_budget_exceeded_with_a_zero_or_negative_ceiling_is_refused() {`
 
 A zero or negative `limit_usd` is finite and can satisfy
-`spent_usd >= limit_usd` (including `0.0 / 0.0`), so neither the
-finiteness clause nor the ordering clause rejects it. The positive
-ceiling guard fires before the spend-versus-ceiling comparison for both
-`Run` and `Task` budgets, while accepting `f64::MIN_POSITIVE` and larger
+`spent_usd >= limit_usd` (such as a `0.0` ceiling with `0.0` or positive
+spend), so neither the finiteness clause nor the ordering clause rejects
+it. Including positive-spend rows prevents a spend-keyed guard from
+passing, and lower-spend negative rows confirm the positive ceiling
+guard fires before the spend-versus-ceiling comparison for both `Run`
+and `Task` budgets, while accepting `f64::MIN_POSITIVE` and larger
 positive ceilings.
 
 ## `fn a_wait_never_elapses_under_a_halt_or_a_budget_stop()` › `let base = sha("base");`
