@@ -107,9 +107,12 @@ pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
 /// Analyzes captured inputs into the parsed plan, the loaded configuration, each task's routing
 /// chain and the gates.
 ///
-/// Along the way it checks the task graph, the pins and the Antigravity efforts. Gates come from
-/// the configuration when it defines them, else `gates::derive` finds them under
-/// `opts.config_root`. Every warning gathered on the way is returned in the result.
+/// Along the way it checks the task graph and the pins. On a fresh run (`EngineLimits::Fresh` or
+/// `EngineLimits::Topology`) it also checks the Antigravity worker efforts. A resume skips that
+/// check: it keeps the bindings and efforts its run recorded, which today's configuration may no
+/// longer match, and the adapter still checks each command it builds. Gates come from the
+/// configuration when it defines them, else `gates::derive` finds them under `opts.config_root`.
+/// Every warning gathered on the way is returned in the result.
 ///
 /// # Errors
 ///
@@ -120,8 +123,8 @@ pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
 ///   dependency cycle.
 /// - `UpstrokeError::Config`, naming the repository configuration path, when a pin names an
 ///   agent with no adapter in this build.
-/// - `UpstrokeError::Refused` when an Antigravity model in a task's routing chain does not
-///   support the implementation effort of its tier.
+/// - `UpstrokeError::Refused` when, on a fresh run, an Antigravity model in a task's routing
+///   chain does not support the implementation effort of its tier.
 ///
 /// A parse refusal, and every error after the plan parses, carries the warnings gathered so far
 /// as `UpstrokeError::WithWarnings` when there are any.
@@ -155,8 +158,14 @@ pub fn analyze_captured(
         .iter()
         .map(|t| route::resolve(t, &config))
         .collect();
-    if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
-        return Err(error.with_warnings(all_warnings));
+    let fresh = matches!(
+        opts.engine_limits,
+        config::EngineLimits::Fresh | config::EngineLimits::Topology
+    );
+    if fresh {
+        if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
+            return Err(error.with_warnings(all_warnings));
+        }
     }
     let gates_from_config = config.gates.is_some();
     let gates = match &config.gates {
@@ -1262,6 +1271,44 @@ mod tests {
             &bundle.warnings.join("\n"),
             &["unknown annotation attribute `wibble`"],
         );
+    }
+
+    #[test]
+    fn only_a_fresh_run_is_refused_for_an_unsupported_antigravity_worker_effort() {
+        let mut options = opts_with(
+            WIDGET_PLAN,
+            "[routing]\nimplement = { chain = [\"small\"] }\n\n\
+             [[pins]]\ntier = \"small\"\nagent = \"antigravity\"\n\
+             model = \"gemini-4-hydrogen\"\neffort = \"max\"\n",
+        );
+        let captured = CapturedInputs::capture(&options);
+
+        for limits in [config::EngineLimits::Fresh, config::EngineLimits::Topology] {
+            options.engine_limits = limits;
+            assert_names(
+                &refused(analyze_captured(&captured, &options)),
+                &[
+                    "task `widget` cannot run at tier `small`",
+                    "`gemini-4-hydrogen`",
+                    "effort `max`",
+                    "supported levels: low, medium, high, xhigh.",
+                ],
+            );
+        }
+
+        for limits in [
+            config::EngineLimits::SequentialResume,
+            config::EngineLimits::SequentialResumeWithRecordedGates,
+            config::EngineLimits::TopologyResume,
+        ] {
+            options.engine_limits = limits;
+            let analysis = analyze_captured(&captured, &options)
+                .unwrap_or_else(|error| panic!("{limits:?} re-checked today's pin: {error}"));
+            assert_eq!(
+                analysis.chains[0].rungs[0].binding.model, "gemini-4-hydrogen",
+                "{limits:?}"
+            );
+        }
     }
 
     #[test]
