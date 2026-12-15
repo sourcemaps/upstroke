@@ -6,10 +6,13 @@
     clippy::disallowed_macros
 )]
 
+use std::collections::VecDeque;
+
 use thiserror::Error;
 
 use super::protocol::{
-    Answer, Binding, Close, CloseAnswer, Deny, Grant, Refusal, Request, Time, Token, parse_request,
+    Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Refusal, Request, Time,
+    Token, parse_close, parse_request,
 };
 
 pub const UNKNOWN_RESET_HOLD_SECONDS: u64 = 600;
@@ -55,6 +58,7 @@ pub struct Unfollowed;
 pub struct Ledger {
     grants_given: u64,
     open: Vec<OpenGrant>,
+    closed: VecDeque<ClosedGrant>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,6 +66,15 @@ struct OpenGrant {
     seq: u64,
     request: Request,
     grant: Grant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ClosedGrant {
+    seq: u64,
+    request: Request,
+    grant: Grant,
+    close: Close,
+    closed: Closed,
 }
 
 impl Ledger {
@@ -75,8 +88,8 @@ impl Ledger {
                 Answer::Grant(grant) => self.apply_grant(request, grant),
                 Answer::Wait(_) | Answer::Deny(_) => Ok(()),
             },
-            Record::Closed { answer, .. } => match answer {
-                CloseAnswer::Closed(_) => Err(Unfollowed),
+            Record::Closed { close, answer } => match answer {
+                CloseAnswer::Closed(closed) => self.apply_closed(close, closed),
                 CloseAnswer::Deny(_) => Ok(()),
             },
             Record::Refused { .. } => Ok(()),
@@ -94,6 +107,7 @@ impl Ledger {
     pub fn decide(&self, line: &[u8], now: Time, pools: &[Listed]) -> Record {
         let request = match parse_request(line) {
             Ok(request) => request,
+            Err(Refusal::UnknownType) => return self.decide_close(line, now),
             Err(refusal) => return Record::Refused { refusal, at: now },
         };
         let work = &request.work;
@@ -129,6 +143,62 @@ impl Ledger {
             as_of: None,
         });
         Record::Asked { request, answer }
+    }
+
+    fn decide_close(&self, line: &[u8], now: Time) -> Record {
+        let close = match parse_close(line) {
+            Ok(close) => close,
+            Err(refusal) => return Record::Refused { refusal, at: now },
+        };
+        let id = &close.grant;
+        if self.open.iter().any(|open| open.grant.grant == *id) {
+            let answer = CloseAnswer::Closed(Closed {
+                grant: id.clone(),
+                at: now,
+            });
+            return Record::Closed { close, answer };
+        }
+        let kept = self.closed.iter().find(|kept| kept.grant.grant == *id);
+        let reason = match kept {
+            Some(kept) if kept.close == close => {
+                let answer = CloseAnswer::Closed(kept.closed.clone());
+                return Record::Closed { close, answer };
+            }
+            Some(_) => "closed-otherwise",
+            None => "unknown-grant",
+        };
+        let answer = CloseAnswer::Deny(CloseDeny {
+            reason: reason_token(reason),
+            at: now,
+            as_of: None,
+        });
+        Record::Closed { close, answer }
+    }
+
+    fn apply_closed(&mut self, close: &Close, closed: &Closed) -> Result<(), Unfollowed> {
+        let id = &close.grant;
+        if closed.grant != *id {
+            return Err(Unfollowed);
+        }
+        let place = self.open.iter().position(|open| open.grant.grant == *id);
+        if let Some(idx) = place {
+            let open = self.open.remove(idx);
+            self.closed.push_back(ClosedGrant {
+                seq: open.seq,
+                request: open.request,
+                grant: open.grant,
+                close: close.clone(),
+                closed: closed.clone(),
+            });
+            while self.closed.len() > MAX_CLOSED_GRANTS {
+                self.closed.pop_front();
+            }
+            return Ok(());
+        }
+        match self.closed.iter().find(|kept| kept.grant.grant == *id) {
+            Some(kept) if kept.close == *close && kept.closed == *closed => Ok(()),
+            Some(_) | None => Err(Unfollowed),
+        }
     }
 
     fn apply_grant(&mut self, request: &Request, grant: &Grant) -> Result<(), Unfollowed> {
