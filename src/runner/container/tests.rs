@@ -4445,6 +4445,11 @@ const SOCKET_CONSTRUCTORS: &[&str] = &[
     "std::net::UdpSocket::bind",
 ];
 
+// `Pipes` is a module, so its functions take no receiver.
+const NAMED_PIPES: &str = "windows_sys::Win32::System::Pipes::";
+// Under these paths only, `Type::func(` inside a longer name is not a call.
+const WHOLE_NAME_PATHS: &[&str] = &["std::net::", "std::os::unix::net::", NAMED_PIPES];
+
 fn denied_call_needles() -> Vec<(String, Vec<String>)> {
     let denylist = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(crate::effects::CLIPPY_TOML),
@@ -4472,7 +4477,10 @@ fn denied_call_needles() -> Vec<(String, Vec<String>)> {
         let mut forms = Vec::new();
         if let Some(penult) = segments.len().checked_sub(2).map(|at| segments[at]) {
             forms.push(format!("{penult}::{last}("));
-            if penult.starts_with(char::is_uppercase) && !SOCKET_CONSTRUCTORS.contains(&path) {
+            if penult.starts_with(char::is_uppercase)
+                && !SOCKET_CONSTRUCTORS.contains(&path)
+                && !path.starts_with(NAMED_PIPES)
+            {
                 forms.push(format!(".{last}("));
             }
         } else {
@@ -4481,9 +4489,19 @@ fn denied_call_needles() -> Vec<(String, Vec<String>)> {
         needles.push((path.to_owned(), forms));
     }
     assert!(
-        needles.len() > 50,
+        needles.len() > 72,
         "only {} denied methods were read out of clippy.toml",
         needles.len()
+    );
+    let parsed: toml::Value = toml::from_str(&denylist).expect("the denylist parses");
+    let rows = parsed
+        .get("disallowed-methods")
+        .and_then(toml::Value::as_array)
+        .expect("the disallowed-methods rows");
+    assert_eq!(
+        needles.len(),
+        rows.len(),
+        "each `disallowed-methods` row must be written `path = \"`, or this census skips it"
     );
     needles
 }
@@ -4491,8 +4509,25 @@ fn denied_call_needles() -> Vec<(String, Vec<String>)> {
 fn denied_calls_in(source: &str) -> BTreeMap<String, usize> {
     let code = crate::effects::blank_comments_and_strings(source);
     let mut found = BTreeMap::new();
+    let inside_a_name = |at: usize| {
+        code.get(..at)
+            .and_then(|before| before.chars().next_back())
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    };
     for (path, forms) in denied_call_needles() {
-        let count: usize = forms.iter().map(|form| code.matches(form).count()).sum();
+        let whole_name = WHOLE_NAME_PATHS
+            .iter()
+            .any(|prefix| path.starts_with(prefix));
+        let counted =
+            |form: &str, at: usize| !whole_name || form.starts_with('.') || !inside_a_name(at);
+        let count: usize = forms
+            .iter()
+            .map(|form| {
+                code.match_indices(form)
+                    .filter(|(at, _)| counted(form, *at))
+                    .count()
+            })
+            .sum();
         if count > 0 {
             found.insert(path, count);
         }
@@ -4596,13 +4631,13 @@ fn socket_constructors_are_counted_by_their_type_path_only() {
         let func = segments.next().expect("a function segment");
         let ty = segments.next().expect("a type segment");
         assert_eq!(
-            denied_calls_in(&format!("{ty}::{func}();")),
-            BTreeMap::from([((*path).to_owned(), 1)]),
+            denied_calls_in(&format!("{ty}::{func}();")).get(*path),
+            Some(&1),
             "`{path}` is counted once, through `{ty}::{func}(`"
         );
         assert_eq!(
-            denied_calls_in(&format!("x.{func}();")),
-            BTreeMap::new(),
+            denied_calls_in(&format!("x.{func}();")).get(*path),
+            None,
             "`{path}` takes no receiver, so `.{func}(` is not a call of it"
         );
     }
@@ -4615,6 +4650,16 @@ fn socket_constructors_are_counted_by_their_type_path_only() {
         denied_calls_in("x.create();").get("std::fs::File::create"),
         Some(&1),
         "`std::fs::File::create` is not a socket constructor, so it keeps its receiver form"
+    );
+    assert_eq!(
+        denied_calls_in("MockUnixStream::pair();").get("std::os::unix::net::UnixStream::pair"),
+        None,
+        "`MockUnixStream` is another type, so its `pair` is not a socket call"
+    );
+    assert_eq!(
+        denied_calls_in("MockFile::create();").get("std::fs::File::create"),
+        Some(&1),
+        "only socket and named-pipe rows need the whole type name"
     );
 }
 
