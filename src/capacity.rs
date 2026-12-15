@@ -13,6 +13,7 @@ use crate::ladder::{AttemptFailure, FailureKind, FailureOrigin};
 use crate::topology::events::TopologyEvent;
 
 pub mod evidence;
+pub mod handler;
 pub mod machine;
 pub mod protocol;
 pub mod usage;
