@@ -377,3 +377,152 @@ fn grant_id(seq: u64) -> Token {
         None => Refusal::Malformed.reason(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::capacity::protocol::Profile;
+
+    const T1: u64 = 1_796_706_000;
+    const T2: u64 = 1_796_706_600;
+    const T3: u64 = 1_796_707_200;
+
+    fn tok(text: &str) -> Token {
+        Token::new(text).expect("a listed token")
+    }
+
+    fn ts(unix_seconds: u64) -> Time {
+        Time::from_unix(unix_seconds).expect("a listed time")
+    }
+
+    fn listed(agent: &str, pool: &str, profile: Option<&str>) -> Listed {
+        let profile = profile.map(|text| Profile::new(text).expect("a listed profile"));
+        let binding = Binding {
+            pool: Name::of(pool),
+            profile,
+        };
+        Listed {
+            agent: tok(agent),
+            binding,
+        }
+    }
+
+    fn request_line(work: &str, agent: &str) -> String {
+        let request = Request {
+            work: tok(work),
+            class: tok("build"),
+            agent: tok(agent),
+            model: Name::of("claude-opus"),
+            expected: None,
+            session: None,
+        };
+        request.render()
+    }
+
+    fn close_line(grant: &str, outcome: Outcome) -> String {
+        let close = Close {
+            grant: tok(grant),
+            outcome,
+            cost: None,
+        };
+        close.render()
+    }
+
+    fn decide_and_apply(ledger: &mut Ledger, line: &str, now: u64, pools: &[Listed]) -> String {
+        let record = ledger.decide(line.as_bytes(), ts(now), pools);
+        ledger.apply(&record).expect("a decision applies");
+        record.line()
+    }
+
+    #[test]
+    fn the_first_listed_pool_of_the_agent_is_granted() {
+        let pools = [
+            listed("codex", "pool-x", Some("/home/u/.codex-x")),
+            listed("claude", "pool-a", Some("/home/u/.claude-a")),
+            listed("claude", "pool-b", Some("/home/u/.claude-b")),
+        ];
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+    }
+
+    #[test]
+    fn a_pool_with_no_profile_is_granted_with_a_null_profile() {
+        let pools = [
+            listed("claude", "pool-a", None),
+            listed("claude", "pool-b", Some("/home/u/.claude-b")),
+        ];
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+    }
+
+    #[test]
+    fn an_agent_with_no_listed_pool_is_granted_no_pool() {
+        let other = [listed("codex", "pool-x", Some("/home/u/.codex-x"))];
+        let lists: [&[Listed]; 2] = [&other, &[]];
+        let line = request_line("w-1", "claude");
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        for pools in lists {
+            let mut ledger = Ledger::new();
+            let granted = decide_and_apply(&mut ledger, &line, T1, pools);
+            assert_eq!(granted, expected, "{pools:?}");
+        }
+    }
+
+    #[test]
+    fn grant_ids_count_every_grant_given() {
+        let mut ledger = Ledger::new();
+        let first = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &first, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = close_line("g-0001", Outcome::Held);
+        let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let second = request_line("w-2", "claude");
+        let granted = ledger.decide(second.as_bytes(), ts(T3), &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted.line(), expected);
+    }
+
+    #[test]
+    fn a_repeated_request_is_answered_with_the_same_grant() {
+        let pools = [listed("claude", "pool-a", Some("/home/u/.claude-a"))];
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let repeated = ledger.decide(line.as_bytes(), ts(T2), &pools);
+        assert_eq!(repeated.line(), expected);
+    }
+}
