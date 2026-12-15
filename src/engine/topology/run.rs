@@ -893,13 +893,16 @@ pub fn verified(
         // arm: every manager access is attempted again until its deadline, and a
         // registration still in the way refuses as `UpstrokeError::RegistryRefused`,
         // so the command ends resumably, with the transaction open and nothing
-        // appended (`PR11-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`). A
-        // genuine checkout failure after takeover also refuses
+        // appended for the transaction itself (any already-charged review passes
+        // are still recorded via `merge_verification_charged` before returning;
+        // `PR11-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`). A genuine
+        // checkout failure after takeover also refuses
         // (`PR329-A-GENUINE-CHECKOUT-FAILURE-AFTER-THE-TAKEOVER-REFUSES`). What still
-        // reaches this arm is an external prune deleting a registration after add
-        // (`PR329-AN-EXTERNAL-PRUNE-DELETES-AN-ENGINE-WORKTREES-REGISTRATION`, e.g.
-        // `PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD`). An attempt's judgement is not
-        // mapped here: its Git error is the pipeline's, and the command ends
+        // reaches this arm includes a proposed commit with no tree or a failed
+        // candidate diff, as well as an external prune deleting a registration after
+        // add (`PR329-AN-EXTERNAL-PRUNE-DELETES-AN-ENGINE-WORKTREES-REGISTRATION`,
+        // e.g. `PR11-HOST-AGENT-PRUNE-RACES-AN-ENGINE-ADD`). An attempt's judgement
+        // is not mapped here: its Git error is the pipeline's, and the command ends
         // resumably.
         Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {
             kind: InfrastructureKind::Other {

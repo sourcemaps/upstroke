@@ -970,6 +970,9 @@ const QUESTION_BOUND: Duration = Duration::from_secs(60);
 #[derive(Debug, Clone, Default)]
 pub struct DockerCli {
     trace: ContainerTrace,
+    /// Per container: each attached client started by `start_attached` and not
+    /// yet settled (`settle_delivery` / `settle_removed_client`), shared across
+    /// all `DockerCli` clones so whichever clone collects or removes settles it.
     deliveries: Arc<Mutex<BTreeMap<String, ClientRecord>>>,
     /// Per container: the processes a bounded question about it started and could not establish
     /// gone (`hold_unresolved`), read by every later settlement of that container.
@@ -1499,6 +1502,10 @@ enum ClientSettlement {
     Unresolved(String),
 }
 
+/// One attached container start's client: its funnel stop flag and supervisor
+/// thread handle, kept until taken by `into_end`. Intentionally has no `Drop`
+/// (the funnel bounds the client on its deadline + backstop even if dropped
+/// unsettled).
 #[derive(Debug)]
 struct AttachedClient {
     stop: Arc<AtomicBool>,

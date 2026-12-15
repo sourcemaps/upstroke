@@ -838,14 +838,15 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
   # path loop (reviews/findings/*, docs/internals/*, empty src/*.rs) and the live
   # c5_scan_retired_markers invocation (clean, retired pointer, unreadable file).
   c5_repo="$(mktemp -d)"
-  git -C "$c5_repo" init -q
+  git_c5() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C "$c5_repo" "$@"; }
+  git_c5 init -q
   mkdir -p "$c5_repo/src" "$c5_repo/docs/internals" "$c5_repo/reviews/findings"
   printf '%s\n' '//! Regular module documentation.' > "$c5_repo/src/lib.rs"
-  git -C "$c5_repo" add src/lib.rs
+  git_c5 add src/lib.rs
 
   c5_probe() {  # c5_probe <label> <want:pass|fail> <substr>
     local label="$1" want="$2" needle="$3" status=0 out=''
-    out="$( failed=0; c5_check_repo "$c5_repo" 2>&1; exit "$failed" )" || status=$?
+    out="$( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; failed=0; c5_check_repo "$c5_repo" 2>&1; exit "$failed" )" || status=$?
     if [[ "$want" == pass ]]; then
       (( status == 0 )) || error "C5 fixture ($label) unexpectedly failed (status=$status): ${out//$'\n'/ | }"
     else
@@ -857,14 +858,14 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
   c5_probe "clean-repo" pass ""
 
   printf '%s\n' '# stale' > "$c5_repo/docs/internals/stale.md"
-  git -C "$c5_repo" add docs/internals/stale.md
+  git_c5 add docs/internals/stale.md
   c5_probe "docs-internals-path" fail "docs/internals/ was retired"
-  git -C "$c5_repo" rm -qf docs/internals/stale.md
+  git_c5 rm -qf docs/internals/stale.md
 
   printf '%s\n' '# old' > "$c5_repo/reviews/findings/old.md"
-  git -C "$c5_repo" add reviews/findings/old.md
+  git_c5 add reviews/findings/old.md
   c5_probe "reviews-findings-path" fail "reviews/findings/ was moved"
-  git -C "$c5_repo" rm -qf reviews/findings/old.md
+  git_c5 rm -qf reviews/findings/old.md
 
   printf '%s\n' '//! Extended notes: `docs/internals/lib.md`' > "$c5_repo/src/lib.rs"
   c5_probe "live-retired-marker" fail 'retired `//! Extended notes:` pointer'
@@ -872,9 +873,9 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
   rm -f "$c5_repo/src/lib.rs"
   c5_probe "live-grep-read-error" fail "grep exited "
 
-  git -C "$c5_repo" rm -qf src/lib.rs
+  git_c5 rm -qf src/lib.rs
   printf '%s\n' 'readme' > "$c5_repo/README.md"
-  git -C "$c5_repo" add README.md
+  git_c5 add README.md
   c5_probe "no-tracked-src-rs" fail "found no tracked src/*.rs files"
 
   rm -rf "$c5_repo"

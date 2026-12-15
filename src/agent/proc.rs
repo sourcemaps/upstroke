@@ -1749,15 +1749,24 @@ mod termination {
     }
 
     struct State {
+        /// Supervisors that entered before spawn but have not yet registered a pid.
         spawning: usize,
+        /// Active isolated process groups. A signal lease pins the numeric pgid
+        /// until the monitor has delivered its snapshot's signal, so `finish`
+        /// cannot reap the leader and expose that pgid for reuse first.
         groups: Vec<RegisteredGroup>,
+        /// Set by the monitor before it kills groups; no later spawn may begin.
         terminating: bool,
+        /// Set before a suspend snapshot and cleared only after continuation;
+        /// new launches wait outside the lock for the complete transition.
         suspending: bool,
         guard: Guard,
     }
 
     struct RegisteredGroup {
         pgid: i32,
+        /// Active monitor signal leases pinning `pgid` against premature removal
+        /// and reaping until signal delivery completes.
         signal_leases: usize,
     }
 
@@ -1920,6 +1929,9 @@ mod termination {
                     ),
                 });
             }
+            // Wait until no monitor signal lease pins `pgid` before returning so
+            // the caller's `child.wait()` cannot reap the leader and allow pgid
+            // reuse while the monitor still holds a snapshot naming it.
             loop {
                 let mut locked = self
                     .state
@@ -4938,9 +4950,16 @@ mod termination {
         true
     }
 
+    /// `docker` argument vectors rendered on the parent side before any fork.
+    /// After fork, the reaper may call only async-signal-safe functions and
+    /// cannot allocate or format argv; a `CString`'s heap buffer does not move
+    /// when the owning struct moves, so the raw pointers in `ps_argv` remain
+    /// valid as long as `_ps` stays alive.
     struct ReaperContainers {
         program: std::ffi::CString,
+        /// Backing `CString` storage kept alive for the raw pointers in `ps_argv`.
         _ps: Vec<std::ffi::CString>,
+        /// NULL-terminated `argv` for `docker ps …`, pointing into `_ps`.
         ps_argv: Vec<*const libc::c_char>,
         /// For a backstop that holds nothing while its coordinator lives
         /// ([`BackstopHold::BeforeActing`]): the exclusion it establishes at
@@ -5482,6 +5501,11 @@ mod termination {
             return 0;
         }
         if pid == 0 {
+            // SAFETY: post-fork child calls only async-signal-safe functions
+            // (`dup2`, `close`, `execv`, `_exit`). `containers.program` and the
+            // `CString` buffers owned by `containers._ps` that `containers.ps_argv`
+            // points into were allocated before fork and stay alive and immutable
+            // for the `execv` call; `ps_argv` is NULL-terminated.
             unsafe {
                 if fds[1] != 1 && libc::dup2(fds[1], 1) < 0 {
                     libc::_exit(127);

@@ -16551,7 +16551,7 @@ const TEMP_FOLDS_CASE: &str = "UPSTROKE_TEST_TEMP_FOLDS_CASE";
 /// `f4a351be`, where the Windows leg was the `winguest` step of the
 /// self-hosted guest, retired on 2026-11-20).
 /// Anywhere the variable is not `1` the branch is observed, not required:
-/// on a case-sensitive volume — the ubuntu leg, the build box the ten gates
+/// on a case-sensitive volume — the ubuntu leg, the build box the nine gates
 /// run on, a developer whose `TMPDIR` is a case-sensitive APFS volume — the
 /// native assertion is `false == false`, which any implementation that
 /// answers `false` there satisfies, the round-2 name filter included, and

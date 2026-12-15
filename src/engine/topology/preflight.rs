@@ -197,7 +197,9 @@ impl<'a> RunPreflight<'a> {
 }
 
 impl RunnerPreflight for RunPreflight<'_> {
-    /// Certify every configured pool profile before starting or resuming a run.
+    /// Run pre-flight certification before resuming a run: reject unusable pool
+    /// profiles, probe the recorded shell, and probe each recorded agent CLI
+    /// and its sign-in.
     ///
     /// Every invocation registered before a refusal is settled with one
     /// exception: a probe whose process the Runner could not establish as ended

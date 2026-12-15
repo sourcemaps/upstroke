@@ -1008,7 +1008,7 @@ pub(super) mod oracles {
                 assert_eq!(
                     flattened.contains(claim),
                     preserves_length,
-                    "{heading}: the notes stating \"{claim}\" is {}, while the helper preserving \
+                    "{heading}: the inline docs stating \"{claim}\" is {}, while the helper preserving \
                      its input's length is {preserves_length}",
                     flattened.contains(claim)
                 );

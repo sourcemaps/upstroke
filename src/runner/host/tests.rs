@@ -4910,6 +4910,19 @@ pub(crate) mod inherited_writer {
         }
     }
 
+    /// Owns one forked child's lifetime. `hold_inherited_descriptors` forks it
+    /// from a separate thread so it inherits this process's descriptors as a
+    /// fork in another harness thread would. The child closes its copy of the
+    /// parent's socket endpoint, writes one readiness byte, then blocks reading
+    /// its own endpoint; it exits 0 on EOF (released) and 1 otherwise, including
+    /// when its 60-second read timeout expires (the parent endpoint also reads
+    /// with a 60-second timeout so readiness is bounded).
+    ///
+    /// `Drop` is the release: it shuts down the write half of the parent's
+    /// endpoint (read as EOF by the child on success and failure alike), then
+    /// waits for that exact pid (never a group), retrying on `EINTR`. Outside a
+    /// panic it requires the release, the reap, and a zero exit status so the
+    /// holder must have completed its socket protocol.
     struct HeldFork {
         pid: libc::pid_t,
         release: UnixStream,
@@ -6991,9 +7004,8 @@ fn the_comment_block_extractor_separates_an_absent_item_from_an_absent_comment()
 /// moved the `HostRunner` lock protocol out of the source at `929019ca`,
 /// leaving the two `Mutex` fields with no adjacent account of what they
 /// protect, in which order they are taken, how long each guard is held, or
-/// what a failure leaves behind. §13 makes a §10 protocol the concurrency
-/// standard's to place *at* the site and explicitly does not excuse a module
-/// that has a notes file; §6 requires a lock's protected invariant and, where
+/// what a failure leaves behind. §10 and §13 place a lock protocol *at* the
+/// site; §6 requires a lock's protected invariant and, where
 /// there is more than one, its acquisition order. PR #156 put the protocol
 /// back at `21e32e65`. Nothing then held it there, so the next prose migration
 /// could take it away again in the same silence: this pins the placement.

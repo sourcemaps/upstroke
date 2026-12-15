@@ -6373,7 +6373,7 @@ mod tests {
         ] {
             assert!(
                 section.contains(pin),
-                "the notes must state that {proposition}; looked for {pin:?} in:\n{section}"
+                "the inline docs must state that {proposition}; looked for {pin:?} in:\n{section}"
             );
         }
 
