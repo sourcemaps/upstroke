@@ -381,7 +381,7 @@ fn grant_id(seq: u64) -> Token {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capacity::protocol::Profile;
+    use crate::capacity::protocol::{MAX_LINE_BYTES, Profile, UsdMicros};
 
     const T1: u64 = 1_796_706_000;
     const T2: u64 = 1_796_706_600;
@@ -407,16 +407,19 @@ mod tests {
         }
     }
 
-    fn request_line(work: &str, agent: &str) -> String {
-        let request = Request {
+    fn request(work: &str, agent: &str) -> Request {
+        Request {
             work: tok(work),
             class: tok("build"),
             agent: tok(agent),
             model: Name::of("claude-opus"),
             expected: None,
             session: None,
-        };
-        request.render()
+        }
+    }
+
+    fn request_line(work: &str, agent: &str) -> String {
+        request(work, agent).render()
     }
 
     fn close_line(grant: &str, outcome: Outcome) -> String {
@@ -524,5 +527,190 @@ mod tests {
         assert_eq!(granted, expected);
         let repeated = ledger.decide(line.as_bytes(), ts(T2), &pools);
         assert_eq!(repeated.line(), expected);
+    }
+
+    #[test]
+    fn a_request_that_differs_for_an_open_work_is_work_open() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let asked = request("w-1", "claude");
+        let differing = [
+            Request {
+                class: tok("review"),
+                ..asked.clone()
+            },
+            Request {
+                agent: tok("codex"),
+                ..asked.clone()
+            },
+            Request {
+                model: Name::of("claude-sonnet"),
+                ..asked.clone()
+            },
+            Request {
+                expected: UsdMicros::new(250_000),
+                ..asked.clone()
+            },
+            Request {
+                session: Some(Name::of("s-1")),
+                ..asked
+            },
+        ];
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":"w-1","reason":"work-open","#,
+            r#""at":"2026-12-08T05:10:00Z","as_of":null}"#,
+        );
+        for differs in differing {
+            let line = differs.render();
+            let denied = ledger.decide(line.as_bytes(), ts(T2), &[]);
+            assert_eq!(denied.line(), expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_closed_work_may_ask_again() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = close_line("g-0001", Outcome::Held);
+        let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let other = Request {
+            work: tok("w-1"),
+            class: tok("review"),
+            agent: tok("codex"),
+            model: Name::of("claude-sonnet"),
+            expected: UsdMicros::new(250_000),
+            session: Some(Name::of("s-1")),
+        };
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        for again in [line, other.render()] {
+            let asked = ledger.decide(again.as_bytes(), ts(T3), &[]);
+            assert_eq!(asked.line(), expected, "{again}");
+        }
+    }
+
+    #[test]
+    fn a_line_no_reader_takes_is_denied_with_the_readers_reason() {
+        let ledger = Ledger::new();
+        let at = ts(T1);
+        let long = "x".repeat(MAX_LINE_BYTES + 1);
+        let refused = ledger.decide(long.as_bytes(), at, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"line-too-long","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(refused.line(), expected);
+        let refused = ledger.decide(&[0xff], at, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unreadable","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(refused.line(), expected);
+        let version = r#"{"protocol":2,"type":"request"}"#;
+        let refused = ledger.decide(version.as_bytes(), at, &[]);
+        let refusal = Refusal::UnsupportedVersion { found: 2 };
+        assert_eq!(refused, Record::Refused { refusal, at });
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unsupported-version","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(refused.line(), expected);
+        let malformed = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"malformed","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        let untyped = r#"{"protocol":1}"#;
+        let refused = ledger.decide(untyped.as_bytes(), at, &[]);
+        assert_eq!(refused.line(), malformed);
+        let grant = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        let refused = ledger.decide(grant.as_bytes(), at, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unknown-type","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(refused.line(), expected);
+        let line = request_line("w-1", "claude");
+        let unknown = line.replace('}', r#","color":"red"}"#);
+        let refused = ledger.decide(unknown.as_bytes(), at, &[]);
+        assert_eq!(refused.line(), malformed);
+        let close = r#"{"protocol":1,"type":"close","grant":"g-0001"}"#;
+        let refused = ledger.decide(close.as_bytes(), at, &[]);
+        let refusal = Refusal::Malformed;
+        assert_eq!(refused, Record::Refused { refusal, at });
+        assert_eq!(refused.line(), malformed);
+    }
+
+    #[test]
+    fn a_close_is_read_when_the_request_reader_calls_its_type_unknown() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = Close {
+            grant: tok("g-0001"),
+            outcome: Outcome::Held,
+            cost: UsdMicros::new(1_250_000),
+        };
+        let line = close.render();
+        let record = ledger.decide(line.as_bytes(), ts(T2), &[]);
+        let closed = Closed {
+            grant: tok("g-0001"),
+            at: ts(T2),
+        };
+        let answer = CloseAnswer::Closed(closed);
+        assert_eq!(record, Record::Closed { close, answer });
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(record.line(), expected);
+    }
+
+    #[test]
+    fn no_decision_depends_on_a_grants_age() {
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let later = T1 + 10 * 365 * 86_400;
+        let repeated = ledger.decide(line.as_bytes(), ts(later), &[]);
+        assert_eq!(repeated.line(), expected);
+        let close = close_line("g-0001", Outcome::Held);
+        let closed = ledger.decide(close.as_bytes(), ts(later), &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2036-12-05T05:00:00Z"}"#,
+        );
+        assert_eq!(closed.line(), expected);
     }
 }
