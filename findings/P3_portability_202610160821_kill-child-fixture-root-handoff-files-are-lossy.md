@@ -38,9 +38,10 @@ Every line read at `62bbbb43` (`~/orch-pr11/logs/pr11_g6_filing1/sites-at-master
 - #332's C10 pair, merged to master at `84992a1b6` and already lossless via `hand_the_kill_root_off` and
   `the_handed_off_kill_root` (`src/engine/topology/coordinator.rs:13334`-`:13365` at `300bb20b2`), sharing
   `KILL_HANDOFF` with pair 1.
-- Pipe-borne JSON fixture-root transfers from `container_coordinator_child` (`src/engine/topology/coordinator.rs:14563`,
-  `:17242`, `:21524`-`:21525` written with `to_string_lossy`, parsed back at `:15186`, `:17286`, `:21584` as of
-  `300bb20b2`): same encoding-loss class over a pipe rather than a handoff file; noted here so the sweep can decide
+- Pipe-borne JSON fixture-root transfers from `container_coordinator_child` (`src/engine/topology/coordinator.rs:14563`
+  and `:17242` written with `to_string_lossy` and parsed back at `:15186` and `:17286`, plus `:21525` `private`
+  written with `to_string_lossy` and parsed back at `:21584`, while `:21524` `root` is not read back — all lines as
+  of `300bb20b2`): same encoding-loss class over a pipe rather than a handoff file; noted here so the sweep can decide
   whether to include them.
 
 ## Evidence

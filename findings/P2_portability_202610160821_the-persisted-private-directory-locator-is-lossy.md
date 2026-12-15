@@ -110,9 +110,11 @@ no lower grade is taken to unblock anything.
 - `PR7-STD-PRIVATE-ROOT-NO-CONTAINMENT`: the same recorded locator, for symlink and absolute-path containment.
 - `PR7-STD-OWNERSHIP-PROOF-UNCANONICAL`: a lossy rendering of the public path in the ownership proof's fallback.
 - `G6-KILL-CHILD-PATH-ENV-UNICODE` and `G6-KILL-ROOT-HANDOFF-LOSSY`: test-side encoding losses that a non-UTF-8
-  `TMPDIR` meets before this one for the un-repaired kill tests in those inventories. A kill test whose handoff and
-  env read are already lossless (such as #332's C10, merged at `84992a1b6`), or whose two test-side findings are
-  repaired, meets this finding next when its run puts its private directory under such a `TMPDIR`.
+  `TMPDIR` generally meets before this one for the un-repaired kill tests in those inventories (except where a
+  parent's in-process setup meets this locator refusal before spawning its child, as `G6-KILL-CHILD-PATH-ENV-UNICODE`
+  notes for row 7). A kill test whose handoff and env read are already lossless (such as #332's C10, merged at
+  `84992a1b6`), or whose two test-side findings are repaired, meets this finding next when its run puts its private
+  directory under such a `TMPDIR`.
 - `INV07G6-REG-001`, #332's ledger row: the INV-07 repair round's ruling separated this limitation from it.
 
 Neither PR7-STD finding duplicates this one, and neither is claimed to cover it.
