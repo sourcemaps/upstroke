@@ -95,10 +95,38 @@ impl CapturedInputs {
     }
 }
 
+/// Snapshots the plan and configuration files `opts` names, then analyzes them with
+/// `analyze_captured`.
+///
+/// # Errors
+///
+/// Fails as `analyze_captured` does. Taking the snapshots cannot fail: a read error is kept in
+/// the snapshot and reported when the analysis reads it.
 pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
     analyze_captured(&CapturedInputs::capture(opts), opts)
 }
 
+/// Analyzes captured inputs into the parsed plan, the loaded configuration, each task's routing
+/// chain and the gates.
+///
+/// Along the way it checks the task graph, the pins and the Antigravity efforts. Gates come from
+/// the configuration when it defines them, else `gates::derive` finds them under
+/// `opts.config_root`. Every warning gathered on the way is returned in the result.
+///
+/// # Errors
+///
+/// - `UpstrokeError::Io` when the plan file was absent, could not be read, or is not UTF-8.
+/// - `UpstrokeError::Parse` when no plan adapter recognizes the plan or it yields no tasks.
+/// - The configuration's own error when it does not load (see `config::load_captured`).
+/// - `UpstrokeError::Validation` for a duplicate task id, a dependency on an unknown id, or a
+///   dependency cycle.
+/// - `UpstrokeError::Config`, naming the repository configuration path, when a pin names an
+///   agent with no adapter in this build.
+/// - `UpstrokeError::Refused` when an Antigravity model in a task's routing chain does not
+///   support the implementation effort of its tier.
+///
+/// A parse refusal, and every error after the plan parses, carries the warnings gathered so far
+/// as `UpstrokeError::WithWarnings` when there are any.
 pub fn analyze_captured(
     captured: &CapturedInputs,
     opts: &ValidateOptions,
@@ -214,6 +242,18 @@ fn check_worker_efforts(
     Ok(())
 }
 
+/// Validates the plan and configuration `opts` names and builds its `Report`.
+///
+/// The report holds a row per task, from its routing chain and any second opinion, plus the
+/// strategy, capacity, review and effort echoes and the gate names. Reviews are planned by
+/// `review::plan_for` over the built-in adapters. Gate resolution is previewed into the warnings,
+/// and pool capacity is gathered only when pools are configured; neither can fail the call.
+///
+/// # Errors
+///
+/// Fails as `analyze` does, or with the `UpstrokeError::Refused` that `review::plan_for` returns,
+/// which then carries the warnings gathered so far as `UpstrokeError::WithWarnings` when there
+/// are any.
 pub fn run(opts: &ValidateOptions) -> Result<Report, UpstrokeError> {
     let analysis = analyze(opts)?;
     let mut warnings = analysis.warnings;

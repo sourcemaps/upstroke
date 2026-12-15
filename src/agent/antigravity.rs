@@ -1,4 +1,4 @@
-//! Extended notes: `docs/internals/agent/antigravity.md`
+//! Adapter for the Antigravity CLI (`agy`), which runs Google's Gemini models as upstroke agents.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -19,6 +19,8 @@ use crate::ir::{Effort, Outcome, OutcomeStatus, PermissionMode, Usage};
 use crate::runner::{CommandSpec, Runner};
 use crate::util;
 
+/// The agent id that selects this adapter: `AgentAdapter::id` returns it and `agent::by_id`
+/// matches it.
 pub const ADAPTER_ID: &str = "antigravity";
 
 const CLI: &str = "agy";
@@ -74,6 +76,13 @@ mod probe_ordinal {
     pub const HELP: u32 = 1;
 }
 
+/// The `AgentAdapter` for the Antigravity CLI (`agy`).
+///
+/// Probing runs `agy --version` and `agy --help`, and refuses the CLI unless both finish cleanly,
+/// a version is printed, and the help advertises every flag and value this adapter passes and
+/// every effort level. A built command carries the run's permissions inline as `--settings` JSON,
+/// so no settings file is written, and the prompt goes on standard input. Parsing reads the
+/// `stream-json` events; discovery starts no process.
 pub struct AntigravityAdapter;
 
 impl AgentAdapter for AntigravityAdapter {
@@ -240,6 +249,29 @@ fn advertises_subcommand(help: &str, name: &str) -> bool {
         .any(|line| line.split_whitespace().next() == Some(name))
 }
 
+/// Builds the arguments `agy` runs with for `run`; neither the program name nor the prompt is
+/// among them.
+///
+/// In order: `--output-format stream-json`, `--input-format text`, `--disable-slash-commands`,
+/// `--model` with the profile's model, `--effort` when the profile asks for one and the model's
+/// name does not fix it, `--settings` with the session settings as inline JSON, `--resume` for a
+/// resumed session, and last the profile's `extra_args` as given. The settings set
+/// `toolPermission` to `request-review`; they deny a read-only run every file write and command,
+/// and allow an edit run exactly its gate commands while denying `curl` and `wget`.
+///
+/// # Errors
+///
+/// Returns `UpstrokeError::Refused` when:
+/// - `validate_effort` refuses the profile's model and effort;
+/// - an `extra_args` entry names a flag this adapter reserves, such as `--model`, `--settings`,
+///   `--resume` or `-p`, with one dash or two and with or without `=value`;
+/// - an edit run has a gate command that is blank or contains `*`, `)`, a carriage return or a
+///   line feed;
+/// - the session settings are longer than 16,384 bytes;
+/// - the command line, quoted for Windows and with its terminating NUL, is longer than 32,767
+///   UTF-16 units, which is checked on every system.
+///
+/// Returns `UpstrokeError::Agent` if the session settings cannot be serialized.
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     let profile = &run.profile;
     validate_effort(&profile.model, profile.effort)?;
@@ -326,6 +358,20 @@ fn owned_flag(arg: &str) -> Option<&str> {
     OWNED_FLAGS.contains(&name).then_some(flag)
 }
 
+/// Checks that `model` can run at `effort` on the Antigravity CLI: the check `build_args` makes
+/// first, available without a `TaskRun`.
+///
+/// Only the Gemini bases `gemini-4-neon`, `gemini-4-hydrogen` and `gemini-4-carbon` are checked.
+/// Their names may fix an effort with a suffix such as `-high`; every other model accepts any
+/// effort, and `None` asks for none.
+///
+/// # Errors
+///
+/// Returns `UpstrokeError::Refused` when:
+/// - the effort the name fixes or, without a suffix, the requested `effort` is one the base does
+///   not support: `gemini-4-carbon` supports `low`, `medium` and `high`, and the other two also
+///   `xhigh`;
+/// - the name fixes one effort and `effort` requests a different one.
 pub(crate) fn validate_effort(model: &str, effort: Option<Effort>) -> Result<(), UpstrokeError> {
     resolve_effort(model, effort).map(|_| ())
 }

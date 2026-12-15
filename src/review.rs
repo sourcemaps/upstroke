@@ -274,6 +274,27 @@ pub fn obliged_lenses(bindings: ReviewBindings<'_>) -> Vec<Lens> {
         .collect()
 }
 
+/// Resolves who reviews `plan`'s tasks under `cfg`.
+///
+/// The primary reviewer is `cfg`'s pin for the review tier (frontier unless `cfg` names one), or
+/// else the catalog's example binding for that tier. Both the alternative, chosen only when
+/// `cfg.review_cross_family` is set, and every second opinion are the first catalogued model of
+/// the review tier outside the primary's family whose agent `has_adapter` accepts. A task gets a
+/// second opinion when one of its path hints matches a `[[routing.overrides]]` entry that sets
+/// `second_opinion`. Advisory warnings, such as an uncatalogued primary or a task in `chains`
+/// that could run on its own reviewer, are pushed onto `warnings`. With review disabled, the
+/// result is `ReviewPlan::default` with an empty second-opinion slot per task.
+///
+/// # Errors
+///
+/// Returns `UpstrokeError::Refused` when:
+/// - review is disabled but a task matches an override that asks for a second opinion;
+/// - a task needs a second opinion but the primary is not in the capability catalog, so its
+///   model family is unknown;
+/// - a task needs a second opinion but no catalogued model of the review tier outside the
+///   primary's family has an agent `has_adapter` accepts;
+/// - a primary, alternative or second-opinion reviewer on the Antigravity adapter does not
+///   support `cfg`'s review effort, as `agent::antigravity::validate_effort` decides.
 pub fn plan_for(
     plan: &Plan,
     chains: &[ResolvedChain],
