@@ -886,13 +886,15 @@ to this runner and [`TEST_JOBS`]' rows to every other. Measured,
 
 ## `pub(super) const TEST_WINDOWS_HOSTED_JOB: &str = "test-windows-hosted";`
 
-The job that runs the Windows suite, on every event: a pull request, a push
-to `master` and a merge-queue entry alike. It is a matrix of twenty-two legs on
+The job that runs the Windows suite on every full run: every push to `master`,
+every merge-queue entry, and every pull request that does not qualify for the
+[`FINDINGS_GATES_JOB`] fast path. It is a matrix of twenty-two legs on
 GitHub's `windows-latest`, each on a runner of its own. Each leg installs
 [`GOLDEN_IMAGE_TOOLCHAIN`] with `clippy` at step 1 and then runs
 [`TEST_WINDOWS_HOSTED_SCRIPTS`]: one shard of the suite, on the pinned
 compiler, against that shard's share of 1700, the floor the whole suite was
-held to as one job. The job declares no `needs:` and no `if:`, and no other
+held to as one job. The job declares `needs: [classify]` and
+`if:` pinned to [`HEAVY_GATE_CONDITION`], and no other
 job runs the suite.
 `the_hosted_windows_shards_run_the_suite_on_the_compiler_they_install`
 holds the job to the oracle and its install to the version the suite step
@@ -980,8 +982,11 @@ predicted at.
 
 The aggregate reads the twenty-two legs through one result,
 `needs.test-windows-hosted.result`, as it reads the `test-linux`,
-`test-macos` and `msrv` matrices through one result each, and it accepts `success` alone from it, as
-from every gate ([`AGGREGATE_SCRIPT`]). `fail-fast` is `false`, so a failed
+`test-macos` and `msrv` matrices through one result each, and on every full run
+(every push, merge-queue entry, and non-findings-only pull request) it accepts
+`success` alone from it, as from every heavy gate ([`AGGREGATE_SCRIPT`]); only a
+`pull_request` classified `findings_only` accepts `skipped` once
+[`FINDINGS_GATES_JOB`] succeeds. `fail-fast` is `false`, so a failed
 leg does not cancel the others before they report. What GitHub gives a
 matrix whose leg did not finish is observed, not a rule stated here: a leg
 GitHub cancelled without a runner made its matrix `abandoned` and the
@@ -1001,7 +1006,8 @@ process it starts where it piped Cargo; what the two runs showed, and what is in
 from it, is under [`WINDOWS_SHARD_WITNESS`].
 
 The job is recognised by its id, runs on [`TEST_WINDOWS_PLATFORM`] as a
-scalar, and carries no condition. Measured,
+scalar, and carries `needs: [classify]` and `if:` pinned to
+[`HEAVY_GATE_CONDITION`]. Measured,
 `MUT-TEST-WINDOWS-HOSTED-RENAMED-AWAY`,
 `MUT-TEST-WINDOWS-HOSTED-ON-THE-GUEST`,
 `MUT-TEST-WINDOWS-HOSTED-CONDITIONED` and
@@ -1526,9 +1532,13 @@ and a pin refuses it outright. The pin is not its own oracle: the loop's gate
 list is re-derived from `needs:` below and compared, so this literal being a
 faithful copy is itself checked against the job graph.
 
-Every gate must succeed, the hosted shards among them, on every event. One
-loop names the seven gates and fails for any result of any of them but
-`success`, so a skipped `test-windows-hosted` is red like any skipped gate.
+`classify` must succeed on every event. On `merge_group`, `push`, and every pull
+request whose mode is not `findings_only`, the `else` loop names all seven heavy
+gates (the hosted Windows shards among them) and fails for any result other than
+`success`, so a skipped `test-windows-hosted` is red like any skipped gate. Only
+when `EVENT_NAME=pull_request` and `CLASSIFY_MODE=findings_only` does the fast
+branch require `FINDINGS_GATES_RESULT=success` and allow the seven heavy gates
+to be `skipped` (or `success`, never failed, cancelled, or abandoned).
 Until 2026-11-20 the script set two Windows suite jobs aside, the guest's
 and the hosted one, and required exactly one of them to succeed and the
 other to be skipped, because the picker sent a run to one. With the guest
@@ -1537,21 +1547,22 @@ Linux and macOS suites are two gates, `TEST_LINUX` and `TEST_MACOS`, where
 the one `test` job was `TEST`; `MUT-AGGREGATE-DROPS-TEST-MACOS` measures the
 aggregate losing one of them.
 `the_aggregate_requires_the_hosted_windows_shards_and_every_other_gate`
-runs the workflow's script with every gate succeeding, and with each gate in
-turn failed, cancelled, skipped or abandoned. Measured, by that test on the
-workflow's own script and, as a pin, by
+runs the workflow's script across both full runs (`merge_group`, `push`,
+`pull_request` with `full`/empty/unknown mode — plus `merge_group`/`push` even
+if `CLASSIFY_MODE=findings_only`) and `findings_only` pull requests, checking
+every failure, cancellation, skip, and abandonment case. Measured, by that test
+on the workflow's own script and, as a pin, by
 `MUT-AGGREGATE-ACCEPTS-THE-HOSTED-SHARDS-SKIPPED`.
 
-## `pub(super) const GATE_JOB_FIELDS: [&str; 4] = ["name", "runs-on", "steps", "timeout-minutes"];`
+## `pub(super) const GATE_JOB_FIELDS: [&str; 6] =`
 
 The fields a platform Clippy job may declare -- an equality, not a denylist.
 
-`if:` and `continue-on-error:` are absent by construction rather than by
-enumeration, which is the difference between this and the whitespace-
-normalised `if: false` search it replaces: that search could not refuse
-`if: ${{ false }}`, an `env`-driven expression, or any disabling form nobody
-had thought of. An unknown field is refused, so the next one costs a review
-rather than a finding.
+`needs:` and `if:` are pinned by value (`[classify]` and [`HEAVY_GATE_CONDITION`]) so a finding-record-only
+`pull_request` may run [`FINDINGS_GATES_JOB`] instead of the heavy Rust matrix while `merge_group`,
+`push`, and all non-`findings_only` pull requests unconditionally run every platform gate.
+`continue-on-error:` remains absent by construction rather than by enumeration, and any `if:` other
+than [`HEAVY_GATE_CONDITION`] is refused outright (`MUT-GATE-JOB-DISABLED`, `MUT-GATE-JOB-DISABLED-EXPRESSION`).
 
 ## `pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];`
 
@@ -1652,40 +1663,41 @@ The fields the aggregate declares. `if:` is *required* here and pinned to
 `always()` below: without it a failed dependency skips the aggregate, which
 leaves the required context missing rather than red.
 
-## `pub(super) const TEST_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const TEST_JOB_FIELDS: [&str; 7] = [`
 
 The fields each of [`TEST_JOBS`]' jobs declares. Each is pinned by value as
-well: `name` by [`TEST_JOB_NAME`], `runs-on` by the row's runner, a literal,
+well: `needs` by `[classify]`, `if` by [`HEAVY_GATE_CONDITION`], `name` by [`TEST_JOB_NAME`],
+`runs-on` by the row's runner, a literal,
 `timeout-minutes` by [`TEST_TIMEOUT_MINUTES`], `strategy`, whole, by the
 legs the row derives, and the steps' scripts by [`TEST_SCRIPTS`].
 
-## `pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const TEST_WINDOWS_HOSTED_JOB_FIELDS: [&str; 7] = [`
 
-The fields [`TEST_WINDOWS_HOSTED_JOB`] declares: the same five as `test-linux`
-and `test-macos`, each pinned by value as well. `name` is held to
+The fields [`TEST_WINDOWS_HOSTED_JOB`] declares: the same seven as `test-linux`
+and `test-macos`, each pinned by value as well. `needs` is held to `[classify]`, `if` to
+[`HEAVY_GATE_CONDITION`], `name` to
 [`TEST_WINDOWS_HOSTED_NAME`], `runs-on` to [`TEST_WINDOWS_PLATFORM`] and
 `timeout-minutes` to [`TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES`]. `strategy`
 carries the twenty-two legs and is required, not admitted: without it the job is
 one leg whose `matrix` expressions are empty. Its contents are pinned whole
 by `windows_shard_matrix_complaints` in `super::workflow`.
 
-`needs:` and `if:` are refused like any field the set leaves out. Until
-2026-11-20 the set had seven fields and required both, pinned to the
-picker's `hosted` answer. The job now waits for no answer, and an `if:` on
-it is a Windows suite some event does not run. `continue-on-error:` is
-absent by construction, as everywhere in this contract. Measured,
+`continue-on-error:` is absent by construction, as everywhere in this contract, and any `if:` other
+than [`HEAVY_GATE_CONDITION`] (which keeps `merge_group`, `push`, and non-`findings_only` PRs
+unconditional) is refused. Measured,
 `MUT-TEST-WINDOWS-HOSTED-CONDITIONED`, and
 `MUT-JOB-PERMISSIONS-ON-THE-HOSTED-SHARDS`, whose key this set refuses as
 well as the permission scan.
 
-## `pub(super) const MSRV_JOB_FIELDS: [&str; 5] =`
+## `pub(super) const MSRV_JOB_FIELDS: [&str; 7] = [`
 
 The fields the MSRV leg declares. The same shape as the Linux and macOS test jobs, and named
 separately because the reason one of its absences matters is its own.
 
 `continue-on-error:` is the field this refuses that nothing else would have.
 A *disabled* leg (`if: false`) still reports `skipped` to the aggregate,
-whose loop demands `success` and fails; an *absolved* leg reports `success`
+whose full-run loop demands `success` and fails on every push, merge-queue
+entry, and non-findings-only pull request; an *absolved* leg reports `success`
 after its check failed, so the aggregate reads success, `upstroke-ci` settles
 green, and the floor `CODING_STANDARDS.md` §2 publishes went unverified on
 all three platforms at once.
@@ -1903,3 +1915,23 @@ library twice: once as a library, and once as a test harness with `test`
 set. Coverage asks whether **some** invocation compiles the body, so the
 valuations are enumerated rather than merged -- merging them would make
 `all(test, not(test))` look reachable.
+
+## `pub(super) const FINDINGS_GATES_JOB: &str = "findings-gates";`
+
+The narrow fast-path job that runs all six `.github/scripts/test-*.sh` shell
+gates on `pull_request` events classified `findings_only` by `classify`
+(`.github/scripts/classify-ci-paths.sh`). `ci_findings_gates_job_complaints`
+pins its field set ([`FINDINGS_GATES_JOB_FIELDS`]), `needs: [classify]`, its
+`if:` condition (`github.event_name == 'pull_request' && needs.classify.outputs.mode == 'findings_only'`),
+runner, timeout, input-free checkout, Python 3.12 setup, and complete six-gate
+invocation list.
+
+## `pub(super) const HEAVY_GATE_CONDITION: &str =`
+
+The exact `if:` expression pinned on all seven heavy native jobs (`lint`,
+`lint-windows`, `lint-macos`, `msrv`, `test-linux`, `test-macos`, and
+`test-windows-hosted`):
+`github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'`.
+Every `merge_group`, `push`, and non-`findings_only` `pull_request` evaluates
+this expression to `true` unconditionally; any edit that weakens or removes it
+is refused by the workflow oracle.

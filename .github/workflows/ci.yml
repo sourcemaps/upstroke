@@ -10,7 +10,14 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-    types: [opened, edited, synchronize, reopened]
+    # `edited` is intentionally omitted here because workflow-level concurrency
+    # (`cancel-in-progress: true`) cancels in-flight runs before job `if:` runs.
+    # Omitting `edited` lets PR title/body edits re-run `pr-policy.yml` only
+    # without cancelling or repeating full CI on an unchanged commit. Because
+    # GitHub also sends `edited` on base-branch retargets, a PR retargeted to
+    # `master` receives `upstroke-pr-policy` only and fails closed (missing
+    # required `upstroke-ci`) until a push or close/reopen triggers a fresh run.
+    types: [opened, synchronize, reopened]
   # The merge queue builds each entry on the head of its base plus the entries
   # queued ahead of it, and lands exactly the commit these contexts passed on;
   # a branch is never brought up to date by hand to merge (MAINTAINING.md,
@@ -32,6 +39,52 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
+  # Fail-closed path classifier for the narrow finding-record-only PR fast path
+  # (MAINTAINING.md). Non-`pull_request` events (`merge_group`, `push`) always
+  # emit `mode=full`; any git/parse/SHA failure fails this job and turns
+  # `upstroke-ci` red.
+  classify:
+    name: classify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.classify.outputs.mode }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: classify
+        name: Classify changed paths
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: bash .github/scripts/classify-ci-paths.sh
+
+  # Fast PR-event gate set when `classify` proves the PR changes exclusively
+  # top-level severity-named finding records (`findings/P[0-3]_*.md`). Runs all
+  # six shell gates without installing or compiling Rust; `merge_group` and
+  # `push` still run the full native CI matrix.
+  findings-gates:
+    name: findings-gates
+    needs: [classify]
+    if: github.event_name == 'pull_request' && needs.classify.outputs.mode == 'findings_only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: bash .github/scripts/test-release-record.sh
+      - run: bash .github/scripts/test-pr-policy.sh
+      - run: bash .github/scripts/test-pr-ledger-evidence.sh
+      - run: bash .github/scripts/test-docs-consistency.sh
+      - run: bash .github/scripts/test-internals-notes.sh
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - run: bash .github/scripts/test-pr-ready-audit.sh
+
   # 30 minutes a leg, on every lane. While the macOS suite ran whole its
   # leg had 45 and ubuntu's had 30. In two merge-queue entries of one head
   # on 2026-10-29, runs 40834103792 and 40838006947, `test (macos-latest)`
@@ -114,6 +167,8 @@ jobs:
   # and the limit the Linux leg already had.
   test-linux:
     name: test (${{ matrix.leg }})
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -277,6 +332,8 @@ jobs:
   # comment states, applied to this job's legs on their own.
   test-macos:
     name: test (${{ matrix.leg }})
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: macos-latest
     timeout-minutes: 30
     strategy:
@@ -421,10 +478,11 @@ jobs:
               exit !ok
             }' "$log" || { echo "the container capability record is missing or its framing is incomplete" >&2; exit 1; }
 
-  # The Windows suite, on every lane: a pull request, a push to master and a
-  # merge-queue entry alike run it here, one suite in twenty-two shards, each a leg
-  # of this job's matrix on a windows-latest runner of its own. It is no
-  # longer a twin for the runs a picker sent off a self-hosted guest; the
+  # The Windows suite, on every non-findings-only run: every push to master,
+  # every merge-queue entry, and every pull request that does not qualify for
+  # the `findings-gates` fast path runs it here, one suite in twenty-two shards,
+  # each a leg of this job's matrix on a windows-latest runner of its own. It is
+  # no longer a twin for the runs a picker sent off a self-hosted guest; the
   # guest's history is below.
   #
   # The compiler. Step 1 installs `1.97.1`, not `stable`: the compiler the
@@ -546,8 +604,11 @@ jobs:
   # before they report. The aggregate reads the twenty-two legs through one
   # result, `needs.test-windows-hosted.result`, as it reads the
   # `test-linux`, `test-macos` and `msrv` matrices through one result each,
-  # and it accepts `success` alone
-  # from it, as from every gate. What GitHub gives a matrix whose leg did
+  # and on every full run (every push, every merge-queue entry, and every
+  # non-findings-only pull request) it accepts `success` alone from it, as from
+  # every heavy gate; only a `pull_request` classified `findings_only` accepts
+  # `skipped` from the heavy gates once `findings-gates` succeeds. What GitHub
+  # gives a matrix whose leg did
   # not finish is observed, not a rule stated here: a leg GitHub cancelled
   # without a runner made its matrix `abandoned` and the aggregate red, in
   # runs 44114671287 (`msrv`) and 44149091955 (`test`, the one job the Linux
@@ -577,6 +638,8 @@ jobs:
   # the process is not established.
   test-windows-hosted:
     name: test (windows-latest, ${{ matrix.shard }})
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: windows-latest
     timeout-minutes: 40
     strategy:
@@ -845,6 +908,8 @@ jobs:
   # 2026-11-24, was seen in effect.
   msrv:
     name: msrv (Rust 1.85, ${{ matrix.target }})
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
@@ -891,6 +956,8 @@ jobs:
   # log names which.
   lint-windows:
     name: lint (windows)
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -933,6 +1000,8 @@ jobs:
   # native again, for the reason the comment above `msrv` gives.
   lint-macos:
     name: lint (macos)
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -947,6 +1016,8 @@ jobs:
 
   lint:
     name: lint
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -982,15 +1053,19 @@ jobs:
   # the external rule pointed at an aggregate means adding a platform or
   # splitting a gate cannot silently leave GitHub protecting yesterday's job
   # names. `always()` makes a failed or cancelled dependency produce a failed
-  # aggregate instead of a missing required check that never settles. Every
-  # gate must succeed, `test-windows-hosted` among them, on every event.
+  # aggregate instead of a missing required check that never settles. `classify`
+  # must succeed on every event. On `merge_group`, `push`, and every pull
+  # request whose `classify` mode is not `findings_only`, every heavy gate must
+  # succeed (`test-windows-hosted` among them), so a skipped `test-windows-hosted`
+  # is red like any skipped gate. Only on a `pull_request` classified
+  # `findings_only` may the seven heavy gates be `skipped` (or `success`, never
+  # failed/cancelled/abandoned), and then `findings-gates` must succeed.
   # Until 2026-11-20 the aggregate required exactly one of two Windows suite
   # jobs, the guest's or the hosted one, to succeed and the other to be
-  # skipped; with the guest retired, a skipped `test-windows-hosted` is red
-  # like any skipped gate. `test-windows-hosted` is a matrix, read through
-  # one result as `test-linux`, `test-macos` and `msrv` are, and the rule
-  # accepts `success`
-  # alone from it. What GitHub gives a matrix whose leg did not finish is
+  # skipped; with the guest retired, `test-windows-hosted` is the sole Windows
+  # suite job. `test-windows-hosted` is a matrix, read through one result as
+  # `test-linux`, `test-macos` and `msrv` are, and every full run accepts
+  # `success` alone from it. What GitHub gives a matrix whose leg did not finish is
   # observed: a leg GitHub cancelled without a runner made its matrix
   # `abandoned` and the aggregate red, in runs 44114671287 (`msrv`) and
   # 44149091955 (`test`, before the split). No hosted shard has been lost
@@ -1000,13 +1075,17 @@ jobs:
   merge-gate:
     name: upstroke-ci
     if: always()
-    needs: [lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]
+    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require every gate
         shell: bash
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          CLASSIFY_MODE: ${{ needs.classify.outputs.mode }}
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
+          FINDINGS_GATES_RESULT: ${{ needs.findings-gates.result }}
           LINT_RESULT: ${{ needs.lint.result }}
           LINT_WINDOWS_RESULT: ${{ needs.lint-windows.result }}
           LINT_MACOS_RESULT: ${{ needs.lint-macos.result }}
@@ -1016,12 +1095,31 @@ jobs:
           TEST_WINDOWS_HOSTED_RESULT: ${{ needs.test-windows-hosted.result }}
         run: |
           failed=0
-          for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
-            result_var="${gate}_RESULT"
-            result="${!result_var}"
-            if [[ "$result" != "success" ]]; then
-              echo "$gate did not succeed: $result" >&2
+          if [[ "$CLASSIFY_RESULT" != "success" ]]; then
+            echo "CLASSIFY did not succeed: $CLASSIFY_RESULT" >&2
+            failed=1
+          fi
+          if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "findings_only" ]]; then
+            if [[ "$FINDINGS_GATES_RESULT" != "success" ]]; then
+              echo "FINDINGS_GATES did not succeed: $FINDINGS_GATES_RESULT" >&2
               failed=1
             fi
-          done
+            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+              result_var="${gate}_RESULT"
+              result="${!result_var}"
+              if [[ "$result" != "skipped" && "$result" != "success" ]]; then
+                echo "$gate did not skip or succeed on findings_only PR: $result" >&2
+                failed=1
+              fi
+            done
+          else
+            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+              result_var="${gate}_RESULT"
+              result="${!result_var}"
+              if [[ "$result" != "success" ]]; then
+                echo "$gate did not succeed: $result" >&2
+                failed=1
+              fi
+            done
+          fi
           exit "$failed"

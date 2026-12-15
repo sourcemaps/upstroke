@@ -6529,27 +6529,140 @@ mod merge_gate_answers {
         };
 
         let mut wrong = Vec::new();
-        let every_gate: Vec<(&str, &str)> = gates.iter().map(|name| (*name, "success")).collect();
-        if !passes(&every_gate) {
-            wrong.push("every gate succeeded: the aggregate failed".to_owned());
-        }
-        for gate in &gates {
+        let heavy_gates: Vec<&str> = gates
+            .iter()
+            .copied()
+            .filter(|name| {
+                name.ends_with("_RESULT")
+                    && *name != "CLASSIFY_RESULT"
+                    && *name != "FINDINGS_GATES_RESULT"
+            })
+            .collect();
+        assert!(
+            heavy_gates.contains(&HOSTED) && heavy_gates.len() > 1,
+            "the aggregate does not read the hosted Windows shards and sibling heavy gates: \
+             {heavy_gates:?}"
+        );
+
+        for (event, mode) in [
+            ("merge_group", "full"),
+            ("push", "full"),
+            ("pull_request", "full"),
+            ("pull_request", ""),
+            ("pull_request", "unknown"),
+        ] {
+            let mut env: Vec<(&str, &str)> = vec![
+                ("EVENT_NAME", event),
+                ("CLASSIFY_MODE", mode),
+                ("CLASSIFY_RESULT", "success"),
+                ("FINDINGS_GATES_RESULT", "skipped"),
+            ];
+            for gate in &heavy_gates {
+                env.push((*gate, "success"));
+            }
+            if !passes(&env) {
+                wrong.push(format!(
+                    "event={event} mode={mode}: classify and every heavy gate succeeded, but the \
+                     aggregate failed"
+                ));
+            }
             for result in NOT_SUCCESS {
-                let results: Vec<(&str, &str)> = gates
-                    .iter()
-                    .map(|name| (*name, if name == gate { result } else { "success" }))
-                    .collect();
-                if passes(&results) {
+                let mut bad = env.clone();
+                bad[2].1 = result;
+                if passes(&bad) {
                     wrong.push(format!(
-                        "`{gate}` was `{result}` and every other gate succeeded: the aggregate \
-                         passed"
+                        "event={event} mode={mode}: CLASSIFY_RESULT={result} passed the aggregate"
+                    ));
+                }
+            }
+            for gate in &heavy_gates {
+                for result in NOT_SUCCESS {
+                    let mut bad = env.clone();
+                    for (k, v) in &mut bad {
+                        if k == gate {
+                            *v = result;
+                        }
+                    }
+                    if passes(&bad) {
+                        wrong.push(format!(
+                            "event={event} mode={mode}: `{gate}` was `{result}` and every other \
+                             gate succeeded: the aggregate passed"
+                        ));
+                    }
+                }
+            }
+        }
+
+        for event in ["merge_group", "push"] {
+            let mut env: Vec<(&str, &str)> = vec![
+                ("EVENT_NAME", event),
+                ("CLASSIFY_MODE", "findings_only"),
+                ("CLASSIFY_RESULT", "success"),
+                ("FINDINGS_GATES_RESULT", "success"),
+            ];
+            for gate in &heavy_gates {
+                env.push((*gate, "skipped"));
+            }
+            if passes(&env) {
+                wrong.push(format!(
+                    "event={event} with CLASSIFY_MODE=findings_only and skipped heavy gates \
+                     passed the aggregate"
+                ));
+            }
+        }
+
+        let mut fast_env: Vec<(&str, &str)> = vec![
+            ("EVENT_NAME", "pull_request"),
+            ("CLASSIFY_MODE", "findings_only"),
+            ("CLASSIFY_RESULT", "success"),
+            ("FINDINGS_GATES_RESULT", "success"),
+        ];
+        for gate in &heavy_gates {
+            fast_env.push((*gate, "skipped"));
+        }
+        if !passes(&fast_env) {
+            wrong.push(
+                "findings_only pull_request with classify+findings-gates green and heavy gates \
+                 skipped failed the aggregate"
+                    .to_owned(),
+            );
+        }
+        for result in NOT_SUCCESS {
+            let mut bad_classify = fast_env.clone();
+            bad_classify[2].1 = result;
+            if passes(&bad_classify) {
+                wrong.push(format!(
+                    "findings_only pull_request: CLASSIFY_RESULT={result} passed the aggregate"
+                ));
+            }
+            let mut bad_fg = fast_env.clone();
+            bad_fg[3].1 = result;
+            if passes(&bad_fg) {
+                wrong.push(format!(
+                    "findings_only pull_request: FINDINGS_GATES_RESULT={result} passed the \
+                     aggregate"
+                ));
+            }
+        }
+        for gate in &heavy_gates {
+            for result in ["failure", "cancelled", "abandoned"] {
+                let mut bad = fast_env.clone();
+                for (k, v) in &mut bad {
+                    if k == gate {
+                        *v = result;
+                    }
+                }
+                if passes(&bad) {
+                    wrong.push(format!(
+                        "findings_only pull_request: `{gate}` was `{result}` and passed the \
+                         aggregate"
                     ));
                 }
             }
         }
         assert!(
             wrong.is_empty(),
-            "the aggregate does not require the hosted Windows shards and every other gate:\n{}",
+            "the aggregate does not enforce the full and findings_only gate contracts:\n{}",
             wrong.join("\n")
         );
     }

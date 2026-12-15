@@ -41,9 +41,9 @@ Each marker is a whole line, for three reasons.
   shows them as lines of their own, so a prompt in which no line of the brief,
   as it stands in its fence, is a marker line holds each marker line exactly
   once, and the judge would accept that whole prompt as a reply. A brief whose
-  last line is a marker line with a lone `\r` after it and no line feed holds no
-  marker line read alone, but in its fence a line feed follows that `\r`, so the
-  line is a marker line there. A brief that holds a marker line is shown whole
+  last line consists of marker text followed by a lone `\r` gains a line feed
+  after that `\r` when shown in its fence, so the last line becomes a marker
+  line there. A brief that holds a marker line is shown whole
   in its fence, so the prompt then holds that line more than once and is no
   accepted reply. Only the agent's reply is judged.
 - The plan cut out between two whole lines starts and ends on a line boundary,

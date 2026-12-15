@@ -388,13 +388,22 @@ stderr is kept by the same rule in `review::run_review` and carried by
 ## `pub(super) fn worker_question(detail: Option<&str>) -> Option<String> {`
 
 §12: a worker may flag a decision it should not make alone. Everything from
-the marker onward is taken, so a multi-line question survives.
+the matched marker onward is taken and trimmed, so both same-line questions
+and questions placed on the following line(s) survive while genuinely empty
+trailing markers return `None`.
 
-The LAST marker wins, matching the prompt's "end your message with it" and
-`review.rs`'s rule for verdicts: models restate an instruction before acting
-on it, so an earlier occurrence is an echo, not the question. The engine
-itself puts the marker in front of the agent — the empty-diff feedback names
-it verbatim — so an echo is the expected case, not a rare one.
+Matching follows the worker prompt contract ("a line beginning
+`UPSTROKE-QUESTION:` followed by the decision"): only a column-0 line outside a
+closed Markdown fenced code block (` ``` ` or `~~~`) that starts with
+`UPSTROKE-QUESTION:` matches. Fenced code block byte ranges come from
+`pulldown-cmark` so fences opened inside list items or blockquotes stay scoped
+to their containers and cannot invert fence state; an unclosed fenced block
+still open at EOF (including a stray fence left by same-length nested
+examples) is excluded from those ranges so it never silently hides a final
+question. Inline mentions, backticked or bold-wrapped citations, blockquotes
+(`>`), list items, indented examples, empty trailing markers, and closed fenced
+code blocks do not park a completed attempt. When multiple valid column-0
+marker lines appear outside closed fences, the last one wins.
 
 ## `pub(super) fn materialize_prompt(`
 

@@ -632,6 +632,45 @@ site's own semantics, not the entry's opinion of them; the format refuses an ent
 that carries executed-hook evidence for a residue class (no parent hook can observe a
 command-internal prefix), or that carries recovery-proven evidence for a hook.
 
+Which after phase a removal records is fixed by its site, not by what one execution of it happens
+to release. The six pruning sites are the forced removals of a task, staging or snapshot worktree
+(`Worktree.Remove`, `Worktree.RemoveStaging`, `Snapshot.Remove`) and the three ref deletions
+(`Ref.DeleteCandidatesRef`, `Ref.DeleteCandidatePin`, `Ref.DeletePreparedPin`). Each records
+`Released` with R27 as its only residue row, not the row that accounted for what it removed, and
+resume adopts the completed removal (`ReclaimReleased`): the objects it referenced are released to
+R27, unreferenced, and Git prunes them. A forced worktree removal takes the worktree's
+administrative residue with it (`index.lock`, `CHERRY_PICK_HEAD`, `MERGE_HEAD`, `MERGE_MSG`,
+`ORIG_HEAD`, sequencer state and the `locked` marker) and never an object, and it is idempotent:
+a repeat of one that completed succeeds.
+
+A removal that releases no objects records `Removed` with no residue rows, and resume adopts
+the completed removal (`AdoptPerformed`): the row that accounted for what it removed holds
+nothing, and nothing is left for Git to prune. Twelve sites record `Removed`: the intent removals
+(`Worktree.RemoveIntent`, `Worktree.RemoveStagingIntent`, `Snapshot.RemoveIntent`), the
+execution root's removal (`Worktree.RemoveExecutionRoot`), the run directory's marker and husk
+removals (`RunDir.RemoveMarker`, `RunDir.RemovePrivateHusk`, `RunDir.RemovePublicHusk`),
+`Lock.Release`, `Process.Terminate`, and `Container.Remove`, `Container.UnmountGitView` and
+`Container.RemoveIntent`.
+
+A read-only site's after phase records `NoEffectPerformed` with no residue rows, and resume
+repeats the observation.
+
+A kill at `Event.OpenLog`'s `Create` or `TruncateTornTail` point leaves the next open to
+converge the surviving prefix (`NextOpenConverges`). A returned error at either point is tabled
+`RefuseResumably`, and what that leaves depends on which open it interrupts. `Create` is reached
+only when the open finds no log and creates one, as a fresh run's open does at P5 before its
+commit record is published, once the file exists and its directory is fsynced; `TruncateTornTail`
+only when the open finds an existing log whose final line is unterminated, once that line is
+truncated.
+
+If the open was reopening an existing log, the write command refuses resumably: it has acted on
+nothing derived from the log, the run and its log stay, and the next open repeats the stable-prefix
+barrier. If it was creating a fresh run's log, the error comes before the commit record, which is
+the creator's deletion boundary, so the creation refuses and the creator reclaims the husk it can
+prove its own, both halves (`BothHalvesRemoved`), the new log going with the public half. No run
+directory is left, and the next creation starts from scratch: its open creates the log and syncs
+its directory again.
+
 **The bijection check** (`check_bijection`) takes an inventory, a hook harness, the entries as a
 bare slice, and a host, and returns every way the following fails; an empty answer is the claim
 holding **over that inventory and that host** and nothing wider. For every claimed site in the
