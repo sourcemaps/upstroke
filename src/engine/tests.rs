@@ -10207,6 +10207,99 @@ fn a_worker_that_cannot_be_spawned_returns_an_error_and_settles_nothing() {
     assert_eq!(source.adapter.runs().len(), 1, "the ladder bought no retry");
 }
 
+fn blanked_bytes(source: &str, code: &str) -> usize {
+    assert_eq!(
+        code.len(),
+        source.len(),
+        "a production region of {} bytes against {} of source did not blank in place, so \
+         every line number derived from an offset into it names a different line",
+        code.len(),
+        source.len()
+    );
+    source
+        .as_bytes()
+        .iter()
+        .zip(code.as_bytes())
+        .filter(|(from, to)| from != to)
+        .count()
+}
+
+fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: usize) {
+    let blanked = blanked_bytes(source, code);
+    assert!(
+        blanked > 0,
+        "nothing was blanked out of {file}'s {} bytes. Either the file carries no comment, \
+         literal, or `#[cfg(test)]` item, or the blanker has stopped removing them — and the \
+         second reads like a clean file to every needle below",
+        source.len()
+    );
+    let source_non_ws = source
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    let retained_non_ws = code
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    assert!(
+        retained_non_ws * retained_floor > source_non_ws,
+        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
+         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
+         for the part it never read"
+    );
+}
+
+#[test]
+fn the_engine_facade_blanked_region_guard_checks_blanked_and_retained_bytes() {
+    let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+        let payload = result.expect_err("expected assert_blanked_region to panic");
+        if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::new()
+        }
+    };
+
+    const NOTHING_REMOVABLE: &str = "pub use coordinator::run;\n";
+    let nothing = crate::effects::production_code(NOTHING_REMOVABLE);
+    assert_eq!(blanked_bytes(NOTHING_REMOVABLE, &nothing), 0);
+    assert!(
+        nothing.len() * 2 > NOTHING_REMOVABLE.len(),
+        "the old length ratio passes even when production_code blanks nothing"
+    );
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 2);
+    }));
+    assert!(
+        msg.contains("nothing was blanked"),
+        "zero-blanked control must trip the blanked > 0 check, got: {msg}"
+    );
+
+    const MOSTLY_REMOVABLE: &str =
+        "pub mod a;\n#[cfg(test)]\nmod tests { fn long_padding_name_to_exceed_half() {} }\n";
+    let mostly = crate::effects::production_code(MOSTLY_REMOVABLE);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("mostly.rs", MOSTLY_REMOVABLE, &mostly, 2);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "over-blanked control must trip the proportional floor check, got: {msg}"
+    );
+
+    const WITH_CFG_TEST: &str = "pub mod a;\n#[cfg(test)]\nmod tests;\n";
+    let mut longer = crate::effects::production_code(WITH_CFG_TEST);
+    longer.push(' ');
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("longer.rs", WITH_CFG_TEST, &longer, 2);
+    }));
+    assert!(
+        msg.contains("did not blank in place"),
+        "mismatched-length control must trip the length check, got: {msg}"
+    );
+}
+
 #[test]
 fn the_engine_facade_exposes_exactly_the_items_the_packet_enumerates() {
     use std::collections::BTreeSet;
@@ -10214,13 +10307,7 @@ fn the_engine_facade_exposes_exactly_the_items_the_packet_enumerates() {
     let raw = include_str!("mod.rs");
     let blanked = crate::effects::production_code(raw);
     let source: &str = &blanked;
-    assert!(
-        source.len() * 2 > raw.len(),
-        "the blanked region of the engine facade is {} of {} bytes, so a census over it says \
-         little about the file",
-        source.len(),
-        raw.len()
-    );
+    assert_blanked_region("src/engine/mod.rs", raw, source, 2);
 
     assert_eq!(
         top_level_public_fns(source),
