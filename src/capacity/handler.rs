@@ -381,7 +381,9 @@ fn grant_id(seq: u64) -> Token {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::capacity::protocol::{MAX_LINE_BYTES, Profile, UsdMicros, parse_close_answer};
+    use crate::capacity::protocol::{
+        MAX_LINE_BYTES, Profile, UsdMicros, parse_answer, parse_close_answer,
+    };
 
     const T1: u64 = 1_796_706_000;
     const T2: u64 = 1_796_706_600;
@@ -2442,5 +2444,68 @@ mod tests {
         for record in &refused {
             assert_unfollowed(&mut live, &history, record);
         }
+    }
+
+    #[test]
+    fn the_handlers_lines_are_the_ones_section_27_gives() {
+        let section = include_str!("../../design/27_design_capacity_protocol.md");
+        let in_section = |what: &str, rendered: &str| {
+            let found = section.lines().any(|line| line == rendered);
+            assert!(found, "no line of section 27 is the {what}: {rendered}");
+        };
+        let at = 1_796_704_200;
+        let until = 1_796_720_400;
+        let pools = [listed("claude", "pool-a", Some("/home/u/.claude-a"))];
+        let moved = [listed("claude", "pool-b", Some("/home/u/.claude-b"))];
+        let build = Request {
+            session: Some(Name::of("s-1")),
+            ..request("run-01m9:build", "claude")
+        };
+        let mut ledger = Ledger::new();
+        let granted = decide_and_apply(&mut ledger, &build.render(), at, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"run-01m9:build","grant":"g-0001","#,
+            r#""pool":"pool-a","pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T04:30:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let close = close_line("g-0001", limited(Some(until)));
+        let closed = decide_and_apply(&mut ledger, &close, at, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T04:30:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let line = request_line("run-01m9:test", "claude");
+        let waited = decide_and_apply(&mut ledger, &line, at, &pools);
+        in_section("pools-busy wait", &waited);
+        let read = parse_answer(waited.as_bytes());
+        assert!(read.is_ok(), "pools-busy wait: {read:?}");
+        let resume = Request {
+            work: tok("run-01m9:resume"),
+            ..build
+        };
+        let line = resume.render();
+        let busy = decide_and_apply(&mut ledger, &line, at, &pools);
+        in_section("session-pool-busy wait", &busy);
+        let read = parse_answer(busy.as_bytes());
+        assert!(read.is_ok(), "session-pool-busy wait: {read:?}");
+        let gone = decide_and_apply(&mut ledger, &line, at, &moved);
+        in_section("session-pool-gone deny", &gone);
+        let read = parse_answer(gone.as_bytes());
+        assert!(read.is_ok(), "session-pool-gone deny: {read:?}");
+        let close = close_line("g-0002", Outcome::Held);
+        let unknown = decide_and_apply(&mut ledger, &close, at, &pools);
+        in_section("unknown-grant close deny", &unknown);
+        let read = parse_close_answer(unknown.as_bytes());
+        assert!(read.is_ok(), "unknown-grant close deny: {read:?}");
+        for seq in 2..=4_097 {
+            open_unbound(&mut ledger, seq, at);
+        }
+        let line = request_line("run-01m9:next", "claude");
+        let full = decide_and_apply(&mut ledger, &line, at, &pools);
+        in_section("grants-full deny", &full);
+        let read = parse_answer(full.as_bytes());
+        assert!(read.is_ok(), "grants-full deny: {read:?}");
     }
 }
