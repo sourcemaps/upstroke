@@ -640,7 +640,7 @@ the session and the verdict, so the review would be re-asked and could end as `R
 Three axes, varied independently, because a suppression can key on any of them:
 
 * **role**, built by production's own builder;
-* **agent binding**, all four shipped ids;
+* **agent binding**, all three shipped ids;
 * **the argument vector**, each adapter's real one from its own `pub fn build_args`, so `exec`, `-p`
   and the bare-prompt form all appear. The other grids in this file send `["--exact",
   NO_SUCH_TEST]`, where an `args[0]`-keyed suppression has nowhere to fail.
@@ -1316,14 +1316,13 @@ re-prove the grid.
 
 The **agent binding** dimension, over every shipped adapter rather than the one the role grid
 names. `ExecutionRole::all` and `fixture_agent` bind only `claude-code`, so the rest of the
-containment grid runs on one of the four shipped ids. `host-v1` already branches on `agent`
+containment grid runs on one of the three shipped ids. `host-v1` already branches on `agent`
 (`HostEnvironment::compose` gives each agent its own credential location), so `if request.agent ==
-Some(AgentId::new("copilot")) { NoHooks }` would run a quarter of real runs unobserved and leave
-the five-role grid green.
+Some(AgentId::new("copilot")) { NoHooks }` would run a third of real runs unobserved and leave the
+five-role grid green.
 
-The roster is the adapter registry, `agent::ADAPTERS`, so a fifth adapter is in this test once it
-is registered. The credential table, [`CREDENTIAL_LOCATIONS`], is not used, because Antigravity has
-no row in it.
+The roster is [`CREDENTIAL_LOCATIONS`]' own, so a fourth adapter appears in this test the moment
+`host-v1` learns where its credentials live.
 
 ## `fn every_production_program_shape_reaches_the_containment_points() {`
 
@@ -1999,11 +1998,10 @@ the exhaustive `match` ties the table to the enum, so a new shell fails to compi
 leaving the grid. The directory, shim content and naming rule are fixed; the name varies, and the
 resolved files are counted, so a rule that special-cased one name collapses the count.
 
-## `fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {` › `const NAMES: [&str; 9] = [`
+## `fn every_bare_program_this_crate_ships_goes_through_one_resolution_rule() {` › `const NAMES: [&str; 8] = [`
 
-The five shells `gates::ShellKind::spec` can put in a spec, and the four agent CLIs
-`bin::Invocation::named` can. The test builds each registered adapter's command to check that the
-list holds its program, so an adapter added later cannot be missing from it.
+The five shells `gates::ShellKind::spec` can put in a spec, and the three agent CLIs
+`bin::Invocation::named` can.
 
 ## `fn a_resolved_cmd_keeps_the_raw_tail_rule() {`
 
@@ -2185,8 +2183,7 @@ place.
 
 ## `fn an_npm_style_installation_runs_by_bare_name_exactly_as_it_runs_by_path() {`
 
-An npm-style installation of each of `claude`, `codex` and `copilot` runs by bare name exactly as
-by path.
+An npm-style installation of each of the three agent CLIs runs by bare name exactly as by path.
 `agent::adapter::built_program_tests::the_host_runner_executes_a_bare_program_name_as_it_executes_the_resolved_path`
 claims this equivalence with `git`, a native `.exe` that `CreateProcessW` reaches from a bare name
 whether or not this runner resolves anything. `npm install -g` writes `claude.cmd`, `codex.cmd` and

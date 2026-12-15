@@ -98,8 +98,8 @@ them in a message.
 Capture validation inputs and resolve the plan, configuration and task chains.
 
 # Errors
-Returns the contextual input, configuration, graph, adapter or effort refusal
-from [`analyze_captured`], including any warnings gathered before it failed.
+Returns the contextual input, configuration, graph or adapter refusal from
+[`analyze_captured`], including any warnings gathered before it failed.
 
 ## `pub fn analyze_captured(`
 
@@ -118,19 +118,11 @@ are captured but not consumed. A caller that needs the derivation pinned runs
 this where the worktree cannot move — see the engine's pre-flight, which
 takes its answer under the worktree lease.
 
-Once every chain is resolved, `check_worker_efforts` asks
-`antigravity::validate_effort` about each Antigravity rung of each task, at
-`config.implementation_effort(tier)`. A fresh run takes this analysis before
-it starts any worker, so a level the model lacks stops the run there, and not
-only when an attempt's command is built.
-
 # Errors
 Returns the captured input's read or parse error, a configuration refusal,
-an invalid task graph, an unsupported pinned adapter, or the refusal of an
-Antigravity rung whose model lacks the implementation effort of its tier,
-which names the task and the tier. Warnings gathered before a refusal
-accompany its original category in [`UpstrokeError::WithWarnings`]; failures
-without warnings keep that category.
+an invalid task graph, or an unsupported pinned adapter. Warnings gathered
+before a refusal accompany its original category in
+[`UpstrokeError::WithWarnings`]; failures without warnings keep that category.
 
 ## `let raw = captured.plan.text()?.ok_or_else(|| UpstrokeError::Io {`
 
@@ -168,10 +160,10 @@ moment it does, this is what stops a preview from promising them.
 Build a zero-spend validation preview, including routing, gates and reviews.
 
 # Errors
-Returns an input, configuration, graph, adapter or effort refusal from
-[`analyze`], or a refusal to construct the requested review plan. Warnings
-gathered before failure accompany the original typed error; successful
-previews return them in [`Report::warnings`].
+Returns an input, configuration, graph or adapter refusal from [`analyze`],
+or a refusal to construct the requested review plan. Warnings gathered
+before failure accompany the original typed error; successful previews
+return them in [`Report::warnings`].
 
 ## `gates::preview_resolution(&analysis.gates, &opts.config_root, &mut warnings);`
 

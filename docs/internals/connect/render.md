@@ -96,14 +96,6 @@ in its own note (Codex does and its note says so; Claude Code and
 Copilot do not and theirs say that), and a blanket claim here was false
 for one of the three.
 
-The `profile` and usage paragraphs each say when the parent carries those
-keys across `--force`: only from a saved pool of the same name whose `agent`
-matches, is omitted or is empty, and a `profile` for a Claude Code pool only.
-That is the rule of the parent's `OperatorKeys::apply`. The header used to
-promise the carrying with no condition, so a rewrite that had just dropped
-the keys wrote that promise into the file
-(PR519-CONNECT-HEADER-PROMISES-CARRY).
-
 ## `const KIND_IS_A_DEFAULT: &str =`
 
 The sentence the file carries under a pool whose `kind` discovery could not
@@ -141,9 +133,7 @@ being rewritten, or `--force` would delete exactly what the refusal it
 overrides existed to protect. They are the operator's text, parsed by the
 parent from whatever spelling the operator chose, so they are the values
 most likely to need an escape: a Windows path in `profile` holds
-backslashes, and written raw those read as TOML escapes. Which of them a
-rewritten pool keeps is the parent's decision: a `profile` reaches this line
-only for a Claude Code pool.
+backslashes, and written raw those read as TOML escapes.
 
 ## `if let Some(usage) = &pool.usage {`
 
@@ -291,15 +281,6 @@ pool's `profile` as Claude Code's `CLAUDE_CONFIG_DIR`. The test holds
 both halves of the correction: the header names the variable a
 profile becomes, and the old claim is gone. It renders with no agents
 because the sentence is in the header, which every file carries.
-
-## `fn the_header_says_when_force_carries_the_profile_and_the_usage_keys() {`
-
-Each of the two paragraphs must hold its whole condition, so the test finds
-it by its opening words and reads it with the comment's line breaks taken
-out, and a new wrap does not fail it. The promise the header used to make,
-`carries it across --force.` or `carries them across --force.` with the
-sentence ending there, may appear nowhere in the file. The `profile`
-paragraph must also still name `CLAUDE_CONFIG_DIR`.
 
 ## `let pool = || Pool::discovered("x", PoolKind::Credits, "x", vec![Source::Signals]);`
 

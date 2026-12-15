@@ -21,9 +21,8 @@ Two things this deliberately does not do:
   credential profiles, because no vendor lists them: the mechanism is a
   config-directory environment variable, not a registry. So `connect` writes
   one pool per agent, and `profile` is the operator's to add by hand, which
-  `connect` then carries across a `--force` for Claude Code, the one agent a
-  run supports it for. See [`crate::capacity`]'s module docs for what a run
-  does with a profile.
+  `connect` then carries across a `--force`. See [`crate::capacity`]'s module
+  docs for what a run does with a profile.
 - **It never clobbers.** §17 calls the pools file hand-editable, and it is
   the file that says which subscriptions exist. An existing file whose
   *settings* differ is printed and the command exits asking for `--force`;
@@ -119,8 +118,7 @@ requirements fail, the whole file stays byte-for-byte unchanged and the error
 asks for a compatible CLI and retry. Fresh discovery, malformed TOML, genuinely
 absent providers, earlier-contract failures and unrelated-provider failures
 retain ordinary behavior. A valid deliberate force rewrite after restoring the
-full roster still carries the established operator keys by pool name, all but a
-`profile`, which only a Claude Code pool keeps (see `OperatorKeys`).
+full roster still carries the established operator keys by pool name.
 
 ## `Some(path) => path.clone(),`
 
@@ -265,28 +263,6 @@ an operator's for the same reason the first three are. Which billing endpoint
 answers for a pool, and which environment variable holds the key, are not
 things discovery can find, and `connect` writes none of them itself.
 
-All six are carried by pool name, and only between pools of one agent. `agent`
-is the agent the old pool names: `apply` compares it with the new pool's, and
-moves the keys only if the two agree or the old pool names none. A name alone
-does not say whose settings these are. The operator may rename a pool (§17),
-and `connect` names each one it writes after its agent, so a Claude Code pool
-called `antigravity` used to hand its `profile`, a Claude credential directory,
-to the new Antigravity pool, and the next run was refused at pre-flight
-(PR519-CONNECT-REBINDS-CLAUDE-PROFILE). The other keys were written for the old
-pool's agent too, so none of the six is moved.
-
-An old pool with no `agent`, with an empty one or with one that is not a string
-has only its name to say whose it is, so its keys are still carried. An empty
-`agent` used to be read as another agent's name, and the pool lost all six
-(PR519-EMPTY-AGENT-DROPS-POOL-SETTINGS).
-
-`profile` has a rule of its own: it is carried only to a Claude Code pool. A
-run supports a profile for no other agent, and pre-flight checks every pool
-that names one, so a profile carried to an Antigravity pool stopped even a run
-that used only Claude Code (PR519-UNOWNED-PROFILE-BLOCKS-OTHER-AGENTS). A pool
-of any other agent loses the key with a warning, and its other five are carried
-as they would be without it.
-
 The struct is no longer deserialized. `read` fills it from one pool's table,
 key by key, because a typed read of the whole `[pools]` table is what let one
 mistyped key cost every pool its keys (see `operator_keys`).
@@ -305,10 +281,8 @@ the configuration reader takes for it is carried. That is a string for
 `profile`, `endpoint` and the three usage keys, and any value at all for
 `monthly_allowance`, whose own check in `apply` (`allowance_of`) already says
 what it needs. A key of any other type is left out and its name goes into
-`mistyped`, and the pool's other keys are read as if it were not there. `agent`
-is kept for `apply` to compare, an empty one included, which `apply` takes for
-none. One that is not a string counts as none here and is not reported. The
-other keys `connect` does not carry (`kind`, `sources` and the rest) are never
+`mistyped`, and the pool's other keys are read as if it were not there. Keys
+`connect` does not carry (`kind`, `agent`, `sources` and the rest) are never
 looked at, whatever their type.
 
 ## `fn apply(self, pool: &mut Pool) -> Vec<String> {`
@@ -316,18 +290,6 @@ looked at, whatever their type.
 Move the operator's valid keys into the new pool, and say what was not
 moved. Each returned line is one problem, worded without the pool's name,
 which the caller adds to make the visible warning.
-
-When the old pool names another agent, nothing is moved and the only line says
-so (see `OperatorKeys`). An empty `agent` names none. The line shows the old
-agent through `escape_debug`, because it is text from the saved file, and a
-TOML string can hold a line feed or a terminal escape: printed raw, it could
-add lines to the report or move the cursor (PR519-CONNECT-RAW-AGENT-WARNING).
-A name such as `claude-code` is shown as it is. The rest of this section is
-about every other pool.
-
-A `profile` is moved only to a Claude Code pool. For any other agent's pool the
-line is `profile is supported for Claude Code pools only; it was not carried`,
-and the other five keys are moved as they would be without it.
 
 An invalid allowance leaves the discovered Auto default. The usage keys are
 carried as a set or not at all: `capacity::UsageSource::from_keys` is the
@@ -363,8 +325,7 @@ the same capacity representation as config::read.
 
 ## `fn operator_keys(text: &str) -> std::collections::BTreeMap<String, OperatorKeys> {`
 
-Pull the operator-written keys out of an existing pools file, by pool name,
-each set with the agent its pool names.
+Pull the operator-written keys out of an existing pools file, by pool name.
 
 Read pool by pool and key by key. The document is parsed as a plain TOML
 table, and `OperatorKeys::read` reads each table under `[pools]` on its own.
@@ -389,21 +350,13 @@ command over it would be worse than losing keys that were unreadable anyway. A
 `[pools]` that is not a table, or an entry under it that is not one, has no
 keys to carry and is skipped the same way. A pool enters the map if it has an
 operator key or a mistyped one, so a pool whose only operator key was mistyped
-still gets its warning. An `agent` alone does not put a pool in the map: there
-is nothing to carry, so nothing to report.
+still gets its warning.
 
 Only a pool `connect` writes has its keys applied, so only that pool's mistyped
 keys are reported. A pool whose agent was skipped, or one the operator renamed,
 is not written at all. The refusal already says that anything not in the
 proposed text is lost, and a warning that one of that pool's keys "was not
 carried" would suggest the rest were.
-
-When the old pool belongs to another agent than the new one of the same name,
-`apply` moves none of its keys and gives one warning naming the pool and the
-old agent. It is there because the file `--force` writes no longer holds those
-settings, and only the operator can put them back. It replaces any warning
-about a single key, which would suggest that the rest were carried, and it
-repeats no key's value, which may be a credential.
 
 ## `fn default_pool_name(agent: &str) -> &str {`
 
@@ -419,9 +372,10 @@ also put a per-agent alias table here, so adding an adapter meant editing
 hand-editable precisely so they can make it.
 
 The name this returns is frozen (§17): it never changes across versions.
-`--force` carries the operator's keys over by pool name, so a default that
-changed would stop carrying them into the pool it now names.
-`the_pool_keys_and_the_default_pool_names_are_frozen` pins each agent's name.
+`--force` carries `profile`, `monthly_allowance` and `endpoint` over by pool
+name, so a default that changed would stop carrying an operator's keys into
+the pool it now names. `the_pool_keys_and_the_default_pool_names_are_frozen`
+pins each agent's name.
 
 ## `pub fn render_report(report: &ConnectReport) -> String {`
 
@@ -614,6 +568,4 @@ account is written as a string.
 The reader alone, on one document holding each case: a pool with three
 mistyped keys beside two good ones, a pool with only good ones, a pool with no
 operator key, and an entry under `[pools]` that is not a table. A `[pools]`
-that is not a table, and a file that is not TOML, still carry nothing. The
-first pool's `agent` is a number, which reads as none and is not listed as
-mistyped; the second's is a string, which is kept.
+that is not a table, and a file that is not TOML, still carry nothing.

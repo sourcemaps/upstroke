@@ -56,13 +56,8 @@ Preview default per tier when no pin applies (also listed in [`CATALOG`]).
 Snapshot of the Claude Code, Copilot and Codex CLI rosters as of Aug 2026,
 plus the two exact frontier slugs added in Nov 2026 for the self-host
 binding (`claude-opus-5-5`, `gpt-6-astra`) and one more added later that
-month for explicit pins only (`claude-fable-5-2`),
-on 2026-11-25, the two Codex 6.2 slugs `gpt-6.2-sol` and `gpt-6.2-astra`, appended last so no existing pick moves,
-and in Dec 2026 the three Gemini 4 base models under `antigravity`:
-`gemini-4-neon` (Frontier), `gemini-4-carbon` (Mid) and `gemini-4-hydrogen`
-(Small), all `Family::Google`. They are appended last, so no existing
-default selection changes, and they carry no effort suffix, so effort stays
-separate from the model's name.
+month for explicit pins only (`claude-fable-5-2`)
+and, on 2026-11-25, the two Codex 6.2 slugs `gpt-6.2-sol` and `gpt-6.2-astra`, appended last so no existing pick moves.
 
 **Table order is preference order.** [`different_family_at`] returns the
 first match, so moving an entry up promotes it for cross-family review.
@@ -145,7 +140,7 @@ the five efforts for it, before anything is spent.
 It sits ahead of `copilot/gpt-5.3-codex` because that is the only position
 that makes it the partner. Every public caller of `different_family_at`
 (`validate`, `run` and the sequential pre-flight) passes the build's
-adapter registry, which ships all four agents. No public caller passes
+adapter registry, which ships all three agents. No public caller passes
 the pools file or the CLIs that are installed. Below Copilot, an Opus
 frontier primary would still be partnered with `copilot/gpt-5.3-codex`.
 

@@ -125,8 +125,8 @@ Record the invocation's own settings file, or that it has none.
 The agent a request is bound to.
 
 Matches [`crate::agent::AgentAdapter::id`] — `claude-code`, `copilot`,
-`codex`, `antigravity` — because that is the identity the credential
-location, the slot pair and the catalog are all keyed by.
+`codex` — because that is the identity the credential location, the slot
+pair and the catalog are all keyed by.
 
 ## `impl AgentId` › `pub fn new(id: impl Into<String>) -> Self {`
 
@@ -721,7 +721,7 @@ role, ordinal)".
 Integration transactions — the packet's second form,
 "(sequence, role, ordinal)", whose roles exclude worker.
 
-## `fn run_requests() -> Vec<RunnerRequest>` › `Some(AgentId::new(AGENTS[sequence as usize % AGENTS.len()])),`
+## `fn run_requests() -> Vec<RunnerRequest>` › `Some(AgentId::new(AGENTS[(sequence % 3) as usize])),`
 
 A reviewer is an agent CLI in this form too, so it
 carries its agent. A grid whose sequence reviews bound
