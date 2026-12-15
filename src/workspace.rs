@@ -1723,15 +1723,22 @@ impl Workspace {
                 path: partial.to_path_buf(),
                 source,
             })?;
-        written.sync_all().map_err(|source| UpstrokeError::Io {
+        crate::util::fsync_file_at(&written, partial).map_err(|source| UpstrokeError::Io {
             path: partial.to_path_buf(),
             source,
         })?;
+        drop(written);
         fs::rename(partial, copy).map_err(|source| UpstrokeError::Io {
             path: copy.to_path_buf(),
             source,
         })?;
-        sync_parent(copy)
+        let parent = copy.parent().ok_or_else(|| UpstrokeError::Git {
+            message: format!("the kept pin's copy {} has no parent", copy.display()),
+        })?;
+        crate::util::fsync_dir(parent).map_err(|source| UpstrokeError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })
     }
 
     fn relative_to_root(&self, path: &Path) -> Result<String, UpstrokeError> {
@@ -6318,6 +6325,192 @@ mod tests {
             );
             assert!(published.is_err(), "{shape}: a publication pin is refused");
         }
+    }
+
+    fn kept_copy_files(dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut bundles = Vec::new();
+        let mut partials = Vec::new();
+        for entry in fs::read_dir(dir).expect("read kept copies dir") {
+            let path = entry.expect("dir entry").path();
+            match path.extension().and_then(|ext| ext.to_str()) {
+                Some("bundle") => bundles.push(path),
+                Some("partial") => partials.push(path),
+                _ => {}
+            }
+        }
+        bundles.sort();
+        partials.sort();
+        (bundles, partials)
+    }
+
+    #[test]
+    fn write_copy_refuses_file_barrier_failure_before_rename_and_keeps_checkout() {
+        let (_tree, repo) = temp_repo("copy-barrier-file-half");
+        run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb1"]);
+        let workspace = Workspace::open(&repo).expect("the workspace");
+        workspace.ensure_run_exclusions().expect("exclusions");
+        let copies_dir = repo.join(".upstroke").join("runs").join("cb1");
+        fs::create_dir_all(&copies_dir).expect("copies dir");
+        let output = repo.join("agent-output.txt");
+        fs::write(&output, "paid output\n").expect("uncommitted output");
+
+        let head = workspace.head_sha_full().expect("head");
+        let pin = KeptPin {
+            branch_ref: "refs/heads/upstroke/run-cb1",
+            message: "[upstroke] kept: t1 attempt 1",
+            pin_ref: "refs/upstroke/prepared/cb1/0-1-kept",
+        };
+        let copies = KeptCopies {
+            directory: &copies_dir,
+            stem: "kept-0-1",
+        };
+
+        let fault = crate::util::fail_file_barriers_within(&copies_dir);
+        let error = workspace
+            .discard_into_kept_pin(&pin, &head, &copies)
+            .err()
+            .expect("file barrier failure must refuse the kept copy and discard");
+        drop(fault);
+
+        match error {
+            UpstrokeError::Io { path, source } => {
+                assert_eq!(path.parent(), Some(copies_dir.as_path()));
+                assert_eq!(
+                    path.extension().and_then(|ext| ext.to_str()),
+                    Some("partial"),
+                    "the file barrier must run on the .partial path before rename: {}",
+                    path.display()
+                );
+                assert!(
+                    source.to_string().contains("injected barrier fault"),
+                    "unexpected io error: {source}"
+                );
+            }
+            other => panic!("expected UpstrokeError::Io on .partial barrier, got {other:?}"),
+        }
+
+        let (bundles, partials) = kept_copy_files(&copies_dir);
+        assert!(
+            bundles.is_empty(),
+            "rename must not publish a .bundle when the file barrier fails: {bundles:?}"
+        );
+        assert!(
+            partials.is_empty(),
+            "copy_pin must clean up .partial after a file barrier failure: {partials:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&output).expect("uncommitted output kept"),
+            "paid output\n",
+            "checkout must stay untouched when the file barrier fails"
+        );
+        assert!(
+            workspace
+                .prepared_pin_target(pin.pin_ref)
+                .expect("read pin")
+                .is_some(),
+            "the kept pin ref must exist before copy_pin runs"
+        );
+
+        let discard = workspace
+            .discard_into_kept_pin(&pin, &head, &copies)
+            .expect("retry without barrier fault succeeds");
+        let copy = discard.copy.expect("published copy path");
+        assert!(copy.is_file(), "published bundle must exist on disk");
+        let (bundles, partials) = kept_copy_files(&copies_dir);
+        assert_eq!(bundles, vec![copy]);
+        assert!(partials.is_empty());
+        assert!(
+            !output.exists(),
+            "checkout must be discarded once both barrier halves succeed"
+        );
+    }
+
+    #[test]
+    fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout() {
+        let (_tree, repo) = temp_repo("copy-barrier-dir-half");
+        run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb2"]);
+        let workspace = Workspace::open(&repo).expect("the workspace");
+        workspace.ensure_run_exclusions().expect("exclusions");
+        let copies_dir = repo.join(".upstroke").join("runs").join("cb2");
+        fs::create_dir_all(&copies_dir).expect("copies dir");
+        let output = repo.join("agent-output.txt");
+        fs::write(&output, "paid output\n").expect("uncommitted output");
+
+        let head = workspace.head_sha_full().expect("head");
+        let pin = KeptPin {
+            branch_ref: "refs/heads/upstroke/run-cb2",
+            message: "[upstroke] kept: t1 attempt 1",
+            pin_ref: "refs/upstroke/prepared/cb2/0-1-kept",
+        };
+        let copies = KeptCopies {
+            directory: &copies_dir,
+            stem: "kept-0-1",
+        };
+
+        let fault = crate::util::fail_barriers_at(&copies_dir);
+        let error = workspace
+            .discard_into_kept_pin(&pin, &head, &copies)
+            .err()
+            .expect("directory barrier failure must refuse the kept copy and discard");
+        drop(fault);
+
+        match error {
+            UpstrokeError::Io { path, source } => {
+                assert_eq!(
+                    path, copies_dir,
+                    "the directory barrier must report the copies directory"
+                );
+                assert!(
+                    source.to_string().contains("injected barrier fault"),
+                    "unexpected io error: {source}"
+                );
+            }
+            other => panic!("expected UpstrokeError::Io on directory barrier, got {other:?}"),
+        }
+
+        let (bundles, partials) = kept_copy_files(&copies_dir);
+        assert!(
+            partials.is_empty(),
+            ".partial must already have been renamed away before the directory barrier: {partials:?}"
+        );
+        assert_eq!(
+            bundles.len(),
+            1,
+            "the directory barrier must run after rename publishes the .bundle: {bundles:?}"
+        );
+        let pin_sha = workspace
+            .prepared_pin_target(pin.pin_ref)
+            .expect("read pin")
+            .expect("kept pin ref");
+        let listed = String::from_utf8(run_git(
+            &repo,
+            &[
+                "bundle",
+                "list-heads",
+                bundles[0].to_str().expect("utf8 bundle path"),
+            ],
+        ))
+        .expect("utf8 list-heads");
+        assert_eq!(
+            listed.trim(),
+            format!("{pin_sha} {}", pin.pin_ref),
+            "the renamed bundle must carry the kept pin commit"
+        );
+        assert_eq!(
+            fs::read_to_string(&output).expect("uncommitted output kept"),
+            "paid output\n",
+            "checkout must stay untouched when the directory barrier fails"
+        );
+
+        let discard = workspace
+            .discard_into_kept_pin(&pin, &head, &copies)
+            .expect("retry without barrier fault succeeds");
+        let copy = discard.copy.expect("published copy path");
+        assert!(copy.is_file(), "retry must publish a durable bundle");
+        assert!(
+            !output.exists(),
+            "checkout must be discarded once both barrier halves succeed"
+        );
     }
 
     #[test]
