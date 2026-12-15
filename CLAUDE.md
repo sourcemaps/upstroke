@@ -43,8 +43,9 @@ records are in the private lab repository.
 
 ## Gates
 
-CI enforces all nine on every non-findings-only pull request, push to `master`, and merge-queue
-entry (finding-record-only pull requests run the five Bash gates via `findings-gates` and still run
+CI enforces all nine on every full-matrix pull request, push to `master`, and merge-queue
+entry (pull requests touching exclusively allowlisted non-Rust docs, finding records, or
+policy/shell-gate scripts run the five Bash gates via `findings-gates` and still run
 the full native matrix in the merge queue). Run them from the repository root, and invoke
 the scripts by path from there:
 

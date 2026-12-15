@@ -39,10 +39,11 @@ env:
   RUSTFLAGS: -D warnings
 
 jobs:
-  # Fail-closed path classifier for the narrow finding-record-only PR fast path
-  # (MAINTAINING.md). Non-`pull_request` events (`merge_group`, `push`) always
-  # emit `mode=full`; any git/parse/SHA failure fails this job and turns
-  # `upstroke-ci` red.
+  # Fail-closed path classifier for the non-Rust docs/findings/scripts PR fast
+  # path (MAINTAINING.md). The job name `findings-gates` and mode token
+  # `findings_only` are kept stable for downstream head-check compatibility.
+  # Non-`pull_request` events (`merge_group`, `push`) always emit `mode=full`;
+  # any git/parse/SHA failure fails this job and turns `upstroke-ci` red.
   classify:
     name: classify
     runs-on: ubuntu-latest
@@ -64,9 +65,11 @@ jobs:
         run: bash .github/scripts/classify-ci-paths.sh
 
   # Fast PR-event gate set when `classify` proves the PR changes exclusively
-  # top-level severity-named finding records (`findings/P[0-3]_*.md`). Runs all
-  # five shell gates without installing or compiling Rust; `merge_group` and
-  # `push` still run the full native CI matrix.
+  # allowlisted docs, finding records, or policy/shell-gate scripts
+  # (`.github/scripts/classify-ci-paths.sh`; job/mode names `findings-gates` /
+  # `findings_only` kept stable for compatibility). Runs all five shell gates
+  # without installing or compiling Rust; `merge_group` and `push` still run the
+  # full native CI matrix.
   findings-gates:
     name: findings-gates
     needs: [classify]
