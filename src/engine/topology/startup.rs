@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/startup.md`
-
 use std::path::{Path, PathBuf};
 
 use crate::error::UpstrokeError;

@@ -1,4 +1,3 @@
-//! Extended notes: `docs/internals/engine/tests.md`
 // LEGACY-EFFECT: this module is in the **frozen legacy section** of
 // `effects/allowlist.toml`, which carries its justification and the condition
 
@@ -19589,7 +19588,7 @@ fn a_schema_4_run_publishes_its_records_in_order_and_records_one_runner() {
 // One ignored test. It drives two schema-4 runs on the production `HostRunner` through the public entry points, asserts
 // of each what the PR12 witnesses above assert, and only then prints the runs'
 // raw records as bounded, numbered lines that a reader of the job log can
-// reconstruct and verify. The notes give the framing and what acceptance needs.
+// reconstruct and verify.
 
 /// [`OwnerWitness`] behind a source that can be shared. Production's
 /// `BuiltinAdapters` can be, so `engine::run` drives the concurrent driver; the
@@ -20213,8 +20212,8 @@ fn host_acceptance_record() {
 // It drives two schema-4 runs whose `[runner]` selects the container boundary
 // through the public entry points, on the production `ContainerRunner` over
 // the production runtime, which `engine::topology::entry::container_runtime`
-// observes while armed. The notes give the framing, the observation and what
-// acceptance needs.
+// observes while armed. The constants below define the record framing and
+// version.
 
 /// The first field of every line of the container record's framing.
 const CONTAINER_ACCEPTANCE_MARKER: &str = "UPSTROKE-CONTAINER-ACCEPTANCE-RECORD";

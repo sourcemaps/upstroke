@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/plan/markdown.md`
-
 mod annotation;
 mod assemble;
 mod drafts;

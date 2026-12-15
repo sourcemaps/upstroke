@@ -66,7 +66,7 @@ answer to the question is refused and never replaces the first. That does not
 cover a legacy run whose log records a terminal answer with no answer file: a
 crash before the question payload is rewritten leaves the payload open, and a
 later `upstroke answer` publishes a second answer that is never ingested
-(`docs/internals/engine/resume.md`, `for record in &run.state.questions {`).
+(`src/engine/resume.rs`, `for record in &run.state.questions {`).
 The answer file is part of the run-scoped run-directory
 contents that the effects vocabulary's resource row R21 accounts for. This
 paragraph was added on 2026-11-13 to record what the answer readers already
@@ -466,7 +466,7 @@ describes for the v0.1 conductor, with its conditions spelled from the workspace
 directory and with the residual spellings that paragraph names (root's Q1, open). A container role
 reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
 view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`docs/internals/runner/container/env.md`; root's Q2,
+of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
 accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
 Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
 that depended on one would not be reproducible from the record; an operator who wants the replaced

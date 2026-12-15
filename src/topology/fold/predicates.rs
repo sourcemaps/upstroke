@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/predicates.md`
-
 use super::*;
 
 impl TopologyFold {

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/resolve.md`
-
 #![cfg_attr(
     not(test),
     forbid(clippy::disallowed_methods, clippy::disallowed_types)

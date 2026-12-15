@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/observe.md`
-
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects/tests/workflow.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

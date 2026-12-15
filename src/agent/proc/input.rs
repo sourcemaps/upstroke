@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/proc/input.md`
-
 //! Bounded stdin delivery with a joined nonblocking pipe worker.
 //!
 //! The worker owns its endpoint and input bytes. Supervisor and worker share

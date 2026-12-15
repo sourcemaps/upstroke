@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/effects/tests/ci_model.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -107,16 +105,15 @@ pub(super) const CAPABILITY_STEP_FIELDS: [&str; 4] = ["env", "name", "run", "tim
 pub(super) const CAPABILITY_STEP_TIMEOUT_MINUTES: i64 = 4;
 
 pub(super) const FMT_GATE: &str = "cargo fmt --check";
-pub(super) const SHELL_GATES: [&str; 6] = [
+pub(super) const SHELL_GATES: [&str; 5] = [
     "bash .github/scripts/test-release-record.sh",
     "bash .github/scripts/test-pr-policy.sh",
     "bash .github/scripts/test-pr-ledger-evidence.sh",
     "bash .github/scripts/test-docs-consistency.sh",
-    "bash .github/scripts/test-internals-notes.sh",
     "bash .github/scripts/test-pr-ready-audit.sh",
 ];
 
-pub(super) const GATE_SCRIPTS: [&str; 10] = [
+pub(super) const GATE_SCRIPTS: [&str; 9] = [
     CLIPPY_GATE,
     CLIPPY_GATE_MACOS_CROSS,
     WINDOWS_BUILD_WITNESS,
@@ -126,7 +123,6 @@ pub(super) const GATE_SCRIPTS: [&str; 10] = [
     SHELL_GATES[2],
     SHELL_GATES[3],
     SHELL_GATES[4],
-    SHELL_GATES[5],
 ];
 
 pub(super) const PINNED_ACTIONS: [&str; 4] = [

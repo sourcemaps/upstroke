@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology.md`
-
 #![cfg_attr(not(test), allow(dead_code))]
 #![forbid(
     clippy::disallowed_methods,

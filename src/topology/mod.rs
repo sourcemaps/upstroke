@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/mod.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

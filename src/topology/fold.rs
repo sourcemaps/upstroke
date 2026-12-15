@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold.md`
-
 mod apply;
 mod check_amendment;
 mod check_attempt;

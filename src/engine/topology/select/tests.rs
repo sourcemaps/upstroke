@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/select/tests.md`
-
 use super::*;
 use crate::events::RunOutcome;
 use crate::ladder::Next;

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/prelock/tests.md`
-
 use crate::runner::container::runtime::QuestionBound;
 use std::collections::BTreeMap;
 use std::sync::Mutex;

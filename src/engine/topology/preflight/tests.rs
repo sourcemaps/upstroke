@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/preflight/tests.md`
-
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -2179,15 +2177,27 @@ fn discovers_once_for_a_thousand_pools_naming_one_profile() {
 
 #[test]
 fn the_refusal_notes_keep_a_probe_whose_process_is_unresolved() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/preflight.md");
-    const HEADING: &str = "`impl RunnerPreflight for RunPreflight<'_>` › `fn certify(&self, \
-                           policy: &RunnerPolicy) -> Result<(), UpstrokeError> {`";
+    const SOURCE: &str = include_str!("../preflight.rs");
+    const ANCHOR: &str = "fn certify(&self, policy: &RunnerPolicy) -> Result<(), UpstrokeError> {";
 
-    let certify = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    let before = SOURCE
+        .split_once(ANCHOR)
+        .unwrap_or_else(|| panic!("preflight.rs carries no {ANCHOR:?}"))
+        .0;
+    let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
+    let certify = before
+        .lines()
+        .rev()
+        .take_while(|line| line.trim_start().starts_with("///"))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| line.trim_start().trim_start_matches("///"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for pin in [
         "a probe whose process the Runner could not establish as ended (`ProcessFate::Unresolved`) \
          is not settled",

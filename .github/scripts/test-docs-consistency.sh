@@ -37,12 +37,13 @@
 #       attestation workflows that record once pinned were retired with the App
 #       check (decisions/2026-08-23-retire-app-attestation.md); there is no
 #       privileged workflow left to pin.
-#   C5  No tracked path exists under reviews/findings/. The finding ledger
-#       moved to findings/ on 2026-09-12 (pull request #276), and git tracks
-#       files rather than directories: a branch cut before the move that adds
-#       a finding under the old prefix merges with no conflict and recreates
-#       the directory, holding findings no gate, lane rule or ledger reads.
-#       The prefix is matched case-sensitively and with its trailing slash, so
+#   C5  No tracked path exists under reviews/findings/ or docs/internals/, and
+#       no Rust source file under src/ carries a retired `//! Extended notes:`
+#       pointer. The finding ledger moved to findings/ on 2026-09-12 (pull
+#       request #276) and docs/internals/ was retired on 2026-12-15; git tracks
+#       files rather than directories, so a branch cut before either retirement
+#       merges with no conflict and recreates the retired directory.
+#       The prefixes are matched case-sensitively and with trailing slashes, so
 #       reviews/FINDINGS.md, the closed ledger that differs from the moved
 #       directory only in case, never matches. AND THE LISTING MUST BOTH
 #       SUCCEED AND BE READ TO ITS END: where `git ls-files` cannot answer, or
@@ -402,47 +403,83 @@ fi
 # runs, in its own status-checked command, and the loop must reach it. A SHORT
 # READ IS AN `error` HERE AND NEVER AN EMPTY RESULT. Both regression tests are
 # at the foot of this file.
-old_ledger_paths=''
-tracked_paths="$(mktemp)"
-trap 'rm -f -- "$tracked_paths"' EXIT
-ls_files_status=0
-git ls-files -z > "$tracked_paths" || ls_files_status=$?
-if (( ls_files_status != 0 )); then
-  error "C5 could not read this head's tracked paths: git ls-files -z exited $ls_files_status, so the old finding-ledger prefix is UNCHECKED; that is a failure and not a pass"
-else
-  # One NUL per record is what the producer wrote, so this is the count the loop
-  # below has to reach. It is taken from the file BEFORE the loop reads it, and
-  # in its own right: `tr | wc` reads the whole file under `pipefail`, so a read
-  # that fails here is a failed MEASUREMENT and not a count of zero. A failed
-  # measurement is pinned to -1, a count no loop can reach, so the comparison
-  # below REFUSES on its own even if the status check that names the failure is
-  # ever dropped: the verdict fails closed structurally and the status check is
-  # there to say why.
-  count_status=0
-  records_written="$(tr -dc '\000' < "$tracked_paths" | wc -c)" || { count_status=$?; records_written=-1; }
-  # The consumer fixture's fault, injected BY ARGUMENT AND NEVER BY ENVIRONMENT
-  # and only between the count and the loop: an emptied listing is what a read
-  # that fails at its first byte looks like from where the loop stands.
-  if [[ "${1:-}" == --child-of-c5-selftest && "${2:-}" == --lose-the-listing-after-counting-it ]]; then
-    : > "$tracked_paths"
+# Scan a list of files for retired `//! Extended notes:` pointers. Fails closed
+# if grep exits > 1 (read error, missing file, tool error) or if any match is
+# found. Returns 0 when clean, 1 on match or scan failure (having called error).
+c5_scan_retired_markers() {
+  local marker_status=0 retired_markers=''
+  retired_markers="$(grep -nH -E '^//![[:space:]]*Extended notes:' -- "$@")" \
+    || marker_status=$?
+  if (( marker_status > 1 )); then
+    error "C5 could not scan tracked src/*.rs files for retired \`//! Extended notes:\` pointers: grep exited $marker_status"
+    return 1
+  elif (( marker_status == 0 )) || [[ -n "$retired_markers" ]]; then
+    error "C5: retired \`//! Extended notes:\` pointer(s) found under src/ (docs/internals/ is retired):"
+    error "$retired_markers"
+    return 1
   fi
-  records_parsed=0
-  while IFS= read -r -d '' path; do
-    records_parsed=$(( records_parsed + 1 ))
-    [[ "$path" == reviews/findings/* ]] || continue
-    old_ledger_paths+="  $path"$'\n'
-  done < "$tracked_paths"
-  if (( count_status != 0 )); then
-    error "C5 could not measure this head's tracked-path listing: counting its NUL-terminated records exited $count_status, so the old finding-ledger prefix is UNCHECKED; that is a failure and not a pass"
-  elif (( records_parsed != records_written )); then
-    error "C5 read $records_parsed of the $records_written records git ls-files -z wrote: the listing was not consumed to its end, so the old finding-ledger prefix is UNCHECKED. A short read is an error here and never an empty result"
+  return 0
+}
+
+c5_check_repo() {  # c5_check_repo <repo-dir> [selftest-arg1] [selftest-arg2]
+  local repo="$1" arg1="${2:-}" arg2="${3:-}"
+  local old_ledger_paths='' retired_internals_paths=''
+  local -a src_rs_paths=()
+  local tracked_paths ls_files_status=0 count_status=0 records_written=0 records_parsed=0 path=''
+  tracked_paths="$(mktemp)"
+  git -C "$repo" ls-files -z > "$tracked_paths" || ls_files_status=$?
+  if (( ls_files_status != 0 )); then
+    error "C5 could not read this head's tracked paths: git ls-files -z exited $ls_files_status, so the retired prefixes are UNCHECKED; that is a failure and not a pass"
+  else
+    # One NUL per record is what the producer wrote, so this is the count the loop
+    # below has to reach. It is taken from the file BEFORE the loop reads it, and
+    # in its own right: `tr | wc` reads the whole file under `pipefail`, so a read
+    # that fails here is a failed MEASUREMENT and not a count of zero. A failed
+    # measurement is pinned to -1, a count no loop can reach, so the comparison
+    # below REFUSES on its own even if the status check that names the failure is
+    # ever dropped: the verdict fails closed structurally and the status check is
+    # there to say why.
+    records_written="$(tr -dc '\000' < "$tracked_paths" | wc -c)" || { count_status=$?; records_written=-1; }
+    # The consumer fixture's fault, injected BY ARGUMENT AND NEVER BY ENVIRONMENT
+    # and only between the count and the loop: an emptied listing is what a read
+    # that fails at its first byte looks like from where the loop stands.
+    if [[ "$arg1" == --child-of-c5-selftest && "$arg2" == --lose-the-listing-after-counting-it ]]; then
+      : > "$tracked_paths"
+    fi
+    while IFS= read -r -d '' path; do
+      records_parsed=$(( records_parsed + 1 ))
+      if [[ "$path" == reviews/findings/* ]]; then
+        old_ledger_paths+="  $path"$'\n'
+      elif [[ "$path" == docs/internals/* ]]; then
+        retired_internals_paths+="  $path"$'\n'
+      elif [[ "$path" == src/*.rs ]]; then
+        src_rs_paths+=("$repo/$path")
+      fi
+    done < "$tracked_paths"
+    if (( count_status != 0 )); then
+      error "C5 could not measure this head's tracked-path listing: counting its NUL-terminated records exited $count_status, so the retired prefixes are UNCHECKED; that is a failure and not a pass"
+    elif (( records_parsed != records_written )); then
+      error "C5 read $records_parsed of the $records_written records git ls-files -z wrote: the listing was not consumed to its end, so the retired prefixes are UNCHECKED. A short read is an error here and never an empty result"
+    elif (( ${#src_rs_paths[@]} == 0 )); then
+      error "C5 found no tracked src/*.rs files in git ls-files -z, so retired \`//! Extended notes:\` pointers are UNCHECKED"
+    else
+      c5_scan_retired_markers "${src_rs_paths[@]}" || true
+    fi
   fi
-fi
-if [[ -n "$old_ledger_paths" ]]; then
-  error "reviews/findings/ was moved to findings/ in pull request #276 (2026-09-12) and must not come back. This head tracks these paths under the old prefix:"
-  error "${old_ledger_paths%$'\n'}"
-  error "Rebase onto master and move them under findings/ with git mv: nothing reads reviews/findings/ any more, so a finding left there is filed nowhere."
-fi
+  rm -f -- "$tracked_paths"
+  if [[ -n "$old_ledger_paths" ]]; then
+    error "reviews/findings/ was moved to findings/ in pull request #276 (2026-09-12) and must not come back. This head tracks these paths under the old prefix:"
+    error "${old_ledger_paths%$'\n'}"
+    error "Rebase onto master and move them under findings/ with git mv: nothing reads reviews/findings/ any more, so a finding left there is filed nowhere."
+  fi
+  if [[ -n "$retired_internals_paths" ]]; then
+    error "docs/internals/ was retired on 2026-12-15 and must not come back. This head tracks these paths under the retired prefix:"
+    error "${retired_internals_paths%$'\n'}"
+    error "Remove docs/internals/ files and keep concise Rustdoc inline in src/ (CODING_STANDARDS.md §13)."
+  fi
+}
+
+c5_check_repo "$root" "${1:-}" "${2:-}"
 
 # --- C1's regression test: a qualifier belongs to its own paragraph, and the
 # --- line-ending convention does not move the paragraph ----------------------
@@ -796,6 +833,52 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
 
     rm -rf "$cls_tmp"
   fi
+
+  # C5 end-to-end fixture repo regression check: exercises the live c5_check_repo
+  # path loop (reviews/findings/*, docs/internals/*, empty src/*.rs) and the live
+  # c5_scan_retired_markers invocation (clean, retired pointer, unreadable file).
+  c5_repo="$(mktemp -d)"
+  git_c5() { env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_COMMON_DIR git -C "$c5_repo" "$@"; }
+  git_c5 init -q
+  mkdir -p "$c5_repo/src" "$c5_repo/docs/internals" "$c5_repo/reviews/findings"
+  printf '%s\n' '//! Regular module documentation.' > "$c5_repo/src/lib.rs"
+  git_c5 add src/lib.rs
+
+  c5_probe() {  # c5_probe <label> <want:pass|fail> <substr>
+    local label="$1" want="$2" needle="$3" status=0 out=''
+    out="$( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR; failed=0; c5_check_repo "$c5_repo" 2>&1; exit "$failed" )" || status=$?
+    if [[ "$want" == pass ]]; then
+      (( status == 0 )) || error "C5 fixture ($label) unexpectedly failed (status=$status): ${out//$'\n'/ | }"
+    else
+      (( status != 0 )) && [[ "$out" == *"$needle"* ]] \
+        || error "C5 fixture ($label) did not refuse with '$needle' (status=$status): ${out//$'\n'/ | }"
+    fi
+  }
+
+  c5_probe "clean-repo" pass ""
+
+  printf '%s\n' '# stale' > "$c5_repo/docs/internals/stale.md"
+  git_c5 add docs/internals/stale.md
+  c5_probe "docs-internals-path" fail "docs/internals/ was retired"
+  git_c5 rm -qf docs/internals/stale.md
+
+  printf '%s\n' '# old' > "$c5_repo/reviews/findings/old.md"
+  git_c5 add reviews/findings/old.md
+  c5_probe "reviews-findings-path" fail "reviews/findings/ was moved"
+  git_c5 rm -qf reviews/findings/old.md
+
+  printf '%s\n' '//! Extended notes: `docs/internals/lib.md`' > "$c5_repo/src/lib.rs"
+  c5_probe "live-retired-marker" fail 'retired `//! Extended notes:` pointer'
+
+  rm -f "$c5_repo/src/lib.rs"
+  c5_probe "live-grep-read-error" fail "grep exited "
+
+  git_c5 rm -qf src/lib.rs
+  printf '%s\n' 'readme' > "$c5_repo/README.md"
+  git_c5 add README.md
+  c5_probe "no-tracked-src-rs" fail "found no tracked src/*.rs files"
+
+  rm -rf "$c5_repo"
 fi
 
 if (( failed )); then

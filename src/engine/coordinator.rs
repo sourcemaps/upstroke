@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/coordinator.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]

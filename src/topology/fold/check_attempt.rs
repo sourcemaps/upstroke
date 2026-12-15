@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_attempt.md`
-
 use super::region::{
     admission_name, check_lease_disposition, describe_region, spawn_admission_name,
 };

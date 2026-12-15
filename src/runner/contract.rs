@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/contract.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -299,8 +297,26 @@ pub type RunFuture<'a> =
     Pin<Box<dyn Future<Output = Result<ProcessOutput, RunnerError>> + Send + 'a>>;
 
 pub trait Runner: Send + Sync {
+    /// Run a single invocation under `request` and `call`.
+    ///
+    /// **Threading contract:** the production host and container runners perform
+    /// their entire supervision synchronously inside the first poll on the
+    /// polling thread (preserving thread-local cleanup-lease holds and test
+    /// observation attribution). Drive a `Runner::run` future only from a thread
+    /// that may block (such as [`Runner::run_blocking`] or a dedicated blocking
+    /// thread), never directly on an async executor worker thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RunnerError`] on pre-flight refusal (such as a reserved
+    /// environment key or failing probe), spawn failure, supervision/release
+    /// failure, or cancellation (`RunnerError::is_cancelled`), paired with the
+    /// established [`ProcessFate`]. A non-zero exit status or runner-enforced
+    /// timeout is returned as `Ok(ProcessOutput)`.
     fn run<'a>(&'a self, request: &'a RunnerRequest, call: RunnerCall<'a>) -> RunFuture<'a>;
 
+    /// Synchronous adapter over [`Runner::run`] using a fresh [`RunnerCall`]
+    /// driven to completion on the calling thread via [`block_on`].
     fn run_blocking(&self, request: &RunnerRequest) -> Result<ProcessOutput, RunnerError> {
         block_on(self.run(request, RunnerCall::default()))
     }

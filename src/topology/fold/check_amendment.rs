@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_amendment.md`
-
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

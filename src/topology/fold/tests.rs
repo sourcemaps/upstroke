@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/tests.md`
-
 use std::time::Duration;
 
 use super::*;

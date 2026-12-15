@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/permits.md`
-
 use crate::error::UpstrokeError;
 use crate::runner::InvocationId;
 use crate::topology::registry::TaskKey;

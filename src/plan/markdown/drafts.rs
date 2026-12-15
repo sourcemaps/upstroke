@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/plan/markdown/drafts.md`
-
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};

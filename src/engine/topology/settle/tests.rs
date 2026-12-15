@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/settle/tests.md`
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};

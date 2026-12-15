@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/queue.md`
-
 use crate::topology::events::{CandidateRef, GenerationId, SequenceId};
 use crate::topology::leases::LeaseTable;
 use crate::topology::paths::{PathPolicy, PathSet};
