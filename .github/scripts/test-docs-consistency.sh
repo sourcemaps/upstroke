@@ -22,15 +22,17 @@
 #   C2  ci.yml's msrv job selects exactly one toolchain, and it is Cargo.toml's
 #       rust-version or a patch release of it.
 #   C3  CLAUDE.md's gate-count claim equals the tree, and the set of test-*.sh
-#       files in .github/scripts EQUALS the set the lint job invokes, both
-#       directions. An invocation from any other job does not count.
+#       files in .github/scripts EQUALS the set invoked by `lint` AND the set
+#       invoked by `findings-gates`, both directions. An invocation from any
+#       other job does not count.
 #   C4  The workflow trigger contract is EXACTLY the value written below, which
 #       restates what MAINTAINING.md's Repository rules say but is NOT compared
 #       with that file -- this gate reads no document here, so a change to the
 #       prose alone passes it, and the two move together by review, not by
-#       machine: ci.yml triggers on push, pull_request and merge_group,
-#       pr-policy.yml on pull_request and merge_group, each with the branch
-#       list [master] and nothing else, and
+#       machine: ci.yml triggers on push, pull_request (with activity types
+#       [opened, synchronize, reopened], intentionally omitting `edited`) and
+#       merge_group, pr-policy.yml on pull_request and merge_group, each with
+#       the branch list [master] and nothing else, and
 #       merge_group with the activity type [checks_requested] only. The two
 #       attestation workflows that record once pinned were retired with the App
 #       check (decisions/2026-08-23-retire-app-attestation.md); there is no
@@ -47,10 +49,17 @@
 #       where its answer is not consumed whole, this check reports a failure and
 #       never a pass, because an index that was not read is an UNCHECKED prefix
 #       and not an empty one.
+#   C6  .github/scripts/classify-ci-paths.sh exists, is executable, and passes
+#       its isolated fixture suite (pure finding add/mod/del, merge_group/push
+#       forcing full, empty diff, README/PROCESS/nested/mixed/rename/symlink/
+#       executable forcing full, criss-cross merge bases, synthetic merge clean/
+#       sneaky/moved-base/mismatched-HEAD, and invalid/missing SHA refusal).
 #
 # WITHDRAWN, DELIBERATELY (round 5 of this file's review): this gate makes NO
-# claim about which cargo commands CI runs, whether CI executes them, or which
-# commands the documents list. Four review rounds showed that surface to be
+# prose-vs-workflow claim about which cargo commands CI runs or which commands
+# the documents list (the workflow's cargo steps and job conditions are pinned
+# structurally by `src/effects/tests.rs`, while C6 exercises the standalone
+# path classifier script). Four review rounds showed that prose surface to be
 # open-ended for a text checker -- a command can be present and skipped
 # (`if: false`), a document can be missing, an example can contain the string --
 # and the release gates are not enforced by prose in the first place: at the time
@@ -253,17 +262,28 @@ tree_gates=$(ls .github/scripts/test-*.sh 2>/dev/null | sed 's|^\.github/scripts
 lint_gates=$(block .github/workflows/ci.yml lint \
   | grep -oE '^\s*- run: bash \.github/scripts/test-[A-Za-z0-9_.-]+\.sh\s*$' \
   | sed -E 's|^\s*- run: bash \.github/scripts/||; s|\s*$||' | sort -u || true)
+findings_gates=$(block .github/workflows/ci.yml findings-gates \
+  | grep -oE '^\s*- run: bash \.github/scripts/test-[A-Za-z0-9_.-]+\.sh\s*$' \
+  | sed -E 's|^\s*- run: bash \.github/scripts/||; s|\s*$||' | sort -u || true)
 [[ -n "$lint_gates" ]] || error "ci.yml's lint job invokes no .github/scripts/test-*.sh gate"
+[[ -n "$findings_gates" ]] || error "ci.yml's findings-gates job invokes no .github/scripts/test-*.sh gate"
 while IFS= read -r gate; do
   [[ -z "$gate" ]] && continue
   grep -qxF "$gate" <<< "$lint_gates" \
     || error ".github/scripts/$gate exists but ci.yml's lint job never runs it"
+  grep -qxF "$gate" <<< "$findings_gates" \
+    || error ".github/scripts/$gate exists but ci.yml's findings-gates job never runs it"
 done <<< "$tree_gates"
 while IFS= read -r gate; do
   [[ -z "$gate" ]] && continue
   grep -qxF "$gate" <<< "$tree_gates" \
     || error "ci.yml's lint job runs .github/scripts/$gate, which is not in the tree"
 done <<< "$lint_gates"
+while IFS= read -r gate; do
+  [[ -z "$gate" ]] && continue
+  grep -qxF "$gate" <<< "$tree_gates" \
+    || error "ci.yml's findings-gates job runs .github/scripts/$gate, which is not in the tree"
+done <<< "$findings_gates"
 actual_gates=$(printf '%s\n' "$tree_gates" | grep -c . || true)
 if [[ -f CLAUDE.md ]]; then
   while IFS= read -r claimed; do
@@ -314,10 +334,12 @@ done
 # subscribes to every activity type GitHub adds later, and both contexts would
 # start running on them.
 merge_group_types='types: [checks_requested]'
+ci_pr_types='types: [opened, synchronize, reopened]'
 if [[ -f .github/workflows/ci.yml ]]; then
   pin_events .github/workflows/ci.yml "merge_group pull_request push"
   pin_branches .github/workflows/ci.yml push "$branch_list"
   pin_branches .github/workflows/ci.yml pull_request "$branch_list"
+  pin_types .github/workflows/ci.yml pull_request "$ci_pr_types"
   pin_branches .github/workflows/ci.yml merge_group "$branch_list"
   pin_types .github/workflows/ci.yml merge_group "$merge_group_types"
 fi
@@ -577,6 +599,203 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
     || error "C5 must name the short read; the consumer child said: $consumer_said"
   [[ "$consumer_out" == *"$only_c5_failed"* ]] \
     || error "a child run whose listing went unread must fail C5 and no other check; the consumer child said: $consumer_said"
+
+  # --- C6: classify-ci-paths.sh fixtures -------------------------------------
+  # Guarded outside `--child-of-c5-selftest` so the C5 producer child (run with
+  # GIT_DIR=/dev/null/not-a-git-repository) still fails C5 alone.
+  classifier="$script_dir/classify-ci-paths.sh"
+  if [[ ! -x "$classifier" ]]; then
+    error "missing executable classifier script: $classifier"
+  else
+    cls_tmp="$(mktemp -d)"
+    cls_repo="$cls_tmp/repo"
+    cls_git() {
+      env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+        git -C "$cls_repo" "$@"
+    }
+    env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+      GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+      git init -q -b master "$cls_repo"
+    cls_git config user.email ci@upstroke.local
+    cls_git config user.name "upstroke CI"
+    cls_git config commit.gpgsign false
+    cls_git config gc.auto 0
+    cls_git config core.hooksPath /dev/null
+    mkdir -p "$cls_repo/findings" "$cls_repo/src"
+    printf 'fn main() {}\n' > "$cls_repo/src/main.rs"
+    printf 'seed\n' > "$cls_repo/findings/P3_correctness_202612140000_seed-finding.md"
+    printf 'readme\n' > "$cls_repo/findings/README.md"
+    printf 'process\n' > "$cls_repo/findings/PROCESS.md"
+    cls_git add .
+    cls_git commit -q -m "seed"
+    cls_base="$(cls_git rev-parse HEAD)"
+
+    cls_check() {
+      local label="$1" ev="$2" bsha="$3" hsha="$4" want_rc="$5" want_mode="$6"
+      local got_out="" got_rc=0 out_file="$cls_tmp/gh-out"
+      : > "$out_file"
+      got_out="$(cd "$cls_repo" && env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE \
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null \
+        EVENT_NAME="$ev" PR_BASE_SHA="$bsha" PR_HEAD_SHA="$hsha" \
+        GITHUB_OUTPUT="$out_file" "$BASH" "$classifier" 2>&1)" || got_rc=$?
+      if (( got_rc != want_rc )); then
+        error "classify-ci-paths [$label]: exit $got_rc, want $want_rc (output: $got_out)"
+        return
+      fi
+      if (( want_rc == 0 )); then
+        local file_mode
+        file_mode="$(tr -d '\r\n' < "$out_file")"
+        if [[ "$file_mode" != "mode=$want_mode" ]]; then
+          error "classify-ci-paths [$label]: GITHUB_OUTPUT='$file_mode', want 'mode=$want_mode'"
+        fi
+      fi
+    }
+
+    # 1. Pure finding add -> findings_only on pull_request, full on merge_group & push
+    cls_git checkout -q -b b-add "$cls_base"
+    printf 'new\n' > "$cls_repo/findings/P2_liveness_202612140001_new-finding.md"
+    cls_git add findings/P2_liveness_202612140001_new-finding.md
+    cls_git commit -q -m "add finding"
+    h_add="$(cls_git rev-parse HEAD)"
+    cls_check "add-finding pr" pull_request "$cls_base" "$h_add" 0 findings_only
+    cls_check "add-finding merge_group" merge_group "$cls_base" "$h_add" 0 full
+    cls_check "add-finding push" push "$cls_base" "$h_add" 0 full
+
+    # 2. Pure finding modify -> findings_only
+    cls_git checkout -q -b b-mod "$cls_base"
+    printf 'updated\n' >> "$cls_repo/findings/P3_correctness_202612140000_seed-finding.md"
+    cls_git add findings/P3_correctness_202612140000_seed-finding.md
+    cls_git commit -q -m "mod finding"
+    cls_check "mod-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 findings_only
+
+    # 3. Pure finding delete -> findings_only
+    cls_git checkout -q -b b-del "$cls_base"
+    cls_git rm -q findings/P3_correctness_202612140000_seed-finding.md
+    cls_git commit -q -m "del finding"
+    cls_check "del-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 findings_only
+
+    # 4. Empty diff -> full
+    cls_check "empty-diff" pull_request "$cls_base" "$cls_base" 0 full
+
+    # 5. findings/README.md or findings/PROCESS.md -> full
+    cls_git checkout -q -b b-readme "$cls_base"
+    printf 'edit\n' >> "$cls_repo/findings/README.md"
+    cls_git add findings/README.md
+    cls_git commit -q -m "edit readme"
+    cls_check "findings-readme" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-proc "$cls_base"
+    printf 'edit\n' >> "$cls_repo/findings/PROCESS.md"
+    cls_git add findings/PROCESS.md
+    cls_git commit -q -m "edit process"
+    cls_check "findings-process" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 6. Nested subdirectory under findings/ -> full
+    cls_git checkout -q -b b-sub "$cls_base"
+    mkdir -p "$cls_repo/findings/sub"
+    printf 'x\n' > "$cls_repo/findings/sub/P3_correctness_202612140002_nested.md"
+    cls_git add findings/sub
+    cls_git commit -q -m "nested finding"
+    cls_check "nested-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 7. Mixed finding + src/ edit -> full
+    cls_git checkout -q -b b-mixed "$h_add"
+    printf '// change\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "touch src"
+    cls_check "mixed-finding-and-src" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 8. Rename from src/ into findings/ -> full (decomposed by --no-renames)
+    cls_git checkout -q -b b-ren "$cls_base"
+    cls_git mv src/main.rs findings/P3_correctness_202612140003_renamed-src.md
+    cls_git commit -q -m "rename into findings"
+    cls_check "rename-into-findings" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 9. Symlink or executable mode under findings/ -> full
+    cls_git checkout -q -b b-sym "$cls_base"
+    ln -s ../src/main.rs "$cls_repo/findings/P3_correctness_202612140004_symlink.md"
+    cls_git add findings/P3_correctness_202612140004_symlink.md
+    cls_git commit -q -m "symlink finding"
+    cls_check "symlink-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-exec "$cls_base"
+    printf '#!/bin/sh\n' > "$cls_repo/findings/P3_correctness_202612140005_exec.md"
+    chmod +x "$cls_repo/findings/P3_correctness_202612140005_exec.md"
+    cls_git add findings/P3_correctness_202612140005_exec.md
+    cls_git commit -q -m "exec finding"
+    cls_check "exec-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 10. Synthetic merge commit: clean vs sneaking a src/ change
+    cls_git checkout -q master
+    printf '// master move\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "master advances"
+    cls_base2="$(cls_git rev-parse HEAD)"
+    cls_git checkout -q --detach "$cls_base2"
+    cls_git merge -q --no-ff --no-edit "$h_add"
+    cls_check "synthetic-merge-clean" pull_request "$cls_base2" "$h_add" 0 findings_only
+
+    cls_git checkout -q --detach "$cls_base2"
+    cls_git merge -q --no-ff --no-commit "$h_add" >/dev/null 2>&1
+    printf '// sneaky\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "sneaky merge"
+    cls_check "synthetic-merge-sneaky" pull_request "$cls_base2" "$h_add" 0 full
+
+    # 11. Synthetic merge when master moved past PR_BASE_SHA (HEAD^1 != PR_BASE_SHA)
+    cls_git checkout -q master
+    printf '// master move 2\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "master advances again"
+    cls_base3="$(cls_git rev-parse HEAD)"
+    cls_git checkout -q --detach "$cls_base3"
+    cls_git merge -q --no-ff --no-edit "$h_add"
+    cls_check "synthetic-merge-moved-base-clean" pull_request "$cls_base2" "$h_add" 0 findings_only
+
+    cls_git checkout -q --detach "$cls_base3"
+    cls_git merge -q --no-ff --no-commit "$h_add" >/dev/null 2>&1
+    printf '// sneaky on moved base\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "sneaky moved-base merge"
+    cls_check "synthetic-merge-moved-base-sneaky" pull_request "$cls_base2" "$h_add" 0 full
+
+    # 12. Criss-cross merge history where PR reverts master's src/ edit -> full
+    cls_git checkout -q -b cc-l "$cls_base"
+    printf 'l\n' > "$cls_repo/findings/P3_correctness_202612140006_cc-l.md"
+    cls_git add findings/P3_correctness_202612140006_cc-l.md
+    cls_git commit -q -m "cc L"
+    cc_l="$(cls_git rev-parse HEAD)"
+
+    cls_git checkout -q -b cc-r "$cls_base"
+    printf '// cc R\n' >> "$cls_repo/src/main.rs"
+    cls_git add src/main.rs
+    cls_git commit -q -m "cc R"
+    cc_r="$(cls_git rev-parse HEAD)"
+
+    cls_git checkout -q -b cc-base "$cc_l"
+    cls_git merge -q --no-ff --no-edit "$cc_r"
+    cc_base="$(cls_git rev-parse HEAD)"
+
+    cls_git checkout -q -b cc-pr "$cc_r"
+    cls_git merge -q --no-ff --no-edit "$cc_l"
+    printf 'fn main() {}\n' > "$cls_repo/src/main.rs"
+    printf 'pr\n' > "$cls_repo/findings/P3_correctness_202612140007_cc-pr.md"
+    cls_git add src/main.rs findings/P3_correctness_202612140007_cc-pr.md
+    cls_git commit -q -m "cc PR reverts src and adds finding"
+    cc_pr="$(cls_git rev-parse HEAD)"
+    cls_check "criss-cross-reverts-src" pull_request "$cc_base" "$cc_pr" 0 full
+
+    # 13. Checkout mismatch (HEAD != PR_HEAD_SHA and not a 2-parent merge of PR_HEAD_SHA) -> full
+    cls_git checkout -q "$cls_base"
+    cls_check "head-mismatch-fail-closed" pull_request "$cls_base" "$h_add" 0 full
+
+    # 14. Invalid or missing SHAs -> fail closed (exit 1)
+    cls_check "missing-sha" pull_request "" "$h_add" 1 ""
+    cls_check "bad-sha" pull_request "0000000000000000000000000000000000000000" "$h_add" 1 ""
+
+    rm -rf "$cls_tmp"
+  fi
 fi
 
 if (( failed )); then

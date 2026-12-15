@@ -2108,7 +2108,8 @@ on conforming input is one nobody has seen refuse anything -- the rule this
 file states in its own header and the reason `PR5-C-DOCTEST-FIXTURES-NEVER-RAN`
 exists.
 
-The ledger is 168 rows. It was 195 until 2026-11-20, when the guest's
+The ledger is 175 rows (including the six added for `classify`, `findings-gates`,
+and the aggregate's new dependencies). It was 195 until 2026-11-20, when the guest's
 Windows job and the job that picked the suite's home were removed from the
 workflow. The rows written for either, and for the rule that ran exactly
 one of two Windows suite jobs, went with them, and ten were written for what
@@ -3104,23 +3105,31 @@ The test tries five results for each gate: `success`, `failure`, `cancelled`,
 `skipped` and `abandoned`. The fifth is the result GitHub gave a job it
 cancelled with no runner, before any step: in runs 44114671287 (`msrv`, a
 matrix), 44149091955 (`test`, a matrix), 44145399741 and 44154430793 such a
-job reached `upstroke-ci` as `abandoned`, and `upstroke-ci` failed. The
-aggregate accepts `success` alone, so it failed on `abandoned` before the
-test tried it; the test tries it because a script that refused `failure`,
-`cancelled` and `skipped` by name would pass the other four and accept this
-one.
+job reached `upstroke-ci` as `abandoned`, and `upstroke-ci` failed. On every
+full run the aggregate accepts `success` alone, and on a `findings_only` pull
+request it accepts `skipped` or `success` for the seven heavy gates only once
+`classify` and `findings-gates` succeed — never `failure`, `cancelled`, or
+`abandoned`.
 
 ## `fn the_aggregate_requires_the_hosted_windows_shards_and_every_other_gate() {`
 
 The workflow's own aggregate script, run under `bash --noprofile --norc -eo
-pipefail` with the results it would read. The gates are the `_RESULT` names
-of the step's own `env:`, so a gate added to the workflow is exercised
+pipefail` with the results it would read. The heavy gates are the `_RESULT`
+names of the step's own `env:` other than `CLASSIFY_RESULT` and
+`FINDINGS_GATES_RESULT`, so a heavy gate added to the workflow is exercised
 without an edit here. The test requires `TEST_WINDOWS_HOSTED_RESULT` to be
-among them, with at least one other. With every gate succeeding the
-aggregate passes. Then each gate in turn, the hosted shards among them, is
-failed, cancelled, skipped or abandoned while every other gate succeeds, and
-the aggregate fails each time. So a skipped Windows suite is red, as any
-skipped gate is, on every event.
+among them, with at least one other. Across full runs (`merge_group`, `push`,
+and `pull_request` with `full`, empty, or unknown mode), `classify` and every
+heavy gate succeeding passes (even with `findings-gates` skipped), and any
+non-`success` result on `classify` or any heavy gate fails; `merge_group` and
+`push` also fail with skipped heavy gates even if `CLASSIFY_MODE=findings_only`
+and `findings-gates` succeeded. On `pull_request` with
+`CLASSIFY_MODE=findings_only`, `classify` and `findings-gates` succeeding passes
+with all heavy gates `skipped` (or `success`), while any non-`success` result on
+`classify` or `findings-gates`, or any `failure`/`cancelled`/`abandoned` on a
+heavy gate, fails. So a skipped Windows suite is red on every full run and
+merge-queue entry, and acceptable only on a classified finding-record-only pull
+request whose shell gates succeeded.
 
 Until 2026-11-20 this test was
 `the_aggregate_requires_exactly_one_windows_suite_job_and_every_other_gate`,
