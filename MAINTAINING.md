@@ -143,12 +143,15 @@ source, documentation, workflows, release machinery and this file.
 5. **Triage every finding.** The author babysits the pull request until it lands:
    - A finding that is **relevant to the change** and a **serious P1** (below) — or any
      `security-trust` P2 (owner ruling, 2026-12-15) — is fixed, and the repaired head gets a fresh
-     pass. A `security-trust` P2 (flagged by the review JSON or by any unfixed P2 `security-trust`
-     ledger row — including one omitted from a later review or rated P3 there — while a historical
-     `fixed` row from an earlier round clears once a later review no longer reports the finding)
-     always blocks `scripts/pr-ready-audit.sh` as `open-security-P2:<id>` in `P0–P1` lanes (and as
-     `open-P2:<id>` in `P0–P2` lanes) regardless of disposition — never auto-`deferred`, never
-     auto-`accepted-risk`, never `MANUAL`, and never `NEEDS-ATTEST` without a fresh pass.
+     pass. For any finding reported in the newest review comment, a `security-trust` P2 (whether
+     flagged by the review JSON or by its ledger row, including a review P3 whose row escalates it
+     to `P0`/`P1`/`P2` `security-trust`) blocks `scripts/pr-ready-audit.sh` regardless of
+     disposition (`open-P0:<id>` / `open-P1:<id>`, or `open-security-P2:<id>` in `P0–P1` lanes and
+     `open-P2:<id>` in `P0–P2` lanes) — never auto-`deferred`, never auto-`accepted-risk`, never
+     `MANUAL`, and never `NEEDS-ATTEST`. For findings omitted from the newest review comment, the
+     audit's full-ledger scan blocks every unfixed (`disposition != fixed`) `P0`/`P1`/`P2`
+     `security-trust` row, while skipping `fixed` rows (it does not compare each row's reviewed
+     SHA against the newest review's SHA — see the multi-lens limit under Repository rules).
    - A relevant finding that is not serious (and not a `security-trust` P2) is fixed at the
      author's discretion or logged as tech debt: a ledger row with a stable id, an honest failure
      sequence, and disposition `deferred` or `accepted-risk`:
@@ -174,17 +177,19 @@ source, documentation, workflows, release machinery and this file.
        prove it is not `security-trust`), a `security-trust` P2 blocks as `open-security-P2:<id>`
        in `P0–P1` lanes (and `open-P2:<id>` in `P0–P2` lanes), and a P2 in a `P0–P2` lane
        (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`) blocks as `open-P2:<id>`.
-     - On any `accepted-risk` row (and any `deferred` P2 row), a severity mismatch blocks as
-       `severity-mismatch:<id>` and a category disagreement between review JSON and ledger row
-       blocks as `category-mismatch:<id>`. The two rules that outrank the label (below) are
-       unchanged, so a witnessed or `MUST` P2/P3 is still fixed.
+     - On any `deferred` or `accepted-risk` row, a severity mismatch blocks as
+       `severity-mismatch:<id>`, and on any `accepted-risk` row (and any `deferred` P2 row) a
+       category disagreement between review JSON and ledger row blocks as
+       `category-mismatch:<id>`. The two rules that outrank the label (below) are unchanged, so a
+       witnessed or `MUST` P2/P3 is still fixed.
    - A finding that is **not relevant to the change** — pre-existing, out of scope, or against an
      unswept file under a transitional standard (`standards/SWEEP.md`) — is logged the same way or
      `rejected` with the reason, and blocks nothing, **except** that `scripts/pr-ready-audit.sh`
-     still blocks any review- or row-tagged `security-trust` P2 regardless of disposition (an
-     out-of-scope `security-trust` P2 — for example on a `findings/` branch that cannot edit
-     source — requires explicit owner triage to either fix on a branch that may edit source or
-     record and merge manually).
+     still blocks any review- or row-tagged `security-trust` P2 (and any unfixed `P0`/`P1`/`P2`
+     `security-trust` ledger row) regardless of disposition (an out-of-scope or disproved
+     `security-trust` P2 — for example on a `findings/` branch that cannot edit source, or a
+     disproved `rejected` row — requires explicit owner triage to either fix on a branch that may
+     edit source or record and merge manually).
    - Two rules outrank the label. A `MUST` deviation in materially touched code is fixed, or the
      standard is amended by reviewed change. A finding carrying a failing test, reproduction or
      mutation witness is fixed whatever its severity. Either may be `rejected` only by a row
@@ -681,11 +686,14 @@ priority. **Limit on lens coverage:** `scripts/pr-ready-audit.sh` inspects only 
 matching review comment and does not call `lenses_for` or verify multi-lens coverage (tracked in
 open finding `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`); on `feature/` (which requires
 `frontier` + `regression`) or any multi-lens run, whoever enqueues must confirm every required lens
-reported cleanly before calling `--enqueue`. A `security-trust` P2 always blocks as `open-security-P2:<id>` in `P0–P1` lanes (and as
-`open-P2:<id>` in `P0–P2` lanes) regardless of disposition — whether flagged by the review JSON or
-by any unfixed P2 `security-trust` ledger row (including one omitted from a later review or rated
-P3 there; a historical `fixed` row clears once a later review no longer reports it). Any other
-finding a lane need
+reported cleanly before calling `--enqueue`. For findings present in the newest review comment, a
+`security-trust` P2 (or row-escalated `P0`/`P1`/`P2` `security-trust`) blocks regardless of
+disposition (`open-P0:<id>` / `open-P1:<id>`, or `open-security-P2:<id>` in `P0–P1` lanes and
+`open-P2:<id>` in `P0–P2` lanes); for findings omitted from the newest review comment, the
+full-ledger scan blocks every unfixed (`disposition != fixed`) `P0`/`P1`/`P2` `security-trust` row
+while skipping `fixed` rows (it does not verify that a `fixed` row from an uninspected second lens
+received a fresh pass — part of `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`). Any other finding a
+lane need
 not fix is filed, one file per finding under `findings/`, with a `deferred` or `accepted-risk`
 ledger row recording the review's own severity and matching any category the review JSON declared:
 unwitnessed, non-`MUST` P3s in every lane (ledger-only with no `findings/` file required for

@@ -88,10 +88,14 @@ review JSON and the ledger row blocks as `category-mismatch`.
 
 **A `security-trust` P2 is always must-fix, and a non-`security-trust` P2 `deferred` or
 `accepted-risk` in a `P0–P1` lane is accepted without a manual read when filed once here (owner
-ruling, 2026-12-15).** In every lane, a `security-trust` P2 (flagged by the review JSON or the
-ledger row) blocks regardless of disposition — as `open-security-P2:<id>` in `P0–P1` lanes and as
-`open-P2:<id>` in `P0–P2` lanes — and cannot be auto-`deferred`, auto-`accepted-risk`, or
-self-attested without a fresh pass. In lanes whose `must_fix_for` is `P0–P1` (`feature`,
+ruling, 2026-12-15).** In every lane, a `security-trust` P2 reported in the newest review (flagged
+by the review JSON or its ledger row, including a review P3 whose row escalates it to `P0`/`P1`/`P2`
+`security-trust`) blocks regardless of disposition (`open-P0`/`open-P1`, or `open-security-P2:<id>`
+in `P0–P1` lanes and `open-P2:<id>` in `P0–P2` lanes) and cannot be auto-`deferred`,
+auto-`accepted-risk`, or self-attested without a fresh pass; any unfixed (`disposition != fixed`)
+`P0`/`P1`/`P2` `security-trust` ledger row also blocks even when omitted from the newest review
+(while `fixed` rows omitted from the newest review are skipped — see `MAINTAINING.md` Repository
+rules for the multi-lens limit). In lanes whose `must_fix_for` is `P0–P1` (`feature`,
 `refactor`, `ci`, `gate`, `docs`, `findings`, `fix-p0p1`), an unwitnessed, non-`MUST` P2 classified
 in one of the seven non-`security-trust` categories by both the review JSON and its ledger row may
 be `deferred` or recorded `accepted-risk` without a manual read **when filed once under

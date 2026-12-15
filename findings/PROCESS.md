@@ -592,10 +592,13 @@ feature and sweep work fixes P0–P1 and files P2 and P3 — and which of those 
 is the open question in §9. On top of whatever that lane requires:
 
 - **P1 or `security-trust` P2** → repair round on the same head, by a fresh `claude-opus-5` `max`
-  session, then re-review. A `security-trust` P2 (flagged by the review JSON or the ledger row)
-  always blocks as `open-security-P2:<id>` in `P0–P1` lanes (and as `open-P2:<id>` in `P0–P2`
-  lanes) regardless of disposition (owner ruling, 2026-12-15) and cannot be auto-`deferred`,
-  auto-`accepted-risk`, or self-attested without a fresh pass.
+  session, then re-review. For findings present in the newest review, a `security-trust` P2 (or a
+  row-escalated `P0`/`P1`/`P2` `security-trust`) blocks regardless of disposition
+  (`open-P0`/`open-P1`, or `open-security-P2:<id>` in `P0–P1` lanes and `open-P2:<id>` in `P0–P2`
+  lanes, owner ruling 2026-12-15) and cannot be auto-`deferred`, auto-`accepted-risk`, or
+  self-attested without a fresh pass; any unfixed `P0`/`P1`/`P2` `security-trust` ledger row also
+  blocks when omitted from the newest review (`fixed` rows omitted from the newest review are
+  skipped — see `MAINTAINING.md` Repository rules for the multi-lens limit).
 - **Anything the lane is not required to fix** → filed as a new finding with a `deferred` ledger
   row, one file per finding, and the batch proceeds (for a P2 in a `P0–P1` lane, auto-deferral
   requires review JSON and ledger row agreement on one of the seven non-`security-trust` categories;
@@ -613,9 +616,9 @@ is the open question in §9. On top of whatever that lane requires:
     seven non-`security-trust` categories **and** one file is committed under `findings/` (staying
     tracked in the open queue and release sweep; an uncategorised P2 `accepted-risk` stays
     `MANUAL`, and P2 remains must-fix in `standards`, `fix-p2`, `bulk-fix-p2`, and `fix-p3` lanes).
-  - On any `accepted-risk` row (and any `deferred` P2 row), any severity or category mismatch
-    between review JSON and ledger row blocks. The next bullet outranks all of the above: a
-    witnessed or `MUST` P2/P3 is fixed.
+  - On any `deferred` or `accepted-risk` row, any severity mismatch between review JSON and ledger
+    row blocks (and on any `accepted-risk` row or `deferred` P2 row, any category mismatch blocks).
+    The next bullet outranks all of the above: a witnessed or `MUST` P2/P3 is fixed.
 - **Fixed whatever its label, in every lane:** a finding carrying a failing test, a reproduction or
   a mutation witness, **and a deviation from a mandatory standard in code this change touches.**
   That second exception is `MAINTAINING.md`'s and an earlier draft of this section dropped it.

@@ -9417,6 +9417,9 @@ accept_ledger "$tmp/p2-accept-sec-row.md" ACCEPT-P2 P2 accepted-risk security-tr
 accept_ledger "$tmp/p2-defer-sec-row.md" ACCEPT-P2 P2 deferred security-trust
 accept_ledger "$tmp/p2-reject-sec-row.md" ACCEPT-P2 P2 rejected security-trust
 accept_ledger "$tmp/p2-fixed-sec-row.md" ACCEPT-P2 P2 fixed security-trust
+accept_ledger "$tmp/p1-defer-sec-row.md" ACCEPT-P2 P1 deferred security-trust
+accept_ledger "$tmp/p1-fixed-sec-row.md" ACCEPT-P2 P1 fixed security-trust
+accept_ledger "$tmp/p0-defer-sec-row.md" ACCEPT-P2 P0 deferred security-trust
 accept_ledger "$tmp/p2-fixed-corr-row.md" ACCEPT-P2 P2 fixed correctness
 accept_ledger "$tmp/p2-defer-corr-row.md" ACCEPT-P2 P2 deferred correctness
 accept_ledger "$tmp/p2-defer-docs-row.md" ACCEPT-P2 P2 deferred docs-contract
@@ -9426,6 +9429,7 @@ accept_ledger "$tmp/p2-accept-p3sev-row.md" ACCEPT-P2 P3 accepted-risk correctne
 accept_ledger "$tmp/p2-reject-corr-row.md" ACCEPT-P2 P2 rejected correctness
 accept_ledger "$tmp/p2-accept-nbsp-row.md" ACCEPT-P2 P2 accepted-risk $'\xc2\xa0correctness\xc2\xa0'
 for p2_body in p2-accept-sec-row p2-defer-sec-row p2-reject-sec-row p2-fixed-sec-row \
+               p1-defer-sec-row p1-fixed-sec-row p0-defer-sec-row \
                p2-fixed-corr-row p2-defer-corr-row p2-defer-docs-row p2-defer-p3sev-row \
                p2-accept-docs-row p2-accept-p3sev-row p2-reject-corr-row; do
   expect "MUT-BODY-POLICY-DIVERGES [$p2_body] policy" "$(body_policy "$tmp/$p2_body.md")" pass
@@ -9496,8 +9500,21 @@ _s7_p2_policy_check() {
   got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/p2-fixed-sec-row.md" \
     "$accept_p2_head_one")"
   contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-fixed control [$accept_branch]" "$got" " READY "
-  # 2d. Review rates finding P3, author's ledger row escalates it to P2 security-trust: blocks on
-  #     deferred, accepted-risk, rejected, and fixed-on-repair-head (never READY/MANUAL/NEEDS-ATTEST).
+  # Higher-severity (P1 and P0) unfixed security-trust rows omitted from PASS also block (while
+  # fixed clears).
+  got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/p1-defer-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted p1 [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted p1 [$accept_branch]" "$got" "open-P1:ACCEPT-P2"
+  got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/p0-defer-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted p0 [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted p0 [$accept_branch]" "$got" "open-P0:ACCEPT-P2"
+  got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/p1-fixed-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-fixed p1 control [$accept_branch]" "$got" " READY "
+  # 2d. Review rates finding P3, author's ledger row escalates it to P0/P1/P2 security-trust: blocks
+  #     on deferred, accepted-risk, rejected, and fixed-on-repair-head (never READY/MANUAL/NEEDS-ATTEST).
   for p2_p3rev in p2-rev-p3-one-file p2-rev-p3-uncat-one-file; do
     for p2_row in p2-defer-sec-row p2-accept-sec-row p2-reject-sec-row; do
       got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/$p2_row.md" \
@@ -9507,6 +9524,14 @@ _s7_p2_policy_check() {
       contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec $p2_p3rev $p2_row [$accept_branch]" "$got" " NOT-READY "
       contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec $p2_p3rev $p2_row [$accept_branch]" "$got" "open-security-P2:ACCEPT-P2"
     done
+    got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/p1-defer-sec-row.md" \
+      "$accept_p2_head_one")"
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p1sec $p2_p3rev [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p1sec $p2_p3rev [$accept_branch]" "$got" "open-P1:ACCEPT-P2"
+    got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/p0-defer-sec-row.md" \
+      "$accept_p2_head_one")"
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p0sec $p2_p3rev [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p0sec $p2_p3rev [$accept_branch]" "$got" "open-P0:ACCEPT-P2"
     got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/p2-fixed-sec-row.md" \
       "$accept_p2_repair_head")"
     [[ "$got" == *" READY "* || "$got" == *" MANUAL "* || "$got" == *" NEEDS-ATTEST "* ]] \
@@ -9514,6 +9539,12 @@ _s7_p2_policy_check() {
     contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec fixed $p2_p3rev [$accept_branch]" "$got" " NOT-READY "
     contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec fixed $p2_p3rev [$accept_branch]" "$got" "open-security-P2:ACCEPT-P2"
   done
+  # 2e. Severity mismatch on deferred works in BOTH directions: a review P3 recorded P2 deferred
+  #     (even non-security correctness with 1 file) blocks as severity-mismatch.
+  got="$(accept_run "$accept_branch" "$tmp/p2-rev-p3-one-file.md" "$tmp/p2-defer-corr-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-ACCEPT-NON-SECURITY rev-p3 row-p2 defer [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-ACCEPT-NON-SECURITY rev-p3 row-p2 defer [$accept_branch]" "$got" "severity-mismatch:ACCEPT-P2"
   # 3. Categorised review P2 (correctness) + security-trust ledger row blocks as open-security-P2
   #    regardless of disposition; matching deferred is READY, mismatched deferred blocks.
   for p2_row in p2-defer-sec-row p2-accept-sec-row p2-reject-sec-row p2-fixed-sec-row; do
@@ -9626,6 +9657,14 @@ _s7_p2_must_fix_lane_check() {
     "$accept_p2_head_one")"
   contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p2sec [$p2_lane_branch]" "$got" " NOT-READY "
   contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p2sec [$p2_lane_branch]" "$got" "open-P2:ACCEPT-P2"
+  got="$(accept_run "$p2_lane_branch" "$tmp/p2-rev-p3-one-file.md" "$tmp/p1-defer-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p1sec [$p2_lane_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p1sec [$p2_lane_branch]" "$got" "open-P1:ACCEPT-P2"
+  got="$(accept_run "$p2_lane_branch" "$tmp/p2-rev-p3-one-file.md" "$tmp/p2-defer-corr-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-ACCEPT-NON-SECURITY must-fix lane rev-p3-row-p2 defer [$p2_lane_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-ACCEPT-NON-SECURITY must-fix lane rev-p3-row-p2 defer [$p2_lane_branch]" "$got" "severity-mismatch:ACCEPT-P2"
   return 0
 }
 for p2_lane_branch in standards/a-slug fix-P2/correctness_a-slug bulk-fix-P2/a-slug fix-P3/correctness_a-slug; do

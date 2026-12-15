@@ -87,22 +87,25 @@
 #     posted, which is checked again just before an enqueue; the prose form records no base, so
 #     it is bound to the base only by that timeline check and counts only on a master-based
 #     pull request
-#   - no finding in that review has a severity the lane must fix, and no P2 is classified
-#     `security-trust` (whether by the review JSON or by any unfixed ledger row — including a P2
-#     `security-trust` row for a finding omitted from the newest review or rated P3 there: a
-#     `security-trust` P2 always blocks as `open-security-P2:<id>` in P0-P1 lanes and
-#     `open-P2:<id>` in P0-P2 lanes, regardless of disposition -- never READY, never MANUAL,
-#     never NEEDS-ATTEST; a historical `fixed` row from an earlier round clears once a later
-#     review no longer reports the finding)
-#   - every allowed finding has a ledger row in the body whose disposition is deferred, with
+#   - no finding in that review has a severity the lane must fix, and no P2+ finding is classified
+#     `security-trust` (whether by the review JSON or by any ledger row at P0, P1, or P2: a finding
+#     in the newest review whose review JSON or ledger row carries `security-trust` at P0/P1/P2
+#     always blocks regardless of disposition -- never READY, never MANUAL, never NEEDS-ATTEST;
+#     and a post-loop scan over the parsed ledger blocks every unfixed (`disposition != fixed`)
+#     P0/P1/P2 `security-trust` row even when omitted from the newest review, emitting
+#     `open-P0:<id>` / `open-P1:<id>` / `open-P2:<id>` in P0-P2 lanes and `open-security-P2:<id>`
+#     for P2 in P0-P1 lanes; note that `fixed` rows omitted from the newest review are skipped by
+#     that scan -- see Limits)
+#   - every allowed finding has a ledger row in the body whose disposition is deferred, with the
+#     row recording the review's own severity (`severity-mismatch:<id>` on disagreement) and
 #     exactly one file under findings/ on the branch whose YAML frontmatter (the block
 #     between the opening --- and the next) carries `id: <the finding id>` as its only `id:`
 #     line (a file naming two ids is two findings in one file, and `multi-id-file` for each of
-#     them, in either arm); for a P2 in a P0-P1 lane, auto-deferral ALSO requires the row to
-#     record `P2` and BOTH the review JSON and the ledger row to agree on one of the seven
-#     non-`security-trust` categories (an uncategorised review P2 recorded `deferred` goes to
-#     MANUAL because an uncategorised review cannot prove it is not `security-trust`, and a
-#     severity or category mismatch blocks as `severity-mismatch` / `category-mismatch`) -- or,
+#     them, in either arm); for a P2 in a P0-P1 lane, auto-deferral ALSO requires BOTH the review
+#     JSON and the ledger row to agree on one of the seven non-`security-trust` categories (an
+#     uncategorised review P2 recorded `deferred` goes to MANUAL when the head has not moved by
+#     repairs, because an uncategorised review cannot prove it is not `security-trust`, and a
+#     review-vs-row category mismatch blocks as `category-mismatch`) -- or,
 #     when the finding's severity is one `may_accept_for` answers for the lane (P3 in every lane,
 #     and non-`security-trust` P2 in P0-P1 lanes, by the owner's ruling of 2026-11-13, amended
 #     2026-12-14 and 2026-12-15), whose disposition is accepted-risk, which needs a row recording
@@ -209,7 +212,12 @@
 # trusted reviewer and does NOT consult `lenses_for` or verify multi-lens coverage (tracked in open
 # finding `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`); on multi-lens lanes (`feature/`, which
 # requires `frontier` + `regression`, or any run with `REVIEW_EXTRA_LENSES`), whoever enqueues must
-# verify that every required lens pass reported cleanly before calling `--enqueue`. A finding whose
+# verify that every required lens pass reported cleanly before calling `--enqueue`. Likewise, for
+# ledger rows omitted from the newest review comment, the post-loop ledger scan blocks unfixed
+# (`disposition != fixed`) P0/P1/P2 `security-trust` rows but skips `fixed` rows because the ledger
+# parser emits `(id, severity, category, disposition)` without each row's reviewed SHA -- so it
+# cannot prove that a `fixed` row from an uninspected second lens was followed by a fresh pass
+# (another facet of `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`). A finding whose
 # object carries a witness, reproduction, repro, failing_test or mutation field that is not null,
 # false or empty blocks in every lane, and so does one whose fields name a MUST deviation (a field
 # named mandatory/deviation/must_*, or the word MUST in any string field); a witness or deviation
@@ -1264,18 +1272,19 @@ audit_one() {
   # the lookup itself is an expansion, so there is no command in it left to fail.
   #
   # Four fields per row: its id, its severity, its category and its disposition. The severity is
-  # the ROW'S, and it is read so an `accepted-risk` row (and a `deferred` P2 row) is held to the
-  # severity the review gave: judged on the review's alone, a review P3 whose row recorded P2 (or a
-  # review P2 whose row recorded P3) read READY instead of blocking as `severity-mismatch`. The
-  # category is read so an `accepted-risk` row (and a `deferred` P2 row) is held to any category
-  # the review JSON declared (`category-mismatch` on disagreement), so a P2 whose ledger row names
-  # `security-trust` blocks as `open-security-P2` regardless of disposition (and an uncategorised
-  # review P2 recorded `deferred` or `accepted-risk` stays MANUAL because an uncategorised review
-  # cannot prove it is not `security-trust`), so P2 auto-acceptance and auto-deferral require both
-  # review JSON and row to agree on one of the seven non-`security-trust` categories (still
-  # requiring one file under findings/), and so the 0-file path opens ONLY for a P3 when both the
-  # review JSON and the ledger row classify it in one of those seven categories (uncategorised
-  # reviews, `security-trust` rows, and unrecognised or missing categories fail closed).
+  # the ROW'S, and it is read so every `deferred` and `accepted-risk` row is held to the severity
+  # the review gave: judged on the review's alone, a review P3 whose row recorded P2 (or a review
+  # P2 whose row recorded P3) read READY instead of blocking as `severity-mismatch`. The category
+  # is read so an `accepted-risk` row (and a `deferred` P2 row) is held to any category the review
+  # JSON declared (`category-mismatch` on disagreement), so a P0/P1/P2 `security-trust` row blocks
+  # regardless of disposition when in the newest review (and whenever unfixed if omitted from the
+  # newest review; an uncategorised review P2 recorded `deferred` or `accepted-risk` stays MANUAL
+  # when unmoved because an uncategorised review cannot prove it is not `security-trust`), so P2
+  # auto-acceptance and auto-deferral require both review JSON and row to agree on one of the seven
+  # non-`security-trust` categories (still requiring one file under findings/), and so the 0-file
+  # path opens ONLY for a P3 when both the review JSON and the ledger row classify it in one of
+  # those seven categories (uncategorised reviews, `security-trust` rows, and unrecognised or
+  # missing categories fail closed).
   #
   # AND THE SAME BYTES ARE JUDGED BY THE BODY POLICY, by the audit's own run of
   # validate-pr-body.sh (`run_body_validator`). The body is fetched ONCE, into one file, and that
@@ -1410,11 +1419,15 @@ audit_one() {
     done
     # Even when an uncategorised review omitted `category`, when a review tagged another category
     # and the author's row identifies a security defect, or when the review rated it P3 and the
-    # author's row escalates it to P2 `security-trust`, a P2 row carrying `security-trust` ALWAYS
-    # blocks regardless of disposition (`deferred`, `accepted-risk`, `fixed`, `rejected`, or
-    # anything else) -- never READY, never MANUAL, and never NEEDS-ATTEST without a fresh pass.
-    if [[ ( "$sev" == P2 || "$row_severity" == P2 ) && "$row_category" == security-trust ]]; then
-      if [[ " $must_fix " == *" P2 "* ]]; then
+    # author's row escalates it to P0/P1/P2 `security-trust`, a row carrying `security-trust` at
+    # P0, P1, or P2 (or any review P2 whose row names `security-trust`) ALWAYS blocks regardless
+    # of disposition (`deferred`, `accepted-risk`, `fixed`, `rejected`, or anything else) -- never
+    # READY, never MANUAL, and never NEEDS-ATTEST without a fresh pass.
+    if [[ "$row_category" == security-trust ]] \
+       && { [[ "$sev" == P2 ]] || [[ "$row_severity" == P0 || "$row_severity" == P1 || "$row_severity" == P2 ]]; }; then
+      if [[ "$row_severity" == P0 || "$row_severity" == P1 ]]; then
+        blockers+=("open-$row_severity:$id")
+      elif [[ " $must_fix " == *" P2 "* ]]; then
         blockers+=("open-P2:$id")
       else
         blockers+=("open-security-P2:$id")
@@ -1423,12 +1436,13 @@ audit_one() {
     fi
     case "$disposition" in
       deferred)   # the lane rule: an allowed finding is filed and deferred, one file per finding
-        # A P2 cannot auto-defer unless its row records P2 and BOTH the review JSON and the ledger
-        # row classify it in one of the seven non-`security-trust` categories (owner, 2026-12-15):
-        # an uncategorised review cannot prove a P2 is not `security-trust` and goes to MANUAL
-        # (matching `accepted-risk`), while severity or review-vs-row category disagreement blocks
-        # as `severity-mismatch` / `category-mismatch`.
-        if [[ "$sev" == P2 && "$row_severity" != "$sev" ]]; then
+        # Every deferred row must record the review's own severity (preventing a review P3 whose
+        # row records P2/P1/P0 or a review P2 whose row records P3 from clearing as READY). For a
+        # P2, auto-deferral ALSO requires BOTH the review JSON and the ledger row to classify it in
+        # one of the seven non-`security-trust` categories (owner, 2026-12-15): an uncategorised
+        # review cannot prove a P2 is not `security-trust` and goes to MANUAL (matching
+        # `accepted-risk`), while review-vs-row category disagreement blocks as `category-mismatch`.
+        if [[ "$row_severity" != "$sev" ]]; then
           blockers+=("severity-mismatch:$id")
           continue
         fi
@@ -1508,27 +1522,34 @@ audit_one() {
     esac
   done
 
-  # EVERY UNFIXED P2 `security-trust` ROW IN THE PR BODY LEDGER BLOCKS, EVEN WHEN OMITTED FROM
-  # THE NEWEST REVIEW (owner, 2026-12-15). The review-findings loop above inspects only findings
-  # present in the newest review: a P2 `security-trust` finding from an earlier round (or from a
-  # second lens on `feature/`) left `deferred`, `accepted-risk`, or `rejected` in the ledger after
-  # a later PASS would otherwise never be read and would clear as READY. A `fixed` row from an
-  # earlier round is allowed once the newest review no longer reports the finding; every other
-  # disposition blocks here (`open-P2:<id>` in P0-P2 lanes, `open-security-P2:<id>` in P0-P1 lanes)
-  # unless already blocked for that id above.
+  # EVERY UNFIXED P0/P1/P2 `security-trust` ROW IN THE PR BODY LEDGER BLOCKS, EVEN WHEN OMITTED
+  # FROM THE NEWEST REVIEW (owner, 2026-12-15). The review-findings loop above inspects only
+  # findings present in the newest review: a P0, P1, or P2 `security-trust` finding from an earlier
+  # round (or from a second lens on `feature/`) left `deferred`, `accepted-risk`, or `rejected` in
+  # the ledger after a later PASS would otherwise never be read and would clear as READY. `fixed`
+  # rows omitted from the newest review are skipped here (the ledger parser emits `(id, severity,
+  # category, disposition)` without each row's reviewed SHA, so confirming that a `fixed` row from
+  # an uninspected second lens received a fresh pass remains part of
+  # `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`); every other disposition blocks here
+  # (`open-P0:<id>` / `open-P1:<id>`, or `open-P2:<id>` in P0-P2 lanes and `open-security-P2:<id>`
+  # in P0-P1 lanes) unless already blocked for that id above.
   for ((j = 0; j < ${#ledger_id[@]}; j++)); do
-    if [[ "${ledger_severity[j]}" == P2 && "${ledger_category[j]}" == security-trust \
-          && "${ledger_disposition[j]}" != fixed ]]; then
+    if [[ "${ledger_category[j]}" == security-trust \
+          && "${ledger_disposition[j]}" != fixed ]] \
+       && [[ "${ledger_severity[j]}" == P0 || "${ledger_severity[j]}" == P1 || "${ledger_severity[j]}" == P2 ]]; then
       id="${ledger_id[j]}"
       already_blocked=0
       for b_existing in "${blockers[@]:-}"; do
-        if [[ "$b_existing" == "open-security-P2:$id" || "$b_existing" == "open-P2:$id" ]]; then
+        if [[ "$b_existing" == "open-security-P2:$id" || "$b_existing" == "open-P2:$id" \
+              || "$b_existing" == "open-P1:$id" || "$b_existing" == "open-P0:$id" ]]; then
           already_blocked=1
           break
         fi
       done
       if (( ! already_blocked )); then
-        if [[ " $must_fix " == *" P2 "* ]]; then
+        if [[ "${ledger_severity[j]}" == P0 || "${ledger_severity[j]}" == P1 ]]; then
+          blockers+=("open-${ledger_severity[j]}:$id")
+        elif [[ " $must_fix " == *" P2 "* ]]; then
           blockers+=("open-P2:$id")
         else
           blockers+=("open-security-P2:$id")
