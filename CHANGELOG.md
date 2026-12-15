@@ -9,10 +9,14 @@
   attempt, and `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks
   is refused when the attempt's command is built, naming the levels it has. Limits: those settings
   cannot turn off the CLI's built-in web search, in either a read-only or an edit profile; an edit
-  profile's writes are not confined to the working directory on the host runner; no reset time is
+  profile's writes are not confined to the working directory on the host runner; an edit profile's
+  gate command that is blank or holds `*`, `)` or a line break is refused, as is a settings text
+  over 16,384 bytes; an extra argument may not name one of the adapter's own flags; no reset time is
   read from a rate-limit message; a pool's `profile` is refused for this agent; and in a container,
   a credential volume alone does not sign the CLI in. `.gemini` under the home directory joins the
   host credential locations a configured container mount may not expose.
+- `upstroke connect --force` no longer carries a pool's settings, such as its `profile`, to a pool
+  of the same name that belongs to another agent; a warning says they were not carried.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
   `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for

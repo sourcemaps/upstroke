@@ -125,8 +125,8 @@ Record the invocation's own settings file, or that it has none.
 The agent a request is bound to.
 
 Matches [`crate::agent::AgentAdapter::id`] — `claude-code`, `copilot`,
-`codex` — because that is the identity the credential location, the slot
-pair and the catalog are all keyed by.
+`codex`, `antigravity` — because that is the identity the credential
+location, the slot pair and the catalog are all keyed by.
 
 ## `impl AgentId` › `pub fn new(id: impl Into<String>) -> Self {`
 

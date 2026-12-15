@@ -44,16 +44,17 @@ persisted format with two readers — `config`, for every `run`, `validate` and 
 pools, and `connect` itself on its next run — and it has this shape:
 
 - One `[pools.<name>]` table per agent whose CLI probed and answered discovery, in registry order,
-  **named after the agent** (`claude-code`, `copilot`, `codex`) rather than after a plan: discovery
-  does not establish a tier, and the pool is the operator's to rename. An agent that is not usable
-  on the machine gets a comment saying so and no table.
+  **named after the agent** (`claude-code`, `copilot`, `codex`, `antigravity`) rather than after a
+  plan: discovery does not establish a tier, and the pool is the operator's to rename. An agent
+  that is not usable on the machine gets a comment saying so and no table.
 - The keys: `kind` and `agent` always; `window = "5h"` and `weekly = true` for a
   `subscription-window` pool; `sources = ["signals", "self"]`, the two sources v0.1 reads, never
   `local-logs` or `provider-endpoint`; `safety_margin = 0.15` and `reserve = 0.20`, §13's defaults.
-  Then the operator's own keys, written only when the existing file held them under the same pool
-  name: `profile`, `monthly_allowance` as a number (`"auto"` is the reader's default and is not
-  written), `endpoint`, and the three usage keys, `usage_provider`, `usage_token_env` and
-  `usage_account`. `connect` invents none of the six. An allowance must be a positive,
+  Then the operator's own keys, written only when the existing file held them in a pool of the same
+  name that names the same agent or none: `profile`, `monthly_allowance` as a number (`"auto"` is
+  the reader's default and is not written), `endpoint`, and the three usage keys, `usage_provider`,
+  `usage_token_env` and `usage_account`. If the pool of that name names another agent, a warning
+  says they were not carried. `connect` invents none of the six. An allowance must be a positive,
   finite number or the string `"auto"`. An invalid allowance produces a warning and leaves the
   discovered `auto` default; valid `profile` and `endpoint` values are still carried. The usage
   keys are carried as a set or not at all: where the reader would refuse them (below), a warning
@@ -155,7 +156,9 @@ operation: a change after the comparison and before the write can still be overw
 comments included, so a login between two runs updates the auth comment while an
 unchanged machine leaves the file, and the date on it, alone. `--force` carries `profile`,
 `monthly_allowance`, `endpoint` and the three usage keys over from the pools of the same name in
-the existing file and replaces everything else; a file that does not parse carries nothing. Invalid allowances are
+the existing file that name the same agent or none, and replaces everything else. For a pool
+of the same name that names another agent, a warning says they were not carried; a file that
+does not parse carries nothing. Invalid allowances are
 omitted with the warning described above. Repeated connects using the same writer leave an
 unchanged machine's file alone once its settings and nonvolatile content match.
 
@@ -163,7 +166,8 @@ unchanged machine's file alone once its settings and nonvolatile content match.
 `agent`, `window`, `weekly`, `sources`, `safety_margin`, `reserve`, `profile`,
 `monthly_allowance` and `endpoint` — and the default pool name, the agent's id, are frozen. A
 change adds a new key beside the old one, which is still read. The default pool name never
-changes, so carrying an operator's keys by pool name keeps working from one version to the next.
+changes, so carrying an operator's keys from a pool of the same name that names the same agent or
+none keeps working from one version to the next; otherwise a warning says they were not carried.
 The reader still warns on an unknown key and refuses an unknown value. `usage_provider`,
 `usage_token_env` and `usage_account` were added beside the ten on 2026-11-23, under that rule,
 and are frozen with them.

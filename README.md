@@ -116,9 +116,10 @@ cmd = "cargo test"
   captured.
 - **An empty diff can never pass.**
 - **Narrow permissions; reviewers are read-only.** Claude Code and Copilot workers get file tools
-  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too, but
-  Antigravity's settings do not keep their file writes inside the working directory or turn off its
-  built-in web search ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
+  plus exactly your gate commands. Antigravity workers may run exactly your gate commands too (one
+  holding `*`, `)` or a line break is refused), but Antigravity's settings do not keep their file
+  writes inside the working directory or turn off its built-in web search
+  ([design/20](design/20_design_safety_and_permissions.md)). On the host runner
   a Codex worker runs in Codex's workspace-write sandbox, which limits what it writes, not which
   commands it runs. No worker gets a skip-all-permissions flag; the design's one exception is Codex
   under the container runner, where the container is the boundary
