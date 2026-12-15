@@ -139,10 +139,11 @@ source, documentation, workflows, release machinery and this file.
      non-`MUST` P3 in one of the seven non-`security-trust` categories and the pull request body's
      ledger row records that same severity and category, the ledger row is the permanent record and
      no file under `findings/` is required (keep `findings/` for `deferred` backlog work,
-     `security-trust` findings, and P2+ `accepted-risk` rows); the audit accepts it without the
-     owner's read. An uncategorised review (a review JSON omitting `category`, or a prose review) or
-     a `security-trust` P3 recorded as `accepted-risk` still requires one file under `findings/`
-     like every other tracked open finding, and any category disagreement between review JSON and
+     `security-trust` findings, P3 `accepted-risk` rows from uncategorised reviews, and P2+
+     `accepted-risk` rows); the audit accepts it without the owner's read. An uncategorised review
+     (a review JSON omitting `category`, or a prose review) or a `security-trust` P3 recorded as
+     `accepted-risk` still requires one file under `findings/` like every other tracked open
+     finding, and on an `accepted-risk` row any category disagreement between review JSON and
      ledger row blocks as `category-mismatch`. A P2 or higher recorded as `accepted-risk` is still
      the owner's call. The two rules that outrank the label (below) are unchanged, so a witnessed or
      `MUST` P3 is still fixed.
@@ -376,15 +377,17 @@ record.
 
 ### Tech debt sweeps
 
-Tracked open findings under `findings/` — every `deferred` finding, every `security-trust`
-`accepted-risk` finding, and every P2+ `accepted-risk` finding — are swept, not forgotten, at three
-points: before any release tag or crates.io publish, where every tracked open row in `findings/` is
-re-triaged and the release notes name what ships open from that queue; at each integration
-checkpoint merge; and on owner call. A sweep fixes a row, re-accepts it dated, or converts it to a
-tracked follow-up; a row re-accepted twice carries the owner's dated note saying why it stays.
-Ledger-only non-`security-trust` P3 `accepted-risk` nits stay recorded in their originating pull
-request's ledger table and are outside the `findings/` queue, the release tech-debt sweep, and
-release-notes enumeration (amending the earlier `PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement).
+Tracked open findings under `findings/` — every file in that directory (`deferred` findings,
+`security-trust` `accepted-risk` findings, P3 `accepted-risk` findings filed from uncategorised
+reviews or prior to this amendment, and P2+ `accepted-risk` findings) — are swept, not forgotten, at
+three points: before any release tag or crates.io publish, where every tracked open row in
+`findings/` is re-triaged and the release notes name what ships open from that queue; at each
+integration checkpoint merge; and on owner call. A sweep fixes a row, re-accepts it dated, or
+converts it to a tracked follow-up; a row re-accepted twice carries the owner's dated note saying
+why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay recorded in
+their originating pull request's ledger table and are outside the `findings/` queue, the release
+tech-debt sweep, and release-notes enumeration (amending the earlier
+`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement).
 
 ### Review finding ledger
 

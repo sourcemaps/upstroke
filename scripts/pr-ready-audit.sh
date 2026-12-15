@@ -96,10 +96,13 @@
 #     finding's severity is one `may_accept_for` answers for the lane (P3, in every lane, by the
 #     owner's ruling of 2026-11-13, amended 2026-12-14), whose disposition is accepted-risk, which
 #     needs a row recording the review's own severity (a row whose severity differs is
-#     `severity-mismatch`, NOT-READY) and lives in the PR body's ledger table alone for non-
-#     `security-trust` findings (no findings/ file required; if filed anyway, multi-id and duplicate
-#     files still block), while `security-trust` findings still require that same one file under
-#     findings/. Every other accepted-risk row, and every rejected row, is
+#     `severity-mismatch`, NOT-READY) and matching any category the review JSON declared (a row
+#     whose category differs is `category-mismatch`, NOT-READY). When both the review JSON and the
+#     ledger row classify it in one of the seven non-`security-trust` categories, it lives in the
+#     PR body's ledger table alone (0 or 1 file passes; multi-id and duplicate files still block).
+#     When the review omits `category` (legacy JSON or prose) or classifies it `security-trust`, it
+#     still requires that same one file under findings/. Every other accepted-risk row (after the
+#     severity and category checks), and every rejected row, is
 #     the owner's call and sends the pull request to MANUAL. A witnessed or MUST P3 never reaches
 #     its row: both are blocked first, whatever the row says (the two hard rules, below)
 #   - the audit's OWN run of .github/scripts/validate-pr-body.sh, on the pull request's title and
@@ -1007,8 +1010,10 @@ audit_one() {
   blockers=()
   state=READY
   # THE SEVERITIES THIS LANE MAY ACCEPT WITHOUT A MANUAL READ (owner, 2026-11-13; amended
-  # 2026-12-14) -- on a ledger row recording the review's severity (plus one finding file when
-  # category is `security-trust`) -- and a lane it
+  # 2026-12-14) -- on a ledger row recording the review's severity and matching any category the
+  # review JSON declared (ledger-only with 0 files when both review JSON and row classify it in a
+  # non-`security-trust` category, and requiring one finding file when uncategorised or
+  # `security-trust`) -- and a lane it
   # cannot answer for is not a lane that accepts nothing quietly: it is a blocker, so the pull
   # request is NOT-READY and says why. The set is emptied as well, so no `accepted-risk` row below
   # is read as accepted on an answer that never came.
@@ -1239,9 +1244,11 @@ audit_one() {
   # the ROW'S, and
   # it is read so an `accepted-risk` row is held to the severity the review gave: judged on the
   # review's alone, a review P3 whose row recorded P2 and `accepted-risk` read READY, though a P2
-  # recorded so is the owner's call. The category is read so `security-trust` P3 `accepted-risk`
-  # rows still require a file under findings/ (and any unrecognised or missing category fails
-  # closed to requiring a file as well).
+  # recorded so is the owner's call. The category is read so an `accepted-risk` row is held to any
+  # category the review JSON declared (`category-mismatch` on disagreement) and so the 0-file path
+  # opens only when both the review JSON and the ledger row classify it in one of the seven
+  # non-`security-trust` categories (uncategorised reviews, `security-trust` rows, and unrecognised
+  # or missing categories fail closed to requiring one file under findings/).
   #
   # AND THE SAME BYTES ARE JUDGED BY THE BODY POLICY, by the audit's own run of
   # validate-pr-body.sh (`run_body_validator`). The body is fetched ONCE, into one file, and that

@@ -6731,23 +6731,24 @@ def main(argv):
 PYSHAPE
 probe_expect elsewhere \
   'decoded=no unrefusing=- unproven=- skipped=- | refusing=- drive=returned:0 swept=- forced=0'
-# AND THEN THE PARSER THE AUDIT ACTUALLY RUNS, DRIVEN OVER ITS OWN WORK. Eight real parses: the
+# AND THEN THE PARSER THE AUDIT ACTUALLY RUNS, DRIVEN OVER ITS OWN WORK. Nine real parses: the
 # workflow form in both renderings, the repeated name it must refuse, the same at three objects
-# down, the older bare object, the frontier form, the frontier form quoting a fenced example, and
-# the ledger subcommand. They are drives rather than assertions -- what the first seven return is
-# asserted by the families above, on these same shapes -- and their job here is that the parser's
-# own code runs, and every scan it makes is answered for. What they leave, the probe takes: a
-# handler the eight never enter is entered, and a branch they take one way only is turned --
-# measured when this was written, all 118 conditional branches in the 41 code objects of
-# `scripts/pr-review-parse.py` went both ways, over 109 altered runs -- and the verdict line below
-# asserts that every instruction in the file ran. A loop no document enters is the one thing
-# turning cannot reach -- `verdict_candidates` reads the bare object only inside one, which is why
-# the bare drive is here -- so if a change leaves one behind, give it a drive rather than a filter.
+# down, the older bare object, the frontier form, the frontier form quoting a fenced example, a
+# workflow review carrying a canonical finding `category`, and the ledger subcommand. They are
+# drives rather than assertions -- what the first seven return is asserted by the families above,
+# on these same shapes -- and their job here is that the parser's own code runs, and every scan it
+# makes is answered for. What they leave, the probe takes: a handler the nine never enter is
+# entered, and a branch they take one way only is turned -- measured when this was written, all 118
+# conditional branches in the 41 code objects of `scripts/pr-review-parse.py` went both ways, over
+# 109 altered runs -- and the verdict line below asserts that every instruction in the file ran. A
+# loop no document enters is the one thing turning cannot reach -- `verdict_candidates` reads the
+# bare object only inside one, which is why the bare drive is here -- so if a change leaves one
+# behind, give it a drive rather than a filter.
 #
 # THE QUOTED DRIVE IS THAT RULE, APPLIED. The parser reads a fence run inside a block's content only
 # inside a loop over that content, and resolves a reference in an info string only inside the
-# callback `rendered_language` hands `re.sub`. None of the other seven documents reaches either,
-# and with only those seven this line read
+# callback `rendered_language` hands `re.sub`. None of the other eight documents reaches either,
+# and with only those without it this line read
 # `unproven=referable,rendered_language.<locals>.resolved,unresolved_material`. The example's nested
 # fence enters the loop, and without it `unresolved_material` stays unproven. Its info string holds
 # one of each path the callback takes: a backslash escape, a named reference, a name no table holds,
@@ -8439,8 +8440,9 @@ expect "MUT-LEDGER-REPEATED-ID past the table" "$(ledger_rows "$tmp/repeated-id-
 
 # EVERY CELL TRIMMED OF ALL SURROUNDING WHITESPACE, as the validator's `trim` does. A tab either side
 # of the severity alone -- the reported row, which reached the audit as a tabbed severity and blocked
-# as `severity-mismatch` -- and then either side of the id, the severity and the disposition: the
-# validator passes each row, and the parser returns the three exactly as the validator read them.
+# as `severity-mismatch` -- and then either side of the id, the severity and the disposition (with
+# category trimmed the same way and asserted in the 4-field NUL payload below): the validator
+# passes each row, and the parser returns the four cells exactly as the validator read them.
 ledger_policy_body "$tmp/tabbed-severity.md" "$(
   printf '## Review finding ledger\n\n'; ledger_table $'ACCEPT-P3:\tP3\t:accepted-risk')"
 expect "MUT-LEDGER-TABBED-CELL severity policy" "$(body_policy "$tmp/tabbed-severity.md")" pass
@@ -8457,7 +8459,8 @@ expect MUT-LEDGER-TABBED-CELL "$(parse_nul ledger "$tmp/tabbed-row.md")" \
 # EXACTLY THE SIX CHARACTERS THE VALIDATOR TRIMS, AND NO OTHERS. The audit runs validate-pr-body.sh
 # under `LC_ALL=C`, where its `trim`'s `[[:space:]]` is space, tab, newline, vertical tab, form feed
 # and carriage return; `str.strip()` takes off U+00A0 and U+001C as well. Each character below is
-# put either side of one of the three cells the parser returns, in the READY case's row, and written
+# put either side of one of the cells the parser returns (id, severity, disposition; category is
+# tested separately in `MUT-P3-ACCEPT-CATEGORY-TRIM`), in the READY case's row, and written
 # as bytes, so what is tested does not depend on the locale this runs under. A tab, a vertical tab
 # and a form feed are trimmed: the validator passes the row, and the parser returns it as the
 # validator read it. U+00A0 and U+001C are kept: the validator refuses the row, and the parser
@@ -9134,8 +9137,12 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
       && error "MUT-MULTI-ID-FILE-OVERREACH: two findings filed separately blocked on [$accept_branch] ($shared_disposition): [$got]"
   done
 done
-# Also exercise shared multi-id file under `security-trust` accepted-risk (both review and row
-# tagged `security-trust`), confirming `multi-id-file` blocks and split files pass READY.
+# Also exercise shared multi-id file under both categorised non-`security-trust` (`correctness`)
+# and `security-trust` accepted-risk, confirming `multi-id-file` blocks on the 0-file-eligible path
+# as well as on the file-requiring path, and split files pass READY.
+shared_cat_findings='{"id":"SHARED-P3-A","severity":"P3","category":"correctness"},{"id":"SHARED-P3-B","severity":"P3","category":"correctness"}'
+accept_review "$tmp/shared-cat-p3s.md" "$shared_cat_findings" "$shared_head"
+accept_review "$tmp/split-cat-p3s.md" "$shared_cat_findings" "$split_head"
 shared_sec_findings='{"id":"SHARED-P3-A","severity":"P3","category":"security-trust"},{"id":"SHARED-P3-B","severity":"P3","category":"security-trust"}'
 accept_review "$tmp/shared-sec-p3s.md" "$shared_sec_findings" "$shared_head"
 accept_review "$tmp/split-sec-p3s.md" "$shared_sec_findings" "$split_head"
@@ -9145,6 +9152,16 @@ ledger_policy_body "$tmp/shared-sec-accepted-rows.md" "$(
 expect "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY policy" \
   "$(body_policy "$tmp/shared-sec-accepted-rows.md")" pass
 for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  got="$(accept_run "$accept_branch" "$tmp/shared-cat-p3s.md" \
+    "$tmp/shared-accepted-risk-rows.md" "$shared_head")"
+  [[ "$got" == *" READY "* ]] \
+    && error "MUT-MULTI-ID-FILE-ACCEPTED: categorised shared file read READY on [$accept_branch]: [$got]"
+  contains "MUT-MULTI-ID-FILE-ACCEPTED categorised [$accept_branch]" "$got" " NOT-READY "
+  contains "MUT-MULTI-ID-FILE-ACCEPTED categorised [$accept_branch]" "$got" "multi-id-file:SHARED-P3-A"
+  contains "MUT-MULTI-ID-FILE-ACCEPTED categorised [$accept_branch]" "$got" "multi-id-file:SHARED-P3-B"
+  got="$(accept_run "$accept_branch" "$tmp/split-cat-p3s.md" \
+    "$tmp/shared-accepted-risk-rows.md" "$split_head")"
+  contains "MUT-MULTI-ID-FILE-OVERREACH categorised split [$accept_branch]" "$got" " READY "
   got="$(accept_run "$accept_branch" "$tmp/shared-sec-p3s.md" \
     "$tmp/shared-sec-accepted-rows.md" "$shared_head")"
   [[ "$got" == *" READY "* ]] \

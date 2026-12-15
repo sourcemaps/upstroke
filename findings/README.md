@@ -83,8 +83,8 @@ is outside this directory and the release tech-debt sweep (`MAINTAINING.md`, *Te
 and `scripts/pr-ready-audit.sh` accepts it with zero files here (if filed anyway, one file is still
 allowed and multi-id or duplicate files still block). A `security-trust` P3 recorded as
 `accepted-risk` — or an accepted P3 from a review that omitted `category` — is still filed here like
-every other tracked open finding; a category disagreement between the review JSON and the ledger row
-blocks as `category-mismatch`; and a P2 or higher recorded as `accepted-risk` is still the owner's
+every other tracked open finding; on an `accepted-risk` row, a category disagreement between the
+review JSON and the ledger row blocks as `category-mismatch`; and a P2 or higher recorded as `accepted-risk` is still the owner's
 call. A P3 carrying a failing test, reproduction or mutation witness, or a `MUST` deviation, is
 still fixed whatever its row says (`MAINTAINING.md` step 5).
 

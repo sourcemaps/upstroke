@@ -572,9 +572,9 @@ is the open question in §9. On top of whatever that lane requires:
   and the pull request body's ledger row records that same severity and category, the ledger row is
   the sole record (no file under `findings/` is required, and it is outside the release tech-debt
   sweep), and the audit accepts it without the owner's read; a `security-trust` P3 `accepted-risk`
-  or an accepted P3 from a review omitting `category` is still filed under `findings/`, and any
-  category mismatch between review and row blocks. A P2 or higher recorded as `accepted-risk` is
-  still the owner's call. The next bullet outranks both: a witnessed or `MUST` P3 is fixed.
+  or an accepted P3 from a review omitting `category` is still filed under `findings/`, and on an
+  `accepted-risk` row any category mismatch between review and row blocks. A P2 or higher recorded
+  as `accepted-risk` is still the owner's call. The next bullet outranks both: a witnessed or `MUST` P3 is fixed.
 - **Fixed whatever its label, in every lane:** a finding carrying a failing test, a reproduction or
   a mutation witness, **and a deviation from a mandatory standard in code this change touches.**
   That second exception is `MAINTAINING.md`'s and an earlier draft of this section dropped it.

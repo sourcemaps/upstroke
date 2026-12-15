@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lane.sh: the branch prefix -> lane -> (review effort, must-fix severities) table, defined once.
 #
-# SOURCE THIS FILE; DO NOT RUN IT. It defines six functions and does nothing else: no `set`, no
+# SOURCE THIS FILE; DO NOT RUN IT. It defines seven functions and does nothing else: no `set`, no
 # `trap`, no work at load. A caller's `set -e`, `set -u` and `pipefail` are whatever the caller
 # chose, and sourcing this changes none of them.
 #
