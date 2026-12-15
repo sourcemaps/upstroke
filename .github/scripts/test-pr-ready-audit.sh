@@ -469,7 +469,190 @@ command -v jq > /dev/null || { echo "test-pr-ready-audit: needs jq to run the co
 
 PR_READY_AUDIT_LIBRARY=1 source scripts/pr-ready-audit.sh
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+
+# Bounded worker pool for independent read-only test cases. Default concurrency
+# caps at 8 workers (or nproc when smaller); set TEST_PR_READY_AUDIT_JOBS=1 for
+# strict sequential execution. Every worker writes stdout/stderr/rc to its own
+# files under $batch_dir and batch_wait replays output in deterministic spawn
+# order, failing closed on any non-zero wait status, missing/non-zero rc, or
+# non-empty stderr.
+audit_jobs="${TEST_PR_READY_AUDIT_JOBS:-}"
+if [[ -z "$audit_jobs" ]]; then
+  audit_jobs="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || printf '4')"
+  case "$audit_jobs" in ''|*[!0-9]*) audit_jobs=4 ;; esac
+  (( audit_jobs > 8 )) && audit_jobs=8
+  (( audit_jobs < 1 )) && audit_jobs=1
+fi
+if [[ ! "$audit_jobs" =~ ^[1-9][0-9]*$ ]]; then
+  echo "test-pr-ready-audit: invalid TEST_PR_READY_AUDIT_JOBS='$audit_jobs'" >&2
+  exit 2
+fi
+
+declare -A batch_active_pids=()
+batch_pids=()
+batch_wait_rcs=()
+batch_dir=""
+batch_count=0
+batch_reap_idx=0
+batch_has_wait_p=0
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+  batch_has_wait_p=1
+fi
+bg_dir="$tmp/bg-jobs"
+mkdir -p "$bg_dir"
+bg_pids=()
+bg_count=0
+
+cleanup_tmp() {
+  local p
+  for p in "${!batch_active_pids[@]}"; do
+    kill -TERM -- "-$p" 2>/dev/null || true
+  done
+  for p in "${bg_pids[@]}"; do
+    [[ -n "$p" ]] && kill -TERM -- "-$p" 2>/dev/null || true
+  done
+  for p in "${!batch_active_pids[@]}"; do
+    wait "$p" 2>/dev/null || true
+  done
+  for p in "${bg_pids[@]}"; do
+    [[ -n "$p" ]] && wait "$p" 2>/dev/null || true
+  done
+  rm -rf "$tmp"
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup_tmp EXIT
+
+bg_spawn() {
+  local idx="$bg_count"
+  bg_count=$((bg_count + 1))
+  if (( audit_jobs <= 1 )); then
+    "$@"
+    return 0
+  fi
+  set -m
+  (
+    failed=0
+    "$@" > "$bg_dir/$idx.out" 2> "$bg_dir/$idx.err"
+    printf '%d\n' "$failed" > "$bg_dir/$idx.rc"
+    exit "$failed"
+  ) &
+  bg_pids[$idx]="$!"
+  set +m
+}
+
+bg_wait_all() {
+  if (( audit_jobs <= 1 )); then
+    return 0
+  fi
+  local i p wrc rc
+  for ((i = 0; i < bg_count; i++)); do
+    p="${bg_pids[$i]:-}"
+    wrc=0
+    if [[ -n "$p" ]]; then
+      wait "$p" || wrc=$?
+      bg_pids[$i]=""
+    fi
+    [[ -s "$bg_dir/$i.out" ]] && cat "$bg_dir/$i.out"
+    [[ -s "$bg_dir/$i.err" ]] && cat "$bg_dir/$i.err" >&2
+    rc="$(cat "$bg_dir/$i.rc" 2>/dev/null || printf '1')"
+    case "$rc" in ''|*[!0-9]*) rc=1 ;; esac
+    if (( wrc != 0 || rc != 0 )) || [[ -s "$bg_dir/$i.err" ]]; then
+      if [[ ! -s "$bg_dir/$i.err" ]]; then
+        echo "test-pr-ready-audit: background worker $i failed (wait_rc=$wrc rc=$rc)" >&2
+      fi
+      failed=1
+    fi
+  done
+}
+
+batch_start() {
+  batch_dir="$(mktemp -d "$tmp/batch.XXXXXX")"
+  batch_pids=()
+  batch_wait_rcs=()
+  batch_active_pids=()
+  batch_count=0
+  batch_reap_idx=0
+}
+
+batch_reap_one() {
+  local wrc=0 finished_pid="" idx p
+  if (( batch_has_wait_p )); then
+    wait -n -p finished_pid || wrc=$?
+    if [[ -n "$finished_pid" && -n "${batch_active_pids[$finished_pid]+x}" ]]; then
+      idx="${batch_active_pids[$finished_pid]}"
+      batch_wait_rcs[$idx]=$wrc
+      unset "batch_active_pids[$finished_pid]"
+      return 0
+    fi
+  fi
+  while (( batch_reap_idx < batch_count )); do
+    p="${batch_pids[$batch_reap_idx]}"
+    batch_reap_idx=$((batch_reap_idx + 1))
+    if [[ -n "${batch_active_pids[$p]+x}" ]]; then
+      wrc=0
+      wait "$p" || wrc=$?
+      idx="${batch_active_pids[$p]}"
+      batch_wait_rcs[$idx]=$wrc
+      unset "batch_active_pids[$p]"
+      return 0
+    fi
+  done
+}
+
+batch_spawn() {
+  local idx="$batch_count"
+  batch_count=$((batch_count + 1))
+  if (( audit_jobs <= 1 )); then
+    "$@"
+    return 0
+  fi
+  while (( ${#batch_active_pids[@]} >= audit_jobs )); do
+    batch_reap_one
+  done
+  set -m
+  (
+    failed=0
+    "$@" > "$batch_dir/$idx.out" 2> "$batch_dir/$idx.err"
+    printf '%d\n' "$failed" > "$batch_dir/$idx.rc"
+    exit "$failed"
+  ) &
+  local pid=$!
+  set +m
+  batch_pids[$idx]="$pid"
+  batch_active_pids[$pid]="$idx"
+}
+
+batch_wait() {
+  if (( audit_jobs <= 1 )); then
+    rm -rf "$batch_dir"
+    batch_dir=""
+    return 0
+  fi
+  local pid wrc idx i rc
+  for pid in "${!batch_active_pids[@]}"; do
+    wrc=0
+    wait "$pid" || wrc=$?
+    idx="${batch_active_pids[$pid]}"
+    batch_wait_rcs[$idx]=$wrc
+    unset "batch_active_pids[$pid]"
+  done
+  for ((i = 0; i < batch_count; i++)); do
+    [[ -s "$batch_dir/$i.out" ]] && cat "$batch_dir/$i.out"
+    [[ -s "$batch_dir/$i.err" ]] && cat "$batch_dir/$i.err" >&2
+    wrc="${batch_wait_rcs[$i]:-1}"
+    rc="$(cat "$batch_dir/$i.rc" 2>/dev/null || printf '1')"
+    case "$rc" in ''|*[!0-9]*) rc=1 ;; esac
+    if (( wrc != 0 || rc != 0 )) || [[ -s "$batch_dir/$i.err" ]]; then
+      if [[ ! -s "$batch_dir/$i.err" ]]; then
+        echo "test-pr-ready-audit: parallel worker $i failed (wait_rc=$wrc rc=$rc)" >&2
+      fi
+      failed=1
+    fi
+  done
+  rm -rf "$batch_dir"
+  batch_dir=""
+}
 
 # --- the lane table: every prefix in the vocabulary, not a sample ------------------------------
 # scripts/lane.sh is sourced by scripts/pr-ready-audit.sh, so sourcing the audit above defined it.
@@ -926,14 +1109,21 @@ contains MUT-REVIEWER-ARG-EATEN "$got" "2|refusing: --reviewer needs a login, go
 # --help` refused -- the same defect the body claimed fixed, surviving in the half of the option
 # space the guard did not name. Every option this parser takes, and one it does not, in both
 # positions: what is refused is the leading hyphen, not a list that can drift again.
-for opt in -h --help --enqueue --apply --reviewer --ready-label -x; do
+_s2_opt_check() {
+  local opt="$1" got
   got="$(run_audit --ready-label "$opt" --reviewer eventloops 123)"
   contains MUT-REVIEWER-ARG-EATEN "$got" "2|refusing: --ready-label needs a label name, got the option [$opt]"
   [[ "$got" == *GH-REACHED* ]] && error "MUT-REVIEWER-ARG-EATEN: --ready-label $opt reached GitHub"
   got="$(run_audit --reviewer "$opt" 123)"
   contains MUT-REVIEWER-ARG-EATEN "$got" "2|refusing: --reviewer needs a login, got the option [$opt]"
   [[ "$got" == *GH-REACHED* ]] && error "MUT-REVIEWER-ARG-EATEN: --reviewer $opt reached GitHub"
+  return 0
+}
+batch_start
+for opt in -h --help --enqueue --apply --reviewer --ready-label -x; do
+  batch_spawn _s2_opt_check "$opt"
 done
+batch_wait
 # A malformed login is refused at the flag, before any request: the filter's encoding is the
 # second bar, not the only one.
 got="$(run_audit --reviewer 'eventloops" or true or .user.login == "eventloops' --enqueue 123)"
@@ -1088,13 +1278,20 @@ contains MUT-REVIEW-LOOKUP-SUPPRESSED "$got" "blockers=no-review"
 # from it are the last thing it passes through; a value that is neither empty nor a number is a
 # lookup that came back with something nobody checked, and it is not a review to go and fetch.
 printf '```json\n{"verdict":"PASS","findings":[]}\n```\n' > "$tmp/id-check-review.md"
-for bad_id in "not-a-number" "-5001" "5001;x" "P1" "0x10" "5001.0"; do
+_s2_bad_id_check() {
+  local bad_id="$1" got
   got="$(STUB_REVIEW_BODY="$tmp/id-check-review.md" STUB_REVIEW_ID="$bad_id" run_lookup 0)"
   contains "MUT-RETARGET-ANSWER-UNCHECKED id [$bad_id]" "$got" "review-id-unreadable"
   contains "MUT-RETARGET-ANSWER-UNCHECKED id [$bad_id]" "$got" "NOT-READY"
   [[ "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-RETARGET-ANSWER-UNCHECKED: the audit fetched a comment id it could not read: [$got]"
+  return 0
+}
+batch_start
+for bad_id in "not-a-number" "-5001" "5001;x" "P1" "0x10" "5001.0"; do
+  batch_spawn _s2_bad_id_check "$bad_id"
 done
+batch_wait
 # and a number still reaches the fetch, so the case above is about the shape of the id.
 got="$(STUB_REVIEW_BODY="$tmp/id-check-review.md" run_lookup 0)"
 [[ "$got" == *review-id-unreadable* ]] \
@@ -1109,10 +1306,15 @@ run_stub() {  # run_stub ARG...: "<exit status>|<output, on one line>", against 
 # empty fields the failed read left behind. Read through `< <(...)` the status was invisible: the
 # fields came back empty and the run died further down on an empty head, with no line for this
 # pull request and no reason given.
-got="$(STUB_PRVIEW_STATUS=1 run_stub 999)"
-contains MUT-PR-LOOKUP-SUPPRESSED "$got" "blockers=pr-lookup-failed"
-contains MUT-PR-LOOKUP-SUPPRESSED "$got" "NOT-READY"
-[[ "$got" == *GH-UNSTUBBED* ]] && error "MUT-PR-LOOKUP-SUPPRESSED: the audit kept calling after the read failed: [$got]"
+_s2_prview_fail_check() {
+  local got
+  got="$(STUB_PRVIEW_STATUS=1 run_stub 999)"
+  contains MUT-PR-LOOKUP-SUPPRESSED "$got" "blockers=pr-lookup-failed"
+  contains MUT-PR-LOOKUP-SUPPRESSED "$got" "NOT-READY"
+  [[ "$got" == *GH-UNSTUBBED* ]] && error "MUT-PR-LOOKUP-SUPPRESSED: the audit kept calling after the read failed: [$got]"
+  return 0
+}
+bg_spawn _s2_prview_fail_check
 # and a readable pull request still reaches the review lookup, so the case above is about the
 # failure and not about the stub.
 got="$(run_stub 999)"
@@ -1132,20 +1334,32 @@ ruleset_answer_run() {  # ruleset_answer_run ANSWER: "<status>|<output>" with ru
   )" || status=$?
   printf '%s|%s' "$status" "$(printf '%s' "$out" | tr '\n' ' ')"
 }
-for bad_rulesets in "" "0" "1" "0 0 0" "yes no" "0  0" " 0 0"; do
+_s2_bad_rulesets_check() {
+  local bad_rulesets="$1" got
   got="$(ruleset_answer_run "$bad_rulesets")"
   contains "MUT-RETARGET-ANSWER-UNCHECKED rulesets [$bad_rulesets]" "$got" \
     "2|refusing: eventloops/upstroke's ruleset state read back as [$bad_rulesets]"
   [[ "$got" == *"#999"* ]] \
     && error "MUT-RETARGET-ANSWER-UNCHECKED: the audit judged a pull request on a ruleset state it could not read"
-done
-# The four real answers still run, so the case above is about the shape and not about the check.
-for good_rulesets in "0 0" "0 1" "1 0" "1 1"; do
+  return 0
+}
+_s2_good_rulesets_check() {
+  local good_rulesets="$1" got
   got="$(ruleset_answer_run "$good_rulesets")"
   contains "MUT-RETARGET-ANSWER-UNCHECKED rulesets [$good_rulesets]" "$got" "#999"
   [[ "$got" == *"ruleset state read back"* ]] \
     && error "MUT-RETARGET-ANSWER-UNCHECKED: [$good_rulesets] was refused as a ruleset state"
+  return 0
+}
+batch_start
+for bad_rulesets in "" "0" "1" "0 0 0" "yes no" "0  0" " 0 0"; do
+  batch_spawn _s2_bad_rulesets_check "$bad_rulesets"
 done
+# The four real answers still run, so the case above is about the shape and not about the check.
+for good_rulesets in "0 0" "0 1" "1 0" "1 1"; do
+  batch_spawn _s2_good_rulesets_check "$good_rulesets"
+done
+batch_wait
 
 # With no arguments the audit walks the open pull requests. An unread list became an empty one: a
 # header, no rows, exit 0 -- which is what "every pull request was audited and none was ready"
@@ -1171,12 +1385,19 @@ got="$(run_stub 999)"
 
 # A lone hyphen is an option too. `-?*` required a character after it, so `--ready-label -`
 # labelled a pull request `-` and enqueued it.
-for lone in - -h --help; do
+_s2_lone_check() {
+  local lone="$1" got
   got="$(run_stub --ready-label "$lone" 999)"
   contains MUT-OPTION-LONE-HYPHEN "$got" "2|refusing: --ready-label needs a label name, got the option [$lone]"
   got="$(run_stub --reviewer "$lone" 999)"
   contains MUT-OPTION-LONE-HYPHEN "$got" "2|refusing: --reviewer needs a login, got the option [$lone]"
+  return 0
+}
+batch_start
+for lone in - -h --help; do
+  batch_spawn _s2_lone_check "$lone"
 done
+batch_wait
 expect MUT-OPTION-LONE-HYPHEN "$(option_like - && echo yes || echo no)" yes
 expect MUT-OPTION-LONE-HYPHEN "$(option_like queue-me && echo yes || echo no)" no
 
@@ -1258,95 +1479,83 @@ p3_review "$tmp/p3-four-plus-witnessed.md" \
 p3_run() {  # p3_run BRANCH FILE: the audit's line for a pull request on that branch and review
   STUB_BRANCH="$1" STUB_REVIEW_BODY="$2" STUB_COMMENTS_STATUS=0 run_stub 999
 }
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-three.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "fix-p3"
-[[ "$got" == *unwitnessed-p3s* ]] \
-  && error "MUT-P3-COUNT-UNBOUNDED: three unwitnessed P3s were blocked by the tolerance: [$got]"
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-four.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "NOT-READY"
-# A witnessed P3 is one P3 -- inside the tolerance by count -- and blocks anyway. `flags & 1` is the
-# parser's word for a witness field, and it is cleared P3s that the tolerance counts.
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-one-witnessed.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "witnessed:P3-w"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "NOT-READY"
-[[ "$got" == *unwitnessed-p3s* ]] \
-  && error "MUT-P3-COUNT-UNBOUNDED: a witnessed P3 was counted as an unwitnessed one: [$got]"
-# Three unwitnessed P3s and a witnessed one: four findings, three of them counted. The witnessed one
-# blocks, and the tolerance does not -- which is the whole of "three UNWITNESSED P3s".
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-three-plus-witnessed.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "witnessed:P3-w"
-[[ "$got" == *unwitnessed-p3s* ]] \
-  && error "MUT-P3-COUNT-UNBOUNDED: a witnessed P3 was counted towards the tolerance: [$got]"
-# And with a fourth unwitnessed one the blocker names FOUR and not five, so the number it reports is
-# the number it counted.
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-four-plus-witnessed.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3"
-# bulk-fix-P3/ shares the lane and so shares the rule.
-got="$(p3_run bulk-fix-P3/a-batch "$tmp/p3-four.md")"
-contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3"
-# And it is the fix-p3 LANE'S rule: four deferrable P3s on a feature branch are four filed findings.
-got="$(p3_run feature/a-slug "$tmp/p3-four.md")"
-[[ "$got" == *unwitnessed-p3s* ]] \
-  && error "MUT-P3-COUNT-UNBOUNDED: the P3 tolerance was applied outside the fix-p3 lane: [$got]"
-# The rule it replaces is gone, in the audit and on the wire: a P3 lane with a CHANGES_REQUIRED
-# verdict used to block on `verdict-not-pass` alone, which no review could ever clear.
-got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-three.md")"
-[[ "$got" == *verdict-not-pass* ]] \
-  && error "MUT-P3-COUNT-UNBOUNDED: verdict-not-pass still blocks a P3 lane: [$got]"
+_s2_p3_case() {
+  local kind="$1" got
+  case "$kind" in
+    three)
+      got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-three.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "fix-p3"
+      [[ "$got" == *unwitnessed-p3s* ]] \
+        && error "MUT-P3-COUNT-UNBOUNDED: three unwitnessed P3s were blocked by the tolerance: [$got]"
+      [[ "$got" == *verdict-not-pass* ]] \
+        && error "MUT-P3-COUNT-UNBOUNDED: verdict-not-pass still blocks a P3 lane: [$got]" ;;
+    four)
+      got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-four.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "NOT-READY" ;;
+    one_wit)
+      got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-one-witnessed.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "witnessed:P3-w"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "NOT-READY"
+      [[ "$got" == *unwitnessed-p3s* ]] \
+        && error "MUT-P3-COUNT-UNBOUNDED: a witnessed P3 was counted as an unwitnessed one: [$got]" ;;
+    three_wit)
+      got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-three-plus-witnessed.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "witnessed:P3-w"
+      [[ "$got" == *unwitnessed-p3s* ]] \
+        && error "MUT-P3-COUNT-UNBOUNDED: a witnessed P3 was counted towards the tolerance: [$got]" ;;
+    four_wit)
+      got="$(p3_run fix-P3/correctness_a-slug "$tmp/p3-four-plus-witnessed.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3" ;;
+    bulk_four)
+      got="$(p3_run bulk-fix-P3/a-batch "$tmp/p3-four.md")"
+      contains MUT-P3-COUNT-UNBOUNDED "$got" "unwitnessed-p3s:4-over-3" ;;
+    feat_four)
+      got="$(p3_run feature/a-slug "$tmp/p3-four.md")"
+      [[ "$got" == *unwitnessed-p3s* ]] \
+        && error "MUT-P3-COUNT-UNBOUNDED: the P3 tolerance was applied outside the fix-p3 lane: [$got]" ;;
+    unknown_prefix)
+      got="$(STUB_BRANCH=codex/findings-p3-7d2d8e9dc74a STUB_REVIEW_BODY="$tmp/p3-three.md" \
+        STUB_COMMENTS_STATUS=0 run_stub 999)"
+      contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "branch-prefix-unknown:codex"
+      contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "NOT-READY"
+      contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "is not a known branch prefix"
+      expect MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "${got%%|*}" 0
+      contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" '#999  -             ' ;;
+    label_mismatch)
+      got="$(STUB_BRANCH=docs/a-slug STUB_LABELS=$'lane:feature\nlane:findings-p3\nready-to-merge' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
+      contains MUT-LANE-LABEL-INPUT "$got" '#999  docs          '
+      contains MUT-LANE-LABEL-LIST-BY-HAND "$got" "lane-label-mismatch=lane:feature"
+      contains MUT-LANE-LABEL-LIST-BY-HAND "$got" "lane-label-mismatch=lane:findings-p3"
+      [[ "$got" == *"lane-label-mismatch=ready-to-merge"* ]] \
+        && error "MUT-LANE-LABEL-LIST-BY-HAND: a label outside the lane: namespace was reported as a lane" ;;
+    label_ok)
+      got="$(STUB_BRANCH=docs/a-slug STUB_LABELS='lane:docs' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
+      [[ "$got" == *lane-label-mismatch* ]] \
+        && error "MUT-LANE-LABEL-LIST-BY-HAND: a correct lane label was reported as a mismatch: [$got]" ;;
+    label_space)
+      got="$(STUB_BRANCH=docs/a-slug STUB_LABELS='lane:legacy docs' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "lane-label-mismatch=lane:legacy docs blockers=" ;;
+    label_count_bad)
+      got="$(STUB_BRANCH=docs/a-slug STUB_LABELS=$'lane:a\nb' STUB_LABEL_COUNT=1 \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "blockers=pr-lookup-failed"
+      [[ "$got" == *lane-label-mismatch* ]] \
+        && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: a label read this could not trust was acted on: [$got]" ;;
+  esac
+  return 0
+}
 expect MUT-P3-COUNT-UNBOUNDED "$(code_lines | grep -c 'verdict-not-pass' || true)" 0
-
-# --- a branch outside the vocabulary, through main ----------------------------------------------
-# The catch-all is gone from the audit too, and this is what a pull request carrying a name outside
-# the vocabulary now gets: a row, a blocker, NOT-READY, and the run carries on. It must not be given
-# a lane, and it must not stop the audit -- one unknown name is not a reason to leave every other
-# pull request unjudged.
-got="$(STUB_BRANCH=codex/findings-p3-7d2d8e9dc74a STUB_REVIEW_BODY="$tmp/p3-three.md" \
-  STUB_COMMENTS_STATUS=0 run_stub 999)"
-contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "branch-prefix-unknown:codex"
-contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "NOT-READY"
-contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" "is not a known branch prefix"
-expect MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "${got%%|*}" 0
-# The LANE COLUMN of the row itself, and not the run's output, which carries the vocabulary the
-# refusal printed and every lane name in it. `%-14s` pads the column, so a `-` there is the audit
-# saying this pull request has no lane; any lane name would appear in exactly that position.
-contains MUT-LANE-PREFIX-UNKNOWN-DEFAULTS "$got" '#999  -             '
-
-# --- a lane label is an output, and a stale one is reported and removed --------------------------
-# The two reconciliation loops named `lane:feature`, `lane:findings-p1p2` and `lane:findings-p3` by
-# hand. Two of those lanes no longer exist, so a label left behind by the old audit would have been
-# neither reported nor removed; and the list would have gone stale again the next time the table
-# moved. Every `lane:*` label that is not this pull request's lane is reported, whether or not the
-# table has ever heard of it.
-got="$(STUB_BRANCH=docs/a-slug STUB_LABELS=$'lane:feature\nlane:findings-p3\nready-to-merge' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
-# The lane came from the PREFIX and not from either label on the pull request. A label is not bound
-# to a commit, so a lane read out of one would let an edit change which severities bind a merge.
-contains MUT-LANE-LABEL-INPUT "$got" '#999  docs          '
-contains MUT-LANE-LABEL-LIST-BY-HAND "$got" "lane-label-mismatch=lane:feature"
-contains MUT-LANE-LABEL-LIST-BY-HAND "$got" "lane-label-mismatch=lane:findings-p3"
-[[ "$got" == *"lane-label-mismatch=ready-to-merge"* ]] \
-  && error "MUT-LANE-LABEL-LIST-BY-HAND: a label outside the lane: namespace was reported as a lane"
-# and the pull request's own lane label is not a mismatch with itself.
-got="$(STUB_BRANCH=docs/a-slug STUB_LABELS='lane:docs' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
-[[ "$got" == *lane-label-mismatch* ]] \
-  && error "MUT-LANE-LABEL-LIST-BY-HAND: a correct lane label was reported as a mismatch: [$got]"
-
-# --- a label name may hold a space, and a space is not its boundary -----------------------------
-# The labels arrived as one space-joined field and every reader of that field split it on
-# whitespace. `lane:legacy docs` was collected as `lane:legacy`: the real label was never
-# identified, so the sweep this audit claims -- every `lane:*` label that is not this pull
-# request's -- did not hold, and --apply then asked GitHub to remove a label the pull request does
-# not carry. That removal fails, and under `set -e` the run ends there with every pull request
-# after it unaudited. Measured on the unrepaired audit: `lane-label-mismatch=lane:legacy`, one
-# `--remove-label lane:legacy`, exit 1.
-#
-# The whole label, in the REPORT. `blockers=` is included so this cannot be satisfied by the
-# truncated name: `lane-label-mismatch=lane:legacy blockers=` is what the defect printed.
-got="$(STUB_BRANCH=docs/a-slug STUB_LABELS='lane:legacy docs' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "lane-label-mismatch=lane:legacy docs blockers="
+batch_start
+for _s2k in three four one_wit three_wit four_wit bulk_four feat_four \
+            unknown_prefix label_mismatch label_ok label_space; do
+  batch_spawn _s2_p3_case "$_s2k"
+done
+bg_spawn _s2_p3_case label_count_bad
+batch_wait
 
 # AND IN THE REMOVAL, which is where the run died. This drives --apply against a stub that records
 # every `pr edit` argument one per bracket -- so a label holding a space cannot be misread here
@@ -1404,48 +1613,43 @@ run_apply() {  # run_apply ARG...: "<exit status>|<output, on one line>", with -
   out="$(PATH="$apply_gh:$PATH" bash scripts/pr-ready-audit.sh --apply "$@" 2>&1)" || status=$?
   printf '%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")"
 }
-: > "$tmp/apply-edits.log"
-got="$(STUB_EDIT_LOG="$tmp/apply-edits.log" STUB_BRANCH=docs/a-slug STUB_LABELS='lane:legacy docs' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999 1000)"
-edits="$(tr '\n' ' ' < "$tmp/apply-edits.log")"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--remove-label][lane:legacy docs]'
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--add-label][lane:docs]'
-[[ "$edits" == *'[--remove-label][lane:legacy]'* ]] \
-  && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: the removal named the first word of the label: [$edits]"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "#1000"
-
-# A LABEL THAT MERELY CONTAINS THE READY LABEL IS NOT THE READY LABEL. `[[ " $labels " ==
-# *" $ready_label "* ]]` over the joined string answered yes for a single label `x ready-to-merge
-# y`, so a NOT-READY pull request carrying one had `ready-to-merge` taken off it -- a removal of a
-# label it does not have, which fails and ends the run exactly as the case above does.
-: > "$tmp/apply-edits.log"
-got="$(STUB_EDIT_LOG="$tmp/apply-edits.log" STUB_BRANCH=docs/a-slug \
-  STUB_LABELS=$'lane:docs\nx ready-to-merge y' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999)"
-edits="$(tr '\n' ' ' < "$tmp/apply-edits.log")"
-[[ "$edits" == *'--remove-label'* ]] \
-  && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: a label containing the ready label was taken for it: [$edits]"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|"
-# and the ready label itself is still recognised when it really is on the pull request, so the
-# case above is about the boundary and not about the test having stopped working.
-: > "$tmp/apply-edits.log"
-got="$(STUB_EDIT_LOG="$tmp/apply-edits.log" STUB_BRANCH=docs/a-slug \
-  STUB_LABELS=$'lane:docs\nready-to-merge' \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999)"
-edits="$(tr '\n' ' ' < "$tmp/apply-edits.log")"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--remove-label][ready-to-merge]'
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|"
-
-# A COUNT THAT DISAGREES WITH THE NAMES IS A READ THIS CANNOT TRUST. The labels are one per line
-# now, and a label name cannot hold a line ending -- so that is checked rather than assumed: the
-# count comes over the wire ahead of the names, and a mismatch means one label arrived as two, a
-# half of which could be a `lane:` name this would report and try to remove.
-got="$(STUB_BRANCH=docs/a-slug STUB_LABELS=$'lane:a\nb' STUB_LABEL_COUNT=1 \
-  STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
-contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "blockers=pr-lookup-failed"
-[[ "$got" == *lane-label-mismatch* ]] \
-  && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: a label read this could not trust was acted on: [$got]"
+_s2_apply_case() {
+  local which="$1" log="$tmp/apply-edits-$1.log" got edits
+  : > "$log"
+  case "$which" in
+    space)
+      got="$(STUB_EDIT_LOG="$log" STUB_BRANCH=docs/a-slug STUB_LABELS='lane:legacy docs' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999 1000)"
+      edits="$(tr '\n' ' ' < "$log")"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--remove-label][lane:legacy docs]'
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--add-label][lane:docs]'
+      [[ "$edits" == *'[--remove-label][lane:legacy]'* ]] \
+        && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: the removal named the first word of the label: [$edits]"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "#1000" ;;
+    contains_ready)
+      got="$(STUB_EDIT_LOG="$log" STUB_BRANCH=docs/a-slug \
+        STUB_LABELS=$'lane:docs\nx ready-to-merge y' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999)"
+      edits="$(tr '\n' ' ' < "$log")"
+      [[ "$edits" == *'--remove-label'* ]] \
+        && error "MUT-LANE-LABEL-SPLIT-ON-SPACES: a label containing the ready label was taken for it: [$edits]"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|" ;;
+    exact_ready)
+      got="$(STUB_EDIT_LOG="$log" STUB_BRANCH=docs/a-slug \
+        STUB_LABELS=$'lane:docs\nready-to-merge' \
+        STUB_REVIEW_BODY="$tmp/p3-three.md" STUB_COMMENTS_STATUS=0 run_apply 999)"
+      edits="$(tr '\n' ' ' < "$log")"
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$edits" '[--remove-label][ready-to-merge]'
+      contains MUT-LANE-LABEL-SPLIT-ON-SPACES "$got" "0|" ;;
+  esac
+  return 0
+}
+batch_start
+for _s2a in space contains_ready exact_ready; do
+  batch_spawn _s2_apply_case "$_s2a"
+done
+batch_wait
 
 # --- one parser, one success condition ----------------------------------------------------------
 # Everything below runs `scripts/pr-review-parse.py`, which is what the audit runs. Two readings of
@@ -4331,16 +4535,18 @@ echo "test-pr-ready-audit: the decode probe runs on $probe_version at $probe_pyt
 # it: this gate has no timeout of its own, so a reading that waits where the probe's bound does not
 # reach (`perform`, in the probe) holds the gate -- in CI, until the `lint` job's timeout.
 decode_probe() {  # decode_probe MODULE DRIVE...: the report's two lines as one, or why none
-  local module="$1" status=0
+  local module="$1" status=0 ptmp
   shift
-  rm -f "$tmp/decode-report"
-  TMPDIR="$tmp" PYTHONDONTWRITEBYTECODE=1 "$probe_python" "$tmp/decode-probe.py" "$module" \
-    "$tmp/decode-report" "$@" > "$tmp/decode-probe.log" 2>&1 || status=$?
-  if ((status != 0)) || [[ ! -s "$tmp/decode-report" ]]; then
-    printf 'no report: the probe exited %s: %s' "$status" "$(tail -n 1 "$tmp/decode-probe.log")"
+  ptmp="$(mktemp -d "$tmp/probe-run.XXXXXX")"
+  TMPDIR="$ptmp" PYTHONDONTWRITEBYTECODE=1 "$probe_python" "$tmp/decode-probe.py" "$module" \
+    "$ptmp/decode-report" "$@" > "$ptmp/decode-probe.log" 2>&1 || status=$?
+  if ((status != 0)) || [[ ! -s "$ptmp/decode-report" ]]; then
+    printf 'no report: the probe exited %s: %s' "$status" "$(tail -n 1 "$ptmp/decode-probe.log")"
+    rm -rf "$ptmp"
     return 0
   fi
-  printf '%s | %s' "$(sed -n 1p "$tmp/decode-report")" "$(sed -n 2p "$tmp/decode-report")"
+  printf '%s | %s' "$(sed -n 1p "$ptmp/decode-report")" "$(sed -n 2p "$ptmp/decode-report")"
+  rm -rf "$ptmp"
 }
 printf '{"verdict":"PASS","findings":[]}\n' > "$tmp/probe-drive.json"
 # THE PROBE IS ITSELF UNDER TEST, because a probe that has stopped watching agrees with a clean
@@ -4554,10 +4760,45 @@ probe_stand_in() {  # probe_stand_in <name> <decode-expression>, and the rest of
     cat
   } > "$tmp/probe-$1.py"
 }
-probe_expect() {  # probe_expect <stand-in> <report> [<drive document>]
+_probe_expect_one() {
   expect "MUT-JSON-REPEATED-NAME-CHOSEN [$1]" \
     "$(decode_probe "$tmp/probe-$1.py" "${3:-$tmp/probe-drive.json}")" "$2"
+  return 0
 }
+probe_expect() {  # probe_expect <stand-in> <report> [<drive document>]
+  batch_spawn _probe_expect_one "$@"
+}
+# Prepare the real-parser decode probe inputs now and run it in the background while
+# the 49 stand-ins and subsequent independent read-only sections execute; reaped by
+# bg_wait_all before the final pass/fail verdict.
+printf '<!-- upstroke-frontier-review pr=1 -->\nReviewed head: %s\n\n%s\n\n' \
+  "$revived_head" '1. **P2 -- a finding.** Detail.' > "$tmp/probe-drive-prose.md"
+printf 'VERDICT: CHANGES_REQUIRED\n' >> "$tmp/probe-drive-prose.md"
+printf '%s\n\n| ID | Disposition |\n| --- | --- |\n| PR1-A | fixed |\n' \
+  '## Review finding ledger' > "$tmp/probe-drive-ledger.md"
+{ printf '<!-- upstroke-frontier-review pr=1 -->\nReviewed head: %s\n\n' "$revived_head"
+  printf '````text\n```%s\nan example quoted inside an example\n```\n````\n\n' \
+    '\*&amp;&notareal;&#110;&#x6a;&#11;'
+  printf '1. **P2 -- a finding.** Detail.\n\nVERDICT: CHANGES_REQUIRED\n'
+} > "$tmp/probe-drive-quoted.md"
+{ printf 'Reviewed head: %s\n\n```json\n' "$revived_head"
+  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[{"id":"PR1-CAT","severity":"P3","category":"correctness"}]}\n' \
+    "$revived_head" "$revived_base"
+  printf '```\n'
+} > "$tmp/probe-drive-category.md"
+_probe_real_parser() {
+  local got
+  got="$(decode_probe scripts/pr-review-parse.py \
+    "review|$tmp/one-findings.md" "review --nul|$tmp/one-findings.md" \
+    "review|$tmp/dup-findings.md" "review|$tmp/dup-deep.md" "review|$tmp/one-bare.md" \
+    "review|$tmp/probe-drive-prose.md" "review|$tmp/probe-drive-quoted.md" \
+    "review|$tmp/probe-drive-category.md" "ledger --nul|$tmp/probe-drive-ledger.md")"
+  [[ "${got%% | *}" == 'decoded=yes unrefusing=- unproven=- skipped=-' ]] \
+    || error "MUT-JSON-REPEATED-NAME-CHOSEN: got [$got], want the verdict [decoded=yes unrefusing=- unproven=- skipped=-]"
+  return 0
+}
+bg_spawn _probe_real_parser
+batch_start
 # The control: the decode the program takes, hooked, which the pair must clear.
 probe_stand_in hooked 'json.loads(block.content, object_pairs_hook=one_reading)' < /dev/null
 probe_expect hooked \
@@ -6755,34 +6996,9 @@ probe_expect elsewhere \
 # a decimal and a hex reference, and a reference to a control character, which is left as written.
 # With one decimal reference alone, `rendered_language.<locals>.resolved` stayed unproven. What it
 # returns is asserted nowhere, and nothing turns on it: the parser reads it as a prose review.
-printf '<!-- upstroke-frontier-review pr=1 -->\nReviewed head: %s\n\n%s\n\n' \
-  "$revived_head" '1. **P2 -- a finding.** Detail.' > "$tmp/probe-drive-prose.md"
-printf 'VERDICT: CHANGES_REQUIRED\n' >> "$tmp/probe-drive-prose.md"
-printf '%s\n\n| ID | Disposition |\n| --- | --- |\n| PR1-A | fixed |\n' \
-  '## Review finding ledger' > "$tmp/probe-drive-ledger.md"
-{ printf '<!-- upstroke-frontier-review pr=1 -->\nReviewed head: %s\n\n' "$revived_head"
-  printf '````text\n```%s\nan example quoted inside an example\n```\n````\n\n' \
-    '\*&amp;&notareal;&#110;&#x6a;&#11;'
-  printf '1. **P2 -- a finding.** Detail.\n\nVERDICT: CHANGES_REQUIRED\n'
-} > "$tmp/probe-drive-quoted.md"
-{ printf 'Reviewed head: %s\n\n```json\n' "$revived_head"
-  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"CHANGES_REQUIRED","findings":[{"id":"PR1-CAT","severity":"P3","category":"correctness"}]}\n' \
-    "$revived_head" "$revived_base"
-  printf '```\n'
-} > "$tmp/probe-drive-category.md"
-# Only the verdict line is asserted, and deliberately: which functions refuse and what the drives
-# returned are the parser's own business -- a second decoder that genuinely refuses adds its name
-# to them and must stay green. `decoded=yes` is the limb that makes the rest mean something: a
-# parser with no decode left for the probe to watch satisfies every count and fails here.
-# `probe-drive-category.md` supplies a finding with a string `category` so `finding`'s category
-# validation branches are reached naturally and flipped both ways by the probe.
-got="$(decode_probe scripts/pr-review-parse.py \
-  "review|$tmp/one-findings.md" "review --nul|$tmp/one-findings.md" \
-  "review|$tmp/dup-findings.md" "review|$tmp/dup-deep.md" "review|$tmp/one-bare.md" \
-  "review|$tmp/probe-drive-prose.md" "review|$tmp/probe-drive-quoted.md" \
-  "review|$tmp/probe-drive-category.md" "ledger --nul|$tmp/probe-drive-ledger.md")"
-[[ "${got%% | *}" == 'decoded=yes unrefusing=- unproven=- skipped=-' ]] \
-  || error "MUT-JSON-REPEATED-NAME-CHOSEN: got [$got], want the verdict [decoded=yes unrefusing=- unproven=- skipped=-]"
+# Only the verdict line is asserted for the real parser (spawned via bg_spawn above);
+# wait for the 49 stand-in probes here before entering S5.
+batch_wait
 # THAT THE SWEEP IS EMPTY IS NOT ASSERTED, and the reason is round 2's finding: an empty sweep
 # asserted on its own says that no function may be added to this parser unless a drive runs it, and
 # `def print_review(value)` -- a helper that encodes and never decodes -- is required-green by round
@@ -6892,28 +7108,30 @@ swallow_quiet() {  # swallow_quiet: a blocking object with nothing in it for the
 { printf 'Reviewed head: %s\n\n<!--\n```text\n-->\n\n> - ```json\n>   ' "$revived_head"
   swallow_quiet; printf '\n>   ```\n\n<!--\n```\n-->\n\n<!--\n```json\n'; swallow_pass; printf '\n```\n'
 } > "$tmp/swallow-quoted-list.md"
-for shape in html-comment div pre tilde plain uppercase indented crlf bare-object prose-object \
-             prose-swallowed blockquote list-item quoted-list; do
+_s5_swallow_check() {
+  local shape="$1" got
   got="$(review_rows "$tmp/swallow-$shape.md")"
   [[ "$got" == 0\|* ]] \
     && error "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]: a comment whose verdict was swallowed parsed, got [$got]"
   [[ "$got" == *PASS* ]] \
     && error "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]: the hidden PASS was taken as the verdict, got [$got]"
-  # and nothing was written where a caller ignoring the status would read it
   expect "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape] payload" \
     "$(parse_nul review "$tmp/swallow-$shape.md")" '1|'
-  # AND IT REFUSED FOR THE REASON THIS CASE IS ABOUT: a parse that fails here because some other
-  # rule of the parser moved is not a witness to anything.
   contains "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]" "$(parse_why "$tmp/swallow-$shape.md")" \
     "could not account for as a block"
-  # Through main, because the parser refusing is only half of it: READY, with no blocker at all,
-  # is what the audit did with every one of these.
   got="$(STUB_REVIEW_BODY="$tmp/swallow-$shape.md" STUB_COMMENTS_STATUS=0 run_stub 999)"
   contains "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]" "$got" "review-parse-failed"
   contains "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]" "$got" "NOT-READY"
   [[ "$got" == *"verdict=PASS"* ]] \
     && error "MUT-BLOCK-CONTENT-NOT-MATERIAL [$shape]: the audit read PASS out of it"
+  return 0
+}
+batch_start
+for shape in html-comment div pre tilde plain uppercase indented crlf bare-object prose-object \
+             prose-swallowed blockquote list-item quoted-list; do
+  batch_spawn _s5_swallow_check "$shape"
 done
+batch_wait
 # The diagnostic names WHICH of the two shapes it found, so each finding's own witness is pinned to
 # its own rule rather than to whichever of them fires first -- and the three whose fence does not
 # start its line are pinned to the content rule, not to a fence run left outside every block.
@@ -7232,13 +7450,14 @@ esac
 GH
 chmod +x "$enqueue_gh/gh"
 merge_run() {  # merge_run FILE: "<status>|<output, on one line>|<gh pr merge calls>"
-  local out status=0
-  : > "$tmp/merge-calls.log"
-  out="$(cd "$enqueue_repo" && STUB_MERGE_LOG="$tmp/merge-calls.log" STUB_REVIEW_BODY="$1" \
+  local out status=0 mlog calls
+  mlog="$(mktemp "$tmp/merge-calls.XXXXXX")"
+  out="$(cd "$enqueue_repo" && STUB_MERGE_LOG="$mlog" STUB_REVIEW_BODY="$1" \
     PATH="$enqueue_gh:$PATH" bash "$root/scripts/pr-ready-audit.sh" --enqueue 999 2>&1)" \
     || status=$?
-  printf '%s|%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")" \
-    "$(grep -c . "$tmp/merge-calls.log" || true)"
+  calls="$(grep -c . "$mlog" || true)"
+  rm -f "$mlog"
+  printf '%s|%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")" "$calls"
 }
 enqueue_pass() {  # enqueue_pass: the clean verdict this harness's pull request has earned
   printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"PASS","findings":[]}' \
@@ -7276,7 +7495,8 @@ key_witness() {  # key_witness KEY: round one's prose witness, the object's firs
 }
 key_witness 'role_understandin\u0067' > "$tmp/round1-key.md"
 key_witness 'role_understanding'      > "$tmp/round1-key-literal.md"
-for shape in entity entity-literal key key-literal; do
+_s5_round1_check() {
+  local shape="$1" got
   expect "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape] parser" \
     "$(review_rows "$tmp/round1-$shape.md")" '1|'
   got="$(merge_run "$tmp/round1-$shape.md")"
@@ -7287,34 +7507,18 @@ for shape in entity entity-literal key key-literal; do
     && error "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]: the audit read PASS out of it"
   [[ "$got" == *"enqueued #999"* ]] \
     && error "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]: the audit enqueued it"
-done
-# AND EACH REFUSED FOR ITS OWN CASE'S REASON, so a parse that fails because some other rule moved
-# is not mistaken for this one holding.
-for shape in entity entity-literal; do
-  contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]" \
-    "$(parse_why "$tmp/round1-$shape.md")" "inside the block"
-done
-for shape in key key-literal; do
-  contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]" \
-    "$(parse_why "$tmp/round1-$shape.md")" 'a verdict object inside the block'
-done
-# ROUND THREE'S RETURN, and why a tag's language is one function of it rather than two readings.
-# That round split what the comment WROTE at one class and what a reference RESOLVED TO at a
-# narrower one, so a tag holding a reference AND a character only the first class held was `json`
-# to neither: ```` ```jso&#110; ```` then a literal U+0085 and `x` is `language-json` to
-# `markdown-it-py` 3.0.0, which resolves the reference and splits the whole result with
-# `str.split()`, and that round's parser read the swallowed blocking verdict past it -- exit 0,
-# READY, one merge call. Literal U+001C did the same.
-entity_witness "jso&#110;$(printf '\302\205')x" > "$tmp/round3-nel.md"
-entity_witness "jso&#110;$(printf '\034')x"     > "$tmp/round3-fs.md"
-# AND THE DIGIT BOUND IS A RENDERER'S, NOT THE SPECIFICATION'S. CommonMark's grammar stops a numeric
-# reference at seven decimal digits and six hex; `markdown-it-py` 3.0.0 and cmark-gfm 0.29.0.gfm.6
-# both resolve eight, so each tag below is the swallowed `language-json` block to both of them, and
-# the parser of each of the three rounds before this one read past it -- exit 0, READY, one merge
-# call.
-entity_witness 'jso&#00000110;'  > "$tmp/round3-decimal8.md"
-entity_witness '&#x0000006A;son' > "$tmp/round3-hex8.md"
-for shape in nel fs decimal8 hex8; do
+  case "$shape" in
+    entity|entity-literal)
+      contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]" \
+        "$(parse_why "$tmp/round1-$shape.md")" "inside the block" ;;
+    key|key-literal)
+      contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round1-$shape]" \
+        "$(parse_why "$tmp/round1-$shape.md")" 'a verdict object inside the block' ;;
+  esac
+  return 0
+}
+_s5_round3_check() {
+  local shape="$1" got
   expect "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round3-$shape] parser" \
     "$(review_rows "$tmp/round3-$shape.md")" '1|'
   contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round3-$shape]" \
@@ -7323,25 +7527,10 @@ for shape in nel fs decimal8 hex8; do
   contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round3-$shape]" "$got" "NOT-READY"
   contains "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round3-$shape]" "$got" "review-parse-failed"
   expect "MUT-GUARD-READS-THE-WRITTEN-SPELLING [round3-$shape] merge calls" "${got##*|}" 0
-done
-# MUT-NAME-FOUND-IN-NO-RENDERING. The same pull request, the same clean verdict, and an ordinary
-# example block in front of it -- the shape a reviewer writes when they show what a review looks
-# like. Each tag below names `json` to NO renderer, so each of these comments must be read, and
-# reach READY, and be enqueued, exactly as the control was.
-example_tagged() {  # example_tagged INFO: an example block tagged INFO, then the real verdict
-  printf 'Reviewed head: %s\n\n```%s\nnot a review object\n```\n\n```json\n' "$enqueue_head" "$1"
-  enqueue_pass; printf '\n```\n'
+  return 0
 }
-example_tagged 'json&#133;x'     > "$tmp/no-rendering-nel.md"
-example_tagged 'json&amp;#133;x' > "$tmp/no-rendering-ampersand.md"
-example_tagged 'json&#x1c;x'     > "$tmp/no-rendering-hex.md"
-example_tagged 'text'            > "$tmp/no-rendering-plain.md"
-# `json&#11;x` is round three's return: `markdown-it-py` 3.0.0 renders it `language-json&#11;x`,
-# cmark-gfm 0.29.0.gfm.6 keeps the U+000B it resolves inside the name, and that round refused it.
-# And nine digits is past the bound both renderers resolve, so that reference stays written too.
-example_tagged 'json&#11;x'      > "$tmp/no-rendering-vt.md"
-example_tagged 'jso&#000000110;' > "$tmp/no-rendering-nine.md"
-for shape in nel ampersand hex plain vt nine; do
+_s5_no_rendering_ok() {
+  local shape="$1" got
   expect "MUT-NAME-FOUND-IN-NO-RENDERING [$shape] parser" \
     "$(review_rows "$tmp/no-rendering-$shape.md")" \
     "0|json/$enqueue_head/PASS/$enqueue_base/-"
@@ -7350,14 +7539,10 @@ for shape in nel ampersand hex plain vt nine; do
   expect "MUT-NAME-FOUND-IN-NO-RENDERING [$shape] merge calls" "${got##*|}" 1
   [[ "$got" == *NOT-READY* ]] \
     && error "MUT-NAME-FOUND-IN-NO-RENDERING [$shape]: a valid review was refused: [$got]"
-done
-# AND THE RULE IS NOT "STOP RESOLVING REFERENCES", which is what a repair that deleted the
-# resolution would look like from here. A reference that DOES spell the name, and one that merely
-# ends the word where a renderer ends it, are both a second candidate and both refuse -- measured
-# against `markdown-it-py` 3.0.0, which renders each of these two tags `language-json`.
-example_tagged 'jso&#110;'      > "$tmp/no-rendering-named.md"
-example_tagged 'json&#32;extra' > "$tmp/no-rendering-space.md"
-for shape in named space; do
+  return 0
+}
+_s5_no_rendering_refuse() {
+  local shape="$1" got
   expect "MUT-NAME-FOUND-IN-NO-RENDERING [$shape] parser" \
     "$(review_rows "$tmp/no-rendering-$shape.md")" '1|'
   contains "MUT-NAME-FOUND-IN-NO-RENDERING [$shape]" \
@@ -7365,7 +7550,38 @@ for shape in named space; do
   got="$(merge_run "$tmp/no-rendering-$shape.md")"
   contains "MUT-NAME-FOUND-IN-NO-RENDERING [$shape]" "$got" "NOT-READY"
   expect "MUT-NAME-FOUND-IN-NO-RENDERING [$shape] merge calls" "${got##*|}" 0
+  return 0
+}
+entity_witness "jso&#110;$(printf '\302\205')x" > "$tmp/round3-nel.md"
+entity_witness "jso&#110;$(printf '\034')x"     > "$tmp/round3-fs.md"
+entity_witness 'jso&#00000110;'  > "$tmp/round3-decimal8.md"
+entity_witness '&#x0000006A;son' > "$tmp/round3-hex8.md"
+example_tagged() {  # example_tagged INFO: an example block tagged INFO, then the real verdict
+  printf 'Reviewed head: %s\n\n```%s\nnot a review object\n```\n\n```json\n' "$enqueue_head" "$1"
+  enqueue_pass; printf '\n```\n'
+}
+example_tagged 'json&#133;x'     > "$tmp/no-rendering-nel.md"
+example_tagged 'json&amp;#133;x' > "$tmp/no-rendering-ampersand.md"
+example_tagged 'json&#x1c;x'     > "$tmp/no-rendering-hex.md"
+example_tagged 'text'            > "$tmp/no-rendering-plain.md"
+example_tagged 'json&#11;x'      > "$tmp/no-rendering-vt.md"
+example_tagged 'jso&#000000110;' > "$tmp/no-rendering-nine.md"
+example_tagged 'jso&#110;'      > "$tmp/no-rendering-named.md"
+example_tagged 'json&#32;extra' > "$tmp/no-rendering-space.md"
+batch_start
+for shape in entity entity-literal key key-literal; do
+  batch_spawn _s5_round1_check "$shape"
 done
+for shape in nel fs decimal8 hex8; do
+  batch_spawn _s5_round3_check "$shape"
+done
+for shape in nel ampersand hex plain vt nine; do
+  batch_spawn _s5_no_rendering_ok "$shape"
+done
+for shape in named space; do
+  batch_spawn _s5_no_rendering_refuse "$shape"
+done
+batch_wait
 # THE BOUNDARY ITSELF, code point by code point, so what this rule turns on is asserted rather than
 # inferred from two examples of it. The six below are every code point `str.split()` ends a word at
 # that `markdown-it-py` 3.0.0 will not resolve a reference to -- it leaves a reference to a control
@@ -8726,10 +8942,10 @@ for accept_body in accept-p3-row accept-p3-row-says-p2 accept-p2-row reject-p3-r
   expect "MUT-BODY-POLICY-DIVERGES [$accept_body] policy" "$(body_policy "$tmp/$accept_body.md")" pass
 done
 
-# The ruling: an unwitnessed P3 on an `accepted-risk` row recording P3 (filed once when the review
-# omits `category`, as legacy frontier reviews do), is READY with no manual read, in a lane that
-# fixes P0-P1 under the fix-P0/fix-P1 prefixes and in the feature lane alike.
-for accept_branch in fix-P0/correctness_a-slug fix-P1/correctness_a-slug feature/a-slug; do
+batch_start
+
+_s7_accept_manual_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/accept-p3-row.md" "$accept_head_one")"
   contains "MUT-P3-ACCEPT-MANUAL [$accept_branch]" "$got" " READY "
   expect "MUT-P3-ACCEPT-MANUAL status [$accept_branch]" "${got%%|*}" 0
@@ -8737,17 +8953,17 @@ for accept_branch in fix-P0/correctness_a-slug fix-P1/correctness_a-slug feature
     && error "MUT-P3-ACCEPT-MANUAL: an accepted P3 still blocked on [$accept_branch]: [$got]"
   [[ "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-P3-ACCEPT-MANUAL: the audit made a call this case does not model: [$got]"
+  if [[ "$accept_branch" == fix-P0/correctness_a-slug ]]; then
+    contains MUT-P3-ACCEPT-MANUAL "$got" "fix-p0p1"
+  fi
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug fix-P1/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_accept_manual_check "$accept_branch"
 done
-contains MUT-P3-ACCEPT-MANUAL "$(accept_run fix-P0/correctness_a-slug "$tmp/accept-p3.md" \
-  "$tmp/accept-p3-row.md" "$accept_head_one")" "fix-p0p1"
 
-# THE ROW'S SEVERITY IS THE REVIEW'S, OR NOTHING IS ACCEPTED. The review gives P3, the head files it
-# once, and the row records P2 and `accepted-risk`: judged on the review's severity alone this was
-# READY, though a P2 recorded `accepted-risk` is the owner's call. The row and the finding disagree,
-# so it is NOT-READY, saying so -- and not MANUAL, which would ask the owner to rule on a row that
-# does not say what the review said. The other direction, a review P2 on a row recording P3, is the
-# same disagreement and the same blocker: a row cannot lower a finding into the accepted set.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_severity_unbound_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/accept-p3-row-says-p2.md" \
     "$accept_head_one")"
   contains "MUT-P3-ACCEPT-SEVERITY-UNBOUND [$accept_branch]" "$got" " NOT-READY "
@@ -8759,6 +8975,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
   contains "MUT-P3-ACCEPT-SEVERITY-UNBOUND P2-as-P3 [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-SEVERITY-UNBOUND P2-as-P3 [$accept_branch]" "$got" \
     "severity-mismatch:ACCEPT-P3"
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_severity_unbound_check "$accept_branch"
 done
 
 # NON-`security-trust` P3 `accepted-risk` LIVES IN THE LEDGER ONLY WHEN REVIEW-CLASSIFIED (owner,
@@ -8804,29 +9024,24 @@ expect "MUT-BODY-POLICY-DIVERGES [accept-p3-sec-tabbed-row] policy" "$(body_poli
 expect "MUT-BODY-POLICY-DIVERGES [accept-p3-docs-row] policy" "$(body_policy "$tmp/accept-p3-docs-row.md")" pass
 expect "MUT-BODY-POLICY-DIVERGES [accept-p3-cat-nbsp-row] policy" "$(body_policy "$tmp/accept-p3-cat-nbsp-row.md")" fail
 expect "MUT-BODY-POLICY-DIVERGES [defer-p3-row] policy" "$(body_policy "$tmp/defer-p3-row.md")" pass
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
-  # Uncategorised review (no review `category`) + 0 files MUST fail closed with no-file: the row
-  # alone cannot unlock ledger-only acceptance.
+_s7_ledger_only_check() {
+  local accept_branch="$1" sec_body got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_none")"
   contains "MUT-P3-ACCEPT-UNFILED uncategorised no file [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-UNFILED uncategorised no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
-  # Categorised non-security-trust P3 accepted-risk with matching row and 0 files: READY
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" \
     "$tmp/accept-p3-row.md" "$accept_head_none")"
   contains "MUT-P3-ACCEPT-LEDGER-ONLY no file [$accept_branch]" "$got" " READY "
   expect "MUT-P3-ACCEPT-LEDGER-ONLY status [$accept_branch]" "${got%%|*}" 0
   [[ "$got" == *no-file:* || "$got" == *category-mismatch:* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-P3-ACCEPT-LEDGER-ONLY: non-security-trust P3 accepted-risk blocked unfiled on [$accept_branch]: [$got]"
-  # ASCII C_SPACE padding around canonical review category still normalises and passes
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-tabbed-no-file.md" \
     "$tmp/accept-p3-row.md" "$accept_head_none")"
   contains "MUT-P3-ACCEPT-LEDGER-ONLY tabbed review category [$accept_branch]" "$got" " READY "
-  # Categorised non-security-trust P3 accepted-risk with 1 file remains READY
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-one-file.md" \
     "$tmp/accept-p3-row.md" "$accept_head_one")"
   contains "MUT-P3-ACCEPT-LEDGER-ONLY one file [$accept_branch]" "$got" " READY "
-  # Duplicate files still block (both uncategorised and categorised)
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-two-files.md" "$tmp/accept-p3-row.md" \
     "$accept_head_two")"
   contains "MUT-P3-ACCEPT-UNFILED two files [$accept_branch]" "$got" " NOT-READY "
@@ -8835,13 +9050,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "$tmp/accept-p3-row.md" "$accept_head_two")"
   contains "MUT-P3-ACCEPT-LEDGER-ONLY two files [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-LEDGER-ONLY two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
-  # Deferred P3 with 0 files still blocks with no-file even when review carries a non-security category
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-cat-correctness-no-file.md" \
     "$tmp/defer-p3-row.md" "$accept_head_none")"
   contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-DEFER-UNFILED no file [$accept_branch]" "$got" "no-file:ACCEPT-P3"
-  # security-trust P3 accepted-risk (matching review + row, plain or tabbed): 0 files blocks,
-  # 1 file is READY, 2 files blocks as duplicate-file.
   for sec_body in accept-p3-sec-row accept-p3-sec-tabbed-row; do
     got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-no-file.md" "$tmp/$sec_body.md" \
       "$accept_head_none")"
@@ -8855,12 +9067,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "$accept_head_two")"
   contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY two files [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
-  # Also uncategorised review + security-trust row with 2 files blocks as duplicate-file
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-two-files.md" "$tmp/accept-p3-sec-row.md" \
     "$accept_head_two")"
   contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY uncategorised two files [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY uncategorised two files [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
-  # Category mismatch between review JSON and ledger row ALWAYS blocks (even when filed once!)
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-sec-json-no-file.md" "$tmp/accept-p3-row.md" \
     "$accept_head_none")"
   contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND sec-vs-correctness no file [$accept_branch]" "$got" " NOT-READY "
@@ -8873,7 +9083,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "$accept_head_none")"
   contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND correctness-vs-docs [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-CATEGORY-UNBOUND correctness-vs-docs [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
-  # Kept non-ASCII whitespace around row category fails closed on body policy AND category/filing
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-no-file.md" "$tmp/accept-p3-cat-nbsp-row.md" \
     "$accept_head_none")"
   contains "MUT-P3-ACCEPT-CATEGORY-TRIM uncategorised [$accept_branch]" "$got" " NOT-READY "
@@ -8884,18 +9093,40 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
   contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" "body-policy-failed:1"
   contains "MUT-P3-ACCEPT-CATEGORY-TRIM categorised [$accept_branch]" "$got" "category-mismatch:ACCEPT-P3"
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_ledger_only_check "$accept_branch"
 done
 # All seven non-security-trust categories work end-to-end as ledger-only (0 files -> READY).
+_s7_all_seven_check() {
+  local non_sec_cat="$1" got
+  got="$(accept_run feature/a-slug "$tmp/accept-p3-cat-$non_sec_cat.md" \
+    "$tmp/accept-p3-row-$non_sec_cat.md" "$accept_head_none")"
+  contains "MUT-P3-ACCEPT-LEDGER-ONLY all-seven [$non_sec_cat]" "$got" " READY "
+  return 0
+}
 for non_sec_cat in correctness crash-consistency portability liveness performance compatibility docs-contract; do
   accept_review "$tmp/accept-p3-cat-$non_sec_cat.md" \
     "{\"id\":\"ACCEPT-P3\",\"severity\":\"P3\",\"category\":\"$non_sec_cat\"}" "$accept_head_none"
   accept_ledger "$tmp/accept-p3-row-$non_sec_cat.md" ACCEPT-P3 P3 accepted-risk "$non_sec_cat"
-  got="$(accept_run feature/a-slug "$tmp/accept-p3-cat-$non_sec_cat.md" \
-    "$tmp/accept-p3-row-$non_sec_cat.md" "$accept_head_none")"
-  contains "MUT-P3-ACCEPT-LEDGER-ONLY all-seven [$non_sec_cat]" "$got" " READY "
+  batch_spawn _s7_all_seven_check "$non_sec_cat"
 done
 # Invalid or non-string review JSON `category` values NEVER fail open to the row: the parser emits
 # ERR `bad-category:<id>` and the audit blocks with `findings-unparsed:bad-category:<id>`.
+_s7_bad_cat_check() {
+  local bad_cat_name="$1" got
+  contains "MUT-REVIEW-CATEGORY-INVALID parse [$bad_cat_name]" \
+    "$(review_rows "$tmp/accept-p3-bad-cat-$bad_cat_name.md")" ';ERR:bad-category:ACCEPT-P3:0'
+  got="$(accept_run feature/a-slug "$tmp/accept-p3-bad-cat-$bad_cat_name.md" \
+    "$tmp/accept-p3-row.md" "$accept_head_none")"
+  [[ "$got" == *" READY "* ]] \
+    && error "MUT-REVIEW-CATEGORY-INVALID: invalid review category [$bad_cat_name] read READY: [$got]"
+  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" " NOT-READY "
+  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" \
+    "findings-unparsed:bad-category:ACCEPT-P3"
+  return 0
+}
 for bad_cat_case in \
   'underscore:"security_trust"' \
   'slash:"Security/Trust"' \
@@ -8912,15 +9143,7 @@ do
   bad_cat_json="${bad_cat_case#*:}"
   accept_review "$tmp/accept-p3-bad-cat-$bad_cat_name.md" \
     "{\"id\":\"ACCEPT-P3\",\"severity\":\"P3\",\"category\":$bad_cat_json}" "$accept_head_none"
-  contains "MUT-REVIEW-CATEGORY-INVALID parse [$bad_cat_name]" \
-    "$(review_rows "$tmp/accept-p3-bad-cat-$bad_cat_name.md")" ';ERR:bad-category:ACCEPT-P3:0'
-  got="$(accept_run feature/a-slug "$tmp/accept-p3-bad-cat-$bad_cat_name.md" \
-    "$tmp/accept-p3-row.md" "$accept_head_none")"
-  [[ "$got" == *" READY "* ]] \
-    && error "MUT-REVIEW-CATEGORY-INVALID: invalid review category [$bad_cat_name] read READY: [$got]"
-  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" " NOT-READY "
-  contains "MUT-REVIEW-CATEGORY-INVALID audit [$bad_cat_name]" "$got" \
-    "findings-unparsed:bad-category:ACCEPT-P3"
+  batch_spawn _s7_bad_cat_check "$bad_cat_name"
 done
 accept_review "$tmp/accept-p3-bad-cat-unnamed.md" \
   '{"severity":"P3","category":"security_trust"}' "$accept_head_none"
@@ -8935,7 +9158,8 @@ contains "MUT-REVIEW-CATEGORY-INVALID unnamed" \
 accept_review "$tmp/accept-p3-crlf.md" '{"id":"ACCEPT-P3","severity":"P3"}' "$accept_head_crlf_one"
 accept_review "$tmp/accept-p3-crlf-mixed.md" '{"id":"ACCEPT-P3","severity":"P3"}' \
   "$accept_head_crlf_mixed"
-for accept_branch in feature/a-slug fix-P1/correctness_a-slug; do
+_s7_crlf_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-crlf.md" "$tmp/accept-p3-row.md" \
     "$accept_head_crlf_one")"
   contains "MUT-FRONTMATTER-CRLF-AS-MISS [$accept_branch]" "$got" " READY "
@@ -8946,27 +9170,20 @@ for accept_branch in feature/a-slug fix-P1/correctness_a-slug; do
     "$accept_head_crlf_mixed")"
   contains "MUT-FRONTMATTER-CRLF-AS-MISS LF and CRLF [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-FRONTMATTER-CRLF-AS-MISS LF and CRLF [$accept_branch]" "$got" "duplicate-file:ACCEPT-P3"
+  return 0
+}
+for accept_branch in feature/a-slug fix-P1/correctness_a-slug; do
+  batch_spawn _s7_crlf_check "$accept_branch"
 done
 
-# A P2 recorded `accepted-risk` is still the owner's call: MANUAL, as before, in a lane where a P2
-# is not must-fix and so reaches its row at all.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_widened_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/accept-p2.md" "$tmp/accept-p2-row.md")"
   contains "MUT-P3-ACCEPT-WIDENED P2 [$accept_branch]" "$got" " MANUAL "
   contains "MUT-P3-ACCEPT-WIDENED P2 [$accept_branch]" "$got" "manual:disposition-accepted-risk:ACCEPT-P2"
-done
-
-# A `rejected` row is the owner's call whatever the severity, a P3's included.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/reject-p3-row.md" "$accept_head_one")"
   contains "MUT-P3-ACCEPT-WIDENED rejected [$accept_branch]" "$got" " MANUAL "
   contains "MUT-P3-ACCEPT-WIDENED rejected [$accept_branch]" "$got" "manual:disposition-rejected:ACCEPT-P3"
-done
-
-# THE TWO HARD RULES OUTRANK THE ROW. A P3 carrying a witness, and a P3 whose fields name a `MUST`
-# deviation, are blocked before the ledger is consulted -- with the same `accepted-risk` row that
-# makes the unwitnessed P3 above READY -- so these two are what prove the order is kept.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
   got="$(accept_run "$accept_branch" "$tmp/accept-p3-witnessed.md" "$tmp/accept-p3-row.md" \
     "$accept_head_one")"
   contains "MUT-P3-ACCEPT-WIDENED witnessed [$accept_branch]" "$got" "NOT-READY"
@@ -8975,6 +9192,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     "$accept_head_one")"
   contains "MUT-P3-ACCEPT-WIDENED MUST [$accept_branch]" "$got" "NOT-READY"
   contains "MUT-P3-ACCEPT-WIDENED MUST [$accept_branch]" "$got" "must-deviation:ACCEPT-P3"
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_widened_check "$accept_branch"
 done
 
 # A LANE `may_accept_for` CANNOT ANSWER FOR FAILS CLOSED. Every lane `lane_for` returns is answered
@@ -8999,30 +9220,24 @@ contains MUT-P3-ACCEPT-WIDENED "$got" "manual:disposition-accepted-risk:ACCEPT-P
 # changes the answer is the body and nothing else. Read the old way, each of the first three was
 # READY: the draft's P3 row, the first heading's P3 row and the first of two rows all accept the
 # finding.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
-  # The reviewer's witness: the draft section's P3 row no longer stands in for the real P2 row.
+_s7_same_ledgers_check() {
+  local accept_branch="$1" near_miss got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/shadow-ledger.md" "$accept_head_one")"
   contains "MUT-LEDGER-SHADOW-SECTION [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-LEDGER-SHADOW-SECTION [$accept_branch]" "$got" "severity-mismatch:ACCEPT-P3"
   [[ "$got" == *" READY "* ]] \
     && error "MUT-LEDGER-SHADOW-SECTION: a draft ledger's row accepted ACCEPT-P3 on [$accept_branch]: [$got]"
-  # Two headings: refused, and the refusal is the blocker.
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/two-headings.md" "$accept_head_one")"
   contains "MUT-LEDGER-SECOND-HEADING [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-LEDGER-SECOND-HEADING [$accept_branch]" "$got" "ledger-parse-failed:1"
-  # One id in two rows: refused, and the refusal is the blocker.
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/repeated-id.md" "$accept_head_one")"
   contains "MUT-LEDGER-REPEATED-ID [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-LEDGER-REPEATED-ID [$accept_branch]" "$got" "ledger-parse-failed:1"
-  # A tabbed `P3` on an accepted, filed P3 is the READY case's row, and READY.
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/tabbed-severity.md" "$accept_head_one")"
   contains "MUT-LEDGER-TABBED-CELL [$accept_branch]" "$got" " READY "
   expect "MUT-LEDGER-TABBED-CELL status [$accept_branch]" "${got%%|*}" 0
   [[ "$got" == *severity-mismatch* || "$got" == *NOT-READY* ]] \
     && error "MUT-LEDGER-TABBED-CELL: a tabbed P3 row still blocked on [$accept_branch]: [$got]"
-  # PR382-NONCANONICAL-LEDGER-HEADING-READY: the reviewer's witness, the trailing-space body the
-  # validator refuses, read READY at exit 0. It and the trailing-tab body, LF and CRLF, are refused
-  # now, and the refusal is the blocker.
   for near_miss in trailing-space trailing-tab trailing-space-crlf trailing-tab-crlf; do
     got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/heading-$near_miss.md" "$accept_head_one")"
     [[ "$got" == *" READY "* ]] \
@@ -9030,40 +9245,38 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     contains "MUT-LEDGER-NONCANONICAL-HEADING $near_miss [$accept_branch]" "$got" " NOT-READY "
     contains "MUT-LEDGER-NONCANONICAL-HEADING $near_miss [$accept_branch]" "$got" "ledger-parse-failed:1"
   done
-  # and the canonical body those four were made from is the READY case it was, so the refusals
-  # above are the heading's doing and not the body's.
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/heading-canonical.md" "$accept_head_one")"
   [[ "$got" == *NOT-READY* || "$got" == *ledger-parse-failed* || "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-LEDGER-NONCANONICAL-HEADING: the canonical heading blocked on [$accept_branch]: [$got]"
   contains "MUT-LEDGER-NONCANONICAL-HEADING canonical [$accept_branch]" "$got" " READY "
   expect "MUT-LEDGER-NONCANONICAL-HEADING canonical status [$accept_branch]" "${got%%|*}" 0
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_same_ledgers_check "$accept_branch"
 done
 
-# --- the canonical table by position, through main -------------------------------------------------
-# The bodies the canonical-table section above built. Read the old way, the first two were READY,
-# on a row past the table's end that neither validator checked, and the third was not READY,
-# because its one row was dropped as the header.
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
-  # PR382-POST-TABLE-ROW-ACCEPTED: the row after a `None yet` table is refused, and the refusal is
-  # the blocker.
+_s7_canonical_pos_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/accept-p3.md" "$tmp/post-table-row.md" "$accept_head_one")"
   [[ "$got" == *" READY "* ]] \
     && error "MUT-LEDGER-POST-TABLE-ROW: a row past the table accepted ACCEPT-P3 on [$accept_branch]: [$got]"
   contains "MUT-LEDGER-POST-TABLE-ROW [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-LEDGER-POST-TABLE-ROW [$accept_branch]" "$got" "ledger-parse-failed:1"
-  # The finding named `ID`: its canonical P2 row is a row, the tabbed P3 row past the table is
-  # refused, and nothing is accepted.
   got="$(accept_run "$accept_branch" "$tmp/id-p3.md" "$tmp/id-row-shadowed.md" "$id_head_one")"
   [[ "$got" == *" READY "* ]] \
     && error "MUT-LEDGER-ID-ROW-SHADOWED: a shadow row accepted ID on [$accept_branch]: [$got]"
   contains "MUT-LEDGER-ID-ROW-SHADOWED [$accept_branch]" "$got" " NOT-READY "
   contains "MUT-LEDGER-ID-ROW-SHADOWED [$accept_branch]" "$got" "ledger-parse-failed:1"
-  # and recorded P3 `accepted-risk` in the canonical table and filed once, it is the READY case.
   got="$(accept_run "$accept_branch" "$tmp/id-p3.md" "$tmp/id-row.md" "$id_head_one")"
   [[ "$got" == *no-row* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-LEDGER-HEADER-BY-CONTENT: an accepted, filed P3 named ID still blocked on [$accept_branch]: [$got]"
   contains "MUT-LEDGER-HEADER-BY-CONTENT [$accept_branch]" "$got" " READY "
   expect "MUT-LEDGER-HEADER-BY-CONTENT status [$accept_branch]" "${got%%|*}" 0
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_canonical_pos_check "$accept_branch"
 done
 
 # --- one file is one finding, through main -----------------------------------------------------------
@@ -9113,11 +9326,11 @@ for shared_disposition in accepted-risk deferred; do
   expect "MUT-MULTI-ID-FILE-OVERREACH $shared_disposition policy" \
     "$(body_policy "$tmp/shared-$shared_disposition-rows.md")" pass
 done
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_shared_check() {
+  local accept_branch="$1" shared_disposition shared_case got
   for shared_disposition in accepted-risk deferred; do
     if [[ "$shared_disposition" == accepted-risk ]]; then shared_case=MUT-MULTI-ID-FILE-ACCEPTED
     else shared_case=MUT-MULTI-ID-FILE-DEFERRED; fi
-    # Both ids in one file: NOT-READY, and a blocker for each id the file names.
     got="$(accept_run "$accept_branch" "$tmp/shared-p3s.md" \
       "$tmp/shared-$shared_disposition-rows.md" "$shared_head")"
     [[ "$got" == *" READY "* ]] \
@@ -9127,7 +9340,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     contains "$shared_case [$accept_branch]" "$got" "multi-id-file:SHARED-P3-B"
     [[ "$got" == *GH-UNSTUBBED* ]] \
       && error "$shared_case: the audit made a call this case does not model: [$got]"
-    # Each in a file of its own: READY, exactly as one finding filed once is.
     got="$(accept_run "$accept_branch" "$tmp/split-p3s.md" \
       "$tmp/shared-$shared_disposition-rows.md" "$split_head")"
     contains "MUT-MULTI-ID-FILE-OVERREACH $shared_disposition [$accept_branch]" "$got" " READY "
@@ -9136,6 +9348,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
        || "$got" == *GH-UNSTUBBED* ]] \
       && error "MUT-MULTI-ID-FILE-OVERREACH: two findings filed separately blocked on [$accept_branch] ($shared_disposition): [$got]"
   done
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_shared_check "$accept_branch"
 done
 # Also exercise shared multi-id file under both categorised non-`security-trust` (`correctness`)
 # and `security-trust` accepted-risk, confirming `multi-id-file` blocks on the 0-file-eligible path
@@ -9151,7 +9367,8 @@ ledger_policy_body "$tmp/shared-sec-accepted-rows.md" "$(
   ledger_table "SHARED-P3-A:P3:accepted-risk:security-trust" "SHARED-P3-B:P3:accepted-risk:security-trust")"
 expect "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY policy" \
   "$(body_policy "$tmp/shared-sec-accepted-rows.md")" pass
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_shared_cat_check() {
+  local accept_branch="$1" got
   got="$(accept_run "$accept_branch" "$tmp/shared-cat-p3s.md" \
     "$tmp/shared-accepted-risk-rows.md" "$shared_head")"
   [[ "$got" == *" READY "* ]] \
@@ -9172,6 +9389,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
   got="$(accept_run "$accept_branch" "$tmp/split-sec-p3s.md" \
     "$tmp/shared-sec-accepted-rows.md" "$split_head")"
   contains "MUT-P3-ACCEPT-SECURITY-TRUST-CARDINALITY split [$accept_branch]" "$got" " READY "
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_shared_cat_check "$accept_branch"
 done
 
 # --- the ledger directory's own documents, through main ----------------------------------------------
@@ -9205,7 +9426,8 @@ accept_ledger "$tmp/doc-p3-deferred-row.md" DOC-P3 P3 deferred
 accept_ledger "$tmp/doc-p3-sec-row.md" DOC-P3 P3 accepted-risk security-trust
 expect "MUT-BODY-POLICY-DIVERGES [doc-p3-deferred-row] policy" "$(body_policy "$tmp/doc-p3-deferred-row.md")" pass
 expect "MUT-BODY-POLICY-DIVERGES [doc-p3-sec-row] policy" "$(body_policy "$tmp/doc-p3-sec-row.md")" pass
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_doc_check() {
+  local accept_branch="$1" doc_row_kind doc_row_file doc_name doc_head got
   for doc_row_kind in deferred sec; do
     doc_row_file="$tmp/doc-p3-$doc_row_kind-row.md"
     for doc_name in readme process; do
@@ -9213,7 +9435,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
         readme)  doc_head="$doc_readme_head" ;;
         process) doc_head="$doc_process_head" ;;
       esac
-      # The id in the document alone: no file, so NOT-READY, `no-file`.
       got="$(accept_run "$accept_branch" "$tmp/doc-$doc_name-p3.md" "$doc_row_file" "$doc_head")"
       [[ "$got" == *" READY "* ]] \
         && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: an id filed only in the $doc_name ($doc_row_kind) read READY on [$accept_branch]: [$got]"
@@ -9222,7 +9443,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
       [[ "$got" == *GH-UNSTUBBED* ]] \
         && error "MUT-LEDGER-DOC-COUNTED-AS-FINDING: the audit made a call this case does not model: [$got]"
     done
-    # A proper file beside the README carrying the same id: one file, READY.
     got="$(accept_run "$accept_branch" "$tmp/doc-filed-p3.md" "$doc_row_file" "$doc_filed_head")"
     contains "MUT-LEDGER-DOC-EXEMPTION-OVERREACH $doc_row_kind [$accept_branch]" "$got" " READY "
     expect "MUT-LEDGER-DOC-EXEMPTION-OVERREACH $doc_row_kind status [$accept_branch]" "${got%%|*}" 0
@@ -9230,6 +9450,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
        || "$got" == *GH-UNSTUBBED* ]] \
       && error "MUT-LEDGER-DOC-EXEMPTION-OVERREACH: a properly filed P3 beside the README ($doc_row_kind) blocked on [$accept_branch]: [$got]"
   done
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_doc_check "$accept_branch"
 done
 
 # --- one id is one finding, in the review too, through main ------------------------------------------
@@ -9277,11 +9501,11 @@ for dup_disposition in accepted-risk deferred; do
   expect "MUT-DUPLICATE-REVIEW-ID-OVERREACH $dup_disposition split policy" \
     "$(body_policy "$tmp/dup-split-$dup_disposition-rows.md")" pass
 done
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_dup_check() {
+  local accept_branch="$1" dup_disposition dup_case got
   for dup_disposition in accepted-risk deferred; do
     if [[ "$dup_disposition" == accepted-risk ]]; then dup_case=MUT-DUPLICATE-REVIEW-ID-ACCEPTED
     else dup_case=MUT-DUPLICATE-REVIEW-ID-DEFERRED; fi
-    # One id twice, one row, one file: NOT-READY, and the blocker names the id, once.
     got="$(accept_run "$accept_branch" "$tmp/dup-review-id.md" \
       "$tmp/dup-$dup_disposition-row.md" "$dup_head")"
     [[ "$got" == *" READY "* ]] \
@@ -9292,7 +9516,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
       "$(grep -o 'duplicate-review-id:DUP-P3' <<< "$got" | wc -l | tr -d ' ')" 1
     [[ "$got" == *GH-UNSTUBBED* ]] \
       && error "$dup_case: the audit made a call this case does not model: [$got]"
-    # A hard rule still blocks a repeated finding in its own words.
     got="$(accept_run "$accept_branch" "$tmp/dup-review-id-witnessed.md" \
       "$tmp/dup-$dup_disposition-row.md" "$dup_head")"
     contains "MUT-DUPLICATE-REVIEW-ID-OVERREACH witnessed $dup_disposition [$accept_branch]" "$got" \
@@ -9301,7 +9524,6 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
       "witnessed:DUP-P3"
     contains "MUT-DUPLICATE-REVIEW-ID-OVERREACH witnessed $dup_disposition [$accept_branch]" "$got" \
       "duplicate-review-id:DUP-P3"
-    # Two ids of their own, each on its own row and in its own file: READY, as before.
     got="$(accept_run "$accept_branch" "$tmp/dup-review-id-split.md" \
       "$tmp/dup-split-$dup_disposition-rows.md" "$dup_split_head")"
     contains "MUT-DUPLICATE-REVIEW-ID-OVERREACH $dup_disposition [$accept_branch]" "$got" " READY "
@@ -9310,6 +9532,10 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
        || "$got" == *GH-UNSTUBBED* ]] \
       && error "MUT-DUPLICATE-REVIEW-ID-OVERREACH: two findings with ids of their own blocked on [$accept_branch] ($dup_disposition): [$got]"
   done
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_dup_check "$accept_branch"
 done
 
 # --- the body policy, run by the audit on the body it parses, through main ---------------------------
@@ -9361,7 +9587,8 @@ expect "MUT-BODY-POLICY-UNCHECKED deferred-nbsp policy" \
 expect "MUT-LEDGER-WIDE-TRIM deferred-nbsp parse" \
   "$(ledger_rows "$tmp/policy-deferred-nbsp.md")" $'0|DEFER-P2:P2:deferred\xc2\xa0'
 expect "MUT-BODY-POLICY-UNCHECKED deferred control policy" "$(body_policy "$tmp/policy-deferred.md")" pass
-for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+_s7_policy_witness_check() {
+  local accept_branch="$1" policy_witness policy_review policy_head policy_blockers got
   for policy_witness in guard-dash beside-none-yet deferred-nbsp; do
     case "$policy_witness" in
       deferred-nbsp) policy_review="$tmp/defer-p2.md"; policy_head="$defer_p2_head"
@@ -9373,84 +9600,83 @@ for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
     [[ "$got" == *" READY "* ]] \
       && error "MUT-BODY-POLICY-UNCHECKED: a body the validator refuses read READY [$policy_witness] on [$accept_branch]: [$got]"
     contains "MUT-BODY-POLICY-UNCHECKED $policy_witness [$accept_branch]" "$got" " NOT-READY "
-    # the blockers and nothing beside them: the table line is the last thing printed
     contains "MUT-BODY-POLICY-UNCHECKED $policy_witness [$accept_branch]" "$got" \
       "blockers=$policy_blockers "
     expect "MUT-BODY-POLICY-UNCHECKED $policy_witness status [$accept_branch]" "${got%%|*}" 0
     [[ "$got" == *GH-UNSTUBBED* ]] \
       && error "MUT-BODY-POLICY-UNCHECKED: the audit made a call this case does not model: [$got]"
   done
-  # The deferred P2 without the no-break space, filed once: READY, so the NOT-READY above is the
-  # no-break space's doing and not the review's, the head's or the lane's.
   got="$(accept_run "$accept_branch" "$tmp/defer-p2.md" "$tmp/policy-deferred.md" "$defer_p2_head")"
   contains "MUT-BODY-POLICY-UNCHECKED deferred control [$accept_branch]" "$got" " READY "
   expect "MUT-BODY-POLICY-UNCHECKED deferred control status [$accept_branch]" "${got%%|*}" 0
   [[ "$got" == *body-policy-failed* || "$got" == *NOT-READY* || "$got" == *GH-UNSTUBBED* ]] \
     && error "MUT-BODY-POLICY-UNCHECKED: a policy-valid deferred P2 blocked on [$accept_branch]: [$got]"
+  return 0
+}
+for accept_branch in fix-P0/correctness_a-slug feature/a-slug; do
+  batch_spawn _s7_policy_witness_check "$accept_branch"
 done
-# A CHARACTER THE VALIDATOR KEEPS IS KEPT, AND BLOCKS. Each kept-character body of the cell trims --
-# U+00A0 or U+001C either side of the id, the severity or the disposition of the READY case's row --
-# through main against the READY case's review, head and lane. The validator refuses it, and the
-# cell the parser returns fails to match: the id is no finding's, so the finding has no row; the
-# severity is not the review's; the disposition is none. So each is NOT-READY on the policy's
-# blocker and the cell's own, both, where `str.strip()` handed the audit the READY case's row.
+_s7_trim_kept_check() {
+  local trim_cell="$1" trim_char="$2" trim_name trim_blocker got
+  trim_name="${trim_char%%|*} $trim_cell"
+  case "$trim_cell" in
+    id)          trim_blocker='no-row:ACCEPT-P3' ;;
+    severity)    trim_blocker='severity-mismatch:ACCEPT-P3' ;;
+    disposition) trim_blocker="bad-disposition:ACCEPT-P3=${trim_char#*|}accepted-risk${trim_char#*|}" ;;
+  esac
+  got="$(accept_run feature/a-slug "$tmp/accept-p3.md" \
+    "$tmp/trim-$trim_cell-${trim_char%%|*}.md" "$accept_head_one")"
+  [[ "$got" == *" READY "* ]] \
+    && error "MUT-LEDGER-WIDE-TRIM: a kept character read READY [$trim_name]: [$got]"
+  contains "MUT-LEDGER-WIDE-TRIM $trim_name" "$got" " NOT-READY "
+  contains "MUT-LEDGER-WIDE-TRIM $trim_name" "$got" "blockers=body-policy-failed:1,$trim_blocker "
+  expect "MUT-LEDGER-WIDE-TRIM $trim_name status" "${got%%|*}" 0
+  [[ "$got" == *GH-UNSTUBBED* ]] \
+    && error "MUT-LEDGER-WIDE-TRIM: the audit made a call this case does not model: [$got]"
+  return 0
+}
 for trim_cell in "${trim_cells[@]}"; do
   for trim_char in "${kept_chars[@]}"; do
-    trim_name="${trim_char%%|*} $trim_cell"
-    case "$trim_cell" in
-      id)          trim_blocker='no-row:ACCEPT-P3' ;;
-      severity)    trim_blocker='severity-mismatch:ACCEPT-P3' ;;
-      disposition) trim_blocker="bad-disposition:ACCEPT-P3=${trim_char#*|}accepted-risk${trim_char#*|}" ;;
-    esac
-    got="$(accept_run feature/a-slug "$tmp/accept-p3.md" \
-      "$tmp/trim-$trim_cell-${trim_char%%|*}.md" "$accept_head_one")"
-    [[ "$got" == *" READY "* ]] \
-      && error "MUT-LEDGER-WIDE-TRIM: a kept character read READY [$trim_name]: [$got]"
-    contains "MUT-LEDGER-WIDE-TRIM $trim_name" "$got" " NOT-READY "
-    # the two blockers and nothing beside them: the table line is the last thing printed
-    contains "MUT-LEDGER-WIDE-TRIM $trim_name" "$got" "blockers=body-policy-failed:1,$trim_blocker "
-    expect "MUT-LEDGER-WIDE-TRIM $trim_name status" "${got%%|*}" 0
-    [[ "$got" == *GH-UNSTUBBED* ]] \
-      && error "MUT-LEDGER-WIDE-TRIM: the audit made a call this case does not model: [$got]"
+    batch_spawn _s7_trim_kept_check "$trim_cell" "$trim_char"
   done
 done
-# THE TITLE IS THE PULL REQUEST'S OWN, read for this run. The READY case's body under a title the
-# validator refuses is `body-policy-failed:1` and nothing else; and a title that could not be read
-# is `title-lookup-failed`, NOT-READY, with no validator run on the title that never arrived.
-got="$(STUB_PR_TITLE='Read one ledger' accept_run feature/a-slug "$tmp/accept-p3.md" \
-  "$tmp/accept-p3-row.md" "$accept_head_one")"
-contains "MUT-BODY-POLICY-UNCHECKED refused title" "$got" " NOT-READY "
-contains "MUT-BODY-POLICY-UNCHECKED refused title" "$got" "blockers=body-policy-failed:1 "
-got="$(STUB_TITLE_STATUS=1 accept_run feature/a-slug "$tmp/accept-p3.md" \
-  "$tmp/accept-p3-row.md" "$accept_head_one")"
-contains MUT-BODY-VALIDATOR-MISSING "$got" " NOT-READY "
-contains MUT-BODY-VALIDATOR-MISSING "$got" "blockers=title-lookup-failed "
-expect "MUT-BODY-VALIDATOR-MISSING title status" "${got%%|*}" 0
+_s7_title_and_fetches_check() {
+  local which="$1" got
+  case "$which" in
+    bad_title)
+      got="$(STUB_PR_TITLE='Read one ledger' accept_run feature/a-slug "$tmp/accept-p3.md" \
+        "$tmp/accept-p3-row.md" "$accept_head_one")"
+      contains "MUT-BODY-POLICY-UNCHECKED refused title" "$got" " NOT-READY "
+      contains "MUT-BODY-POLICY-UNCHECKED refused title" "$got" "blockers=body-policy-failed:1 " ;;
+    missing_title)
+      got="$(STUB_TITLE_STATUS=1 accept_run feature/a-slug "$tmp/accept-p3.md" \
+        "$tmp/accept-p3-row.md" "$accept_head_one")"
+      contains MUT-BODY-VALIDATOR-MISSING "$got" " NOT-READY "
+      contains MUT-BODY-VALIDATOR-MISSING "$got" "blockers=title-lookup-failed "
+      expect "MUT-BODY-VALIDATOR-MISSING title status" "${got%%|*}" 0 ;;
+    fetch_one)
+      : > "$tmp/body-fetches-1.log"
+      got="$(STUB_BODY_FETCH_LOG="$tmp/body-fetches-1.log" accept_run feature/a-slug "$tmp/accept-p3.md" \
+        "$tmp/accept-p3-row.md" "$accept_head_one")"
+      contains "MUT-BODY-FETCHED-TWICE one audit" "$got" " READY "
+      expect "MUT-BODY-FETCHED-TWICE one audit" "$(tr '\n' ' ' < "$tmp/body-fetches-1.log")" '999 ' ;;
+    fetch_two)
+      : > "$tmp/body-fetches-2.log"
+      got="$(cd "$enqueue_repo" && STUB_BODY_FETCH_LOG="$tmp/body-fetches-2.log" STUB_BRANCH=feature/a-slug \
+        STUB_REVIEW_BODY="$tmp/accept-p3.md" STUB_LEDGER_BODY="$tmp/accept-p3-row.md" \
+        STUB_HEAD="$accept_head_one" PATH="$accept_gh:$PATH" \
+        bash "$root/scripts/pr-ready-audit.sh" 999 1000 2>&1 | tr '\n' ' ')"
+      contains "MUT-BODY-FETCHED-TWICE two audits" "$got" "#999 "
+      contains "MUT-BODY-FETCHED-TWICE two audits" "$got" "#1000"
+      expect "MUT-BODY-FETCHED-TWICE two audits READY" "$(grep -o ' READY ' <<< "$got" | wc -l | tr -d ' ')" 2
+      expect "MUT-BODY-FETCHED-TWICE two audits" "$(tr '\n' ' ' < "$tmp/body-fetches-2.log")" '999 1000 ' ;;
+  esac
+  return 0
+}
+for _s7tf in bad_title missing_title fetch_one fetch_two; do
+  batch_spawn _s7_title_and_fetches_check "$_s7tf"
+done
 
-# ONE FETCH, ONE COPY, BOTH READERS. The validator and the parser are handed the one file the audit
-# wrote the body into, so the stub that serves it sees one fetch per pull request audited -- two
-# fetches would be two copies, and an edit between them would hand each reader a body of its own.
-: > "$tmp/body-fetches.log"
-got="$(STUB_BODY_FETCH_LOG="$tmp/body-fetches.log" accept_run feature/a-slug "$tmp/accept-p3.md" \
-  "$tmp/accept-p3-row.md" "$accept_head_one")"
-contains "MUT-BODY-FETCHED-TWICE one audit" "$got" " READY "
-expect "MUT-BODY-FETCHED-TWICE one audit" "$(tr '\n' ' ' < "$tmp/body-fetches.log")" '999 '
-: > "$tmp/body-fetches.log"
-got="$(cd "$enqueue_repo" && STUB_BODY_FETCH_LOG="$tmp/body-fetches.log" STUB_BRANCH=feature/a-slug \
-  STUB_REVIEW_BODY="$tmp/accept-p3.md" STUB_LEDGER_BODY="$tmp/accept-p3-row.md" \
-  STUB_HEAD="$accept_head_one" PATH="$accept_gh:$PATH" \
-  bash "$root/scripts/pr-ready-audit.sh" 999 1000 2>&1 | tr '\n' ' ')"
-contains "MUT-BODY-FETCHED-TWICE two audits" "$got" "#999 "
-contains "MUT-BODY-FETCHED-TWICE two audits" "$got" "#1000"
-expect "MUT-BODY-FETCHED-TWICE two audits READY" "$(grep -o ' READY ' <<< "$got" | wc -l | tr -d ' ')" 2
-expect "MUT-BODY-FETCHED-TWICE two audits" "$(tr '\n' ' ' < "$tmp/body-fetches.log")" '999 1000 '
-
-# A VALIDATOR THAT IS NOT THERE BLOCKS. The audit, its lane table and its parser, copied to a tree
-# with no .github/scripts/validate-pr-body.sh beside them, judge the READY case's pull request: the
-# validator is found from the audit's own location, so it is missing there, and the run is
-# NOT-READY on `body-policy-failed:127` alone. The same tree with the validator copied in is READY,
-# so the refusal is the missing file's and not the copy's. A directory in the validator's place is
-# a path that exists and cannot be run, and blocks the same way.
 for policy_tree in missing present directory; do
   mkdir -p "$tmp/policy-tree-$policy_tree/scripts" "$tmp/policy-tree-$policy_tree/.github/scripts"
   cp scripts/pr-ready-audit.sh scripts/lane.sh scripts/pr-review-parse.py \
@@ -9458,7 +9684,8 @@ for policy_tree in missing present directory; do
 done
 cp .github/scripts/validate-pr-body.sh "$tmp/policy-tree-present/.github/scripts/"
 mkdir -p "$tmp/policy-tree-directory/.github/scripts/validate-pr-body.sh"
-for policy_tree in missing present directory; do
+_s7_policy_tree_check() {
+  local policy_tree="$1" got
   got="$(cd "$enqueue_repo" && STUB_BRANCH=feature/a-slug STUB_REVIEW_BODY="$tmp/accept-p3.md" \
     STUB_LEDGER_BODY="$tmp/accept-p3-row.md" STUB_HEAD="$accept_head_one" PATH="$accept_gh:$PATH" \
     bash "$tmp/policy-tree-$policy_tree/scripts/pr-ready-audit.sh" 999 2>&1 | tr '\n' ' ')"
@@ -9472,7 +9699,13 @@ for policy_tree in missing present directory; do
     contains "MUT-BODY-VALIDATOR-MISSING [$policy_tree]" "$got" " NOT-READY "
     contains "MUT-BODY-VALIDATOR-MISSING [$policy_tree]" "$got" "blockers=body-policy-failed:127 "
   fi
+  return 0
+}
+for policy_tree in missing present directory; do
+  batch_spawn _s7_policy_tree_check "$policy_tree"
 done
+batch_wait
+
 # and the library function itself says so, with the body it is handed unchanged.
 policy_missing_status=0
 ( audit_dir="$tmp/policy-tree-missing/scripts"
@@ -9486,11 +9719,9 @@ expect "MUT-BODY-VALIDATOR-MISSING library control" "$policy_present_status" 0
 # --- every body `ledger_policy_body` built, through main ---------------------------------------------
 # THE BLOCKER APPEARS EXACTLY WHEN `body_policy` SAYS `fail`, over every body this file built with
 # the required sections -- the stubs' own, the accepted and rejected rows, every heading, table and
-# trimming case, the shared and duplicated ids, and the witnesses above. One run audits them all,
-# one pull request per body, against the READY case's review, head and lane, and each table line
-# is matched to its body by the pull request's number. In one direction this is a READY case that is
-# READY on a body the policy refuses; in the other, a body the policy passes that the audit refuses
-# for the policy.
+# trimming case, the shared and duplicated ids, and the witnesses above. Partitioned across up to
+# `audit_jobs` workers (each invoking `scripts/pr-ready-audit.sh` on its slice of PR numbers) so
+# every body is still audited through main and matched 1-to-1 by PR number.
 policy_dir="$tmp/policy-bodies"
 mkdir -p "$policy_dir"
 policy_prs=()
@@ -9498,22 +9729,48 @@ for ((policy_n = 0; policy_n < ${#policy_bodies[@]}; policy_n++)); do
   cp "${policy_bodies[policy_n]}" "$policy_dir/$((policy_n + 1))"
   policy_prs+=("$((policy_n + 1))")
 done
-policy_status=0
-policy_out="$(cd "$enqueue_repo" && STUB_LEDGER_DIR="$policy_dir" STUB_BRANCH=feature/a-slug \
-  STUB_REVIEW_BODY="$tmp/accept-p3.md" STUB_HEAD="$accept_head_one" PATH="$accept_gh:$PATH" \
-  bash "$root/scripts/pr-ready-audit.sh" "${policy_prs[@]}" 2> "$tmp/policy-bodies.err")" \
-  || policy_status=$?
-expect "MUT-BODY-POLICY-DIVERGES status" "$policy_status" 0
-[[ "$(< "$tmp/policy-bodies.err")" == *GH-UNSTUBBED* ]] \
-  && error "MUT-BODY-POLICY-DIVERGES: the audit made a call this case does not model"
+policy_shards="$audit_jobs"
+(( policy_shards > ${#policy_prs[@]} )) && policy_shards="${#policy_prs[@]}"
+(( policy_shards < 1 )) && policy_shards=1
+_s7_policy_audit_shard() {
+  local shard_idx="$1"; shift
+  local status=0
+  (cd "$enqueue_repo" && STUB_LEDGER_DIR="$policy_dir" STUB_BRANCH=feature/a-slug \
+    STUB_REVIEW_BODY="$tmp/accept-p3.md" STUB_HEAD="$accept_head_one" PATH="$accept_gh:$PATH" \
+    bash "$root/scripts/pr-ready-audit.sh" "$@" \
+    > "$policy_dir/audit-$shard_idx.out" 2> "$policy_dir/audit-$shard_idx.err") || status=$?
+  expect "MUT-BODY-POLICY-DIVERGES status [shard $shard_idx]" "$status" 0
+  [[ "$(< "$policy_dir/audit-$shard_idx.err")" == *GH-UNSTUBBED* ]] \
+    && error "MUT-BODY-POLICY-DIVERGES: the audit made a call this case does not model (shard $shard_idx)"
+  return 0
+}
+_s7_body_policy_one() {
+  local idx="$1" file="$2"
+  body_policy "$file" > "$policy_dir/said-$idx"
+  return 0
+}
+batch_start
+for ((policy_s = 0; policy_s < policy_shards; policy_s++)); do
+  shard_prs=()
+  for ((policy_n = policy_s; policy_n < ${#policy_prs[@]}; policy_n += policy_shards)); do
+    shard_prs+=("${policy_prs[policy_n]}")
+  done
+  batch_spawn _s7_policy_audit_shard "$policy_s" "${shard_prs[@]}"
+done
+for ((policy_n = 0; policy_n < ${#policy_bodies[@]}; policy_n++)); do
+  batch_spawn _s7_body_policy_one "$policy_n" "${policy_bodies[policy_n]}"
+done
+batch_wait
 declare -A policy_line=()
-while IFS= read -r one_line; do
-  # `#<number>` and then the padding: the number is the key
-  if [[ "$one_line" == '#'* ]]; then
-    policy_key="${one_line%% *}"
-    policy_line["${policy_key#'#'}"]="$one_line"
-  fi
-done <<< "$policy_out"
+for ((policy_s = 0; policy_s < policy_shards; policy_s++)); do
+  while IFS= read -r one_line; do
+    # `#<number>` and then the padding: the number is the key
+    if [[ "$one_line" == '#'* ]]; then
+      policy_key="${one_line%% *}"
+      policy_line["${policy_key#'#'}"]="$one_line"
+    fi
+  done < "$policy_dir/audit-$policy_s.out"
+done
 policy_passes=0
 policy_fails=0
 for ((policy_n = 0; policy_n < ${#policy_bodies[@]}; policy_n++)); do
@@ -9523,7 +9780,7 @@ for ((policy_n = 0; policy_n < ${#policy_bodies[@]}; policy_n++)); do
     error "MUT-BODY-POLICY-DIVERGES: no table line for [${policy_file##*/}]"
     continue
   fi
-  policy_said="$(body_policy "$policy_file")"
+  policy_said="$(cat "$policy_dir/said-$policy_n" 2>/dev/null || true)"
   if [[ "$one_line" == *body-policy-failed:* ]]; then policy_audit=fail; else policy_audit=pass; fi
   expect "MUT-BODY-POLICY-DIVERGES [${policy_file##*/}]: [$one_line]" "$policy_audit" "$policy_said"
   if [[ "$policy_said" == pass ]]; then policy_passes=$((policy_passes + 1)); else policy_fails=$((policy_fails + 1)); fi
@@ -9532,6 +9789,7 @@ done
 ((policy_passes > 0 && policy_fails > 0)) \
   || error "MUT-BODY-POLICY-DIVERGES: [$policy_passes] bodies pass and [$policy_fails] fail; both must occur"
 
+bg_wait_all
 if ((failed)); then
   echo "test-pr-ready-audit: FAILED" >&2
   exit 1
