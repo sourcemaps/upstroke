@@ -456,6 +456,184 @@ pub(super) fn every_declared_effect_denial_refuses_for_the_reason_it_declares() 
     }
 }
 
+const METHODS_LINT: &str = "clippy::disallowed_methods";
+
+const TYPES_LINT: &str = "clippy::disallowed_types";
+
+const SOCKET_FORBIDS: &str = "#![forbid(clippy::disallowed_methods, clippy::disallowed_types)]\n";
+
+const SOCKET_CONTROL: &str = "use std::net::{IpAddr, Shutdown, SocketAddr};\n\
+     pub fn go(_: (SocketAddr, IpAddr)) -> Shutdown { Shutdown::Write }\n";
+
+struct SocketRefusal {
+    tag: &'static str,
+    source: &'static str,
+    types: &'static [&'static str],
+    methods: &'static [&'static str],
+}
+
+const STD_NET_REFUSALS: &[SocketRefusal] = &[
+    SocketRefusal {
+        tag: "tcp_listener_direct_call",
+        source: "pub fn go() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }\n",
+        types: &["std::net::TcpListener"],
+        methods: &["std::net::TcpListener::bind"],
+    },
+    SocketRefusal {
+        tag: "tcp_stream_renamed_import",
+        source: "use std::net::TcpStream as Conn;\n\
+                 pub fn go() { let _ = Conn::connect(\"127.0.0.1:1\"); }\n",
+        types: &["std::net::TcpStream"],
+        methods: &["std::net::TcpStream::connect"],
+    },
+    SocketRefusal {
+        tag: "tcp_stream_timeout_direct_call",
+        source: "pub fn go(addr: std::net::SocketAddr) {\n\
+                 \x20   let wait = std::time::Duration::from_secs(1);\n\
+                 \x20   let _ = std::net::TcpStream::connect_timeout(&addr, wait);\n\
+                 }\n",
+        types: &["std::net::TcpStream"],
+        methods: &["std::net::TcpStream::connect_timeout"],
+    },
+    SocketRefusal {
+        tag: "udp_socket_function_value",
+        source: "pub fn go() {\n\
+                 \x20   let f = std::net::UdpSocket::bind::<&str>;\n\
+                 \x20   let _ = f(\"127.0.0.1:0\");\n\
+                 }\n",
+        types: &["std::net::UdpSocket"],
+        methods: &["std::net::UdpSocket::bind"],
+    },
+    SocketRefusal {
+        tag: "std_net_type_annotations",
+        source: "pub fn go(\n\
+                 \x20   _: Option<std::net::TcpListener>,\n\
+                 \x20   _: Option<std::net::TcpStream>,\n\
+                 \x20   _: Option<std::net::UdpSocket>,\n\
+                 ) {}\n",
+        types: &[
+            "std::net::TcpListener",
+            "std::net::TcpStream",
+            "std::net::UdpSocket",
+        ],
+        methods: &[],
+    },
+    SocketRefusal {
+        tag: "to_socket_addrs_renamed_import",
+        source: "use std::net::ToSocketAddrs as Resolve;\n\
+                 pub fn go(s: &str) { let _ = Resolve::to_socket_addrs(s); }\n",
+        types: &[],
+        methods: &["std::net::ToSocketAddrs::to_socket_addrs"],
+    },
+];
+
+#[cfg(unix)]
+const LOCAL_CONNECTION_REFUSALS: &[SocketRefusal] = &[
+    SocketRefusal {
+        tag: "unix_listener_direct_call",
+        source: "pub fn go() {\n\
+                 \x20   let _ = std::os::unix::net::UnixListener::bind(\"upstroke-denial-probe\");\n\
+                 }\n",
+        types: &["std::os::unix::net::UnixListener"],
+        methods: &["std::os::unix::net::UnixListener::bind"],
+    },
+    SocketRefusal {
+        tag: "unix_stream_renamed_import",
+        source: "use std::os::unix::net::UnixStream as LocalStream;\n\
+                 pub fn go() { let _ = LocalStream::pair(); }\n",
+        types: &["std::os::unix::net::UnixStream"],
+        methods: &["std::os::unix::net::UnixStream::pair"],
+    },
+    SocketRefusal {
+        tag: "unix_datagram_function_value",
+        source: "pub fn go() {\n\
+                 \x20   let f = std::os::unix::net::UnixDatagram::unbound;\n\
+                 \x20   let _ = f();\n\
+                 }\n",
+        types: &["std::os::unix::net::UnixDatagram"],
+        methods: &["std::os::unix::net::UnixDatagram::unbound"],
+    },
+    SocketRefusal {
+        tag: "unix_net_type_annotations",
+        source: "pub fn go(\n\
+                 \x20   _: Option<std::os::unix::net::UnixListener>,\n\
+                 \x20   _: Option<std::os::unix::net::UnixStream>,\n\
+                 \x20   _: Option<std::os::unix::net::UnixDatagram>,\n\
+                 ) {}\n",
+        types: &[
+            "std::os::unix::net::UnixListener",
+            "std::os::unix::net::UnixStream",
+            "std::os::unix::net::UnixDatagram",
+        ],
+        methods: &[],
+    },
+    SocketRefusal {
+        tag: "libc_socket_renamed_function_value",
+        source: "use libc::socket as raw_socket;\n\
+                 pub fn go() { let _ = raw_socket; }\n",
+        types: &[],
+        methods: &["libc::socket"],
+    },
+];
+
+#[cfg(windows)]
+const LOCAL_CONNECTION_REFUSALS: &[SocketRefusal] = &[SocketRefusal {
+    tag: "named_pipe_renamed_function_value",
+    source: "use windows_sys::Win32::System::Pipes::CreateNamedPipeW as make_pipe;\n\
+             pub fn go() { let _ = make_pipe; }\n",
+    types: &[],
+    methods: &["windows_sys::Win32::System::Pipes::CreateNamedPipeW"],
+}];
+
+fn assert_socket_refusal(scratch: &Path, fixture: &SocketRefusal) {
+    let source = format!("{SOCKET_FORBIDS}{}", fixture.source);
+    let (ok, diagnostics) = lint_fixture(scratch, fixture.tag, &source);
+    assert!(
+        !ok,
+        "the `{}` fixture built under a forbid of both lints: {diagnostics:#?}",
+        fixture.tag
+    );
+
+    let types = fixture.types.iter().map(|path| (TYPES_LINT, *path));
+    let methods = fixture.methods.iter().map(|path| (METHODS_LINT, *path));
+    let expected: Vec<(&str, &str)> = types.chain(methods).collect();
+    let emitted: BTreeSet<&str> = diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+    let declared: BTreeSet<&str> = expected.iter().map(|(lint, _)| *lint).collect();
+    assert_eq!(
+        emitted, declared,
+        "the `{}` fixture emitted {emitted:?}, not exactly {declared:?}: {diagnostics:#?}",
+        fixture.tag
+    );
+    for (lint, path) in expected {
+        let named = diagnostics
+            .iter()
+            .any(|(code, message)| code == lint && message.contains(path));
+        assert!(
+            named,
+            "the `{}` fixture was denied, but no `{lint}` message names `{path}` -- so this \
+             proves a refusal, not that the path resolved: {diagnostics:#?}",
+            fixture.tag
+        );
+    }
+}
+
+pub(super) fn socket_denials_refuse_types_and_constructors() {
+    let tree = scratch_dir("socket_denial");
+    let scratch = tree.path();
+
+    let control = format!("{SOCKET_FORBIDS}{SOCKET_CONTROL}");
+    let (ok, diagnostics) = lint_fixture(scratch, "socket_control", &control);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the permitted `std::net` value types did not compile clean, so no refusal below is \
+         evidence of anything:\n{diagnostics:#?}"
+    );
+
+    for fixture in STD_NET_REFUSALS.iter().chain(LOCAL_CONNECTION_REFUSALS) {
+        assert_socket_refusal(scratch, fixture);
+    }
+}
+
 pub(super) const ENGINE_FACADE: &str = "src/engine/mod.rs";
 
 pub(super) const FACADE_ALLOW_OF_306: &str = "#![allow(clippy::disallowed_methods)]\n";
