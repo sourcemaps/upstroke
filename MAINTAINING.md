@@ -127,22 +127,26 @@ source, documentation, workflows, release machinery and this file.
    repair is queued as the next fix pull request and the owner is told. Re-runs past it continue
    meanwhile. A repair keeps the failing assertion; it does not retry, skip or weaken it.
 4. **Frontier review on the green head.** Give the exact diff and head SHA to an independent
-   frontier-class reviewer at `max` effort — by owner ruling (2026-12-15), default
-   `claude-opus-5-5` at `max` effort through `claude -p` (alternative frontier providers such as
-   `gpt-6.2-astra` through `codex exec` remain available by override), run by the owner's review
-   driver against the pull request's own base. Default lens passes follow `scripts/lane.sh`
-   (`lenses_for`): `feature/` branches run two passes (`frontier` + `regression`); all other ten
-   lanes run a single `frontier` pass (extra lenses remain opt-in, and unknown branch prefixes fail
-   closed to `frontier` + `regression`). Allow at least 90 minutes per pass and stream the output;
-   a timeout, transport failure or missing verdict is not a pass. Record in the body:
-   implementation model and effort, reviewed head SHA, reviewer model and effort, transport and
-   wall-clock limit, and a durable link to the verdict as written (the driver posts it to the pull
-   request as one SHA-bound comment).
+   frontier-class reviewer at the effort `scripts/lane.sh` (`effort_for`) sets (default
+   `claude-opus-5-5` at `max` effort through `claude -p` per the 2026-12-15 owner ruling;
+   alternative frontier providers such as `gpt-6.2-astra` through `codex exec` remain available by
+   override), run by the owner's review driver against the pull request's own base. Default lens
+   passes follow `scripts/lane.sh` (`lenses_for`): `feature/` branches run two passes (`frontier` +
+   `regression`); all other ten lanes run a single `frontier` pass (extra lenses remain opt-in).
+   `lenses_for` refuses unknown lanes non-zero, while external box drivers that must not source
+   untrusted pull-request code mirror the table statically and fail closed to `frontier` +
+   `regression` on unknown branch prefixes or lookup failure. Allow at least 90 minutes per pass
+   and stream the output; a timeout, transport failure or missing verdict is not a pass. Record in
+   the body: implementation model and effort, reviewed head SHA, reviewer model and effort,
+   transport and wall-clock limit, and a durable link to the verdict as written (the driver posts
+   it to the pull request as one SHA-bound comment).
 5. **Triage every finding.** The author babysits the pull request until it lands:
    - A finding that is **relevant to the change** and a **serious P1** (below) — or any
      `security-trust` P2 (owner ruling, 2026-12-15) — is fixed, and the repaired head gets a fresh
-     pass. A `security-trust` P2 blocks as `open-security-P2:<id>` in every lane and cannot be
-     auto-`deferred` or auto-`accepted-risk`.
+     pass. A `security-trust` P2 (whether flagged by the review JSON or by the ledger row) always
+     blocks `scripts/pr-ready-audit.sh` as `open-security-P2:<id>` in `P0–P1` lanes (and as
+     `open-P2:<id>` in `P0–P2` lanes) regardless of disposition — never auto-`deferred`, never
+     auto-`accepted-risk`, never `MANUAL`, and never `NEEDS-ATTEST` without a fresh pass.
    - A relevant finding that is not serious (and not a `security-trust` P2) is fixed at the
      author's discretion or logged as tech debt: a ledger row with a stable id, an honest failure
      sequence, and disposition `deferred` or `accepted-risk`:
@@ -157,22 +161,28 @@ source, documentation, workflows, release machinery and this file.
        `accepted-risk` rows). An uncategorised review (a review JSON omitting `category`, or a
        prose review) or a `security-trust` P3 recorded as `accepted-risk` still requires one file
        under `findings/`.
-     - **Non-`security-trust` P2 `accepted-risk` (owner ruling 2026-12-15):** in lanes whose
-       `must_fix_for` is `P0–P1` (`feature`, `refactor`, `ci`, `gate`, `docs`, `findings`,
-       `fix-p0p1`), an unwitnessed, non-`MUST` P2 that BOTH the review JSON and the `accepted-risk`
-       ledger row classify in one of the seven non-`security-trust` categories is accepted without
-       the owner's read **when filed once under `findings/`** (0 files still blocks as
-       `no-file:<id>`, keeping accepted P2s tracked in the open queue and release tech-debt sweep).
-       An uncategorised review P2 recorded as `accepted-risk` still goes to `MANUAL` (owner's
-       call), a `security-trust` P2 always blocks as `open-security-P2:<id>`, and a P2 in a `P0–P2`
-       lane (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`) still blocks as `open-P2:<id>`.
-     - On any `accepted-risk` row, a severity mismatch blocks as `severity-mismatch:<id>` and a
-       category disagreement between review JSON and ledger row blocks as `category-mismatch:<id>`.
-       The two rules that outrank the label (below) are unchanged, so a witnessed or `MUST` P2/P3
-       is still fixed.
+     - **Non-`security-trust` P2 `deferred` / `accepted-risk` (owner ruling 2026-12-15):** in lanes
+       whose `must_fix_for` is `P0–P1` (`feature`, `refactor`, `ci`, `gate`, `docs`, `findings`,
+       `fix-p0p1`), an unwitnessed, non-`MUST` P2 that BOTH the review JSON and the ledger row
+       classify in one of the seven non-`security-trust` categories may be `deferred` or recorded
+       `accepted-risk` without the owner's read **when filed once under `findings/`** (0 files
+       blocks as `no-file:<id>`, keeping deferred and accepted P2s tracked in the open queue and
+       release tech-debt sweep). An uncategorised review P2 recorded `deferred` or `accepted-risk`
+       goes to `MANUAL` (owner's call, because without a review JSON `category` the audit cannot
+       prove it is not `security-trust`), a `security-trust` P2 blocks as `open-security-P2:<id>`
+       in `P0–P1` lanes (and `open-P2:<id>` in `P0–P2` lanes), and a P2 in a `P0–P2` lane
+       (`standards`, `fix-p2`, `bulk-fix-p2`, `fix-p3`) blocks as `open-P2:<id>`.
+     - On any `accepted-risk` row (and any `deferred` P2 row), a severity mismatch blocks as
+       `severity-mismatch:<id>` and a category disagreement between review JSON and ledger row
+       blocks as `category-mismatch:<id>`. The two rules that outrank the label (below) are
+       unchanged, so a witnessed or `MUST` P2/P3 is still fixed.
    - A finding that is **not relevant to the change** — pre-existing, out of scope, or against an
      unswept file under a transitional standard (`standards/SWEEP.md`) — is logged the same way or
-     `rejected` with the reason, and blocks nothing.
+     `rejected` with the reason, and blocks nothing, **except** that `scripts/pr-ready-audit.sh`
+     still blocks any review- or row-tagged `security-trust` P2 regardless of disposition (an
+     out-of-scope `security-trust` P2 — for example on a `findings/` branch that cannot edit
+     source — requires explicit owner triage to either fix on a branch that may edit source or
+     record and merge manually).
    - Two rules outrank the label. A `MUST` deviation in materially touched code is fixed, or the
      standard is amended by reviewed change. A finding carrying a failing test, reproduction or
      mutation witness is fixed whatever its severity. Either may be `rejected` only by a row
@@ -192,7 +202,8 @@ source, documentation, workflows, release machinery and this file.
    `48f2af7a:reviews/FINDINGS.md` since; its section numbers are cited from source and design and
    do not move.
 
-   A repair-only push after a pass that found no serious P1 needs no second pass: the owner reads
+   A repair-only push after a pass that found no serious P1 and no `security-trust` P2 needs no
+   second pass: the owner reads
    `git diff <reviewed> <head>`, confirms it contains those repairs and nothing else — never a
    workflow, gate script or validator edit — and says so in the body. A push confined to
    the finding ledger (`findings/`, or `reviews/FINDINGS.md` on a branch cut before that ledger left
@@ -203,9 +214,10 @@ source, documentation, workflows, release machinery and this file.
    checkpoint candidate is the exception: any head movement re-runs every seat.
 
    **A fix confined to the pull request's own text needs no further pass.** After a pass that found
-   no serious P1, a P3 — or, on a `findings/` branch, a P2 — whose failure ends in a false or stale
-   statement in the pull request's own text (a sentence of its body, a ledger row, or a file it adds
-   or changes under `findings/`) may be fixed in that text and recorded `fixed`, on these terms. The
+   no serious P1 and no `security-trust` P2, a P3 — or, on a `findings/` branch, a
+   non-`security-trust` P2 — whose failure ends in a false or stale statement in the pull request's
+   own text (a sentence of its body, a ledger row, or a file it adds or changes under `findings/`)
+   may be fixed in that text and recorded `fixed`, on these terms. The
    fix corrects, narrows or deletes what the finding names, and every other sentence of the body or
    of this pull request's finding files that states the same thing; it adds no claim of its own.
    Every corrected fact a command can produce — a count, a SHA, a run, job or test name, a path, a
@@ -615,7 +627,10 @@ rule shipped with a migration list of the pull requests that predated it, that l
 shortened, and it reached zero open pull requests — so a name outside the vocabulary is refused
 whoever opened the pull request and whatever its number.
 
-**The lane a prefix is audited in is one table, `scripts/lane.sh`, and every reader sources it.**
+**The lane a prefix is audited in is one table, `scripts/lane.sh`, which in-repo readers source.**
+(External box drivers such as `review-three.sh` deliberately mirror `lenses_for` statically rather
+than sourcing `scripts/lane.sh` from an untrusted pull-request checkout, and fail closed to
+`frontier` + `regression` on unknown prefixes or lookup failure.)
 It was three copies — the audit's, the review poller's and the fix-brief writer's — each reading
 `codex/findings-p3-*`, `codex/findings-*` and a catch-all, and none of those prefixes is in the
 vocabulary above, so every branch fell into the catch-all and was given the most expensive review
@@ -660,17 +675,23 @@ request's lane from its branch prefix alone, counts only the owner's review comm
 `ready-to-merge` is advisory: it reports the audit's verdict on the head it read, while the act
 bound to that head is the enqueue itself, which names the commit), and with `--enqueue` adds
 each ready pull request to the queue in the order its arguments give, so the caller states the
-priority. A `security-trust` P2 always blocks as `open-security-P2:<id>` in every lane (whether
-flagged by the review JSON or the ledger row). Any other finding a lane need not fix is filed, one
-file per finding under `findings/`, with a `deferred` ledger row — or may take an `accepted-risk`
-row recording the review's own severity and matching any category the review JSON declared:
-unwitnessed, non-`MUST` P3s in every lane (ledger-only with no `findings/` file required when both
-the review JSON and ledger row classify them in one of the seven non-`security-trust` categories,
-and requiring one `findings/` file when the review omits `category` or classifies them
-`security-trust`), and unwitnessed, non-`MUST` non-`security-trust` P2s in `P0–P1` lanes when both
-the review JSON and ledger row agree on one of those seven categories **and** one `findings/` file
-is committed (uncategorised P2 `accepted-risk` stays `MANUAL`). A witnessed defect or a `MUST`
-deviation is fixed whatever its label, as step 5 says.
+priority. **Limit on lens coverage:** `scripts/pr-ready-audit.sh` inspects only the newest
+matching review comment and does not call `lenses_for` or verify multi-lens coverage (tracked in
+open finding `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`); on `feature/` (which requires
+`frontier` + `regression`) or any multi-lens run, whoever enqueues must confirm every required lens
+reported cleanly before calling `--enqueue`. A `security-trust` P2 always blocks as
+`open-security-P2:<id>` in `P0–P1` lanes (and as `open-P2:<id>` in `P0–P2` lanes) regardless of
+disposition, whether flagged by the review JSON or by the ledger row. Any other finding a lane need
+not fix is filed, one file per finding under `findings/`, with a `deferred` or `accepted-risk`
+ledger row recording the review's own severity and matching any category the review JSON declared:
+unwitnessed, non-`MUST` P3s in every lane (ledger-only with no `findings/` file required for
+`accepted-risk` when both the review JSON and ledger row classify them in one of the seven
+non-`security-trust` categories, and requiring one `findings/` file for `deferred` or when an
+`accepted-risk` P3 comes from an uncategorised review or is `security-trust`), and unwitnessed,
+non-`MUST` non-`security-trust` P2s in `P0–P1` lanes when both the review JSON and ledger row agree
+on one of those seven categories **and** one `findings/` file is committed (an uncategorised review
+P2 recorded `deferred` or `accepted-risk` stays `MANUAL`). A witnessed defect or a `MUST` deviation
+is fixed whatever its label, as step 5 says.
 
 **Trust boundary.** There is one trusted same-repository writer: the owner. A pull request can
 edit `ci.yml`, `pr-policy.yml` and the validators they run and still turn both contexts green, so

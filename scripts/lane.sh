@@ -130,9 +130,10 @@ must_fix_for() {
 #   accepted without the owner's read when BOTH the review JSON and the ledger row classify it in
 #   one of the seven non-`security-trust` categories AND it is filed once under `findings/` (so
 #   accepted P2s remain tracked in the open queue and release tech-debt sweep). An uncategorised
-#   review P2 recorded `accepted-risk` still goes to MANUAL (owner's call), a `security-trust` P2
-#   is ALWAYS must-fix (`open-security-P2`) in every lane, and a P2 in a `P0 P1 P2` lane is still
-#   blocked by `must_fix_for` (and excluded from `may_accept_for` here as defence in depth).
+#   review P2 recorded `deferred` or `accepted-risk` still goes to MANUAL (owner's call), a
+#   `security-trust` P2 is ALWAYS must-fix (`open-security-P2` in `P0 P1` lanes, `open-P2` in
+#   `P0 P1 P2` lanes, regardless of disposition), and a P2 in a `P0 P1 P2` lane is still blocked
+#   by `must_fix_for` (and excluded from `may_accept_for` here as defence in depth).
 # - A `rejected` row is never answered here at all.
 #
 # THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a finding
@@ -154,10 +155,14 @@ may_accept_for() {
 }
 
 # lenses_for <lane>: the default review lens passes for this lane, as a space-separated list
-# (owner, 2026-12-15). `feature` runs both `frontier` and `regression` (two Opus 5.5 `max` passes);
-# the other ten lanes run a single `frontier` pass (extra lenses remain opt-in via
-# `REVIEW_EXTRA_LENSES`). Unknown lanes are refused (non-zero): external drivers that cannot source
-# untrusted pull-request code mirror this table and fail closed to `frontier regression`.
+# (owner, 2026-12-15). `feature` runs both `frontier` and `regression`; the other ten lanes run a
+# single `frontier` pass (extra lenses remain opt-in via `REVIEW_EXTRA_LENSES`). Unknown lanes are
+# refused (non-zero). Note two deliberate limits: (1) `scripts/pr-ready-audit.sh` audits only the
+# newest matching review comment and does not enforce multi-lens coverage (tracked in open finding
+# `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`), so whoever enqueues on a multi-lens lane verifies
+# every required lens reported cleanly; (2) external box drivers (`review-three.sh`) deliberately
+# mirror this table statically rather than sourcing `scripts/lane.sh` from an untrusted pull
+# request checkout, and fail closed to `frontier regression` on unknown prefixes or lookup failure.
 lenses_for() {
   case "${1:-}" in
     feature)

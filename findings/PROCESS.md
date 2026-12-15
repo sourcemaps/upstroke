@@ -193,9 +193,9 @@ this process compares what a fix wrote against what its finding reserved.
 
 Findings per pull request, batches of that lane in flight at once, and the lenses available for
 that lane. Under the 2026-12-15 ruling (`scripts/lane.sh`'s `lenses_for`), non-feature lanes
-(including fix and batch lanes) default to a single `frontier` pass on `claude-opus-5-5` at `max`,
-while `regression` and the specialist lenses below are opt-in via `REVIEW_EXTRA_LENSES` when a batch
-warrants extra coverage (see §7).
+(including fix and batch lanes) default to a single `frontier` pass on `claude-opus-5-5` at the
+effort `effort_for` in `scripts/lane.sh` sets, while `regression` and the specialist lenses below
+are opt-in via `REVIEW_EXTRA_LENSES` when a batch warrants extra coverage (see §7).
 
 | Category | Sev | Findings / PR | In parallel | Optional extra lenses |
 |---|---|---|---|---|
@@ -232,7 +232,7 @@ These bind across every lane at once and override the per-lane column above.
 |---|---|---|
 | Pull requests in flight | **6** | `/tmp/w1-eight.lock` serialises every gate run; the Windows legs run on GitHub-hosted runners, so that lock and the box's load are what bind. Unserialised load measured 90+ on 32 cores and reddened required legs on its own. |
 | P1s in flight | **1** | A P1 repair rewrites the ground other fixes are standing on. |
-| Three-lens lanes at once | **2** | Review spend, and reviewer-family capacity. |
+| Multi-lens lanes at once | **2** | Review spend, and reviewer-family capacity (`feature/` and opt-in extra-lens runs). |
 
 ---
 
@@ -545,9 +545,12 @@ is not a pull request head: its diff is not what lands.
 **Default review lenses by lane (owner ruling, 2026-12-15).** Under `scripts/lane.sh`'s
 `lenses_for`, `feature/` pull requests run two default passes (`frontier` + `regression`), while
 all other ten lanes — including fix, batch, refactor, CI, gate, standards, docs, and findings
-branches — default to a single `frontier` pass on `claude-opus-5-5` at `max` effort. Additional
-lenses (`regression`, replay, adversarial, or platform execution as listed in the §3 matrix above)
-remain opt-in via `REVIEW_EXTRA_LENSES` for high-risk or multi-finding sweep batches.
+branches — default to a single `frontier` pass on `claude-opus-5-5` at the effort `effort_for` in
+`scripts/lane.sh` sets (`max` on code lanes, `high` on `standards` and `fix-p2`, `low` on `docs`,
+`findings`, and `docs-contract` P3 fixes; the box driver `review-three.sh` defaults to `max` unless
+a lower effort is passed). Additional lenses (`regression`, replay, adversarial, or platform
+execution as listed in the §3 matrix above) remain opt-in via `REVIEW_EXTRA_LENSES` for high-risk
+or multi-finding sweep batches.
 
 - **Frontier / fix-check** — verifies the diff against the pull request's contract (and, for sweep
   batches, whether each closed finding is genuinely fixed by `id`).
@@ -578,10 +581,14 @@ feature and sweep work fixes P0–P1 and files P2 and P3 — and which of those 
 is the open question in §9. On top of whatever that lane requires:
 
 - **P1 or `security-trust` P2** → repair round on the same head, by a fresh `claude-opus-5` `max`
-  session, then re-review. A `security-trust` P2 always blocks as `open-security-P2:<id>` in every
-  lane (owner ruling, 2026-12-15) and cannot be auto-`deferred` or auto-`accepted-risk`.
+  session, then re-review. A `security-trust` P2 (flagged by the review JSON or the ledger row)
+  always blocks as `open-security-P2:<id>` in `P0–P1` lanes (and as `open-P2:<id>` in `P0–P2`
+  lanes) regardless of disposition (owner ruling, 2026-12-15) and cannot be auto-`deferred`,
+  auto-`accepted-risk`, or self-attested without a fresh pass.
 - **Anything the lane is not required to fix** → filed as a new finding with a `deferred` ledger
-  row, one file per finding, and the batch proceeds. Alternatively:
+  row, one file per finding, and the batch proceeds (for a P2 in a `P0–P1` lane, auto-deferral
+  requires review JSON and ledger row agreement on one of the seven non-`security-trust` categories;
+  an uncategorised P2 recorded `deferred` goes to `MANUAL`). Alternatively:
   - A P3 may be recorded as `accepted-risk` (owner's ruling, 2026-11-13, amended 2026-12-14, in
     every lane): when both the review JSON and the pull request body's ledger row classify an
     unwitnessed, non-`MUST` P3 in one of the seven non-`security-trust` categories, the ledger row
@@ -595,8 +602,9 @@ is the open question in §9. On top of whatever that lane requires:
     seven non-`security-trust` categories **and** one file is committed under `findings/` (staying
     tracked in the open queue and release sweep; an uncategorised P2 `accepted-risk` stays
     `MANUAL`, and P2 remains must-fix in `standards`, `fix-p2`, `bulk-fix-p2`, and `fix-p3` lanes).
-  - On any `accepted-risk` row, any severity or category mismatch between review JSON and ledger
-    row blocks. The next bullet outranks all of the above: a witnessed or `MUST` P2/P3 is fixed.
+  - On any `accepted-risk` row (and any `deferred` P2 row), any severity or category mismatch
+    between review JSON and ledger row blocks. The next bullet outranks all of the above: a
+    witnessed or `MUST` P2/P3 is fixed.
 - **Fixed whatever its label, in every lane:** a finding carrying a failing test, a reproduction or
   a mutation witness, **and a deviation from a mandatory standard in code this change touches.**
   That second exception is `MAINTAINING.md`'s and an earlier draft of this section dropped it.
@@ -945,9 +953,9 @@ evidence `MAINTAINING.md` step 5 asks for a corrected fact, the command and its 
 a restatement: the body records it, beside the correction it proves.
 
 **Review of a `findings/` pull request that records reds is one round of passes. There is no
-second round.** The one exception is a serious P1: once it is repaired, the repaired head gets the
-fresh pass `MAINTAINING.md` step 5 and §7 require. Besides checking each fact against the logs and
-the source, each pass names any
+second round.** The exceptions are a serious P1 or a `security-trust` P2: once repaired, the
+repaired head gets the fresh pass `MAINTAINING.md` step 5 and §7 require. Besides checking each
+fact against the logs and the source, each pass names any
 open finding that records the same test, the same assertion, or the same error on the same
 platform. The repair:
 
