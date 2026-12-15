@@ -57,12 +57,11 @@ guard: the runner change that carries out the owner's decision, not yet made, on
   `2e792ee4a70262a567c414c8769a5a481e89a41615dfdd7fe9f3aa9856d5cd56`), which ran nothing, and read
   again at `d431d220` for this record.
 
-**Its scope** is a run's roles. The tracker's `curl` and the engine's own children are
-`TRACKER-CURL-INHERITS-OTHER-CREDENTIALS`
-(`findings/P3_security-trust_202611281624_the-trackers-curl-runs-with-every-other-credential.md`)
-and `DIRECT-CHILDREN-INHERIT-THE-ENVIRONMENT`
+**Its scope** is a run's roles. The engine's own children are
+`DIRECT-CHILDREN-INHERIT-THE-ENVIRONMENT`
 (`findings/P3_security-trust_202611281625_engine-git-docker-and-ps-children-inherit-the-whole-environment.md`).
-The design states this base: `design/26_design_merge_queue_protocol.md:440-442`, "The host base
+The tracker's `curl` in billing refresh no longer inherits an ambient variable outside the named
+list it is started with. The design states this base: `design/26_design_merge_queue_protocol.md:440-442`, "The host base
 starts from the Upstroke process environment", and `:452-453`, of a process in a work tree the
 engine made, that apart from the Git selectors it names "every other inherited variable stays".
 What it scopes by role is the location, not the value: "A gate gets no credential location"
@@ -99,9 +98,8 @@ Graded by ruling r114:
   (`findings/P3_docs-contract_202608310816_design-is-ambiguous-on-role-scoped-home-and-path.md:16`,
   `:22`): an ambiguity in the design's sentence that the runner "supplies role-scoped `HOME`,
   `PATH`, and credential locations", which PR4 resolved by scoping the credential locations by role.
-- `TRACKER-CURL-INHERITS-OTHER-CREDENTIALS`
-  (`findings/P3_security-trust_202611281624_the-trackers-curl-runs-with-every-other-credential.md`):
-  the same composition, reaching the tracker's `curl`.
+- The tracker's `curl` in billing refresh, which received the same composition, no longer inherits
+  an ambient variable outside the named list it is started with.
 - `DIRECT-CHILDREN-INHERIT-THE-ENVIRONMENT`
   (`findings/P3_security-trust_202611281625_engine-git-docker-and-ps-children-inherit-the-whole-environment.md`):
   children the engine builds outside the runner.

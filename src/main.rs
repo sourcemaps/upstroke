@@ -374,7 +374,6 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 return Ok(ExitCode::SUCCESS);
             }
             if refresh {
-                let runner = upstroke::runner::host::HostRunner::new();
                 let refreshed = tracker::refresh(
                     &tracker::RefreshOptions {
                         config_path: config.clone(),
@@ -382,7 +381,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                         repo_root: repo_root.clone(),
                         now_unix: None,
                     },
-                    &tracker::CurlTransport::new(&runner),
+                    &tracker::CurlTransport::from_snapshot(std::env::vars_os().collect()),
                     &|variable| std::env::var(variable).ok(),
                 )?;
                 print!("{}", refreshed.render());
@@ -1911,6 +1910,98 @@ mod tests {
             assert_ne!(injected, source, "nothing was injected for {what}");
             assert!(
                 !reads_windows_only_under_the_flag(&injected),
+                "{what} went unseen"
+            );
+        }
+    }
+
+    fn enclosed<'a>(code: &'a str, head: &str) -> Option<&'a str> {
+        let open = *head.as_bytes().last()?;
+        let close = match open {
+            b'{' => b'}',
+            b'(' => b')',
+            _ => return None,
+        };
+        let start = code.find(head)? + head.len() - 1;
+        let mut depth = 0_usize;
+        for (at, byte) in code.bytes().enumerate().skip(start) {
+            if byte == open {
+                depth += 1;
+            } else if byte == close {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return code.get(start..=at);
+                }
+            }
+        }
+        None
+    }
+
+    fn refresh_supplies_the_process_snapshot(source: &str) -> bool {
+        let snapshot = "tracker::CurlTransport::from_snapshot(std::env::vars_os().collect())";
+        capacity_arm(source).is_some_and(|arm| {
+            let block = enclosed(&arm, "if refresh {").unwrap_or_default();
+            let passed = enclosed(block, "tracker::refresh(").unwrap_or_default();
+            arm.matches("if refresh {").count() == 1
+                && block.matches("from_snapshot(").count() == 1
+                && passed.matches(snapshot).count() == 1
+                && !block.contains("HostRunner::new()")
+        })
+    }
+
+    #[test]
+    fn billing_refresh_supplies_the_process_snapshot() {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read this file");
+        let source = source.replace("\r\n", "\n");
+        assert!(
+            refresh_supplies_the_process_snapshot(&source),
+            "the refresh block does not hand tracker::refresh the one transport built from the \
+             process's environment"
+        );
+
+        let snapshot = "from_snapshot(std::env::vars_os().collect())";
+        let construction = format!("tracker::CurlTransport::{snapshot}");
+        let inline = format!("                    &{construction},\n");
+        let argument = "                    &tracker::CurlTransport::from_snapshot(Vec::new()),\n";
+        let refreshed = "                let refreshed = tracker::refresh(\n";
+        let block = "            if refresh {\n";
+        let host = "                let _ = upstroke::runner::host::HostRunner::new();\n";
+        let emptied = source.replacen(snapshot, "from_snapshot(Vec::new())", 1);
+        assert_ne!(emptied, source, "the empty input was not planted");
+        let commented = emptied.replacen(
+            argument,
+            &format!("                    // &{construction},\n{argument}"),
+            1,
+        );
+        assert_ne!(commented, emptied, "the comment was not planted");
+        let doubled = source.replacen(
+            refreshed,
+            &format!("                let _ = {construction};\n{refreshed}"),
+            1,
+        );
+        let hosted = source.replacen(refreshed, &format!("{host}{refreshed}"), 1);
+        let unpassed = source.replacen(&inline, "                    &transport,\n", 1);
+        assert_ne!(unpassed, source, "the argument was not replaced");
+        let lifted = unpassed.replacen(
+            block,
+            &format!("            let transport = {construction};\n{block}"),
+            1,
+        );
+        for (injected, what) in [
+            (emptied, "the snapshot replaced with Vec::new()"),
+            (commented, "the snapshot left only in a comment"),
+            (doubled, "a second transport built in the refresh block"),
+            (hosted, "an ordinary HostRunner::new() in the refresh block"),
+            (lifted, "the transport built outside the refresh block"),
+        ] {
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !refresh_supplies_the_process_snapshot(&injected),
                 "{what} went unseen"
             );
         }

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
+  it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
+  `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
+  `SSL_CERT_DIR`, `LANG` and `LC_ALL`, and on Windows also `SystemRoot`, `windir`, `TEMP`, `TMP`
+  and `PATHEXT`. On Windows a name is matched whatever its ASCII case; elsewhere only as written
+  here, so an upper-case `HTTP_PROXY` is not kept and `PATHEXT` is not kept at all. The entries of
+  `upstroke`'s environment with these names are kept as they are, in their order, every entry of a
+  repeated name included. The host runner composes `curl`'s environment from them: it replaces
+  every `PATH` entry with one `PATH` holding the first one's value, and supplies its own
+  `GIT_NO_REPLACE_OBJECTS`, with the value `1`, in place of any exported one. Of any other name
+  kept more than once, in any spelling on Windows, `curl` receives only the last
+  entry's value. Any other variable `curl` reads, such as
+  `SSLKEYLOGFILE`, no longer applies to a refresh, and no setting restores it. A credential stored
+  under one of the names kept, such as a user and password in a proxy's address, still reaches
+  `curl`. The address, the headers and the billing credential still reach it on standard input,
+  the operator's proxy and certificate settings still apply, and its first argument is still `-q`,
+  so it reads no `.curlrc`.
 - `upstroke` can run Google's Antigravity CLI (`agy`) as the `antigravity` agent, and the catalog
   holds `gemini-4-neon`, `gemini-4-carbon` and `gemini-4-hydrogen` for it at the frontier, mid and
   small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions

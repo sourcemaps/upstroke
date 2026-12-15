@@ -13,9 +13,14 @@
 //! - **Discovery.** `curl` is resolved on `PATH` by the Runner, as every
 //!   program is. An absent `curl` is [`TransportError::NotStarted`], carrying
 //!   the Runner's own account of the lookup.
-//! - **Directory and environment.** The Runner's, as for a probe: the
-//!   process's environment, so the operator's proxy settings apply. `-q` is
-//!   the first argument, so no `.curlrc` is read.
+//! - **Directory and environment.** The directory is the Runner's for a
+//!   probe, the process's current one. The environment is not the process's:
+//!   the transport's own host Runner is built over the entries of one
+//!   snapshot of it that `retained` keeps, which are `PATH`, the proxy,
+//!   certificate and locale variables `curl` reads, so the operator's proxy
+//!   settings apply, and on Windows the few a program there needs to start.
+//!   Every other entry is dropped, and the Runner adds only what it reserves.
+//!   `-q` is the first argument, so no `.curlrc` is read.
 //! - **Timeout and cleanup.** `curl` is told to give up after
 //!   [`TRANSFER_TIMEOUT`]; the Runner kills its process tree after
 //!   [`PROCESS_TIMEOUT`] if it has not.
@@ -36,10 +41,12 @@
     clippy::disallowed_macros
 )]
 
+use std::ffi::{OsStr, OsString};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use crate::runner::{CommandSpec, Runner};
+use crate::runner::host::{HostEnvironment, HostRunner, KeyCase};
+use crate::runner::{CommandSpec, Runner, RunnerRequest};
 
 use super::provider::{UsageRequest, UsageResponse};
 
@@ -60,6 +67,31 @@ pub const PROCESS_TIMEOUT: Duration = Duration::from_secs(45);
 /// The largest body a usage endpoint may answer with. A month of daily cost
 /// buckets is a few kilobytes.
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// The names of the environment entries `curl` is started with on every
+/// platform: where programs are found, the proxy variables `curl` reads
+/// (`http_proxy` in lower case alone), its certificate locations, and the
+/// locale.
+const RETAINED: &[&str] = &[
+    "PATH",
+    "http_proxy",
+    "https_proxy",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "LANG",
+    "LC_ALL",
+];
+
+/// And where names compare without case, as on Windows: what a program there
+/// needs to start and to find a temporary directory, and the extensions a
+/// bare program name is resolved with.
+const RETAINED_WITHOUT_CASE: &[&str] = &["SystemRoot", "windir", "TEMP", "TMP", "PATHEXT"];
 
 /// Why a request produced no response.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -88,20 +120,50 @@ pub trait UsageTransport {
     fn get(&self, request: &UsageRequest) -> Result<UsageResponse, TransportError>;
 }
 
-/// [`UsageTransport`] over a `curl` subprocess the Runner starts.
-pub struct CurlTransport<'a> {
-    runner: &'a dyn Runner,
+/// [`UsageTransport`] over a `curl` subprocess the Runner it owns starts.
+/// Production builds it with [`CurlTransport::from_snapshot`] alone, over a
+/// host Runner; only a test build can hand it another Runner.
+pub struct CurlTransport<R = HostRunner> {
+    runner: R,
     asked: AtomicU32,
 }
 
-impl<'a> CurlTransport<'a> {
+impl CurlTransport {
+    /// The transport over a host Runner of its own, whose environment is the
+    /// entries of `snapshot`, the process's environment, that `retained`
+    /// keeps under this platform's rule for names.
     #[must_use]
-    pub fn new(runner: &'a dyn Runner) -> Self {
+    pub fn from_snapshot(snapshot: Vec<(OsString, OsString)>) -> Self {
+        let case = KeyCase::current();
+        let environment = HostEnvironment::with_base(retained(snapshot, case), case);
         Self {
-            runner,
+            runner: HostRunner::new().with_environment(environment),
             asked: AtomicU32::new(0),
         }
     }
+}
+
+/// The entries of `snapshot` `curl` is started with: each whose name is one of
+/// [`RETAINED`], or under [`KeyCase::Insensitive`] one of
+/// [`RETAINED_WITHOUT_CASE`] too, compared as the host Runner compares names.
+/// They are kept in their order and as they are, so a name keeps its
+/// spelling, a repeated name every entry it has, and a value, empty or not
+/// text, its native code units. Every other entry is dropped, a
+/// `GIT_NO_REPLACE_OBJECTS` among them: the Runner sets its own.
+fn retained(snapshot: Vec<(OsString, OsString)>, case: KeyCase) -> Vec<(OsString, OsString)> {
+    let without_case: &[&str] = match case {
+        KeyCase::Sensitive => &[],
+        KeyCase::Insensitive => RETAINED_WITHOUT_CASE,
+    };
+    snapshot
+        .into_iter()
+        .filter(|(name, _)| {
+            RETAINED
+                .iter()
+                .chain(without_case)
+                .any(|kept| case.same_key(name, OsStr::new(kept)))
+        })
+        .collect()
 }
 
 /// The arguments every request is made with. No address and no header: those
@@ -242,17 +304,25 @@ fn one_line(text: &str, max: usize) -> String {
     out
 }
 
-impl UsageTransport for CurlTransport<'_> {
-    fn get(&self, request: &UsageRequest) -> Result<UsageResponse, TransportError> {
+impl<R> CurlTransport<R> {
+    /// The request [`UsageTransport::get`] hands the Runner, and the only
+    /// place one is built: `curl` as an agent's probe, the next ordinal, the
+    /// arguments, and the config on standard input.
+    fn runner_request(&self, request: &UsageRequest) -> Result<RunnerRequest, TransportError> {
         let stdin = config(request)?;
         let mut command = CommandSpec::new(CURL);
         for argument in arguments() {
             command = command.arg(argument);
         }
         let ordinal = self.asked.fetch_add(1, Ordering::Relaxed);
-        let request =
-            crate::agent::probe_request(CURL, command.stdin(stdin), ordinal, PROCESS_TIMEOUT)
-                .map_err(|error| TransportError::NotStarted(one_line(&error.to_string(), 300)))?;
+        crate::agent::probe_request(CURL, command.stdin(stdin), ordinal, PROCESS_TIMEOUT)
+            .map_err(|error| TransportError::NotStarted(one_line(&error.to_string(), 300)))
+    }
+}
+
+impl<R: Runner> UsageTransport for CurlTransport<R> {
+    fn get(&self, request: &UsageRequest) -> Result<UsageResponse, TransportError> {
+        let request = self.runner_request(request)?;
         let output = self
             .runner
             .run_blocking(&request)
@@ -283,6 +353,17 @@ mod tests {
     use super::*;
     use crate::agent::ProcessOutput;
     use crate::runner::{RunFuture, RunnerCall, RunnerError, RunnerRequest};
+
+    /// A transport over a Runner the test hands it, which only a test build
+    /// can make: production has `from_snapshot` alone.
+    impl<R: Runner> CurlTransport<R> {
+        fn with_runner(runner: R) -> Self {
+            Self {
+                runner,
+                asked: AtomicU32::new(0),
+            }
+        }
+    }
 
     fn request(secret: &str) -> UsageRequest {
         UsageRequest {
@@ -349,7 +430,7 @@ mod tests {
     #[test]
     fn the_request_goes_to_curl_on_standard_input_and_the_secret_is_in_no_argument() {
         let runner = Scripted::answering(Some(0), "{\"data\":[]}\n200", "");
-        let transport = CurlTransport::new(&runner);
+        let transport = CurlTransport::with_runner(runner);
         let answer = transport
             .get(&request("sk-admin-s3cr3t"))
             .expect("curl answered");
@@ -361,7 +442,7 @@ mod tests {
             }
         );
 
-        let seen = runner.seen();
+        let seen = transport.runner.seen();
         assert_eq!(seen.len(), 1);
         let ran = &seen[0];
         assert_eq!(ran.command.program, "curl");
@@ -371,12 +452,16 @@ mod tests {
             ran.command.env.is_empty(),
             "nothing is added to the environment"
         );
+        assert!(
+            ran.credential_profile.is_none(),
+            "curl is started with no credential profile"
+        );
         for argument in &ran.command.args {
             assert!(!argument.contains("s3cr3t"), "{argument}");
             assert!(!argument.contains("example.test"), "{argument}");
         }
         assert_eq!(
-            String::from_utf8(ran.command.stdin.clone()).expect("the config is text"),
+            std::str::from_utf8(&ran.command.stdin).expect("the config is text"),
             "url = \"https://api.example.test/v1/usage?starting_at=2026-11-01T00:00:00Z&limit=31\"\n\
              header = \"anthropic-version: 2026-10-21\"\n\
              header = \"x-api-key: sk-admin-s3cr3t\"\n"
@@ -406,12 +491,12 @@ mod tests {
             .join(",");
         let asked = request(&secret);
         let runner = Scripted::answering(Some(0), "{\"data\":[]}\n200", "");
-        let transport = CurlTransport::new(&runner);
+        let transport = CurlTransport::with_runner(runner);
         assert!(
             transport.get(&asked).is_ok(),
             "the transport call returns no error"
         );
-        let seen = runner.seen();
+        let seen = transport.runner.seen();
         let ran = seen.first().expect("no request was recorded");
         let stdin = String::from_utf8_lossy(&ran.command.stdin);
         assert!(
@@ -577,9 +662,9 @@ mod tests {
     #[test]
     fn a_refused_request_starts_no_process() {
         let runner = Scripted::answering(Some(0), "\n200", "");
-        let transport = CurlTransport::new(&runner);
+        let transport = CurlTransport::with_runner(runner);
         assert!(transport.get(&request("key\nurl = x")).is_err());
-        assert!(runner.seen().is_empty());
+        assert!(transport.runner.seen().is_empty());
     }
 
     #[test]
@@ -633,7 +718,7 @@ mod tests {
             "curl: (6) Could not resolve host: api.example.test\n",
         );
         assert_eq!(
-            CurlTransport::new(&failed).get(&request("key")),
+            CurlTransport::with_runner(failed).get(&request("key")),
             Err(TransportError::Failed {
                 code: "6".to_owned(),
                 stderr: "curl: (6) Could not resolve host: api.example.test".to_owned(),
@@ -642,7 +727,7 @@ mod tests {
 
         let killed = Scripted::answering(None, "", "");
         assert!(matches!(
-            CurlTransport::new(&killed).get(&request("key")),
+            CurlTransport::with_runner(killed).get(&request("key")),
             Err(TransportError::Failed { code, .. }) if code == "by a signal"
         ));
 
@@ -651,7 +736,7 @@ mod tests {
             output.timed_out = true;
         }
         assert_eq!(
-            CurlTransport::new(&wedged).get(&request("key")),
+            CurlTransport::with_runner(wedged).get(&request("key")),
             Err(TransportError::TimedOut)
         );
 
@@ -660,7 +745,7 @@ mod tests {
             output.output_limited = true;
         }
         assert_eq!(
-            CurlTransport::new(&flooding).get(&request("key")),
+            CurlTransport::with_runner(flooding).get(&request("key")),
             Err(TransportError::TooLarge)
         );
 
@@ -668,7 +753,7 @@ mod tests {
             answer: Err("`curl` was not found on PATH".to_owned()),
             seen: Mutex::new(Vec::new()),
         };
-        let error = CurlTransport::new(&absent)
+        let error = CurlTransport::with_runner(absent)
             .get(&request("key"))
             .expect_err("no curl, no answer");
         assert!(matches!(error, TransportError::NotStarted(_)), "{error:?}");
@@ -678,11 +763,12 @@ mod tests {
     #[test]
     fn each_request_is_its_own_invocation() {
         let runner = Scripted::answering(Some(0), "\n200", "");
-        let transport = CurlTransport::new(&runner);
+        let transport = CurlTransport::with_runner(runner);
         for _ in 0..3 {
             transport.get(&request("key")).expect("curl answered");
         }
-        let ids: Vec<String> = runner
+        let ids: Vec<String> = transport
+            .runner
             .seen()
             .iter()
             .map(|request| request.invocation.render())
@@ -697,5 +783,272 @@ mod tests {
     fn what_curl_wrote_to_stderr_is_one_bounded_printable_line() {
         assert_eq!(one_line("  a\nb\u{1b}[2Jc  ", 300), "a b [2Jc");
         assert_eq!(one_line(&"x".repeat(400), 300).chars().count(), 301);
+    }
+
+    #[test]
+    fn billing_curl_filters_the_snapshot_by_platform() {
+        let text = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        #[cfg(unix)]
+        let nontext = || {
+            use std::os::unix::ffi::OsStringExt;
+            OsString::from_vec(b"/qxz/tls/certs-\xff\xfe".to_vec())
+        };
+        #[cfg(windows)]
+        let nontext = || {
+            use std::os::windows::ffi::OsStringExt;
+            OsString::from_wide(&[0x2f, 0x71, 0xd800, 0x78])
+        };
+        let snapshot = |omitted: &[&str]| -> Vec<(OsString, OsString)> {
+            [
+                text("QXZ_ORDINARY_NAME", "qxz-ordinary-value"),
+                text("PATH", "/qxz/bin:/qxz/usr/bin"),
+                text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+                text("HOME", "/qxz/home"),
+                text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+                text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+                text("USERPROFILE", r"C:\Users\qxz"),
+                text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+                text("QXZ_SYNTHETIC_API_KEY", "qxz-synthetic-secret"),
+                text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+                text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+                text("SSLKEYLOGFILE", "/qxz/tls/keys.log"),
+                text("no_proxy", ""),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("GIT_CONFIG_PARAMETERS", "'qxz.key'='qxz-value'"),
+                text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+                text("GIT_WORK_TREE", "/qxz/tree"),
+                text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+                (OsString::from("SSL_CERT_DIR"), nontext()),
+                text("GIT_NO_REPLACE_OBJECTS", "0"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("LC_ALL", "qx_QZ"),
+                text("SystemRoot", r"C:\QxzWindows"),
+                text("windir", r"C:\QxzWindows"),
+                text("TEMP", r"C:\QxzTemp"),
+                text("TMP", r"C:\QxzTmp"),
+                text("PATHEXT", ".QXZ;.EXE"),
+                text("Path", r"C:\qxz\bin"),
+                text("LANG", "qz_QX.UTF-8"),
+            ]
+            .into_iter()
+            .filter(|(name, _)| {
+                !omitted
+                    .iter()
+                    .any(|left_out| name.as_os_str() == OsStr::new(left_out))
+            })
+            .collect()
+        };
+        let omitted = ["https_proxy", "HTTPS_PROXY", "CURL_CA_BUNDLE", "windir"];
+        let has_pathext = |kept: &[(OsString, OsString)]| {
+            kept.iter()
+                .any(|(name, _)| name.as_os_str() == OsStr::new("PATHEXT"))
+        };
+        // How many names `full` keeps an entry of and `rest` keeps none of, comparing names as
+        // `case` does: a name counts once, however many entries or spellings it has.
+        let lost = |case: KeyCase, full: &[(OsString, OsString)], rest: &[(OsString, OsString)]| {
+            let mut names: Vec<&OsString> = Vec::new();
+            for (name, _) in full {
+                if !rest.iter().any(|(kept, _)| case.same_key(kept, name))
+                    && !names.iter().any(|counted| case.same_key(counted, name))
+                {
+                    names.push(name);
+                }
+            }
+            names.len()
+        };
+
+        let with_case_full = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept = retained(snapshot(&[]), KeyCase::Sensitive);
+        assert!(
+            kept == with_case_full,
+            "where names compare with case, the full snapshot keeps other than exactly the \
+             entries of the thirteen names as spelled, in order, both LANG entries and each value \
+             as given"
+        );
+        assert!(
+            !has_pathext(&kept),
+            "where names compare with case, PATHEXT is kept"
+        );
+
+        let with_case_partial = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept_partial = retained(snapshot(&omitted), KeyCase::Sensitive);
+        assert!(
+            kept_partial == with_case_partial,
+            "where names compare with case, a snapshot without three of the names keeps other \
+             than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            !kept_partial.is_empty() && lost(KeyCase::Sensitive, &kept, &kept_partial) == 3,
+            "where names compare with case, the partial snapshot keeps no entry or lacks other \
+             than exactly three of the names the full one keeps, a name counted once however \
+             many entries it has"
+        );
+        assert!(
+            retained(Vec::new(), KeyCase::Sensitive).is_empty(),
+            "where names compare with case, an empty snapshot keeps an entry"
+        );
+
+        let without_case_full = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+            text("https_proxy", "http://three.proxy.qxz.invalid:3128"),
+            text("HTTPS_PROXY", "http://four.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("CURL_CA_BUNDLE", "/qxz/tls/bundle.pem"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("windir", r"C:\QxzWindows"),
+            text("TEMP", r"C:\QxzTemp"),
+            text("TMP", r"C:\QxzTmp"),
+            text("PATHEXT", ".QXZ;.EXE"),
+            text("Path", r"C:\qxz\bin"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept = retained(snapshot(&[]), KeyCase::Insensitive);
+        assert!(
+            kept == without_case_full,
+            "where names compare without case, the full snapshot keeps other than exactly the \
+             entries of the fifteen names in every spelling, in order, both LANG entries and \
+             each value as given"
+        );
+        assert!(
+            has_pathext(&kept),
+            "where names compare without case, PATHEXT is dropped"
+        );
+
+        let without_case_partial = vec![
+            text("PATH", "/qxz/bin:/qxz/usr/bin"),
+            text("http_proxy", "http://one.proxy.qxz.invalid:3128"),
+            text("HTTP_PROXY", "http://two.proxy.qxz.invalid:3128"),
+            text("all_proxy", "socks5://five.proxy.qxz.invalid:1080"),
+            text("ALL_PROXY", "socks5://six.proxy.qxz.invalid:1080"),
+            text("no_proxy", ""),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+            text("SSL_CERT_FILE", "/qxz/tls/cert.pem"),
+            (OsString::from("SSL_CERT_DIR"), nontext()),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("LC_ALL", "qx_QZ"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("TEMP", r"C:\QxzTemp"),
+            text("TMP", r"C:\QxzTmp"),
+            text("PATHEXT", ".QXZ;.EXE"),
+            text("Path", r"C:\qxz\bin"),
+            text("LANG", "qz_QX.UTF-8"),
+        ];
+        let kept_partial = retained(snapshot(&omitted), KeyCase::Insensitive);
+        assert!(
+            kept_partial == without_case_partial,
+            "where names compare without case, a snapshot without three of the names keeps \
+             other than exactly the entries of the rest, in order and as given"
+        );
+        assert!(
+            !kept_partial.is_empty() && lost(KeyCase::Insensitive, &kept, &kept_partial) == 3,
+            "where names compare without case, the partial snapshot keeps no entry or lacks \
+             other than exactly three of the names the full one keeps, a name counted once \
+             however many entries or spellings it has"
+        );
+        assert!(
+            retained(Vec::new(), KeyCase::Insensitive).is_empty(),
+            "where names compare without case, an empty snapshot keeps an entry"
+        );
+    }
+
+    #[test]
+    fn billing_curl_composes_the_filtered_request() {
+        let text = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        let transport = CurlTransport::from_snapshot(vec![
+            text("QXZ_UNRELATED_NAME", "qxz-unrelated-value"),
+            text("https_proxy", "http://proxy.qxz.invalid:3128"),
+            text("PATH", "/qxz/bin"),
+            text("QXZ_SYNTHETIC_API_KEY", "qxz-synthetic-secret"),
+            text("HOME", "/qxz/home"),
+            text("LANG", "qx_QZ.UTF-8"),
+            text("GIT_NO_REPLACE_OBJECTS", "0"),
+            text("GIT_WORK_TREE", "/qxz/tree"),
+            text("SSLKEYLOGFILE", "/qxz/tls/keys.log"),
+            text("SystemRoot", r"C:\QxzWindows"),
+            text("GIT_CONFIG_PARAMETERS", "'qxz.key'='qxz-value'"),
+            text("NO_PROXY", "localhost,.qxz.invalid"),
+        ]);
+        let asked = transport
+            .runner_request(&request("qxz-synthetic-key"))
+            .expect("the request is sendable");
+        let environment = transport.runner.environment();
+        assert!(
+            environment.case() == KeyCase::current(),
+            "the transport's environment compares names other than as this platform does"
+        );
+        let composed = environment
+            .compose(
+                &asked.role,
+                asked.agent.as_ref(),
+                asked.credential_profile.as_deref(),
+                &asked.command.env,
+            )
+            .expect("the request's overlay sets no reserved name");
+        let expected = match KeyCase::current() {
+            KeyCase::Sensitive => vec![
+                text("https_proxy", "http://proxy.qxz.invalid:3128"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("PATH", "/qxz/bin"),
+                text("GIT_NO_REPLACE_OBJECTS", "1"),
+            ],
+            KeyCase::Insensitive => vec![
+                text("https_proxy", "http://proxy.qxz.invalid:3128"),
+                text("LANG", "qx_QZ.UTF-8"),
+                text("SystemRoot", r"C:\QxzWindows"),
+                text("NO_PROXY", "localhost,.qxz.invalid"),
+                text("PATH", "/qxz/bin"),
+                text("GIT_NO_REPLACE_OBJECTS", "1"),
+            ],
+        };
+        assert!(
+            composed == expected,
+            "curl's environment is other than exactly the retained entries in order, then the \
+             PATH the composer reserves, then the runner's own GIT_NO_REPLACE_OBJECTS"
+        );
+        assert!(
+            composed
+                .iter()
+                .filter(|(name, _)| name.as_os_str() == OsStr::new("GIT_NO_REPLACE_OBJECTS"))
+                .map(|(_, value)| value.as_os_str())
+                .eq([OsStr::new("1")]),
+            "curl's environment holds other than one GIT_NO_REPLACE_OBJECTS, the runner's 1"
+        );
     }
 }
