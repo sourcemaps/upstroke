@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/scaffold.md`
-
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;

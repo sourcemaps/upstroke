@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/integrate/tests.md`
-
 use super::*;
 use crate::engine::topology::identity::ReservationKind;
 use crate::engine::topology::scaffold::{ALPHA, BETA, Run, VerifyReview};

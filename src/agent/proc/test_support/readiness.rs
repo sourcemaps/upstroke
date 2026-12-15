@@ -1,4 +1,9 @@
-//! Extended notes: `docs/internals/agent/proc/test_support/readiness.md`
+//! CODING_STANDARDS.md §12's readiness protocol primitives.
+//!
+//! Per-site allowance (`standards/02_standards_automated_baseline.md`): this
+//! module uses five distinct denied paths across six sites (`File::create_new`,
+//! `write_all`, `flush`, `fs::rename`, and `fs::remove_file` twice), matching
+//! its funnel entry in `effects/allowlist.toml`.
 
 #![deny(clippy::disallowed_methods)]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]

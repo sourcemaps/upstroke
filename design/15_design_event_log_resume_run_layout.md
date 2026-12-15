@@ -66,7 +66,7 @@ answer to the question is refused and never replaces the first. That does not
 cover a legacy run whose log records a terminal answer with no answer file: a
 crash before the question payload is rewritten leaves the payload open, and a
 later `upstroke answer` publishes a second answer that is never ingested
-(`docs/internals/engine/resume.md`, `for record in &run.state.questions {`).
+(`src/engine/resume.rs`, `for record in &run.state.questions {`).
 The answer file is part of the run-scoped run-directory
 contents that the effects vocabulary's resource row R21 accounts for. This
 paragraph was added on 2026-11-13 to record what the answer readers already
@@ -120,6 +120,15 @@ path from such a writer.
 The split keeps transcripts and reviewer records out of ordinary workspace reads, but the shipped host runner does **not** make the public half authoritative against hostile candidate code. Adapter deny rules reduce direct agent-tool access; they are defence in depth, not an OS boundary. Repository-controlled gates execute candidate build/test code as the Upstroke user and can discover the source worktree and modify `.upstroke`. A host-run event log is therefore an operational recovery record for trusted repositories and plans, not a tamper-resistant attestation. Moving coordinator authority outside every role mount and enforcing that with the external/container runner is a blocking backlog item before any stronger claim; use a dedicated OS account or VM for untrusted input.
 
 The v0.2 execution root is deliberately non-authoritative. A container receives only its role's one worktree mount; it never receives the public log, sibling worktrees, or private artifacts. The single exception is a worker's or reviewer's own permission-settings file: the one the engine materialized for that invocation, which its command records and its arguments name. That one file is bound read-only; the directory holding it, and every other attempt's settings, are not. Beyond these, a container receives the operator's configured `[runner]` mounts, exactly as the run recorded them (`design/26` §6), and nothing that would reach the repository, its Git, the private root or a host credential location. On the host runner the agent permission surface remains the boundary and gate code is not OS-confined — the reason the container runner exists. Worktree disappearance is recoverable from events and internal refs, and cleanup follows a terminal event rather than creating one.
+
+The `<repo-key>` is the first sixteen lowercase hexadecimal characters of the SHA-256 digest over
+`upstroke-repo-key-v1`, one NUL byte, and the encoded path bytes (`OsStr::as_encoded_bytes`) of the
+repository's canonical common Git directory, concatenated in that order. That directory is the path
+`git rev-parse --path-format=absolute --git-common-dir` prints in the managed base, resolved by
+`fs::canonicalize`. On Windows that resolution is a verbatim path, and its verbatim prefix comes off
+before the bytes are taken: `\\?\C:\repos\upstroke\.git` is hashed as `C:\repos\upstroke\.git`,
+`\\?\UNC\server\share\upstroke\.git` as `\\server\share\upstroke\.git`, and a path with any other
+prefix as resolved. Elsewhere the resolved path is hashed unchanged.
 
 The execution root is created only when the managed base is a real directory, the chain from the authorized private root down to the root carries no symlink or reparse point and no regular file, the canonical root is inside no repository worktree, and no foreign worktree is inside it. A run id is one plain path component, so the path recorded above is the only one it can name. Every create, reclaim and delete revalidates all of that before entering its effect funnel, and re-checks the chain inside the funnel, after its before-hook and immediately before the effect.
 
@@ -457,7 +466,7 @@ describes for the v0.1 conductor, with its conditions spelled from the workspace
 directory and with the residual spellings that paragraph names (root's Q1, open). A container role
 reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
 view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`docs/internals/runner/container/env.md`; root's Q2,
+of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
 accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
 Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
 that depended on one would not be reproducible from the record; an operator who wants the replaced

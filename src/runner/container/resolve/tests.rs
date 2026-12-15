@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/resolve/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -902,6 +900,61 @@ fn a_mount_context_withholds_the_git_directories_it_is_given_and_refuses_relativ
             "{refused}"
         );
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn the_host_gemini_home_is_a_credential_location_no_configured_mount_reaches() {
+    assert!(
+        DEFAULT_CREDENTIAL_HOMES.contains(&".gemini"),
+        "the default credential homes leave out `.gemini`: {DEFAULT_CREDENTIAL_HOMES:?}"
+    );
+    if let Some(home) = crate::util::user_upstroke_dir()
+        .as_deref()
+        .and_then(Path::parent)
+    {
+        let locations = host_credential_locations();
+        assert!(
+            locations.contains(&home.join(".gemini")),
+            "the host's credential locations leave out the user's `.gemini`: {locations:?}"
+        );
+    }
+
+    let world = mount_world("mount-gemini-home");
+    let gemini = world.root.join("home").join(".gemini");
+    let nested = gemini.join("antigravity-cli");
+    fs::create_dir_all(&nested).expect("a scratch `.gemini` directory");
+    let context = MountContext::bind_with(
+        &world.repo,
+        fixtures::plain_checkout(&world.repo.join(".git")),
+        &world.private,
+        std::slice::from_ref(&gemini),
+    )
+    .expect("the context binds the scratch `.gemini`");
+    for (source, relation) in [(&gemini, "is"), (&nested, "lies inside")] {
+        let (runtime, trace) = ready_runtime();
+        let mounted = mounted_selection(vec![configured(source, "/data", true)]);
+        let expected = format!(
+            "its source {relation} `{}`, a host credential location",
+            canonical_spelling(&gemini).display()
+        );
+        match resolve_container(&runtime, &mounted, &context) {
+            Err(InspectionRefusal::MountRefused { reason, .. }) => {
+                assert!(reason.contains(&expected), "{reason}");
+            }
+            other => panic!("`{}` resolved as {other:?}", source.display()),
+        }
+        assert!(
+            trace.ops().is_empty(),
+            "the runtime was asked before the mount was refused: {:?}",
+            trace.rendered()
+        );
+    }
+
+    let (runtime, _trace) = ready_runtime();
+    let beside = mounted_selection(vec![configured(&world.shared, "/data", true)]);
+    resolve_container(&runtime, &beside, &context)
+        .expect("the control: the same context accepts a source outside `.gemini`");
 }
 
 #[cfg(unix)]
@@ -2271,7 +2324,7 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         ),
     ];
     const EXCLUDED: &[&str] = &[
-        "src/effects/tests.rs",
+        "src/effects/tests/modules.rs",
         "src/engine/topology/coverage/tests.rs",
         "src/engine/topology/create/tests.rs",
         "src/engine/topology/recover/tests.rs",

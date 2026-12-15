@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/select.md`
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::UpstrokeError;

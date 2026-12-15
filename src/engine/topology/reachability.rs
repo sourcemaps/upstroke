@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/reachability.md`
-
 use std::collections::BTreeMap;
 
 use serde::Serialize;

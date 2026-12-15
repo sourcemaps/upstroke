@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_end.md`
-
 use super::start::outcome_name;
 use super::*;
 
@@ -211,6 +209,16 @@ impl RunState {
                     "it records a `{}` ceiling of {} and a spend of {}, and a budget is a finite \
                      number of dollars",
                     exceeded.budget, exceeded.limit_usd, exceeded.spent_usd
+                ),
+            });
+        }
+        if exceeded.limit_usd <= 0.0 {
+            return Err(FoldError::InconsistentRecord {
+                kind: KIND,
+                detail: format!(
+                    "it records a `{}` ceiling of {}, and a budget ceiling is a positive finite \
+                     number of dollars",
+                    exceeded.budget, exceeded.limit_usd
                 ),
             });
         }

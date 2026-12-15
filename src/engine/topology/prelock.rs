@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/prelock.md`
-
 use std::path::{Path, PathBuf};
 
 use crate::config::RunnerSelection;

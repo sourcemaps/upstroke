@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/util.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods)]
@@ -348,6 +346,9 @@ pub(crate) fn fsync_file_at(file: &std::fs::File, path: &Path) -> std::io::Resul
     fsync_file(file)
 }
 
+/// Process-wide test-only durability-barrier fault registry keyed by path.
+/// Guarded by a mutex for rare test arm/disarm writes; `ARMED_BARRIER_FAULT_COUNT`
+/// is the atomic fast path so production barrier reads avoid locking when zero.
 static ARMED_BARRIER_FAULTS: std::sync::Mutex<Vec<(PathBuf, FaultScope)>> =
     std::sync::Mutex::new(Vec::new());
 

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/recover/tests.md`
-
 use std::cell::Cell;
 #[cfg(unix)]
 use std::cell::RefCell;

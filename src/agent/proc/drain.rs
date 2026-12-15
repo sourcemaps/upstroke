@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/proc/drain.md`
-
 //! Bounded output capture with a joined nonblocking pipe worker.
 //!
 //! The reader retains at most the byte limit while draining excess output.

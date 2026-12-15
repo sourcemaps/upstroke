@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/profiled.md`
-
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;

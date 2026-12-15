@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/invocation.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -348,7 +346,7 @@ mod tests {
     const SEQUENCES: [u32; 3] = [0, 1, 12];
     const ORDINALS: [u32; 3] = [0, 5, 15];
     const ROLE_INDEXES: [u32; 3] = [0, 1, 11];
-    const AGENTS: [&str; 3] = ["claude-code", "copilot", "codex"];
+    const AGENTS: [&str; 4] = ["claude-code", "copilot", "codex", "antigravity"];
 
     fn attempt_roles() -> Vec<AttemptRole> {
         let mut roles = vec![AttemptRole::Worker];
@@ -415,7 +413,7 @@ mod tests {
     const fn grid_size() -> usize {
         let attempt_form = KEYS.len() * GENERATIONS.len() * ATTEMPTS.len() * 10 * ORDINALS.len();
         let sequence_form = SEQUENCES.len() * 9 * ORDINALS.len();
-        let probe_form = 4 * ORDINALS.len();
+        let probe_form = (1 + AGENTS.len()) * ORDINALS.len();
         attempt_form + sequence_form + probe_form
     }
 
@@ -427,7 +425,7 @@ mod tests {
         assert_eq!(BTreeSet::from(SEQUENCES).len(), 3);
         assert_eq!(BTreeSet::from(ORDINALS).len(), 3);
         assert_eq!(BTreeSet::from(ROLE_INDEXES).len(), 3);
-        assert_eq!(BTreeSet::from(AGENTS).len(), 3);
+        assert_eq!(BTreeSet::from(AGENTS).len(), 4);
         assert_eq!(attempt_roles().len(), 10, "worker + 3 indexed roles x 3");
         assert_eq!(
             attempt_roles().iter().collect::<BTreeSet<_>>().len(),
@@ -435,9 +433,9 @@ mod tests {
             "ten distinct roles, not ten values of one"
         );
         assert_eq!(sequence_roles().len(), 9, "3 indexed roles x 3, no worker");
-        assert_eq!(probe_targets().len(), 4, "shell + one per agent");
+        assert_eq!(probe_targets().len(), 5, "shell + one per agent");
         assert_eq!(grid().len(), grid_size());
-        assert_eq!(grid_size(), 903);
+        assert_eq!(grid_size(), 906);
     }
 
     #[test]
@@ -481,7 +479,7 @@ mod tests {
             })
             .map(|id| id.render())
             .collect();
-        assert_eq!(targets.len(), 4, "form 3: Shell plus one Agent(name) each");
+        assert_eq!(targets.len(), 5, "form 3: Shell plus one Agent(name) each");
         assert_eq!(attempt.len() + sequence.len() + 2, 9, "nine members");
     }
 

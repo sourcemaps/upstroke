@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/repair.md`
-
 use crate::error::UpstrokeError;
 use crate::ir::{QuestionKind, Tier};
 use crate::topology::events::{

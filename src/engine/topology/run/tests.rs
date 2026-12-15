@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/run/tests.md`
-
 use super::*;
 use crate::topology::events::{AttemptNumber, DerivedOutcome, GenerationId};
 use crate::topology::registry::TaskKey;
@@ -155,21 +153,157 @@ fn a_refusal_names_the_branch_and_says_whether_anything_happened() {
     }
 }
 
-#[test]
-fn every_driver_append_propagates_its_error() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/topology/run.rs"),
-    )
-    .expect("the driver's own source");
-    let code = crate::effects::production_code(&source);
-
-    assert!(
-        code.len() * 10 > source.len(),
-        "the production region is {} of {} bytes — a census over a fraction of a \
-         file reports zero for the part it never read",
+fn blanked_bytes(source: &str, code: &str) -> usize {
+    assert_eq!(
+        code.len(),
+        source.len(),
+        "a production region of {} bytes against {} of source did not blank in place, so \
+         every line number derived from an offset into it names a different line",
         code.len(),
         source.len()
     );
+    source
+        .as_bytes()
+        .iter()
+        .zip(code.as_bytes())
+        .filter(|(from, to)| from != to)
+        .count()
+}
+
+fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: usize) {
+    let blanked = blanked_bytes(source, code);
+    assert!(
+        blanked > 0,
+        "nothing was blanked out of {file}'s {} bytes. Either the file carries no comment \
+         and no literal, or the blanker has stopped removing them — and the second reads \
+         exactly like a clean file to every needle below",
+        source.len()
+    );
+    let source_non_ws = source
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    let retained_non_ws = code
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    assert!(
+        retained_non_ws * retained_floor > source_non_ws,
+        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
+         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
+         for the part it never read"
+    );
+}
+
+#[test]
+fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
+    let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+        let payload = result.expect_err("expected assert_blanked_region to panic");
+        if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::new()
+        }
+    };
+
+    for (label, fixture) in [
+        (
+            "line comment",
+            "// a line comment\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "block comment",
+            "/* a block comment */\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "string literal",
+            "fn go() -> &'static str { \"a string literal\" }\n",
+        ),
+        (
+            "cfg(test) item",
+            "fn go() -> usize { 1 }\n#[cfg(test)]\nmod fixture { fn one() -> usize { 1 } }\n",
+        ),
+    ] {
+        let region = crate::effects::production_code(fixture);
+        assert_eq!(
+            region.len(),
+            fixture.len(),
+            "{label}: the region function is length-preserving by contract"
+        );
+        assert!(
+            blanked_bytes(fixture, &region) > 0,
+            "{label}: removable text was left standing: {region:?}"
+        );
+    }
+
+    const NOTHING_REMOVABLE: &str = "fn go() -> usize {\n\
+                                     1 + 1\n\
+                                     }\n";
+    let nothing = crate::effects::production_code(NOTHING_REMOVABLE);
+    assert_eq!(
+        blanked_bytes(NOTHING_REMOVABLE, &nothing),
+        0,
+        "a source with nothing removable in it must count zero, or the guard the censuses \
+         open with is true of every input and proves nothing: {nothing:?}"
+    );
+    assert!(
+        nothing.len() * 10 > NOTHING_REMOVABLE.len(),
+        "the old length ratio is satisfied by a region that blanked nothing, which is \
+         why it could not stand in for a blanked-region count"
+    );
+
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 10);
+    }));
+    assert!(
+        msg.contains("nothing was blanked"),
+        "zero-blanked control must trip the blanked > 0 check, got: {msg}"
+    );
+
+    const ALL_COMMENT: &str = "// only a comment\n";
+    let all_comment = crate::effects::production_code(ALL_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("all_comment.rs", ALL_COMMENT, &all_comment, 10);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "all-comment control must trip the retained-floor check, got: {msg}"
+    );
+
+    const MOSTLY_COMMENT: &str = "// a long comment padding out the file\nfn f(){}\n";
+    let mostly_comment = crate::effects::production_code(MOSTLY_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("mostly_comment.rs", MOSTLY_COMMENT, &mostly_comment, 2);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "partial-retained control must trip the proportional floor check, got: {msg}"
+    );
+
+    const WITH_COMMENT: &str = "// c\nfn go() -> usize { 1 }\n";
+    let mut longer = crate::effects::production_code(WITH_COMMENT);
+    longer.push(' ');
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("longer.rs", WITH_COMMENT, &longer, 10);
+    }));
+    assert!(
+        msg.contains("did not blank in place"),
+        "mismatched-length control must trip the length check, got: {msg}"
+    );
+}
+
+#[test]
+fn every_driver_append_propagates_its_error() {
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
+    let code = crate::effects::production_code(&source);
+
+    assert_blanked_region(FILE, &source, &code, 10);
 
     let needle = "self.emit(";
     let mut sites = 0;
@@ -214,18 +348,14 @@ fn every_driver_append_propagates_its_error() {
 
 #[test]
 fn the_loop_selects_through_one_function() {
-    let source = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/topology/run.rs"),
-    )
-    .expect("the driver's own source");
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
     let code = crate::effects::production_code(&source);
 
-    assert!(
-        code.len() * 10 > source.len(),
-        "the production region is {} of {} bytes",
-        code.len(),
-        source.len()
-    );
+    assert_blanked_region(FILE, &source, &code, 10);
 
     let calls = |needle: &str| {
         code.match_indices(needle)
@@ -454,13 +584,7 @@ fn the_frozen_pool_table_is_read_through_one_seam() {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
             .expect("a source file");
     let code = crate::effects::production_code(&source);
-    assert!(
-        code.len() * 2 > source.len(),
-        "the production region of {FILE} is {} of {} bytes, so a count over it says little about \
-         the file",
-        code.len(),
-        source.len()
-    );
+    assert_blanked_region(FILE, &source, &code, 2);
 
     use crate::effects::census_domain::{Call, production_calls};
 
@@ -595,15 +719,43 @@ fn both_attempt_started_arms_take_their_pool_from_an_authority() {
     );
 }
 
+fn doc_before(source: &str, anchor: &str) -> String {
+    let normalized = source.replace("\r\n", "\n");
+    let before = normalized
+        .split_once(anchor)
+        .unwrap_or_else(|| panic!("run.rs carries no {anchor:?}"))
+        .0;
+    let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
+    let mut lines: Vec<&str> = Vec::new();
+    for line in before.lines().rev() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("///").or_else(|| t.strip_prefix("//")) {
+            lines.push(rest);
+        } else if t.starts_with("#[") && lines.is_empty() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    lines.reverse();
+    lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
+    const SOURCE: &str = include_str!("../run.rs");
 
-    let settled = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with("`pub enum Progress` › `Settled {`"))
-        .expect("the notes carry the `Settled {` heading the branch summary sits under");
-    let settled = settled.split_whitespace().collect::<Vec<_>>().join(" ");
+    let settled = doc_before(SOURCE, "    Settled {\n        key: TaskKey,");
+    let crlf = SOURCE.replace("\r\n", "\n").replace('\n', "\r\n");
+    assert_eq!(
+        doc_before(&crlf, "    Settled {\n        key: TaskKey,"),
+        settled,
+        "doc_before must read identically under CRLF"
+    );
 
     for (proposition, pin) in [
         (
@@ -642,16 +794,10 @@ fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
 
 #[test]
 fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const ARM: &str = "`pub const fn disposition(self) -> Disposition` › `Self::";
+    const SOURCE: &str = include_str!("../run.rs");
+    const ARM: &str = "Self::";
 
-    let section = |heading: &str| -> String {
-        NOTES
-            .split("\n## ")
-            .find(|section| section.starts_with(heading))
-            .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_else(|| panic!("the notes carry no {heading:?} heading"))
-    };
+    let section = |anchor: &str| -> String { doc_before(SOURCE, anchor) };
 
     for (branch, variant, states, retired) in [
         (
@@ -710,7 +856,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
             branch.label()
         );
 
-        let notes = section(&format!("{ARM}{variant} => Disposition::Performed,`"));
+        let notes = section(&format!("{ARM}{variant} => Disposition::Performed,"));
         for (proposition, pin) in states {
             assert!(
                 notes.contains(pin),
@@ -728,7 +874,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
         }
     }
 
-    let partly = section("`pub enum Disposition` › `PartlyImplemented {`");
+    let partly = section("    PartlyImplemented {");
     assert!(
         partly.contains("No branch is `PartlyImplemented` today"),
         "the `PartlyImplemented` section must say the variant has no \
@@ -744,14 +890,8 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
 
 #[test]
 fn the_closure_notes_say_what_closure_does_under_concurrency_and_what_it_still_refuses() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const HEADING: &str = "`pub const fn disposition(self) -> Disposition` › `Self::Closure => Disposition::Performed,`";
-
-    let closure = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    const SOURCE: &str = include_str!("../run.rs");
+    let closure = doc_before(SOURCE, "Self::Closure => Disposition::Performed,");
     for (proposition, pin) in [
         (
             "closure under concurrency is phase 4's, in `close_run`",
@@ -789,14 +929,11 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     use crate::engine::topology::integrate::Verified;
     use crate::topology::events::SequenceId;
 
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const HEADING: &str = "`impl Verification for IntegrationCx<'_, '_>` › `Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {`";
-
-    let arm = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    const SOURCE: &str = include_str!("../run.rs");
+    let arm = doc_before(
+        SOURCE,
+        "Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {",
+    );
     for (proposition, pin) in [
         (
             "a registry another process is half-way through writing never reaches this arm",
@@ -857,11 +994,11 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
             "the outage carries what Git said: {detail}"
         ),
         Ok(Verified::Judged(_)) => {
-            panic!("the mapping the notes state: a Git error in a verification is not judged")
+            panic!("a Git error in a verification must not be mapped to Verified::Judged")
         }
         Err(error) => panic!(
-            "the mapping the notes state: a Git error in a verification's judgement is an outage \
-             of its sequence, not an error that ends the command: {error}"
+            "a Git error in a verification's judgement must map to Verified::Unavailable (an \
+             outage of its sequence), not an error that ends the command: {error}"
         ),
     }
 
@@ -879,8 +1016,8 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     match refused {
         Err(crate::error::UpstrokeError::RegistryRefused { .. }) => {}
         Ok(Verified::Unavailable { detail, .. }) => panic!(
-            "the mapping the notes state: a registry refusal is never an outage of the sequence, \
-             and this one was mapped to one: {detail}"
+            "a registry refusal is never an outage of the sequence, and this one was mapped to \
+             Verified::Unavailable: {detail}"
         ),
         Ok(Verified::Judged(_)) => panic!("a registry refusal is not a verdict"),
         Err(error) => panic!("the registry refusal is passed on as it is, not as {error:?}"),

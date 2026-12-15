@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/validate.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
@@ -95,10 +93,41 @@ impl CapturedInputs {
     }
 }
 
+/// Snapshots the plan and configuration files `opts` names, then analyzes them with
+/// `analyze_captured`.
+///
+/// # Errors
+///
+/// Fails as `analyze_captured` does. Taking the snapshots cannot fail: a read error is kept in
+/// the snapshot and reported when the analysis reads it.
 pub fn analyze(opts: &ValidateOptions) -> Result<Analysis, UpstrokeError> {
     analyze_captured(&CapturedInputs::capture(opts), opts)
 }
 
+/// Analyzes captured inputs into the parsed plan, the loaded configuration, each task's routing
+/// chain and the gates.
+///
+/// Along the way it checks the task graph and the pins. On a fresh run (`EngineLimits::Fresh` or
+/// `EngineLimits::Topology`) it also checks the Antigravity worker efforts. A resume skips that
+/// check: it keeps the bindings and efforts its run recorded, which today's configuration may no
+/// longer match, and the adapter still checks each command it builds. Gates come from the
+/// configuration when it defines them, else `gates::derive` finds them under `opts.config_root`.
+/// Every warning gathered on the way is returned in the result.
+///
+/// # Errors
+///
+/// - `UpstrokeError::Io` when the plan file was absent, could not be read, or is not UTF-8.
+/// - `UpstrokeError::Parse` when no plan adapter recognizes the plan or it yields no tasks.
+/// - The configuration's own error when it does not load (see `config::load_captured`).
+/// - `UpstrokeError::Validation` for a duplicate task id, a dependency on an unknown id, or a
+///   dependency cycle.
+/// - `UpstrokeError::Config`, naming the repository configuration path, when a pin names an
+///   agent with no adapter in this build.
+/// - `UpstrokeError::Refused` when, on a fresh run, an Antigravity model in a task's routing
+///   chain does not support the implementation effort of its tier.
+///
+/// A parse refusal, and every error after the plan parses, carries the warnings gathered so far
+/// as `UpstrokeError::WithWarnings` when there are any.
 pub fn analyze_captured(
     captured: &CapturedInputs,
     opts: &ValidateOptions,
@@ -129,6 +158,15 @@ pub fn analyze_captured(
         .iter()
         .map(|t| route::resolve(t, &config))
         .collect();
+    let fresh = matches!(
+        opts.engine_limits,
+        config::EngineLimits::Fresh | config::EngineLimits::Topology
+    );
+    if fresh {
+        if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
+            return Err(error.with_warnings(all_warnings));
+        }
+    }
     let gates_from_config = config.gates.is_some();
     let gates = match &config.gates {
         Some(configured) => configured
@@ -186,6 +224,43 @@ fn check_pin_adapters(
     Ok(())
 }
 
+fn check_worker_efforts(
+    plan: &Plan,
+    chains: &[ResolvedChain],
+    config: &Config,
+) -> Result<(), UpstrokeError> {
+    for (task, chain) in plan.tasks.iter().zip(chains) {
+        for rung in &chain.rungs {
+            if rung.binding.agent != agent::antigravity::ADAPTER_ID {
+                continue;
+            }
+            let model = &rung.binding.model;
+            let effort = config.implementation_effort(rung.tier);
+            agent::antigravity::validate_effort(model, Some(effort)).map_err(|refusal| {
+                UpstrokeError::Refused {
+                    message: format!(
+                        "task `{}` cannot run at tier `{}`: {refusal}",
+                        task.id, rung.tier
+                    ),
+                }
+            })?;
+        }
+    }
+    Ok(())
+}
+
+/// Validates the plan and configuration `opts` names and builds its `Report`.
+///
+/// The report holds a row per task, from its routing chain and any second opinion, plus the
+/// strategy, capacity, review and effort echoes and the gate names. Reviews are planned by
+/// `review::plan_for` over the built-in adapters. Gate resolution is previewed into the warnings,
+/// and pool capacity is gathered only when pools are configured; neither can fail the call.
+///
+/// # Errors
+///
+/// Fails as `analyze` does, or with the `UpstrokeError::Refused` that `review::plan_for` returns,
+/// which then carries the warnings gathered so far as `UpstrokeError::WithWarnings` when there
+/// are any.
 pub fn run(opts: &ValidateOptions) -> Result<Report, UpstrokeError> {
     let analysis = analyze(opts)?;
     let mut warnings = analysis.warnings;
@@ -1070,6 +1145,194 @@ mod tests {
                 .find(|line| line.starts_with("effort:"))
                 .expect("effort line");
             assert_eq!(actual, expected, "case {name}:\n{rendered}");
+        }
+    }
+
+    const WIDGET_PLAN: &str =
+        "## Implement a widget\n<!-- upstroke: id=widget kind=implement depends= -->\n";
+
+    fn opts_with(plan: &str, config: &str) -> Fixture {
+        let mut fixture = opts("unused");
+        let plan_path = fixture.config_root.join("plan.md");
+        fs::write(&plan_path, plan).expect("plan");
+        fs::write(fixture.config_root.join("upstroke.toml"), config).expect("config");
+        fixture.plan_path = plan_path;
+        fixture
+    }
+
+    fn antigravity_config(routing: &str, carbon: &str, neon: &str) -> String {
+        format!(
+            "{routing}\n\
+             [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"gemini-4-carbon\"\n\
+             {carbon}\n\
+             [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n\
+             {neon}\n"
+        )
+    }
+
+    fn refused<T: std::fmt::Debug>(outcome: Result<T, UpstrokeError>) -> String {
+        match outcome {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => panic!("an unsupported effort must be refused: {other:?}"),
+        }
+    }
+
+    fn assert_names(message: &str, parts: &[&str]) {
+        for part in parts {
+            assert!(message.contains(part), "must name {part}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_unsupported_antigravity_review_effort_is_refused_before_its_workers_can_run() {
+        let options = opts_with(
+            WIDGET_PLAN,
+            &antigravity_config(
+                "[routing]\nimplement = { chain = [\"mid\"], attempts_per = 1 }\n\
+                 review = { tier = \"frontier\", cross_family = false }\n\n\
+                 [routing.effort]\nreview = \"max\"\n",
+                "",
+                "effort = \"xhigh\"",
+            ),
+        );
+        let analysis = analyze(&options).expect("the worker's own effort is supported");
+        assert_eq!(analysis.chains[0].rungs[0].binding.model, "gemini-4-carbon");
+        assert_names(
+            &refused(run(&options)),
+            &[
+                "`primary` review role",
+                "`gemini-4-neon`",
+                "effort `max`",
+                "`[routing.effort]`",
+                "`[[pins]]`",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_unsupported_antigravity_worker_effort_is_refused_naming_its_task_and_tier() {
+        for (tier, level, names) in [
+            (
+                "frontier",
+                "max",
+                [
+                    "task `widget` cannot run at tier `frontier`",
+                    "`gemini-4-neon`",
+                    "effort `max`",
+                    "supported levels: low, medium, high, xhigh.",
+                ],
+            ),
+            (
+                "mid",
+                "xhigh",
+                [
+                    "task `widget` cannot run at tier `mid`",
+                    "`gemini-4-carbon`",
+                    "effort `xhigh`",
+                    "supported levels: low, medium, high.",
+                ],
+            ),
+        ] {
+            let routing = format!(
+                "[routing]\nimplement = {{ chain = [\"{tier}\"] }}\n\n\
+                 [routing.effort]\nimplementation = \"{level}\"\n"
+            );
+            let options = opts_with(WIDGET_PLAN, &antigravity_config(&routing, "", ""));
+            let captured = CapturedInputs::capture(&options);
+            assert_names(&refused(analyze_captured(&captured, &options)), &names);
+            assert_names(&refused(run(&options)), &names);
+        }
+    }
+
+    #[test]
+    fn a_later_task_is_refused_at_a_later_rung_and_keeps_the_plans_warnings() {
+        let options = opts_with(
+            "## Note it down\n<!-- upstroke: id=note kind=docs depends= -->\n\n\
+             ## Implement a widget\n\
+             <!-- upstroke: id=widget kind=implement depends= wibble=x -->\n",
+            &antigravity_config("", "", "effort = \"max\""),
+        );
+        let error = analyze(&options).expect_err("gemini-4-neon does not support `max`");
+        let UpstrokeError::WithWarnings(bundle) = &error else {
+            panic!("the plan's warning must accompany the refusal: {error:?}");
+        };
+        assert!(matches!(
+            bundle.error.as_ref(),
+            UpstrokeError::Refused { .. }
+        ));
+        assert_names(
+            &bundle.error.to_string(),
+            &[
+                "task `widget` cannot run at tier `frontier`",
+                "effort `max`",
+            ],
+        );
+        assert_names(
+            &bundle.warnings.join("\n"),
+            &["unknown annotation attribute `wibble`"],
+        );
+    }
+
+    #[test]
+    fn only_a_fresh_run_is_refused_for_an_unsupported_antigravity_worker_effort() {
+        let mut options = opts_with(
+            WIDGET_PLAN,
+            "[routing]\nimplement = { chain = [\"small\"] }\n\n\
+             [[pins]]\ntier = \"small\"\nagent = \"antigravity\"\n\
+             model = \"gemini-4-hydrogen\"\neffort = \"max\"\n",
+        );
+        let captured = CapturedInputs::capture(&options);
+
+        for limits in [config::EngineLimits::Fresh, config::EngineLimits::Topology] {
+            options.engine_limits = limits;
+            assert_names(
+                &refused(analyze_captured(&captured, &options)),
+                &[
+                    "task `widget` cannot run at tier `small`",
+                    "`gemini-4-hydrogen`",
+                    "effort `max`",
+                    "supported levels: low, medium, high, xhigh.",
+                ],
+            );
+        }
+
+        for limits in [
+            config::EngineLimits::SequentialResume,
+            config::EngineLimits::SequentialResumeWithRecordedGates,
+            config::EngineLimits::TopologyResume,
+        ] {
+            options.engine_limits = limits;
+            let analysis = analyze_captured(&captured, &options)
+                .unwrap_or_else(|error| panic!("{limits:?} re-checked today's pin: {error}"));
+            assert_eq!(
+                analysis.chains[0].rungs[0].binding.model, "gemini-4-hydrogen",
+                "{limits:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_antigravity_worker_and_review_efforts_pass_validation() {
+        for (routing, carbon, neon) in [
+            ("", "", ""),
+            ("", "effort = \"high\"", "effort = \"xhigh\""),
+            (
+                "[routing.effort]\nimplementation = \"high\"\nreview = \"xhigh\"\n",
+                "",
+                "",
+            ),
+        ] {
+            let config = antigravity_config(routing, carbon, neon);
+            let report = run(&opts_with(WIDGET_PLAN, &config))
+                .unwrap_or_else(|error| panic!("{error}\n{config}"));
+            assert_names(
+                &report.rows[0].chain,
+                &[
+                    "mid(default)=antigravity/gemini-4-carbon(pin)",
+                    "frontier(default)=antigravity/gemini-4-neon(pin)",
+                ],
+            );
+            assert_names(&report.review, &["review: antigravity/gemini-4-neon"]);
         }
     }
 

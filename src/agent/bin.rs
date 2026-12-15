@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/agent/bin.md`
-
 #![cfg_attr(not(test), forbid(clippy::disallowed_methods))]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
@@ -156,11 +154,12 @@ mod tests {
             ),
             "1.0.78"
         );
+        assert_eq!(extract_version("1.5.30\n"), "1.5.30");
     }
 
     #[test]
     fn a_named_cli_carries_no_location() {
-        for name in ["claude", "codex", "copilot"] {
+        for name in ["claude", "codex", "copilot", "agy"] {
             let spec = Invocation::named(name)
                 .spec(&["--version".to_owned()])
                 .expect("a bare name is always representable as a String");

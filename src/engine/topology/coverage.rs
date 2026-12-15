@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/coverage.md`
-
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};

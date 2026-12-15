@@ -12,11 +12,14 @@ source, documentation, workflows, release machinery and this file.
    Review evidence, Risk and rollback, Review finding ledger — and
    `.github/scripts/validate-pr-body.sh` rejects anything else. Run it against your body before
    pushing.
-3. **Run the ten-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
+3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
    the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
-   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest`, on
-   every pull request, push and merge-queue entry -- the MSRV matrix, the six
-   Bash gates) and `upstroke-pr-policy` (title, body sections, ledger). A
+   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
+   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and full-matrix
+   pull request; on a pull request touching exclusively allowlisted non-Rust docs, finding records,
+   or policy/shell-gate scripts, `classify` + `findings-gates` run the five Bash gates while the merge
+   queue still runs the full native matrix, Repository rules) and
+   `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
    queue (Repository rules): the queue builds the entry on `master`'s head and runs both
    contexts there (step 7), so update it only when the change needs what `master` gained.
@@ -29,7 +32,9 @@ source, documentation, workflows, release machinery and this file.
    passing-test floor of 1700; the shares sum to it. A test runs in exactly one shard: each
    shard runs the tests whose names contain any of its filters and none of the filters of the
    shards before it, and the last takes what no filter names.
-   `upstroke-ci` requires the job, which passes only when all twenty-two shards do. From 2026-09-01
+   `upstroke-ci` requires the job on every full run (every push, merge-queue entry, and
+   full-matrix pull request), and `test-windows-hosted` passes only when all twenty-two
+   shards do. From 2026-09-01
    to 2026-11-20 the suite ran on an ephemeral self-hosted guest unless the run was sent to
    `windows-latest`: the merge queue's entries ran there from 2026-09-16 until its October
    timeouts, and from 2026-11-12 a `pick-windows-home` job could send any run to
@@ -134,11 +139,19 @@ source, documentation, workflows, release machinery and this file.
    - A relevant finding that is not serious is fixed at the author's discretion or logged as tech
      debt: a ledger row with a stable id, an honest failure sequence, and disposition `deferred`
      or `accepted-risk`. A P3, in every lane, may be recorded as `accepted-risk`, by the owner's
-     ruling of 2026-11-13: it is filed under `findings/` like every open finding, with
-     `disposition: accepted-risk`, and the audit accepts it without the owner's read, provided its
-     ledger row records the review's severity. A P2 or higher recorded as `accepted-risk` is still
-     the owner's call. The two rules that
-     outrank the label (below) are unchanged, so a witnessed or `MUST` P3 is still fixed.
+     ruling of 2026-11-13 (amended 2026-12-14, superseding `PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` for
+     non-`security-trust` P3 nits): when the review JSON explicitly classifies an unwitnessed,
+     non-`MUST` P3 in one of the seven non-`security-trust` categories and the pull request body's
+     ledger row records that same severity and category, the ledger row is the permanent record and
+     no file under `findings/` is required (keep `findings/` for `deferred` backlog work,
+     `security-trust` findings, P3 `accepted-risk` rows from uncategorised reviews, and P2+
+     `accepted-risk` rows); the audit accepts it without the owner's read. An uncategorised review
+     (a review JSON omitting `category`, or a prose review) or a `security-trust` P3 recorded as
+     `accepted-risk` still requires one file under `findings/` like every other tracked open
+     finding, and on an `accepted-risk` row any category disagreement between review JSON and
+     ledger row blocks as `category-mismatch`. A P2 or higher recorded as `accepted-risk` is still
+     the owner's call. The two rules that outrank the label (below) are unchanged, so a witnessed or
+     `MUST` P3 is still fixed.
    - A finding that is **not relevant to the change** — pre-existing, out of scope, or against an
      unswept file under a transitional standard (`standards/SWEEP.md`) — is logged the same way or
      `rejected` with the reason, and blocks nothing.
@@ -148,12 +161,15 @@ source, documentation, workflows, release machinery and this file.
      showing the evidence invalid: a `MUST` the code does not breach, a witness that does not
      reproduce on the head.
 
-   **Every open finding gets its own file, and the file is deleted when it is resolved.** One file
+   **Every deferred finding (and every `security-trust`, uncategorised, or P2+ `accepted-risk`
+   finding) gets its own file, and the file is deleted when it is resolved.** One file
    per finding, never one per pull request and never one per review pass: a pass that returns six
-   findings produces six files. Severity leads the filename so `findings/` sorts worst
-   first and an `ls` is the outstanding work; name and shape them as `findings/README.md`
-   states. A finding fixed before merge needs no file at all — the body's ledger row is its
-   permanent record, and that row is required whatever the disposition. The same ledger up to
+   deferred findings produces six files. Severity leads the filename so `findings/` sorts worst
+   first and an `ls` is the tracked open-finding queue; name and shape them as `findings/README.md`
+   states. A finding fixed before merge, or an unwitnessed, non-`MUST` P3 that both the review JSON
+   and its `accepted-risk` ledger row classify in a non-`security-trust` category, needs no file at
+   all — the body's ledger row is its permanent record, and that row is required whatever the
+   disposition. The same ledger up to
    2026-09-04, closed to new sections, left master on 2026-11-24 and is read at
    `48f2af7a:reviews/FINDINGS.md` since; its section numbers are cited from source and design and
    do not move.
@@ -356,7 +372,7 @@ those rounds invented, and record what it was for as a finding carrying its prop
 
 Neither signal is a licence to abandon a real defect. A relevant serious P1 is fixed and
 re-reviewed under step 5 whatever the signals say, and what a narrowing drops is preserved where
-step 5 puts any open finding: one file each under `findings/`, saying what the change that
+step 5 puts tracked open findings: one file each under `findings/`, saying what the change that
 takes it up should do. A pull request that does not merge carries nothing into the tree by itself,
 so those files land through a change of their own. What a signal costs is a paragraph. A loop
 neither signal catches is still a loop, so these are a floor and not a detector.
@@ -366,11 +382,17 @@ record.
 
 ### Tech debt sweeps
 
-Logged rows are swept, not forgotten, at three points: before any release tag or crates.io publish,
-where every open `accepted-risk` and `deferred` row is re-triaged and the release notes name what
-ships open; at each integration checkpoint merge; and on owner call. A sweep fixes a row, re-accepts
-it dated, or converts it to a tracked follow-up; a row re-accepted twice carries the owner's dated
-note saying why it stays.
+Tracked open findings under `findings/` — every file in that directory (`deferred` findings,
+`security-trust` `accepted-risk` findings, P3 `accepted-risk` findings filed from uncategorised
+reviews or prior to this amendment, and P2+ `accepted-risk` findings) — are swept, not forgotten, at
+three points: before any release tag or crates.io publish, where every tracked open row in
+`findings/` is re-triaged and the release notes name what ships open from that queue; at each
+integration checkpoint merge; and on owner call. A sweep fixes a row, re-accepts it dated, or
+converts it to a tracked follow-up; a row re-accepted twice carries the owner's dated note saying
+why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay recorded in
+their originating pull request's ledger table and are outside the `findings/` queue, the release
+tech-debt sweep, and release-notes enumeration (amending the earlier
+`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement).
 
 ### Review finding ledger
 
@@ -420,10 +442,34 @@ requirement stands, and step 7 is the owner's merge commit on a head whose own c
 green; auto-merge is enabled on the repository in the same change as the queue rule. A tag ruleset on `refs/tags/v*` blocks updates and deletions
 with no bypass. Required-check names are API: to rename one, land the replacement, observe it on a
 pull request, update the ruleset, then remove the old requirement. The workflow trigger contract
-is fixed too: `ci.yml` runs on `push`, `pull_request` and `merge_group`, and `pr-policy.yml` on
-`pull_request` and `merge_group`, each with the branch list exactly `[master]` and nothing else. A
+is fixed too: `ci.yml` runs on `push`, `pull_request` (`types: [opened, synchronize, reopened]` —
+omitting `edited` because workflow-level concurrency cancels in-flight runs before job `if:`
+evaluates, so PR title/body edits re-run `pr-policy.yml` without cancelling or repeating full CI on
+an unchanged commit; because GitHub also emits `edited` on base-branch retargets, a PR retargeted
+to `master` receives `upstroke-pr-policy` only and fails closed on missing `upstroke-ci` until a
+push or close/reopen triggers a fresh CI run) and `merge_group`, and `pr-policy.yml` on
+`pull_request` (including `edited` and `ready_for_review`, with `cancel-in-progress: false` so
+back-to-back edits and ready transitions queue instead of cancelling an in-flight check) and
+`merge_group`, each with the branch
+list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` runs a fail-closed
+`classify` job (`.github/scripts/classify-ci-paths.sh`): as the narrow exception to running
+every native Rust/OS leg pre-review, when every changed path in the diff is in the strict
+allowlist (regular 100644 top-level finding records `findings/P[0-3]_*.md`, modified-only core docs
+excluding `README.md` with `MAINTAINING.md` mirrored by `test-docs-consistency.sh` C7,
+`standards/*.md` excluding deletion of `02_standards_automated_baseline.md`,
+design docs excluding the three Rust-compiled files
+`design/15_design_event_log_resume_run_layout.md`, `design/25_design_export_decisions_schema.md`,
+and `design/27_design_capacity_protocol.md`, or regular `scripts/*.{sh,py}` /
+`.github/scripts/*.sh` excluding `classify-ci-paths.sh` itself — never symlinks, executables on
+markdown, Windows reserved device names, `.github/workflows/*`, `fixtures/*`, or Rust files),
+`findings-gates` (emitting `mode=findings_only` for check-name stability) runs all five shell gates
+in place of the Rust compile and OS test jobs while
+`upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
+`master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull
-request and every queue entry whose base is `master`, and a pull request targeting any other branch
+request opened, pushed, or reopened against `master` and every queue entry (a PR retargeted to
+`master` gets `upstroke-pr-policy` immediately and requires a push or close/reopen for
+`upstroke-ci`), and a pull request targeting any other branch
 receives neither and, if they are required there, waits on checks that never arrive.
 `test-docs-consistency.sh` pins the two workflows against its own copy of that list; it does not
 read this file, so changing the contract is a change to this file and to the gate together.
@@ -597,9 +643,12 @@ request's lane from its branch prefix alone, counts only the owner's review comm
 bound to that head is the enqueue itself, which names the commit), and with `--enqueue` adds
 each ready pull request to the queue in the order its arguments give, so the caller states the
 priority. A finding a lane need not fix is filed, one file per finding under `findings/`, with a
-`deferred` ledger row, or, for an unwitnessed, non-`MUST` P3, an `accepted-risk` row recording the
-review's own severity, which the audit accepts without the owner's read. A witnessed defect or a
-`MUST` deviation is fixed whatever its label, as step 5 says.
+`deferred` ledger row; an unwitnessed, non-`MUST` P3 may instead take an `accepted-risk` row
+recording the review's own severity (and matching any category the review JSON declared), which the
+audit accepts without the owner's read — ledger-only with no `findings/` file required when both the
+review JSON and ledger row classify it in one of the seven non-`security-trust` categories, and
+requiring one `findings/` file when the review omits `category` or classifies it `security-trust`.
+A witnessed defect or a `MUST` deviation is fixed whatever its label, as step 5 says.
 
 **Trust boundary.** There is one trusted same-repository writer: the owner. A pull request can
 edit `ci.yml`, `pr-policy.yml` and the validators they run and still turn both contexts green, so

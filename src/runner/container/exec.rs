@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/exec.md`
-
 #![cfg_attr(not(test), forbid(clippy::disallowed_methods))]
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
@@ -326,11 +324,20 @@ pub struct ContainerRunner {
     worktree_lock: PathBuf,
 }
 
+/// Concurrency protocol for container reaper arming: one mutex over the reaper
+/// state. `cover` holds `state` across the fork on the first cover so a
+/// concurrent first launch waits for the reaper to be armed rather than racing
+/// past it without a backstop; it is never held while a container runs, and
+/// `Covered`'s drop takes it only to decrement `in_flight` / mark `unsettled`.
 #[derive(Default)]
 struct Reaping {
     state: Mutex<ReapingState>,
 }
 
+/// State protected by [`Reaping::state`]: `armed` holds the reaper backstop(s)
+/// and their label scope once armed; `in_flight` counts active covers;
+/// `unsettled` is sticky once any cover ends with a fate other than `Gone` or
+/// `NeverStarted` (or unwinds).
 #[derive(Default)]
 struct ReapingState {
     armed: Option<Armed>,

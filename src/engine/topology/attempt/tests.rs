@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/attempt/tests.md`
-
 use std::path::{Path, PathBuf};
 
 use super::*;
@@ -5680,14 +5678,35 @@ fn an_untracked_file_of_the_manifests_name_in_another_case_is_the_workers_where_
 
 #[test]
 fn the_registration_notes_keep_an_invocation_whose_process_is_unresolved() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/attempt.md");
-    const HEADING: &str = "`impl AttemptContext<'_>` › `fn execute(`";
+    const SOURCE: &str = include_str!("../attempt.rs");
+    const ANCHOR: &str = "pub fn execute(";
 
-    let execute = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    let before = SOURCE
+        .split_once(ANCHOR)
+        .unwrap_or_else(|| panic!("attempt.rs carries no {ANCHOR:?}"))
+        .0;
+    let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
+    let execute = before
+        .lines()
+        .rev()
+        .take_while(|line| {
+            let t = line.trim_start();
+            t.starts_with("///") || t.starts_with("//")
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|line| {
+            let t = line.trim_start();
+            t.strip_prefix("///")
+                .or_else(|| t.strip_prefix("//"))
+                .unwrap_or(t)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     for pin in [
         "failed with its process unresolved, which keeps the registration running and its pair \
          held until this process exits",

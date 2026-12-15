@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/status.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]

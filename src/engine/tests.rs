@@ -1,4 +1,3 @@
-//! Extended notes: `docs/internals/engine/tests.md`
 // LEGACY-EFFECT: this module is in the **frozen legacy section** of
 // `effects/allowlist.toml`, which carries its justification and the condition
 
@@ -4598,14 +4597,182 @@ fn a_worker_question_is_read_from_the_marker_onward() {
         worker_question(Some("Did some work.\nUPSTROKE-QUESTION: opaque or signed?")).as_deref(),
         Some("opaque or signed?")
     );
-
+    assert_eq!(
+        worker_question(Some(
+            "Did some work.\r\nUPSTROKE-QUESTION: opaque or signed?\r\n"
+        ))
+        .as_deref(),
+        Some("opaque or signed?")
+    );
     assert_eq!(
         worker_question(Some("UPSTROKE-QUESTION: which store?\nRedis or Postgres?")).as_deref(),
         Some("which store?\nRedis or Postgres?")
     );
+    assert_eq!(
+        worker_question(Some(
+            "Did some work.\nUPSTROKE-QUESTION:\nShould cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("Should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "UPSTROKE-QUESTION:\r\n\r\nWhich store?\r\nRedis or Postgres?"
+        ))
+        .as_deref(),
+        Some("Which store?\r\nRedis or Postgres?")
+    );
     assert_eq!(worker_question(Some("UPSTROKE-QUESTION:   ")), None);
+    assert_eq!(
+        worker_question(Some("Did some work.\nUPSTROKE-QUESTION:\n   \n")),
+        None
+    );
     assert_eq!(worker_question(Some("no marker here")), None);
     assert_eq!(worker_question(None), None);
+}
+
+#[test]
+fn inline_quoted_and_fenced_marker_mentions_do_not_trigger_a_question() {
+    assert_eq!(
+        worker_question(Some(
+            "Updated section 28 citing `UPSTROKE-QUESTION:` handling at src/engine/attempt.rs:592."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "I will end with the UPSTROKE-QUESTION: marker if I get stuck."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Quoted prompt rule:\n> UPSTROKE-QUESTION: should cursors be opaque?"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Summary:\n- UPSTROKE-QUESTION: not a live question\n  UPSTROKE-QUESTION: indented example"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Documented protocol:\n```text\nUPSTROKE-QUESTION: should we proceed?\n```\nAll tests pass."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Documented protocol:\n```text\nUPSTROKE-QUESTION: should we proceed?\n```"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Documented protocol:\r\n```text\r\nUPSTROKE-QUESTION: should we proceed?\r\n```   \r\n"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Trailing text does not close:\n```text\nUPSTROKE-QUESTION: first\n``` not a closing fence\nUPSTROKE-QUESTION: second\n```\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Tilde block:\n~~~\nUPSTROKE-QUESTION: ignored inside tilde fence\n~~~\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Nested fence:\n````markdown\n```\nUPSTROKE-QUESTION: still inside 4-tick fence\n````\nDone."
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "What I ran:\n\n- ```sh\n  cargo test\n  ```\n\n```\nUPSTROKE-QUESTION: quoted example after list fence\n```"
+        )),
+        None
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Inline ```UPSTROKE-QUESTION:``` mention.\nUPSTROKE-QUESTION: real question after inline ticks?"
+        ))
+        .as_deref(),
+        Some("real question after inline ticks?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "```UPSTROKE-QUESTION:```\nUPSTROKE-QUESTION: real question after backtick-in-info line?"
+        ))
+        .as_deref(),
+        Some("real question after backtick-in-info line?")
+    );
+}
+
+#[test]
+fn fences_in_lists_blockquotes_and_unclosed_blocks_do_not_hide_a_question() {
+    assert_eq!(
+        worker_question(Some(
+            "What I ran:\n\n- ```sh\n  cargo test\n  ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "What I ran:\n\n1. ```sh\n   cargo test\n   ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "> ```sh\n> cargo test\n> ```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "Here is the output:\n```text\nerror[E0308]: mismatched types\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "````markdown\nsome code\n```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "```markdown\nRun:\n```sh\ncargo test\n```\n```\n\nUPSTROKE-QUESTION: should cursors be opaque or signed?"
+        ))
+        .as_deref(),
+        Some("should cursors be opaque or signed?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "    ```text\nUPSTROKE-QUESTION: four-space indent is not a fence?"
+        ))
+        .as_deref(),
+        Some("four-space indent is not a fence?")
+    );
+    assert_eq!(
+        worker_question(Some(
+            "UPSTROKE-QUESTION: option A or B?\n\n```text\nUPSTROKE-QUESTION: fenced example inside question\n```"
+        ))
+        .as_deref(),
+        Some("option A or B?\n\n```text\nUPSTROKE-QUESTION: fenced example inside question\n```")
+    );
 }
 
 #[test]
@@ -4618,11 +4785,20 @@ fn an_echoed_marker_does_not_swallow_the_real_question() {
         Some("should cursors be opaque or signed?"),
         "last marker wins, matching the prompt and review.rs's verdict rule"
     );
+
+    let two_markers = "UPSTROKE-QUESTION: earlier draft question?\n\n\
+                       UPSTROKE-QUESTION: should cursors be opaque or signed?";
+    assert_eq!(
+        worker_question(Some(two_markers)).as_deref(),
+        Some("should cursors be opaque or signed?"),
+        "when two column-0 markers appear outside fences, the last marker wins"
+    );
 }
 
 #[test]
 fn an_outage_is_never_reclassified_as_a_question() {
     let quoting = "I will end with the UPSTROKE-QUESTION: marker if I get stuck.";
+    let genuine = "Partial output.\nUPSTROKE-QUESTION: opaque or signed?";
     let output = crate::agent::ProcessOutput {
         stdout: String::new(),
         stderr: String::new(),
@@ -4631,14 +4807,16 @@ fn an_outage_is_never_reclassified_as_a_question() {
         output_limited: false,
         duration: Duration::ZERO,
     };
-    for (status, expected) in [
-        (OutcomeStatus::RateLimited, FailureKind::RateLimited),
-        (OutcomeStatus::Timeout, FailureKind::Timeout),
-        (OutcomeStatus::AgentError, FailureKind::AgentError),
-    ] {
-        let outcome = fake_outcome(status, Some(quoting.to_owned()), "s0", None, Duration::ZERO);
-        let failure = evaluate_outcome(&outcome, &output).expect("still a failure");
-        assert_eq!(failure.kind, expected, "{status:?} must keep its own kind");
+    for detail in [quoting, genuine] {
+        for (status, expected) in [
+            (OutcomeStatus::RateLimited, FailureKind::RateLimited),
+            (OutcomeStatus::Timeout, FailureKind::Timeout),
+            (OutcomeStatus::AgentError, FailureKind::AgentError),
+        ] {
+            let outcome = fake_outcome(status, Some(detail.to_owned()), "s0", None, Duration::ZERO);
+            let failure = evaluate_outcome(&outcome, &output).expect("still a failure");
+            assert_eq!(failure.kind, expected, "{status:?} must keep its own kind");
+        }
     }
 
     let mut asked = fake_outcome(
@@ -19410,7 +19588,7 @@ fn a_schema_4_run_publishes_its_records_in_order_and_records_one_runner() {
 // One ignored test. It drives two schema-4 runs on the production `HostRunner` through the public entry points, asserts
 // of each what the PR12 witnesses above assert, and only then prints the runs'
 // raw records as bounded, numbered lines that a reader of the job log can
-// reconstruct and verify. The notes give the framing and what acceptance needs.
+// reconstruct and verify.
 
 /// [`OwnerWitness`] behind a source that can be shared. Production's
 /// `BuiltinAdapters` can be, so `engine::run` drives the concurrent driver; the
@@ -20034,8 +20212,8 @@ fn host_acceptance_record() {
 // It drives two schema-4 runs whose `[runner]` selects the container boundary
 // through the public entry points, on the production `ContainerRunner` over
 // the production runtime, which `engine::topology::entry::container_runtime`
-// observes while armed. The notes give the framing, the observation and what
-// acceptance needs.
+// observes while armed. The constants below define the record framing and
+// version.
 
 /// The first field of every line of the container record's framing.
 const CONTAINER_ACCEPTANCE_MARKER: &str = "UPSTROKE-CONTAINER-ACCEPTANCE-RECORD";

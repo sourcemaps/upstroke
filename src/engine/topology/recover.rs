@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/recover.md`
-
 use std::path::Path;
 
 use crate::config::RunnerSelection;

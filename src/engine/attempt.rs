@@ -1,13 +1,14 @@
-//! Extended notes: `docs/internals/engine/attempt.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
 
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
 
 use crate::agent::{AgentAdapter, proc};
 use crate::error::UpstrokeError;
@@ -496,10 +497,69 @@ pub(super) fn evaluate_outcome(
     }
 }
 
+fn has_closing_fence(tail: &str) -> bool {
+    let trimmed = tail.trim_end_matches([' ', '\t']);
+    trimmed.ends_with("```") || trimmed.ends_with("~~~")
+}
+
+fn closed_fenced_code_ranges(detail: &str) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut active: Option<(Range<usize>, Option<usize>)> = None;
+
+    for (event, range) in Parser::new(detail).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) => {
+                active = Some((range, None));
+            }
+            Event::Text(_) => {
+                if let Some((_, last_text_end)) = &mut active {
+                    *last_text_end =
+                        Some(last_text_end.map_or(range.end, |prev| prev.max(range.end)));
+                }
+            }
+            Event::End(TagEnd::CodeBlock) => {
+                if let Some((block_range, Some(text_end))) = active.take() {
+                    if detail
+                        .get(text_end..block_range.end)
+                        .is_some_and(has_closing_fence)
+                    {
+                        ranges.push(block_range);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ranges
+}
+
 pub(super) fn worker_question(detail: Option<&str>) -> Option<String> {
     let detail = detail?;
-    let start = detail.rfind(QUESTION_MARKER)?;
-    let text = detail[start + QUESTION_MARKER.len()..].trim();
+    let fenced_ranges = closed_fenced_code_ranges(detail);
+    let mut fence_idx = 0usize;
+    let mut offset = 0usize;
+    let mut last_match: Option<usize> = None;
+
+    for raw_line in detail.split_inclusive('\n') {
+        while fenced_ranges
+            .get(fence_idx)
+            .is_some_and(|range| range.end <= offset)
+        {
+            fence_idx = fence_idx.saturating_add(1);
+        }
+        let inside_closed_fence = fenced_ranges
+            .get(fence_idx)
+            .is_some_and(|range| range.contains(&offset));
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        if !inside_closed_fence && line.starts_with(QUESTION_MARKER) {
+            last_match = Some(offset.saturating_add(QUESTION_MARKER.len()));
+        }
+        offset = offset.saturating_add(raw_line.len());
+    }
+
+    let start = last_match?;
+    let text = detail.get(start..)?.trim();
     (!text.is_empty()).then(|| util::head(text, 2000))
 }
 

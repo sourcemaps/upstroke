@@ -1,4 +1,3 @@
-//! Extended notes: `docs/internals/error.md`
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

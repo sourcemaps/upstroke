@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/ledger.md`
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 

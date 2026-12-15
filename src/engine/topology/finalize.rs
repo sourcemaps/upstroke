@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/finalize.md`
-
 use std::path::Path;
 
 use crate::error::UpstrokeError;

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/validate/graph.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

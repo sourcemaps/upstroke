@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/connect.md`
-
 // LEGACY-EFFECT: this module is in the frozen legacy section of
 // `effects/allowlist.toml`, which carries its justification.
 
@@ -262,6 +260,7 @@ fn pool_for_agent(agent: &str, discovery: &Discovery) -> Pool {
 
 #[derive(Debug, Default, PartialEq)]
 struct OperatorKeys {
+    agent: Option<String>,
     profile: Option<String>,
     monthly_allowance: Option<toml::Value>,
     endpoint: Option<String>,
@@ -283,6 +282,10 @@ impl OperatorKeys {
             None => None,
         };
         Self {
+            agent: pool
+                .get("agent")
+                .and_then(toml::Value::as_str)
+                .map(str::to_owned),
             profile: string("profile"),
             monthly_allowance: pool.get("monthly_allowance").cloned(),
             endpoint: string("endpoint"),
@@ -294,13 +297,28 @@ impl OperatorKeys {
     }
 
     fn apply(self, pool: &mut Pool) -> Vec<String> {
+        if let Some(agent) = self
+            .agent
+            .filter(|agent| !agent.is_empty() && *agent != pool.agent)
+        {
+            return vec![format!(
+                "its operator settings belong to agent `{}` and were not carried",
+                agent.escape_debug()
+            )];
+        }
         let mut problems: Vec<String> = self
             .mistyped
             .iter()
             .map(|key| format!("`{key}` must be a string; it was not carried"))
             .collect();
-        if let Some(profile) = self.profile {
-            pool.profile = Some(profile);
+        match self.profile {
+            Some(profile) if pool.agent == crate::agent::claude::ADAPTER_ID => {
+                pool.profile = Some(profile);
+            }
+            Some(_) => problems.push(
+                "profile is supported for Claude Code pools only; it was not carried".to_owned(),
+            ),
+            None => {}
         }
         if let Some(endpoint) = self.endpoint {
             pool.endpoint = Some(endpoint);
@@ -993,7 +1011,7 @@ mod tests {
             .filter(|(_, held)| !held)
             .map(|(key, _)| *key)
             .collect();
-        let names: Vec<(&str, &str)> = ["claude-code", "copilot", "codex"]
+        let names: Vec<(&str, &str)> = ["claude-code", "copilot", "codex", "antigravity"]
             .map(|agent| (agent, default_pool_name(agent)))
             .to_vec();
 
@@ -1006,6 +1024,7 @@ mod tests {
                     ("claude-code", "claude-code"),
                     ("copilot", "copilot"),
                     ("codex", "codex"),
+                    ("antigravity", "antigravity"),
                 ],
             ),
             "{rule}: (pool keys the reader no longer reads, its warnings, the default pool \
@@ -1640,14 +1659,279 @@ mod tests {
     }
 
     #[test]
+    fn force_carries_nothing_from_a_pool_that_names_another_agent() {
+        for name in ["antigravity", "copilot"] {
+            let tree = scratch("another-agent");
+            let path = tree.path().join("pools.toml");
+            let saved = OTHER_POOL.replace("pools.claude-code", &format!("pools.{name}"));
+            fs::write(&path, format!("{saved}usage_provider = 42\n")).expect("a renamed pool");
+            let found = |id| FakeAdapter {
+                id,
+                discovery: Some(Discovery::unknown()),
+            };
+            let forced = run_with(
+                &ConnectOptions {
+                    pools_path: Some(path.clone()),
+                    force: true,
+                },
+                &Machine {
+                    adapters: vec![found("claude-code"), found(name)],
+                },
+                ["claude-code", name],
+            )
+            .expect("connect runs");
+            assert_eq!(forced.outcome, Wrote::Written);
+            assert_eq!(
+                forced.warnings,
+                [format!(
+                    "pool `{name}`: its operator settings belong to agent `claude-code` and were \
+                     not carried"
+                )],
+                "one warning, and none about the mistyped `usage_provider`"
+            );
+            let pools = crate::config::load(None, tree.path(), Some(&path), &mut Vec::new())
+                .expect("the file --force wrote loads")
+                .pools;
+            assert!(pools.iter().all(|pool| pool.profile.is_none()), "{pools:?}");
+            assert_eq!(
+                pools,
+                ["claude-code", name].map(|id| pool_for_agent(id, &Discovery::unknown())),
+                "nothing was carried: each pool is as discovered"
+            );
+        }
+    }
+
+    #[test]
+    fn force_carries_the_keys_of_a_pool_that_names_the_same_agent_or_none() {
+        let (head, keys) = OTHER_POOL
+            .split_once("agent = \"claude-code\"\n")
+            .expect("the fixture names its agent");
+        for agent in ["agent = \"claude-code\"\n", "agent = 42\n", ""] {
+            let tree = scratch("same-agent");
+            let path = tree.path().join("pools.toml");
+            fs::write(&path, format!("{head}{agent}{keys}")).expect("a hand-written file");
+            let forced = connect(&path, true);
+            assert_eq!(forced.outcome, Wrote::Written, "{agent}");
+            assert!(forced.warnings.is_empty(), "{agent}{:?}", forced.warnings);
+            assert_the_other_pool_kept_its_keys(&[the_one_pool(&path)]);
+        }
+    }
+
+    #[test]
+    fn a_saved_agent_with_control_characters_stays_on_one_warning_line() {
+        let agent = "old\nwarning: forged\r\u{1b}[2Kteam\u{85}next";
+        let saved = format!(
+            "[pools.claude-code]\nkind = \"credits\"\nagent = {}\nmonthly_allowance = 73\n",
+            toml::Value::String(agent.to_owned())
+        );
+        assert_eq!(
+            operator_keys(&saved)
+                .get("claude-code")
+                .and_then(|keys| keys.agent.as_deref()),
+            Some(agent),
+            "the saved file decodes to an agent that holds each control character"
+        );
+        let tree = scratch("agent-control");
+        let path = tree.path().join("pools.toml");
+        fs::write(&path, &saved).expect("a saved pool whose agent holds control characters");
+
+        let mut report = connect(&path, true);
+        assert_eq!(report.outcome, Wrote::Written);
+        let warning = "pool `claude-code`: its operator settings belong to agent \
+                       `old\\nwarning: forged\\r\\u{1b}[2Kteam\\u{85}next` and were not carried";
+        assert_eq!(report.warnings, [warning]);
+        let rendered = render_report(&report);
+        assert!(
+            rendered
+                .split('\n')
+                .all(|line| !line.chars().any(char::is_control)),
+            "{rendered:?}"
+        );
+        report.warnings.clear();
+        assert_eq!(
+            rendered.replacen(&format!("warning: {warning}\n"), "", 1),
+            render_report(&report),
+            "the agent's text reaches the report inside one `warning:` line and nowhere else"
+        );
+    }
+
+    #[test]
+    fn force_carries_the_keys_of_a_pool_whose_agent_is_an_empty_string() {
+        let keys = "monthly_allowance = 73\nendpoint = \"http://homeserver:11434/v1\"\n\
+                    usage_provider = \"github-ai-credits\"\nusage_token_env = \"GH_PLAN_TOKEN\"\n\
+                    usage_account = \"octo-cat\"\n";
+        let tree = scratch("empty-agent");
+        let path = tree.path().join("pools.toml");
+        fs::write(
+            &path,
+            format!(
+                "[pools.claude-code]\nkind = \"credits\"\nagent = \"\"\n\
+                 profile = \"/profiles/work\"\n{keys}\
+                 [pools.copilot]\nkind = \"credits\"\nagent = \"\"\n{keys}"
+            ),
+        )
+        .expect("two saved pools whose agent is an empty string");
+        let forced = run_with(
+            &ConnectOptions {
+                pools_path: Some(path.clone()),
+                force: true,
+            },
+            &both_agents_signed_in(),
+            ["claude-code", "copilot"],
+        )
+        .expect("connect runs");
+        assert_eq!(forced.outcome, Wrote::Written);
+        assert!(forced.warnings.is_empty(), "{:?}", forced.warnings);
+        let mut warnings = Vec::new();
+        let pools = crate::config::load(None, tree.path(), Some(&path), &mut warnings)
+            .expect("the file --force wrote loads")
+            .pools;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        for (name, profile) in [("claude-code", Some("/profiles/work")), ("copilot", None)] {
+            let pool = pools
+                .iter()
+                .find(|pool| pool.name == name)
+                .unwrap_or_else(|| panic!("no {name} pool in {pools:?}"));
+            assert_eq!(pool.profile.as_deref(), profile, "{name}");
+            assert_eq!(
+                pool.monthly_allowance,
+                crate::capacity::Allowance::Units(73.0),
+                "{name}"
+            );
+            assert_eq!(
+                pool.endpoint.as_deref(),
+                Some("http://homeserver:11434/v1"),
+                "{name}"
+            );
+            assert_eq!(
+                pool.usage,
+                Some(crate::capacity::UsageSource {
+                    provider: crate::capacity::UsageProvider::GithubAiCredits,
+                    token_env: Some("GH_PLAN_TOKEN".to_owned()),
+                    account: Some("octo-cat".to_owned()),
+                }),
+                "{name}"
+            );
+        }
+    }
+
+    struct EveryProbeAnswers;
+
+    impl crate::runner::contract::tests::InlineRunner for EveryProbeAnswers {
+        fn run_inline(
+            &self,
+            _request: &crate::runner::RunnerRequest,
+        ) -> Result<ProcessOutput, crate::runner::RunnerError> {
+            Ok(ProcessOutput {
+                code: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+                duration: std::time::Duration::ZERO,
+                timed_out: false,
+                output_limited: false,
+            })
+        }
+    }
+
+    #[test]
+    fn a_profile_in_an_antigravity_pool_is_not_carried_and_a_claude_only_run_certifies() {
+        use crate::engine::topology::preflight::RunPreflight;
+        use crate::runner::container::resolve::RunnerPreflight;
+
+        let tree = scratch("ownerless-profile");
+        let path = tree.path().join("pools.toml");
+        fs::write(
+            &path,
+            "[pools.antigravity]\nprofile = '/invented/work'\nmonthly_allowance = 73\n",
+        )
+        .expect("a saved pool that names no agent");
+        let found = |id| FakeAdapter {
+            id,
+            discovery: Some(Discovery::unknown()),
+        };
+        let machine = Machine {
+            adapters: vec![found("claude-code"), found("antigravity")],
+        };
+        let forced = run_with(
+            &ConnectOptions {
+                pools_path: Some(path.clone()),
+                force: true,
+            },
+            &machine,
+            ["claude-code", "antigravity"],
+        )
+        .expect("connect runs");
+        assert_eq!(forced.outcome, Wrote::Written);
+        let warning = "pool `antigravity`: profile is supported for Claude Code pools only; it \
+                       was not carried";
+        assert_eq!(forced.warnings, [warning]);
+        let mut warnings = Vec::new();
+        let pools = crate::config::load(None, tree.path(), Some(&path), &mut warnings)
+            .expect("the file --force wrote loads")
+            .pools;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let antigravity = pools
+            .iter()
+            .find(|pool| pool.name == "antigravity")
+            .unwrap_or_else(|| panic!("no antigravity pool in {pools:?}"));
+        assert_eq!(antigravity.profile, None);
+        assert_eq!(
+            antigravity.monthly_allowance,
+            crate::capacity::Allowance::Units(73.0)
+        );
+
+        RunPreflight::new(
+            &EveryProbeAnswers,
+            &machine,
+            crate::gates::ShellKind::native(),
+            tree.path(),
+            vec!["claude-code".to_owned()],
+        )
+        .with_pools(&pools)
+        .certify(&crate::runner::policy::host_policy())
+        .expect("a Claude-only run passes pre-flight with the file --force wrote");
+    }
+
+    #[test]
+    fn a_rewrite_that_drops_the_usage_keys_does_not_promise_to_carry_them() {
+        let tree = scratch("usage-another-agent");
+        let path = tree.path().join("pools.toml");
+        fs::write(
+            &path,
+            "[pools.claude-code]\nkind = \"credits\"\nagent = \"codex\"\n\
+             usage_provider = \"openai-cost\"\nusage_token_env = \"BILLING_TEST\"\n",
+        )
+        .expect("a saved pool that names another agent");
+
+        let forced = connect(&path, true);
+        assert_eq!(forced.outcome, Wrote::Written);
+        let warning = "pool `claude-code`: its operator settings belong to agent `codex` and \
+                       were not carried";
+        assert_eq!(forced.warnings, [warning]);
+        assert_eq!(the_one_pool(&path).usage, None);
+        let written = fs::read_to_string(&path).expect("the file --force wrote");
+        assert!(
+            !written
+                .lines()
+                .any(|line| !line.starts_with('#') && line.contains("usage_")),
+            "{written}"
+        );
+        let prose = written.replace("\n# ", " ");
+        assert!(
+            !prose.contains("carries them across --force."),
+            "the file whose usage keys were just dropped must not promise to carry them: {written}"
+        );
+    }
+
+    #[test]
     fn operator_keys_are_read_pool_by_pool_and_key_by_key() {
         let read = operator_keys(
             "[pools]\nnot-a-table = 7\n\
              [pools.mistyped]\nkind = \"credits\"\nprofile = 42\nendpoint = [\"http://a/v1\"]\n\
              monthly_allowance = \"auto\"\nusage_provider = \"anthropic-cost\"\n\
-             usage_account = { name = \"LEAK\" }\n\
+             usage_account = { name = \"LEAK\" }\nagent = 7\n\
              [pools.valid]\nprofile = \"/profiles/valid\"\nendpoint = \"http://b/v1\"\n\
-             monthly_allowance = 300\n\
+             monthly_allowance = 300\nagent = \"codex\"\n\
              [pools.no-operator-keys]\nkind = \"credits\"\nagent = \"copilot\"\n",
         );
         assert_eq!(
@@ -1656,6 +1940,7 @@ mod tests {
                 (
                     "mistyped".to_owned(),
                     OperatorKeys {
+                        agent: None,
                         monthly_allowance: Some(toml::Value::String("auto".to_owned())),
                         usage_provider: Some("anthropic-cost".to_owned()),
                         mistyped: vec!["profile", "endpoint", "usage_account"],
@@ -1665,6 +1950,7 @@ mod tests {
                 (
                     "valid".to_owned(),
                     OperatorKeys {
+                        agent: Some("codex".to_owned()),
                         profile: Some("/profiles/valid".to_owned()),
                         monthly_allowance: Some(toml::Value::Integer(300)),
                         endpoint: Some("http://b/v1".to_owned()),
@@ -1941,11 +2227,14 @@ mod tests {
             )
             .expect("a compatible deliberate force rewrite remains allowed");
             assert_eq!(report.outcome, Wrote::Written);
+            let warning = "pool `codex`: profile is supported for Claude Code pools only; it was \
+                           not carried";
+            assert_eq!(report.warnings, [warning]);
             let pool = the_one_pool(&path);
             assert_eq!(pool.agent, "codex");
             assert_eq!(pool.kind, PoolKind::SubscriptionWindow);
             assert_eq!(pool.reserve, crate::capacity::DEFAULT_RESERVE);
-            assert_eq!(pool.profile.as_deref(), Some("/profiles/operator"));
+            assert!(pool.profile.is_none(), "{:?}", pool.profile);
             assert_eq!(pool.endpoint.as_deref(), Some("http://localhost:11434/v1"));
             assert_eq!(
                 pool.monthly_allowance,

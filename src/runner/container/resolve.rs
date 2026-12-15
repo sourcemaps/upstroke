@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/resolve.md`
-
 #![cfg_attr(
     not(test),
     forbid(clippy::disallowed_methods, clippy::disallowed_types)
@@ -132,7 +130,8 @@ pub trait RunnerPreflight {
 
 pub const BOUNDARY_ROOT: &str = "/upstroke";
 
-pub const DEFAULT_CREDENTIAL_HOMES: [&str; 4] = [".claude", ".claude.json", ".codex", ".copilot"];
+pub const DEFAULT_CREDENTIAL_HOMES: [&str; 5] =
+    [".claude", ".claude.json", ".codex", ".copilot", ".gemini"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MountExclusion {
