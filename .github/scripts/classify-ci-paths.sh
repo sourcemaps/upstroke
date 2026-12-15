@@ -1,25 +1,50 @@
 #!/usr/bin/env bash
 # Fail-closed path classifier for .github/workflows/ci.yml.
 #
-# Decides whether a `pull_request` event touches EXCLUSIVELY top-level severity-named
-# finding records (`findings/P[0-3]_<category>_<YYYYMMDDHHMM>_<slug>.md` as regular
-# 100644 files, added, modified, or deleted) so PR-event CI may run `findings-gates`
-# instead of the Rust compilation and cross-platform test matrix.
+# Decides whether a `pull_request` event touches EXCLUSIVELY allowlisted non-Rust
+# documentation, finding records, or policy/shell-gate scripts so PR-event CI may
+# run `fast-gates` (all five shell gates) instead of the Rust compilation and
+# cross-platform test matrix.
+#
+# Allowlisted paths for `mode=fast` on `pull_request`:
+#   1. Regular 100644 files (A/M/D):
+#      - Top-level severity-named finding records:
+#        `findings/P[0-3]_<category>_<YYYYMMDDHHMM>_<slug>.md`
+#      - Standards docs (`standards/<name>.md`) EXCEPT deleting
+#        `standards/02_standards_automated_baseline.md` (existence asserted by Rust tests).
+#      - Non-Rust-compiled design docs (`design/<name>.md`) EXCEPT the three files
+#        compiled via `include_str!` into Rust tests:
+#          `design/15_design_event_log_resume_run_layout.md`
+#          `design/25_design_export_decisions_schema.md`
+#          `design/27_design_capacity_protocol.md`
+#   2. Regular 100644 files (M only — never deleted on the fast path):
+#      - `findings/README.md`, `findings/PROCESS.md`
+#      - Core non-Rust-compiled root docs: `AGENTS.md`, `CLAUDE.md`,
+#        `CODING_STANDARDS.md`, `CONTRIBUTING.md`, `DESIGN.md`, `MAINTAINING.md`
+#        (`MAINTAINING.md`'s Rust-checked category tokens are also checked by
+#        `test-docs-consistency.sh`), `CHANGELOG.md`
+#      - `.github/pull_request_template.md`
+#      (`README.md` is explicitly excluded because `src/export.rs` compiles it via `include_str!`.)
+#   3. Regular 100644 or 100755 script files (A/M/D):
+#      - `scripts/<name>.sh`, `scripts/<name>.py`
+#      - `.github/scripts/<name>.sh` EXCEPT `.github/scripts/classify-ci-paths.sh`
+#        (edits to the classifier itself always run the full native CI matrix).
 #
 # Invariants:
 #   - Non-`pull_request` events (`merge_group`, `push`, etc.) ALWAYS emit `mode=full`.
 #   - Any missing/unresolvable SHA, git failure, short read, or unexpected raw diff
 #     record exits non-zero (causing `classify` to fail and `upstroke-ci` to settle red).
-#   - Empty diffs, non-regular modes (symlinks, executables, submodules), typechanges,
-#     renames crossing outside `findings/`, `findings/README.md`, `findings/PROCESS.md`,
-#     subdirectories, or any other path emit `mode=full`.
+#   - Empty diffs, symlinks, submodules, typechanges, executable `.md` files,
+#     subdirectories, path traversal (`..`), `.github/workflows/*`, `fixtures/*`,
+#     `src/*`, `Cargo.*`, `clippy.toml`, `effects/*`, `examples/*`, or any other path
+#     outside the allowlist emit `mode=full`.
 #   - Every common ancestor returned by `git merge-base --all PR_BASE_SHA PR_HEAD_SHA`
-#     must qualify as `findings_only` (preventing criss-cross merge-base choice from
-#     hiding a non-finding change).
+#     must qualify as `fast` (preventing criss-cross merge-base choice from hiding a
+#     non-allowlisted change).
 #   - When `HEAD != PR_HEAD_SHA`: if `HEAD` is a two-parent synthetic PR merge commit
 #     with `HEAD^2 == PR_HEAD_SHA` (and no third parent), `HEAD^1..HEAD` (and every
 #     common ancestor of `HEAD^1` and `PR_HEAD_SHA` to `PR_HEAD_SHA`) must also qualify
-#     as `findings_only`; any other checkout mismatch emits `mode=full`.
+#     as `fast`; any other checkout mismatch emits `mode=full`.
 set -euo pipefail
 export LC_ALL=C
 
@@ -59,19 +84,89 @@ fi
 raw_file="$(mktemp)"
 trap 'rm -f -- "$raw_file"' EXIT
 
-# Exact top-level severity-named finding record path (excludes README.md, PROCESS.md,
-# subdirectories, uppercase/non-ASCII, spaces, and any path outside findings/).
 finding_path_re='^findings/P[0-3]_(correctness|crash-consistency|security-trust|portability|liveness|performance|compatibility|docs-contract)_[0-9]{12}_[a-z0-9][a-z0-9-]*\.md$'
+standards_doc_re='^standards/[A-Za-z0-9][A-Za-z0-9._-]*\.md$'
+design_doc_re='^design/[A-Za-z0-9][A-Za-z0-9._-]*\.md$'
+modify_only_doc_re='^(AGENTS|CLAUDE|CODING_STANDARDS|CONTRIBUTING|DESIGN|MAINTAINING|CHANGELOG)\.md$|^findings/(README|PROCESS)\.md$|^\.github/pull_request_template\.md$'
+script_path_re='^(scripts/[A-Za-z0-9][A-Za-z0-9._-]*\.(sh|py)|\.github/scripts/[A-Za-z0-9][A-Za-z0-9._-]*\.sh)$'
 meta_re='^:([0-7]{6}) ([0-7]{6}) [0-9a-f]{40} [0-9a-f]{40} ([A-Z])$'
 
+is_regular_nonexec_amd() {
+  local old_mode="$1" new_mode="$2" status="$3"
+  case "$status" in
+    A) [[ "$old_mode" == "000000" && "$new_mode" == "100644" ]] ;;
+    M) [[ "$old_mode" == "100644" && "$new_mode" == "100644" ]] ;;
+    D) [[ "$old_mode" == "100644" && "$new_mode" == "000000" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+is_regular_script_amd() {
+  local old_mode="$1" new_mode="$2" status="$3"
+  case "$status" in
+    A) [[ "$old_mode" == "000000" && ( "$new_mode" == "100644" || "$new_mode" == "100755" ) ]] ;;
+    M) [[ ( "$old_mode" == "100644" || "$old_mode" == "100755" ) && ( "$new_mode" == "100644" || "$new_mode" == "100755" ) ]] ;;
+    D) [[ ( "$old_mode" == "100644" || "$old_mode" == "100755" ) && "$new_mode" == "000000" ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+is_fast_entry() {
+  local old_mode="$1" new_mode="$2" status="$3" path="$4"
+
+  # Reject newlines or path-traversal segments anywhere.
+  if [[ "$path" == *$'\n'* || "$path" == *".."* ]]; then
+    return 1
+  fi
+
+  # Scripts under scripts/ or .github/scripts/ (excluding classify-ci-paths.sh itself).
+  if [[ "$path" =~ $script_path_re ]]; then
+    [[ "$path" != ".github/scripts/classify-ci-paths.sh" ]] || return 1
+    is_regular_script_amd "$old_mode" "$new_mode" "$status"
+    return $?
+  fi
+
+  # Everything else on the fast path must be a regular non-executable 100644 markdown file.
+  is_regular_nonexec_amd "$old_mode" "$new_mode" "$status" || return 1
+
+  if [[ "$path" =~ $finding_path_re ]]; then
+    return 0
+  fi
+
+  if [[ "$path" =~ $modify_only_doc_re ]]; then
+    [[ "$status" == "M" ]]
+    return $?
+  fi
+
+  if [[ "$path" =~ $standards_doc_re ]]; then
+    if [[ "$path" == "standards/02_standards_automated_baseline.md" && "$status" == "D" ]]; then
+      return 1
+    fi
+    return 0
+  fi
+
+  if [[ "$path" =~ $design_doc_re ]]; then
+    case "$path" in
+      design/15_design_event_log_resume_run_layout.md|\
+      design/25_design_export_decisions_schema.md|\
+      design/27_design_capacity_protocol.md)
+        return 1
+        ;;
+    esac
+    return 0
+  fi
+
+  return 1
+}
+
 # Returns:
-#   0 -> nonempty range and every entry is a regular 100644 A/M/D finding record
-#   1 -> valid diff, but empty or includes a non-finding / non-regular entry (use mode=full)
+#   0 -> nonempty range and every entry qualifies for `mode=fast`
+#   1 -> valid diff, but empty or includes a non-fast / non-regular entry (use mode=full)
 #   2 -> producer, read, or parse failure (fail closed: exit non-zero)
-check_range_is_findings_only() {
+check_range_is_fast() {
   local from="$1" to="$2"
   local diff_status=0 count_status=0 records_written=-1 records_parsed=0
-  local all_findings=1 entry_count=0 meta path old_mode new_mode status
+  local all_fast=1 entry_count=0 meta path old_mode new_mode status
 
   : > "$raw_file"
   git diff --raw --no-renames --no-abbrev -z "$from" "$to" > "$raw_file" || diff_status=$?
@@ -112,15 +207,8 @@ check_range_is_findings_only() {
     new_mode="${BASH_REMATCH[2]}"
     status="${BASH_REMATCH[3]}"
 
-    case "$status" in
-      A) [[ "$old_mode" == "000000" && "$new_mode" == "100644" ]] || all_findings=0 ;;
-      M) [[ "$old_mode" == "100644" && "$new_mode" == "100644" ]] || all_findings=0 ;;
-      D) [[ "$old_mode" == "100644" && "$new_mode" == "000000" ]] || all_findings=0 ;;
-      *) all_findings=0 ;;
-    esac
-
-    if [[ "$path" == *$'\n'* ]] || [[ ! "$path" =~ $finding_path_re ]]; then
-      all_findings=0
+    if ! is_fast_entry "$old_mode" "$new_mode" "$status" "$path"; then
+      all_fast=0
     fi
   done < "$raw_file"
 
@@ -128,7 +216,7 @@ check_range_is_findings_only() {
     echo "classify-ci-paths: short read ($records_parsed of $records_written records) for $from..$to" >&2
     return 2
   fi
-  if (( entry_count == 0 || all_findings == 0 )); then
+  if (( entry_count == 0 || all_fast == 0 )); then
     return 1
   fi
   return 0
@@ -149,7 +237,7 @@ check_all_merge_bases() {
     fi
     found_any=1
     rc=0
-    check_range_is_findings_only "$mb" "$h" || rc=$?
+    check_range_is_fast "$mb" "$h" || rc=$?
     if (( rc != 0 )); then
       return "$rc"
     fi
@@ -194,7 +282,7 @@ if [[ "$head_cur" != "$head_sha" ]]; then
     fi
   fi
   rc=0
-  check_range_is_findings_only "$p1" HEAD || rc=$?
+  check_range_is_fast "$p1" HEAD || rc=$?
   if (( rc == 2 )); then
     exit 1
   elif (( rc != 0 )); then
@@ -203,5 +291,5 @@ if [[ "$head_cur" != "$head_sha" ]]; then
   fi
 fi
 
-emit_mode findings_only
+emit_mode fast
 exit 0

@@ -1664,7 +1664,7 @@ mod merge_gate_answers {
             .filter(|name| {
                 name.ends_with("_RESULT")
                     && *name != "CLASSIFY_RESULT"
-                    && *name != "FINDINGS_GATES_RESULT"
+                    && *name != "FAST_GATES_RESULT"
             })
             .collect();
         assert!(
@@ -1684,7 +1684,7 @@ mod merge_gate_answers {
                 ("EVENT_NAME", event),
                 ("CLASSIFY_MODE", mode),
                 ("CLASSIFY_RESULT", "success"),
-                ("FINDINGS_GATES_RESULT", "skipped"),
+                ("FAST_GATES_RESULT", "skipped"),
             ];
             for gate in &heavy_gates {
                 env.push((*gate, "success"));
@@ -1725,16 +1725,16 @@ mod merge_gate_answers {
         for event in ["merge_group", "push"] {
             let mut env: Vec<(&str, &str)> = vec![
                 ("EVENT_NAME", event),
-                ("CLASSIFY_MODE", "findings_only"),
+                ("CLASSIFY_MODE", "fast"),
                 ("CLASSIFY_RESULT", "success"),
-                ("FINDINGS_GATES_RESULT", "success"),
+                ("FAST_GATES_RESULT", "success"),
             ];
             for gate in &heavy_gates {
                 env.push((*gate, "skipped"));
             }
             if passes(&env) {
                 wrong.push(format!(
-                    "event={event} with CLASSIFY_MODE=findings_only and skipped heavy gates \
+                    "event={event} with CLASSIFY_MODE=fast and skipped heavy gates \
                      passed the aggregate"
                 ));
             }
@@ -1742,16 +1742,16 @@ mod merge_gate_answers {
 
         let mut fast_env: Vec<(&str, &str)> = vec![
             ("EVENT_NAME", "pull_request"),
-            ("CLASSIFY_MODE", "findings_only"),
+            ("CLASSIFY_MODE", "fast"),
             ("CLASSIFY_RESULT", "success"),
-            ("FINDINGS_GATES_RESULT", "success"),
+            ("FAST_GATES_RESULT", "success"),
         ];
         for gate in &heavy_gates {
             fast_env.push((*gate, "skipped"));
         }
         if !passes(&fast_env) {
             wrong.push(
-                "findings_only pull_request with classify+findings-gates green and heavy gates \
+                "fast pull_request with classify+fast-gates green and heavy gates \
                  skipped failed the aggregate"
                     .to_owned(),
             );
@@ -1761,14 +1761,14 @@ mod merge_gate_answers {
             bad_classify[2].1 = result;
             if passes(&bad_classify) {
                 wrong.push(format!(
-                    "findings_only pull_request: CLASSIFY_RESULT={result} passed the aggregate"
+                    "fast pull_request: CLASSIFY_RESULT={result} passed the aggregate"
                 ));
             }
             let mut bad_fg = fast_env.clone();
             bad_fg[3].1 = result;
             if passes(&bad_fg) {
                 wrong.push(format!(
-                    "findings_only pull_request: FINDINGS_GATES_RESULT={result} passed the \
+                    "fast pull_request: FAST_GATES_RESULT={result} passed the \
                      aggregate"
                 ));
             }
@@ -1783,7 +1783,7 @@ mod merge_gate_answers {
                 }
                 if passes(&bad) {
                     wrong.push(format!(
-                        "findings_only pull_request: `{gate}` was `{result}` and passed the \
+                        "fast pull_request: `{gate}` was `{result}` and passed the \
                          aggregate"
                     ));
                 }
@@ -1791,7 +1791,7 @@ mod merge_gate_answers {
         }
         assert!(
             wrong.is_empty(),
-            "the aggregate does not enforce the full and findings_only gate contracts:\n{}",
+            "the aggregate does not enforce the full and fast gate contracts:\n{}",
             wrong.join("\n")
         );
     }

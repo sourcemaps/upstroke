@@ -30,8 +30,12 @@ permissions:
 concurrency:
   # One group per pull request, or per queue entry: `github.ref` is the entry's
   # own queue branch on `merge_group`, where the pull-request number is unset.
+  # Do NOT cancel in-progress runs: `upstroke-pr-policy` takes ~10 seconds, and
+  # cancelling on back-to-back `edited` + `ready_for_review` events (e.g.
+  # `gh pr edit` followed immediately by `gh pr ready`) leaves the PR blocked on
+  # a cancelled check run until another event retriggers the workflow.
   group: pr-policy-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   policy:

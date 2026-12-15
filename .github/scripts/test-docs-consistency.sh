@@ -23,7 +23,7 @@
 #       rust-version or a patch release of it.
 #   C3  CLAUDE.md's gate-count claim equals the tree, and the set of test-*.sh
 #       files in .github/scripts EQUALS the set invoked by `lint` AND the set
-#       invoked by `findings-gates`, both directions. An invocation from any
+#       invoked by `fast-gates`, both directions. An invocation from any
 #       other job does not count.
 #   C4  The workflow trigger contract is EXACTLY the value written below, which
 #       restates what MAINTAINING.md's Repository rules say but is NOT compared
@@ -263,17 +263,17 @@ tree_gates=$(ls .github/scripts/test-*.sh 2>/dev/null | sed 's|^\.github/scripts
 lint_gates=$(block .github/workflows/ci.yml lint \
   | grep -oE '^\s*- run: bash \.github/scripts/test-[A-Za-z0-9_.-]+\.sh\s*$' \
   | sed -E 's|^\s*- run: bash \.github/scripts/||; s|\s*$||' | sort -u || true)
-findings_gates=$(block .github/workflows/ci.yml findings-gates \
+fast_gates=$(block .github/workflows/ci.yml fast-gates \
   | grep -oE '^\s*- run: bash \.github/scripts/test-[A-Za-z0-9_.-]+\.sh\s*$' \
   | sed -E 's|^\s*- run: bash \.github/scripts/||; s|\s*$||' | sort -u || true)
 [[ -n "$lint_gates" ]] || error "ci.yml's lint job invokes no .github/scripts/test-*.sh gate"
-[[ -n "$findings_gates" ]] || error "ci.yml's findings-gates job invokes no .github/scripts/test-*.sh gate"
+[[ -n "$fast_gates" ]] || error "ci.yml's fast-gates job invokes no .github/scripts/test-*.sh gate"
 while IFS= read -r gate; do
   [[ -z "$gate" ]] && continue
   grep -qxF "$gate" <<< "$lint_gates" \
     || error ".github/scripts/$gate exists but ci.yml's lint job never runs it"
-  grep -qxF "$gate" <<< "$findings_gates" \
-    || error ".github/scripts/$gate exists but ci.yml's findings-gates job never runs it"
+  grep -qxF "$gate" <<< "$fast_gates" \
+    || error ".github/scripts/$gate exists but ci.yml's fast-gates job never runs it"
 done <<< "$tree_gates"
 while IFS= read -r gate; do
   [[ -z "$gate" ]] && continue
@@ -283,8 +283,8 @@ done <<< "$lint_gates"
 while IFS= read -r gate; do
   [[ -z "$gate" ]] && continue
   grep -qxF "$gate" <<< "$tree_gates" \
-    || error "ci.yml's findings-gates job runs .github/scripts/$gate, which is not in the tree"
-done <<< "$findings_gates"
+    || error "ci.yml's fast-gates job runs .github/scripts/$gate, which is not in the tree"
+done <<< "$fast_gates"
 actual_gates=$(printf '%s\n' "$tree_gates" | grep -c . || true)
 if [[ -f CLAUDE.md ]]; then
   while IFS= read -r claimed; do
@@ -349,7 +349,27 @@ if [[ -f .github/workflows/pr-policy.yml ]]; then
   pin_branches .github/workflows/pr-policy.yml pull_request "$branch_list"
   pin_branches .github/workflows/pr-policy.yml merge_group "$branch_list"
   pin_types .github/workflows/pr-policy.yml merge_group "$merge_group_types"
+  pr_policy_cancel="$(awk '
+    /^concurrency:/ { in_c=1; next }
+    in_c && /^[^[:space:]#]/ { exit }
+    in_c && /^[[:space:]]+cancel-in-progress:/ { sub(/^[[:space:]]+/, ""); print }
+  ' .github/workflows/pr-policy.yml)"
+  [[ "$pr_policy_cancel" == "cancel-in-progress: false" ]] \
+    || error ".github/workflows/pr-policy.yml concurrency must set 'cancel-in-progress: false' so edited + ready_for_review events queue instead of cancelling, got: ${pr_policy_cancel:-<none>}"
 fi
+# Mirror src/export.rs's canonical category-token check on MAINTAINING.md and
+# src/effects/tests.rs's existence check on standards/02_standards_automated_baseline.md
+# so fast-path pull requests catch regressions immediately without waiting for merge_group.
+if [[ -f MAINTAINING.md ]]; then
+  for cat_token in crash-consistency security-trust docs-contract; do
+    grep -Fq "\`${cat_token}\`" MAINTAINING.md \
+      || error "MAINTAINING.md must retain canonical category token \`${cat_token}\` (pinned by src/export.rs)"
+  done
+else
+  error "MAINTAINING.md is missing"
+fi
+[[ -f standards/02_standards_automated_baseline.md ]] \
+  || error "standards/02_standards_automated_baseline.md is missing (pinned by src/effects/tests.rs)"
 
 # --- C5. the finding ledger lives at findings/ and nowhere else -------------
 # Git tracks files, not directories. reviews/findings/ was moved to findings/
@@ -659,11 +679,33 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
     cls_git config commit.gpgsign false
     cls_git config gc.auto 0
     cls_git config core.hooksPath /dev/null
-    mkdir -p "$cls_repo/findings" "$cls_repo/src"
+    mkdir -p "$cls_repo/findings" "$cls_repo/src" "$cls_repo/standards" \
+      "$cls_repo/design" "$cls_repo/scripts" "$cls_repo/.github/scripts" \
+      "$cls_repo/.github/workflows" "$cls_repo/fixtures"
     printf 'fn main() {}\n' > "$cls_repo/src/main.rs"
     printf 'seed\n' > "$cls_repo/findings/P3_correctness_202612140000_seed-finding.md"
     printf 'readme\n' > "$cls_repo/findings/README.md"
     printf 'process\n' > "$cls_repo/findings/PROCESS.md"
+    printf 'maintaining\n' > "$cls_repo/MAINTAINING.md"
+    printf 'claude\n' > "$cls_repo/CLAUDE.md"
+    printf 'root-readme\n' > "$cls_repo/README.md"
+    printf 'std02\n' > "$cls_repo/standards/02_standards_automated_baseline.md"
+    printf 'std16\n' > "$cls_repo/standards/16_standards_review_checklist.md"
+    printf 'des01\n' > "$cls_repo/design/01_design_summary.md"
+    printf 'des15\n' > "$cls_repo/design/15_design_event_log_resume_run_layout.md"
+    printf 'des25\n' > "$cls_repo/design/25_design_export_decisions_schema.md"
+    printf 'des27\n' > "$cls_repo/design/27_design_capacity_protocol.md"
+    printf 'pr-tpl\n' > "$cls_repo/.github/pull_request_template.md"
+    printf '#!/usr/bin/env bash\n' > "$cls_repo/scripts/lane.sh"
+    printf '#!/usr/bin/env bash\n' > "$cls_repo/scripts/pr-ready-audit.sh"
+    chmod +x "$cls_repo/scripts/pr-ready-audit.sh"
+    printf '#!/usr/bin/env python3\n' > "$cls_repo/scripts/pr-review-parse.py"
+    printf '#!/usr/bin/env bash\n' > "$cls_repo/.github/scripts/test-pr-ready-audit.sh"
+    chmod +x "$cls_repo/.github/scripts/test-pr-ready-audit.sh"
+    printf '#!/usr/bin/env bash\n' > "$cls_repo/.github/scripts/classify-ci-paths.sh"
+    chmod +x "$cls_repo/.github/scripts/classify-ci-paths.sh"
+    printf 'name: CI\n' > "$cls_repo/.github/workflows/ci.yml"
+    printf 'plan\n' > "$cls_repo/fixtures/sample-plan.md"
     cls_git add .
     cls_git commit -q -m "seed"
     cls_base="$(cls_git rev-parse HEAD)"
@@ -689,46 +731,115 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
       fi
     }
 
-    # 1. Pure finding add -> findings_only on pull_request, full on merge_group & push
+    # 1. Pure finding add -> fast on pull_request, full on merge_group & push
     cls_git checkout -q -b b-add "$cls_base"
     printf 'new\n' > "$cls_repo/findings/P2_liveness_202612140001_new-finding.md"
     cls_git add findings/P2_liveness_202612140001_new-finding.md
     cls_git commit -q -m "add finding"
     h_add="$(cls_git rev-parse HEAD)"
-    cls_check "add-finding pr" pull_request "$cls_base" "$h_add" 0 findings_only
+    cls_check "add-finding pr" pull_request "$cls_base" "$h_add" 0 fast
     cls_check "add-finding merge_group" merge_group "$cls_base" "$h_add" 0 full
     cls_check "add-finding push" push "$cls_base" "$h_add" 0 full
 
-    # 2. Pure finding modify -> findings_only
+    # 2. Pure finding modify -> fast
     cls_git checkout -q -b b-mod "$cls_base"
     printf 'updated\n' >> "$cls_repo/findings/P3_correctness_202612140000_seed-finding.md"
     cls_git add findings/P3_correctness_202612140000_seed-finding.md
     cls_git commit -q -m "mod finding"
-    cls_check "mod-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 findings_only
+    cls_check "mod-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 fast
 
-    # 3. Pure finding delete -> findings_only
+    # 3. Pure finding delete -> fast
     cls_git checkout -q -b b-del "$cls_base"
     cls_git rm -q findings/P3_correctness_202612140000_seed-finding.md
     cls_git commit -q -m "del finding"
-    cls_check "del-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 findings_only
+    cls_check "del-finding" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 fast
 
     # 4. Empty diff -> full
     cls_check "empty-diff" pull_request "$cls_base" "$cls_base" 0 full
 
-    # 5. findings/README.md or findings/PROCESS.md -> full
+    # 5. Core docs & findings process docs: modify -> fast, delete -> full
     cls_git checkout -q -b b-readme "$cls_base"
     printf 'edit\n' >> "$cls_repo/findings/README.md"
-    cls_git add findings/README.md
-    cls_git commit -q -m "edit readme"
-    cls_check "findings-readme" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
-
-    cls_git checkout -q -b b-proc "$cls_base"
     printf 'edit\n' >> "$cls_repo/findings/PROCESS.md"
-    cls_git add findings/PROCESS.md
-    cls_git commit -q -m "edit process"
-    cls_check "findings-process" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+    printf 'edit\n' >> "$cls_repo/MAINTAINING.md"
+    printf 'edit\n' >> "$cls_repo/CLAUDE.md"
+    printf 'edit\n' >> "$cls_repo/.github/pull_request_template.md"
+    cls_git add findings/README.md findings/PROCESS.md MAINTAINING.md CLAUDE.md .github/pull_request_template.md
+    cls_git commit -q -m "edit core docs"
+    cls_check "core-docs-modify" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 fast
 
-    # 6. Nested subdirectory under findings/ -> full
+    cls_git checkout -q -b b-del-maint "$cls_base"
+    cls_git rm -q MAINTAINING.md
+    cls_git commit -q -m "delete maintaining"
+    cls_check "maintaining-delete" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-del-proc "$cls_base"
+    cls_git rm -q findings/PROCESS.md
+    cls_git commit -q -m "delete process"
+    cls_check "findings-process-delete" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 5b. Rust-compiled markdown files (README.md, design/15, 25, 27, fixtures/*) -> ALWAYS full
+    for rust_md in README.md design/15_design_event_log_resume_run_layout.md \
+                   design/25_design_export_decisions_schema.md \
+                   design/27_design_capacity_protocol.md \
+                   fixtures/sample-plan.md; do
+      b_safe="${rust_md//\//_}"
+      cls_git checkout -q -b "b-rmd-$b_safe" "$cls_base"
+      printf 'edit\n' >> "$cls_repo/$rust_md"
+      cls_git add "$rust_md"
+      cls_git commit -q -m "edit $rust_md"
+      cls_check "rust-md-$b_safe" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+    done
+
+    # 5c. Non-Rust-compiled standards/ & design/ docs -> fast, EXCEPT deleting standards/02 -> full
+    cls_git checkout -q -b b-std-des "$cls_base"
+    printf 'edit\n' >> "$cls_repo/standards/02_standards_automated_baseline.md"
+    printf 'edit\n' >> "$cls_repo/standards/16_standards_review_checklist.md"
+    printf 'edit\n' >> "$cls_repo/design/01_design_summary.md"
+    cls_git add standards/02_standards_automated_baseline.md standards/16_standards_review_checklist.md design/01_design_summary.md
+    cls_git commit -q -m "edit std and design"
+    cls_check "std-design-modify" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 fast
+
+    cls_git checkout -q -b b-del-std02 "$cls_base"
+    cls_git rm -q standards/02_standards_automated_baseline.md
+    cls_git commit -q -m "delete std02"
+    cls_check "std02-delete" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 5d. Policy & shell-gate scripts -> fast (100644 and 100755), EXCEPT classify-ci-paths.sh & workflows -> full
+    cls_git checkout -q -b b-scripts "$cls_base"
+    printf '# edit\n' >> "$cls_repo/scripts/lane.sh"
+    printf '# edit\n' >> "$cls_repo/scripts/pr-ready-audit.sh"
+    printf '# edit\n' >> "$cls_repo/scripts/pr-review-parse.py"
+    printf '# edit\n' >> "$cls_repo/.github/scripts/test-pr-ready-audit.sh"
+    cls_git add scripts/lane.sh scripts/pr-ready-audit.sh scripts/pr-review-parse.py .github/scripts/test-pr-ready-audit.sh
+    cls_git commit -q -m "edit policy scripts"
+    cls_check "policy-scripts" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 fast
+
+    cls_git checkout -q -b b-self-cls "$cls_base"
+    printf '# edit\n' >> "$cls_repo/.github/scripts/classify-ci-paths.sh"
+    cls_git add .github/scripts/classify-ci-paths.sh
+    cls_git commit -q -m "edit classifier"
+    cls_check "classifier-self-edit" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-wf "$cls_base"
+    printf '# edit\n' >> "$cls_repo/.github/workflows/ci.yml"
+    cls_git add .github/workflows/ci.yml
+    cls_git commit -q -m "edit workflow"
+    cls_check "workflow-edit" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-sym-script "$cls_base"
+    ln -s ../src/main.rs "$cls_repo/scripts/evil.sh"
+    cls_git add scripts/evil.sh
+    cls_git commit -q -m "symlink script"
+    cls_check "symlink-script" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    cls_git checkout -q -b b-dotdot "$cls_base"
+    printf 'x\n' > "$cls_repo/standards/a..b.md"
+    cls_git add standards/a..b.md
+    cls_git commit -q -m "dotdot doc"
+    cls_check "dotdot-doc" pull_request "$cls_base" "$(cls_git rev-parse HEAD)" 0 full
+
+    # 6. Nested subdirectory under findings/ or scripts/ -> full
     cls_git checkout -q -b b-sub "$cls_base"
     mkdir -p "$cls_repo/findings/sub"
     printf 'x\n' > "$cls_repo/findings/sub/P3_correctness_202612140002_nested.md"
@@ -771,7 +882,7 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
     cls_base2="$(cls_git rev-parse HEAD)"
     cls_git checkout -q --detach "$cls_base2"
     cls_git merge -q --no-ff --no-edit "$h_add"
-    cls_check "synthetic-merge-clean" pull_request "$cls_base2" "$h_add" 0 findings_only
+    cls_check "synthetic-merge-clean" pull_request "$cls_base2" "$h_add" 0 fast
 
     cls_git checkout -q --detach "$cls_base2"
     cls_git merge -q --no-ff --no-commit "$h_add" >/dev/null 2>&1
@@ -788,7 +899,7 @@ if [[ "${1:-}" != --child-of-c5-selftest ]]; then
     cls_base3="$(cls_git rev-parse HEAD)"
     cls_git checkout -q --detach "$cls_base3"
     cls_git merge -q --no-ff --no-edit "$h_add"
-    cls_check "synthetic-merge-moved-base-clean" pull_request "$cls_base2" "$h_add" 0 findings_only
+    cls_check "synthetic-merge-moved-base-clean" pull_request "$cls_base2" "$h_add" 0 fast
 
     cls_git checkout -q --detach "$cls_base3"
     cls_git merge -q --no-ff --no-commit "$h_add" >/dev/null 2>&1

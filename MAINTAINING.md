@@ -15,9 +15,10 @@ source, documentation, workflows, release machinery and this file.
 3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
    the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
    test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
-   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and non-findings-only
-   pull request; on a finding-record-only pull request, `classify` + `findings-gates` run the five
-   Bash gates while the merge queue still runs the full native matrix, Repository rules) and
+   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and full-matrix
+   pull request; on a pull request touching exclusively allowlisted non-Rust docs, finding records,
+   or policy/shell-gate scripts, `classify` + `fast-gates` run the five Bash gates while the merge
+   queue still runs the full native matrix, Repository rules) and
    `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
    queue (Repository rules): the queue builds the entry on `master`'s head and runs both
@@ -32,7 +33,7 @@ source, documentation, workflows, release machinery and this file.
    shard runs the tests whose names contain any of its filters and none of the filters of the
    shards before it, and the last takes what no filter names.
    `upstroke-ci` requires the job on every full run (every push, merge-queue entry, and
-   non-findings-only pull request), and `test-windows-hosted` passes only when all twenty-two
+   full-matrix pull request), and `test-windows-hosted` passes only when all twenty-two
    shards do. From 2026-09-01
    to 2026-11-20 the suite ran on an ephemeral self-hosted guest unless the run was sent to
    `windows-latest`: the merge queue's entries ran there from 2026-09-16 until its October
@@ -447,13 +448,18 @@ evaluates, so PR title/body edits re-run `pr-policy.yml` without cancelling or r
 an unchanged commit; because GitHub also emits `edited` on base-branch retargets, a PR retargeted
 to `master` receives `upstroke-pr-policy` only and fails closed on missing `upstroke-ci` until a
 push or close/reopen triggers a fresh CI run) and `merge_group`, and `pr-policy.yml` on
-`pull_request` (including `edited` and `ready_for_review`) and `merge_group`, each with the branch
+`pull_request` (including `edited` and `ready_for_review`, with `cancel-in-progress: false` so
+back-to-back edits and ready transitions queue instead of cancelling an in-flight check) and
+`merge_group`, each with the branch
 list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` runs a fail-closed
-`classify` job (`.github/scripts/classify-ci-paths.sh`): as the sole narrow exception to running
-every native Rust/OS leg pre-review, when every changed path in the diff is a regular top-level
-severity-named finding record (`findings/P[0-3]_<category>_<timestamp>_<slug>.md`, excluding
-`findings/README.md`, `findings/PROCESS.md`, symlinks, executables, and cross-directory renames),
-`findings-gates` runs all five shell gates in place of the Rust compile and OS test jobs while
+`classify` job (`.github/scripts/classify-ci-paths.sh`): as the narrow exception to running
+every native Rust/OS leg pre-review, when every changed path in the diff is in the strict non-Rust
+allowlist (regular 100644 top-level finding records `findings/P[0-3]_*.md`, modified-only core docs
+excluding `README.md`, `standards/*.md` excluding deletion of `02_standards_automated_baseline.md`,
+non-Rust-compiled `design/*.md` excluding `15_*`/`25_*`/`27_*`, or regular `scripts/*.{sh,py}` /
+`.github/scripts/*.sh` excluding `classify-ci-paths.sh` itself — never symlinks, executables on
+markdown, `.github/workflows/*`, `fixtures/*`, or Rust files),
+`fast-gates` runs all five shell gates in place of the Rust compile and OS test jobs while
 `upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
 `master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull

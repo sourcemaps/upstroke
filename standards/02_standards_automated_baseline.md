@@ -15,7 +15,7 @@ bash .github/scripts/test-pr-ready-audit.sh
 ```
 
 CI splits the nine across jobs on every push to `master`, every merge-queue entry, and every
-non-findings-only pull request: `classify` inspects the diff first; `lint` runs rustfmt, Clippy
+full-matrix pull request: `classify` inspects the diff first; `lint` runs rustfmt, Clippy
 and the five Bash gates; `test-linux` runs
 the suite on Linux in five legs, `test (ubuntu-latest, k of 5)`, and `test-macos` on macOS in
 twelve, `test (macos-latest, k of 12)`, each leg
@@ -25,8 +25,9 @@ Linux and macOS shards, a test running in exactly one shard (`MAINTAINING.md` st
 the locked check for each of the three targets, each
 checked natively on its own platform; `lint (windows)` runs Clippy natively and builds every
 target as the hosted Windows compile witness; `lint (macos)` runs Clippy on Linux for
-`aarch64-apple-darwin`. On a finding-record-only pull request (`classify` emits `findings_only`),
-`findings-gates` runs all five Bash gates in place of the Rust/OS matrix while the merge queue still
+`aarch64-apple-darwin`. On a pull request touching exclusively allowlisted non-Rust docs,
+finding records, or policy/shell-gate scripts (`classify` emits `fast`),
+`fast-gates` runs all five Bash gates in place of the Rust/OS matrix while the merge queue still
 runs every native job (`MAINTAINING.md`, Repository rules). `upstroke-ci` aggregates every leg and
 is the required context. The
 `--locked` MSRV check is what proves the floor against the dependency set a release ships.
