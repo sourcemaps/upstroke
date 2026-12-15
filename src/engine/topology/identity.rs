@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/identity.md`
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::num::NonZeroU32;

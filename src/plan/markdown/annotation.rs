@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/plan/markdown/annotation.md`
-
 use std::ops::Range;
 
 use pulldown_cmark::{Event, Tag, TagEnd};

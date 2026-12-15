@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/start.md`
-
 use super::*;
 
 impl TopologyFold {

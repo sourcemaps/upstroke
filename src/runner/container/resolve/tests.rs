@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/container/resolve/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause. `effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
@@ -2326,7 +2324,7 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         ),
     ];
     const EXCLUDED: &[&str] = &[
-        "src/effects/tests.rs",
+        "src/effects/tests/modules.rs",
         "src/engine/topology/coverage/tests.rs",
         "src/engine/topology/create/tests.rs",
         "src/engine/topology/recover/tests.rs",

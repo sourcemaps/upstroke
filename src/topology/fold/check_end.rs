@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/check_end.md`
-
 use super::start::outcome_name;
 use super::*;
 

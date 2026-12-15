@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/apply.md`
-
 use super::*;
 
 impl RunState {

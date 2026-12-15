@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/config/parse.md`
-
 // `effects/allowlist.toml` row: a row records an allowance, and this module
 
 #![forbid(

@@ -150,7 +150,7 @@ and test code as your OS account. Use a dedicated OS account or VM for untrusted
 - [DESIGN.md](DESIGN.md) and [`design/`](design/): the design, one section per file.
 - [MAINTAINING.md](MAINTAINING.md): how changes are reviewed and merged.
 - [CONTRIBUTING.md](CONTRIBUTING.md), [CODING_STANDARDS.md](CODING_STANDARDS.md) and [CHANGELOG.md](CHANGELOG.md).
-- [`docs/internals/`](docs/internals/): per-module notes; [`findings/`](findings/): the review finding ledger.
+- [`findings/`](findings/): the review finding ledger.
 
 ## Licence
 **Apache License 2.0**, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The name is not part of the

@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/ladder.md`
-
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

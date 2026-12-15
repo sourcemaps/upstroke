@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/paths.md`
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -59,6 +57,9 @@ impl PathSet {
         matches!(self, Self::RepoWide)
     }
 
+    /// Prefixes bounding this region, or `None` when unbounded (`RepoWide`).
+    /// An empty `Some(&[])` overlaps no bounded region, while `RepoWide`
+    /// overlaps it because an unreadable region may be anywhere.
     pub fn prefixes(&self) -> Option<&[GitPath]> {
         match self {
             Self::RepoWide => None,
@@ -242,6 +243,8 @@ mod tests {
 
     #[test]
     fn the_three_regions_are_distinguishable_on_the_wire() {
+        // Repo-wide, empty, and non-empty are distinct: an unbounded region
+        // serialized as an empty one overlaps no bounded region.
         let repo_wide = PathSet::RepoWide;
         let empty = PathSet::Prefixes { paths: Vec::new() };
         let bounded = PathSet::Prefixes {
@@ -387,9 +390,9 @@ mod tests {
     fn the_notes_give_the_empty_region_the_repo_wide_exception_the_comparison_gives_it() {
         use crate::topology::leases::regions_overlap;
 
-        const NOTES: &str = include_str!("../../docs/internals/topology/paths.md");
-        const CONTRACT: &str = "`impl PathSet` › `pub fn prefixes(&self) -> Option<&[GitPath]> {`";
-        const WIRE: &str = "`fn the_three_regions_are_distinguishable_on_the_wire()` › `let repo_wide = PathSet::RepoWide;`";
+        const SOURCE: &str = include_str!("paths.rs");
+        const CONTRACT: &str = "pub fn prefixes(&self) -> Option<&[GitPath]> {";
+        const WIRE: &str = "let repo_wide = PathSet::RepoWide;";
 
         let policy = hostile_policy();
         let empty = PathSet::Prefixes { paths: Vec::new() };
@@ -412,12 +415,33 @@ mod tests {
              whatever it says now"
         );
 
-        let section = |heading: &str| -> String {
-            NOTES
-                .split("\n## ")
-                .find(|section| section.starts_with(heading))
-                .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_else(|| panic!("the notes carry no {heading:?} heading"))
+        let section = |anchor: &str| -> String {
+            let before = SOURCE
+                .split_once(anchor)
+                .unwrap_or_else(|| panic!("paths.rs carries no {anchor:?}"))
+                .0;
+            let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
+            before
+                .lines()
+                .rev()
+                .take_while(|line| {
+                    let t = line.trim_start();
+                    t.starts_with("///") || t.starts_with("//")
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|line| {
+                    let t = line.trim_start();
+                    t.strip_prefix("///")
+                        .or_else(|| t.strip_prefix("//"))
+                        .unwrap_or(t)
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
         };
 
         for (heading, states, retired) in [

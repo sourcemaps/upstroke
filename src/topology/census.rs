@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/census.md`
-
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 

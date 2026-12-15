@@ -65,7 +65,7 @@ jobs:
 
   # Fast PR-event gate set when `classify` proves the PR changes exclusively
   # top-level severity-named finding records (`findings/P[0-3]_*.md`). Runs all
-  # six shell gates without installing or compiling Rust; `merge_group` and
+  # five shell gates without installing or compiling Rust; `merge_group` and
   # `push` still run the full native CI matrix.
   findings-gates:
     name: findings-gates
@@ -79,7 +79,6 @@ jobs:
       - run: bash .github/scripts/test-pr-policy.sh
       - run: bash .github/scripts/test-pr-ledger-evidence.sh
       - run: bash .github/scripts/test-docs-consistency.sh
-      - run: bash .github/scripts/test-internals-notes.sh
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -260,7 +259,7 @@ jobs:
       # parked, answered and resumed run, both schema-4 runs on the production
       # HostRunner through the public entry points, and prints their raw
       # records as numbered hex lines between BEGIN and END
-      # (`docs/internals/engine/tests.md`). `pipefail` carries Cargo's exit
+      # (`src/engine/tests.rs`). `pipefail` carries Cargo's exit
       # through `tee`. The step then refuses unless exactly that test ran and
       # passed, and refuses a missing or incomplete frame. Printing is not
       # acceptance: the record is decoded from this log and every digest
@@ -294,7 +293,7 @@ jobs:
       # local image inspections, never a pull -- through the product's
       # process path, reduces every endpoint-sensitive answer in memory, and
       # prints the reduced record as numbered hex lines between BEGIN and END
-      # (`docs/internals/runner/container/tests.md`). Every capability class
+      # (`src/runner/container/tests.rs`). Every capability class
       # passes, an absent Docker included; an unresolved process, a binding
       # failure or a record its own decoder refuses fails the test.
       # `pipefail` carries Cargo's exit through `tee`; the step then refuses
@@ -415,7 +414,7 @@ jobs:
       # parked, answered and resumed run, both schema-4 runs on the production
       # HostRunner through the public entry points, and prints their raw
       # records as numbered hex lines between BEGIN and END
-      # (`docs/internals/engine/tests.md`). `pipefail` carries Cargo's exit
+      # (`src/engine/tests.rs`). `pipefail` carries Cargo's exit
       # through `tee`. The step then refuses unless exactly that test ran and
       # passed, and refuses a missing or incomplete frame. Printing is not
       # acceptance: the record is decoded from this log and every digest
@@ -449,7 +448,7 @@ jobs:
       # local image inspections, never a pull -- through the product's
       # process path, reduces every endpoint-sensitive answer in memory, and
       # prints the reduced record as numbered hex lines between BEGIN and END
-      # (`docs/internals/runner/container/tests.md`). Every capability class
+      # (`src/runner/container/tests.rs`). Every capability class
       # passes, an absent Docker included; an unresolved process, a binding
       # failure or a record its own decoder refuses fails the test.
       # `pipefail` carries Cargo's exit through `tee`; the step then refuses
@@ -1033,7 +1032,6 @@ jobs:
       - run: bash .github/scripts/test-pr-policy.sh
       - run: bash .github/scripts/test-pr-ledger-evidence.sh
       - run: bash .github/scripts/test-docs-consistency.sh
-      - run: bash .github/scripts/test-internals-notes.sh
       # The audit gate's decode probe reads CPython's own bytecode, and every
       # answer the gate asserts of it was measured on CPython 3.12. When this
       # job's image moved from ubuntu-24.04 to ubuntu-26.04, whose inventories

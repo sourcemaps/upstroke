@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/attempt.md`
-
 use std::path::PathBuf;
 
 use crate::agent::AdapterSource;
@@ -1260,6 +1258,12 @@ impl Judge<'_> {
         Ok(())
     }
 
+    /// Admit the invocation through the judge's registrar — with its slot pair
+    /// if slotted — run it, and report how it ended: completed or cancelled
+    /// releases the pair, or failed with its process unresolved, which keeps
+    /// the registration running and its pair held until this process exits.
+    /// `ProcessFate::Unresolved` settles nothing: `InvocationLedger::end` keeps
+    /// the registration running and its pair held until this process exits.
     // Every invocation is admitted by the registrar before it runs and ended
     // through it exactly once after the Runner returns: the synchronous
     // registrar grants a pair at once or refuses (R-O), a pipeline's waits for

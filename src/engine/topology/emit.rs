@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/emit.md`
-
 use std::fmt;
 
 use crate::error::UpstrokeError;

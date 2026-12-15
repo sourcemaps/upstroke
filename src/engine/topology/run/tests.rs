@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/run/tests.md`
-
 use super::*;
 use crate::topology::events::{AttemptNumber, DerivedOutcome, GenerationId};
 use crate::topology::registry::TaskKey;
@@ -595,15 +593,43 @@ fn both_attempt_started_arms_take_their_pool_from_an_authority() {
     );
 }
 
+fn doc_before(source: &str, anchor: &str) -> String {
+    let normalized = source.replace("\r\n", "\n");
+    let before = normalized
+        .split_once(anchor)
+        .unwrap_or_else(|| panic!("run.rs carries no {anchor:?}"))
+        .0;
+    let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
+    let mut lines: Vec<&str> = Vec::new();
+    for line in before.lines().rev() {
+        let t = line.trim_start();
+        if let Some(rest) = t.strip_prefix("///").or_else(|| t.strip_prefix("//")) {
+            lines.push(rest);
+        } else if t.starts_with("#[") && lines.is_empty() {
+            continue;
+        } else {
+            break;
+        }
+    }
+    lines.reverse();
+    lines
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 #[test]
 fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
+    const SOURCE: &str = include_str!("../run.rs");
 
-    let settled = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with("`pub enum Progress` › `Settled {`"))
-        .expect("the notes carry the `Settled {` heading the branch summary sits under");
-    let settled = settled.split_whitespace().collect::<Vec<_>>().join(" ");
+    let settled = doc_before(SOURCE, "    Settled {\n        key: TaskKey,");
+    let crlf = SOURCE.replace("\r\n", "\n").replace('\n', "\r\n");
+    assert_eq!(
+        doc_before(&crlf, "    Settled {\n        key: TaskKey,"),
+        settled,
+        "doc_before must read identically under CRLF"
+    );
 
     for (proposition, pin) in [
         (
@@ -642,16 +668,10 @@ fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
 
 #[test]
 fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const ARM: &str = "`pub const fn disposition(self) -> Disposition` › `Self::";
+    const SOURCE: &str = include_str!("../run.rs");
+    const ARM: &str = "Self::";
 
-    let section = |heading: &str| -> String {
-        NOTES
-            .split("\n## ")
-            .find(|section| section.starts_with(heading))
-            .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_else(|| panic!("the notes carry no {heading:?} heading"))
-    };
+    let section = |anchor: &str| -> String { doc_before(SOURCE, anchor) };
 
     for (branch, variant, states, retired) in [
         (
@@ -710,7 +730,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
             branch.label()
         );
 
-        let notes = section(&format!("{ARM}{variant} => Disposition::Performed,`"));
+        let notes = section(&format!("{ARM}{variant} => Disposition::Performed,"));
         for (proposition, pin) in states {
             assert!(
                 notes.contains(pin),
@@ -728,7 +748,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
         }
     }
 
-    let partly = section("`pub enum Disposition` › `PartlyImplemented {`");
+    let partly = section("    PartlyImplemented {");
     assert!(
         partly.contains("No branch is `PartlyImplemented` today"),
         "the `PartlyImplemented` section must say the variant has no \
@@ -744,14 +764,8 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
 
 #[test]
 fn the_closure_notes_say_what_closure_does_under_concurrency_and_what_it_still_refuses() {
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const HEADING: &str = "`pub const fn disposition(self) -> Disposition` › `Self::Closure => Disposition::Performed,`";
-
-    let closure = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    const SOURCE: &str = include_str!("../run.rs");
+    let closure = doc_before(SOURCE, "Self::Closure => Disposition::Performed,");
     for (proposition, pin) in [
         (
             "closure under concurrency is phase 4's, in `close_run`",
@@ -789,14 +803,11 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     use crate::engine::topology::integrate::Verified;
     use crate::topology::events::SequenceId;
 
-    const NOTES: &str = include_str!("../../../../docs/internals/engine/topology/run.md");
-    const HEADING: &str = "`impl Verification for IntegrationCx<'_, '_>` › `Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {`";
-
-    let arm = NOTES
-        .split("\n## ")
-        .find(|section| section.starts_with(HEADING))
-        .map(|section| section.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_else(|| panic!("the notes carry no {HEADING:?} heading"));
+    const SOURCE: &str = include_str!("../run.rs");
+    let arm = doc_before(
+        SOURCE,
+        "Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {",
+    );
     for (proposition, pin) in [
         (
             "a registry another process is half-way through writing never reaches this arm",
@@ -857,11 +868,11 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
             "the outage carries what Git said: {detail}"
         ),
         Ok(Verified::Judged(_)) => {
-            panic!("the mapping the notes state: a Git error in a verification is not judged")
+            panic!("a Git error in a verification must not be mapped to Verified::Judged")
         }
         Err(error) => panic!(
-            "the mapping the notes state: a Git error in a verification's judgement is an outage \
-             of its sequence, not an error that ends the command: {error}"
+            "a Git error in a verification's judgement must map to Verified::Unavailable (an \
+             outage of its sequence), not an error that ends the command: {error}"
         ),
     }
 
@@ -879,8 +890,8 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     match refused {
         Err(crate::error::UpstrokeError::RegistryRefused { .. }) => {}
         Ok(Verified::Unavailable { detail, .. }) => panic!(
-            "the mapping the notes state: a registry refusal is never an outage of the sequence, \
-             and this one was mapped to one: {detail}"
+            "a registry refusal is never an outage of the sequence, and this one was mapped to \
+             Verified::Unavailable: {detail}"
         ),
         Ok(Verified::Judged(_)) => panic!("a registry refusal is not a verdict"),
         Err(error) => panic!("the registry refusal is passed on as it is, not as {error:?}"),

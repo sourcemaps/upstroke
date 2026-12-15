@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/region.md`
-
 use super::*;
 
 pub(super) fn describe_region(paths: &PathSet) -> String {

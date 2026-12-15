@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/plan/markdown/assemble.md`
-
 use super::drafts::Draft;
 use super::hints::push_unique;
 use crate::ir::{Artifact, ArtifactId, Task, TaskId, TaskKind};

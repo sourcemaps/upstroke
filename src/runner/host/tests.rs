@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/runner/host/tests.md`
-
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 
 #![allow(
@@ -4922,6 +4920,19 @@ pub(crate) mod inherited_writer {
         }
     }
 
+    /// Owns one forked child's lifetime. `hold_inherited_descriptors` forks it
+    /// from a separate thread so it inherits this process's descriptors as a
+    /// fork in another harness thread would. The child closes its copy of the
+    /// parent's socket endpoint, writes one readiness byte, then blocks reading
+    /// its own endpoint; it exits 0 on EOF (released) and 1 otherwise, including
+    /// when its 60-second read timeout expires (the parent endpoint also reads
+    /// with a 60-second timeout so readiness is bounded).
+    ///
+    /// `Drop` is the release: it shuts down the write half of the parent's
+    /// endpoint (read as EOF by the child on success and failure alike), then
+    /// waits for that exact pid (never a group), retrying on `EINTR`. Outside a
+    /// panic it requires the release, the reap, and a zero exit status so the
+    /// holder must have completed its socket protocol.
     struct HeldFork {
         pid: libc::pid_t,
         release: UnixStream,
@@ -4931,7 +4942,7 @@ pub(crate) mod inherited_writer {
         fn assert_alive(&self) {
             let mut status = 0;
             // SAFETY: pid is this guard's unreaped child and status is writable.
-
+            // WNOHANG observes whether it exited without waiting for release.
             let waited = unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) };
             assert_eq!(
                 waited, 0,
@@ -4946,7 +4957,7 @@ pub(crate) mod inherited_writer {
             let mut status = 0;
             let waited = loop {
                 // SAFETY: pid is our unreaped direct child; status is a live,
-
+                // writable c_int. The socket's read timeout bounds the child.
                 let result = unsafe { libc::waitpid(self.pid, &mut status, 0) };
                 if result < 0
                     && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -4975,7 +4986,11 @@ pub(crate) mod inherited_writer {
         let pid = std::thread::spawn(move || {
             let child_fd = child_socket.as_raw_fd();
             // SAFETY: only the parent returns into Rust after fork. The child
-
+            // uses only close/write/read/_exit, all async-signal-safe, with live
+            // inherited fds and one-byte stack buffers. It never allocates,
+            // unwinds, drops Rust owners, or touches inherited locks. Closing
+            // parent_fd removes its copy of the release endpoint; the separate
+            // child endpoint stays live until _exit closes all inherited fds.
             unsafe {
                 let pid = libc::fork();
                 if pid == 0 {
@@ -5017,7 +5032,7 @@ pub(crate) mod inherited_writer {
                 revents: 0,
             };
             // SAFETY: ready is one initialized pollfd and remains live for this
-
+            // call; its descriptor is borrowed from reader. The wait is bounded.
             let polled = unsafe { libc::poll(&mut ready, 1, 1000) };
             if polled < 0
                 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
@@ -5161,7 +5176,7 @@ pub(crate) mod inherited_writer {
         let name =
             std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("a NUL-free FIFO path");
         // SAFETY: name is a live NUL-terminated path in our private scratch
-
+        // directory, and 0600 grants access only to this test's user.
         assert_eq!(
             unsafe { libc::mkfifo(name.as_ptr(), 0o600) },
             0,
@@ -5173,7 +5188,7 @@ pub(crate) mod inherited_writer {
             .open(fifo)
             .expect("open the FIFO reader before the shim writer");
         // SAFETY: reader owns a live FIFO descriptor. F_SETPIPE_SZ takes an
-
+        // integer size, and shrinking an empty pipe needs no extra privilege.
         let installed = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_SETPIPE_SZ, 4096) };
         assert!(
             installed > 0,
@@ -7010,9 +7025,8 @@ fn the_comment_block_extractor_separates_an_absent_item_from_an_absent_comment()
 /// moved the `HostRunner` lock protocol out of the source at `929019ca`,
 /// leaving the two `Mutex` fields with no adjacent account of what they
 /// protect, in which order they are taken, how long each guard is held, or
-/// what a failure leaves behind. §13 makes a §10 protocol the concurrency
-/// standard's to place *at* the site and explicitly does not excuse a module
-/// that has a notes file; §6 requires a lock's protected invariant and, where
+/// what a failure leaves behind. §10 and §13 place a lock protocol *at* the
+/// site; §6 requires a lock's protected invariant and, where
 /// there is more than one, its acquisition order. PR #156 put the protocol
 /// back at `21e32e65`. Nothing then held it there, so the next prose migration
 /// could take it away again in the same silence: this pins the placement.
@@ -7072,15 +7086,6 @@ fn the_lock_protocol_stays_beside_the_host_runner_fields() {
         "the retired claim that the whole execution system is sequential must \
          not come back beside `{ITEM}`: `resolved` serialises the lookups of \
          one runner, which is a different proposition:\n{block}"
-    );
-
-    const NOTES: &str = include_str!("../../../docs/internals/runner/host.md");
-    let notes = NOTES.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(
-        notes.contains("retains its pointer and the lock protocol beside `HostRunner`"),
-        "the notes must record the retained placement exception, so the reader \
-         who starts in the prose is sent to the site instead of being told that \
-         the whole of this module's prose lives in the notes"
     );
 }
 

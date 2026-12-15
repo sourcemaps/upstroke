@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/settle.md`
-
 use std::time::Duration;
 
 use crate::error::UpstrokeError;

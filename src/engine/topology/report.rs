@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/report.md`
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};

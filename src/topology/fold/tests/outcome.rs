@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/topology/fold/tests/outcome.md`
-
 use super::*;
 
 fn four_offers() -> TopologyFold {

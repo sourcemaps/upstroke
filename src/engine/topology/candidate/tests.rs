@@ -1,5 +1,3 @@
-//! Extended notes: `docs/internals/engine/topology/candidate/tests.md`
-
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
