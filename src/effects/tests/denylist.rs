@@ -1,0 +1,865 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use super::super::{
+    ALLOWLIST_TOML, DENIAL_CONTROL, DENIAL_FIXTURES, FROZEN_LEGACY_ALLOWLIST, TOPOLOGY_MODULES,
+    USED_GOVERNED_LINTS, blank_comments, blank_comments_and_strings, governed_allows,
+    legacy_growth, normalize_lint, production_region, topology_modules_among,
+};
+use super::fences::file_level_denies;
+use super::policy::{PACKET_PRIMITIVES, PACKET_TYPES};
+use super::{
+    Allowlist, allowlist, crate_roots, denylist, lint_fixture, repo_root, scanned_sources,
+    scratch_dir,
+};
+
+pub(super) fn the_legacy_section_is_frozen_and_may_only_shrink() {
+    let list = allowlist();
+    let current: Vec<&str> = list.legacy.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        legacy_growth(FROZEN_LEGACY_ALLOWLIST, &current),
+        Vec::<&str>::new(),
+        "the legacy section grew past the frozen list"
+    );
+    assert_eq!(
+        current.len(),
+        FROZEN_LEGACY_ALLOWLIST.len(),
+        "PR5 freezes the list at exactly what it ships"
+    );
+
+    let grown: Vec<&str> = current.iter().copied().chain(["src/catalog.rs"]).collect();
+    assert_eq!(
+        legacy_growth(FROZEN_LEGACY_ALLOWLIST, &grown),
+        vec!["src/catalog.rs"]
+    );
+    let shrunk: Vec<&str> = current.iter().copied().skip(1).collect();
+    assert!(legacy_growth(FROZEN_LEGACY_ALLOWLIST, &shrunk).is_empty());
+
+    let frozen: BTreeSet<&str> = FROZEN_LEGACY_ALLOWLIST.iter().copied().collect();
+    let listed: BTreeSet<&str> = current.iter().copied().collect();
+    assert_eq!(frozen, listed);
+}
+
+pub(super) fn the_legacy_section_never_contains_a_topology_module() {
+    let list = allowlist();
+    let current: Vec<&str> = list.legacy.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        topology_modules_among(&current),
+        Vec::<&str>::new(),
+        "a topology module is in the frozen legacy section"
+    );
+
+    let probes = [
+        "src/topology/registry.rs",
+        "src/runner/mod.rs",
+        "src/workspace_manager.rs",
+        "src/workspace_manager/residue.rs",
+        "src/engine/topology.rs",
+        "src/engine/topology/create.rs",
+    ];
+    for probe in probes {
+        assert_eq!(
+            topology_modules_among(&[probe]),
+            vec![probe],
+            "`{probe}` is a topology module and the check missed it"
+        );
+    }
+    assert_eq!(
+        probes.len(),
+        TOPOLOGY_MODULES.len(),
+        "one probe per banned shape"
+    );
+
+    let sentence_shapes = [
+        "src/topology/",
+        "src/runner/",
+        "src/workspace_manager.rs",
+        "src/engine/topology.rs",
+    ];
+    let submodule = "src/engine/topology/create.rs";
+    assert!(
+        !submodule.starts_with("src/engine/topology.rs"),
+        "the prefix relation this entry exists for no longer holds"
+    );
+    assert!(
+        !sentence_shapes
+            .iter()
+            .any(|banned| submodule.starts_with(banned) || *banned == submodule),
+        "the four shapes the packet sentence names already cover `{submodule}`, \
+         so the fifth entry is dead weight and should be removed"
+    );
+
+    let before_the_split = [
+        "src/topology/",
+        "src/runner/",
+        "src/workspace_manager.rs",
+        "src/engine/topology.rs",
+        "src/engine/topology/",
+    ];
+    let child = "src/workspace_manager/residue.rs";
+    assert!(
+        !child.starts_with("src/workspace_manager.rs"),
+        "the prefix relation this entry exists for no longer holds"
+    );
+    assert!(
+        !before_the_split
+            .iter()
+            .any(|banned| child.starts_with(banned) || *banned == child),
+        "the shapes that predate the `m4-workspace` split already cover \
+         `{child}`, so the `src/workspace_manager/` entry is dead weight and \
+         should be removed"
+    );
+
+    let funnel: BTreeSet<&str> = list.funnel.iter().map(|e| e.path.as_str()).collect();
+    for expected in [
+        "src/workspace_manager.rs",
+        "src/runner/host.rs",
+        "src/runner/invocation.rs",
+        "src/topology/effects.rs",
+    ] {
+        assert!(
+            funnel.contains(expected),
+            "{expected} left the funnel section"
+        );
+    }
+}
+
+pub(super) fn every_allowlist_entry_carries_its_justification_and_names_a_real_file() {
+    let list = allowlist();
+    let mut absent = Vec::new();
+    for entry in &list.funnel {
+        assert!(
+            !entry.review.trim().is_empty(),
+            "{} has no funnel review clause",
+            entry.path
+        );
+        assert!(!entry.packet.trim().is_empty(), "{}", entry.path);
+    }
+    for entry in &list.legacy {
+        assert!(
+            entry.legacy_effect.contains("LEGACY-EFFECT"),
+            "{} carries no LEGACY-EFFECT justification",
+            entry.path
+        );
+        assert!(
+            !entry.shrinks_when.trim().is_empty(),
+            "{} does not say when it shrinks",
+            entry.path
+        );
+    }
+    for entry in list.funnel.iter().chain(&list.legacy) {
+        let exists = repo_root().join(&entry.path).is_file();
+        assert_eq!(
+            exists, !entry.absent,
+            "{} is marked absent={} and exists={exists}",
+            entry.path, entry.absent
+        );
+        if entry.absent {
+            absent.push(entry.path.as_str());
+            assert!(
+                entry.allows.is_empty(),
+                "{} is absent and cannot carry an attribute",
+                entry.path
+            );
+        }
+    }
+    assert_eq!(absent, Vec::<&str>::new(), "the absent set moved");
+    assert!(
+        repo_root().join("src/runner/container.rs").is_file(),
+        "the Container funnel is the entry that used to be absent; if it is gone \
+         again, this assertion is the one that says so rather than an empty set \
+         reading as agreement"
+    );
+}
+
+pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
+    let denied = denylist();
+    let methods: BTreeSet<&str> = denied
+        .disallowed_methods
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+    let types: BTreeSet<&str> = denied
+        .disallowed_types
+        .iter()
+        .map(|e| e.path.as_str())
+        .collect();
+
+    let missing: Vec<&str> = PACKET_PRIMITIVES
+        .iter()
+        .copied()
+        .filter(|path| !methods.contains(path))
+        .collect();
+    assert!(missing.is_empty(), "disallowed-methods omits {missing:?}");
+
+    let missing: Vec<&str> = PACKET_TYPES
+        .iter()
+        .copied()
+        .filter(|path| !types.contains(path))
+        .collect();
+    assert!(missing.is_empty(), "disallowed-types omits {missing:?}");
+
+    assert!(!denied.disallowed_methods.is_empty());
+    assert!(!denied.disallowed_types.is_empty());
+    assert!(
+        !denied.disallowed_macros.is_empty(),
+        "the macro list is the one that can be vacuous without looking it"
+    );
+
+    for entry in denied.all() {
+        assert!(
+            entry.reason.starts_with("UPSTROKE-EFFECT")
+                || entry.reason.starts_with("UPSTROKE-WRAPPER"),
+            "{} has no classified reason: {}",
+            entry.path,
+            entry.reason
+        );
+    }
+
+    const NAMES_A_CONTAINER_RUNTIME: &[(&str, &str)] = &[
+        (
+            "src/effects/tests/denylist.rs",
+            "this census's own needle table, which is the one place the strings \
+             have to be written down",
+        ),
+        (
+            "src/agent/proc/tests.rs",
+            "the Process funnel's `#[cfg(test)]` suite, out of line since M6. \
+             The reaper-reclaim tests name the runtime the cleanup reaper is \
+             armed with -- the same text was inside `src/agent/proc.rs` below \
+             its `#[cfg(test)]` cut and so was never in this domain; it is \
+             named for the same reason `fake.rs` is, the marker being at the \
+             DECLARATION and not in the file",
+        ),
+        (
+            "src/engine/topology/entry.rs",
+            "the schema-4 production entry (PR12): it composes the existing \
+             `DockerCli`/`ContainerRuntime` and `ContainerRunner`, hands the production \
+             runtime to the pre-lock resolution, the startup census, recovery and the \
+             container runner, and invokes its read-only image-environment inspection. \
+             It creates no process itself: direct process creation stays in \
+             `src/runner/container.rs`, the subprocess funnel",
+        ),
+        (
+            "src/runner/container.rs",
+            "the Container funnel: `FunnelGroup::Container.module()`, the one \
+             production file that creates a container runtime's processes (the \
+             schema-4 entry composes and invokes the runtime; direct process creation \
+             stays here), and the one `Command::new(` row in \
+             `every_production_process_start_is_classified`",
+        ),
+        (
+            "src/runner/container/exec/tests.rs",
+            "the `ContainerRunner`'s `#[cfg(test)]` suite, out of line since W1. \
+             The same text was inside `exec.rs` below its `#[cfg(test)]` cut and \
+             so was never in this domain; it is named for the same reason \
+             `fake.rs` is, the marker being at the DECLARATION and not in the file",
+        ),
+        (
+            "src/runner/container/fake.rs",
+            "the funnel's `#[cfg(test)]` substrate — the fake runtime and the \
+             Docker gate. Excluded from nothing by `production_region`, because \
+             the `#[cfg(test)]` marker is at the DECLARATION and not in the file",
+        ),
+        (
+            "src/runner/container/tests.rs",
+            "the funnel's `#[cfg(test)]` suite, for the same reason",
+        ),
+    ];
+    let expected: BTreeSet<&str> = NAMES_A_CONTAINER_RUNTIME
+        .iter()
+        .map(|(path, _)| *path)
+        .collect();
+    let mut naming: BTreeSet<String> = BTreeSet::new();
+    for (path, source) in scanned_sources() {
+        let production = blank_comments(&production_region(&source));
+        for needle in ["\"docker", "\"podman", "docker::", "bollard", "DockerCli"] {
+            if production.contains(needle) {
+                naming.insert(path.clone());
+            }
+        }
+    }
+    assert_eq!(
+        naming,
+        expected.iter().map(|p| (*p).to_owned()).collect(),
+        "the set of files naming a container runtime moved. A new one is either \
+         a helper the denylist does not name, or a row this table needs"
+    );
+
+    for helper in [
+        "upstroke::runner::container::runtime::ContainerRuntime::create",
+        "upstroke::runner::container::runtime::ContainerRuntime::start",
+        "upstroke::runner::container::runtime::ContainerRuntime::stop",
+        "upstroke::runner::container::runtime::ContainerRuntime::remove",
+        "upstroke::runner::container::GitView::materialize",
+        "upstroke::runner::container::GitView::discard",
+    ] {
+        assert!(
+            methods.contains(helper),
+            "`{helper}` is a docker invocation helper and disallowed-methods does \
+             not name it"
+        );
+    }
+}
+
+pub(super) fn every_platform_conditional_denial_names_something_real() {
+    let denied = denylist();
+    let sources: String = scanned_sources()
+        .into_iter()
+        .map(|(_, source)| source)
+        .collect();
+    let mut checked = 0;
+    for entry in denied.all() {
+        let conditional = entry.path.starts_with("windows_sys::")
+            || entry.path.starts_with("libc::")
+            || entry.path.starts_with("std::os::");
+        if !conditional {
+            continue;
+        }
+        let item = entry.path.rsplit("::").next().expect("a path has an item");
+        const PACKET_ONLY: &[&str] = &[
+            "setsid",
+            "execv",
+            "execve",
+            "execvp",
+            "execl",
+            "execle",
+            "execlp",
+            "soft_link",
+            "symlink_file",
+            "symlink_dir",
+            "OpenProcess",
+            "TerminateProcess",
+            "ResumeThread",
+            "OpenJobObjectW",
+            "TerminateJobObject",
+            "UnlockFileEx",
+        ];
+        checked += 1;
+        assert!(
+            sources.contains(item) || PACKET_ONLY.contains(&item),
+            "`{}` names `{item}`, which appears nowhere in this tree and is not one \
+             of the primitives the packet's sentence requires regardless",
+            entry.path
+        );
+    }
+    assert!(
+        checked >= 30,
+        "only {checked} platform-conditional denials were checked"
+    );
+
+    let suppressed: BTreeSet<&str> = denied
+        .all()
+        .filter(|entry| entry.allow_invalid)
+        .map(|entry| entry.path.as_str())
+        .collect();
+    assert_eq!(
+        suppressed,
+        BTreeSet::from([
+            "libc::pipe2",
+            "std::os::unix::fs::symlink",
+            "std::os::windows::fs::symlink_dir",
+            "std::os::windows::fs::symlink_file",
+        ]),
+        "an entry bought silence about whether it resolves"
+    );
+}
+
+pub(super) fn every_declared_effect_denial_refuses_for_the_reason_it_declares() {
+    let tree = scratch_dir("denial");
+    let scratch = tree.path();
+
+    let (ok, diagnostics) = lint_fixture(scratch, "control", DENIAL_CONTROL);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the positive control did not compile clean, so no refusal below is \
+         evidence of anything:\n{diagnostics:#?}"
+    );
+
+    let mut shapes = BTreeSet::new();
+    let mut lints = BTreeSet::new();
+    for fixture in DENIAL_FIXTURES {
+        let tag = fixture.shape.replace([' ', '-'], "_");
+        let (_, diagnostics) = lint_fixture(scratch, &tag, fixture.source);
+        let emitted: BTreeSet<&str> = diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+        assert_eq!(
+            emitted,
+            BTreeSet::from([fixture.lint]),
+            "the `{}` fixture emitted {emitted:?}, not exactly {{{}}}",
+            fixture.shape,
+            fixture.lint
+        );
+        let named = diagnostics
+            .iter()
+            .any(|(_, message)| message.contains(fixture.resolves_to));
+        assert!(
+            named,
+            "the `{}` fixture was denied, but clippy's message never names `{}` -- \
+             so this proves a refusal, not that the alias resolved: {diagnostics:#?}",
+            fixture.shape, fixture.resolves_to
+        );
+        shapes.insert(fixture.shape);
+        lints.insert(fixture.lint);
+    }
+
+    assert_eq!(shapes.len(), 7, "{shapes:?}");
+    assert_eq!(lints.len(), 3, "{lints:?}");
+    for required in [
+        "renamed-import",
+        "re-export",
+        "function-value",
+        "legacy-wrapper call",
+    ] {
+        assert!(
+            shapes.contains(required),
+            "proof_tests[4] names `{required}`"
+        );
+    }
+}
+
+pub(super) const ENGINE_FACADE: &str = "src/engine/mod.rs";
+
+pub(super) const FACADE_ALLOW_OF_306: &str = "#![allow(clippy::disallowed_methods)]\n";
+
+pub(super) struct EngineModule {
+    pub(super) path: String,
+    pub(super) parent: String,
+    pub(super) test_only: bool,
+    pub(super) inherited: BTreeSet<String>,
+    pub(super) own: BTreeSet<String>,
+    pub(super) denied: BTreeSet<String>,
+    pub(super) source: String,
+    pub(super) inline: Vec<crate::effects::census_domain::ScannedInlineModule>,
+}
+
+impl EngineModule {
+    pub(super) fn in_effect(&self) -> BTreeSet<String> {
+        self.inherited
+            .difference(&self.denied)
+            .cloned()
+            .chain(self.own.iter().cloned())
+            .collect()
+    }
+}
+
+pub(super) fn governed_lints_in_use() -> BTreeSet<String> {
+    USED_GOVERNED_LINTS
+        .iter()
+        .filter_map(|lint| normalize_lint(lint))
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(super) fn recorded_allows(list: &Allowlist) -> BTreeMap<&str, BTreeSet<String>> {
+    list.funnel
+        .iter()
+        .chain(list.legacy.iter())
+        .map(|entry| {
+            let allows = entry
+                .allows
+                .iter()
+                .filter_map(|lint| normalize_lint(lint))
+                .map(str::to_owned)
+                .collect();
+            (entry.path.as_str(), allows)
+        })
+        .collect()
+}
+
+pub(super) fn engine_module_tree() -> Vec<EngineModule> {
+    use crate::effects::census_domain::{candidates_for, scan_modules, sole_present};
+
+    let root = repo_root();
+    let roots = crate_roots();
+    let mut pending: Vec<(String, String, bool, BTreeSet<String>)> = vec![(
+        ENGINE_FACADE.to_owned(),
+        String::new(),
+        false,
+        BTreeSet::new(),
+    )];
+    let mut walked: Vec<EngineModule> = Vec::new();
+    while let Some((path, parent, test_only, inherited)) = pending.pop() {
+        assert!(
+            walked.iter().all(|module| module.path != path),
+            "{path} is declared twice under {ENGINE_FACADE}"
+        );
+        let source = fs::read_to_string(root.join(&path)).expect("a module the walk resolved");
+        let own: BTreeSet<String> = governed_allows(&source)
+            .iter()
+            .filter(|allow| allow.inner && allow.module_level)
+            .flat_map(|allow| allow.lints.iter().cloned())
+            .collect();
+        let denied: BTreeSet<String> = USED_GOVERNED_LINTS
+            .iter()
+            .filter(|lint| file_level_denies(&source, lint))
+            .filter_map(|lint| normalize_lint(lint))
+            .map(str::to_owned)
+            .collect();
+        let scanned = scan_modules(&source).unwrap_or_else(|refusal| panic!("{path}: {refusal}"));
+        let module = EngineModule {
+            path: path.clone(),
+            parent,
+            test_only,
+            inherited,
+            own,
+            denied,
+            source,
+            inline: scanned.inline,
+        };
+        let in_effect = module.in_effect();
+        let declared_in = root.join(&path);
+        for declaration in scanned.declared {
+            let candidates = candidates_for(
+                roots,
+                &declared_in,
+                &declaration.inline_path,
+                &declaration.name,
+            )
+            .unwrap_or_else(|refusal| panic!("{path}: {refusal}"));
+            let file = sole_present(&candidates, &|candidate: &Path| candidate.is_file())
+                .unwrap_or_else(|present| {
+                    panic!(
+                        "`mod {};` in {path} resolves to {present} files among {candidates:?}; the \
+                         tree has to be readable for this guard to walk it",
+                        declaration.name
+                    )
+                });
+            let child = file
+                .strip_prefix(&root)
+                .expect("under the manifest")
+                .to_string_lossy()
+                .replace('\\', "/");
+            pending.push((
+                child,
+                path.clone(),
+                test_only || declaration.test_only,
+                in_effect.clone(),
+            ));
+        }
+        walked.push(module);
+    }
+    walked
+}
+
+pub(super) fn items_beyond_declarations(source: &str) -> Vec<(usize, String)> {
+    use crate::effects::lint_levels::leading_inner_attributes;
+
+    let blanked = blank_comments_and_strings(source);
+    let is_ident = |word: &str| {
+        !word.is_empty()
+            && word
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    let mut beyond = Vec::new();
+    let mut at = leading_inner_attributes(source).len();
+    while let Some(rest) = blanked.get(at..) {
+        let from = at + (rest.len() - rest.trim_start().len());
+        let Some(text) = blanked.get(from..).filter(|text| !text.is_empty()) else {
+            break;
+        };
+        let length = text.find(';').map_or(text.len(), |semicolon| semicolon + 1);
+        let item = text.get(..length).unwrap_or(text);
+        let written = item.trim_end_matches(';').trim();
+        let written = written
+            .strip_prefix("#[cfg(test)]")
+            .map_or(written, str::trim_start);
+        let words: Vec<&str> = written.split_whitespace().collect();
+        let declares_a_module = match words.as_slice() {
+            ["mod", name] => is_ident(name),
+            [visibility, "mod", name] => {
+                visibility.starts_with("pub") && !visibility.contains('!') && is_ident(name)
+            }
+            _ => false,
+        };
+        let re_exports = match words.as_slice() {
+            ["use", ..] => true,
+            [visibility, "use", ..] => visibility.starts_with("pub"),
+            _ => false,
+        } && written.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || byte.is_ascii_whitespace()
+                || matches!(byte, b'_' | b':' | b'{' | b'}' | b',' | b'*' | b'(' | b')')
+        });
+        if !(declares_a_module || re_exports) {
+            let line = blanked
+                .get(..from)
+                .map_or(0, |before| before.matches('\n').count())
+                + 1;
+            let shown: String = written.split_whitespace().collect::<Vec<_>>().join(" ");
+            beyond.push((line, shown.chars().take(96).collect()));
+        }
+        at = from + length;
+    }
+    beyond
+}
+
+pub(super) fn includes_a_file(source: &str) -> bool {
+    let blanked = blank_comments_and_strings(source);
+    let bytes = blanked.as_bytes();
+    blanked.match_indices("include").any(|(at, word)| {
+        let glued = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_');
+        let after = blanked
+            .get(at + word.len()..)
+            .unwrap_or_default()
+            .trim_start();
+        !glued && after.starts_with('!')
+    })
+}
+
+pub(super) fn no_scanned_source_includes_a_file_no_scan_reads() {
+    let mut scanned = 0;
+    for (path, source) in scanned_sources() {
+        scanned += 1;
+        assert!(
+            !includes_a_file(&source),
+            "{path} uses `include!`. What it includes is Rust that no scan here reads -- not the \
+             placement scan, not the module walk, not the classification census, each of which \
+             reads `.rs` sources -- so an allow, a module or a function arrives unread; the \
+             review of 409a6138 brought an allowed inline module into the engine facade that way \
+             (`PR309-FACADE-EXPANSION-ESCAPE`)"
+        );
+    }
+    assert!(scanned > 150, "only {scanned} sources were scanned");
+    for (text, includes) in [
+        ("include!(\"x.inc\");\n", true),
+        ("include ! { \"x.inc\" }\n", true),
+        ("const TEXT: &str = include_str!(\"x.txt\");\n", false),
+        ("const BYTES: &[u8] = include_bytes!(\"x.bin\");\n", false),
+        (
+            "// include!(\"prose.inc\");\nconst S: &str = \"include!(quoted)\";\n",
+            false,
+        ),
+        ("fn preinclude() {}\n", false),
+    ] {
+        assert_eq!(includes_a_file(text), includes, "{text:?}");
+    }
+}
+
+pub(super) fn inline_module_openers(source: &str) -> usize {
+    let blanked = blank_comments_and_strings(source);
+    let bytes = blanked.as_bytes();
+    let word = |byte: &u8| byte.is_ascii_alphanumeric() || *byte == b'_';
+    let mut found = 0;
+    for (at, _) in blanked.match_indices("mod") {
+        let glued = at
+            .checked_sub(1)
+            .and_then(|before| bytes.get(before))
+            .is_some_and(|byte| word(byte) || *byte == b'#');
+        if glued {
+            continue;
+        }
+        let mut cursor = at + "mod".len();
+        let spaced = bytes.get(cursor).is_some_and(u8::is_ascii_whitespace);
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        let name_from = cursor;
+        while bytes.get(cursor).is_some_and(word) {
+            cursor += 1;
+        }
+        if !spaced || cursor == name_from {
+            continue;
+        }
+        while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
+            cursor += 1;
+        }
+        if bytes.get(cursor) == Some(&b'{') {
+            found += 1;
+        }
+    }
+    found
+}
+
+pub(super) const DECLARATION_ONLY_MODULES: &[&str] = &[
+    ENGINE_FACADE,
+    "src/lib.rs",
+    "src/agent/mod.rs",
+    "src/runner/mod.rs",
+];
+
+pub(super) fn a_declaring_module_holds_declarations_and_re_exports_and_nothing_else() {
+    for path in DECLARATION_ONLY_MODULES {
+        let source = fs::read_to_string(repo_root().join(path)).expect(path);
+        assert_eq!(items_beyond_declarations(&source), Vec::new(), "{path}");
+        assert!(
+            source.matches("mod ").count() >= 4,
+            "{path} no longer declares modules, so the empty answer above says nothing"
+        );
+        let with_a_body = format!("{source}\nfn rf_probe_body() {{}}\n");
+        assert_eq!(
+            items_beyond_declarations(&with_a_body).len(),
+            1,
+            "{path}: a function appended to a declaring module is refused"
+        );
+    }
+    let facade = fs::read_to_string(repo_root().join(ENGINE_FACADE)).expect(ENGINE_FACADE);
+    assert!(
+        facade.contains("pub use "),
+        "the facade no longer re-exports, so the table below exercises nothing"
+    );
+
+    let holds = |addition: &str| -> Vec<String> {
+        items_beyond_declarations(&format!("{facade}\n{addition}\n"))
+            .into_iter()
+            .map(|(_, item)| item)
+            .collect()
+    };
+    for (addition, refused) in [
+        ("mod plain;", 0),
+        ("pub(crate) mod visible;", 0),
+        ("#[cfg(test)]\nmod more_tests;", 0),
+        (
+            "pub use report::{one, two};\nuse crate::error::UpstrokeError;",
+            0,
+        ),
+        ("mod inline_child {}", 1),
+        ("mod inline_child { pub(super) fn f() -> u8 { 1 } }", 1),
+        ("fn private() {}", 1),
+        ("const LIMIT: usize = 3;", 1),
+        ("include!(\"rf_review_include.inc\");", 1),
+        (
+            "#[allow(clippy::disallowed_methods)]\nmod assembly_again;",
+            1,
+        ),
+        ("#[path = \"elsewhere.rs\"]\nmod elsewhere;", 1),
+        (
+            "macro_rules! rf_generate { ($kind:ident, $level:ident) => { \
+             #[$level(clippy::disallowed_methods)] $kind rf_generated {} }; }\n\
+             rf_generate!(mod, allow);",
+            2,
+        ),
+    ] {
+        assert_eq!(
+            holds(addition).len(),
+            refused,
+            "{addition:?}: {:#?}",
+            holds(addition)
+        );
+    }
+    for separator in super::super::RUSTC_WHITESPACE {
+        let declaration = format!("pub(crate) mod{separator}rf4_facade_child;");
+        let walked = crate::effects::census_domain::scan_modules(&declaration)
+            .expect("one declaration scans")
+            .declared;
+        assert_eq!(
+            (holds(&declaration).len(), walked.len()),
+            (0, 1),
+            "U+{:04X}: the whitelist admits a declaration and the walk has to read the same one, \
+             or the facade declares a child nobody judges -- with U+000B, U+0085, U+2028 and \
+             U+2029 the whitelist admitted it and the walk did not (the review of 84123789)",
+            u32::from(separator)
+        );
+        assert_eq!(
+            holds(&format!("#[rustfmt::skip]\n{declaration}")).len(),
+            1,
+            "U+{:04X}: the attribute that silences `cargo fmt --check` is not a declaration",
+            u32::from(separator)
+        );
+    }
+}
+
+pub(super) fn every_inline_module_under_the_engine_facade_is_walked_and_answered_for() {
+    use crate::effects::lint_levels::leading_inner_attributes;
+
+    let list = allowlist();
+    let recorded = recorded_allows(&list);
+    let classified: BTreeSet<&str> = super::super::CLASSIFIED_MODULES.iter().copied().collect();
+
+    let tree = engine_module_tree();
+    let mut visited = 0;
+    let mut deepest = 0;
+    let mut files_holding_one = 0;
+    let mut exempt_in_production: Vec<&str> = Vec::new();
+    for module in &tree {
+        let path = module.path.as_str();
+        assert_eq!(
+            module.inline.len(),
+            inline_module_openers(&module.source),
+            "{path}: `scan_modules` reports {} inline modules and the text opens {} -- one of the \
+             two readings has gone quiet, and an inline module nobody reports is one nobody \
+             judges: {:?}",
+            module.inline.len(),
+            inline_module_openers(&module.source),
+            module
+                .inline
+                .iter()
+                .map(|inline| (inline.line, inline.name.as_str()))
+                .collect::<Vec<_>>()
+        );
+        let rows = recorded.get(path);
+        let in_the_file = module.in_effect();
+        if !in_the_file.is_empty() && !module.test_only {
+            exempt_in_production.push(path);
+            assert!(
+                classified.contains(path),
+                "{path} has {in_the_file:?} allowed in effect in production code and is not in \
+                 `CLASSIFIED_MODULES`, so no census classifies what it holds and nothing denies \
+                 it to a topology module: the direct-facade route of `PR306-FACADE-INLINE-ESCAPE`"
+            );
+        }
+        if !module.inline.is_empty() {
+            files_holding_one += 1;
+        }
+        for inline in &module.inline {
+            visited += 1;
+            deepest = deepest.max(inline.inline_path.len() + 1);
+            let own_attributes = format!(
+                "{}\n{}\n",
+                inline.outer_attributes,
+                leading_inner_attributes(&inline.body)
+            );
+            let written: BTreeSet<String> = governed_allows(&own_attributes)
+                .iter()
+                .flat_map(|allow| allow.lints.iter().cloned())
+                .collect();
+            let named = if inline.inline_path.is_empty() {
+                inline.name.clone()
+            } else {
+                format!("{}::{}", inline.inline_path.join("::"), inline.name)
+            };
+            for lint in in_the_file.iter().chain(&written) {
+                assert!(
+                    rows.is_some_and(|allows| allows.contains(lint)),
+                    "{path}:{}: the inline module `{named}` has `{lint}` allowed in effect (the \
+                     file has {in_the_file:?} in effect and the module writes {written:?}) and \
+                     {ALLOWLIST_TOML} records {rows:?} for {path}; an inline module is answered \
+                     for by its file's row or by nothing",
+                    inline.line
+                );
+            }
+            let exempt = !in_the_file.is_empty() || !written.is_empty();
+            if exempt && !(module.test_only || inline.test_only) {
+                assert!(
+                    classified.contains(path),
+                    "{path}:{}: the inline module `{named}` is production code with a governed \
+                     lint allowed in effect, and {path} is not in `CLASSIFIED_MODULES`, so nothing \
+                     classifies the fns it holds: the inline route of \
+                     `PR306-FACADE-INLINE-ESCAPE`",
+                    inline.line
+                );
+            }
+        }
+    }
+    assert!(
+        visited > 10 && files_holding_one > 4 && deepest > 1,
+        "the walk from {ENGINE_FACADE} visited {visited} inline modules in {files_holding_one} \
+         files, the deepest at depth {deepest}; this tree holds more than that, nested ones \
+         included, so the derivation has stopped finding them"
+    );
+    assert!(
+        exempt_in_production.len() > 2,
+        "only {exempt_in_production:?} were found with a governed lint allowed in effect in \
+         production, so the classification half of this test judged nothing"
+    );
+}
