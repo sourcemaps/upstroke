@@ -21,8 +21,8 @@ UTF-8.** Static, per site, for rows 1-13 and 16-18. Rows 14 and 15 were run unde
 a test host's temporary directory has a path that is not valid UTF-8, so the fixture root or handoff directory under
 it does too -> the parent passes that path to its kill child losslessly (`as_os_str()`, or `Command::env` with a
 `Path`) -> the child reads it with `std::env::var(..).expect(..)` -> `env::var` returns `Err(NotUnicode)` and the
-child panics before the point where the parent injects its kill, so it ends as a failed test, not by the kill's
-abort -> the test fails on a valid path, at one of two checks:
+child panics (or returns early) before the point where the parent injects its kill, so it ends as a failed test, not
+by the kill's abort -> the test fails (or passes vacuously) on a valid path:
 
 - **Rows 1-13 and 16-17, static: the parent's assertion about how its child ended**, provided the parent's setup
   completes and its child is spawned and reaches its path read. Each parent asserts
@@ -33,9 +33,12 @@ abort -> the test fails on a valid path, at one of two checks:
   so a non-UTF-8 path panics the child before it emits its start event and the parent fails waiting (note: for
   `UPSTROKE_TEST_CHILD_ROOT`, `:21186`-`:21192` passes a real fixture root, whereas two resume-role parents at
   `:15258` and `:15491` pass a root already rebuilt from lossy JSON at `:15186`, which arrives as valid UTF-8).
-- **Same-class `let Ok(..) = std::env::var(..) else { return; }` children (listed under Un-inventoried groups
-  below).** On `NotUnicode` those children return early instead of panicking, so libtest reports exit 0 and the
-  parent's `died_by_abort` or `CRASH_EXIT_CODE` assertion fails.
+- **Same-class `let Ok(..) = std::env::var(..) else { return; }` children (listed under Known same-class test children
+  not inventoried in rows 1-18 below).** On `NotUnicode` those children return early instead of panicking, so libtest
+  exits 0: for the six legacy crash/kill children the parent's `died_by_abort` or `CRASH_EXIT_CODE` assertion fails;
+  for `UPSTROKE_KEPT_ENGINE_*` children the parent's success check passes and it then fails on the missing report
+  (`engine/tests.rs:14215`); for `ENDLESS_LOG_DIR` (`rundir/tests.rs:2813`, parent `:2866`, `:2888`) the parent's
+  `status.success()` check passes vacuously without exercising the child.
 - **Rows 14 and 15, executed: a later residue or event-log check.** Their termination checks accept any unsuccessful
   end, so the panic passes them: settlement's `assert_ne!(output.code, Some(0))` and its check that the child did not
   run past its injection (`src/engine/topology/settle/tests.rs:1586`, `:1593`), and publication's
@@ -46,11 +49,11 @@ abort -> the test fails on a valid path, at one of two checks:
 
 ## The inventory: 18 enumerated children (scoped, not crate-wide exhaustive)
 
-This table covers the 18 schema-4 / `rundir` kill-child sites enumerated during filing (rows 1-15 read at `62bbbb43`
-from `~/orch-pr11/logs/pr11_g6_filing1/sites-at-master.txt` and `t1-pairing-at-master.txt`, re-verified still calling
-`std::env::var` at `300bb20b2`; rows 16-18 read at `300bb20b2`, also present at `62bbbb43`). It is **not** an
-exhaustive crate-wide audit of every test helper calling `std::env::var`; known un-inventoried groups are listed
-below so a closing sweep rescans `src/` by shape rather than stopping at row 18.
+This table covers 18 schema-4 / `rundir` kill-child sites (rows 1-15 read at `62bbbb43` from
+`~/orch-pr11/logs/pr11_g6_filing1/sites-at-master.txt` and `t1-pairing-at-master.txt`, re-verified still calling
+`std::env::var` at `300bb20b2`; rows 16-18 read at `300bb20b2` during refile review, also present at `62bbbb43`). It
+is **not** an exhaustive crate-wide audit of every test helper calling `std::env::var`; known un-inventoried groups
+are listed below so a closing sweep rescans `src/` by shape rather than stopping at row 18.
 
 | # | Child (reads with `std::env::var`) | Parent's lossless setter |
 |---|---|---|
@@ -84,14 +87,15 @@ below so a closing sweep rescans `src/` by shape rather than stopping at row 18.
 - **Held-until-killed lock/cleanup children:** `cleanup_hold_child` (`src/rundir/tests.rs:5462`, parents
   `rundir/tests.rs:5522`, `engine/tests.rs:24526`, `coordinator.rs:15874`, `recover/tests.rs:12071`),
   `lock_child_holds_the_run` (`rundir/tests.rs:957`, parent `:1299`), `worktree_lock_child_holds_run_a`
-  (`rundir/tests.rs:967`-`:969`, parent `:1001`-`:1003`; plus `:1040`), and
-  `container_lock_probe_child_holds_the_run` (`src/runner/container/tests.rs:5965`-`:5966`, parent `:5993`-`:5994`).
-- **Other test-helper path env reads:** e.g. `ENDLESS_LOG_DIR` (`src/rundir/tests.rs:2813`),
-  `UNRESOLVED_REMOVAL_PATH` (`src/runner/container/exec/tests.rs:7436`), and `SELECTION_FILE`/`SELECTION_TREE`
-  (`src/workspace.rs:7325`, `:7750`).
+  (`rundir/tests.rs:967`-`:969`, parent `:1001`-`:1003`), and `container_lock_probe_child_holds_the_run`
+  (`src/runner/container/tests.rs:5965`-`:5966`, parent `:5993`-`:5994`).
+- **Other temp-dir path-reading test helper children:** `worktree_lease_probe_child`
+  (`src/rundir/tests.rs:1039`-`:1040`, reading `UPSTROKE_TEST_WORKTREE_DIR` and `UPSTROKE_TEST_WORKTREE_GIT_DIR`)
+  and `ENDLESS_LOG_DIR` (`src/rundir/tests.rs:2813`, parent passing `public` at `:2866`).
 
-**Excluded.** The label variables (`SHAPE`, `SITE`, `CELL`, `OUTCOME`, `PHASE`, `COORDINATE`), whose values are fixed
-ASCII words the parent writes. Children that already read with `std::env::var_os`
+**Excluded.** Fixed ASCII label/id variables (`SHAPE`, `SITE`, `CELL`, `OUTCOME`, `PHASE`, `COORDINATE`,
+`UNRESOLVED_REMOVAL_PATH`, `SELECTION_FILE`, `SELECTION_TREE`), whose values are fixed ASCII strings or git object
+ids that a non-UTF-8 `TMPDIR` cannot affect. Children that already read with `std::env::var_os`
 (read at `62bbbb43`: `src/engine/topology/recover/tests.rs:23118`, `:23121`, `:23178`, `:23196`;
 `src/workspace_manager/tests.rs:20365`; and read at `300bb20b2`: #332's C10 child
 `cancelled_verification_kill_child`, merged at `84992a1b6`, at `src/engine/topology/coordinator.rs:13198`-`:13200`).
