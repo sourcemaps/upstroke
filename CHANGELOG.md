@@ -5,18 +5,28 @@
 - `upstroke` can run Google's Antigravity CLI (`agy`) as the `antigravity` agent, and the catalog
   holds `gemini-4-neon`, `gemini-4-carbon` and `gemini-4-hydrogen` for it at the frontier, mid and
   small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions
-  go inline, as settings for that session only. An action the CLI reports as denied fails the
-  attempt, and so does an event that cannot be read, or one that follows the last `result`.
-  `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks is refused
-  before the run starts, naming the levels it has and the settings that choose one. Limits: those
-  settings cannot turn off the CLI's built-in web search, in either a read-only or an edit profile;
-  an edit profile's writes are not confined to the working directory on the host runner; an edit
-  profile's gate command that is blank or holds `*`, `)` or a line break is refused, as is a
-  settings text over 16,384 bytes, or a command line over 32,767 UTF-16 units, the Windows limit,
-  on every system; an extra argument may not name one of the adapter's own flags; no reset time is
-  read from a rate-limit message; a pool's `profile` is refused for this agent; and in a container,
-  a credential volume alone does not sign the CLI in. `.gemini` under the home directory joins the
-  host credential locations a configured container mount may not expose.
+  go inline, as settings for that session only. The answer is read only from the last non-blank line
+  of stdout, which must be a `result` event with a JSON object payload and the only such event in
+  the stream. Any other ending, such as text or an event after the `result`, or a second `result`,
+  fails the attempt and reports no usage, and an event that cannot be read fails it too. A denied
+  action the CLI reports, or a list of them that cannot be read, fails the attempt, and is reported
+  ahead of a timeout, the output limit, the exit code and a quota error; a timeout comes next, then
+  the output limit. `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model
+  lacks is refused before the run starts, naming the levels it has and the settings that choose one.
+  `upstroke validate` and a fresh schema-4 run check the workers and the planned reviewers, and the
+  run does so before it takes a lease; a cross-family alternative is checked only when a task
+  without a second opinion can run on the primary reviewer. A resume does not check the workers
+  again: it keeps the bindings its run recorded, or takes today's when an old log recorded none, and
+  an effort the model lacks is refused when the command is built, before its process starts. Limits:
+  the session settings cannot turn off the CLI's built-in web search, in either a read-only or an
+  edit profile; an edit profile's writes are not confined to the working directory on the host
+  runner; an edit profile's gate command that is blank or holds `*`, `)` or a line break is refused,
+  as is a settings text over 8,192 bytes, or arguments over 16,000 bytes in all, each counted as its
+  length in bytes plus 2, on every system (the program's path is not measured); an extra argument
+  may not name one of the adapter's own flags; no reset time is read from a rate-limit message; a
+  pool's `profile` is refused for this agent; and in a container, a credential volume alone does not
+  sign the CLI in. `.gemini` under the home directory joins the host credential locations a
+  configured container mount may not expose.
 - `upstroke connect --force` no longer carries a pool's settings, such as its `profile`, to a pool
   of the same name that belongs to another agent; a warning names the agent they belong to and says
   they were not carried. A saved pool whose `agent` is missing or empty still keeps its settings. A
