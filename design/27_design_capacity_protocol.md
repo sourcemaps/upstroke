@@ -1,6 +1,6 @@
 ## 27. The capacity handler's protocol
 
-Decided 2026-12-08. This section is the protocol a run, or any other program, speaks to the capacity handler (§13), `upstroke capacity serve` (§18). It is not built: there is no handler and no command, no run asks for capacity, and nothing speaks the protocol yet. Its messages, their writer and their reader are in the library, in `src/capacity/protocol.rs`. The exchange is one line in, one line back: the caller sends a request and reads one answer (`grant`, `wait` or `deny`); later it sends a close of its grant and reads one answer (`closed` or `deny`). The connection, and who may use it, are not part of version 1; the protocol authenticates nobody.
+Decided 2026-12-08. This section is the protocol a run, or any other program, speaks to the capacity handler (§13), `upstroke capacity serve` (§18). Its messages, their writer and their readers are in the library, in `src/capacity/protocol.rs`, and beside them, in `src/capacity/handler.rs`, is the handler's pure decision ledger (see **The handler's first stage**). The rest is not built: the handler command, `upstroke capacity serve`, its connection and Upstroke's own client do not exist yet, and no run asks for capacity. The exchange is one line in, one line back: the caller sends a request and reads one answer (`grant`, `wait` or `deny`); later it sends a close of its grant and reads one answer (`closed` or `deny`). The connection, and who may use it, are not part of version 1; the protocol authenticates nobody.
 
 ### Framing
 
@@ -72,11 +72,86 @@ Two rules join members: a non-null `profile` only with a pool, and a non-null `r
 | Dollars | A whole number of millionths of an API-equivalent dollar, 0 to 1,000,000,000,000, in digits. |
 | Time | `YYYY-MM-DDTHH:MM:SSZ`, 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in that one spelling only. `SS` is `00` to `59`, so a leap second such as `2016-12-31T23:59:60Z` is malformed. |
 
-A reason is a token. The reasons are the reader's five codes above and, for an answerer, `unknown-grant`, `closed-otherwise` and `work-open` (see **Exchanges safe to repeat**). Any token reads as a reason, so a new code needs no new version; a wait's or a deny's other reasons are the handler's to define.
+A reason is a token. The reasons are the reader's five codes above and, for an answerer, `unknown-grant`, `closed-otherwise` and `work-open` (see **Exchanges safe to repeat**). Any token reads as a reason, so a new code needs no new version; a wait's or a deny's other reasons are the handler's to define. Its first stage defines four: `pools-busy`, `session-pool-busy`, `session-pool-gone` and `grants-full` (see **The handler's first stage**).
 
 ### Exchanges safe to repeat
 
 An answerer holds at most one open grant for a `work`. A request for a `work` whose grant is open is answered with that grant again, member for member, when its other members are the same, and with `deny` and reason `work-open` when they differ. The first close of an open grant is recorded and answered `closed`, whose `at` is when that close was first recorded. A later close with the same `outcome`, `cost_usd_micros` and `resets_at` is answered with that `closed` again; one that differs is answered `deny` with reason `closed-otherwise` and changes nothing. A close of a grant the answerer holds no record of is answered `deny` with reason `unknown-grant`. So a caller that lost an answer sends the same line again.
+
+### The handler's first stage
+
+The handler's first stage is a pure decision ledger, `Ledger` in `src/capacity/handler.rs`. It is given one line, the time of the decision, and the pools listed now, each an agent with a pool and that pool's profile or none, in the order listed. It opens no file or connection and reads no clock. It holds no window readings, so `as_of` is null in every grant, wait and deny it gives (`closed` has no `as_of`). A close is decided as **Exchanges safe to repeat** says, and a line no reader takes is refused as **Version and reading order** says. A request is decided by the first of these steps that answers it:
+
+1. The repeat check: when the request's `work` has an open grant, that grant is given again if the request is the same, and the request is denied `work-open` if it differs (see **Exchanges safe to repeat**).
+2. With 4,096 grants open (`MAX_OPEN_GRANTS`), the request is denied `grants-full`, before any pool is chosen, any wait is given or any session is placed.
+3. A request that names a session is placed by its session (**Session placement**, below) when a kept grant places it.
+4. Otherwise, *ordinary placement*: the request is granted the first listed pool of its agent, in the order listed, that is not held at the time of the decision, a pool with a null profile included. When every listed pool of its agent is held, it waits `until` the earliest of their holds' ends, with reason `pools-busy`. An agent with no listed pool is granted no pool, and its work runs under the caller's default login.
+
+**Grants kept.** At most 4,096 closed grants are kept (`MAX_CLOSED_GRANTS`); past that, the grant closed longest ago is dropped. A *kept* grant is an open one, or a closed one not yet dropped. A dropped grant is one the answerer holds no record of: its close is answered `unknown-grant`, it places no session and it holds no pool. Grant ids count every grant given, from `g-0001`, in decimal with at least four digits, and that count is kept apart from both collections, so no id is given twice. No decision reads a grant's age.
+
+**Session placement.** A *place* is what a grant bound: its pool, compared by SHA-256, with its exact profile; or no pool. For a request that names a session, the place is that of the latest kept grant (the one given last), leaving out grants closed `not-started`:
+
+1. whose request named the same agent and the same session, compared by SHA-256;
+2. else, whose request named the same `work` and the same agent;
+3. else there is no place, and the request gets ordinary placement.
+
+A place with no pool is granted no pool, whatever is listed now. For a place with a pool, the first listed entry of the request's agent with that pool name, compared by SHA-256, decides: with no such entry, or one whose profile is not the place's, the request is denied `session-pool-gone`; while that pool is held, it waits `until` the hold's end, with reason `session-pool-busy`; otherwise that entry is granted.
+
+**Holds.** A pool is held by a kept close whose outcome is `limited` and whose grant bound a pool; the hold is keyed by the agent of the grant's request and the pool's SHA-256. Such a close holds until its `resets_at` when that is after the `at` of its `closed` answer. Otherwise, with no reset or with a reset not after that `at`, it holds until `at` plus 600 seconds, and holds nothing when that is past 9999-12-31T23:59:59Z. A pool's hold ends at the latest end among its kept closes: a later close never shortens it, a later and longer one lengthens it, and it is gone when those closes are dropped. The pool is held while that end is after the time of the decision. No 120-second margin is added to a hold (a run's own wait goes to two minutes past a known reset, §13), and no other outcome holds a pool.
+
+**Records.** Every decision gives a record: a request or a close with its answer, or a refusal with its time. `Ledger::apply` follows only a record the ledger could have written, as far as its own state shows, takes a wait, a deny or a refusal as changing nothing, and reads no pool list. `Ledger::replay` applies records in order from an empty ledger and stops at the first it cannot follow, so a ledger is rebuilt from its records.
+
+**Reason codes.** The first stage gives four codes of its own:
+
+| Code | Answer | When |
+|---|---|---|
+| `pools-busy` | `wait` | every listed pool of the request's agent is held; `until` is the earliest hold's end |
+| `session-pool-busy` | `wait` | the pool the request's session is placed on is held; `until` is its hold's end |
+| `session-pool-gone` | `deny` | the session's pool is not listed for its agent now, or its first listed entry has another profile |
+| `grants-full` | `deny` | 4,096 grants are open and the repeat check did not answer |
+
+A wait while every listed pool of the agent is held:
+
+```json
+{"protocol":1,"type":"wait","work":"run-01m9:test","until":"2026-12-08T09:00:00Z","reason":"pools-busy","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
+A wait while the pool a session is placed on is held:
+
+```json
+{"protocol":1,"type":"wait","work":"run-01m9:resume","until":"2026-12-08T09:00:00Z","reason":"session-pool-busy","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
+A deny of a session whose pool is no longer listed as it was granted:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-pool-gone","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
+A deny while 4,096 grants are open:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:next","reason":"grants-full","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
+A deny of a close of a grant the ledger holds no record of, such as a dropped one:
+
+```json
+{"protocol":1,"type":"deny","work":null,"reason":"unknown-grant","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
+**Limits of the first stage.**
+
+- A work granted on two places, neither grant closed `not-started` (a grant closed `unknown` counts), that first names a session made on the earlier place is sent to the later one. Only a `session` member on `close` would settle it.
+- A session first named by a work that did not make it is placed by that work's own grants, or by ordinary placement.
+- A session name is taken as one session for its agent: copied credential profiles that share a session id are not told apart.
+- A session never seen, or whose grants were all dropped, gets step 2 of session placement, its work's latest kept grant, when its work has one, and ordinary placement otherwise.
+- The sessions of a pool renamed, or re-pointed to another profile, are denied `session-pool-gone` until the entry is restored.
+- A place is the binding's text: a profile's symlink re-pointed on disk, or a change of the caller's default login, is not seen.
+- A close carries no time of its own, so one whose `closed` `at` is not before its reset holds for 600 seconds; and a close holds its pool for as long as its `resets_at` says, however far ahead.
+- Two listed pools that share one credential directory are held apart, by pool name.
+- A caller that opens 4,096 grants and closes none stops all new work, with `grants-full`, until grants are closed. Each lookup is linear in the grants kept.
+- `apply` reads no pool list: it checks neither that a granted pool is listed now, nor that it was the first free one, nor that times only move forward.
 
 ### Changing version 1
 
