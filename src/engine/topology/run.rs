@@ -1922,12 +1922,13 @@ impl TopologyRun {
     }
 
     fn awaited_reset(&self, now_unix: u64, plans: &dyn AttemptPlans) -> Option<AwaitedReset> {
-        let len = self.handle.fold.registry().map_or(0, |registry| {
-            u32::try_from(registry.len()).unwrap_or(u32::MAX)
-        });
+        let len = self
+            .handle
+            .fold
+            .registry()
+            .map_or(0, |registry| registry.len());
         let spent = spent_resets(&self.handle.events);
-        let known: Vec<(u64, &String, &String)> = (0..len)
-            .map(TaskKey)
+        let known: Vec<(u64, &String, &String)> = TaskKey::range(len)
             .filter_map(|key| self.resets_awaited_by(key, plans, &spent, now_unix))
             .flatten()
             .collect();
