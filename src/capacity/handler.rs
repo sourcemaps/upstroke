@@ -133,7 +133,10 @@ impl Ledger {
             });
             return Record::Asked { request, answer };
         }
-        let next = self.grants_given.saturating_add(1);
+        if let Some(placed) = self.session_place(&request) {
+            let answer = self.decide_session(&request, placed, now, pools);
+            return Record::Asked { request, answer };
+        }
         let agent = &request.agent;
         let mine = pools.iter().filter(|entry| entry.agent == *agent);
         let held = |entry: &Listed| self.held_until(agent, &entry.binding.pool, now);
@@ -149,14 +152,58 @@ impl Ledger {
             });
             return Record::Asked { request, answer };
         }
-        let answer = Answer::Grant(Grant {
+        let binding = free.map(|entry| entry.binding.clone());
+        let answer = self.next_grant(work, binding, now);
+        Record::Asked { request, answer }
+    }
+
+    fn decide_session(
+        &self,
+        request: &Request,
+        placed: Option<Binding>,
+        now: Time,
+        pools: &[Listed],
+    ) -> Answer {
+        let Some(placed) = placed else {
+            return self.next_grant(&request.work, None, now);
+        };
+        let agent = &request.agent;
+        let same_pool = |entry: &&Listed| {
+            let pool = &entry.binding.pool;
+            entry.agent == *agent && same_name(pool, &placed.pool)
+        };
+        let first = pools.iter().find(same_pool);
+        let found = first.filter(|entry| entry.binding.profile == placed.profile);
+        let Some(entry) = found else {
+            return Answer::Deny(Deny {
+                work: Some(request.work.clone()),
+                reason: reason_token("session-pool-gone"),
+                at: now,
+                as_of: None,
+            });
+        };
+        if let Some(until) = self.held_until(agent, &entry.binding.pool, now) {
+            return Answer::Wait(Wait {
+                work: request.work.clone(),
+                until,
+                reason: reason_token("session-pool-busy"),
+                at: now,
+                as_of: None,
+            });
+        }
+        let binding = Some(entry.binding.clone());
+        self.next_grant(&request.work, binding, now)
+    }
+
+    fn next_grant(&self, work: &Token, binding: Option<Binding>, at: Time) -> Answer {
+        let next = self.grants_given.saturating_add(1);
+        Answer::Grant(Grant {
             work: work.clone(),
             grant: grant_id(next),
-            binding: free.map(|entry| entry.binding.clone()),
-            at: now,
+            binding,
+            at,
             as_of: None,
-        });
-        Record::Asked { request, answer }
+        })
     }
 
     fn decide_close(&self, line: &[u8], now: Time) -> Record {
@@ -238,6 +285,10 @@ impl Ledger {
                 return Err(Unfollowed);
             }
         }
+        let placed = self.session_place(request);
+        if placed.is_some_and(|place| !same_place(&grant.binding, &place)) {
+            return Err(Unfollowed);
+        }
         self.grants_given = next;
         self.open.push(OpenGrant {
             seq: next,
@@ -260,10 +311,42 @@ impl Ledger {
         let ends = self.closed.iter().filter(mine).filter_map(close_hold_end);
         ends.max_by_key(|end| end.unix_seconds())
     }
+
+    fn session_place(&self, request: &Request) -> Option<Option<Binding>> {
+        let session = request.session.as_ref()?;
+        let agent = &request.agent;
+        let by_session = |asked: &Request| {
+            let named = asked.session.as_ref();
+            asked.agent == *agent && named.is_some_and(|name| same_name(name, session))
+        };
+        let by_work = |asked: &Request| asked.agent == *agent && asked.work == request.work;
+        let latest = self.latest_given(by_session);
+        let given = latest.or_else(|| self.latest_given(by_work))?;
+        Some(given.binding.clone())
+    }
+
+    fn latest_given(&self, take: impl Fn(&Request) -> bool) -> Option<&Grant> {
+        let open = self.open.iter();
+        let open = open.map(|entry| (entry.seq, &entry.request, &entry.grant));
+        let eligible = |entry: &&ClosedGrant| entry.close.outcome != Outcome::NotStarted;
+        let kept = self.closed.iter().filter(eligible);
+        let kept = kept.map(|entry| (entry.seq, &entry.request, &entry.grant));
+        let given = open.chain(kept).filter(|&(_, asked, _)| take(asked));
+        let latest = given.max_by_key(|&(seq, _, _)| seq);
+        latest.map(|(_, _, grant)| grant)
+    }
 }
 
 fn same_name(a: &Name, b: &Name) -> bool {
     a.sha256() == b.sha256()
+}
+
+fn same_place(a: &Option<Binding>, b: &Option<Binding>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => same_name(&x.pool, &y.pool) && x.profile == y.profile,
+        _ => false,
+    }
 }
 
 fn close_hold_end(entry: &ClosedGrant) -> Option<Time> {
