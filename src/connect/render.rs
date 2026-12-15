@@ -42,16 +42,18 @@ pub(super) fn pools_file_at(agents: &[AgentReport], written_at: &str) -> String 
              \n\
              `profile` is the absolute path of a directory handed to Claude Code as its credential\n\
              location (CLAUDE_CONFIG_DIR), so one vendor can back several pools (§13, §17). You\n\
-             write it; `upstroke connect` never does, and carries it across --force. A run refuses a\n\
-             profile it cannot honour, a relative path (`~` is not expanded) and a missing directory\n\
-             among them.\n\
+             write it; `upstroke connect` never does, and carries it across --force for Claude Code\n\
+             pools only, and only when the saved pool of the same name has a matching, omitted or\n\
+             empty `agent`. A run refuses a profile it cannot honour, a relative path (`~` is not\n\
+             expanded) and a missing directory among them.\n\
              \n\
              `usage_provider` opts a pool into `upstroke capacity --refresh` (§13, §17), which asks\n\
              that provider's documented usage endpoint what the account has drawn this month.\n\
              `usage_token_env` is the NAME of the environment variable holding the credential (the\n\
              credential itself never belongs in this file), and `usage_account` the account, where\n\
              the provider reports per account. You write them; `upstroke connect` never does, and\n\
-             carries them across --force.",
+             carries them across --force only when the saved pool of the same name has a matching,\n\
+             omitted or empty `agent`.",
             env!("CARGO_PKG_VERSION"),
         ),
     );
@@ -513,6 +515,30 @@ mod tests {
         let file = pools_file_at(&[], "2026-09-05T00:00:00Z");
         assert!(file.contains("CLAUDE_CONFIG_DIR"), "{file}");
         assert!(!file.contains("acted on by nothing"), "{file}");
+    }
+
+    #[test]
+    fn the_header_says_when_force_carries_the_profile_and_the_usage_keys() {
+        let file = pools_file_at(&[], "2026-09-05T00:00:00Z");
+        let paragraph = |opening: &str| {
+            file.split("\n#\n")
+                .map(|paragraph| paragraph.replace("\n# ", " "))
+                .find(|paragraph| paragraph.starts_with(opening))
+                .unwrap_or_else(|| panic!("no paragraph opens with {opening:?} in:\n{file}"))
+        };
+        let profile = paragraph("# `profile` is");
+        assert!(profile.contains("CLAUDE_CONFIG_DIR"), "{profile}");
+        let stated = "carries it across --force for Claude Code pools only, and only when the \
+                      saved pool of the same name has a matching, omitted or empty `agent`.";
+        assert!(profile.contains(stated), "{profile}");
+        let usage = paragraph("# `usage_provider` opts");
+        let stated = "carries them across --force only when the saved pool of the same name has a \
+                      matching, omitted or empty `agent`.";
+        assert!(usage.contains(stated), "{usage}");
+        let prose = file.replace("\n# ", " ");
+        for promise in ["carries it across --force.", "carries them across --force."] {
+            assert!(!prose.contains(promise), "{promise:?} in:\n{file}");
+        }
     }
 
     #[test]
