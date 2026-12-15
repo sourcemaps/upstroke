@@ -7,7 +7,7 @@
   small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions
   go inline, as settings for that session only. An action the CLI reports as denied fails the
   attempt, and `upstroke` never adds the CLI's skip-all-permissions flag. An effort the model lacks
-  is refused when the attempt's command is built, naming the levels it has. Limits: those settings
+  is refused before the run starts, naming the levels it has. Limits: those settings
   cannot turn off the CLI's built-in web search, in either a read-only or an edit profile; an edit
   profile's writes are not confined to the working directory on the host runner; an edit profile's
   gate command that is blank or holds `*`, `)` or a line break is refused, as is a settings text

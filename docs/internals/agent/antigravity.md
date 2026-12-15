@@ -84,8 +84,14 @@ Refuses, before the attempt's process starts, an effort the model would reject. 
 one list of levels for every model, but the CLI exits 1 for `max` on `gemini-4-neon` and
 `gemini-4-hydrogen`, and for `xhigh` and `max` on `gemini-4-carbon`. The refusal names the levels
 the model has, and nothing is lowered in silence, so the effort a run records for these models is
-the one it used. This happens when a command is built, not at pre-flight: earlier attempts of the
-same run may already have spent.
+the one it used.
+
+`validate_effort` is this check without the resolved level. It is reached from
+`validate::analyze_captured` for worker rungs, `review::plan_for` for reviewers, and `build_args`
+for each command. The first two run in `upstroke validate` and in a fresh run, before any lease,
+worktree, event or worker. `build_args` covers what they do not see: a schema-4 resume, which uses
+the bindings the run recorded without checking them again, and an agent a person names for a merge
+repair. Only in those cases may earlier attempts of the same run already have spent.
 
 A name with the effort in it, such as `gemini-4-neon-high`, fixes that effort, and the CLI exits 1
 when `--effort` disagrees. Such a pin is refused if the profile asks for another level, or if the

@@ -278,6 +278,11 @@ is step-6 finding #10 all over again. The implicit anti-self-review rebind
 merely **warns**, because nobody asked for it and refusing would make
 upstroke unusable on a single-vendor install.
 
+A planned Antigravity binding whose model lacks the review effort is an
+**error** in any role, the implicit cross-family one included. The refusal
+names the role, and the task too when the role is a second opinion. When
+review is disabled, no review effort is checked.
+
 ## `cfg.overrides.iter().find(|ov| {`
 
 `is_some`, not a match on the one variant that exists today:

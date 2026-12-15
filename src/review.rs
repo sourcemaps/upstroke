@@ -369,6 +369,7 @@ pub fn plan_for(
         alternative,
         second_opinion,
     };
+    check_review_efforts(plan, &resolved, cfg.review_effort())?;
     if cfg.review_cross_family {
         if let Some(warning) = resolved.self_review_warning(plan, chains, tier) {
             warnings.push(warning);
@@ -383,6 +384,42 @@ pub fn plan_for(
         ));
     }
     Ok(resolved)
+}
+
+fn check_review_efforts(
+    plan: &Plan,
+    reviews: &ReviewPlan,
+    effort: Effort,
+) -> Result<(), UpstrokeError> {
+    if let Some(primary) = &reviews.primary {
+        check_review_effort("the `primary` review role", primary, effort)?;
+    }
+    if let Some(alternative) = &reviews.alternative {
+        check_review_effort("the `cross-family` review role", alternative, effort)?;
+    }
+    for (task, second) in plan.tasks.iter().zip(&reviews.second_opinion) {
+        let Some(second) = second else {
+            continue;
+        };
+        let role = format!("the `second-opinion` review role for task `{}`", task.id);
+        check_review_effort(&role, second, effort)?;
+    }
+    Ok(())
+}
+
+fn check_review_effort(
+    role: &str,
+    binding: &PassBinding,
+    effort: Effort,
+) -> Result<(), UpstrokeError> {
+    if binding.agent != crate::agent::antigravity::ADAPTER_ID {
+        return Ok(());
+    }
+    crate::agent::antigravity::validate_effort(&binding.model, Some(effort)).map_err(|refusal| {
+        UpstrokeError::Refused {
+            message: format!("{role} cannot run: {refusal}"),
+        }
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2637,6 +2674,153 @@ mod tests {
             warnings.is_empty(),
             "the only task has an explicit second opinion: {warnings:?}"
         );
+    }
+
+    const NEON_REVIEWER: &str =
+        "[[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n";
+
+    const CARBON_REVIEWER: &str = "[routing]\nreview = { tier = \"mid\" }\n\n\
+         [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"gemini-4-carbon\"\n";
+
+    fn claude_and_antigravity(agent: &str) -> bool {
+        matches!(agent, "claude-code" | "antigravity")
+    }
+
+    fn planned_reviews(
+        name: &str,
+        body: &str,
+        has_adapter: impl Fn(&str) -> bool,
+    ) -> Result<ReviewPlan, UpstrokeError> {
+        let cfg = scratch_config(name, body);
+        let (mut plan, _) = auth_plan(&cfg);
+        let mut undemanding = task();
+        undemanding.id = TaskId::from("t0");
+        plan.tasks.insert(0, undemanding);
+        let chains: Vec<ResolvedChain> = plan
+            .tasks
+            .iter()
+            .map(|t| crate::route::resolve(t, &cfg))
+            .collect();
+        plan_for(&plan, &chains, &cfg, has_adapter, &mut Vec::new())
+    }
+
+    fn refused_review(name: &str, body: &str, has_adapter: impl Fn(&str) -> bool) -> String {
+        match planned_reviews(name, body, has_adapter) {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => panic!("the review effort must be refused: {other:?}\n{body}"),
+        }
+    }
+
+    fn assert_names(message: &str, parts: &[&str]) {
+        for part in parts {
+            assert!(message.contains(part), "must name {part}: {message}");
+        }
+    }
+
+    #[test]
+    fn a_pinned_antigravity_reviewer_is_refused_at_an_effort_its_model_lacks() {
+        let shipped = crate::validate::builtin_adapter;
+        for tail in [
+            "effort = \"xhigh\"\n\n[routing.effort]\nreview = \"max\"\n",
+            "\n[routing.effort]\nreview = \"max\"\n",
+            "effort = \"max\"\n",
+        ] {
+            let body = format!("{NEON_REVIEWER}{tail}");
+            assert_names(
+                &refused_review("agyneonmax.toml", &body, shipped),
+                &[
+                    "`primary` review role",
+                    "`gemini-4-neon`",
+                    "effort `max`",
+                    "supported levels: low, medium, high, xhigh.",
+                ],
+            );
+        }
+
+        let body = format!("{CARBON_REVIEWER}\n[routing.effort]\nreview = \"xhigh\"\n");
+        assert_names(
+            &refused_review("agycarbonxhigh.toml", &body, shipped),
+            &[
+                "`primary` review role",
+                "`gemini-4-carbon`",
+                "effort `xhigh`",
+                "supported levels: low, medium, high.",
+            ],
+        );
+    }
+
+    #[test]
+    fn a_cross_family_antigravity_reviewer_is_refused_at_an_effort_its_model_lacks() {
+        let body = "[routing.effort]\nreview = \"max\"\n";
+        assert_names(
+            &refused_review("agycrossmax.toml", body, claude_and_antigravity),
+            &[
+                "`cross-family` review role",
+                "`gemini-4-neon`",
+                "effort `max`",
+                "supported levels: low, medium, high, xhigh.",
+            ],
+        );
+    }
+
+    #[test]
+    fn an_antigravity_second_opinion_is_refused_naming_the_task_that_demands_it() {
+        let body = "[routing]\nreview = { cross_family = false }\n\n\
+             [routing.effort]\nreview = \"max\"\n\n\
+             [[routing.overrides]]\npaths = [\"src/auth/**\"]\nsecond_opinion = \
+             \"different-vendor\"\n";
+        assert_names(
+            &refused_review("agysecondmax.toml", body, claude_and_antigravity),
+            &[
+                "`second-opinion` review role for task `t1`",
+                "`gemini-4-neon`",
+                "effort `max`",
+                "supported levels: low, medium, high, xhigh.",
+            ],
+        );
+    }
+
+    #[test]
+    fn supported_review_efforts_plan_antigravity_in_every_review_role() {
+        let shipped = crate::validate::builtin_adapter;
+        let neon = binding("antigravity", "gemini-4-neon");
+        for tail in [
+            "effort = \"xhigh\"\n",
+            "\n[routing.effort]\nreview = \"xhigh\"\n",
+            "effort = \"max\"\n\n[routing.effort]\nreview = \"xhigh\"\n",
+        ] {
+            let body = format!("{NEON_REVIEWER}{tail}");
+            let planned = planned_reviews("agyneonxhigh.toml", &body, shipped)
+                .unwrap_or_else(|error| panic!("{error}\n{body}"));
+            assert_eq!(planned.primary, Some(neon.clone()), "{body}");
+        }
+
+        let body = format!("{CARBON_REVIEWER}\n[routing.effort]\nreview = \"high\"\n");
+        let planned = planned_reviews("agycarbonhigh.toml", &body, shipped)
+            .expect("gemini-4-carbon supports `high`");
+        assert_eq!(
+            planned.primary,
+            Some(binding("antigravity", "gemini-4-carbon"))
+        );
+
+        let body = "[routing.effort]\nreview = \"xhigh\"\n\n\
+             [[routing.overrides]]\npaths = [\"src/auth/**\"]\nsecond_opinion = \
+             \"different-vendor\"\n";
+        let planned = planned_reviews("agypartnerxhigh.toml", body, claude_and_antigravity)
+            .expect("gemini-4-neon supports `xhigh`");
+        assert_eq!(planned.alternative, Some(neon.clone()));
+        assert_eq!(planned.second_opinion, [None, Some(neon)]);
+    }
+
+    #[test]
+    fn review_disabled_leaves_an_unsupported_antigravity_effort_unchecked() {
+        let body = format!(
+            "[routing]\nreview = {{ enabled = false }}\n\n\
+             [routing.effort]\nreview = \"max\"\n\n{NEON_REVIEWER}"
+        );
+        let planned = planned_reviews("agyoff.toml", &body, crate::validate::builtin_adapter)
+            .expect("no reviewer runs, so no review effort applies");
+        assert_eq!(planned.primary, None);
     }
 
     #[test]
