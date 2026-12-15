@@ -27,12 +27,32 @@ network, so the auth state stays `Unknown` and no model is listed.
 Every flag `build_args` adds of its own. One that a release dropped refuses the run at pre-flight,
 rather than failing attempts once the run is spending (§19).
 
+A flag counts only where the help declares it: a line at the option column that has it as its first
+word. The option column is the smallest indentation of the lines that start with `-`; `agy 1.5.30`
+prints every option two spaces in, each on its own line. A mention in another option's description
+does not count, not even one that wrapping puts at the start of a line: a release that renames a
+flag can still name the old one there.
+
 ## `const REQUIRED_VALUES: [(&str, &str); 2] = [`
 
-The option values those flags must still offer: a flag that is advertised without the value this
-adapter passes breaks an attempt just as a missing flag does. `--effort` is checked against every
-level of the shared enum, by `super::missing_effort_levels`. That list is the CLI's, not a model's:
-`resolve_effort` holds what each model takes.
+The option values those flags must still offer: a flag that is declared without the value this
+adapter passes breaks an attempt just as a missing flag does. `--effort` is checked the same way
+against every level of the shared enum. The shared `super::missing_effort_levels` is not used for
+that: it starts at the first line that mentions `--effort`, which can be an earlier option's
+description, and would take levels listed there for the option's own. The list in the help is the
+CLI's, not a model's: `resolve_effort` holds what each model takes.
+
+## `const MAX_INLINE_SETTINGS_BYTES: usize = 16_384;`
+
+The longest settings text this adapter passes, in bytes. The text is one argument, and it grows
+with the gate commands. Windows limits a whole command line to 32,767 characters, and Linux one
+argument to 128 KiB, so without a bound a long list of gates could keep an attempt's process from
+starting. A longer text is `Refused` when the command is built, and the message gives its length
+and the bound.
+
+The bound is the same on every system. It is about half of the Windows limit, because the other
+arguments share that command line and quoting there puts a backslash before each `"`. It makes no
+allowance for `cmd.exe`, which takes about 8 KB (DESIGN.md §16), should the CLI be a `.cmd` file.
 
 ## `mod probe_ordinal {`
 
@@ -51,10 +71,12 @@ hit the output limit, timed out or exited non-zero is refused before either is r
 
 ## `fn option_advertises(help: &str, flag: &str, value: &str) -> bool {`
 
-Looks for a value only in the block that declares the option: the line whose first word is the
-flag, and the more deeply indented lines under it. The `--input-format` entry says it "requires
---output-format stream-json", so a search of the whole help would still find `stream-json` after
-`--output-format` itself had lost it.
+Looks for a value only in the block that declares the option: the line at the option column whose
+first word is the flag, and the more deeply indented lines under it, up to one that starts with
+`-`. The `--input-format` entry says it "requires --output-format stream-json", so a search of the
+whole help would still find `stream-json` after `--output-format` itself had lost it. The column is
+taken from all options and not from the lines that start with this flag, because after a rename
+such a reference, wrapped onto a line of its own, can be the only one left.
 
 ## `fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>, UpstrokeError> {`
 
@@ -84,10 +106,23 @@ would have asked about.
   `command(wget)`. File edits need no rule. A command with no allow rule is denied anyway; the two
   deny rules name the network tools outright.
 
+**Some gate commands are refused.** For an edit profile, a gate command that is blank or holds `*`,
+`)`, a carriage return or a line feed gives `Refused`, naming it, when the attempt's command is
+built. Such a text would change what `command(<gate>)` allows: a gate `*` would give `command(*)`,
+which matches every command, a `)` or a line break could end the rule early, and a blank gate names
+no command. So a gate command with a `*` glob cannot be used with this agent, though a script that
+holds the glob can. A read-only profile writes no gate rule, so its gate commands are not checked.
+
 This adapter never adds `--dangerously-skip-permissions`, `--mode plan` or `--mode auto`. The first
 overrides `--settings`. Plan mode has no effect beside `--disable-slash-commands`: writes and
 commands both ran. Auto mode fell back to the default mode on a host that restricts user
-namespaces. A profile's `extra_args` are appended as they are, and nothing checks what they hold.
+namespaces.
+
+**Some extra arguments are refused too.** An entry of a profile's `extra_args` that names a flag in
+`OWNED_FLAGS` gives `Refused`: the flags for permissions, mode, sandbox, model, effort, formats,
+session and prompt, in their long and short names. The CLI reads one dash and two as the same flag,
+and takes a value after `=`, so all of those forms are refused, and the message names the flag
+without its value. Every other argument is passed on unchecked.
 
 ## What these settings do not do
 

@@ -43,6 +43,30 @@ const REQUIRED_VALUES: [(&str, &str); 2] = [
     ("--input-format", "text"),
 ];
 
+const OWNED_FLAGS: [&str; 19] = [
+    "dangerously-skip-permissions",
+    "settings",
+    "mode",
+    "sandbox",
+    "model",
+    "effort",
+    "output-format",
+    "input-format",
+    "disable-slash-commands",
+    "resume",
+    "conversation",
+    "continue",
+    "print",
+    "prompt",
+    "prompt-interactive",
+    "p",
+    "r",
+    "c",
+    "i",
+];
+
+const MAX_INLINE_SETTINGS_BYTES: usize = 16_384;
+
 mod probe_ordinal {
     pub const VERSION: u32 = 0;
     pub const HELP: u32 = 1;
@@ -143,17 +167,20 @@ fn checked_help(program: &str, help: &ProcessOutput) -> Result<String, UpstrokeE
 }
 
 fn validate_help(version: &str, help: &str) -> Result<(), UpstrokeError> {
+    let column = option_column(help);
     let flags = REQUIRED_FLAGS
         .into_iter()
-        .filter(|flag| !super::advertises_flag(help, flag))
+        .filter(|flag| !help.lines().any(|line| declares(line, column, flag)))
         .map(str::to_owned);
     let values = REQUIRED_VALUES
         .into_iter()
         .filter(|(flag, value)| !option_advertises(help, flag, value))
         .map(|(flag, value)| format!("{flag} {value}"));
-    let efforts = super::missing_effort_levels(help)
+    let efforts = Effort::ALL
         .into_iter()
-        .map(|effort| format!("--effort {effort}"));
+        .map(|effort| effort.to_string())
+        .filter(|level| !option_advertises(help, "--effort", level))
+        .map(|level| format!("--effort {level}"));
     let missing: Vec<String> = flags.chain(values).chain(efforts).collect();
     if missing.is_empty() {
         return Ok(());
@@ -169,22 +196,27 @@ fn validate_help(version: &str, help: &str) -> Result<(), UpstrokeError> {
 }
 
 fn option_advertises(help: &str, flag: &str, value: &str) -> bool {
-    let declarations = help.lines().filter(|line| declares(line, flag));
-    let Some(column) = declarations.map(indent).min() else {
-        return false;
-    };
+    let column = option_column(help);
     let mut in_block = false;
     help.lines().any(|line| {
         if indent(line) <= column || line.trim_start().starts_with('-') {
-            in_block = indent(line) == column && declares(line, flag);
+            in_block = declares(line, column, flag);
         }
         in_block && names_value(line, value)
     })
 }
 
-fn declares(line: &str, flag: &str) -> bool {
+fn option_column(help: &str) -> usize {
+    help.lines()
+        .filter(|line| line.trim_start().starts_with('-'))
+        .map(indent)
+        .min()
+        .unwrap_or_default()
+}
+
+fn declares(line: &str, column: usize, flag: &str) -> bool {
     let mut names = line.trim_start().split([' ', '\t', ',', '=', ':']);
-    names.next() == Some(flag)
+    indent(line) == column && names.next() == Some(flag)
 }
 
 fn indent(line: &str) -> usize {
@@ -207,6 +239,16 @@ fn advertises_subcommand(help: &str, name: &str) -> bool {
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     let profile = &run.profile;
     let effort = resolve_effort(&profile.model, profile.effort)?;
+    if let Some(flag) = profile.extra_args.iter().find_map(|arg| owned_flag(arg)) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "profile `{}` passes `{flag}` in `extra_args`, but the antigravity adapter alone \
+                 decides a run's permissions, mode, sandbox, model, effort, formats, session and \
+                 prompt. Remove that argument.",
+                profile.name
+            ),
+        });
+    }
     let mut args = vec![
         "--output-format".to_owned(),
         "stream-json".to_owned(),
@@ -228,6 +270,12 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     }
     args.extend(profile.extra_args.iter().cloned());
     Ok(args)
+}
+
+fn owned_flag(arg: &str) -> Option<&str> {
+    let flag = arg.split('=').next()?;
+    let name = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))?;
+    OWNED_FLAGS.contains(&name).then_some(flag)
 }
 
 fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>, UpstrokeError> {
@@ -304,14 +352,14 @@ struct Permissions {
 }
 
 fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
-    let gates = run.gate_cmds.iter();
+    let rules = run.gate_cmds.iter().map(|gate| gate_rule(gate));
     let permissions = match run.profile.permissions {
         PermissionMode::ReadOnly => Permissions {
             allow: None,
             deny: ["write_file(*)", "command(*)"],
         },
         PermissionMode::Edit => Permissions {
-            allow: Some(gates.map(|gate| format!("command({gate})")).collect()),
+            allow: Some(rules.collect::<Result<_, _>>()?),
             deny: ["command(curl)", "command(wget)"],
         },
     };
@@ -319,9 +367,34 @@ fn session_settings(run: &TaskRun) -> Result<String, UpstrokeError> {
         tool_permission: "request-review",
         permissions,
     };
-    serde_json::to_string(&settings).map_err(|error| UpstrokeError::Agent {
+    let text = serde_json::to_string(&settings).map_err(|error| UpstrokeError::Agent {
         message: format!("the `{CLI}` session settings could not be serialized: {error}"),
-    })
+    })?;
+    if text.len() > MAX_INLINE_SETTINGS_BYTES {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "the `{CLI}` session settings are {} bytes long, and at most \
+                 {MAX_INLINE_SETTINGS_BYTES} are passed on a command line. Shorten the gate \
+                 commands, or select a different agent.",
+                text.len()
+            ),
+        });
+    }
+    Ok(text)
+}
+
+fn gate_rule(gate: &str) -> Result<String, UpstrokeError> {
+    if gate.trim().is_empty() || gate.contains(['*', ')', '\r', '\n']) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "the gate command {gate:?} cannot be allowed to an antigravity agent: a blank \
+                 one, or one that holds `*`, `)` or a line break, changes what its rule \
+                 `command(<gate>)` allows. Change it, for example by moving it into a script, or \
+                 select a different agent."
+            ),
+        });
+    }
+    Ok(format!("command({gate})"))
 }
 
 #[derive(Deserialize)]
@@ -789,6 +862,9 @@ mod tests {
         assert_missing(&narrowed, "--output-format stream-json");
         let wrapped = narrowed.replace("requires --output", "requires\n        --output");
         assert_missing(&wrapped, "--output-format stream-json");
+        let reference = "json), like\n        --input-format stream-json";
+        let borrowed = HELP.replace("json, stream-json)", reference);
+        assert_missing(&borrowed, "--output-format stream-json");
 
         let no_text = HELP
             .replace("(text, stream-json)", "(stream-json)")
@@ -797,6 +873,28 @@ mod tests {
 
         let own_block = HELP.replace("Output format", "\n        Output format");
         validate_help("1.5.30", &own_block).expect("a wrapped description is the option's own");
+    }
+
+    #[test]
+    fn a_mention_in_another_options_description_declares_nothing() {
+        let renamed = HELP
+            .replace("--resume ", "--reopen ")
+            .replace("Model for", "With --resume, the model for");
+        let wrapped = HELP
+            .replace("  --output-format ", "  --format ")
+            .replace("requires --output", "requires\n        --output");
+        let levels = "Like --effort (low|medium|high|xhigh|max), disable";
+        let narrowed = HELP.replace("|xhigh", "").replace("Disable", levels);
+        for (help, missing) in [
+            (renamed, "--resume"),
+            (wrapped, "--output-format, --output-format stream-json"),
+            (narrowed, "--effort xhigh"),
+        ] {
+            let mentioned = |flag: &&str| crate::agent::advertises_flag(&help, flag);
+            assert!(REQUIRED_FLAGS.iter().all(mentioned), "{help}");
+            assert_eq!(crate::agent::missing_effort_levels(&help), [], "{help}");
+            assert_missing(&help, missing);
+        }
     }
 
     fn task_run(permissions: PermissionMode) -> TaskRun {
@@ -893,9 +991,67 @@ mod tests {
         expected.extend(["--resume", "conversation-7"].map(str::to_owned));
         assert_eq!(built(&run), expected);
 
-        run.profile.extra_args = vec!["--add-dir".to_owned(), "a shared dir".to_owned()];
+        run.profile.extra_args = ["--add-dir", "a shared dir", "", "--modeled", "model"]
+            .map(str::to_owned)
+            .to_vec();
         expected.extend_from_slice(&run.profile.extra_args);
         assert_eq!(built(&run), expected);
+    }
+
+    fn refused(run: &TaskRun) -> String {
+        match AntigravityAdapter.build(run) {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => panic!("this run was not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_extra_argument_may_not_name_a_flag_this_adapter_owns() {
+        let owned = "dangerously-skip-permissions settings mode sandbox model effort \
+                     output-format input-format disable-slash-commands resume conversation \
+                     continue print prompt prompt-interactive p r c i";
+        let mut run = task_run(PermissionMode::ReadOnly);
+        for name in owned.split(' ') {
+            for flag in [format!("--{name}"), format!("-{name}")] {
+                for arg in [flag.clone(), format!("{flag}=a-value")] {
+                    run.profile.extra_args = vec!["--add-dir".to_owned(), arg];
+                    let message = refused(&run);
+                    assert!(message.contains(&format!("`{flag}`")), "{message}");
+                    assert!(!message.contains("a-value"), "{message}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gate_command_that_would_change_its_rule_is_refused_for_an_edit_run() {
+        let reviewer = task_run(PermissionMode::ReadOnly);
+        for gate in ["*", "cargo *", "echo )", "", " \t", "a\nb", "a\rb"] {
+            let mut run = task_run(PermissionMode::Edit);
+            run.gate_cmds.push(gate.to_owned());
+            let message = refused(&run);
+            assert!(message.contains(&format!("{gate:?}")), "{message}");
+
+            run.profile.permissions = PermissionMode::ReadOnly;
+            assert_eq!(built(&run), built(&reviewer), "no rule names {gate:?}");
+        }
+    }
+
+    #[test]
+    fn settings_over_the_inline_bound_are_refused_with_their_length() {
+        let mut run = task_run(PermissionMode::Edit);
+        run.gate_cmds = vec!["x".repeat(16_270)];
+        assert_eq!(built(&run).last().map(String::len), Some(16_384));
+        run.gate_cmds[0].push('x');
+        let one_over = refused(&run);
+
+        run.gate_cmds = (0..160)
+            .map(|index| format!("echo {index} {}", "x".repeat(900)))
+            .collect();
+        for (message, length) in [(one_over, "16385"), (refused(&run), "147352")] {
+            assert!(message.contains(length), "{message}");
+            assert!(message.contains("16384"), "{message}");
+        }
     }
 
     fn model_flags(model: &str, effort: Option<Effort>) -> Result<String, UpstrokeError> {
