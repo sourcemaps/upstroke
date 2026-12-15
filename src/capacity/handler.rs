@@ -491,6 +491,41 @@ mod tests {
         rebuilt.line()
     }
 
+    fn grant_of(work: &str, id: &str, binding: Option<Binding>, at: u64) -> Grant {
+        Grant {
+            work: tok(work),
+            grant: tok(id),
+            binding,
+            at: ts(at),
+            as_of: None,
+        }
+    }
+
+    fn grant_record(request: &Request, grant: Grant) -> Record {
+        Record::Asked {
+            request: request.clone(),
+            answer: Answer::Grant(grant),
+        }
+    }
+
+    fn closed_record(close: Close, grant: &str, at: u64) -> Record {
+        let answer = CloseAnswer::Closed(Closed {
+            grant: tok(grant),
+            at: ts(at),
+        });
+        Record::Closed { close, answer }
+    }
+
+    fn assert_unfollowed(ledger: &mut Ledger, history: &[Record], record: &Record) {
+        let before = ledger.clone();
+        assert_eq!(ledger.apply(record), Err(Unfollowed), "{record:?}");
+        assert_eq!(*ledger, before, "{record:?}");
+        assert_eq!(Ledger::replay(history), Ok(before), "{record:?}");
+        let mut written = history.to_vec();
+        written.push(record.clone());
+        assert_eq!(Ledger::replay(&written), Err(Unfollowed), "{record:?}");
+    }
+
     #[test]
     fn the_first_listed_pool_of_the_agent_is_granted() {
         let pools = [
@@ -2165,5 +2200,247 @@ mod tests {
         assert_eq!(repeated.line(), expected);
         assert_eq!(ledger.apply(&repeated), Ok(()));
         assert_eq!(ledger, before_closed);
+    }
+
+    #[test]
+    fn a_grant_decided_before_a_limit_cannot_follow_it() {
+        let pools = [listed("claude", "pool-a", Some("/home/u/.claude-a"))];
+        let mut ledger = Ledger::new();
+        let line = request_line("w-1", "claude");
+        let granted = decide_and_apply(&mut ledger, &line, T1, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let second = request_line("w-2", "claude");
+        let stale_g2 = ledger.decide(second.as_bytes(), ts(T1), &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(stale_g2.line(), expected);
+        let mut unlimited = ledger.clone();
+        assert_eq!(unlimited.apply(&stale_g2), Ok(()));
+        let close = close_line("g-0001", limited(Some(T3)));
+        let closed = decide_and_apply(&mut ledger, &close, T2, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let before = ledger.clone();
+        assert_eq!(ledger.apply(&stale_g2), Err(Unfollowed));
+        assert_eq!(ledger, before);
+        let waited = ledger.decide(second.as_bytes(), ts(T2), &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"wait","work":"w-2","until":"2026-12-08T05:20:00Z","#,
+            r#""reason":"pools-busy","at":"2026-12-08T05:10:00Z","as_of":null}"#,
+        );
+        assert_eq!(waited.line(), expected);
+    }
+
+    #[test]
+    fn a_grant_record_the_ledger_could_not_write_is_refused() {
+        let pool_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
+        let pool_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
+        let pools = [pool_a.clone(), pool_b.clone()];
+        let b_first = [pool_b.clone(), pool_a.clone()];
+        let named = Request {
+            session: Some(Name::of("s-1")),
+            ..request("w-1", "claude")
+        };
+        let plain = request("w-2", "claude");
+        let mut live = Ledger::new();
+        let mut history: Vec<Record> = Vec::new();
+        let ahead = grant_record(&plain, grant_of("w-2", "g-0002", None, T1));
+        assert_unfollowed(&mut live, &history, &ahead);
+        let line = named.render();
+        let granted = step_and_replay(&mut live, &mut history, &line, T1, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let kept = grant_of("w-1", "g-0001", Some(pool_a.binding.clone()), T1);
+        let opened = grant_record(&named, kept.clone());
+        assert_eq!(history.last(), Some(&opened));
+        let review = Request {
+            class: tok("review"),
+            ..named.clone()
+        };
+        let second = grant_of("w-1", "g-0002", Some(pool_a.binding.clone()), T1);
+        let later = Grant {
+            at: ts(T2),
+            ..kept.clone()
+        };
+        let open_work = [
+            grant_record(&review, kept),
+            grant_record(&review, second),
+            grant_record(&named, later),
+        ];
+        for record in &open_work {
+            assert_unfollowed(&mut live, &history, record);
+        }
+        let plain_line = plain.render();
+        let fresh = live.decide(plain_line.as_bytes(), ts(T1), &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(fresh.line(), expected);
+        let base = grant_of("w-2", "g-0002", None, T1);
+        assert_eq!(fresh, grant_record(&plain, base.clone()));
+        let reused = Grant {
+            grant: tok("g-0001"),
+            ..base.clone()
+        };
+        let skipped = Grant {
+            grant: tok("g-0003"),
+            ..base.clone()
+        };
+        let other_work = Grant {
+            work: tok("w-3"),
+            ..base.clone()
+        };
+        let dated = Grant {
+            as_of: Some(ts(T1)),
+            ..base
+        };
+        for grant in [reused, skipped, other_work, dated] {
+            assert_unfollowed(&mut live, &history, &grant_record(&plain, grant));
+        }
+        let close = close_line("g-0001", Outcome::Held);
+        let closed = step_and_replay(&mut live, &mut history, &close, T2, &pools);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let moved = Request {
+            work: tok("w-2"),
+            ..named.clone()
+        };
+        let moved_line = moved.render();
+        let placed = live.decide(moved_line.as_bytes(), ts(T3), &b_first);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":"pool-a","#,
+            r#""pool_sha256":null,"profile":"/home/u/.claude-a","#,
+            r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        assert_eq!(placed.line(), expected);
+        let on_a = grant_of("w-2", "g-0002", Some(pool_a.binding.clone()), T3);
+        assert_eq!(placed, grant_record(&moved, on_a.clone()));
+        let other_profile = listed("claude", "pool-a", Some("/home/u/.claude-other"));
+        let places = [
+            Some(pool_b.binding.clone()),
+            Some(other_profile.binding),
+            None,
+        ];
+        for binding in places {
+            let grant = Grant {
+                binding,
+                ..on_a.clone()
+            };
+            assert_unfollowed(&mut live, &history, &grant_record(&moved, grant));
+        }
+        let unseen = Request {
+            session: Some(Name::of("s-2")),
+            ..named
+        };
+        let on_b = grant_of("w-1", "g-0002", Some(pool_b.binding.clone()), T3);
+        assert_unfollowed(&mut live, &history, &grant_record(&unseen, on_b));
+        let unpooled = Request {
+            session: Some(Name::of("s-3")),
+            ..request("w-3", "claude")
+        };
+        let line = unpooled.render();
+        let granted = step_and_replay(&mut live, &mut history, &line, T3, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-3","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:20:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let onto_pool = Request {
+            work: tok("w-4"),
+            ..unpooled
+        };
+        let pooled = grant_of("w-4", "g-0003", Some(pool_a.binding.clone()), T3);
+        assert_unfollowed(&mut live, &history, &grant_record(&onto_pool, pooled));
+    }
+
+    #[test]
+    fn a_closed_record_the_ledger_could_not_write_is_refused() {
+        let mut live = Ledger::new();
+        let mut history = Vec::new();
+        let first = request_line("w-1", "claude");
+        let granted = step_and_replay(&mut live, &mut history, &first, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let second = request_line("w-2", "claude");
+        let granted = step_and_replay(&mut live, &mut history, &second, T1, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","pool":null,"#,
+            r#""pool_sha256":null,"profile":null,"at":"2026-12-08T05:00:00Z","as_of":null}"#,
+        );
+        assert_eq!(granted, expected);
+        let kept = Close {
+            grant: tok("g-0001"),
+            outcome: limited(Some(T3)),
+            cost: UsdMicros::new(1_250_000),
+        };
+        let line = kept.render();
+        let closed = step_and_replay(&mut live, &mut history, &line, T2, &[]);
+        let expected = concat!(
+            r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
+            r#""at":"2026-12-08T05:10:00Z"}"#,
+        );
+        assert_eq!(closed, expected);
+        let kept_record = closed_record(kept.clone(), "g-0001", T2);
+        assert_eq!(history.last(), Some(&kept_record));
+        let never_given = Close {
+            grant: tok("g-0003"),
+            outcome: Outcome::Held,
+            cost: None,
+        };
+        let still_open = Close {
+            grant: tok("g-0002"),
+            ..never_given.clone()
+        };
+        let other_outcome = Close {
+            outcome: Outcome::Held,
+            ..kept.clone()
+        };
+        let other_cost = Close {
+            cost: None,
+            ..kept.clone()
+        };
+        let later_reset = Close {
+            outcome: limited(Some(T3 + 3_600)),
+            ..kept.clone()
+        };
+        let no_reset = Close {
+            outcome: limited(None),
+            ..kept.clone()
+        };
+        let refused = [
+            closed_record(never_given, "g-0003", T3),
+            closed_record(kept.clone(), "g-0001", T3),
+            closed_record(other_outcome, "g-0001", T2),
+            closed_record(other_cost, "g-0001", T2),
+            closed_record(later_reset, "g-0001", T2),
+            closed_record(no_reset, "g-0001", T2),
+            closed_record(still_open, "g-0001", T3),
+            closed_record(kept, "g-0002", T2),
+        ];
+        for record in &refused {
+            assert_unfollowed(&mut live, &history, record);
+        }
     }
 }
