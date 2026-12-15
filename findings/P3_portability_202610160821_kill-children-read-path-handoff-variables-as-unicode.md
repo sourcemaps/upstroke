@@ -14,9 +14,9 @@ guard: orch_pr11b routes the distinct test-portability repair or sweep and reass
 ## Failure sequence
 
 **Kill children read a path-valued handoff variable with `std::env::var`, which refuses a value that is not valid
-UTF-8.** Static, per site, for rows 1-13. Rows 14 and 15 were run under a non-UTF-8 `TMPDIR` on Linux on 2026-10-16
-(Evidence). Until then the mechanism had been executed only on #332's C10, which is not on master and is excluded
-here.
+UTF-8.** Static, per site, for rows 1-13 and 16-18. Rows 14 and 15 were run under a non-UTF-8 `TMPDIR` on Linux on
+2026-10-16 (Evidence). Before that run, the mechanism had been executed on #332's C10 (merged to master at
+`84992a1b6`, already reading with `std::env::var_os` and listed under Excluded below).
 
 a test host's temporary directory has a path that is not valid UTF-8, so the fixture root or handoff directory under
 it does too -> the parent passes that path to its kill child losslessly (`as_os_str()`, or `Command::env` with a
@@ -24,10 +24,13 @@ it does too -> the parent passes that path to its kill child losslessly (`as_os_
 child panics before the point where the parent injects its kill, so it ends as a failed test, not by the kill's
 abort -> the test fails on a valid path, at one of two checks:
 
-- **Rows 1-13, static: the parent's assertion about how its child ended**, provided the parent's setup completes and
-  its child is spawned and reaches its path read. Each parent asserts `workspace_manager::fixture::died_by_abort` on
-  the child's exit status. That holds only for the abort the injected kill is (`SIGABRT` on Unix), and a panic does
-  not raise it.
+- **Rows 1-13 and 16-17, static: the parent's assertion about how its child ended**, provided the parent's setup
+  completes and its child is spawned and reaches its path read. Each parent asserts
+  `workspace_manager::fixture::died_by_abort` on the child's exit status. That holds only for the abort the injected
+  kill is (`SIGABRT` on Unix), and a panic does not raise it.
+- **Row 18, static: the parent's wait for its child's startup handshake.** `container_coordinator_child` roles read
+  their path environment variables through `child_env` (`std::env::var`), so a non-UTF-8 path panics the child before
+  it signals start and the parent fails waiting for child startup.
 - **Rows 14 and 15, executed: a later residue or event-log check.** Their termination checks accept any unsuccessful
   end, so the panic passes them: settlement's `assert_ne!(output.code, Some(0))` and its check that the child did not
   run past its injection (`src/engine/topology/settle/tests.rs:1586`, `:1593`), and publication's
@@ -36,10 +39,11 @@ abort -> the test fails on a valid path, at one of two checks:
   parent reaches next; executed through one of them), and publication's check that the staged file survived
   (`rundir/tests.rs:4900`).
 
-## The inventory: 15 children, each paired with a lossless parent setter
+## The inventory: 18 children, each paired with a lossless parent setter
 
-Every line read at `62bbbb43`: `~/orch-pr11/logs/pr11_g6_filing1/sites-at-master.txt` and
-`~/orch-pr11/logs/pr11_g6_filing1/t1-pairing-at-master.txt`.
+Rows 1-15 read at `62bbbb43` (`~/orch-pr11/logs/pr11_g6_filing1/sites-at-master.txt` and
+`~/orch-pr11/logs/pr11_g6_filing1/t1-pairing-at-master.txt`; re-verified still calling `std::env::var` at `300bb20b2`).
+Rows 16-18 read at `300bb20b2` (also present at `62bbbb43`, omitted from the original `UPSTROKE_TEST_KILL_*`-only scan).
 
 | # | Child (reads with `std::env::var`) | Parent's lossless setter |
 |---|---|---|
@@ -58,15 +62,21 @@ Every line read at `62bbbb43`: `~/orch-pr11/logs/pr11_g6_filing1/sites-at-master
 | 13 | `kill_child_environment`, `src/engine/topology/scaffold.rs:2306` | `launch_the_kill_child_and_adopt`, `:2283`; paired by the variable they share, not by a child name |
 | 14 | `settlement_kill_child`, `src/engine/topology/settle/tests.rs:1479` | `spawn_kill_child`, `:1564` |
 | 15 | `publication_kill_child`, `src/rundir/tests.rs:4818` | `a_kill_between_stage_and_rename_leaves_only_the_tmp`, `:4893` |
+| 16 | `informational_append_kill_child`, `src/engine/topology/emit/tests.rs:2971` (`UPSTROKE_TEST_INFORMATIONAL_LOG`, `:2973` at `300bb20b2`) | `log.as_os_str()` via `run_kill_child_within`, `emit/tests.rs:3052` (at `300bb20b2`) |
+| 17 | `open_log_kill_child`, `src/engine/topology/emit/tests.rs:3315` (`UPSTROKE_TEST_OPEN_LOG_PATH`, `:3316` at `300bb20b2`) | `path.as_os_str()` via `run_kill_child_within`, `emit/tests.rs:3353` (at `300bb20b2`) |
+| 18 | `container_coordinator_child` roles via `child_env`, `src/engine/topology/coordinator.rs:14491`-`:14492` (`UPSTROKE_TEST_CHILD_ROOT`, `_REPO`, `_PRIVATE`, `_RUN_DIR`, `_PIDS`, `_WORD` at `300bb20b2`) | parents setting `as_os_str()` via `served` (for example `coordinator.rs:14907`-`:14908` at `300bb20b2`) |
 
 **Excluded.** The label variables (`SHAPE`, `SITE`, `CELL`, `OUTCOME`, `PHASE`, `COORDINATE`), whose values are fixed
 ASCII words the parent writes. Children that already read with `std::env::var_os`
-(`src/engine/topology/recover/tests.rs:23118`, `:23121`, `:23178`, `:23196`; `src/workspace_manager/tests.rs:20365`).
-The five conversions whose parent itself converts the path lossily into the production runner's `String`-typed
-`CommandSpec` (the same `create_kill_child` reached through `spawn_and_wait`, `worktree_lock_child`,
-`container_probe_kill_child`, `recovery_kill_child` and `closure_kill_child`): there the child receives another path
-rather than a refusal, and that intake is recorded outside this ledger, ungraded, under orch_pr11b. And #332's C10,
-which is not on master.
+(`src/engine/topology/recover/tests.rs:23118`, `:23121`, `:23178`, `:23196`; `src/workspace_manager/tests.rs:20365`;
+and #332's C10 child `cancelled_verification_kill_child`, merged at `84992a1b6`, at
+`src/engine/topology/coordinator.rs:13198`-`:13200` on `300bb20b2`).
+The conversions whose parent itself converts the path lossily into `String` (the five `CommandSpec` parents —
+`create_kill_child` reached through `spawn_and_wait`, `worktree_lock_child`, `container_probe_kill_child`,
+`recovery_kill_child`, `closure_kill_child` — plus `create_root_kill_child` added after `62bbbb43` via
+`spawn_and_wait`, and `candidate_kill_child` at `src/engine/topology/candidate/tests.rs:630` whose parent calls
+`to_string_lossy()`): there the child receives another path rather than a refusal, and that intake is recorded
+outside this ledger, ungraded, under orch_pr11b.
 
 ## Evidence
 
@@ -99,11 +109,11 @@ each, `TMPDIR` named with byte 0xff, through `upstroke-build`:
   `CITED-LOG-NOTE.md`, sha256 `58525c4c…`): a copy made after the run, not execution-time custody. Its exit code,
   101, is the review's own record.
 
-**Rows 1-13 are static, by pairing.** None of them was run under a non-UTF-8 path.
+**Rows 1-13 and 16-18 are static, by pairing.** None of them was run under a non-UTF-8 path.
 
 **Platforms.** Linux is the executed case: for C10, and for rows 14 and 15 on 2026-10-16. No cross-target build or
-native run of rows 1-13 under a non-UTF-8 path exists, nor of rows 14 and 15 on another platform. Other platforms are
-untested here.
+native run of rows 1-13 or 16-18 under a non-UTF-8 path exists, nor of rows 14 and 15 on another platform. Other
+platforms are untested here.
 
 ## Provenance
 
@@ -133,9 +143,10 @@ P3 `portability`: test-only, no product behaviour.
 
 ## What the change that takes this up should do
 
-Not decided here: orch_pr11b routes it. The shape #332's INV-07 repair round took for C10, which is not on master:
-read with `std::env::var_os` and build the path from the `OsString`. A sweep would need a witness under a non-UTF-8
-`TMPDIR` on Linux that fails on the `var` read, with a catching reversal, for each child class it repairs.
+Not decided here: orch_pr11b routes it. The lossless reference shape from #332's INV-07 repair round is on master
+(`84992a1b6`, `cancelled_verification_kill_child` at `src/engine/topology/coordinator.rs:13198`-`:13200` on
+`300bb20b2`): read with `std::env::var_os` and build the path from the `OsString`. A sweep would need a witness under
+a non-UTF-8 `TMPDIR` on Linux that fails on the `var` read, with a catching reversal, for each child class it repairs.
 
 ## Disposition
 

@@ -56,7 +56,9 @@ repairer found none in pre-lock or create by reading; that is not re-established
 - `upstroke-build env TMPDIR=<a directory named with byte 0xff> cargo test --lib --all-features -- --exact
   engine::topology::coordinator::tests::a_kill_at_the_declines_synced_append_resumes_into_the_interrupted_terminal`,
   at #332's repaired source, head
-  `c3e61996ef70050b72989a20e99dca8a1047cd56`: rc 101 (`row.log`). That test is #332's, C10. It is not on master.
+  `c3e61996ef70050b72989a20e99dca8a1047cd56`: rc 101 (`row.log`). That test is #332's C10, which merged to
+  master on 2026-10-26 (`84992a1b6`) and sits at `src/engine/topology/coordinator.rs:13295` on `300bb20b2`
+  (this run itself was executed on #332's branch before that merge, not re-run on master here).
 - The run is built by the test scaffold and killed at the decline's synced append. Reaching the refusal below means
   C10's preceding assertions held; babysit's ruling (sha256 `e6792739…`) takes that as the scoped evidence that
   the handoff and the earlier sequence were crossed. Real recovery then refuses: the test panics at
@@ -108,8 +110,9 @@ no lower grade is taken to unblock anything.
 - `PR7-STD-PRIVATE-ROOT-NO-CONTAINMENT`: the same recorded locator, for symlink and absolute-path containment.
 - `PR7-STD-OWNERSHIP-PROOF-UNCANONICAL`: a lossy rendering of the public path in the ownership proof's fallback.
 - `G6-KILL-CHILD-PATH-ENV-UNICODE` and `G6-KILL-ROOT-HANDOFF-LOSSY`: test-side encoding losses that a non-UTF-8
-  `TMPDIR` meets before this one. A kill test whose run puts its private directory under such a `TMPDIR` meets this
-  finding once those two are repaired.
+  `TMPDIR` meets before this one for the un-repaired kill tests in those inventories. A kill test whose handoff and
+  env read are already lossless (such as #332's C10, merged at `84992a1b6`), or whose two test-side findings are
+  repaired, meets this finding next when its run puts its private directory under such a `TMPDIR`.
 - `INV07G6-REG-001`, #332's ledger row: the INV-07 repair round's ruling separated this limitation from it.
 
 Neither PR7-STD finding duplicates this one, and neither is claimed to cover it.

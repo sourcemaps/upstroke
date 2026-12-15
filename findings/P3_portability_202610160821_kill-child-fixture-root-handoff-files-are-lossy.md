@@ -14,7 +14,8 @@ guard: orch_pr11b routes the separate test handoff repair or sweep and assesses 
 ## Failure sequence
 
 **Kill-child handoff files carry the fixture root as lossy text.** Static, per pair. The mechanism was executed on
-#332's C10 handoff, which is not on master and is excluded here.
+#332's C10 handoff (merged to master on 2026-10-26 in `84992a1b6`, already lossless on master and listed under
+Excluded below).
 
 a fixture root has a path that is not valid UTF-8 -> the kill child writes `fixture.root.to_string_lossy().as_bytes()`
 into a handoff file, with U+FFFD where the invalid bytes were -> the parent reads the file with
@@ -33,7 +34,14 @@ Every line read at `62bbbb43` (`~/orch-pr11/logs/pr11_g6_filing1/sites-at-master
 | 3 | `charged_record_kill_child`, `coordinator.rs:19612` | `killed_at_the_record`, `coordinator.rs:19659` (`RECORD_HANDOFF`) |
 | 4 | the scaffold's `hand_off`, `src/engine/topology/scaffold.rs:1745` | `launch_the_kill_child_and_adopt`, `scaffold.rs:2299` (`HANDOFF`) |
 
-**Excluded:** #332's C10 pair, which is not on master; #332's INV-07 repair round made it lossless on #332's branch.
+**Excluded:**
+- #332's C10 pair, merged to master at `84992a1b6` and already lossless via `hand_the_kill_root_off` and
+  `the_handed_off_kill_root` (`src/engine/topology/coordinator.rs:13334`-`:13365` at `300bb20b2`), sharing
+  `KILL_HANDOFF` with pair 1.
+- Pipe-borne JSON fixture-root transfers from `container_coordinator_child` (`src/engine/topology/coordinator.rs:14563`,
+  `:17242`, `:21524`-`:21525` written with `to_string_lossy`, parsed back at `:15186`, `:17286`, `:21584` as of
+  `300bb20b2`): same encoding-loss class over a pipe rather than a handoff file; noted here so the sweep can decide
+  whether to include them.
 
 ## Evidence
 
@@ -75,9 +83,11 @@ P3 `portability`: test-only, no product behaviour.
 
 ## What the change that takes this up should do
 
-Not decided here: orch_pr11b routes it. The shape #332's INV-07 repair round took for C10's pair, which is not on
-master: serialize the root losslessly in its native unit, not as text, and rebuild it from that. A sweep would need, per
-pair, a witness that fails on the lossy round trip, with a catching reversal.
+Not decided here: orch_pr11b routes it. The lossless reference shape from #332's INV-07 repair round is on master
+(`84992a1b6`), in the same test module as pairs 1-3 (`hand_the_kill_root_off` and `the_handed_off_kill_root`,
+`src/engine/topology/coordinator.rs:13334`-`:13365` at `300bb20b2`): serialize the root losslessly in its native
+unit, not as text, and rebuild it from that. A sweep would need, per pair, a witness that fails on the lossy round
+trip, with a catching reversal.
 
 ## Disposition
 
