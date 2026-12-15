@@ -206,6 +206,18 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
         .collect();
     assert!(missing.is_empty(), "disallowed-types omits {missing:?}");
 
+    let distinct: BTreeSet<&str> = SOCKET_PRIMITIVES.iter().copied().collect();
+    assert_eq!(
+        (distinct.len(), SOCKET_PRIMITIVES.len()),
+        (22, 22),
+        "SOCKET_PRIMITIVES must hold 22 distinct paths"
+    );
+    let distinct: BTreeSet<&str> = SOCKET_TYPES.iter().copied().collect();
+    assert_eq!(
+        (distinct.len(), SOCKET_TYPES.len()),
+        (6, 6),
+        "SOCKET_TYPES must hold 6 distinct paths"
+    );
     let missing: Vec<&str> = SOCKET_PRIMITIVES
         .iter()
         .copied()
@@ -318,10 +330,11 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
     let mut naming: BTreeSet<String> = BTreeSet::new();
     for (path, source) in scanned_sources() {
         let production = blank_comments(&production_region(&source));
-        for needle in ["\"docker", "\"podman", "docker::", "bollard", "DockerCli"] {
-            if production.contains(needle) {
-                naming.insert(path.clone());
-            }
+        if ["\"docker", "\"podman", "docker::", "bollard", "DockerCli"]
+            .iter()
+            .any(|needle| production.contains(needle))
+        {
+            naming.insert(path);
         }
     }
     assert_eq!(

@@ -4428,6 +4428,23 @@ fn collapsed_prose(text: &str) -> String {
     out
 }
 
+// These socket constructors take no receiver, so only `Type::func(` is a call of them.
+const SOCKET_CONSTRUCTORS: &[&str] = &[
+    "std::os::unix::net::UnixListener::bind",
+    "std::os::unix::net::UnixListener::bind_addr",
+    "std::os::unix::net::UnixStream::connect",
+    "std::os::unix::net::UnixStream::connect_addr",
+    "std::os::unix::net::UnixStream::pair",
+    "std::os::unix::net::UnixDatagram::bind",
+    "std::os::unix::net::UnixDatagram::bind_addr",
+    "std::os::unix::net::UnixDatagram::unbound",
+    "std::os::unix::net::UnixDatagram::pair",
+    "std::net::TcpListener::bind",
+    "std::net::TcpStream::connect",
+    "std::net::TcpStream::connect_timeout",
+    "std::net::UdpSocket::bind",
+];
+
 fn denied_call_needles() -> Vec<(String, Vec<String>)> {
     let denylist = fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(crate::effects::CLIPPY_TOML),
@@ -4455,7 +4472,7 @@ fn denied_call_needles() -> Vec<(String, Vec<String>)> {
         let mut forms = Vec::new();
         if let Some(penult) = segments.len().checked_sub(2).map(|at| segments[at]) {
             forms.push(format!("{penult}::{last}("));
-            if penult.starts_with(char::is_uppercase) {
+            if penult.starts_with(char::is_uppercase) && !SOCKET_CONSTRUCTORS.contains(&path) {
                 forms.push(format!(".{last}("));
             }
         } else {
@@ -4554,6 +4571,51 @@ fn the_readiness_allowance_names_the_paths_it_is_written_against() {
             "the readiness allowlist row does not name `{path}`"
         );
     }
+}
+
+#[test]
+fn socket_constructors_are_counted_by_their_type_path_only() {
+    let socket_rows: BTreeSet<String> = denied_call_needles()
+        .into_iter()
+        .map(|(path, _)| path)
+        .filter(|path| path.starts_with("std::net::") || path.starts_with("std::os::unix::net::"))
+        .collect();
+    let classified: BTreeSet<String> = SOCKET_CONSTRUCTORS
+        .iter()
+        .copied()
+        .chain(["std::net::ToSocketAddrs::to_socket_addrs"])
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        socket_rows, classified,
+        "a socket method row must be classified here: a constructor in `SOCKET_CONSTRUCTORS`, \
+         a method with a receiver beside `to_socket_addrs`"
+    );
+    for path in SOCKET_CONSTRUCTORS {
+        let mut segments = path.rsplit("::");
+        let func = segments.next().expect("a function segment");
+        let ty = segments.next().expect("a type segment");
+        assert_eq!(
+            denied_calls_in(&format!("{ty}::{func}();")),
+            BTreeMap::from([((*path).to_owned(), 1)]),
+            "`{path}` is counted once, through `{ty}::{func}(`"
+        );
+        assert_eq!(
+            denied_calls_in(&format!("x.{func}();")),
+            BTreeMap::new(),
+            "`{path}` takes no receiver, so `.{func}(` is not a call of it"
+        );
+    }
+    assert_eq!(
+        denied_calls_in("x.to_socket_addrs();").get("std::net::ToSocketAddrs::to_socket_addrs"),
+        Some(&1),
+        "`to_socket_addrs` takes a receiver, so `.to_socket_addrs(` is still a call of it"
+    );
+    assert_eq!(
+        denied_calls_in("x.create();").get("std::fs::File::create"),
+        Some(&1),
+        "`std::fs::File::create` is not a socket constructor, so it keeps its receiver form"
+    );
 }
 
 #[test]
