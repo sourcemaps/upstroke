@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # lane.sh: the branch prefix -> lane -> (review effort, must-fix severities) table, defined once.
 #
-# SOURCE THIS FILE; DO NOT RUN IT. It defines six functions and does nothing else: no `set`, no
+# SOURCE THIS FILE; DO NOT RUN IT. It defines seven functions and does nothing else: no `set`, no
 # `trap`, no work at load. A caller's `set -e`, `set -u` and `pipefail` are whatever the caller
 # chose, and sourcing this changes none of them.
 #
@@ -112,14 +112,20 @@ must_fix_for() {
 }
 
 # may_accept_for <lane>: the severities that may be recorded as `accepted-risk` and accepted with
-# no manual read -- each still filed under findings/ like every open finding, and accepted only
-# when its ledger row records the review's severity -- as a space-separated list, tested by the
+# no manual read -- accepted only when the ledger row records the review's severity and matches any
+# category the review recorded, with a findings/ file omitted only when both the review JSON and
+# the ledger row classify the finding in one of the seven non-`security-trust` categories -- as a
+# space-separated list, tested by the
 # caller the way `must_fix_for`'s is: `[[ " $may_accept " == *" $sev "* ]]`.
 #
-# THE OWNER'S RULING OF 2026-11-13: a P3, in every lane, filed with `disposition: accepted-risk`,
-# is accepted without the owner's read when its row records the review's severity. A P2 or higher
-# recorded as `accepted-risk` is still the owner's call and is not in this answer, and a `rejected`
-# row is never answered here at all.
+# THE OWNER'S RULING OF 2026-11-13 (amended 2026-12-14): a P3, in every lane, recorded with
+# `disposition: accepted-risk` in the pull request body's ledger table, is accepted without the
+# owner's read when its row records the review's severity (and agrees with any category the review
+# JSON records). When the review JSON classifies that P3 in one of the seven non-`security-trust`
+# categories and the ledger row agrees, the ledger row is the sole record and no file under
+# `findings/` is required; uncategorised reviews, `security-trust` findings, and `deferred`
+# findings still require one file each. A P2 or higher recorded as `accepted-risk` is still the
+# owner's call and is not in this answer, and a `rejected` row is never answered here at all.
 #
 # THE TWO HARD RULES ARE APPLIED BEFORE THIS, and this answer does not reach past them: a finding
 # carrying a failing test, reproduction or mutation witness, and a `MUST` deviation, are fixed
@@ -167,9 +173,9 @@ may_accept_for() {
 # Only `docs-contract` is tested, because it is the only category the table treats differently: a
 # name that begins with any of the other seven and a name that begins with none both answer `max`,
 # and writing the seven out would be seven arms that change no answer. The eight are the ones
-# .github/scripts/validate-pr-branch.sh and .github/scripts/validate-pr-body.sh already share --
-# `correctness`, `crash-consistency`, `security-trust`, `portability`, `liveness`, `performance`,
-# `compatibility`, `docs-contract` -- the list is duplicated in this third file, and the three must
+# .github/scripts/validate-pr-branch.sh, .github/scripts/validate-pr-body.sh, and
+# scripts/pr-review-parse.py already share -- `correctness`, `crash-consistency`, `security-trust`,
+# `portability`, `liveness`, `performance`, `compatibility`, `docs-contract` -- all four files must
 # move together; each of them says so.
 effort_for() {
   local lane="${1:-}" branch="${2:-}" rest
@@ -188,6 +194,18 @@ effort_for() {
         *) echo max ;;
       esac
       ;;
+    *) return 1 ;;
+  esac
+}
+
+# is_non_security_category <category>: exits 0 iff CATEGORY is one of the seven canonical
+# non-`security-trust` categories above, and 1 for `security-trust`, empty, or anything outside
+# the closed vocabulary (failing closed). Used by scripts/pr-ready-audit.sh so the category list
+# stays anchored here beside `effort_for` rather than copied into the audit.
+is_non_security_category() {
+  case "${1:-}" in
+    correctness|crash-consistency|portability|liveness|performance|compatibility|docs-contract)
+      return 0 ;;
     *) return 1 ;;
   esac
 }

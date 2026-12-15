@@ -128,8 +128,10 @@ else
       *) error "$id has unsupported provenance: $provenance" ;;
     esac
     # The eight categories. The list is duplicated in .github/scripts/validate-pr-branch.sh, which
-    # matches a fix-P*/ branch name against it, and in scripts/lane.sh, which reads a P3 branch's
-    # category to choose the review effort. All three move together.
+    # matches a fix-P*/ branch name against it, in scripts/lane.sh, which reads a P3 branch's
+    # category to choose the review effort and checks non-`security-trust` categories for the audit,
+    # and in scripts/pr-review-parse.py, which validates a review JSON finding's `category` field.
+    # All four move together.
     case "$category" in
       correctness|crash-consistency|security-trust|portability|liveness|performance|compatibility|docs-contract) ;;
       *) error "$id has unsupported category: $category" ;;
