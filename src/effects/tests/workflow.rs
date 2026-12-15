@@ -2022,7 +2022,6 @@ fn ci_classify_job_complaints(doc: &Yaml) -> Vec<String> {
         ));
         return out;
     }
-    // Step 0: pinned actions/checkout with exact fetch-depth: 0 and persist-credentials: false
     let checkout = &steps[0];
     let checkout_fields = field_names(checkout);
     let expected_checkout_fields: BTreeSet<String> =
@@ -2056,7 +2055,6 @@ fn ci_classify_job_complaints(doc: &Yaml) -> Vec<String> {
             ));
         }
     }
-    // Step 1: pinned classify script with pinned env and bash shell
     let run_step = &steps[1];
     for complaint in field_complaints(run_step, &CLASSIFY_RUN_STEP_FIELDS, &[]) {
         out.push(format!(
@@ -2075,12 +2073,19 @@ fn ci_classify_job_complaints(doc: &Yaml) -> Vec<String> {
             scalar(run_step, "run")
         ));
     }
-    out.extend(step_env_complaints(
-        run_step,
-        "`classify` step 1",
-        "classify-step-env",
-        &CLASSIFY_STEP_ENV,
-    ));
+    let expected_env: BTreeMap<String, String> = CLASSIFY_STEP_ENV
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .collect();
+    let actual_env = field(run_step, "env").and_then(scalar_map);
+    if actual_env.as_ref() != Some(&expected_env) {
+        out.push(format!(
+            "[classify-step-env] `{CLASSIFY_JOB}` step 1 binds {actual_env:#?}, not exactly \
+             {expected_env:#?}. The classifier step's environment is pinned whole so `EVENT_NAME`, \
+             `PR_BASE_SHA`, and `PR_HEAD_SHA` come strictly from GitHub's event payload with no \
+             extra bindings."
+        ));
+    }
     if let Some(host) = runner_target(CLASSIFY_RUNNER) {
         out.extend(shell_complaints(
             doc,

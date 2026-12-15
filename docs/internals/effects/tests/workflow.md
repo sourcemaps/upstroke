@@ -333,8 +333,9 @@ job runs that platform's shards elsewhere: every leg keeps its name and its
 filters and is green, and no test of it ran on the platform it is named
 for. An expression or a label set is a runner this contract cannot read.
 Code `test-job-matrix`, the code the one job's `runs-on:` check had when it
-required `${{ matrix.os }}`. Measured, `MUT-TEST-MACOS-ON-LINUX`, and
-`MUT-CI-CARGO-TEST-STEP-SKIPPED` anchors on `test-linux`'s line.
+required `${{ matrix.os }}`. Measured, `MUT-TEST-MACOS-ON-LINUX` (while
+`MUT-CI-CARGO-TEST-STEP-SKIPPED` anchors on `test-linux`'s `if:` line and is
+refused as `test-job-condition`).
 
 ## `pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {` › `if scalar(job, "name") != Some(TEST_JOB_NAME) {`
 
@@ -553,8 +554,8 @@ the one job that could carry no such step at all.
 Every way the job that runs the Windows suite fails its contract. It is the
 shape of [`ci_test_job_complaints`], on one runner and under PowerShell:
 
-- the field set, [`TEST_WINDOWS_HOSTED_JOB_FIELDS`]: the five of `test-linux` and `test-macos`,
-  with no `needs:` and no `if:`;
+- the field set, [`TEST_WINDOWS_HOSTED_JOB_FIELDS`]: the seven of `test-linux` and `test-macos`,
+  with `needs: [classify]` and `if:` pinned to [`HEAVY_GATE_CONDITION`];
 - the name, the runner and the timeout;
 - the shard matrix, whole ([`windows_shard_matrix_complaints`]);
 - every step's fields, the case-fold map on the suite, capture and
@@ -592,14 +593,18 @@ check, and the queue entry behind it, until that limit
 ([`TEST_WINDOWS_HOSTED_JOB`]). Measured,
 `MUT-TEST-WINDOWS-HOSTED-TIMEOUT-RAISED`.
 
-A `needs:` or an `if:` on the job is refused by the field set, under
-`unexpected-job-field`. Until 2026-11-20 both were required. Each of the two
-Windows suite jobs, the guest's and this one, needed the picker and ran for
-one of its two answers, and a helper the two checks shared,
-`windows_home_complaints`, held `needs:`, the condition and the timeout.
-With one job, an `if:` is a Windows suite some event does not run. Measured,
+`needs:` and `if:` on the job are required and pinned to `[classify]` and
+[`HEAVY_GATE_CONDITION`] under `test-windows-hosted-needs` and
+`test-windows-hosted-condition` (so `merge_group`, `push`, and every
+non-`findings_only` pull request run the Windows shards unconditionally, while
+a finding-record-only pull request may skip them when `findings-gates` succeeds).
+Until 2026-11-20 both were required for the picker between guest and hosted
+jobs, and from 2026-11-20 until the findings-only fast path both were refused
+under `unexpected-job-field`. Any other `if:` is a Windows suite some full
+event does not run. Measured,
 `MUT-TEST-WINDOWS-HOSTED-CONDITIONED`, a condition that excludes the merge
-queue. It is not a false green either: on a queue entry the job is skipped,
+queue, refused under `test-windows-hosted-condition`. It is not a false green
+either: on a queue entry the job is skipped,
 the aggregate reads `skipped` and fails, and no entry lands. The oracle
 refuses it before it is pushed, where the queue would refuse it one entry at
 a time.

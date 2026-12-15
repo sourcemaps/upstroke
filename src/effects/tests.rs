@@ -6544,8 +6544,6 @@ mod merge_gate_answers {
              {heavy_gates:?}"
         );
 
-        // Full runs (`merge_group`, `push`, and non-`findings_only` PRs): CLASSIFY + all heavy
-        // gates must succeed, even if `findings-gates` is skipped.
         for (event, mode) in [
             ("merge_group", "full"),
             ("push", "full"),
@@ -6595,8 +6593,6 @@ mod merge_gate_answers {
             }
         }
 
-        // `merge_group` and `push` NEVER allow fast-path skips even if CLASSIFY_MODE were
-        // `findings_only` and `findings-gates` succeeded.
         for event in ["merge_group", "push"] {
             let mut env: Vec<(&str, &str)> = vec![
                 ("EVENT_NAME", event),
@@ -6615,8 +6611,6 @@ mod merge_gate_answers {
             }
         }
 
-        // `pull_request` + `findings_only`: CLASSIFY and FINDINGS_GATES must succeed; heavy
-        // gates may be `skipped` or `success`, never failure/cancelled/abandoned.
         let mut fast_env: Vec<(&str, &str)> = vec![
             ("EVENT_NAME", "pull_request"),
             ("CLASSIFY_MODE", "findings_only"),

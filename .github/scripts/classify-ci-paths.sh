@@ -13,9 +13,13 @@
 #   - Empty diffs, non-regular modes (symlinks, executables, submodules), typechanges,
 #     renames crossing outside `findings/`, `findings/README.md`, `findings/PROCESS.md`,
 #     subdirectories, or any other path emit `mode=full`.
-#   - When `HEAD` is GitHub's synthetic PR merge commit (`HEAD^1 == PR_BASE_SHA` and
-#     `HEAD^2 == PR_HEAD_SHA` with no third parent), BOTH `merge_base..PR_HEAD_SHA` and
-#     `PR_BASE_SHA..HEAD` must qualify as `findings_only`.
+#   - Every common ancestor returned by `git merge-base --all PR_BASE_SHA PR_HEAD_SHA`
+#     must qualify as `findings_only` (preventing criss-cross merge-base choice from
+#     hiding a non-finding change).
+#   - When `HEAD != PR_HEAD_SHA`: if `HEAD` is a two-parent synthetic PR merge commit
+#     with `HEAD^2 == PR_HEAD_SHA` (and no third parent), `HEAD^1..HEAD` (and every
+#     common ancestor of `HEAD^1` and `PR_HEAD_SHA` to `PR_HEAD_SHA`) must also qualify
+#     as `findings_only`; any other checkout mismatch emits `mode=full`.
 set -euo pipefail
 export LC_ALL=C
 
@@ -47,8 +51,8 @@ if ! git rev-parse --verify --quiet "${head_sha}^{commit}" >/dev/null; then
   echo "classify-ci-paths: PR_HEAD_SHA does not resolve to a commit: $head_sha" >&2
   exit 1
 fi
-if ! merge_base="$(git merge-base "$base_sha" "$head_sha")" || [[ ! "$merge_base" =~ $sha_re ]]; then
-  echo "classify-ci-paths: could not compute merge base for $base_sha and $head_sha" >&2
+if ! head_cur="$(git rev-parse --verify --quiet HEAD)" || [[ ! "$head_cur" =~ $sha_re ]]; then
+  echo "classify-ci-paths: HEAD does not resolve to a commit" >&2
   exit 1
 fi
 
@@ -130,8 +134,35 @@ check_range_is_findings_only() {
   return 0
 }
 
+check_all_merge_bases() {
+  local b="$1" h="$2" mb_out mb rc
+  if ! mb_out="$(git merge-base --all "$b" "$h")" || [[ -z "$mb_out" ]]; then
+    echo "classify-ci-paths: could not compute merge bases for $b and $h" >&2
+    return 2
+  fi
+  local found_any=0
+  while IFS= read -r mb; do
+    [[ -z "$mb" ]] && continue
+    if [[ ! "$mb" =~ $sha_re ]]; then
+      echo "classify-ci-paths: unexpected merge-base SHA '$mb' for $b and $h" >&2
+      return 2
+    fi
+    found_any=1
+    rc=0
+    check_range_is_findings_only "$mb" "$h" || rc=$?
+    if (( rc != 0 )); then
+      return "$rc"
+    fi
+  done <<< "$mb_out"
+  if (( found_any == 0 )); then
+    echo "classify-ci-paths: no merge base returned for $b and $h" >&2
+    return 2
+  fi
+  return 0
+}
+
 rc=0
-check_range_is_findings_only "$merge_base" "$head_sha" || rc=$?
+check_all_merge_bases "$base_sha" "$head_sha" || rc=$?
 if (( rc == 2 )); then
   exit 1
 elif (( rc != 0 )); then
@@ -139,14 +170,31 @@ elif (( rc != 0 )); then
   exit 0
 fi
 
-# When running on GitHub's synthetic merge commit (`refs/pull/<n>/merge`), also verify
-# the exact tested merge diff against `PR_BASE_SHA`.
-p1="$(git rev-parse --verify --quiet 'HEAD^1' 2>/dev/null || true)"
-p2="$(git rev-parse --verify --quiet 'HEAD^2' 2>/dev/null || true)"
-p3="$(git rev-parse --verify --quiet 'HEAD^3' 2>/dev/null || true)"
-if [[ "$p1" == "$base_sha" && "$p2" == "$head_sha" && -z "$p3" ]]; then
+# When HEAD is not PR_HEAD_SHA itself (e.g. GitHub's synthetic merge commit
+# `refs/pull/<n>/merge`), verify HEAD is a two-parent merge whose second parent is
+# PR_HEAD_SHA, verify HEAD^1..HEAD (the exact merged tree CI will test), and when
+# HEAD^1 differs from PR_BASE_SHA also verify all merge bases of HEAD^1 and PR_HEAD_SHA.
+# Any other mismatch fails closed to `mode=full` instead of standing down silently.
+if [[ "$head_cur" != "$head_sha" ]]; then
+  p1="$(git rev-parse --verify --quiet 'HEAD^1' 2>/dev/null || true)"
+  p2="$(git rev-parse --verify --quiet 'HEAD^2' 2>/dev/null || true)"
+  p3="$(git rev-parse --verify --quiet 'HEAD^3' 2>/dev/null || true)"
+  if [[ -z "$p1" || "$p2" != "$head_sha" || -n "$p3" ]]; then
+    emit_mode full
+    exit 0
+  fi
+  if [[ "$p1" != "$base_sha" ]]; then
+    rc=0
+    check_all_merge_bases "$p1" "$head_sha" || rc=$?
+    if (( rc == 2 )); then
+      exit 1
+    elif (( rc != 0 )); then
+      emit_mode full
+      exit 0
+    fi
+  fi
   rc=0
-  check_range_is_findings_only "$base_sha" HEAD || rc=$?
+  check_range_is_findings_only "$p1" HEAD || rc=$?
   if (( rc == 2 )); then
     exit 1
   elif (( rc != 0 )); then

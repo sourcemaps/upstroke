@@ -10,9 +10,13 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
-    # `edited` is intentionally omitted here: PR title/body edits re-run
-    # `pr-policy.yml` only, avoiding cancelling or re-running the full CI
-    # matrix when the commit SHA has not changed.
+    # `edited` is intentionally omitted here because workflow-level concurrency
+    # (`cancel-in-progress: true`) cancels in-flight runs before job `if:` runs.
+    # Omitting `edited` lets PR title/body edits re-run `pr-policy.yml` only
+    # without cancelling or repeating full CI on an unchanged commit. Because
+    # GitHub also sends `edited` on base-branch retargets, a PR retargeted to
+    # `master` receives `upstroke-pr-policy` only and fails closed (missing
+    # required `upstroke-ci`) until a push or close/reopen triggers a fresh run.
     types: [opened, synchronize, reopened]
   # The merge queue builds each entry on the head of its base plus the entries
   # queued ahead of it, and lands exactly the commit these contexts passed on;
@@ -474,10 +478,11 @@ jobs:
               exit !ok
             }' "$log" || { echo "the container capability record is missing or its framing is incomplete" >&2; exit 1; }
 
-  # The Windows suite, on every lane: a pull request, a push to master and a
-  # merge-queue entry alike run it here, one suite in twenty-two shards, each a leg
-  # of this job's matrix on a windows-latest runner of its own. It is no
-  # longer a twin for the runs a picker sent off a self-hosted guest; the
+  # The Windows suite, on every non-findings-only run: every push to master,
+  # every merge-queue entry, and every pull request that does not qualify for
+  # the `findings-gates` fast path runs it here, one suite in twenty-two shards,
+  # each a leg of this job's matrix on a windows-latest runner of its own. It is
+  # no longer a twin for the runs a picker sent off a self-hosted guest; the
   # guest's history is below.
   #
   # The compiler. Step 1 installs `1.97.1`, not `stable`: the compiler the
@@ -599,8 +604,11 @@ jobs:
   # before they report. The aggregate reads the twenty-two legs through one
   # result, `needs.test-windows-hosted.result`, as it reads the
   # `test-linux`, `test-macos` and `msrv` matrices through one result each,
-  # and it accepts `success` alone
-  # from it, as from every gate. What GitHub gives a matrix whose leg did
+  # and on every full run (every push, every merge-queue entry, and every
+  # non-findings-only pull request) it accepts `success` alone from it, as from
+  # every heavy gate; only a `pull_request` classified `findings_only` accepts
+  # `skipped` from the heavy gates once `findings-gates` succeeds. What GitHub
+  # gives a matrix whose leg did
   # not finish is observed, not a rule stated here: a leg GitHub cancelled
   # without a runner made its matrix `abandoned` and the aggregate red, in
   # runs 44114671287 (`msrv`) and 44149091955 (`test`, the one job the Linux
@@ -1045,15 +1053,19 @@ jobs:
   # the external rule pointed at an aggregate means adding a platform or
   # splitting a gate cannot silently leave GitHub protecting yesterday's job
   # names. `always()` makes a failed or cancelled dependency produce a failed
-  # aggregate instead of a missing required check that never settles. Every
-  # gate must succeed, `test-windows-hosted` among them, on every event.
+  # aggregate instead of a missing required check that never settles. `classify`
+  # must succeed on every event. On `merge_group`, `push`, and every pull
+  # request whose `classify` mode is not `findings_only`, every heavy gate must
+  # succeed (`test-windows-hosted` among them), so a skipped `test-windows-hosted`
+  # is red like any skipped gate. Only on a `pull_request` classified
+  # `findings_only` may the seven heavy gates be `skipped` (or `success`, never
+  # failed/cancelled/abandoned), and then `findings-gates` must succeed.
   # Until 2026-11-20 the aggregate required exactly one of two Windows suite
   # jobs, the guest's or the hosted one, to succeed and the other to be
-  # skipped; with the guest retired, a skipped `test-windows-hosted` is red
-  # like any skipped gate. `test-windows-hosted` is a matrix, read through
-  # one result as `test-linux`, `test-macos` and `msrv` are, and the rule
-  # accepts `success`
-  # alone from it. What GitHub gives a matrix whose leg did not finish is
+  # skipped; with the guest retired, `test-windows-hosted` is the sole Windows
+  # suite job. `test-windows-hosted` is a matrix, read through one result as
+  # `test-linux`, `test-macos` and `msrv` are, and every full run accepts
+  # `success` alone from it. What GitHub gives a matrix whose leg did not finish is
   # observed: a leg GitHub cancelled without a runner made its matrix
   # `abandoned` and the aggregate red, in runs 44114671287 (`msrv`) and
   # 44149091955 (`test`, before the split). No hosted shard has been lost

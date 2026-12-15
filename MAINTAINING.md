@@ -14,9 +14,11 @@ source, documentation, workflows, release machinery and this file.
    pushing.
 3. **Run the ten-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
    the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
-   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest`, on
-   every pull request, push and merge-queue entry -- the MSRV matrix, the six
-   Bash gates) and `upstroke-pr-policy` (title, body sections, ledger). A
+   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
+   the MSRV matrix, and the six Bash gates on every push, merge-queue entry, and non-findings-only
+   pull request; on a finding-record-only pull request, `classify` + `findings-gates` run the six
+   Bash gates while the merge queue still runs the full native matrix, Repository rules) and
+   `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
    queue (Repository rules): the queue builds the entry on `master`'s head and runs both
    contexts there (step 7), so update it only when the change needs what `master` gained.
@@ -29,7 +31,9 @@ source, documentation, workflows, release machinery and this file.
    passing-test floor of 1700; the shares sum to it. A test runs in exactly one shard: each
    shard runs the tests whose names contain any of its filters and none of the filters of the
    shards before it, and the last takes what no filter names.
-   `upstroke-ci` requires the job, which passes only when all twenty-two shards do. From 2026-09-01
+   `upstroke-ci` requires the job on every full run (every push, merge-queue entry, and
+   non-findings-only pull request), and `test-windows-hosted` passes only when all twenty-two
+   shards do. From 2026-09-01
    to 2026-11-20 the suite ran on an ephemeral self-hosted guest unless the run was sent to
    `windows-latest`: the merge queue's entries ran there from 2026-09-16 until its October
    timeouts, and from 2026-11-12 a `pick-windows-home` job could send any run to
@@ -421,8 +425,11 @@ green; auto-merge is enabled on the repository in the same change as the queue r
 with no bypass. Required-check names are API: to rename one, land the replacement, observe it on a
 pull request, update the ruleset, then remove the old requirement. The workflow trigger contract
 is fixed too: `ci.yml` runs on `push`, `pull_request` (`types: [opened, synchronize, reopened]` —
-omitting `edited` so PR title/body edits re-run `pr-policy.yml` without cancelling or repeating
-full CI on an unchanged commit) and `merge_group`, and `pr-policy.yml` on
+omitting `edited` because workflow-level concurrency cancels in-flight runs before job `if:`
+evaluates, so PR title/body edits re-run `pr-policy.yml` without cancelling or repeating full CI on
+an unchanged commit; because GitHub also emits `edited` on base-branch retargets, a PR retargeted
+to `master` receives `upstroke-pr-policy` only and fails closed on missing `upstroke-ci` until a
+push or close/reopen triggers a fresh CI run) and `merge_group`, and `pr-policy.yml` on
 `pull_request` (including `edited` and `ready_for_review`) and `merge_group`, each with the branch
 list exactly `[master]` and nothing else. On `pull_request` events, `ci.yml` runs a fail-closed
 `classify` job (`.github/scripts/classify-ci-paths.sh`): as the sole narrow exception to running
@@ -433,7 +440,9 @@ severity-named finding record (`findings/P[0-3]_<category>_<timestamp>_<slug>.md
 `upstroke-ci` (`merge-gate`) still publishes the required check. On `merge_group`, `push` to
 `master`, and every other `pull_request`, all native CI legs remain strictly required. A
 branch list is matched against the base a pull request targets, so both contexts reach every pull
-request and every queue entry whose base is `master`, and a pull request targeting any other branch
+request opened, pushed, or reopened against `master` and every queue entry (a PR retargeted to
+`master` gets `upstroke-pr-policy` immediately and requires a push or close/reopen for
+`upstroke-ci`), and a pull request targeting any other branch
 receives neither and, if they are required there, waits on checks that never arrive.
 `test-docs-consistency.sh` pins the two workflows against its own copy of that list; it does not
 read this file, so changing the contract is a change to this file and to the gate together.
