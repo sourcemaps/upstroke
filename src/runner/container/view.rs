@@ -346,6 +346,15 @@ fn copy_shared_indexes(git_dir: &Path, view: &Path) -> Result<Vec<String>, Upstr
     Ok(copied)
 }
 
+/// Build the disposable Git view's local `config`, setting
+/// `core.useReplaceRefs = false` so the projected view refuses replacement refs.
+///
+/// Scope limit: the view directory is writable (only the borrowed objects mount
+/// is read-only), and repository config is not a tamper-proof boundary because
+/// higher-precedence configuration (`GIT_CONFIG_*`, `GIT_CONFIG_PARAMETERS`, or
+/// `git -c core.useReplaceRefs=true`) outranks it. A role can therefore enable
+/// replacements only inside its own disposable view and process tree; neither
+/// other roles' views nor the engine's own Git reads see them.
 fn config_for(layout: &GitLayout) -> Result<String, UpstrokeError> {
     let mut config = String::from(
         "[core]\n\tbare = false\n\tlogallrefupdates = false\n\tuseReplaceRefs = false\n",

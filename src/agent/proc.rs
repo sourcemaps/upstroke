@@ -1609,6 +1609,16 @@ fn exited_unreaped(pid: libc::id_t) -> std::io::Result<bool> {
     ))
 }
 
+/// Process-wide Unix termination coordination.
+///
+/// Concurrency protocol: a signal handler may only perform async-signal-safe
+/// work, so it stores the first terminating signal in an atomic (`PENDING_TERMINATION`)
+/// or sets a job-control request flag (`SUSPEND_REQUESTED` / `CONTINUE_REQUESTED`)
+/// and returns. A detached monitor thread owns the `STATE` mutex, process-group
+/// termination, and job-control forwarding, then restores the default disposition
+/// and re-raises a terminating signal. Inside `State`, `spawning` closes the race
+/// between `Command::spawn` and pid registration: the monitor cannot terminate or
+/// suspend the parent while `spawning` is nonzero.
 #[cfg(unix)]
 mod termination {
     use std::path::PathBuf;

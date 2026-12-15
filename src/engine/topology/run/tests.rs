@@ -868,11 +868,11 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
             "the outage carries what Git said: {detail}"
         ),
         Ok(Verified::Judged(_)) => {
-            panic!("the mapping the notes state: a Git error in a verification is not judged")
+            panic!("a Git error in a verification must not be mapped to Verified::Judged")
         }
         Err(error) => panic!(
-            "the mapping the notes state: a Git error in a verification's judgement is an outage \
-             of its sequence, not an error that ends the command: {error}"
+            "a Git error in a verification's judgement must map to Verified::Unavailable (an \
+             outage of its sequence), not an error that ends the command: {error}"
         ),
     }
 
@@ -890,8 +890,8 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     match refused {
         Err(crate::error::UpstrokeError::RegistryRefused { .. }) => {}
         Ok(Verified::Unavailable { detail, .. }) => panic!(
-            "the mapping the notes state: a registry refusal is never an outage of the sequence, \
-             and this one was mapped to one: {detail}"
+            "a registry refusal is never an outage of the sequence, and this one was mapped to \
+             Verified::Unavailable: {detail}"
         ),
         Ok(Verified::Judged(_)) => panic!("a registry refusal is not a verdict"),
         Err(error) => panic!("the registry refusal is passed on as it is, not as {error:?}"),

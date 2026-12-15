@@ -9866,7 +9866,7 @@ fn children_of(pid: &str) -> Result<Vec<libc::pid_t>, String> {
     .map_err(|error| format!("{}: {error}", task_dir.display()))
 }
 
-/// The rule of [`children_of`], with its readers passed in; the notes describe each.
+/// The rule of [`children_of`], with its readers passed in as testable hooks.
 #[cfg(target_os = "linux")]
 fn children_in_passes<T: Ord + std::fmt::Debug>(
     mut list_tasks: impl FnMut() -> std::io::Result<BTreeSet<T>>,

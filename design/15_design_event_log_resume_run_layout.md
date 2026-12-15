@@ -466,7 +466,7 @@ describes for the v0.1 conductor, with its conditions spelled from the workspace
 directory and with the residual spellings that paragraph names (root's Q1, open). A container role
 reads it through its projected Git view, whose own `config` sets `core.useReplaceRefs = false`; the
 view is writable and higher-precedence configuration outranks a repository's, so that is the policy
-of the view and not a tamper-proof boundary (`src/runner/container/env.rs`; root's Q2,
+of the view and not a tamper-proof boundary (`src/runner/container/view.rs`; root's Q2,
 accepted only in its host-witnessed scope). A repository a role creates, clones or is handed keeps
 Git's own semantics. A replacement graph is a ref outside the recorded inputs of a run, so a verdict
 that depended on one would not be reproducible from the record; an operator who wants the replaced

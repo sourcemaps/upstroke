@@ -6974,8 +6974,7 @@ fn an_exit_status_the_runtime_reports_is_read_as_a_number_or_refused() {
 // One ignored, cfg-free test. It asks the container CLI the version-2 contract's bounded,
 // read-only questions (E0, P1-P5) through the product's own process path, reduces
 // every endpoint-sensitive answer in memory, and prints the reduced record as
-// numbered hex lines under the PR355 framing with a marker of its own. The notes
-// give the contract, the record and its limits.
+// numbered hex lines under the PR355 framing with a marker of its own.
 
 /// The first field of every line of the record's framing.
 const CAPABILITY_MARKER: &str = "UPSTROKE-CONTAINER-CAPABILITY-RECORD";

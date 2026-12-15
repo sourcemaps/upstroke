@@ -1362,7 +1362,7 @@ fn a_forced_recreation_preserves_the_object_store_residue_it_recovers_over() {
 ///
 /// The budget is `fixture::KillBudget`: the median of three probe picks
 /// after a discarded warm-up, re-aimed inside every pick that completed
-/// before its kill. The notes carry the two macOS reds that sized it.
+/// before its kill (sized against macOS slow-child observations).
 #[test]
 fn sampled_repair_materialization_child_kills_every_residue_classified_and_recovered() {
     use crate::workspace_manager::fixture::{KillBudget, KillableGitChild, died_by_kill, time_git};
