@@ -10233,7 +10233,8 @@ fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: u
          second reads like a clean file to every needle below",
         source.len()
     );
-    let source_non_ws = source
+    let non_comment = crate::effects::blank_comments_and_strings(source);
+    let code_non_ws = non_comment
         .bytes()
         .filter(|byte| !byte.is_ascii_whitespace())
         .count();
@@ -10242,10 +10243,10 @@ fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: u
         .filter(|byte| !byte.is_ascii_whitespace())
         .count();
     assert!(
-        retained_non_ws * retained_floor > source_non_ws,
-        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
-         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
-         for the part it never read"
+        retained_non_ws * retained_floor > code_non_ws,
+        "{retained_non_ws} of {file}'s {code_non_ws} non-comment, non-whitespace bytes survived \
+         blanking, at or below 1/{retained_floor} of it — a census over a fraction of a file \
+         reports zero for the part it never read"
     );
 }
 
@@ -10261,6 +10262,29 @@ fn the_engine_facade_blanked_region_guard_checks_blanked_and_retained_bytes() {
             String::new()
         }
     };
+
+    const HEAVILY_DOCUMENTED: &str = "\
+//! Long module documentation header that exceeds twice the code body.\n\
+//! Additional prose describing architecture, invariants, and re-exports.\n\
+//! Even more documentation lines to verify comments never lower the ratio.\n\
+pub use coordinator::{run, run_harness, run_with};\n\
+pub use resume::{resume, resume_harness, resume_with};\n\
+#[cfg(test)]\n\
+mod tests;\n";
+    let documented = crate::effects::production_code(HEAVILY_DOCUMENTED);
+    let doc_total_non_ws = HEAVILY_DOCUMENTED
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    let doc_retained_non_ws = documented
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    assert!(
+        doc_retained_non_ws * 2 <= doc_total_non_ws,
+        "positive control must exceed the old raw-source 1/2 comment threshold"
+    );
+    assert_blanked_region("documented.rs", HEAVILY_DOCUMENTED, &documented, 2);
 
     const NOTHING_REMOVABLE: &str = "pub use coordinator::run;\n";
     let nothing = crate::effects::production_code(NOTHING_REMOVABLE);
