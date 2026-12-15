@@ -2071,7 +2071,10 @@ effect_free = [
 # real` carries them in its PACKET_ONLY set for the same reason.
 effect = [
     "_exit",
+    "accept",
+    "bind",
     "close",
+    "connect",
     # Rewrites the descriptor table of the process that calls it. The Unix
     # reaper's container half puts its listing pipe on fd 1 with it, in the
     # forked child before `execv`.
@@ -2086,6 +2089,7 @@ effect = [
     "flock",
     "fork",
     "kill",
+    "listen",
     "mkdtemp",
     "mkfifo",
     "open",
@@ -2101,6 +2105,8 @@ effect = [
     "sigaction",
     "signal",
     "sigprocmask",
+    "socket",
+    "socketpair",
     "syscall",
     "unlink",
     "waitid",

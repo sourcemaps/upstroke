@@ -87,6 +87,30 @@ disallowed-methods = [
     { path = "std::process::Command::output", reason = "UPSTROKE-EFFECT R22: process start goes through the Runner (Process.Spawn)" },
     { path = "std::process::Command::status", reason = "UPSTROKE-EFFECT R22: process start goes through the Runner (Process.Spawn)" },
 
+    # -- Unix sockets -------------------------------------------------------
+    # The calls that create, bind or connect one. The three types are denied
+    # too. `std::os::unix` is absent on a Windows host, so each entry carries
+    # `allow-invalid` and is listed for Windows in `effects::tests::policy`'s
+    # `host_conditional_paths`.
+    { path = "std::os::unix::net::UnixListener::bind", reason = "UPSTROKE-EFFECT: creates a socket path and listens on it; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixListener::bind_addr", reason = "UPSTROKE-EFFECT: binds a local socket address and listens on it; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixStream::connect", reason = "UPSTROKE-EFFECT: connects to a local socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixStream::connect_addr", reason = "UPSTROKE-EFFECT: connects to a local socket address; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixStream::pair", reason = "UPSTROKE-EFFECT: creates two connected socket descriptors; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram::bind", reason = "UPSTROKE-EFFECT: creates a socket path; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram::bind_addr", reason = "UPSTROKE-EFFECT: binds a local socket address; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram::unbound", reason = "UPSTROKE-EFFECT: creates a socket descriptor; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram::pair", reason = "UPSTROKE-EFFECT: creates two connected socket descriptors; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+
+    # -- std::net: TCP, UDP and name resolution -----------------------------
+    # The calls that create a socket or ask a resolver. The three socket types
+    # are denied too.
+    { path = "std::net::TcpListener::bind", reason = "UPSTROKE-EFFECT: listens on a TCP address; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::TcpStream::connect", reason = "UPSTROKE-EFFECT: opens a TCP connection; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::TcpStream::connect_timeout", reason = "UPSTROKE-EFFECT: opens a TCP connection; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::UdpSocket::bind", reason = "UPSTROKE-EFFECT: opens a UDP socket; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "UPSTROKE-EFFECT: can ask a DNS resolver; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+
     # -- libc ---------------------------------------------------------------
     # "libc fork/kill/setpgid/setsid/flock/fcntl/exec*" -- and every other libc
     # effect primitive this crate actually reaches, because `claim_scope` makes
@@ -127,6 +151,17 @@ disallowed-methods = [
     { path = "libc::raise", reason = "UPSTROKE-EFFECT: signals this process" },
     { path = "libc::_exit", reason = "UPSTROKE-EFFECT: terminates the process without unwinding" },
     { path = "libc::syscall", reason = "UPSTROKE-EFFECT: an arbitrary kernel call; close_range and getdents64 reach the kernel through it" },
+    # The POSIX socket calls. `libc::accept4` is left out: macOS has no such
+    # item, so an entry would need `allow-invalid` and a macOS row in
+    # `host_conditional_paths`. A `libc::accept4` written in this tree is
+    # unclassified in `effects/wrappers.toml`, which
+    # `effects::tests::libc_items_are_classified_and_denied` refuses.
+    { path = "libc::socket", reason = "UPSTROKE-EFFECT: creates a socket descriptor; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "libc::socketpair", reason = "UPSTROKE-EFFECT: creates two connected socket descriptors; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "libc::bind", reason = "UPSTROKE-EFFECT: binds a socket to an address, and can create a path; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "libc::listen", reason = "UPSTROKE-EFFECT: opens a socket to connections; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "libc::accept", reason = "UPSTROKE-EFFECT: takes a connection and creates its descriptor; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "libc::connect", reason = "UPSTROKE-EFFECT: connects a socket to a peer; the local connection for runs is `capacity serve`'s (design §18)" },
 
     # -- windows_sys: process, job, and the file locks ----------------------
     # "windows_sys process, job, and LockFileEx/UnlockFileEx functions".
@@ -147,6 +182,20 @@ disallowed-methods = [
     { path = "windows_sys::Win32::System::JobObjects::AssignProcessToJobObject", reason = "UPSTROKE-EFFECT R22: Spawn.PrivateJobAssigned and Spawn.AmbientJobJoined" },
     { path = "windows_sys::Win32::System::JobObjects::SetInformationJobObject", reason = "UPSTROKE-EFFECT R22: kill-on-close is set here" },
     { path = "windows_sys::Win32::System::JobObjects::TerminateJobObject", reason = "UPSTROKE-EFFECT R22: kills a whole job" },
+    # Named pipes: the server, wait, call and transact functions of
+    # `Win32::System::Pipes`. `CreatePipe` and `SetNamedPipeHandleState` are not
+    # denied, because a child process's stdio pipes are made with them
+    # (`src/agent/proc/pipe_io.rs`). These entries do not close client access
+    # through a generic file open: `CreateFileW` and `std::fs::File::open` can
+    # still open a named pipe by its path.
+    { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeW", reason = "UPSTROKE-EFFECT: creates a named-pipe server instance; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::CreateNamedPipeA", reason = "UPSTROKE-EFFECT: creates a named-pipe server instance; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::ConnectNamedPipe", reason = "UPSTROKE-EFFECT: a named-pipe server waits for a client; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::WaitNamedPipeW", reason = "UPSTROKE-EFFECT: a client waits for a named-pipe instance; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::WaitNamedPipeA", reason = "UPSTROKE-EFFECT: a client waits for a named-pipe instance; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::CallNamedPipeW", reason = "UPSTROKE-EFFECT: connects to a named pipe, writes and reads one message; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::CallNamedPipeA", reason = "UPSTROKE-EFFECT: connects to a named pipe, writes and reads one message; the local connection for runs is `capacity serve`'s (design §18)" },
+    { path = "windows_sys::Win32::System::Pipes::TransactNamedPipe", reason = "UPSTROKE-EFFECT: writes and reads one message on a named pipe; the local connection for runs is `capacity serve`'s (design §18)" },
 
     # -- crate-internal effectful wrappers ----------------------------------
     # `mechanism` (3): "every pubfn of a legacy or shared module is classified
@@ -246,6 +295,24 @@ disallowed-types = [
     { path = "std::fs::OpenOptions", reason = "UPSTROKE-EFFECT: the general door to a writable handle; funnels never return one" },
     { path = "std::fs::DirBuilder", reason = "UPSTROKE-EFFECT R18/R21: directory creation is a funnel site" },
     { path = "std::process::Command", reason = "UPSTROKE-EFFECT R22: process start goes through the Runner (Process.Spawn)" },
+
+    # -- socket types -------------------------------------------------------
+    # A denied type is refused where its path is written: an import, an
+    # annotation, a construction through it. A receiver whose type is only
+    # inferred writes no path, so this list does not see a method call on one.
+    # The value types (`SocketAddr*`, `IpAddr*`, `Shutdown`) and `Incoming`,
+    # which nothing outside std can construct, stay permitted.
+    #
+    # `UdpSocket::send` and `UnixDatagram::send` are not in the methods list
+    # above: `denied_call_needles` in `src/runner/container/tests.rs` would
+    # derive `.send(` from either, and the readiness test that uses it would
+    # then count `readiness.rs`'s `mpsc::Sender::send` calls as denied ones.
+    { path = "std::os::unix::net::UnixListener", reason = "UPSTROKE-EFFECT: a listening local socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixStream", reason = "UPSTROKE-EFFECT: a connected local socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram", reason = "UPSTROKE-EFFECT: a local datagram socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::net::TcpListener", reason = "UPSTROKE-EFFECT: a listening TCP socket; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::TcpStream", reason = "UPSTROKE-EFFECT: a TCP connection; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::UdpSocket", reason = "UPSTROKE-EFFECT: a UDP socket; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
 ]
 
 # The macros that reach an external effect and that no method entry can catch,

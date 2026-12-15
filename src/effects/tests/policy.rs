@@ -55,9 +55,63 @@ pub(super) const PACKET_TYPES: &[&str] = &[
     "std::process::Command",
 ];
 
+pub(super) const SOCKET_PRIMITIVES: &[&str] = &[
+    "std::os::unix::net::UnixListener::bind",
+    "std::os::unix::net::UnixListener::bind_addr",
+    "std::os::unix::net::UnixStream::connect",
+    "std::os::unix::net::UnixStream::connect_addr",
+    "std::os::unix::net::UnixStream::pair",
+    "std::os::unix::net::UnixDatagram::bind",
+    "std::os::unix::net::UnixDatagram::bind_addr",
+    "std::os::unix::net::UnixDatagram::unbound",
+    "std::os::unix::net::UnixDatagram::pair",
+    "std::net::TcpListener::bind",
+    "std::net::TcpStream::connect",
+    "std::net::TcpStream::connect_timeout",
+    "std::net::UdpSocket::bind",
+    "std::net::ToSocketAddrs::to_socket_addrs",
+    "libc::socket",
+    "libc::socketpair",
+    "libc::bind",
+    "libc::listen",
+    "libc::accept",
+    "libc::connect",
+    "windows_sys::Win32::System::Pipes::CreateNamedPipeW",
+    "windows_sys::Win32::System::Pipes::CreateNamedPipeA",
+    "windows_sys::Win32::System::Pipes::ConnectNamedPipe",
+    "windows_sys::Win32::System::Pipes::WaitNamedPipeW",
+    "windows_sys::Win32::System::Pipes::WaitNamedPipeA",
+    "windows_sys::Win32::System::Pipes::CallNamedPipeW",
+    "windows_sys::Win32::System::Pipes::CallNamedPipeA",
+    "windows_sys::Win32::System::Pipes::TransactNamedPipe",
+];
+
+pub(super) const SOCKET_TYPES: &[&str] = &[
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixStream",
+    "std::os::unix::net::UnixDatagram",
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+];
+
 pub(super) fn host_conditional_paths() -> Vec<&'static str> {
     if cfg!(windows) {
-        vec!["std::os::unix::fs::symlink"]
+        vec![
+            "std::os::unix::fs::symlink",
+            "std::os::unix::net::UnixListener",
+            "std::os::unix::net::UnixListener::bind",
+            "std::os::unix::net::UnixListener::bind_addr",
+            "std::os::unix::net::UnixStream",
+            "std::os::unix::net::UnixStream::connect",
+            "std::os::unix::net::UnixStream::connect_addr",
+            "std::os::unix::net::UnixStream::pair",
+            "std::os::unix::net::UnixDatagram",
+            "std::os::unix::net::UnixDatagram::bind",
+            "std::os::unix::net::UnixDatagram::bind_addr",
+            "std::os::unix::net::UnixDatagram::unbound",
+            "std::os::unix::net::UnixDatagram::pair",
+        ]
     } else if cfg!(target_os = "macos") {
         vec![
             "std::os::windows::fs::symlink_dir",

@@ -14,7 +14,7 @@ use super::super::{
     legacy_growth, normalize_lint, production_region, topology_modules_among,
 };
 use super::fences::file_level_denies;
-use super::policy::{PACKET_PRIMITIVES, PACKET_TYPES};
+use super::policy::{PACKET_PRIMITIVES, PACKET_TYPES, SOCKET_PRIMITIVES, SOCKET_TYPES};
 use super::{
     Allowlist, allowlist, crate_roots, denylist, lint_fixture, repo_root, scanned_sources,
     scratch_dir,
@@ -206,6 +206,26 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
         .collect();
     assert!(missing.is_empty(), "disallowed-types omits {missing:?}");
 
+    let missing: Vec<&str> = SOCKET_PRIMITIVES
+        .iter()
+        .copied()
+        .filter(|path| !methods.contains(path))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "disallowed-methods omits these socket and named-pipe primitives: {missing:?}"
+    );
+
+    let missing: Vec<&str> = SOCKET_TYPES
+        .iter()
+        .copied()
+        .filter(|path| !types.contains(path))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "disallowed-types omits these socket types: {missing:?}"
+    );
+
     assert!(!denied.disallowed_methods.is_empty());
     assert!(!denied.disallowed_types.is_empty());
     assert!(
@@ -365,6 +385,18 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
         BTreeSet::from([
             "libc::pipe2",
             "std::os::unix::fs::symlink",
+            "std::os::unix::net::UnixListener",
+            "std::os::unix::net::UnixListener::bind",
+            "std::os::unix::net::UnixListener::bind_addr",
+            "std::os::unix::net::UnixStream",
+            "std::os::unix::net::UnixStream::connect",
+            "std::os::unix::net::UnixStream::connect_addr",
+            "std::os::unix::net::UnixStream::pair",
+            "std::os::unix::net::UnixDatagram",
+            "std::os::unix::net::UnixDatagram::bind",
+            "std::os::unix::net::UnixDatagram::bind_addr",
+            "std::os::unix::net::UnixDatagram::unbound",
+            "std::os::unix::net::UnixDatagram::pair",
             "std::os::windows::fs::symlink_dir",
             "std::os::windows::fs::symlink_file",
         ]),
