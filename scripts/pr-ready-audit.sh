@@ -88,9 +88,12 @@
 #     it is bound to the base only by that timeline check and counts only on a master-based
 #     pull request
 #   - no finding in that review has a severity the lane must fix, and no P2 is classified
-#     `security-trust` (whether by the review JSON or by its ledger row: a `security-trust` P2
-#     always blocks as `open-security-P2:<id>` in P0-P1 lanes and `open-P2:<id>` in P0-P2 lanes,
-#     regardless of disposition -- never READY, never MANUAL, never NEEDS-ATTEST)
+#     `security-trust` (whether by the review JSON or by any unfixed ledger row — including a P2
+#     `security-trust` row for a finding omitted from the newest review or rated P3 there: a
+#     `security-trust` P2 always blocks as `open-security-P2:<id>` in P0-P1 lanes and
+#     `open-P2:<id>` in P0-P2 lanes, regardless of disposition -- never READY, never MANUAL,
+#     never NEEDS-ATTEST; a historical `fixed` row from an earlier round clears once a later
+#     review no longer reports the finding)
 #   - every allowed finding has a ledger row in the body whose disposition is deferred, with
 #     exactly one file under findings/ on the branch whose YAML frontmatter (the block
 #     between the opening --- and the next) carries `id: <the finding id>` as its only `id:`
@@ -1314,7 +1317,7 @@ audit_one() {
   fi
   rm -f "$body_file" "$ledger_file"
 
-  local sev id wit rev_category need_file unwitnessed_p3=0 repeated=()
+  local sev id wit rev_category need_file unwitnessed_p3=0 repeated=() already_blocked b_existing
   # ONE ID IS ONE FINDING, IN THE REVIEW AS IN findings/. The parser hands the review's findings
   # over as given, duplicates included, and everything below judges a finding against the ledger BY
   # ITS ID -- so two distinct unwitnessed P3s sharing `DUP-P3` were both satisfied by the one
@@ -1405,14 +1408,17 @@ audit_one() {
         break
       fi
     done
-    # Even when an uncategorised review omitted `category` (or when a review tagged another
-    # category and the author's row identifies a security defect), a P2 whose ledger row records
-    # `security-trust` ALWAYS blocks as `open-security-P2:<id>` regardless of disposition
-    # (`deferred`, `accepted-risk`, `fixed`, `rejected`, or anything else) -- never READY, never
-    # MANUAL, and never NEEDS-ATTEST without a fresh pass. (P0-P2 lanes already blocked above as
-    # `open-P2:<id>`.)
-    if [[ "$sev" == P2 && "$row_category" == security-trust ]]; then
-      blockers+=("open-security-P2:$id")
+    # Even when an uncategorised review omitted `category`, when a review tagged another category
+    # and the author's row identifies a security defect, or when the review rated it P3 and the
+    # author's row escalates it to P2 `security-trust`, a P2 row carrying `security-trust` ALWAYS
+    # blocks regardless of disposition (`deferred`, `accepted-risk`, `fixed`, `rejected`, or
+    # anything else) -- never READY, never MANUAL, and never NEEDS-ATTEST without a fresh pass.
+    if [[ ( "$sev" == P2 || "$row_severity" == P2 ) && "$row_category" == security-trust ]]; then
+      if [[ " $must_fix " == *" P2 "* ]]; then
+        blockers+=("open-P2:$id")
+      else
+        blockers+=("open-security-P2:$id")
+      fi
       continue
     fi
     case "$disposition" in
@@ -1500,6 +1506,35 @@ audit_one() {
       "") blockers+=("no-row:$id") ;;
       *) blockers+=("bad-disposition:$id=$disposition") ;;
     esac
+  done
+
+  # EVERY UNFIXED P2 `security-trust` ROW IN THE PR BODY LEDGER BLOCKS, EVEN WHEN OMITTED FROM
+  # THE NEWEST REVIEW (owner, 2026-12-15). The review-findings loop above inspects only findings
+  # present in the newest review: a P2 `security-trust` finding from an earlier round (or from a
+  # second lens on `feature/`) left `deferred`, `accepted-risk`, or `rejected` in the ledger after
+  # a later PASS would otherwise never be read and would clear as READY. A `fixed` row from an
+  # earlier round is allowed once the newest review no longer reports the finding; every other
+  # disposition blocks here (`open-P2:<id>` in P0-P2 lanes, `open-security-P2:<id>` in P0-P1 lanes)
+  # unless already blocked for that id above.
+  for ((j = 0; j < ${#ledger_id[@]}; j++)); do
+    if [[ "${ledger_severity[j]}" == P2 && "${ledger_category[j]}" == security-trust \
+          && "${ledger_disposition[j]}" != fixed ]]; then
+      id="${ledger_id[j]}"
+      already_blocked=0
+      for b_existing in "${blockers[@]:-}"; do
+        if [[ "$b_existing" == "open-security-P2:$id" || "$b_existing" == "open-P2:$id" ]]; then
+          already_blocked=1
+          break
+        fi
+      done
+      if (( ! already_blocked )); then
+        if [[ " $must_fix " == *" P2 "* ]]; then
+          blockers+=("open-P2:$id")
+        else
+          blockers+=("open-security-P2:$id")
+        fi
+      fi
+    fi
   done
 
   # THE P3 RULE, and the whole of what `verdict-not-pass` used to be. That blocker demanded a PASS

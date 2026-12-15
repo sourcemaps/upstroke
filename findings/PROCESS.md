@@ -25,7 +25,7 @@ Four roles, fixed models. A session that is not one of these four is not part of
 |---|---|---|---|---|
 | **Orchestrator** | `gpt-6-astra` | `xhigh` | `codex` | OpenAI |
 | **Implementer** | `claude-opus-5` | `xhigh` — `max` for any P1 | `claude` | `cameron` |
-| **Reviewer** | `claude-opus-5-5` (default per 2026-12-15 ruling; `gpt-6.2-astra` via override when cross-family review is required) | `max` | `claude` | `cameron` |
+| **Reviewer** | `claude-opus-5-5` (default per 2026-12-15 ruling; `gpt-6.2-astra` via override when cross-family review is required) | per `effort_for` (`max` in `review-three.sh`) | `claude` | `cameron` |
 | **Repair** | `claude-opus-5` | `max` | `claude` | `cameron` |
 
 One orchestrator. Implementers, reviewers and repair sessions are spawned per batch and are
@@ -33,13 +33,15 @@ One orchestrator. Implementers, reviewers and repair sessions are spawned per ba
 judge whether the patch worked.
 
 **Default PR reviewer and cross-family override.** By owner ruling (2026-12-15), default PR
-frontier reviews run on `claude-opus-5-5` at `max` effort through `claude -p` (single `frontier`
-pass on non-feature lanes, `frontier` + `regression` on `feature/` lanes per `scripts/lane.sh`'s
-`lenses_for`). When strict cross-family independence is required (e.g., high-blast-radius changes or
-batches written by Claude where an independent OpenAI-family second opinion is desired), override
-the review provider to `gpt-6.2-astra` through `codex exec` — cross-family review remains a proven
-defence against single-family blind spots (two of the three P1s PR #258 needed were *introduced by
-a previous repair* and found by the other family).
+frontier reviews run on `claude-opus-5-5` through `claude -p` at the lane's `effort_for` floor
+(`review-three.sh` runs Claude passes at `max`, meeting or exceeding every lane's floor; single
+`frontier` pass on non-feature lanes, `frontier` + `regression` on `feature/` lanes per
+`scripts/lane.sh`'s `lenses_for`). Because this roster fixes Claude as the findings-sweep
+implementer above, default sweep reviews are same-family unless overridden: when strict
+cross-family independence is desired (e.g., high-blast-radius changes or security-sensitive
+batches), override the review provider to `gpt-6.2-astra` through `codex exec` — cross-family
+review remains a proven defence against single-family blind spots (two of the three P1s PR #258
+needed were *introduced by a previous repair* and found by the other family).
 
 `max` for P1s and for repairs, `xhigh` for ordinary implementation. The distinction is worth its
 cost only where a wrong answer is expensive, and those are the two places it is.
@@ -191,30 +193,33 @@ this process compares what a fix wrote against what its finding reserved.
 
 ## 3. The matrix
 
-Findings per pull request, batches of that lane in flight at once, and the lenses available for
-that lane. Under the 2026-12-15 ruling (`scripts/lane.sh`'s `lenses_for`), non-feature lanes
-(including fix and batch lanes) default to a single `frontier` pass on `claude-opus-5-5` at the
-effort `effort_for` in `scripts/lane.sh` sets, while `regression` and the specialist lenses below
-are opt-in via `REVIEW_EXTRA_LENSES` when a batch warrants extra coverage (see §7).
+Findings per pull request, batches of that lane in flight at once, and the optional extra checks
+available for that lane. Under the 2026-12-15 ruling (`scripts/lane.sh`'s `lenses_for`),
+non-feature lanes (including fix and batch lanes) default to a single `frontier` pass on
+`claude-opus-5-5` at the effort `effort_for` in `scripts/lane.sh` sets (`review-three.sh` runs
+Claude passes at `max`, meeting or exceeding every lane's floor). Extra review lenses
+(`fix-check`, `regression`, `replay`, `adversarial`) are opt-in via `REVIEW_EXTRA_LENSES` when a
+batch warrants extra coverage (see §7); **executed on the platform** for `portability` is verified
+by CI's native Linux, macOS, and Windows test legs rather than a `REVIEW_EXTRA_LENSES` lens file.
 
-| Category | Sev | Findings / PR | In parallel | Optional extra lenses |
+| Category | Sev | Findings / PR | In parallel | Optional extra lenses / platform check |
 |---|---|---|---|---|
-| `docs-contract` | P3 | 20 | 3 | regression |
-| `docs-contract` | P2 | 10 | 2 | regression |
-| `correctness` | P3 | 20 | 2 | regression |
-| `correctness` | P2 | 5 | 2 | regression |
-| `correctness` | P1 | 1 | 1 | regression |
-| `performance` | P3 | 10 | 1 | regression |
-| `compatibility` | P2 / P3 | 5 | 1 | regression |
-| `portability` | P3 | 10 | 1 | regression + **executed on the platform** |
-| `portability` | P2 | 5 | 1 | regression + **executed on the platform** |
-| `liveness` | P2 | 3 | 1 | regression |
-| `liveness` | P1 | 1 | 1 | regression |
-| `crash-consistency` | P3 | 5 | 1 | regression + **replay** |
-| `crash-consistency` | P2 | 3 | 1 | regression + **replay** |
-| `crash-consistency` | P1 | 1 | 1 | regression + **replay** |
-| `security-trust` | P2 | **1** | 2 | regression + **adversarial** |
-| `security-trust` | P1 | **1** | 1 | regression + **adversarial** |
+| `docs-contract` | P3 | 20 | 3 | `fix-check`, `regression` |
+| `docs-contract` | P2 | 10 | 2 | `fix-check`, `regression` |
+| `correctness` | P3 | 20 | 2 | `fix-check`, `regression` |
+| `correctness` | P2 | 5 | 2 | `fix-check`, `regression` |
+| `correctness` | P1 | 1 | 1 | `fix-check`, `regression` |
+| `performance` | P3 | 10 | 1 | `fix-check`, `regression` |
+| `compatibility` | P2 / P3 | 5 | 1 | `fix-check`, `regression` |
+| `portability` | P3 | 10 | 1 | `fix-check`, `regression` + **executed on the platform** (CI matrix) |
+| `portability` | P2 | 5 | 1 | `fix-check`, `regression` + **executed on the platform** (CI matrix) |
+| `liveness` | P2 | 3 | 1 | `fix-check`, `regression` |
+| `liveness` | P1 | 1 | 1 | `fix-check`, `regression` |
+| `crash-consistency` | P3 | 5 | 1 | `fix-check`, `regression`, `replay` |
+| `crash-consistency` | P2 | 3 | 1 | `fix-check`, `regression`, `replay` |
+| `crash-consistency` | P1 | 1 | 1 | `fix-check`, `regression`, `replay` |
+| `security-trust` | P2 | **1** | 2 | `fix-check`, `regression`, `adversarial` |
+| `security-trust` | P1 | **1** | 1 | `fix-check`, `regression`, `adversarial` |
 
 **`security-trust` is never batched, at any severity.** Two security findings in one diff means
 one review pass covering both, and a pass that is looking at two things is looking properly at
@@ -547,17 +552,23 @@ is not a pull request head: its diff is not what lands.
 all other ten lanes — including fix, batch, refactor, CI, gate, standards, docs, and findings
 branches — default to a single `frontier` pass on `claude-opus-5-5` at the effort `effort_for` in
 `scripts/lane.sh` sets (`max` on code lanes, `high` on `standards` and `fix-p2`, `low` on `docs`,
-`findings`, and `docs-contract` P3 fixes; the box driver `review-three.sh` defaults to `max` unless
-a lower effort is passed). Additional lenses (`regression`, replay, adversarial, or platform
-execution as listed in the §3 matrix above) remain opt-in via `REVIEW_EXTRA_LENSES` for high-risk
-or multi-finding sweep batches.
+`findings`, and `docs-contract` P3 fixes; the current box driver `review-three.sh` runs every
+Claude pass at `max`, which meets or exceeds every lane's floor). Additional lenses supported by
+`review-three.sh` (`fix-check`, `regression`, `replay`, `adversarial`) remain opt-in via
+`REVIEW_EXTRA_LENSES` for high-risk or multi-finding sweep batches; portability's
+**executed-on-platform** verification runs on CI's native Linux, macOS, and Windows legs rather
+than as a `REVIEW_EXTRA_LENSES` lens file.
 
-- **Frontier / fix-check** — verifies the diff against the pull request's contract (and, for sweep
-  batches, whether each closed finding is genuinely fixed by `id`).
-- **Regression** — default on `feature/` branches, opt-in elsewhere: does the combined diff break
-  anything that worked?
-- **Specialist third lens** — opt-in per the §3 matrix: executed-on-platform, replay, or
-  adversarial.
+- **Frontier** (default on every lane) — checks the diff against the pull request's contract, body,
+  and invariants; it does **not** automatically inspect each deleted finding file's full text by
+  `id`.
+- **Fix-check** (opt-in via `REVIEW_EXTRA_LENSES="fix-check"`) — for each finding a fix or batch
+  pull request closes, by `id`: reads the finding file itself and verifies the defect is genuinely
+  closed.
+- **Regression** (default on `feature/` branches; opt-in via `REVIEW_EXTRA_LENSES="regression"`
+  elsewhere) — does the combined diff break anything that worked?
+- **Specialist lenses** (opt-in via `REVIEW_EXTRA_LENSES`: `replay` or `adversarial`) — targeted
+  crash-consistency replay or adversarial security review per the §3 matrix.
 
 Mechanics that are not optional, each of which has cost time:
 

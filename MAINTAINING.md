@@ -143,8 +143,10 @@ source, documentation, workflows, release machinery and this file.
 5. **Triage every finding.** The author babysits the pull request until it lands:
    - A finding that is **relevant to the change** and a **serious P1** (below) — or any
      `security-trust` P2 (owner ruling, 2026-12-15) — is fixed, and the repaired head gets a fresh
-     pass. A `security-trust` P2 (whether flagged by the review JSON or by the ledger row) always
-     blocks `scripts/pr-ready-audit.sh` as `open-security-P2:<id>` in `P0–P1` lanes (and as
+     pass. A `security-trust` P2 (flagged by the review JSON or by any unfixed P2 `security-trust`
+     ledger row — including one omitted from a later review or rated P3 there — while a historical
+     `fixed` row from an earlier round clears once a later review no longer reports the finding)
+     always blocks `scripts/pr-ready-audit.sh` as `open-security-P2:<id>` in `P0–P1` lanes (and as
      `open-P2:<id>` in `P0–P2` lanes) regardless of disposition — never auto-`deferred`, never
      auto-`accepted-risk`, never `MANUAL`, and never `NEEDS-ATTEST` without a fresh pass.
    - A relevant finding that is not serious (and not a `security-trust` P2) is fixed at the
@@ -679,9 +681,11 @@ priority. **Limit on lens coverage:** `scripts/pr-ready-audit.sh` inspects only 
 matching review comment and does not call `lenses_for` or verify multi-lens coverage (tracked in
 open finding `AUDIT-JUDGES-ONE-REVIEW-OF-SEVERAL-LENSES`); on `feature/` (which requires
 `frontier` + `regression`) or any multi-lens run, whoever enqueues must confirm every required lens
-reported cleanly before calling `--enqueue`. A `security-trust` P2 always blocks as
-`open-security-P2:<id>` in `P0–P1` lanes (and as `open-P2:<id>` in `P0–P2` lanes) regardless of
-disposition, whether flagged by the review JSON or by the ledger row. Any other finding a lane need
+reported cleanly before calling `--enqueue`. A `security-trust` P2 always blocks as `open-security-P2:<id>` in `P0–P1` lanes (and as
+`open-P2:<id>` in `P0–P2` lanes) regardless of disposition — whether flagged by the review JSON or
+by any unfixed P2 `security-trust` ledger row (including one omitted from a later review or rated
+P3 there; a historical `fixed` row clears once a later review no longer reports it). Any other
+finding a lane need
 not fix is filed, one file per finding under `findings/`, with a `deferred` or `accepted-risk`
 ledger row recording the review's own severity and matching any category the review JSON declared:
 unwitnessed, non-`MUST` P3s in every lane (ledger-only with no `findings/` file required for

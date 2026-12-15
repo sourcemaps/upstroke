@@ -99,6 +99,11 @@ lane_list() {
 # must_fix_for <lane>: the severities that must be fixed before the pull request is ready, as a
 # space-separated list, tested by the caller as `[[ " $must_fix " == *" $sev "* ]]`.
 #
+# This function returns the unconditional severity set alone (`P0 P1` vs `P0 P1 P2`). Category-
+# conditional blocking -- specifically that every `security-trust` P2 is must-fix in every lane
+# (owner, 2026-12-15) -- is enforced in `scripts/pr-ready-audit.sh`, so callers such as fix-brief
+# generators must not read `P0 P1` here as permission to defer a `security-trust` P2.
+#
 # A LANE THIS DOES NOT KNOW IS NOT A LANE WITH NOTHING TO FIX IN IT. An empty must-fix set makes
 # EVERY severity deferrable -- `[[ "  " == *" P1 "* ]]` is false -- which is the permissive answer,
 # and the permissive answer has to be said rather than fallen into. Every lane `lane_for` returns is

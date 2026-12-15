@@ -91,16 +91,17 @@ Read the `standards/` sections a change touches. In particular:
 
 `MAINTAINING.md` is authoritative. In outline: draft PR early; the nine gates and both required
 contexts (`upstroke-ci`, `upstroke-pr-policy`) green; frontier review of the exact green head
-(`claude-opus-5-5` at `max`, single `frontier` pass on non-feature lanes and `frontier` +
-`regression` on `feature/` lanes per `scripts/lane.sh`, the verdict posted to the PR as one
-SHA-bound comment); triage: serious P1s relevant to the change and any `security-trust` P2 are
-fixed and re-reviewed; a `MUST` deviation in touched code and any finding carrying a failing test,
-reproduction or mutation witness are fixed whatever their label; unwitnessed, non-`MUST`,
-non-`security-trust` P2s in `P0–P1` lanes may be `deferred` or `accepted-risk` when filed once
-under `findings/`; unwitnessed, non-`MUST`, non-`security-trust` P3s may be `accepted-risk`
-ledger-only; enqueue once green, and the merge queue lands the merge commit after both contexts
-pass on the entry it builds. The PR body must carry the six sections and the exact canonical ledger
-header; run `validate-pr-body.sh` against it locally.
+(`claude-opus-5-5` at the lane's `effort_for` level — default `max` in `review-three.sh` — single
+`frontier` pass on non-feature lanes and `frontier` + `regression` on `feature/` lanes per
+`scripts/lane.sh`, the verdict posted to the PR as one SHA-bound comment); triage: serious P1s
+relevant to the change and any `security-trust` P2 are fixed and re-reviewed; a `MUST` deviation
+in touched code and any finding carrying a failing test, reproduction or mutation witness are
+fixed whatever their label; unwitnessed, non-`MUST`, non-`security-trust` P2s in `P0–P1` lanes may
+be `deferred` or `accepted-risk` when filed once under `findings/`; unwitnessed, non-`MUST`,
+non-`security-trust` P3s may be `accepted-risk` ledger-only; enqueue once green, and the merge
+queue lands the merge commit after both contexts pass on the entry it builds. The PR body must
+carry the six sections and the exact canonical ledger header; run `validate-pr-body.sh` against it
+locally.
 
 Merging is the owner's act, and since 2026-09-12 the delegation of it is standing rather than
 written per PR: the agent doing the work merges once the bar is met, and the body records that the

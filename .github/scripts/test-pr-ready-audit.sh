@@ -73,9 +73,9 @@
 #                                witnessed, MUST, rejected, or P0-P2-lane P2 cleared instead of
 #                                blocking (owner ruling, 2026-12-15)
 #   MUT-P3-ACCEPT-SEVERITY-UNBOUND  the `accepted-risk` arm tested the REVIEW'S severity and never
-#                                the row's, so a review P3 whose row recorded P2 read READY -- a
-#                                P2 recorded `accepted-risk` being the owner's call -- instead of
-#                                NOT-READY, `severity-mismatch:<id>`
+#                                the row's, so a review P3 whose row recorded P2 read READY
+#                                instead of NOT-READY, `severity-mismatch:<id>` (or
+#                                `open-security-P2:<id>` when the row names `security-trust`)
 #   MUT-P3-ACCEPT-UNFILED        an accepted P3 from an uncategorised review (no review `category`)
 #                                read READY with 0 files instead of `no-file:<id>`, or an accepted
 #                                P3 with two files read READY instead of `duplicate-file:<id>`
@@ -8918,10 +8918,11 @@ got="$(STUB_REVIEW_BODY="$tmp/truncating-review.md" STUB_COMMENTS_STATUS=0 run_s
 # ledger row is the sole record (0 or 1 file passes; multi-id or duplicate files still block). When
 # the review omits `category` (legacy/prose) or classifies it `security-trust`, the audit still
 # requires exactly one file under findings/, as a deferred finding does. A row recording another
-# severity or category than the review's is NOT-READY (`severity-mismatch` / `category-mismatch`); a
-# P2 or higher recorded `accepted-risk` is still the owner's call, a `rejected` row always is, and
-# the two hard rules outrank the label: a witnessed P3 and a `MUST` P3 are fixed, whatever their row
-# says.
+# severity or category than the review's is NOT-READY (`severity-mismatch` / `category-mismatch`);
+# an uncategorised P2 recorded `deferred` or `accepted-risk` is the owner's call (`MANUAL`), a
+# `security-trust` P2 always blocks, a `rejected` row is always `MANUAL` (unless `security-trust`
+# P2), and the two hard rules outrank the label: a witnessed finding and a `MUST` deviation are
+# fixed, whatever their row says.
 #
 # Run through main against the enqueue harness's own repository, because READY is the assertion and
 # only that harness can reach it -- its reviewed and base commits are real -- and because the row is
@@ -9089,7 +9090,7 @@ done
 
 # THE ROW'S SEVERITY IS THE REVIEW'S, OR NOTHING IS ACCEPTED. The review gives P3, the head files it
 # once, and the row records P2 and `accepted-risk`: judged on the review's severity alone this was
-# READY, though a P2 recorded `accepted-risk` is the owner's call. The row and the finding disagree,
+# READY instead of rejecting the mismatched severity. The row and the finding disagree,
 # so it is NOT-READY, saying so -- and not MANUAL, which would ask the owner to rule on a row that
 # does not say what the review said. The other direction, a review P2 on a row recording P3, is the
 # same disagreement and the same blocker: a row cannot lower a finding into the accepted set.
@@ -9381,6 +9382,18 @@ p2_repair_blob="$(printf 'fn repaired() {}\n' | git -C "$enqueue_repo" hash-obje
 p2_repair_tree="$(printf '100644 blob %s\trepair.rs\n' "$p2_repair_blob" | git -C "$enqueue_repo" mktree)"
 accept_p2_repair_head="$(git -C "$enqueue_repo" -c user.email=t@example -c user.name=t \
   commit-tree "$p2_repair_tree" -p "$accept_p2_head_one" -m "repair outside findings/")"
+# A PASS review on `accept_p2_head_one` (for testing unfixed vs fixed historical P2 security-trust
+# ledger rows that the newest review no longer lists).
+{ printf 'Reviewed head: %s\n\n```json\n' "$accept_p2_head_one"
+  printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"PASS","findings":[]}' \
+    "$accept_p2_head_one" "$enqueue_base"
+  printf '\n```\n'; } > "$tmp/p2-pass-one-file.md"
+# A P3 review for ACCEPT-P2 (for testing a ledger row that escalates a review P3 to P2
+# `security-trust`, whether `deferred`, `accepted-risk`, `rejected`, or `fixed` on a repair head).
+accept_review "$tmp/p2-rev-p3-one-file.md" \
+  '{"id":"ACCEPT-P2","severity":"P3","category":"correctness"}' "$accept_p2_head_one"
+accept_review "$tmp/p2-rev-p3-uncat-one-file.md" \
+  '{"id":"ACCEPT-P2","severity":"P3"}' "$accept_p2_head_one"
 accept_review "$tmp/p2-sec-rev-one-file.md" \
   '{"id":"ACCEPT-P2","severity":"P2","category":"security-trust"}' "$accept_p2_head_one"
 accept_review "$tmp/p2-sec-rev-unnamed.md" \
@@ -9469,6 +9482,38 @@ _s7_p2_policy_check() {
     && error "MUT-P2-SECURITY-TRUST-BLOCKED: uncategorised deferred P2 read READY on [$accept_branch]: [$got]"
   contains "MUT-P2-SECURITY-TRUST-BLOCKED uncat defer [$accept_branch]" "$got" " MANUAL "
   contains "MUT-P2-SECURITY-TRUST-BLOCKED uncat defer [$accept_branch]" "$got" "manual:disposition-deferred:ACCEPT-P2"
+  # 2c. Row-only P2 security-trust: PASS review omitting the id still blocks when the ledger row
+  #     is unfixed (`deferred`, `accepted-risk`, `rejected`), and clears READY when the historical
+  #     row is `fixed`.
+  for p2_row in p2-defer-sec-row p2-accept-sec-row p2-reject-sec-row; do
+    got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/$p2_row.md" \
+      "$accept_p2_head_one")"
+    [[ "$got" == *" READY "* || "$got" == *" MANUAL "* ]] \
+      && error "MUT-P2-SECURITY-TRUST-BLOCKED: PASS review with unfixed P2 security-trust row ($p2_row) cleared on [$accept_branch]: [$got]"
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted $p2_row [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-omitted $p2_row [$accept_branch]" "$got" "open-security-P2:ACCEPT-P2"
+  done
+  got="$(accept_run "$accept_branch" "$tmp/p2-pass-one-file.md" "$tmp/p2-fixed-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED pass-fixed control [$accept_branch]" "$got" " READY "
+  # 2d. Review rates finding P3, author's ledger row escalates it to P2 security-trust: blocks on
+  #     deferred, accepted-risk, rejected, and fixed-on-repair-head (never READY/MANUAL/NEEDS-ATTEST).
+  for p2_p3rev in p2-rev-p3-one-file p2-rev-p3-uncat-one-file; do
+    for p2_row in p2-defer-sec-row p2-accept-sec-row p2-reject-sec-row; do
+      got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/$p2_row.md" \
+        "$accept_p2_head_one")"
+      [[ "$got" == *" READY "* || "$got" == *" MANUAL "* || "$got" == *" NEEDS-ATTEST "* ]] \
+        && error "MUT-P2-SECURITY-TRUST-BLOCKED: review-P3 escalated to row P2 security-trust ($p2_p3rev/$p2_row) cleared on [$accept_branch]: [$got]"
+      contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec $p2_p3rev $p2_row [$accept_branch]" "$got" " NOT-READY "
+      contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec $p2_p3rev $p2_row [$accept_branch]" "$got" "open-security-P2:ACCEPT-P2"
+    done
+    got="$(accept_run "$accept_branch" "$tmp/$p2_p3rev.md" "$tmp/p2-fixed-sec-row.md" \
+      "$accept_p2_repair_head")"
+    [[ "$got" == *" READY "* || "$got" == *" MANUAL "* || "$got" == *" NEEDS-ATTEST "* ]] \
+      && error "MUT-P2-SECURITY-TRUST-BLOCKED: review-P3 escalated to row P2 security-trust fixed cleared on [$accept_branch]: [$got]"
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec fixed $p2_p3rev [$accept_branch]" "$got" " NOT-READY "
+    contains "MUT-P2-SECURITY-TRUST-BLOCKED rev-p3-row-p2sec fixed $p2_p3rev [$accept_branch]" "$got" "open-security-P2:ACCEPT-P2"
+  done
   # 3. Categorised review P2 (correctness) + security-trust ledger row blocks as open-security-P2
   #    regardless of disposition; matching deferred is READY, mismatched deferred blocks.
   for p2_row in p2-defer-sec-row p2-accept-sec-row p2-reject-sec-row p2-fixed-sec-row; do
@@ -9567,6 +9612,20 @@ _s7_p2_must_fix_lane_check() {
     "$accept_p2_head_one")"
   contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane [$p2_lane_branch]" "$got" " NOT-READY "
   contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane [$p2_lane_branch]" "$got" "open-P2:ACCEPT-P2"
+  # Also in P0-P2 lanes, a PASS review omitting an unfixed P2 security-trust ledger row (or a P3
+  # review whose ledger row escalates it to P2 security-trust) blocks as open-P2 (and PASS + fixed
+  # clears READY).
+  got="$(accept_run "$p2_lane_branch" "$tmp/p2-pass-one-file.md" "$tmp/p2-defer-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane pass-omitted [$p2_lane_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane pass-omitted [$p2_lane_branch]" "$got" "open-P2:ACCEPT-P2"
+  got="$(accept_run "$p2_lane_branch" "$tmp/p2-pass-one-file.md" "$tmp/p2-fixed-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane pass-fixed [$p2_lane_branch]" "$got" " READY "
+  got="$(accept_run "$p2_lane_branch" "$tmp/p2-rev-p3-one-file.md" "$tmp/p2-defer-sec-row.md" \
+    "$accept_p2_head_one")"
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p2sec [$p2_lane_branch]" "$got" " NOT-READY "
+  contains "MUT-P2-SECURITY-TRUST-BLOCKED must-fix lane rev-p3-row-p2sec [$p2_lane_branch]" "$got" "open-P2:ACCEPT-P2"
   return 0
 }
 for p2_lane_branch in standards/a-slug fix-P2/correctness_a-slug bulk-fix-P2/a-slug fix-P3/correctness_a-slug; do
