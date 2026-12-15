@@ -16,12 +16,14 @@ bash .github/scripts/test-pr-ready-audit.sh
 
 CI splits the nine across jobs on every push to `master`, every merge-queue entry, and every
 full-matrix pull request: `classify` inspects the diff first; `lint` runs rustfmt, Clippy
-and the five Bash gates; `test-linux` runs
-the suite on Linux in five legs, `test (ubuntu-latest, k of 5)`, and `test-macos` on macOS in
-twelve, `test (macos-latest, k of 12)`, each leg
-under 30 minutes, and `test-windows-hosted` runs it on Windows, on `windows-latest` in twenty-two
-shards, `test (windows-latest, k of 22)`, each shard under 40 minutes, by the same rule as the
-Linux and macOS shards, a test running in exactly one shard (`MAINTAINING.md` step 3); `msrv` runs
+and the five Bash gates; `build-tests-linux`, `build-tests-macos`, and `build-tests-windows`
+compile `--all-targets --all-features` once per OS into a `cargo-nextest` archive and capture
+that platform's host acceptance and container capability records; `test-linux` runs the prebuilt
+Linux archive in four partitions, `test (ubuntu-latest, k of 4)`, `test-macos` runs the prebuilt
+macOS archive in eight partitions, `test (macos-latest, k of 8)`, each under 20 minutes, and
+`test-windows-hosted` runs the prebuilt Windows archive on `windows-latest` in sixteen partitions,
+`test (windows-latest, k of 16)`, each under 25 minutes with a 107-test floor
+(`16 * 107 = 1,712 >= 1,700`, `MAINTAINING.md` step 3); `msrv` runs
 the locked check for each of the three targets, each
 checked natively on its own platform; `lint (windows)` runs Clippy natively and builds every
 target as the hosted Windows compile witness; `lint (macos)` runs Clippy on Linux for
