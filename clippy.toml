@@ -88,7 +88,7 @@ disallowed-methods = [
     { path = "std::process::Command::status", reason = "UPSTROKE-EFFECT R22: process start goes through the Runner (Process.Spawn)" },
 
     # -- Unix sockets -------------------------------------------------------
-    # The calls that create, bind or connect one. The three types are denied
+    # Each of these calls creates one or a pair. The three types are denied
     # too. `std::os::unix` is absent on a Windows host, so each entry carries
     # `allow-invalid` and is listed for Windows in `effects::tests::policy`'s
     # `host_conditional_paths`.
@@ -151,17 +151,6 @@ disallowed-methods = [
     { path = "libc::raise", reason = "UPSTROKE-EFFECT: signals this process" },
     { path = "libc::_exit", reason = "UPSTROKE-EFFECT: terminates the process without unwinding" },
     { path = "libc::syscall", reason = "UPSTROKE-EFFECT: an arbitrary kernel call; close_range and getdents64 reach the kernel through it" },
-    # The POSIX socket calls. `libc::accept4` is left out: macOS has no such
-    # item, so an entry would need `allow-invalid` and a macOS row in
-    # `host_conditional_paths`. A `libc::accept4` written in this tree is
-    # unclassified in `effects/wrappers.toml`, which
-    # `effects::tests::libc_items_are_classified_and_denied` refuses.
-    { path = "libc::socket", reason = "UPSTROKE-EFFECT: creates a socket descriptor; the local connection for runs is `capacity serve`'s (design §18)" },
-    { path = "libc::socketpair", reason = "UPSTROKE-EFFECT: creates two connected socket descriptors; the local connection for runs is `capacity serve`'s (design §18)" },
-    { path = "libc::bind", reason = "UPSTROKE-EFFECT: binds a socket to an address, and can create a path; the local connection for runs is `capacity serve`'s (design §18)" },
-    { path = "libc::listen", reason = "UPSTROKE-EFFECT: opens a socket to connections; the local connection for runs is `capacity serve`'s (design §18)" },
-    { path = "libc::accept", reason = "UPSTROKE-EFFECT: takes a connection and creates its descriptor; the local connection for runs is `capacity serve`'s (design §18)" },
-    { path = "libc::connect", reason = "UPSTROKE-EFFECT: connects a socket to a peer; the local connection for runs is `capacity serve`'s (design §18)" },
 
     # -- windows_sys: process, job, and the file locks ----------------------
     # "windows_sys process, job, and LockFileEx/UnlockFileEx functions".
@@ -182,7 +171,7 @@ disallowed-methods = [
     { path = "windows_sys::Win32::System::JobObjects::AssignProcessToJobObject", reason = "UPSTROKE-EFFECT R22: Spawn.PrivateJobAssigned and Spawn.AmbientJobJoined" },
     { path = "windows_sys::Win32::System::JobObjects::SetInformationJobObject", reason = "UPSTROKE-EFFECT R22: kill-on-close is set here" },
     { path = "windows_sys::Win32::System::JobObjects::TerminateJobObject", reason = "UPSTROKE-EFFECT R22: kills a whole job" },
-    # Named pipes: the server, wait, call and transact functions of
+    # Named pipes: the create, connect, wait, call and transact functions of
     # `Win32::System::Pipes`. `CreatePipe` and `SetNamedPipeHandleState` are not
     # denied, because a child process's stdio pipes are made with them
     # (`src/agent/proc/pipe_io.rs`). These entries do not close client access

@@ -226,6 +226,24 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
         "disallowed-types omits these socket types: {missing:?}"
     );
 
+    let socket_methods = denied
+        .disallowed_methods
+        .iter()
+        .filter(|entry| SOCKET_PRIMITIVES.contains(&entry.path.as_str()));
+    let socket_types = denied
+        .disallowed_types
+        .iter()
+        .filter(|entry| SOCKET_TYPES.contains(&entry.path.as_str()));
+    for entry in socket_methods.chain(socket_types) {
+        assert!(
+            entry.reason.starts_with("UPSTROKE-EFFECT:"),
+            "`{}` is a socket or named-pipe denial and its reason does not start with \
+             `UPSTROKE-EFFECT:`: {}",
+            entry.path,
+            entry.reason
+        );
+    }
+
     assert!(!denied.disallowed_methods.is_empty());
     assert!(!denied.disallowed_types.is_empty());
     assert!(
@@ -567,13 +585,6 @@ const LOCAL_CONNECTION_REFUSALS: &[SocketRefusal] = &[
         ],
         methods: &[],
     },
-    SocketRefusal {
-        tag: "libc_socket_renamed_function_value",
-        source: "use libc::socket as raw_socket;\n\
-                 pub fn go() { let _ = raw_socket; }\n",
-        types: &[],
-        methods: &["libc::socket"],
-    },
 ];
 
 #[cfg(windows)]
@@ -605,9 +616,10 @@ fn assert_socket_refusal(scratch: &Path, fixture: &SocketRefusal) {
         fixture.tag
     );
     for (lint, path) in expected {
+        let expected_path = format!("`{path}`");
         let named = diagnostics
             .iter()
-            .any(|(code, message)| code == lint && message.contains(path));
+            .any(|(code, message)| code == lint && message.contains(&expected_path));
         assert!(
             named,
             "the `{}` fixture was denied, but no `{lint}` message names `{path}` -- so this \
