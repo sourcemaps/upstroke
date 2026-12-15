@@ -2376,6 +2376,14 @@ fn create_snapshot_intent(path: &Path) -> Result<(), UpstrokeError> {
     sync_parent(path)
 }
 
+/// Open `path` for writing and `fsync` it in one expression without naming a handle.
+///
+/// Kept as a single expression so `write_copy` passes the exact path into
+/// `crate::util::fsync_file_at` and drops the temporary handle before renaming.
+/// Residual boundary (as with `src/rundir.rs`'s `sync_file_recorded` and
+/// `src/workspace_manager.rs`'s `write_synced`): a mutation inside this helper's
+/// own expression or inside `crate::util::fsync_file_at` sits outside the
+/// path-keyed fault-injection seam and is not detectable without power loss.
 fn sync_file_at(path: &Path) -> Result<(), UpstrokeError> {
     let io = |source| UpstrokeError::Io {
         path: path.to_path_buf(),
@@ -6490,6 +6498,65 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn write_copy_refuses_exact_directory_barrier_failure_after_rename() {
+        let (_tree, repo) = temp_repo("copy-barrier-exact-dir");
+        run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb0d"]);
+        let workspace = Workspace::open(&repo).expect("the workspace");
+        workspace.ensure_run_exclusions().expect("exclusions");
+        let copies_dir = repo.join(".upstroke").join("runs").join("cb0d");
+        fs::create_dir_all(&copies_dir).expect("copies dir");
+        fs::write(repo.join("agent-output.txt"), "paid output\n").expect("uncommitted output");
+        let candidate = workspace.capture_candidate().expect("capture");
+        let pin_ref = "refs/upstroke/prepared/cb0d/0-1-kept";
+        let kept = workspace
+            .prepare_commit_from_candidate(
+                &candidate.branch_ref,
+                &candidate.parent_oid,
+                &candidate.tree_oid,
+                "[upstroke] kept: t1 attempt 1",
+                pin_ref,
+            )
+            .expect("kept pin");
+
+        let partial = copies_dir.join("kept-0-1-exact.partial");
+        let copy = copies_dir.join("kept-0-1-exact.bundle");
+        let fault = crate::util::fail_barriers_at(&copies_dir);
+        let error = workspace
+            .write_copy(
+                &partial,
+                &copy,
+                pin_ref,
+                &candidate.parent_oid,
+                &kept.commit_sha,
+            )
+            .expect_err("directory barrier fault must refuse write_copy");
+        drop(fault);
+
+        match error {
+            UpstrokeError::Io { path, source } => {
+                assert_eq!(
+                    path, copies_dir,
+                    "directory barrier must report the copies directory"
+                );
+                assert!(
+                    source.to_string().contains("injected barrier fault"),
+                    "unexpected io error: {source}"
+                );
+            }
+            other => panic!("expected UpstrokeError::Io on copies directory, got {other:?}"),
+        }
+        assert!(
+            copy.is_file(),
+            "write_copy must rename .partial into .bundle before the directory barrier"
+        );
+        assert!(
+            !partial.exists(),
+            "write_copy must have renamed .partial away before the directory barrier"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout() {
         let (_tree, repo) = temp_repo("copy-barrier-dir-half");
         run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb2"]);
@@ -6535,7 +6602,7 @@ mod tests {
         let (bundles, partials) = kept_copy_files(&copies_dir);
         assert!(
             partials.is_empty(),
-            ".partial must already have been renamed away before the directory barrier: {partials:?}"
+            "no .partial file may remain after discard_into_kept_pin returns (direct write_copy test verifies pre-cleanup rename): {partials:?}"
         );
         assert_eq!(
             bundles.len(),
