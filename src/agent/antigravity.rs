@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use super::bin::{self, Invocation};
 use super::proc::ProcessOutput;
@@ -66,6 +66,8 @@ const OWNED_FLAGS: [&str; 19] = [
 ];
 
 const MAX_INLINE_SETTINGS_BYTES: usize = 16_384;
+
+const MAX_WINDOWS_COMMAND_LINE_UTF16: usize = 32_767;
 
 mod probe_ordinal {
     pub const VERSION: u32 = 0;
@@ -224,8 +226,10 @@ fn indent(line: &str) -> usize {
 }
 
 fn names_value(line: &str, value: &str) -> bool {
-    line.split(|character: char| !character.is_ascii_alphanumeric() && character != '-')
-        .any(|token| token == value)
+    line.split(|character: char| {
+        !character.is_ascii_alphanumeric() && character != '-' && character != '_'
+    })
+    .any(|token| token == value)
 }
 
 fn advertises_subcommand(help: &str, name: &str) -> bool {
@@ -238,7 +242,7 @@ fn advertises_subcommand(help: &str, name: &str) -> bool {
 
 pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
     let profile = &run.profile;
-    let effort = resolve_effort(&profile.model, profile.effort)?;
+    validate_effort(&profile.model, profile.effort)?;
     if let Some(flag) = profile.extra_args.iter().find_map(|arg| owned_flag(arg)) {
         return Err(UpstrokeError::Refused {
             message: format!(
@@ -258,7 +262,7 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
         "--model".to_owned(),
         profile.model.clone(),
     ];
-    if let Some(effort) = effort {
+    if let Some(effort) = resolve_effort(&profile.model, profile.effort)? {
         args.push("--effort".to_owned());
         args.push(effort.to_string());
     }
@@ -269,13 +273,61 @@ pub fn build_args(run: &TaskRun) -> Result<Vec<String>, UpstrokeError> {
         args.push(session.clone());
     }
     args.extend(profile.extra_args.iter().cloned());
+    let units = windows_command_line_utf16_units(CLI, &args);
+    if units > MAX_WINDOWS_COMMAND_LINE_UTF16 {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "the `{CLI}` command line is {units} UTF-16 units long, quoted for Windows and \
+                 with its final NUL, and the Windows limit of {MAX_WINDOWS_COMMAND_LINE_UTF16} \
+                 applies on every system. Shorten the gate commands or `extra_args`, or select a \
+                 different agent."
+            ),
+        });
+    }
     Ok(args)
+}
+
+fn windows_command_line_utf16_units(program: &str, args: &[String]) -> usize {
+    let words: usize = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(windows_argument_utf16_units)
+        .sum();
+    let spaces = args.len();
+    let terminating_nul = 1;
+    words + spaces + terminating_nul
+}
+
+fn windows_argument_utf16_units(argument: &str) -> usize {
+    let mut units = 0;
+    let mut backslashes = 0;
+    for character in argument.chars() {
+        match character {
+            '\\' => backslashes += 1,
+            '"' => {
+                units += 2 * backslashes + 2;
+                backslashes = 0;
+            }
+            other => {
+                units += backslashes + other.len_utf16();
+                backslashes = 0;
+            }
+        }
+    }
+    if argument.is_empty() || argument.contains([' ', '\t']) {
+        units + 2 * backslashes + 2
+    } else {
+        units + backslashes
+    }
 }
 
 fn owned_flag(arg: &str) -> Option<&str> {
     let flag = arg.split('=').next()?;
     let name = flag.strip_prefix("--").or_else(|| flag.strip_prefix('-'))?;
     OWNED_FLAGS.contains(&name).then_some(flag)
+}
+
+pub(crate) fn validate_effort(model: &str, effort: Option<Effort>) -> Result<(), UpstrokeError> {
+    resolve_effort(model, effort).map(|_| ())
 }
 
 fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>, UpstrokeError> {
@@ -291,9 +343,9 @@ fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>,
         return Err(UpstrokeError::Refused {
             message: format!(
                 "antigravity model `{model}` does not support effort `{level}`; supported levels: \
-                 {}. Pin `{base}` with effort {} instead.",
-                join_levels(supported.iter(), ", "),
-                join_levels(supported.iter().rev().take(2), " or ")
+                 {}. Set a supported effort in `[routing.effort]` or `[[pins]]` for `{base}`; if \
+                 both set an effort, `[routing.effort]` wins.",
+                join_levels(supported)
             ),
         });
     }
@@ -303,7 +355,7 @@ fn resolve_effort(model: &str, effort: Option<Effort>) -> Result<Option<Effort>,
                 "antigravity model `{model}` fixes effort `{pinned}`, which conflicts with the \
                  requested effort `{asked}`. Pin the unsuffixed base model `{base}` instead and \
                  choose the effort separately; supported levels: {}.",
-                join_levels(supported.iter(), ", ")
+                join_levels(supported)
             ),
         }),
         (Some(_), _) => Ok(None),
@@ -330,11 +382,12 @@ fn supported_efforts(base: &str) -> Option<&'static [Effort]> {
     }
 }
 
-fn join_levels<'a>(levels: impl Iterator<Item = &'a Effort>, separator: &str) -> String {
+fn join_levels(levels: &[Effort]) -> String {
     levels
+        .iter()
         .map(ToString::to_string)
         .collect::<Vec<_>>()
-        .join(separator)
+        .join(", ")
 }
 
 #[derive(Serialize)]
@@ -401,14 +454,9 @@ fn gate_rule(gate: &str) -> Result<String, UpstrokeError> {
 struct StreamEvent {
     event: Option<Value>,
     conversation_id: Option<Value>,
+    result: Option<Value>,
 }
 
-#[derive(Deserialize)]
-struct ResultEvent {
-    result: ResultPayload,
-}
-
-#[derive(Deserialize)]
 struct ResultPayload {
     conversation_id: Option<String>,
     status: Option<String>,
@@ -419,7 +467,6 @@ struct ResultPayload {
     denied_actions: Option<Vec<DeniedAction>>,
 }
 
-#[derive(Deserialize)]
 struct RawUsage {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
@@ -427,10 +474,64 @@ struct RawUsage {
     thinking_tokens: Option<u64>,
 }
 
-#[derive(Deserialize)]
 struct DeniedAction {
     action: Option<String>,
     display_name: Option<String>,
+}
+
+struct Fields {
+    object: Map<String, Value>,
+    readable: bool,
+}
+
+impl Fields {
+    fn of(value: Value) -> Self {
+        match value {
+            Value::Object(object) => Self {
+                object,
+                readable: true,
+            },
+            _ => Self {
+                object: Map::new(),
+                readable: false,
+            },
+        }
+    }
+
+    fn take<T>(&mut self, name: &str, decode: impl FnOnce(Value) -> Option<T>) -> Option<T> {
+        let value = self.object.remove(name).filter(|value| !value.is_null())?;
+        let decoded = decode(value);
+        self.readable &= decoded.is_some();
+        decoded
+    }
+
+    fn text(&mut self, name: &str) -> Option<String> {
+        self.take(name, |value| match value {
+            Value::String(text) => Some(text),
+            _ => None,
+        })
+    }
+
+    fn tokens(&mut self, name: &str) -> Option<u64> {
+        self.take(name, |value| value.as_u64())
+    }
+
+    fn denied_actions(&mut self) -> Option<Vec<DeniedAction>> {
+        let items = self.take("denied_actions", |value| match value {
+            Value::Array(items) => Some(items),
+            _ => None,
+        })?;
+        let mut denied = Vec::with_capacity(items.len());
+        for item in items {
+            let mut fields = Self::of(item);
+            denied.push(DeniedAction {
+                action: fields.text("action"),
+                display_name: fields.text("display_name"),
+            });
+            self.readable &= fields.readable;
+        }
+        Some(denied)
+    }
 }
 
 enum Conversation {
@@ -498,6 +599,7 @@ struct Stream {
     conversation: Conversation,
     results: Vec<ResultPayload>,
     readable: bool,
+    has_trailing_event: bool,
 }
 
 fn read_stream(stdout: &str) -> Stream {
@@ -505,6 +607,7 @@ fn read_stream(stdout: &str) -> Stream {
         conversation: Conversation::Unset,
         results: Vec::new(),
         readable: true,
+        has_trailing_event: false,
     };
     let objects = stdout
         .lines()
@@ -516,6 +619,9 @@ fn read_stream(stdout: &str) -> Stream {
             continue;
         };
         let name = event.event.as_ref().and_then(Value::as_str);
+        if event.event.is_some() {
+            stream.has_trailing_event = name != Some("result");
+        }
         if !matches!(name, Some("init" | "result")) {
             continue;
         }
@@ -524,15 +630,41 @@ fn read_stream(stdout: &str) -> Stream {
         if name == Some("init") {
             continue;
         }
-        let Ok(ResultEvent { result }) = serde_json::from_str(line) else {
+        let Some(payload @ Value::Object(_)) = event.result else {
             stream.readable = false;
             continue;
         };
+        let mut fields = Fields::of(payload);
+        let result = read_result(&mut fields);
+        stream.readable &= fields.readable;
         let id = result.conversation_id.as_deref();
         stream.conversation = stream.conversation.observe(id);
         stream.results.push(result);
     }
     stream
+}
+
+fn read_result(fields: &mut Fields) -> ResultPayload {
+    ResultPayload {
+        conversation_id: fields.text("conversation_id"),
+        status: fields.text("status"),
+        response: fields.text("response"),
+        error: fields.text("error"),
+        num_turns: fields.take("num_turns", |value| u32::try_from(value.as_u64()?).ok()),
+        usage: fields.take("usage", read_usage),
+        denied_actions: fields.denied_actions(),
+    }
+}
+
+fn read_usage(value: Value) -> Option<RawUsage> {
+    let mut fields = Fields::of(value);
+    let usage = RawUsage {
+        input_tokens: fields.tokens("input_tokens"),
+        output_tokens: fields.tokens("output_tokens"),
+        cache_read_tokens: fields.tokens("cache_read_tokens"),
+        thinking_tokens: fields.tokens("thinking_tokens"),
+    };
+    fields.readable.then_some(usage)
 }
 
 fn reported_usage(result: &ResultPayload) -> Option<Usage> {
@@ -566,7 +698,7 @@ fn classify(out: &ProcessOutput, stream: &Stream) -> (OutcomeStatus, Option<Stri
         Some(format!("{CLI} exited with {:?}", out.code))
     } else if !stream.readable {
         Some(format!("{CLI} printed an event that could not be read"))
-    } else if results.is_empty() {
+    } else if results.is_empty() || stream.has_trailing_event {
         Some(format!("missing terminal result event in `{CLI}` output"))
     } else {
         results.iter().find_map(failed_result)
@@ -617,7 +749,10 @@ fn failed(
 }
 
 fn is_rate_limited(text: &str) -> bool {
-    looks_rate_limited(text) || text.to_ascii_lowercase().contains("resource_exhausted")
+    looks_rate_limited(text)
+        || text
+            .split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+            .any(|token| token.eq_ignore_ascii_case("resource_exhausted"))
 }
 
 fn denied_name(denied: &DeniedAction) -> String {
@@ -876,6 +1011,16 @@ mod tests {
     }
 
     #[test]
+    fn a_longer_name_does_not_advertise_the_value_inside_it() {
+        for longer in ["stream-json_v2", "my_stream-json"] {
+            let renamed = format!("(text, json, {longer})");
+            let help = HELP.replace("(text, json, stream-json)", &renamed);
+            assert_missing(&help, "--output-format stream-json");
+        }
+        assert_missing(&HELP.replace("|max)", "|max_2)"), "--effort max");
+    }
+
+    #[test]
     fn a_mention_in_another_options_description_declares_nothing() {
         let renamed = HELP
             .replace("--resume ", "--reopen ")
@@ -1054,6 +1199,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn quotes_that_outgrow_the_windows_bound_are_refused_under_the_settings_bound() {
+        let mut run = task_run(PermissionMode::Edit);
+        run.gate_cmds = vec![format!("echo {}", "\"\"".repeat(4_066))];
+        let settings = session_settings(&run).expect("the settings fit their own bound");
+        assert_eq!(settings.len(), 16_383);
+        let message = refused(&run);
+        assert!(message.contains("32794"), "{message}");
+        assert!(message.contains("32767"), "{message}");
+    }
+
+    #[test]
+    fn a_command_line_is_passed_at_the_windows_bound_and_refused_one_unit_over() {
+        let extra = |argument: String| {
+            let mut run = task_run(PermissionMode::Edit);
+            run.profile.extra_args = vec![argument];
+            run
+        };
+        let resumed = |session: String| {
+            let mut run = task_run(PermissionMode::Edit);
+            run.resume_session = Some(session);
+            run
+        };
+        let emoji = |count: usize| "\u{1F600}".repeat(count);
+        for (at_the_bound, one_over) in [
+            (extra("x".repeat(32_495)), extra("x".repeat(32_496))),
+            (extra(emoji(16_247) + "x"), extra(emoji(16_248))),
+            (resumed("x".repeat(32_486)), resumed("x".repeat(32_487))),
+        ] {
+            let units = windows_command_line_utf16_units("agy", &built(&at_the_bound));
+            assert_eq!(units, 32_767);
+            let message = refused(&one_over);
+            assert!(message.contains("32768"), "{message}");
+            assert!(message.contains("32767"), "{message}");
+        }
+    }
+
+    #[test]
+    fn a_windows_command_line_is_measured_as_it_is_quoted() {
+        for (argument, quoted) in [
+            ("plain", "plain"),
+            ("", r#""""#),
+            ("a b", r#""a b""#),
+            ("a\tb", "\"a\tb\""),
+            ("a\nb", "a\nb"),
+            (r#"{"a":1}"#, r#"{\"a\":1}"#),
+            (r#"a\"b"#, r#"a\\\"b"#),
+            (r#"a\\"b"#, r#"a\\\\\"b"#),
+            (r"C:\dir\", r"C:\dir\"),
+            (r"C:\a dir\\", r#""C:\a dir\\\\""#),
+            ("\u{e9}", "\u{e9}"),
+            ("\u{1F600}", "\u{1F600}"),
+        ] {
+            let line = format!("agy {quoted}");
+            let units = windows_command_line_utf16_units("agy", &[argument.to_owned()]);
+            assert_eq!(units, line.encode_utf16().count() + 1, "{line}");
+        }
+
+        let args = ["--model", "", "a b"].map(str::to_owned);
+        let units = windows_command_line_utf16_units(r"C:\Program Files\agy.exe", &args);
+        let line = r#""C:\Program Files\agy.exe" --model "" "a b""#;
+        assert_eq!(units, line.encode_utf16().count() + 1);
+        assert_eq!(windows_command_line_utf16_units("agy", &[]), 4);
+    }
+
     fn model_flags(model: &str, effort: Option<Effort>) -> Result<String, UpstrokeError> {
         let mut run = task_run(PermissionMode::Edit);
         run.profile.model = model.to_owned();
@@ -1063,9 +1273,16 @@ mod tests {
     }
 
     fn effort_refusal(model: &str, effort: Option<Effort>) -> String {
-        match model_flags(model, effort) {
-            Err(UpstrokeError::Refused { message }) => message,
-            other => panic!("{model} with {effort:?} was not refused: {other:?}"),
+        let validated = validate_effort(model, effort);
+        match (validated, model_flags(model, effort)) {
+            (
+                Err(UpstrokeError::Refused { message }),
+                Err(UpstrokeError::Refused { message: built }),
+            ) => {
+                assert_eq!(message, built, "a build refuses as validation does");
+                message
+            }
+            other => panic!("{model} with {effort:?} was not refused twice: {other:?}"),
         }
     }
 
@@ -1078,14 +1295,17 @@ mod tests {
             ("gemini-4-carbon", 3),
             ("a-model", 5),
         ] {
+            validate_effort(model, None).expect("no effort is asked for");
             let flags = model_flags(model, None).expect("no effort is asked for");
             assert_eq!(flags, format!("--model {model}"));
             for (effort, level) in Effort::ALL.into_iter().zip(spelled).take(supported) {
+                validate_effort(model, Some(effort)).expect("a supported effort");
                 let flags = model_flags(model, Some(effort)).expect("a supported effort");
                 assert_eq!(flags, format!("--model {model} --effort {level}"));
             }
         }
         for effort in [None, Some(Effort::High)] {
+            validate_effort("gemini-4-neon-high", effort).expect("the pinned effort");
             let flags = model_flags("gemini-4-neon-high", effort).expect("the pinned effort");
             assert_eq!(flags, "--model gemini-4-neon-high");
         }
@@ -1101,16 +1321,14 @@ mod tests {
         ] {
             let pin = format!("{base}-{effort}");
             for (model, asked) in [(base, Some(effort)), (pin.as_str(), None)] {
-                let message = effort_refusal(model, asked);
                 let expected = format!(
-                    "model `{model}` does not support effort `{effort}`; supported levels: \
-                     {levels}. Pin `{base}` with effort "
+                    "antigravity model `{model}` does not support effort `{effort}`; supported \
+                     levels: {levels}. Set a supported effort in `[routing.effort]` or `[[pins]]` \
+                     for `{base}`; if both set an effort, `[routing.effort]` wins."
                 );
-                assert!(message.contains(&expected), "{message}");
+                assert_eq!(effort_refusal(model, asked), expected);
             }
         }
-        let message = effort_refusal("gemini-4-neon", Some(Effort::Max));
-        assert!(message.ends_with("xhigh or high instead."), "{message}");
     }
 
     #[test]
@@ -1193,7 +1411,7 @@ mod tests {
         for stdout in [
             format!("{init}\n{step}\n{result}\n"),
             format!("Loading settings...\nwarning: {{not json\n\n{init}\n{step}\n{result}\n"),
-            format!("{init}\nretrying\n{step}\n{other}\n{unnamed}\n{result}\ngoodbye\n"),
+            format!("{init}\nretrying\n{step}\n{other}\n{unnamed}\n{result}\n{unnamed}\ngoodbye\n"),
         ] {
             let (outcome, _) = parsed(&answered(&stdout, "a warning"));
             assert_eq!(outcome.status, OutcomeStatus::Completed, "{stdout}");
@@ -1221,6 +1439,37 @@ mod tests {
     }
 
     #[test]
+    fn an_event_after_the_last_result_leaves_the_turn_unfinished() {
+        let result = ended(&json!({ "status": "SUCCESS", "response": VERDICT }));
+        let step = json!({ "event": "step_update", "step_update": { "text": "Reading." } });
+        for trailing in [
+            vec![opened("b"), step.clone()],
+            vec![opened("b")],
+            vec![step],
+            vec![json!({ "event": "progress" })],
+            vec![json!({ "event": 7 })],
+        ] {
+            let events = [vec![opened("a"), result.clone()], trailing].concat();
+            let (outcome, detail) = parsed(&streamed(&events));
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{events:?}");
+            assert_eq!(detail, "missing terminal result event in `agy` output");
+            assert_eq!(crate::review::parse_verdict(&detail), None, "{detail}");
+        }
+    }
+
+    #[test]
+    fn a_second_conversation_that_ends_in_a_result_completes_with_its_own_response() {
+        let first = ended(&json!({ "status": "SUCCESS", "response": VERDICT }));
+        let step = json!({ "event": "step_update", "step_update": { "text": "Reading." } });
+        let second = ended(&json!({ "status": "SUCCESS", "response": "Done." }));
+        let events = [opened("a"), first, opened("b"), step, second];
+        let (outcome, detail) = parsed(&streamed(&events));
+        assert_eq!(outcome.status, OutcomeStatus::Completed, "{detail}");
+        assert_eq!(detail, "Done.");
+        assert_eq!(outcome.session_id, None, "two conversations were seen");
+    }
+
+    #[test]
     fn an_event_that_cannot_be_read_fails_the_attempt() {
         let success = ended(&json!({ "status": "SUCCESS", "response": "Done." }));
         for unreadable in [
@@ -1228,6 +1477,10 @@ mod tests {
             ended(&json!({ "status": "SUCCESS", "error": 7 })).to_string(),
             ended(&Value::Null).to_string(),
             json!({ "event": "result" }).to_string(),
+            ended(&json!([null, "SUCCESS", "array answer", null, 1, null, []])).to_string(),
+            ended(&json!({ "status": "SUCCESS", "usage": [1, 2, 3, 4] })).to_string(),
+            ended(&json!({ "status": "SUCCESS", "denied_actions": "command" })).to_string(),
+            ended(&json!({ "status": "SUCCESS", "denied_actions": {} })).to_string(),
         ] {
             for stdout in [
                 format!("{success}\n{unreadable}"),
@@ -1245,6 +1498,118 @@ mod tests {
                     assert_eq!(detail, said, "{stdout}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_malformed_field_hides_neither_a_denial_nor_a_quota_error() {
+        let unread = "agy printed an event that could not be read";
+        let success = json!({ "status": "SUCCESS", "response": "Done." });
+        let denied = json!({ "status": "ERROR", "denied_actions": [{ "action": "command" }] });
+        let exhausted = json!({ "status": "ERROR", "error": "RESOURCE_EXHAUSTED" });
+        for (field, malformed) in [
+            ("conversation_id", json!(7)),
+            ("status", json!(["SUCCESS"])),
+            ("response", json!({ "text": "Done." })),
+            ("num_turns", json!("3")),
+            ("num_turns", json!(-1)),
+            ("num_turns", json!(1.5)),
+            ("num_turns", json!(4_294_967_296_u64)),
+            ("usage", json!("unknown")),
+            ("usage", json!([1, 2, 3, 4])),
+            ("usage", json!({ "input_tokens": "unknown" })),
+            ("usage", json!({ "output_tokens": -1 })),
+            ("usage", json!({ "cache_read_tokens": 1.5 })),
+            ("usage", json!({ "thinking_tokens": [] })),
+        ] {
+            for (result, code, stderr, status, said) in [
+                (&success, 0, "", OutcomeStatus::AgentError, unread),
+                (
+                    &denied,
+                    1,
+                    "RESOURCE_EXHAUSTED",
+                    OutcomeStatus::AgentError,
+                    "agy denied the agent's actions: command",
+                ),
+                (
+                    &exhausted,
+                    1,
+                    "",
+                    OutcomeStatus::RateLimited,
+                    "agy exited with Some(1): RESOURCE_EXHAUSTED",
+                ),
+            ] {
+                let mut result = result.clone();
+                result[field] = malformed.clone();
+                let mut out = streamed(&[ended(&result)]);
+                out.code = Some(code);
+                out.stderr = stderr.to_owned();
+                let (outcome, detail) = parsed(&out);
+                assert_eq!(outcome.status, status, "{result}");
+                assert_eq!(detail, said, "{result}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_fields_beside_a_malformed_one_are_still_read() {
+        let result = json!({
+            "conversation_id": "c-1",
+            "status": "SUCCESS",
+            "num_turns": 3,
+            "usage": { "input_tokens": 1200, "output_tokens": "unknown" },
+        });
+        let (outcome, detail) = parsed(&streamed(&[ended(&result)]));
+        assert_eq!(outcome.status, OutcomeStatus::AgentError, "{detail}");
+        assert_eq!(outcome.session_id.as_deref(), Some("c-1"));
+        let usage = outcome.usage.expect("the turns were read");
+        assert_eq!(usage.num_turns, Some(3));
+        assert_eq!(usage.input_tokens, None, "a malformed usage counts nothing");
+    }
+
+    #[test]
+    fn a_null_field_counts_as_an_absent_one() {
+        for usage in [Value::Null, json!({ "input_tokens": null })] {
+            let result = json!({
+                "conversation_id": null,
+                "status": "SUCCESS",
+                "response": "Done.",
+                "error": null,
+                "num_turns": null,
+                "usage": usage,
+                "denied_actions": null,
+            });
+            let (outcome, detail) = parsed(&streamed(&[opened("c-1"), ended(&result)]));
+            assert_eq!(outcome.status, OutcomeStatus::Completed, "{result}");
+            assert_eq!(detail, "Done.");
+            assert_eq!(outcome.session_id.as_deref(), Some("c-1"));
+        }
+    }
+
+    #[test]
+    fn a_denial_that_cannot_be_read_is_still_a_denial() {
+        for (denials, named) in [
+            (json!(["command"]), "an unnamed action"),
+            (json!([["command", "Bash"]]), "an unnamed action"),
+            (json!([null]), "an unnamed action"),
+            (json!([{ "action": 7, "display_name": "Bash" }]), "Bash"),
+            (
+                json!([{ "action": "command", "display_name": [] }]),
+                "command",
+            ),
+            (
+                json!([7, { "action": "command" }]),
+                "an unnamed action, command",
+            ),
+        ] {
+            let result = json!({ "status": "SUCCESS", "denied_actions": denials });
+            let mut out = streamed(&[ended(&result)]);
+            assert!(!read_stream(&out.stdout).readable, "{result}");
+            out.code = Some(1);
+            out.stderr = "RESOURCE_EXHAUSTED".to_owned();
+            let (outcome, detail) = parsed(&out);
+            assert_eq!(outcome.status, OutcomeStatus::AgentError, "{result}");
+            assert_eq!(detail, format!("agy denied the agent's actions: {named}"));
         }
     }
 
@@ -1395,10 +1760,21 @@ mod tests {
         for (text, status) in [
             ("RESOURCE_EXHAUSTED", OutcomeStatus::RateLimited),
             ("resource_exhausted", OutcomeStatus::RateLimited),
+            ("Resource_Exhausted", OutcomeStatus::RateLimited),
+            (
+                "\"code\": \"RESOURCE_EXHAUSTED\"",
+                OutcomeStatus::RateLimited,
+            ),
             (
                 "local file handle resource exhausted",
                 OutcomeStatus::AgentError,
             ),
+            (
+                "unknown setting resource_exhausted_retry",
+                OutcomeStatus::AgentError,
+            ),
+            ("my_resource_exhausted", OutcomeStatus::AgentError),
+            ("resource_exhausted2", OutcomeStatus::AgentError),
         ] {
             assert!(!looks_rate_limited(text), "the shared check reads {text}");
             let failed = |error: &str| ended(&json!({ "status": "ERROR", "error": error }));
