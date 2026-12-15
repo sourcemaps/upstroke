@@ -190,13 +190,24 @@ fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: u
     assert!(
         retained_non_ws * retained_floor > source_non_ws,
         "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
-         under one {retained_floor}th of it — a census over a fraction of a file reports zero \
+         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
          for the part it never read"
     );
 }
 
 #[test]
 fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
+    let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+        let payload = result.expect_err("expected assert_blanked_region to panic");
+        if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::new()
+        }
+    };
+
     for (label, fixture) in [
         (
             "line comment",
@@ -239,34 +250,47 @@ fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
     );
     assert!(
         nothing.len() * 10 > NOTHING_REMOVABLE.len(),
-        "the retired length ratio is satisfied by a region that blanked nothing, which is \
+        "the old length ratio is satisfied by a region that blanked nothing, which is \
          why it could not stand in for a blanked-region count"
     );
 
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 10);
+    }));
     assert!(
-        std::panic::catch_unwind(|| {
-            assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 10);
-        })
-        .is_err(),
-        "assert_blanked_region must panic when zero bytes were blanked"
+        msg.contains("nothing was blanked"),
+        "zero-blanked control must trip the blanked > 0 check, got: {msg}"
     );
 
     const ALL_COMMENT: &str = "// only a comment\n";
     let all_comment = crate::effects::production_code(ALL_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("all_comment.rs", ALL_COMMENT, &all_comment, 10);
+    }));
     assert!(
-        std::panic::catch_unwind(|| {
-            assert_blanked_region("all_comment.rs", ALL_COMMENT, &all_comment, 10);
-        })
-        .is_err(),
-        "assert_blanked_region must panic when retained bytes fall below the floor"
+        msg.contains("survived blanking"),
+        "all-comment control must trip the retained-floor check, got: {msg}"
     );
 
+    const MOSTLY_COMMENT: &str = "// a long comment padding out the file\nfn f(){}\n";
+    let mostly_comment = crate::effects::production_code(MOSTLY_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("mostly_comment.rs", MOSTLY_COMMENT, &mostly_comment, 2);
+    }));
     assert!(
-        std::panic::catch_unwind(|| {
-            assert_blanked_region("truncated.rs", NOTHING_REMOVABLE, "fn go()", 10);
-        })
-        .is_err(),
-        "assert_blanked_region must panic when the blanker changes byte length"
+        msg.contains("survived blanking"),
+        "partial-retained control must trip the proportional floor check, got: {msg}"
+    );
+
+    const WITH_COMMENT: &str = "// c\nfn go() -> usize { 1 }\n";
+    let mut longer = crate::effects::production_code(WITH_COMMENT);
+    longer.push(' ');
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("longer.rs", WITH_COMMENT, &longer, 10);
+    }));
+    assert!(
+        msg.contains("did not blank in place"),
+        "mismatched-length control must trip the length check, got: {msg}"
     );
 }
 
