@@ -12,9 +12,8 @@
     reason = "the CLI binary is the §13 output surface: stdout carries results, stderr carries diagnostics"
 )]
 
-use std::io::{BufRead, IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -258,11 +257,31 @@ mod containment {
 
 use containment::Contained;
 
-fn main() -> ExitCode {
-    match run() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExitCode(u8);
+
+impl ExitCode {
+    const SUCCESS: Self = Self(0);
+    const FAILURE: Self = Self(1);
+
+    const fn of(code: u8) -> Self {
+        Self(code)
+    }
+
+    const fn code(self) -> u8 {
+        self.0
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(report_exit(run()).code())
+}
+
+fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {
+    match outcome {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("{}", error_text(&error));
+            let _ = writeln!(std::io::stderr(), "{}", error_text(&error));
             ExitCode::FAILURE
         }
     }
@@ -550,8 +569,8 @@ fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {
     print!("{}", report.render());
     match report.outcome() {
         RunOutcome::Complete => Ok(ExitCode::SUCCESS),
-        RunOutcome::Parked => Ok(ExitCode::from(EXIT_PARKED)),
-        RunOutcome::BudgetExceeded => Ok(ExitCode::from(EXIT_BUDGET)),
+        RunOutcome::Parked => Ok(ExitCode::of(EXIT_PARKED)),
+        RunOutcome::BudgetExceeded => Ok(ExitCode::of(EXIT_BUDGET)),
         RunOutcome::Halted => anyhow::bail!(
             "run halted at task `{}`",
             report.halted_at.as_deref().unwrap_or("?")
@@ -1419,33 +1438,48 @@ mod tests {
         assert_eq!(error_text(&refused), "error: left\n  right");
     }
 
-    fn main_error_print(source: &str) -> Option<String> {
-        let code = upstroke::effects::production_code(source);
-        let signature = "fn main() -> ExitCode {";
+    fn fn_body_range(code: &str, signature: &str) -> Option<(usize, usize)> {
         let open = code.find(signature)? + signature.len() - 1;
         let mut depth = 0_usize;
-        let mut close = None;
         for (at, byte) in code.bytes().enumerate().skip(open) {
             if byte == b'{' {
                 depth += 1;
             } else if byte == b'}' {
                 depth -= 1;
                 if depth == 0 {
-                    close = Some(at);
-                    break;
+                    return Some((open, at));
                 }
             }
         }
-        let body = code.get(open..=close?)?;
-        if !body.contains("run()") || body.matches("!(").count() != 1 {
-            return None;
-        }
-        let whole_body = source
-            .get(open..=close?)?
+        None
+    }
+
+    fn main_error_print(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let (main_open, main_close) =
+            fn_body_range(&code, "fn main() -> std::process::ExitCode {")?;
+        let main_whole = source
+            .get(main_open..=main_close)?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let expected = "{ match run() { Ok(code) => code, Err(error) => { eprintln!(\"{}\", error_text(&error)); ExitCode::FAILURE } } }";
+        if main_whole != "{ std::process::ExitCode::from(report_exit(run()).code()) }" {
+            return None;
+        }
+        let (open, close) = fn_body_range(
+            &code,
+            "fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {",
+        )?;
+        let body = code.get(open..=close)?;
+        if body.matches("!(").count() != 1 {
+            return None;
+        }
+        let whole_body = source
+            .get(open..=close)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = "{ match outcome { Ok(code) => code, Err(error) => { let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error)); ExitCode::FAILURE } } }";
         if whole_body != expected {
             return None;
         }
@@ -1462,10 +1496,8 @@ mod tests {
         )
         .expect("read this file");
         let source = source.replace("\r\n", "\n");
-        assert_eq!(
-            main_error_print(&source).as_deref(),
-            Some("eprintln!(\"{}\", error_text(&error));")
-        );
+        let expected_line = "let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error));";
+        assert_eq!(main_error_print(&source).as_deref(), Some(expected_line));
 
         let injected = source.replacen(
             "        Err(error) => {\n",
@@ -1475,29 +1507,40 @@ mod tests {
         assert_ne!(injected, source, "nothing was injected");
         assert!(
             main_error_print(&injected).is_none(),
+            "a raw print in `report_exit` went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {{\n                return ExitCode::FAILURE;\n            }}\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a second write to stderr in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a write through std::io::Write in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            "    std::process::ExitCode::from(report_exit(run()).code())\n",
+            "    eprintln!(\"raw\");\n    std::process::ExitCode::from(report_exit(run()).code())\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
             "a raw print in `main` went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {\n                return ExitCode::FAILURE;\n            }\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a second write to stderr in main went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a write through std::io::Write in main went unseen"
         );
     }
 
@@ -2003,6 +2046,235 @@ mod tests {
             assert!(
                 !refresh_supplies_the_process_snapshot(&injected),
                 "{what} went unseen"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::path::Path;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use std::time::Instant;
+
+        const CHILD_MODE: &str = "PR576_CLI_DETACHED_STDERR_CHILD";
+        const CHILD_REPO: &str = "PR576_CLI_DETACHED_STDERR_REPO";
+
+        if std::env::var_os(CHILD_MODE).is_some() {
+            // Wait until the parent has arranged the stderr pipe (kept open or closed)
+            // so the closed-pipe case has no scheduling race against wait_on_block_secs.
+            std::io::stdin()
+                .read_exact(&mut [0])
+                .expect("parent ready signal");
+            let repo = PathBuf::from(std::env::var_os(CHILD_REPO).expect("child repo"));
+            std::env::set_current_dir(&repo).expect("chdir repo");
+            let cli = Cli::try_parse_from(["upstroke", "run", "plan.md"]).expect("parse cli");
+            let code = report_exit(run_wired(cli.command, &mut upstroke::agent::proc::NoHooks));
+            std::process::exit(i32::from(code.code()));
+        }
+
+        fn open_owned_dir(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+        }
+
+        struct OwnedTempDir {
+            path: PathBuf,
+            handle: std::fs::File,
+        }
+
+        impl OwnedTempDir {
+            fn create_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+                let path = parent.join(format!("{prefix}-{}", upstroke::ulid::ulid()));
+                std::fs::create_dir(&path)?;
+                let handle = open_owned_dir(&path)?;
+                Ok(Self { path, handle })
+            }
+        }
+
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let Ok(orig) = self.handle.metadata() else {
+                    return;
+                };
+                let Ok(current) = open_owned_dir(&self.path) else {
+                    return;
+                };
+                let Ok(cur) = current.metadata() else {
+                    return;
+                };
+                if orig.dev() == cur.dev() && orig.ino() == cur.ino() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        fn create_colon_free_bin_dir(prefix: &str) -> OwnedTempDir {
+            let candidates = [
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+            ];
+            for base in candidates {
+                if base.as_os_str().as_encoded_bytes().contains(&b':') {
+                    continue;
+                }
+                if let Ok(dir) = OwnedTempDir::create_in(&base, prefix) {
+                    return dir;
+                }
+            }
+            panic!("could not create a colon-free directory for the stub claude binary");
+        }
+
+        for close in [false, true] {
+            let label = if close { "closed" } else { "open" };
+            let work = OwnedTempDir::create_in(
+                &std::env::temp_dir(),
+                &format!("upstroke-pr576-cli-stderr-{label}"),
+            )
+            .expect("create owned fixture directory");
+            let stub_dir = create_colon_free_bin_dir(&format!("upstroke-pr576-bin-{label}"));
+            let root = &work.path;
+            let repo = root.join("repo");
+            let home = root.join("home");
+            std::fs::create_dir(&repo).expect("create repo");
+            std::fs::create_dir(&home).expect("create home");
+
+            let stub = stub_dir.path.join("claude");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   --version) echo '2.1.0' ;;\n\
+                   --help) echo '-p --output-format --model --settings --setting-sources --permission-mode --effort low medium high xhigh max' ;;\n\
+                   *'auth status'*) echo '{\"loggedIn\":true}' ;;\n\
+                   *) echo '{\"result\":\"UPSTROKE-QUESTION: Which widget?\"}' ;;\n\
+                 esac\n",
+            )
+            .expect("write stub claude");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            std::fs::write(
+                repo.join("plan.md"),
+                "## Implement widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nImplement it.\n",
+            )
+            .expect("write plan");
+            std::fs::write(
+                repo.join("upstroke.toml"),
+                "[routing]\nimplement = { chain = [\"mid\"] }\nreview = { enabled = false }\n\
+                 [[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n\
+                 [interaction]\nwait_on_block_secs = 1\n",
+            )
+            .expect("write config");
+
+            let mut path_entries = vec![stub_dir.path.clone()];
+            for entry in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                if !entry.as_os_str().is_empty()
+                    && !entry.as_os_str().as_encoded_bytes().contains(&b':')
+                {
+                    path_entries.push(entry);
+                }
+            }
+            for fallback in [Path::new("/usr/bin"), Path::new("/bin")] {
+                if !path_entries.iter().any(|p| p == fallback) {
+                    path_entries.push(fallback.to_path_buf());
+                }
+            }
+            let path_env = std::env::join_paths(&path_entries).expect("join colon-free PATH");
+
+            for args in [
+                &["init", "-qb", "main"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@example.test"],
+                &["add", "."],
+                &["commit", "-qm", "seed"],
+            ] {
+                let st = ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env_clear()
+                    .env("PATH", &path_env)
+                    .env("HOME", &home)
+                    .env("TMPDIR", root)
+                    .env("LC_ALL", "C")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .expect("run git");
+                assert!(st.success(), "git {args:?} failed: {st}");
+            }
+
+            let mut child = ProcessCommand::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &home)
+                .env("TMPDIR", root)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(CHILD_MODE, label)
+                .env(CHILD_REPO, &repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn child");
+
+            let stderr_reader = if close {
+                drop(child.stderr.take());
+                None
+            } else {
+                let mut stderr = child.stderr.take().expect("child stderr");
+                Some(std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                }))
+            };
+
+            let mut stdin = child.stdin.take().expect("child stdin");
+            stdin.write_all(b"g").expect("release child");
+            drop(stdin);
+
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let status = loop {
+                if let Some(st) = child.try_wait().expect("try_wait") {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let captured = stderr_reader
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    panic!("child did not exit before deadline (close={close}):\n{captured}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let captured = stderr_reader
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !close {
+                assert!(
+                    captured.contains("Nobody is attached to this run")
+                        && captured.contains("no answer arrived for"),
+                    "open-stderr control missed detached wait messages:\n{captured}"
+                );
+            }
+            assert_eq!(
+                status.code(),
+                Some(if close { 1 } else { i32::from(EXIT_PARKED) }),
+                "unexpected exit code (close={close}):\n{captured}"
             );
         }
     }
