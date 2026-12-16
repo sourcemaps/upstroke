@@ -13,9 +13,10 @@ model review, escalates failures up a model chain, and commits only what passes 
 npm install -g upstroke
 ```
 
-Works with `npm`, `pnpm`, `yarn`, and `bun`. This package ships prebuilt native binaries via
-platform-scoped `optionalDependencies` and defines zero lifecycle scripts, so `--ignore-scripts`
-works without extra configuration.
+Supports installation with `npm`, `pnpm`, `yarn`, and `bun`; **Node.js 18+** is required at runtime
+for the `upstroke` launcher (even when installed with `pnpm`, `yarn`, or `bun`). This package ships
+prebuilt native binaries via platform-scoped `optionalDependencies` and defines zero lifecycle
+scripts, so `--ignore-scripts` works without extra configuration.
 
 Alternative installation options:
 
@@ -39,9 +40,12 @@ Node.js, download the Windows x64 archive from
 
 ## Runtime prerequisites
 
-Agent CLIs are user-level tools discovered by `upstroke connect` and are not declared as npm
-dependencies:
+These runtime prerequisites — including system tools (such as Node.js 18+ and Git 2.41+) and
+user-level agent CLIs discovered by `upstroke connect` — are not declared as npm dependencies:
 
+- **Node.js 18+** — required at runtime even when installed with `pnpm`, `yarn`, or `bun`, because
+  the `upstroke` launcher starts with `#!/usr/bin/env node` (matching `engines.node >=18` in
+  `package.json`)
 - **Git 2.41+** (Git 2.40 is refused)
 - **Claude Code** on `PATH`
 - **Codex CLI** for the default cross-family review plan (unless
@@ -69,19 +73,33 @@ dependencies:
 
 ## Unattended runs
 
-Node.js resets inherited ignored `SIGHUP` dispositions to default at startup and when spawning the
-native binary, so `nohup upstroke ...` invoked through the npm launcher does not survive a terminal
-close or SSH disconnect. The running attempt terminates mid-flight, though the run can be continued
-with `upstroke resume <run-id>`.
+Node.js resets inherited ignored `SIGHUP`, `SIGINT`, and `SIGQUIT` dispositions to default at
+startup and when spawning the native binary:
+
+- `nohup upstroke ...` invoked through the npm launcher does not survive a terminal close or SSH
+  disconnect (the running attempt terminates mid-flight, though the run can be continued with
+  `upstroke resume <run-id>`).
+- Likewise, in non-interactive shell scripts that ignore `SIGINT`/`SIGQUIT` for background jobs, a
+  terminal `Ctrl-C` terminates an npm-launched run even though it would spare a directly invoked
+  native binary.
 
 For unattended runs, use one of these alternatives:
 
-- Run inside `tmux` or `screen`.
-- Detach into a new session with `setsid` (for example:
-  `setsid upstroke run plan.md --budget 15 > run.log 2>&1 < /dev/null &`).
+- Run inside `tmux` or `screen` (Linux and macOS).
+- **Linux-only:** Detach into a new session with `setsid` (for example:
+  `setsid upstroke run plan.md --budget 15 > run.log 2>&1 < /dev/null &`). macOS does not ship
+  `setsid`; on macOS, run inside `tmux` or `screen`, manage the job with `launchd`, or invoke the
+  platform package's native binary directly under `nohup` (or install natively via Cargo or
+  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases)).
+- **macOS:** Manage the job with `launchd`.
 - Invoke the platform package's native binary directly under `nohup`, or install natively via Cargo
   (`cargo install upstroke --locked`) or
   [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
+
+**Stopping a run cleanly:** Send `SIGTERM` or `SIGINT` — **not** `SIGKILL` — to the launcher
+process. The launcher forwards `SIGTERM` and `SIGINT` to the native binary, whereas `SIGKILL`
+cannot be caught or forwarded, so sending `SIGKILL` to the launcher PID alone leaves the native
+`upstroke` engine running.
 
 ## Links and license
 
