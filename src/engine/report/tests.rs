@@ -1,5 +1,6 @@
+use super::topology::{amendment_row, interrupted_record, quoted};
 use super::*;
-use crate::events::FailureRecord;
+use crate::events::{self, FailureRecord};
 use crate::ir::{Question, QuestionId, QuestionKind, TaskId};
 use crate::ladder::FailureOrigin;
 
