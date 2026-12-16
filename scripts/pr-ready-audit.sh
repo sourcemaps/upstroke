@@ -563,13 +563,23 @@ audit_state() {
   done
   if ((hard)); then
     state=NOT-READY
-  elif [[ "$moved" == repairs || "$moved" == merge-edits:* ]]; then
+  elif [[ "$moved" == repairs || "$moved" == merge-edits:* || "$moved" == ledger-non-ascii ]]; then
     state=NEEDS-ATTEST
   elif ((manual)); then
     state=MANUAL
   else
     state=READY
   fi
+}
+
+# is_unquoted_ledger_name PATH: true when every byte of PATH is printable ASCII (0x20..=0x7E)
+# other than `"` and `\` -- the exact set Git prints without C-quoting under core.quotePath=true.
+# Any ledger path outside this set is classified as `ledger-non-ascii` (NEEDS-ATTEST with no
+# repair credit), so replacing porcelain `git log` with raw `-z` plumbing never loosens a quoted
+# ledger push from NEEDS-ATTEST to READY and never grants repair credit to one.
+is_unquoted_ledger_name() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[[:print:]]+$ && "$1" != *'"'* && "$1" != *'\'* ]]
 }
 
 # newest_per_name: reads "name<TAB>id<TAB>conclusion-or-status" lines, one per check run across
@@ -1228,81 +1238,89 @@ audit_one() {
           blockers+=("review-stale:gate-edit-with-merge-in")   # step 5: no exemption for a gate-editing pull request
         fi
       fi
+      # Walk non-merge commits in `$reviewed..$head` excluding `origin/$base` BEFORE checking
+      # `merge_edits`, so an unreadable ordinary commit still fails closed even if a merge commit
+      # was flagged as `merge_edits` (PR547-MERGE-VERDICT-SKIPS-UNREADABLE-COMMITS). Because
+      # `git rev-list --no-merges` never opens merge-commit trees, an edited merge whose own
+      # unique subtree is missing still completes this walk and classifies as `merge-edits:<sha>`.
+      #
+      # Every candidate commit is checked with `git merge-base --is-ancestor` against `$reviewed`
+      # and `origin/$base` (failing closed on exit status other than 0 or 1) so committer-date
+      # clock skew in Git's rev-list walk cannot leak a pre-review ancestor into the post-review
+      # set. Paths are read NUL-delimited through a temp file with plumbing `git diff-tree
+      # --no-renames -z` under `-c core.quotePath=false -c diff.relative=false -c diff.renames=false`
+      # and `--ignore-submodules=none`, so both endpoints of every rename are listed without
+      # C-quoting, subdirectory-relative stripping, or pathspec env-var interference, and trailing
+      # sentinels fail closed on any truncated read.
+      #
+      # A ledger path whose bytes are not unquoted printable ASCII (`is_unquoted_ledger_name`)
+      # sets `non_ascii_ledger=1` (`moved=ledger-non-ascii`): `audit_state` prints NEEDS-ATTEST
+      # (never loosening a quoted ledger push to READY) and `fixed` rows earn no repair credit
+      # (closing AUDIT-QUOTED-LEDGER-NAME-EARNS-REPAIR-CREDIT).
+      local commits_file paths_file c anc_rc commits_complete=0 any_touched=0 complete=0 non_ascii_ledger=0
+      commits_file="$(mktemp)"
+      paths_file="$(mktemp)"
+      if ! git rev-list --no-merges "$reviewed..$head" --not "origin/$base" > "$commits_file" \
+        || ! printf '/end-of-commits\n' >> "$commits_file"; then
+        rm -f "$commits_file" "$paths_file"
+        return 1
+      fi
+      while IFS= read -r c; do
+        if [[ "$c" == "/end-of-commits" ]]; then
+          commits_complete=1
+          break
+        fi
+        [[ -n "$c" ]] || continue
+        anc_rc=0
+        git merge-base --is-ancestor "$c" "$reviewed" || anc_rc=$?
+        if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
+        anc_rc=0
+        git merge-base --is-ancestor "$c" "origin/$base" || anc_rc=$?
+        if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
+        if ! git -c core.quotePath=false -c diff.relative=false -c diff.renames=false \
+          diff-tree --root --no-commit-id --no-renames --no-ext-diff --no-textconv \
+          --ignore-submodules=none --name-only -r -z "$c" >> "$paths_file"; then
+          rm -f "$commits_file" "$paths_file"
+          return 1
+        fi
+      done < "$commits_file"
+      if ((!commits_complete)) || ! printf '/end-of-touched-paths\0' >> "$paths_file"; then
+        rm -f "$commits_file" "$paths_file"
+        return 1
+      fi
+      # Which side of the ledger each touched path falls on, walked NUL-delimited from the file.
+      # Either ledger prefix, for the reason finding_file_count gives: `$reviewed..$head` is
+      # the caller's range and a head cut before 2026-09-12 carries the ledger at
+      # reviews/findings/. reviews/FINDINGS.md is the closed ledger FILE and is a separate name,
+      # differing from the moved directory only in case.
+      outside=0
+      while IFS= read -r -d '' t; do
+        if [[ "$t" == "/end-of-touched-paths" ]]; then
+          complete=1
+          break
+        fi
+        any_touched=1
+        if [[ "$t" == findings/* || "$t" == reviews/findings/* || "$t" == reviews/FINDINGS.md ]]; then
+          is_unquoted_ledger_name "$t" || non_ascii_ledger=1
+          continue
+        fi
+        outside=1
+        break
+      done < "$paths_file"
+      rm -f "$commits_file" "$paths_file"
+      if ((!outside && !complete)); then
+        return 1
+      fi
       if [[ -n "$merge_edits" ]]; then
         moved="merge-edits:${merge_edits:0:7}"
+      elif ((!any_touched)); then
+        moved="merges-only"
+      elif ((outside)); then
+        moved="repairs"
+      elif ((non_ascii_ledger)); then
+        moved="ledger-non-ascii"
       else
-        # Walk non-merge commits in `$reviewed..$head` excluding `origin/$base` and list EVERY
-        # touched path with `--no-renames` so a move from outside the ledger into `findings/`,
-        # `reviews/findings/`, or `reviews/FINDINGS.md` reports BOTH its deleted source and its
-        # added destination.
-        #
-        # `merge_edits` is checked first above so an already-classified edited merge never enters
-        # this walk. Each candidate commit is checked with `git merge-base --is-ancestor` against
-        # `$reviewed` and `origin/$base` so committer-date clock skew in Git's rev-list walk
-        # cannot leak an ancestor already present before review into the post-review set. Paths
-        # are read NUL-delimited through a temp file with `-c core.quotePath=false`,
-        # `-c diff.relative=false`, `-c diff.renames=false`, and `-c diff.ignoreSubmodules=none`
-        # so C-quoting, subdirectory-relative output, rename/copy detection, and pathspec env vars
-        # cannot misclassify a path, and trailing sentinels fail closed on any truncated read.
-        local commits_file paths_file c anc_rc commits_complete=0 any_touched=0 complete=0
-        commits_file="$(mktemp)"
-        paths_file="$(mktemp)"
-        if ! git rev-list --no-merges "$reviewed..$head" --not "origin/$base" > "$commits_file" \
-          || ! printf '/end-of-commits\n' >> "$commits_file"; then
-          rm -f "$commits_file" "$paths_file"
-          return 1
-        fi
-        while IFS= read -r c; do
-          if [[ "$c" == "/end-of-commits" ]]; then
-            commits_complete=1
-            break
-          fi
-          [[ -n "$c" ]] || continue
-          anc_rc=0
-          git merge-base --is-ancestor "$c" "$reviewed" || anc_rc=$?
-          if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
-          anc_rc=0
-          git merge-base --is-ancestor "$c" "origin/$base" || anc_rc=$?
-          if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
-          if ! git -c core.quotePath=false -c diff.relative=false -c diff.renames=false \
-            -c diff.ignoreSubmodules=none \
-            diff-tree --root --no-commit-id --no-renames --no-ext-diff --no-textconv \
-            --name-only -r -z "$c" >> "$paths_file"; then
-            rm -f "$commits_file" "$paths_file"
-            return 1
-          fi
-        done < "$commits_file"
-        if ((!commits_complete)) || ! printf '/end-of-touched-paths\0' >> "$paths_file"; then
-          rm -f "$commits_file" "$paths_file"
-          return 1
-        fi
-        # Which side of the ledger each touched path falls on, walked NUL-delimited from the file.
-        # Either ledger prefix, for the reason finding_file_count gives: `$reviewed..$head` is
-        # the caller's range and a head cut before 2026-09-12 carries the ledger at
-        # reviews/findings/. reviews/FINDINGS.md is the closed ledger FILE and is a separate name,
-        # differing from the moved directory only in case.
-        outside=0
-        while IFS= read -r -d '' t; do
-          if [[ "$t" == "/end-of-touched-paths" ]]; then
-            complete=1
-            break
-          fi
-          any_touched=1
-          [[ "$t" == findings/* || "$t" == reviews/findings/* || "$t" == reviews/FINDINGS.md ]] && continue
-          outside=1
-          break
-        done < "$paths_file"
-        rm -f "$commits_file" "$paths_file"
-        if ((!outside && !complete)); then
-          return 1
-        fi
-        if ((!any_touched)); then
-          moved="merges-only"
-        elif ((outside)); then
-          moved="repairs"
-        else
-          moved="ledger-only"
-        fi
+        moved="ledger-only"
       fi
     fi
   fi
