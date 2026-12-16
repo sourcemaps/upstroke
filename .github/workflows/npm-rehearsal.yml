@@ -1,0 +1,1343 @@
+name: npm Rehearsal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'npm/**'
+      - '.github/workflows/npm-rehearsal.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-rehearsal-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  unit-tests:
+    name: npm Rehearsal / unit tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Run npm unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version && npm --version
+          node --test npm/test/shim.test.mjs npm/test/stage.test.mjs
+
+  build-archives:
+    name: npm Rehearsal / build archive (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            archive: upstroke-x86_64-unknown-linux-musl.tar.gz
+            binary: upstroke
+            format: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: upstroke-aarch64-apple-darwin.tar.gz
+            binary: upstroke
+            format: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: upstroke-x86_64-pc-windows-msvc.zip
+            binary: upstroke.exe
+            format: zip
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Install musl-tools
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Build release binary (Unix)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Build release binary (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          set -euo pipefail
+          cargo build --locked --release --target "${{ matrix.target }}"
+
+      - name: Stage flat archive members
+        shell: bash
+        env:
+          TARGET_TRIPLE: ${{ matrix.target }}
+          BINARY_NAME: ${{ matrix.binary }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/rehearsal-archive" "$RUNNER_TEMP/out"
+          mkdir -p "$RUNNER_TEMP/rehearsal-archive" "$RUNNER_TEMP/out"
+          cp "target/${TARGET_TRIPLE}/release/${BINARY_NAME}" "$RUNNER_TEMP/rehearsal-archive/${BINARY_NAME}"
+          if [[ "${RUNNER_OS:-}" != "Windows" ]]; then
+            chmod 0755 "$RUNNER_TEMP/rehearsal-archive/${BINARY_NAME}"
+            PYTHON_BIN="python3"
+          else
+            PYTHON_BIN="python"
+          fi
+          "$PYTHON_BIN" -I - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+
+          stage_dir = pathlib.Path(os.environ["RUNNER_TEMP"]) / "rehearsal-archive"
+          target = os.environ["TARGET_TRIPLE"]
+
+          for doc in ("LICENSE", "NOTICE"):
+              blob = subprocess.run(
+                  ["git", "show", f"HEAD:{doc}"],
+                  check=True,
+                  capture_output=True,
+              ).stdout
+              if not blob:
+                  raise SystemExit(f"git show HEAD:{doc} returned empty bytes")
+              if b"\r" in blob:
+                  raise SystemExit(f"git show HEAD:{doc} contains CR byte")
+              dest = stage_dir / doc
+              with open(dest, "wb") as fh:
+                  fh.write(blob)
+              if os.name != "nt":
+                  os.chmod(dest, 0o644)
+
+          rehearsal_notices = (
+              f"upstroke rehearsal THIRD-PARTY-NOTICES.txt ({target})\n"
+              "This file is a rehearsal-only placeholder notice used by npm-rehearsal.yml.\n"
+              "Real release third-party attribution is generated in release.yml.\n"
+          ).encode("utf-8")
+          notices_path = stage_dir / "THIRD-PARTY-NOTICES.txt"
+          with open(notices_path, "wb") as fh:
+              fh.write(rehearsal_notices)
+          if os.name != "nt":
+              os.chmod(notices_path, 0o644)
+          PY
+
+      - name: Pack flat archive (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf "$RUNNER_TEMP/out/${{ matrix.archive }}" \
+            -C "$RUNNER_TEMP/rehearsal-archive" \
+            upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Pack flat archive (macOS)
+        if: matrix.os == 'macos-latest'
+        shell: bash
+        run: |
+          set -euo pipefail
+          COPYFILE_DISABLE=1 tar \
+            -czf "$RUNNER_TEMP/out/${{ matrix.archive }}" \
+            -C "$RUNNER_TEMP/rehearsal-archive" \
+            upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Pack flat archive (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          ARCHIVE_NAME: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          python -I - <<'PY'
+          import os
+          import pathlib
+          import stat
+          import zipfile
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          stage_dir = runner_temp / "rehearsal-archive"
+          out_zip = runner_temp / "out" / os.environ["ARCHIVE_NAME"]
+          members = ["upstroke.exe", "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"]
+
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for member in sorted(members):
+                  data = (stage_dir / member).read_bytes()
+                  if not data:
+                      raise SystemExit(f"Archive member {member!r} is empty")
+                  info = zipfile.ZipInfo(filename=member, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.create_system = 3
+                  info.external_attr = (stat.S_IFREG | 0o644) << 16
+                  zf.writestr(info, data)
+          PY
+
+      - name: Upload rehearsal archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: rehearsal-archive-${{ matrix.target }}
+          path: ${{ runner.temp }}/out/${{ matrix.archive }}
+          retention-days: 1
+          if-no-files-found: error
+
+  stage-and-pack:
+    name: npm Rehearsal / stage & pack
+    needs: [unit-tests, build-archives]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Download built rehearsal archives
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rehearsal-archive-*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: true
+
+      - name: Synthesize non-runner target stub archives
+        shell: bash
+        run: |
+          set -euo pipefail
+          # All 3 E2E rehearsal runners (ubuntu-latest x64, macos-latest arm64,
+          # windows-latest x64) build and execute real compiled upstroke binaries.
+          # These 2 non-runner targets complete the 5-platform npm/platforms.json
+          # archive set required by npm/stage.mjs, using minimal 0755 stubs with
+          # valid executable binary magic headers (ELF for Linux arm64, 64-bit
+          # little-endian Mach-O for macOS x64) matching assertExpectedBinaryMagic.
+          for built in \
+            upstroke-x86_64-unknown-linux-musl.tar.gz \
+            upstroke-aarch64-apple-darwin.tar.gz \
+            upstroke-x86_64-pc-windows-msvc.zip; do
+            if [[ ! -s "$RUNNER_TEMP/archives/$built" ]]; then
+              echo "Missing built rehearsal archive: $RUNNER_TEMP/archives/$built" >&2
+              exit 1
+            fi
+          done
+
+          python3 -I - <<'PY'
+          import os
+          import pathlib
+          import shutil
+          import subprocess
+
+          runner_temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          archives_dir = runner_temp / "archives"
+          work_root = runner_temp / "stub-archives-work"
+          if work_root.exists():
+              shutil.rmtree(work_root)
+          work_root.mkdir(parents=True)
+
+          docs = {}
+          for doc in ("LICENSE", "NOTICE"):
+              blob = subprocess.run(
+                  ["git", "show", f"HEAD:{doc}"],
+                  check=True,
+                  capture_output=True,
+              ).stdout
+              if not blob or b"\r" in blob:
+                  raise SystemExit(f"Invalid LF git blob for {doc}")
+              docs[doc] = blob
+
+          stubs = [
+              (
+                  "aarch64-unknown-linux-musl",
+                  "upstroke-aarch64-unknown-linux-musl.tar.gz",
+                  b"\x7f\x45\x4c\x46\x02\x01\x01\x00"
+                  b"rehearsal-stub:aarch64-unknown-linux-musl\n",
+              ),
+              (
+                  "x86_64-apple-darwin",
+                  "upstroke-x86_64-apple-darwin.tar.gz",
+                  b"\xcf\xfa\xed\xfe\x07\x00\x00\x01"
+                  b"rehearsal-stub:x86_64-apple-darwin\n",
+              ),
+          ]
+
+          for target, archive_name, magic_payload in stubs:
+              stage_dir = work_root / target
+              stage_dir.mkdir(parents=True)
+
+              bin_path = stage_dir / "upstroke"
+              with open(bin_path, "wb") as fh:
+                  fh.write(magic_payload)
+              os.chmod(bin_path, 0o755)
+
+              for doc, blob in docs.items():
+                  doc_path = stage_dir / doc
+                  with open(doc_path, "wb") as fh:
+                      fh.write(blob)
+                  os.chmod(doc_path, 0o644)
+
+              notices_path = stage_dir / "THIRD-PARTY-NOTICES.txt"
+              notices = (
+                  f"upstroke rehearsal THIRD-PARTY-NOTICES.txt ({target} stub)\n"
+                  "This file is a rehearsal-only placeholder notice used by npm-rehearsal.yml.\n"
+                  "Real release third-party attribution is generated in release.yml.\n"
+              ).encode("utf-8")
+              with open(notices_path, "wb") as fh:
+                  fh.write(notices)
+              os.chmod(notices_path, 0o644)
+
+              out_archive = archives_dir / archive_name
+              subprocess.run(
+                  [
+                      "tar",
+                      "--sort=name",
+                      "--owner=0",
+                      "--group=0",
+                      "--numeric-owner",
+                      "-czf",
+                      str(out_archive),
+                      "-C",
+                      str(stage_dir),
+                      "upstroke",
+                      "LICENSE",
+                      "NOTICE",
+                      "THIRD-PARTY-NOTICES.txt",
+                  ],
+                  check=True,
+              )
+          PY
+
+      - name: Stage and pack npm packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ -z "$CARGO_VERSION" ]]; then
+            echo "Failed to extract [package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          REHEARSAL_VERSION="${CARGO_VERSION}-rehearsal.${GITHUB_RUN_NUMBER}"
+          echo "Staging rehearsal version: ${REHEARSAL_VERSION}"
+
+          # Do not pre-create --out: npm/stage.mjs refuses any pre-existing --out
+          # path and publishes atomically via a sibling temp directory.
+          rm -rf "$RUNNER_TEMP/staged"
+          node npm/stage.mjs \
+            --version "$REHEARSAL_VERSION" \
+            --archives "$RUNNER_TEMP/archives" \
+            --out "$RUNNER_TEMP/staged" \
+            --pack
+
+          echo "REHEARSAL_VERSION=${REHEARSAL_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Audit manifest, tarballs, and dry-run publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          'use strict';
+          const assert = require('node:assert/strict');
+          const { execFileSync } = require('node:child_process');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const runnerTemp = process.env.RUNNER_TEMP;
+          const stagedDir = path.join(runnerTemp, 'staged');
+          const expectedVersion = process.env.REHEARSAL_VERSION;
+          assert.ok(expectedVersion, 'REHEARSAL_VERSION must be set');
+
+          const manifestPath = path.join(stagedDir, 'manifest.json');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+          assert.equal(manifest.version, expectedVersion);
+          assert.equal(manifest.distTag, 'next');
+          assert.ok(Array.isArray(manifest.packages), 'manifest.packages must be an array');
+          assert.equal(manifest.packages.length, 6, 'manifest must contain exactly 6 packages');
+
+          for (let i = 0; i < 5; i += 1) {
+            const pkg = manifest.packages[i];
+            assert.equal(pkg.role, 'platform', `packages[${i}] must have role "platform"`);
+            assert.ok(pkg.name.startsWith('@upstroke/cli-'), `unexpected platform name: ${pkg.name}`);
+            assert.equal(pkg.version, expectedVersion);
+            assert.ok(typeof pkg.tarball === 'string' && pkg.tarball.endsWith('.tgz'));
+            assert.ok(typeof pkg.integrity === 'string' && pkg.integrity.startsWith('sha512-'));
+          }
+
+          const mainPkg = manifest.packages[5];
+          assert.equal(mainPkg.name, 'upstroke');
+          assert.equal(mainPkg.role, 'main');
+          assert.equal(mainPkg.version, expectedVersion);
+          assert.ok(typeof mainPkg.tarball === 'string' && mainPkg.tarball.endsWith('.tgz'));
+          assert.ok(typeof mainPkg.integrity === 'string' && mainPkg.integrity.startsWith('sha512-'));
+
+          const emptyNpmrc = path.join(runnerTemp, 'dry-run-empty.npmrc');
+          fs.writeFileSync(emptyNpmrc, '', { encoding: 'utf8', mode: 0o600 });
+          const npmCacheDir = path.join(runnerTemp, 'dry-run-npm-cache');
+          fs.mkdirSync(npmCacheDir, { recursive: true });
+
+          const dryRunEnv = { ...process.env };
+          for (const key of Object.keys(dryRunEnv)) {
+            if (/^npm_config_/i.test(key)) {
+              delete dryRunEnv[key];
+            }
+          }
+          dryRunEnv.npm_config_cache = npmCacheDir;
+          dryRunEnv.npm_config_userconfig = emptyNpmrc;
+          dryRunEnv.npm_config_update_notifier = 'false';
+          dryRunEnv.npm_config_fund = 'false';
+          dryRunEnv.npm_config_audit = 'false';
+
+          for (const pkg of manifest.packages) {
+            const tgzPath = path.join(stagedDir, pkg.tarball);
+            assert.ok(fs.existsSync(tgzPath), `Missing packed tarball: ${tgzPath}`);
+
+            const listing = execFileSync('tar', ['-tvzf', tgzPath], { encoding: 'utf8' });
+            const lines = listing.trim().split(/\r?\n/).filter(Boolean);
+            const entriesByName = new Map();
+            for (const line of lines) {
+              const fields = line.trim().split(/\s+/);
+              const mode = fields[0];
+              const memberName = fields[fields.length - 1];
+              entriesByName.set(memberName, mode);
+            }
+
+            for (const required of [
+              'package/LICENSE',
+              'package/NOTICE',
+              'package/README.md',
+              'package/package.json',
+            ]) {
+              assert.ok(
+                entriesByName.has(required),
+                `${pkg.name} tarball missing required member ${required}:\n${listing}`
+              );
+            }
+
+            if (pkg.role === 'platform') {
+              assert.ok(
+                entriesByName.has('package/THIRD-PARTY-NOTICES.txt'),
+                `${pkg.name} platform tarball missing package/THIRD-PARTY-NOTICES.txt:\n${listing}`
+              );
+              const binMember = `package/${pkg.binaryPath}`;
+              assert.ok(
+                entriesByName.has(binMember),
+                `${pkg.name} platform tarball missing ${binMember}:\n${listing}`
+              );
+              if (pkg.os !== 'win32') {
+                const binMode = entriesByName.get(binMember);
+                assert.match(
+                  binMode,
+                  /^-rwxr-xr-x/,
+                  `${pkg.name} Unix binary ${binMember} must be executable (0755), got ${binMode}`
+                );
+              }
+            } else {
+              const shimMode = entriesByName.get('package/bin/upstroke.js');
+              assert.ok(shimMode, `upstroke tarball missing package/bin/upstroke.js:\n${listing}`);
+              assert.match(
+                shimMode,
+                /^-rwxr-xr-x/,
+                `upstroke launcher package/bin/upstroke.js must be executable (0755), got ${shimMode}`
+              );
+            }
+
+            execFileSync(
+              'npm',
+              [
+                'publish',
+                '--dry-run',
+                tgzPath,
+                '--registry',
+                'http://127.0.0.1:4873',
+                '--tag',
+                manifest.distTag,
+                '--userconfig',
+                emptyNpmrc,
+              ],
+              {
+                env: dryRunEnv,
+                stdio: 'inherit',
+              }
+            );
+          }
+
+          console.log('Manifest, tarballs, and npm publish --dry-run verified for all 6 packages.');
+          NODE
+
+      - name: Upload staged npm tarballs and manifest
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: npm-rehearsal-staged
+          path: |
+            ${{ runner.temp }}/staged/manifest.json
+            ${{ runner.temp }}/staged/tarballs/*.tgz
+          retention-days: 1
+          if-no-files-found: error
+
+  rehearsal-e2e:
+    name: npm Rehearsal / E2E (${{ matrix.os }})
+    needs: stage-and-pack
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Setup Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+
+      - name: Download staged npm artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: npm-rehearsal-staged
+          path: ${{ runner.temp }}/staged
+
+      - name: Install isolated rehearsal toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/rehearsal-tools"
+          mkdir -p "$RUNNER_TEMP/rehearsal-tools"
+          npm install --prefix "$RUNNER_TEMP/rehearsal-tools" --no-save verdaccio@6 pnpm@10 yarn@1 bun
+
+      - name: Run local Verdaccio E2E rehearsal
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            PYTHON_BIN="python"
+          else
+            PYTHON_BIN="python3"
+          fi
+          CARGO_VERSION="$("$PYTHON_BIN" -I -c '
+          import sys, tomllib
+          with open("Cargo.toml", "rb") as fh:
+              sys.stdout.write(tomllib.load(fh)["package"]["version"])
+          ' | tr -d '\r\n')"
+          export CARGO_VERSION
+
+          node - <<'NODE'
+          'use strict';
+          const assert = require('node:assert/strict');
+          const { spawn, spawnSync } = require('node:child_process');
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const { createRequire } = require('node:module');
+          const path = require('node:path');
+
+          const IS_WIN32 = process.platform === 'win32';
+          const REGISTRY_URL = 'http://127.0.0.1:4873';
+          const REPO_ROOT = process.cwd();
+          const RUNNER_TEMP = process.env.RUNNER_TEMP;
+          const CARGO_VERSION = (process.env.CARGO_VERSION || '').trim();
+
+          assert.ok(RUNNER_TEMP, 'RUNNER_TEMP must be set');
+          assert.ok(CARGO_VERSION, 'CARGO_VERSION must be set');
+
+          const stagedDir = path.join(RUNNER_TEMP, 'staged');
+          const toolsDir = path.join(RUNNER_TEMP, 'rehearsal-tools');
+          const manifest = JSON.parse(fs.readFileSync(path.join(stagedDir, 'manifest.json'), 'utf8'));
+          const platforms = JSON.parse(
+            fs.readFileSync(path.join(REPO_ROOT, 'npm', 'platforms.json'), 'utf8')
+          );
+
+          assert.equal(manifest.packages.length, 6, 'Expected 6 staged packages in manifest.json');
+          for (let i = 0; i < 5; i += 1) {
+            assert.equal(manifest.packages[i].role, 'platform');
+          }
+          assert.equal(manifest.packages[5].name, 'upstroke');
+          assert.equal(manifest.packages[5].role, 'main');
+
+          const hostPlatform = platforms.find(
+            (entry) => entry.os === process.platform && entry.cpu === process.arch
+          );
+          assert.ok(
+            hostPlatform,
+            `Host platform ${process.platform}/${process.arch} not found in npm/platforms.json`
+          );
+
+          function buildIsolatedEnv(extra = {}, prependPath = []) {
+            const env = {};
+            for (const [key, value] of Object.entries(process.env)) {
+              if (value === undefined) continue;
+              if (key === 'NODE_PATH') continue;
+              if (/^(npm_config_|pnpm_config_|yarn_|bun_install)/i.test(key)) continue;
+              env[key] = value;
+            }
+            const pathKey = IS_WIN32 && !('PATH' in env) && 'Path' in env ? 'Path' : 'PATH';
+            const currentPath = env[pathKey] || '';
+            const merged = [
+              path.dirname(process.execPath),
+              ...prependPath,
+              ...currentPath.split(path.delimiter).filter(Boolean),
+            ];
+            env[pathKey] = [...new Set(merged)].join(path.delimiter);
+            for (const [key, value] of Object.entries(extra)) {
+              if (value === undefined) {
+                delete env[key];
+              } else {
+                env[key] = value;
+              }
+            }
+            return env;
+          }
+
+          function quoteCmdArg(arg) {
+            if (arg.length === 0) return '""';
+            if (/[\r\n]/.test(arg)) {
+              throw new Error(`Refusing newline in Windows cmd argument: ${JSON.stringify(arg)}`);
+            }
+            return `"${arg.replace(/"/g, '""')}"`;
+          }
+
+          function runExecutable(exePath, args, { cwd = REPO_ROOT, env, timeout = 120_000 } = {}) {
+            let result;
+            if (IS_WIN32 && /\.(cmd|bat)$/i.test(exePath)) {
+              const comspec = process.env.ComSpec || 'cmd.exe';
+              const commandLine = [exePath, ...args].map(quoteCmdArg).join(' ');
+              result = spawnSync(comspec, ['/d', '/s', '/c', `"${commandLine}"`], {
+                cwd,
+                env,
+                encoding: 'utf8',
+                timeout,
+                windowsVerbatimArguments: true,
+              });
+            } else {
+              result = spawnSync(exePath, args, {
+                cwd,
+                env,
+                encoding: 'utf8',
+                timeout,
+              });
+            }
+            if (result.error) {
+              throw new Error(
+                `Failed to spawn ${exePath} ${JSON.stringify(args)}: ${result.error.message}`
+              );
+            }
+            return result;
+          }
+
+          function assertSuccess(label, result) {
+            if (result.status !== 0 || result.signal !== null) {
+              throw new Error(
+                `${label} failed (status=${result.status}, signal=${result.signal})\n` +
+                  `--- stdout ---\n${result.stdout}\n--- stderr ---\n${result.stderr}`
+              );
+            }
+          }
+
+          function resolveNodePkgBin(pkgName, binKey) {
+            const pkgDir = path.join(toolsDir, 'node_modules', pkgName);
+            const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+            const rel = typeof pkgJson.bin === 'string' ? pkgJson.bin : pkgJson.bin[binKey];
+            assert.ok(rel, `Could not resolve bin.${binKey} for ${pkgName}`);
+            return path.resolve(pkgDir, rel);
+          }
+
+          function resolveNpmRunner() {
+            const nodeDir = path.dirname(process.execPath);
+            const candidates = [
+              path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+              path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
+            ];
+            for (const candidate of candidates) {
+              if (fs.existsSync(candidate)) {
+                return (args, opts) =>
+                  runExecutable(process.execPath, [candidate, ...args], opts);
+              }
+            }
+            const fallback = IS_WIN32 ? path.join(nodeDir, 'npm.cmd') : 'npm';
+            return (args, opts) => runExecutable(fallback, args, opts);
+          }
+
+          function resolveBunExecutable() {
+            const binDir = path.join(toolsDir, 'node_modules', '.bin');
+            const candidates = IS_WIN32
+              ? [
+                  path.join(toolsDir, 'node_modules', 'bun', 'bin', 'bun.exe'),
+                  path.join(binDir, 'bun.exe'),
+                  path.join(binDir, 'bun.cmd'),
+                ]
+              : [path.join(binDir, 'bun')];
+            for (const candidate of candidates) {
+              if (fs.existsSync(candidate)) {
+                return candidate;
+              }
+            }
+            throw new Error(`Could not locate isolated bun executable under ${toolsDir}`);
+          }
+
+          function findInstalledUpstroke(candidateDirs, label) {
+            const names = IS_WIN32
+              ? ['upstroke.exe', 'upstroke.cmd', 'upstroke.bat']
+              : ['upstroke'];
+            for (const dir of candidateDirs) {
+              for (const name of names) {
+                const candidate = path.join(dir, name);
+                if (fs.existsSync(candidate)) {
+                  return candidate;
+                }
+              }
+            }
+            const listed = candidateDirs.map((dir) => {
+              const entries = fs.existsSync(dir) ? fs.readdirSync(dir) : ['<missing>'];
+              return `${dir}: ${JSON.stringify(entries)}`;
+            });
+            throw new Error(
+              `Could not locate installed upstroke binary for ${label}; checked ${listed.join('; ')}`
+            );
+          }
+
+          function verifyInstalledBinary(label, binPath, extraPrepend = []) {
+            const env = buildIsolatedEnv({}, extraPrepend);
+
+            const ver = runExecutable(binPath, ['--version'], { cwd: REPO_ROOT, env });
+            assertSuccess(`${label}: upstroke --version`, ver);
+            assert.ok(
+              ver.stdout.includes(`upstroke ${CARGO_VERSION}`),
+              `${label}: expected stdout to include "upstroke ${CARGO_VERSION}", got ${JSON.stringify(ver.stdout)}`
+            );
+
+            const val = runExecutable(binPath, ['validate', 'fixtures/sample-plan.md'], {
+              cwd: REPO_ROOT,
+              env,
+            });
+            assertSuccess(`${label}: upstroke validate fixtures/sample-plan.md`, val);
+          }
+
+          async function sleep(ms) {
+            await new Promise((resolve) => setTimeout(resolve, ms));
+          }
+
+          async function runSigtermForwardingCheck(npmPrefix) {
+            const srcNodeModules = path.join(npmPrefix, 'lib', 'node_modules');
+            assert.ok(
+              fs.existsSync(srcNodeModules),
+              `Expected npm global node_modules at ${srcNodeModules}`
+            );
+
+            const sigtermDir = path.join(RUNNER_TEMP, 'sigterm-check');
+            fs.rmSync(sigtermDir, { recursive: true, force: true });
+            const dstNodeModules = path.join(sigtermDir, 'node_modules');
+            fs.mkdirSync(sigtermDir, { recursive: true });
+            fs.cpSync(srcNodeModules, dstNodeModules, { recursive: true });
+
+            const copiedShimPath = path.join(dstNodeModules, 'upstroke', 'bin', 'upstroke.js');
+            assert.ok(fs.existsSync(copiedShimPath), `Missing copied shim: ${copiedShimPath}`);
+            fs.accessSync(copiedShimPath, fs.constants.X_OK);
+
+            const resolvedPlatPkgJson = createRequire(copiedShimPath).resolve(
+              `${hostPlatform.packageName}/package.json`
+            );
+            const sigtermReal = fs.realpathSync(sigtermDir);
+            const platPkgReal = fs.realpathSync(resolvedPlatPkgJson);
+            assert.ok(
+              platPkgReal.startsWith(`${sigtermReal}${path.sep}`),
+              `Refusing to modify platform package outside scratch dir: ${platPkgReal}`
+            );
+
+            const probeBinPath = path.join(path.dirname(platPkgReal), 'bin', hostPlatform.binaryName);
+            assert.ok(fs.existsSync(probeBinPath), `Missing copied platform binary: ${probeBinPath}`);
+            fs.unlinkSync(probeBinPath);
+
+            const probeScript = [
+              '#!/usr/bin/env node',
+              "'use strict';",
+              'const safety = setTimeout(() => process.exit(98), 15000);',
+              "process.on('SIGTERM', () => {",
+              '  clearTimeout(safety);',
+              "  process.stdout.write('GOT_SIGTERM\\n', () => process.exit(42));",
+              '});',
+              "process.stdout.write('READY\\n');",
+              '',
+            ].join('\n');
+            fs.writeFileSync(probeBinPath, probeScript, { encoding: 'utf8', mode: 0o755 });
+            fs.chmodSync(probeBinPath, 0o755);
+
+            const outcome = await new Promise((resolve, reject) => {
+              const proc = spawn(copiedShimPath, [], {
+                cwd: sigtermDir,
+                env: buildIsolatedEnv(),
+                stdio: ['ignore', 'pipe', 'pipe'],
+                detached: true,
+              });
+
+              let stdout = '';
+              let stderr = '';
+              let sentTerm = false;
+              let settled = false;
+
+              const killGroup = () => {
+                if (typeof proc.pid === 'number') {
+                  try {
+                    process.kill(-proc.pid, 'SIGKILL');
+                  } catch {
+                    // Process group already exited.
+                  }
+                }
+                if (proc.exitCode === null && proc.signalCode === null) {
+                  try {
+                    proc.kill('SIGKILL');
+                  } catch {
+                    // Already exited.
+                  }
+                }
+                proc.stdout.destroy();
+                proc.stderr.destroy();
+              };
+
+              const timer = setTimeout(() => {
+                if (settled) return;
+                settled = true;
+                killGroup();
+                reject(
+                  new Error(
+                    `SIGTERM check timed out (sentTerm=${sentTerm}, stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`
+                  )
+                );
+              }, 15_000);
+
+              proc.stdout.setEncoding('utf8');
+              proc.stderr.setEncoding('utf8');
+
+              proc.stdout.on('data', (chunk) => {
+                stdout += chunk;
+                if (!sentTerm && stdout.includes('READY')) {
+                  sentTerm = true;
+                  proc.kill('SIGTERM');
+                }
+              });
+
+              proc.stderr.on('data', (chunk) => {
+                stderr += chunk;
+              });
+
+              proc.on('error', (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                killGroup();
+                reject(err);
+              });
+
+              proc.on('close', (code, signal) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ code, signal, stdout, stderr, sentTerm });
+              });
+            });
+
+            assert.equal(outcome.sentTerm, true, `Expected READY before SIGTERM: ${JSON.stringify(outcome)}`);
+            assert.equal(outcome.signal, null, `Expected normal exit code 42, got signal ${outcome.signal}`);
+            assert.equal(
+              outcome.code,
+              42,
+              `Expected shim exit code 42 after SIGTERM, got ${outcome.code} (stdout=${JSON.stringify(outcome.stdout)}, stderr=${JSON.stringify(outcome.stderr)})`
+            );
+            assert.ok(
+              outcome.stdout.includes('GOT_SIGTERM'),
+              `Expected GOT_SIGTERM in stdout, got ${JSON.stringify(outcome.stdout)}`
+            );
+          }
+
+          async function main() {
+            const runNpm = resolveNpmRunner();
+            const pnpmBin = resolveNodePkgBin('pnpm', 'pnpm');
+            const yarnBin = resolveNodePkgBin('yarn', 'yarn');
+            const verdaccioBin = resolveNodePkgBin('verdaccio', 'verdaccio');
+            const bunExe = resolveBunExecutable();
+
+            const emptyNpmrc = path.join(RUNNER_TEMP, 'e2e-empty.npmrc');
+            fs.writeFileSync(emptyNpmrc, '', { encoding: 'utf8', mode: 0o600 });
+
+            const verdaccioDir = path.join(RUNNER_TEMP, 'verdaccio');
+            fs.rmSync(verdaccioDir, { recursive: true, force: true });
+            fs.mkdirSync(path.join(verdaccioDir, 'storage'), { recursive: true });
+
+            const verdaccioConfigPath = path.join(verdaccioDir, 'config.yaml');
+            const verdaccioConfig = [
+              'storage: ./storage',
+              'listen: 127.0.0.1:4873',
+              'auth:',
+              '  htpasswd:',
+              '    file: ./htpasswd',
+              '    max_users: 100',
+              'uplinks: {}',
+              'packages:',
+              "  '@upstroke/*':",
+              '    access: $all',
+              '    publish: $authenticated',
+              '    unpublish: $authenticated',
+              "  'upstroke':",
+              '    access: $all',
+              '    publish: $authenticated',
+              '    unpublish: $authenticated',
+              "  '**':",
+              '    access: $all',
+              '',
+            ].join('\n');
+            fs.writeFileSync(verdaccioConfigPath, verdaccioConfig, 'utf8');
+
+            const verdaccioLogs = [];
+            const verdaccio = spawn(
+              process.execPath,
+              [verdaccioBin, '--config', verdaccioConfigPath],
+              {
+                cwd: verdaccioDir,
+                env: buildIsolatedEnv(),
+                stdio: ['ignore', 'pipe', 'pipe'],
+              }
+            );
+            verdaccio.stdout.setEncoding('utf8');
+            verdaccio.stderr.setEncoding('utf8');
+            verdaccio.stdout.on('data', (chunk) => verdaccioLogs.push(chunk));
+            verdaccio.stderr.on('data', (chunk) => verdaccioLogs.push(chunk));
+
+            const stopVerdaccio = async () => {
+              if (verdaccio.exitCode === null && verdaccio.signalCode === null) {
+                try {
+                  verdaccio.kill('SIGTERM');
+                } catch {
+                  // Already exited.
+                }
+                await new Promise((resolve) => {
+                  const killTimer = setTimeout(() => {
+                    if (verdaccio.exitCode === null && verdaccio.signalCode === null) {
+                      try {
+                        verdaccio.kill('SIGKILL');
+                      } catch {
+                        // Already exited.
+                      }
+                    }
+                    resolve();
+                  }, 5_000);
+                  killTimer.unref();
+                  verdaccio.once('close', () => {
+                    clearTimeout(killTimer);
+                    resolve();
+                  });
+                });
+              }
+              verdaccio.stdout.destroy();
+              verdaccio.stderr.destroy();
+            };
+
+            try {
+              // Wait for local Verdaccio loopback registry to respond on /-/ping.
+              const deadline = Date.now() + 30_000;
+              let ready = false;
+              while (Date.now() < deadline) {
+                if (verdaccio.exitCode !== null || verdaccio.signalCode !== null) {
+                  throw new Error(
+                    `Verdaccio exited early (code=${verdaccio.exitCode}, signal=${verdaccio.signalCode}):\n${verdaccioLogs.join('')}`
+                  );
+                }
+                try {
+                  const res = await fetch(`${REGISTRY_URL}/-/ping`);
+                  if (res.status === 200) {
+                    ready = true;
+                    break;
+                  }
+                } catch {
+                  // Still starting up.
+                }
+                await sleep(250);
+              }
+              if (!ready) {
+                throw new Error(
+                  `Timed out waiting for Verdaccio on ${REGISTRY_URL}/-/ping:\n${verdaccioLogs.join('')}`
+                );
+              }
+
+              // Register ephemeral local user and write mode-0600 rehearsal .npmrc.
+              const password = crypto.randomBytes(16).toString('hex');
+              const authRes = await fetch(
+                `${REGISTRY_URL}/-/user/org.couchdb.user:rehearsal`,
+                {
+                  method: 'PUT',
+                  headers: {
+                    'content-type': 'application/json',
+                    accept: 'application/json',
+                  },
+                  body: JSON.stringify({
+                    _id: 'org.couchdb.user:rehearsal',
+                    name: 'rehearsal',
+                    password,
+                    email: 'rehearsal@upstroke.local',
+                    type: 'user',
+                    roles: [],
+                    date: new Date().toISOString(),
+                  }),
+                }
+              );
+              const authText = await authRes.text();
+              assert.ok(
+                authRes.status === 201 || authRes.status === 200,
+                `Failed to register ephemeral Verdaccio user (HTTP ${authRes.status}): ${authText}\n${verdaccioLogs.join('')}`
+              );
+              const authJson = JSON.parse(authText);
+              assert.ok(
+                typeof authJson.token === 'string' && authJson.token.length > 0,
+                'Verdaccio registration response did not include a token'
+              );
+
+              const rehearsalNpmrc = path.join(RUNNER_TEMP, 'rehearsal.npmrc');
+              fs.writeFileSync(
+                rehearsalNpmrc,
+                `registry=${REGISTRY_URL}/\n//127.0.0.1:4873/:_authToken=${authJson.token}\n`,
+                { encoding: 'utf8', mode: 0o600 }
+              );
+              if (!IS_WIN32) {
+                fs.chmodSync(rehearsalNpmrc, 0o600);
+              }
+
+              // Publish all 6 tarballs in exact manifest order (5 platform packages first, upstroke last).
+              const publishCache = path.join(RUNNER_TEMP, 'e2e-publish-cache');
+              fs.mkdirSync(publishCache, { recursive: true });
+              const publishEnv = buildIsolatedEnv({
+                npm_config_cache: publishCache,
+                npm_config_update_notifier: 'false',
+                npm_config_fund: 'false',
+                npm_config_audit: 'false',
+              });
+              for (const pkg of manifest.packages) {
+                const tgzPath = path.join(stagedDir, pkg.tarball);
+                assert.ok(fs.existsSync(tgzPath), `Missing staged tarball: ${tgzPath}`);
+                const pubRes = runNpm(
+                  [
+                    'publish',
+                    tgzPath,
+                    '--registry',
+                    REGISTRY_URL,
+                    '--userconfig',
+                    rehearsalNpmrc,
+                    '--tag',
+                    'latest',
+                  ],
+                  { cwd: stagedDir, env: publishEnv }
+                );
+                assertSuccess(`npm publish ${pkg.name}`, pubRes);
+              }
+              console.log('Published all 6 rehearsal packages to local Verdaccio.');
+
+              // 1) npm global install (--ignore-scripts)
+              const npmPrefix = path.join(RUNNER_TEMP, 'e2e-npm-prefix');
+              const npmCache = path.join(RUNNER_TEMP, 'e2e-npm-cache');
+              fs.rmSync(npmPrefix, { recursive: true, force: true });
+              fs.mkdirSync(npmPrefix, { recursive: true });
+              fs.mkdirSync(npmCache, { recursive: true });
+
+              const npmInstallRes = runNpm(
+                [
+                  'install',
+                  '-g',
+                  'upstroke',
+                  '--ignore-scripts',
+                  '--registry',
+                  REGISTRY_URL,
+                  '--prefix',
+                  npmPrefix,
+                ],
+                {
+                  cwd: npmPrefix,
+                  env: buildIsolatedEnv({
+                    npm_config_cache: npmCache,
+                    npm_config_userconfig: emptyNpmrc,
+                    npm_config_update_notifier: 'false',
+                    npm_config_fund: 'false',
+                    npm_config_audit: 'false',
+                  }),
+                }
+              );
+              assertSuccess('npm install -g upstroke', npmInstallRes);
+
+              const npmBin = findInstalledUpstroke(
+                IS_WIN32 ? [npmPrefix, path.join(npmPrefix, 'bin')] : [path.join(npmPrefix, 'bin'), npmPrefix],
+                'npm'
+              );
+              verifyInstalledBinary('npm', npmBin);
+
+              const badFlagRes = runExecutable(npmBin, ['--definitely-not-a-flag'], {
+                cwd: REPO_ROOT,
+                env: buildIsolatedEnv(),
+              });
+              assert.equal(
+                badFlagRes.status,
+                2,
+                `Expected exit code 2 for unknown flag, got ${badFlagRes.status} (stderr=${JSON.stringify(badFlagRes.stderr)})`
+              );
+              console.log('Verified npm global install, validate, and exit code 2 passthrough.');
+
+              // 2) npm global install with --omit=optional diagnostic check
+              const omitPrefix = path.join(RUNNER_TEMP, 'e2e-npm-omit-prefix');
+              const omitCache = path.join(RUNNER_TEMP, 'e2e-npm-omit-cache');
+              fs.rmSync(omitPrefix, { recursive: true, force: true });
+              fs.mkdirSync(omitPrefix, { recursive: true });
+              fs.mkdirSync(omitCache, { recursive: true });
+
+              const omitInstallRes = runNpm(
+                [
+                  'install',
+                  '-g',
+                  'upstroke',
+                  '--omit=optional',
+                  '--ignore-scripts',
+                  '--registry',
+                  REGISTRY_URL,
+                  '--prefix',
+                  omitPrefix,
+                ],
+                {
+                  cwd: omitPrefix,
+                  env: buildIsolatedEnv({
+                    npm_config_cache: omitCache,
+                    npm_config_userconfig: emptyNpmrc,
+                    npm_config_update_notifier: 'false',
+                    npm_config_fund: 'false',
+                    npm_config_audit: 'false',
+                  }),
+                }
+              );
+              assertSuccess('npm install -g upstroke --omit=optional', omitInstallRes);
+
+              const omitBin = findInstalledUpstroke(
+                IS_WIN32 ? [omitPrefix, path.join(omitPrefix, 'bin')] : [path.join(omitPrefix, 'bin'), omitPrefix],
+                'npm (--omit=optional)'
+              );
+              const omitRunRes = runExecutable(omitBin, ['--version'], {
+                cwd: REPO_ROOT,
+                env: buildIsolatedEnv(),
+              });
+              assert.equal(
+                omitRunRes.status,
+                1,
+                `Expected exit code 1 with --omit=optional, got ${omitRunRes.status} (stderr=${JSON.stringify(omitRunRes.stderr)})`
+              );
+              assert.ok(
+                omitRunRes.stderr.includes('--omit=optional'),
+                `Expected --omit=optional in stderr:\n${omitRunRes.stderr}`
+              );
+              assert.ok(
+                omitRunRes.stderr.includes(hostPlatform.packageName),
+                `Expected ${hostPlatform.packageName} in stderr:\n${omitRunRes.stderr}`
+              );
+              assert.ok(
+                omitRunRes.stderr.includes('cargo install upstroke --locked'),
+                `Expected cargo install upstroke --locked in stderr:\n${omitRunRes.stderr}`
+              );
+              console.log('Verified --omit=optional missing-platform diagnostic.');
+
+              // 3) Unix SIGTERM forwarding against exact Verdaccio-installed shim
+              if (!IS_WIN32) {
+                await runSigtermForwardingCheck(npmPrefix);
+                console.log('Verified Unix SIGTERM forwarding via Verdaccio-installed shim.');
+              }
+
+              // 4) pnpm global install
+              const pnpmHome = path.join(RUNNER_TEMP, 'e2e-pnpm-home');
+              const pnpmStore = path.join(RUNNER_TEMP, 'e2e-pnpm-store');
+              const pnpmGlobalDir = path.join(RUNNER_TEMP, 'e2e-pnpm-global');
+              const pnpmWork = path.join(RUNNER_TEMP, 'e2e-pnpm-work');
+              for (const dir of [pnpmHome, pnpmStore, pnpmGlobalDir, pnpmWork]) {
+                fs.rmSync(dir, { recursive: true, force: true });
+                fs.mkdirSync(dir, { recursive: true });
+              }
+
+              const pnpmInstallRes = runExecutable(
+                process.execPath,
+                [
+                  pnpmBin,
+                  'add',
+                  '-g',
+                  'upstroke',
+                  '--ignore-scripts',
+                  `--config.registry=${REGISTRY_URL}`,
+                  `--config.store-dir=${pnpmStore}`,
+                  `--config.global-dir=${pnpmGlobalDir}`,
+                  `--config.global-bin-dir=${pnpmHome}`,
+                ],
+                {
+                  cwd: pnpmWork,
+                  env: buildIsolatedEnv(
+                    {
+                      PNPM_HOME: pnpmHome,
+                      npm_config_userconfig: emptyNpmrc,
+                    },
+                    [pnpmHome]
+                  ),
+                }
+              );
+              assertSuccess('pnpm add -g upstroke', pnpmInstallRes);
+
+              const pnpmBinPath = findInstalledUpstroke(
+                [pnpmHome, path.join(pnpmHome, 'bin')],
+                'pnpm'
+              );
+              verifyInstalledBinary('pnpm', pnpmBinPath, [pnpmHome]);
+              console.log('Verified pnpm global install.');
+
+              // 5) yarn global install
+              const yarnGlobalFolder = path.join(RUNNER_TEMP, 'e2e-yarn-global');
+              const yarnPrefix = path.join(RUNNER_TEMP, 'e2e-yarn-prefix');
+              const yarnCache = path.join(RUNNER_TEMP, 'e2e-yarn-cache');
+              const yarnWork = path.join(RUNNER_TEMP, 'e2e-yarn-work');
+              for (const dir of [yarnGlobalFolder, yarnPrefix, yarnCache, yarnWork]) {
+                fs.rmSync(dir, { recursive: true, force: true });
+                fs.mkdirSync(dir, { recursive: true });
+              }
+
+              const yarnInstallRes = runExecutable(
+                process.execPath,
+                [
+                  yarnBin,
+                  'global',
+                  'add',
+                  'upstroke',
+                  '--global-folder',
+                  yarnGlobalFolder,
+                  '--prefix',
+                  yarnPrefix,
+                  '--cache-folder',
+                  yarnCache,
+                  '--ignore-scripts',
+                  '--registry',
+                  REGISTRY_URL,
+                ],
+                {
+                  cwd: yarnWork,
+                  env: buildIsolatedEnv({
+                    npm_config_userconfig: emptyNpmrc,
+                  }),
+                }
+              );
+              assertSuccess('yarn global add upstroke', yarnInstallRes);
+
+              const yarnBinPath = findInstalledUpstroke(
+                [path.join(yarnPrefix, 'bin'), yarnPrefix],
+                'yarn'
+              );
+              verifyInstalledBinary('yarn', yarnBinPath);
+              console.log('Verified yarn global install.');
+
+              // 6) bun global install
+              const bunInstall = path.join(RUNNER_TEMP, 'e2e-bun-install');
+              const bunBinDir = path.join(bunInstall, 'bin');
+              const bunGlobalDir = path.join(bunInstall, 'install', 'global');
+              const bunCache = path.join(RUNNER_TEMP, 'e2e-bun-cache');
+              const bunWork = path.join(RUNNER_TEMP, 'e2e-bun-work');
+              const bunXdgConfig = path.join(RUNNER_TEMP, 'e2e-bun-xdg-config');
+              for (const dir of [
+                bunInstall,
+                bunBinDir,
+                bunGlobalDir,
+                bunCache,
+                bunWork,
+                bunXdgConfig,
+              ]) {
+                fs.rmSync(dir, { recursive: true, force: true });
+                fs.mkdirSync(dir, { recursive: true });
+              }
+
+              const bunfigContent = `[install]\nregistry = "${REGISTRY_URL}/"\n`;
+              fs.writeFileSync(path.join(bunWork, 'bunfig.toml'), bunfigContent, 'utf8');
+              fs.writeFileSync(path.join(bunXdgConfig, '.bunfig.toml'), bunfigContent, 'utf8');
+
+              const bunInstallRes = runExecutable(bunExe, ['add', '-g', 'upstroke'], {
+                cwd: bunWork,
+                env: buildIsolatedEnv(
+                  {
+                    BUN_INSTALL: bunInstall,
+                    BUN_INSTALL_BIN: bunBinDir,
+                    BUN_INSTALL_GLOBAL_DIR: bunGlobalDir,
+                    BUN_INSTALL_CACHE_DIR: bunCache,
+                    XDG_CONFIG_HOME: bunXdgConfig,
+                    npm_config_userconfig: emptyNpmrc,
+                  },
+                  [bunBinDir]
+                ),
+              });
+              assertSuccess('bun add -g upstroke', bunInstallRes);
+
+              const bunBinPath = findInstalledUpstroke([bunBinDir, bunInstall], 'bun');
+              verifyInstalledBinary('bun', bunBinPath, [bunBinDir]);
+              console.log('Verified bun global install.');
+            } finally {
+              await stopVerdaccio();
+            }
+          }
+
+          main().catch((err) => {
+            console.error(err && err.stack ? err.stack : String(err));
+            process.exit(1);
+          });
+          NODE
