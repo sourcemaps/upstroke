@@ -4,9 +4,13 @@
     clippy::disallowed_macros
 )]
 
+use std::fmt;
+use std::marker::PhantomData;
 use std::str::from_utf8;
 
 use serde::Deserialize;
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{self, Deserializer, MapAccess, SeqAccess, Visitor};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -302,12 +306,11 @@ impl TokenUsage {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    pub work: Token,
-    pub class: Token,
-    pub agent: Token,
-    pub model: Name,
-    pub expected: Option<UsdMicros>,
-    pub session: Option<Name>,
+    work: Token,
+    class: Token,
+    candidates: Candidates,
+    expected: Option<UsdMicros>,
+    session: Option<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -320,6 +323,7 @@ pub struct Binding {
 pub struct Grant {
     pub work: Token,
     pub grant: Token,
+    pub agent: Token,
     pub binding: Option<Binding>,
     pub at: Time,
     pub as_of: Option<Time>,
@@ -353,9 +357,11 @@ pub enum Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Close {
-    pub grant: Token,
-    pub outcome: Outcome,
-    pub cost: Option<UsdMicros>,
+    grant: Token,
+    outcome: Outcome,
+    cost: Option<UsdMicros>,
+    tokens: Option<TokenUsage>,
+    session: Option<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,12 +391,50 @@ pub enum CloseAnswer {
 }
 
 impl Request {
+    pub fn new(
+        work: Token,
+        class: Token,
+        candidates: Candidates,
+        expected: Option<UsdMicros>,
+        session: Option<Name>,
+    ) -> Option<Self> {
+        if session.is_some() && candidates.len() != 1 {
+            return None;
+        }
+        Some(Self {
+            work,
+            class,
+            candidates,
+            expected,
+            session,
+        })
+    }
+
+    pub fn work(&self) -> &Token {
+        &self.work
+    }
+
+    pub fn class(&self) -> &Token {
+        &self.class
+    }
+
+    pub fn candidates(&self) -> &Candidates {
+        &self.candidates
+    }
+
+    pub fn expected(&self) -> Option<UsdMicros> {
+        self.expected
+    }
+
+    pub fn session(&self) -> Option<&Name> {
+        self.session.as_ref()
+    }
+
     pub fn render(&self) -> String {
         let mut line = Line::open("request");
         line.text("work", Some(self.work.as_str()));
         line.text("class", Some(self.class.as_str()));
-        line.text("agent", Some(self.agent.as_str()));
-        line.name("model", "model_sha256", Some(&self.model));
+        line.candidates(&self.candidates);
         line.number("expected_usd_micros", self.expected.map(UsdMicros::get));
         line.name("session", "session_sha256", self.session.as_ref());
         line.close()
@@ -408,11 +452,52 @@ impl Answer {
 }
 
 impl Close {
+    pub fn new(
+        grant: Token,
+        outcome: Outcome,
+        cost: Option<UsdMicros>,
+        tokens: Option<TokenUsage>,
+        session: Option<Name>,
+    ) -> Option<Self> {
+        if outcome == Outcome::NotStarted && session.is_some() {
+            return None;
+        }
+        Some(Self {
+            grant,
+            outcome,
+            cost,
+            tokens,
+            session,
+        })
+    }
+
+    pub fn grant(&self) -> &Token {
+        &self.grant
+    }
+
+    pub fn outcome(&self) -> Outcome {
+        self.outcome
+    }
+
+    pub fn cost(&self) -> Option<UsdMicros> {
+        self.cost
+    }
+
+    pub fn tokens(&self) -> Option<TokenUsage> {
+        self.tokens
+    }
+
+    pub fn session(&self) -> Option<&Name> {
+        self.session.as_ref()
+    }
+
     pub fn render(&self) -> String {
         let mut line = Line::open("close");
         line.text("grant", Some(self.grant.as_str()));
         line.text("outcome", Some(self.outcome.word()));
         line.number("cost_usd_micros", self.cost.map(UsdMicros::get));
+        line.tokens("tokens", self.tokens);
+        line.name("session", "session_sha256", self.session.as_ref());
         line.time("resets_at", self.outcome.resets_at());
         line.close()
     }
@@ -436,6 +521,7 @@ impl Grant {
         let mut line = Line::open("grant");
         line.text("work", Some(self.work.as_str()));
         line.text("grant", Some(self.grant.as_str()));
+        line.text("agent", Some(self.agent.as_str()));
         line.name("pool", "pool_sha256", pool);
         line.text("profile", profile.map(Profile::as_str));
         line.time("at", Some(self.at));
@@ -553,9 +639,102 @@ impl Line {
         self.text(digest_member, digest);
     }
 
+    fn candidates(&mut self, candidates: &Candidates) {
+        self.member("candidates");
+        self.0.push('[');
+        for (index, candidate) in candidates.iter().enumerate() {
+            if index > 0 {
+                self.0.push(',');
+            }
+            let mut entry = ObjectBuf::open(&mut self.0);
+            entry.text("agent", Some(candidate.agent.as_str()));
+            entry.name("model", "model_sha256", Some(&candidate.model));
+            entry.close();
+        }
+        self.0.push(']');
+    }
+
+    fn tokens(&mut self, name: &str, value: Option<TokenUsage>) {
+        self.member(name);
+        let Some(usage) = value else {
+            self.0.push_str("null");
+            return;
+        };
+        let mut obj = ObjectBuf::open(&mut self.0);
+        obj.number("input", usage.input().map(TokenCount::get));
+        obj.number("output", usage.output().map(TokenCount::get));
+        obj.number(
+            "cache_creation_input",
+            usage.cache_creation_input().map(TokenCount::get),
+        );
+        obj.number(
+            "cache_read_input",
+            usage.cache_read_input().map(TokenCount::get),
+        );
+        obj.number(
+            "reasoning_output",
+            usage.reasoning_output().map(TokenCount::get),
+        );
+        obj.close();
+    }
+
     fn close(mut self) -> String {
         self.0.push('}');
         self.0
+    }
+}
+
+struct ObjectBuf<'a> {
+    out: &'a mut String,
+    has_members: bool,
+}
+
+impl<'a> ObjectBuf<'a> {
+    fn open(out: &'a mut String) -> Self {
+        out.push('{');
+        Self {
+            out,
+            has_members: false,
+        }
+    }
+
+    fn member(&mut self, name: &str) {
+        if self.has_members {
+            self.out.push(',');
+        }
+        self.has_members = true;
+        push_string(self.out, name);
+        self.out.push(':');
+    }
+
+    fn text(&mut self, name: &str, value: Option<&str>) {
+        self.member(name);
+        match value {
+            Some(text) => push_string(self.out, text),
+            None => self.out.push_str("null"),
+        }
+    }
+
+    fn number(&mut self, name: &str, value: Option<u64>) {
+        self.member(name);
+        match value {
+            Some(number) => self.out.push_str(&number.to_string()),
+            None => self.out.push_str("null"),
+        }
+    }
+
+    fn name(&mut self, member: &str, digest_member: &str, value: Option<&Name>) {
+        let (text, digest) = match value {
+            Some(Name(NameForm::Text(text))) => (Some(text.as_str()), None),
+            Some(Name(NameForm::Digest(digest))) => (None, Some(digest.as_str())),
+            None => (None, None),
+        };
+        self.text(member, text);
+        self.text(digest_member, digest);
+    }
+
+    fn close(self) {
+        self.out.push('}');
     }
 }
 
@@ -705,6 +884,85 @@ struct TypeProbe {
     kind: String,
 }
 
+/// A value read only from a JSON object: serde alone would also read a derived struct from a
+/// JSON array, by position.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let visitor = ObjectVisitor::<T>(PhantomData);
+        deserializer.deserialize_map(visitor).map(Self)
+    }
+}
+
+struct ObjectVisitor<T>(PhantomData<T>);
+
+impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+    type Value = T;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+        T::deserialize(MapAccessDeserializer::new(map))
+    }
+}
+
+struct BoundedCandidates(Vec<RawCandidate>);
+
+impl<'de> Deserialize<'de> for BoundedCandidates {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_seq(BoundedCandidatesVisitor)
+            .map(Self)
+    }
+}
+
+struct BoundedCandidatesVisitor;
+
+impl<'de> Visitor<'de> for BoundedCandidatesVisitor {
+    type Value = Vec<RawCandidate>;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON array of at most 16 candidate objects")
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let capacity = seq.size_hint().unwrap_or(0).min(MAX_CANDIDATES);
+        let mut items = Vec::with_capacity(capacity);
+        while let Some(Object(candidate)) = seq.next_element::<Object<RawCandidate>>()? {
+            if items.len() >= MAX_CANDIDATES {
+                return Err(de::Error::custom("too many candidates"));
+            }
+            items.push(candidate);
+        }
+        Ok(items)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCandidate {
+    agent: String,
+    #[serde(deserialize_with = "required")]
+    model: Option<String>,
+    #[serde(deserialize_with = "required")]
+    model_sha256: Option<String>,
+}
+
+impl RawCandidate {
+    fn checked(self) -> Result<Candidate, Refusal> {
+        let Some(model) = name(self.model, self.model_sha256)? else {
+            return Err(Refusal::Malformed);
+        };
+        Ok(Candidate {
+            agent: token(&self.agent)?,
+            model,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawRequest {
@@ -713,11 +971,7 @@ struct RawRequest {
     kind: String,
     work: String,
     class: String,
-    agent: String,
-    #[serde(deserialize_with = "required")]
-    model: Option<String>,
-    #[serde(deserialize_with = "required")]
-    model_sha256: Option<String>,
+    candidates: BoundedCandidates,
     #[serde(deserialize_with = "required")]
     expected_usd_micros: Option<u64>,
     #[serde(deserialize_with = "required")]
@@ -729,17 +983,18 @@ struct RawRequest {
 impl RawRequest {
     fn checked(self) -> Result<Request, Refusal> {
         header(self.protocol, &self.kind, "request")?;
-        let Some(model) = name(self.model, self.model_sha256)? else {
-            return Err(Refusal::Malformed);
-        };
-        Ok(Request {
-            work: token(&self.work)?,
-            class: token(&self.class)?,
-            agent: token(&self.agent)?,
-            model,
-            expected: dollars(self.expected_usd_micros)?,
-            session: name(self.session, self.session_sha256)?,
-        })
+        let candidates: Vec<Candidate> = self
+            .candidates
+            .0
+            .into_iter()
+            .map(RawCandidate::checked)
+            .collect::<Result<_, _>>()?;
+        let candidates = Candidates::new(candidates).ok_or(Refusal::Malformed)?;
+        let work = token(&self.work)?;
+        let class = token(&self.class)?;
+        let expected = dollars(self.expected_usd_micros)?;
+        let session = name(self.session, self.session_sha256)?;
+        Request::new(work, class, candidates, expected, session).ok_or(Refusal::Malformed)
     }
 }
 
@@ -751,6 +1006,7 @@ struct RawGrant {
     kind: String,
     work: String,
     grant: String,
+    agent: String,
     #[serde(deserialize_with = "required")]
     pool: Option<String>,
     #[serde(deserialize_with = "required")]
@@ -792,6 +1048,39 @@ struct RawDeny {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RawTokenUsage {
+    #[serde(deserialize_with = "required")]
+    input: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    output: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    cache_creation_input: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    cache_read_input: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    reasoning_output: Option<u64>,
+}
+
+impl RawTokenUsage {
+    fn checked(self) -> Result<TokenUsage, Refusal> {
+        let input = token_count(self.input)?;
+        let output = token_count(self.output)?;
+        let cache_creation_input = token_count(self.cache_creation_input)?;
+        let cache_read_input = token_count(self.cache_read_input)?;
+        let reasoning_output = token_count(self.reasoning_output)?;
+        TokenUsage::new(
+            input,
+            output,
+            cache_creation_input,
+            cache_read_input,
+            reasoning_output,
+        )
+        .ok_or(Refusal::Malformed)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawClose {
     protocol: u32,
     #[serde(rename = "type")]
@@ -800,6 +1089,12 @@ struct RawClose {
     outcome: String,
     #[serde(deserialize_with = "required")]
     cost_usd_micros: Option<u64>,
+    #[serde(deserialize_with = "required")]
+    tokens: Option<Object<RawTokenUsage>>,
+    #[serde(deserialize_with = "required")]
+    session: Option<String>,
+    #[serde(deserialize_with = "required")]
+    session_sha256: Option<String>,
     #[serde(deserialize_with = "required")]
     resets_at: Option<String>,
 }
@@ -826,6 +1121,7 @@ impl RawGrant {
         Ok(Grant {
             work: token(&self.work)?,
             grant: token(&self.grant)?,
+            agent: token(&self.agent)?,
             binding,
             at: time(&self.at)?,
             as_of: optional_time(self.as_of)?,
@@ -870,11 +1166,11 @@ impl RawClose {
             ("unknown", None) => Outcome::Unknown,
             _ => return Err(Refusal::Malformed),
         };
-        Ok(Close {
-            grant: token(&self.grant)?,
-            outcome,
-            cost: dollars(self.cost_usd_micros)?,
-        })
+        let grant = token(&self.grant)?;
+        let cost = dollars(self.cost_usd_micros)?;
+        let tokens = self.tokens.map(|Object(raw)| raw.checked()).transpose()?;
+        let session = name(self.session, self.session_sha256)?;
+        Close::new(grant, outcome, cost, tokens, session).ok_or(Refusal::Malformed)
     }
 }
 
@@ -903,6 +1199,13 @@ fn token(text: &str) -> Result<Token, Refusal> {
 fn dollars(micros: Option<u64>) -> Result<Option<UsdMicros>, Refusal> {
     match micros {
         Some(micros) => UsdMicros::new(micros).map(Some).ok_or(Refusal::Malformed),
+        None => Ok(None),
+    }
+}
+
+fn token_count(count: Option<u64>) -> Result<Option<TokenCount>, Refusal> {
+    match count {
+        Some(count) => TokenCount::new(count).map(Some).ok_or(Refusal::Malformed),
         None => Ok(None),
     }
 }
@@ -983,9 +1286,10 @@ mod tests {
             ("type", "\"request\""),
             ("work", "\"w-1\""),
             ("class", "\"build\""),
-            ("agent", "\"claude\""),
-            ("model", "\"claude-opus\""),
-            ("model_sha256", "null"),
+            (
+                "candidates",
+                r#"[{"agent":"claude","model":"claude-opus","model_sha256":null}]"#,
+            ),
             ("expected_usd_micros", "null"),
             ("session", "null"),
             ("session_sha256", "null"),
@@ -998,6 +1302,7 @@ mod tests {
             ("type", "\"grant\""),
             ("work", "\"w-1\""),
             ("grant", "\"g-1\""),
+            ("agent", "\"claude\""),
             ("pool", "\"claude-max-b\""),
             ("pool_sha256", "null"),
             ("profile", "null"),
@@ -1047,6 +1352,9 @@ mod tests {
             ("grant", "\"g-1\""),
             ("outcome", "\"held\""),
             ("cost_usd_micros", "null"),
+            ("tokens", "null"),
+            ("session", "null"),
+            ("session_sha256", "null"),
             ("resets_at", "null"),
         ])
     }
@@ -1103,15 +1411,19 @@ mod tests {
     }
 
     fn listed_request() -> Request {
-        let listed = |text: &str| Token::new(text).expect("a listed token");
-        Request {
-            work: listed("w-1"),
-            class: listed("build"),
-            agent: listed("claude"),
+        let candidates = Candidates::new(vec![Candidate {
+            agent: listed_token("claude"),
             model: Name::of("claude-opus"),
-            expected: None,
-            session: None,
-        }
+        }])
+        .expect("one listed candidate");
+        Request::new(
+            listed_token("w-1"),
+            listed_token("build"),
+            candidates,
+            None,
+            None,
+        )
+        .expect("a listed request")
     }
 
     fn members_of_each_type() -> [Vec<(&'static str, String)>; 7] {
@@ -1166,6 +1478,7 @@ mod tests {
         Grant {
             work: listed_token("w-1"),
             grant: listed_token("g-1"),
+            agent: listed_token("claude"),
             binding: Some(Binding { pool, profile }),
             at: listed_time(1_796_706_000),
             as_of: None,
@@ -1249,9 +1562,15 @@ mod tests {
         let request = request_members();
         let model_digest = quoted(&Name::of("claude-opus").sha256());
         let past = quoted(&"s".repeat(1_025));
+        let model_both = format!(
+            r#"[{{"agent":"claude","model":"claude-opus","model_sha256":{model_digest}}}]"#
+        );
+        let model_neither = r#"[{"agent":"claude","model":null,"model_sha256":null}]"#;
+        let model_past = format!(r#"[{{"agent":"claude","model":{past},"model_sha256":null}}]"#);
         let refused = [
-            with_member(&request, "model_sha256", &model_digest),
-            with_member(&request, "model", "null"),
+            with_member(&request, "candidates", &model_both),
+            with_member(&request, "candidates", model_neither),
+            with_member(&request, "candidates", &model_past),
             with_member(&request, "session", &past),
         ];
         for members in refused {
@@ -1265,11 +1584,11 @@ mod tests {
 
         let line = member_line(&request);
         let read = parse_request(line.as_bytes()).expect("model alone");
-        assert_eq!(read.model, Name::of("claude-opus"));
+        assert_eq!(read.candidates().first().model, Name::of("claude-opus"));
         let fits = quoted(&"s".repeat(1_024));
         let line = member_line(&with_member(&request, "session", &fits));
         let read = parse_request(line.as_bytes()).expect("session fits");
-        assert_eq!(read.session, Some(Name::of(&"s".repeat(1_024))));
+        assert_eq!(read.session(), Some(&Name::of(&"s".repeat(1_024))));
         let line = member_line(&grant_members());
         let Ok(Answer::Grant(grant)) = parse_answer(line.as_bytes()) else {
             panic!("the grant with its pool alone reads");
@@ -1344,7 +1663,7 @@ mod tests {
         for (raw, micros) in [("1000000000000", MAX_USD_MICROS), ("0", 0)] {
             let line = member_line(&with_member(&request, "expected_usd_micros", raw));
             let read = parse_request(line.as_bytes()).expect("whole millionths");
-            assert_eq!(read.expected.map(UsdMicros::get), Some(micros), "{raw}");
+            assert_eq!(read.expected().map(UsdMicros::get), Some(micros), "{raw}");
         }
     }
 
@@ -1352,15 +1671,18 @@ mod tests {
     fn a_known_zero_cost_is_zero_and_an_unknown_one_is_null() {
         let cases = [(UsdMicros::new(0), "0", Some(0)), (None, "null", None)];
         for (cost, raw, micros) in cases {
-            let close = Close {
-                grant: Token::new("g-1").expect("a token"),
-                outcome: Outcome::Held,
+            let close = Close::new(
+                Token::new("g-1").expect("a token"),
+                Outcome::Held,
                 cost,
-            };
+                None,
+                None,
+            )
+            .expect("a close");
             let line = member_line(&with_member(&close_members(), "cost_usd_micros", raw));
             assert_eq!(close.render(), line);
             let read = parse_close(line.as_bytes()).expect("a close");
-            assert_eq!(read.cost.map(UsdMicros::get), micros, "{raw}");
+            assert_eq!(read.cost().map(UsdMicros::get), micros, "{raw}");
             assert_eq!(read, close);
         }
     }
@@ -1429,7 +1751,7 @@ mod tests {
         for (word, outcome) in outcomes {
             let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
             let read = parse_close(line.as_bytes()).expect("one of the five");
-            assert_eq!(read.outcome, outcome, "{word}");
+            assert_eq!(read.outcome(), outcome, "{word}");
         }
         for word in ["Held", "HELD", "not_held", "notheld", "limited "] {
             let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
@@ -1680,12 +2002,12 @@ mod tests {
     #[test]
     fn a_missing_member_is_malformed_even_where_null_is_allowed() {
         let left_out = [
-            (request_members(), "model"),
-            (request_members(), "model_sha256"),
+            (request_members(), "candidates"),
             (request_members(), "expected_usd_micros"),
             (request_members(), "session"),
             (request_members(), "session_sha256"),
             (request_members(), "work"),
+            (grant_members(), "agent"),
             (grant_members(), "pool"),
             (grant_members(), "pool_sha256"),
             (grant_members(), "profile"),
@@ -1696,6 +2018,9 @@ mod tests {
             (close_deny_members(), "work"),
             (close_deny_members(), "as_of"),
             (close_members(), "cost_usd_micros"),
+            (close_members(), "tokens"),
+            (close_members(), "session"),
+            (close_members(), "session_sha256"),
             (close_members(), "resets_at"),
         ];
         for (members, name) in left_out {
@@ -1706,6 +2031,34 @@ mod tests {
             let refused = type_refusals(&members, Some(Refusal::Malformed));
             assert_eq!(read, refused, "{name}: {line}");
         }
+        let missing_candidate_fields = [
+            r#"[{"model":"claude-opus","model_sha256":null}]"#,
+            r#"[{"agent":"claude","model_sha256":null}]"#,
+            r#"[{"agent":"claude","model":"claude-opus"}]"#,
+        ];
+        for candidates in missing_candidate_fields {
+            let line = member_line(&with_member(&request_members(), "candidates", candidates));
+            assert_eq!(
+                parse_request(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+        let missing_token_fields = [
+            r#"{"output":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"cache_read_input":null}"#,
+        ];
+        for tokens in missing_token_fields {
+            let line = member_line(&with_member(&close_members(), "tokens", tokens));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -1713,7 +2066,7 @@ mod tests {
         let request = with_member(&request_members(), "session", &quoted("sess-1"));
         let line = member_line(&request);
         let read = parse_request(line.as_bytes()).expect("each member once");
-        assert_eq!(read.session, Some(Name::of("sess-1")));
+        assert_eq!(read.session(), Some(&Name::of("sess-1")));
         for name in ["work", "session"] {
             let once = request.iter().find(|(member, _)| *member == name);
             let raw = once.map(|(_, raw)| raw.clone()).expect("listed");
@@ -1789,13 +2142,19 @@ mod tests {
     #[test]
     fn text_is_written_in_printable_ascii_one_way() {
         let text = "\"\\\u{7f}\n\u{1b}\u{202e}\u{1f600}\u{e9}";
-        let request = Request {
-            session: Some(Name::of(text)),
-            ..listed_request()
-        };
+        let base = listed_request();
+        let request = Request::new(
+            base.work().clone(),
+            base.class().clone(),
+            base.candidates().clone(),
+            base.expected(),
+            Some(Name::of(text)),
+        )
+        .expect("single-candidate request with session");
         let written = concat!(
-            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","agent":"claude","#,
-            r#""model":"claude-opus","model_sha256":null,"expected_usd_micros":null,"#,
+            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","#,
+            r#""candidates":[{"agent":"claude","model":"claude-opus","model_sha256":null}],"#,
+            r#""expected_usd_micros":null,"#,
             r#""session":"\"\\\u007f\u000a\u001b\u202e\ud83d\ude00\u00e9","#,
             r#""session_sha256":null}"#,
         );
@@ -1818,7 +2177,7 @@ mod tests {
         for (raw, text) in spellings {
             let line = member_line(&with_member(&request, "session", raw));
             let read = parse_request(line.as_bytes()).expect("the session reads");
-            assert_eq!(read.session, Some(Name::of(text)), "{line}");
+            assert_eq!(read.session(), Some(&Name::of(text)), "{line}");
         }
     }
 
@@ -1831,17 +2190,39 @@ mod tests {
         assert!(profile.is_some(), "the longest profile is built");
         let most = UsdMicros::new(MAX_USD_MICROS);
         assert!(most.is_some(), "the most dollars are built");
+        let max_count = TokenCount::new(MAX_TOKENS);
+        let max_usage = TokenUsage::new(max_count, max_count, max_count, max_count, max_count);
+        assert!(max_usage.is_some(), "the largest token usage is built");
         let last = listed_time(LAST_SECOND);
-        let request = Request {
-            work: token.clone(),
-            class: token.clone(),
+        let single_candidate = Candidates::new(vec![Candidate {
             agent: token.clone(),
             model: name.clone(),
-            expected: most,
-            session: Some(name.clone()),
-        };
-        let line = one_line(request.render());
-        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+        }])
+        .expect("one candidate");
+        let resumed_request = Request::new(
+            token.clone(),
+            token.clone(),
+            single_candidate,
+            most,
+            Some(name.clone()),
+        )
+        .expect("resumed request");
+        let line = one_line(resumed_request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(resumed_request));
+        let sixteen_candidates = Candidates::new(
+            (0..MAX_CANDIDATES)
+                .map(|i| Candidate {
+                    agent: listed_token(&format!("{i:02}{}", "a".repeat(MAX_TOKEN_BYTES - 2))),
+                    model: name.clone(),
+                })
+                .collect(),
+        )
+        .expect("16 distinct candidates");
+        let wide_request =
+            Request::new(token.clone(), token.clone(), sixteen_candidates, most, None)
+                .expect("16-candidate request");
+        let line = one_line(wide_request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(wide_request));
         let deny = Deny {
             work: Some(token.clone()),
             reason: token.clone(),
@@ -1853,11 +2234,12 @@ mod tests {
             at: last,
             as_of: Some(last),
         };
-        let pool = name;
+        let pool = name.clone();
         let answers = [
             Answer::Grant(Grant {
                 work: token.clone(),
                 grant: token.clone(),
+                agent: token.clone(),
                 binding: Some(Binding { pool, profile }),
                 at: last,
                 as_of: Some(last),
@@ -1876,11 +2258,14 @@ mod tests {
             assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
         }
         let resets_at = Some(last);
-        let close = Close {
-            grant: token.clone(),
-            outcome: Outcome::Limited { resets_at },
-            cost: most,
-        };
+        let close = Close::new(
+            token.clone(),
+            Outcome::Limited { resets_at },
+            most,
+            max_usage,
+            Some(name),
+        )
+        .expect("longest close");
         let line = one_line(close.render());
         assert_eq!(parse_close(line.as_bytes()), Ok(close));
         let closed = Closed {
@@ -1900,17 +2285,45 @@ mod tests {
         for model in [Name::of("claude-opus"), by_digest("m")] {
             for session in &sessions {
                 for expected in [None, UsdMicros::new(2_193_900)] {
-                    let request = Request {
+                    let candidates = Candidates::new(vec![Candidate {
+                        agent: listed_token("claude"),
                         model: model.clone(),
+                    }])
+                    .expect("one candidate");
+                    let request = Request::new(
+                        listed_token("w-1"),
+                        listed_token("build"),
+                        candidates,
                         expected,
-                        session: session.clone(),
-                        ..listed_request()
-                    };
+                        session.clone(),
+                    )
+                    .expect("single-candidate request");
                     let line = one_line(request.render());
                     assert_eq!(parse_request(line.as_bytes()), Ok(request), "{line}");
                 }
             }
         }
+        let multi = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude"),
+                model: Name::of("claude-opus"),
+            },
+            Candidate {
+                agent: listed_token("codex"),
+                model: by_digest("m"),
+            },
+        ])
+        .expect("two candidates");
+        let multi_request = Request::new(
+            listed_token("w-1"),
+            listed_token("build"),
+            multi,
+            UsdMicros::new(2_193_900),
+            None,
+        )
+        .expect("multi-candidate request");
+        let line = one_line(multi_request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(multi_request), "{line}");
         let bound = |pool, profile| Some(Binding { pool, profile });
         let profile = Profile::new("/home/u/.claude-b");
         let bindings = [
@@ -1958,15 +2371,37 @@ mod tests {
             Outcome::NotStarted,
             Outcome::Unknown,
         ];
+        let token_variants = [
+            None,
+            TokenUsage::new(
+                TokenCount::new(42_000),
+                TokenCount::new(8_500),
+                TokenCount::new(12_000),
+                TokenCount::new(310_000),
+                None,
+            ),
+            TokenUsage::new(
+                TokenCount::new(10),
+                TokenCount::new(20),
+                TokenCount::new(30),
+                TokenCount::new(40),
+                TokenCount::new(15),
+            ),
+        ];
         for outcome in outcomes {
             for cost in [None, UsdMicros::new(0), UsdMicros::new(2_193_900)] {
-                let close = Close {
-                    grant: listed_token("g-1"),
-                    outcome,
-                    cost,
-                };
-                let line = one_line(close.render());
-                assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+                for &tokens in &token_variants {
+                    for session in &sessions {
+                        if outcome == Outcome::NotStarted && session.is_some() {
+                            continue;
+                        }
+                        let close =
+                            Close::new(listed_token("g-1"), outcome, cost, tokens, session.clone())
+                                .expect("valid close");
+                        let line = one_line(close.render());
+                        assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+                    }
+                }
             }
         }
         let closed = Closed {
@@ -2064,7 +2499,7 @@ mod tests {
         for (raw, resets_at) in [(reset, at), (String::from("null"), None)] {
             let line = member_line(&with_member(&limited, "resets_at", &raw));
             let read = parse_close(line.as_bytes()).expect("a limited close");
-            assert_eq!(read.outcome, Outcome::Limited { resets_at }, "{line}");
+            assert_eq!(read.outcome(), Outcome::Limited { resets_at }, "{line}");
         }
     }
 
@@ -2076,19 +2511,44 @@ mod tests {
             assert!(found, "no line of section 27 is the {what}: {rendered}");
         };
         let work = listed_token("run-01m9:build");
-        let request = Request {
-            work: work.clone(),
-            class: listed_token("implement"),
+        let resumed_candidates = Candidates::new(vec![Candidate {
             agent: listed_token("claude-code"),
             model: Name::of("claude-opus-5-5"),
-            expected: UsdMicros::new(2_500_000),
-            session: Some(Name::of("sess-\u{dc}NI-0042")),
-        };
+        }])
+        .expect("one candidate");
+        let request = Request::new(
+            work.clone(),
+            listed_token("implement"),
+            resumed_candidates,
+            UsdMicros::new(2_500_000),
+            Some(Name::of("sess-\u{dc}NI-0042")),
+        )
+        .expect("resumed request");
+        let fresh_candidates = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude-code"),
+                model: Name::of("claude-opus-5-5"),
+            },
+            Candidate {
+                agent: listed_token("antigravity"),
+                model: Name::of("claude-opus-5-5"),
+            },
+        ])
+        .expect("two candidates");
+        let fresh_request = Request::new(
+            listed_token("run-01m9:implement"),
+            listed_token("implement"),
+            fresh_candidates,
+            UsdMicros::new(2_500_000),
+            None,
+        )
+        .expect("fresh multi-candidate request");
         let pool = Name::of("claude-max-b");
         let profile = Profile::new(r"C:\Users\ci\.claude-b");
         let grant = Answer::Grant(Grant {
             work: work.clone(),
             grant: listed_token("g-0001"),
+            agent: listed_token("claude-code"),
             binding: Some(Binding { pool, profile }),
             at: listed_time(1_796_704_200),
             as_of: Some(listed_time(1_796_703_912)),
@@ -2107,11 +2567,21 @@ mod tests {
             as_of: None,
         });
         let resets_at = Some(listed_time(1_796_720_400));
-        let close = Close {
-            grant: listed_token("g-0001"),
-            outcome: Outcome::Limited { resets_at },
-            cost: UsdMicros::new(2_193_900),
-        };
+        let tokens = TokenUsage::new(
+            TokenCount::new(42_000),
+            TokenCount::new(8_500),
+            TokenCount::new(12_000),
+            TokenCount::new(310_000),
+            None,
+        );
+        let close = Close::new(
+            listed_token("g-0001"),
+            Outcome::Limited { resets_at },
+            UsdMicros::new(2_193_900),
+            tokens,
+            Some(Name::of("sess-\u{dc}NI-0042")),
+        )
+        .expect("close");
         let closed = CloseAnswer::Closed(Closed {
             grant: listed_token("g-0001"),
             at: listed_time(1_796_706_600),
@@ -2119,6 +2589,13 @@ mod tests {
         let line = request.render();
         in_section("request", &line);
         assert_eq!(parse_request(line.as_bytes()), Ok(request), "request");
+        let line = fresh_request.render();
+        in_section("multi-candidate request", &line);
+        assert_eq!(
+            parse_request(line.as_bytes()),
+            Ok(fresh_request),
+            "multi-candidate request"
+        );
         for (what, answer) in [("grant", grant), ("wait", wait), ("deny", deny)] {
             let line = answer.render();
             in_section(what, &line);

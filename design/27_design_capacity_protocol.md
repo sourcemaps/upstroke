@@ -128,6 +128,12 @@ A deny of a session whose pool is no longer listed as it was granted:
 {"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-pool-gone","at":"2026-12-08T04:30:00Z","as_of":null}
 ```
 
+A deny of a session requested under another agent:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-agent-mismatch","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
 A deny while 4,096 grants are open:
 
 ```json
@@ -187,13 +193,19 @@ One line of each type, as the writer writes it.
 A request, whose session name holds a character outside printable ASCII:
 
 ```json
-{"protocol":1,"type":"request","work":"run-01m9:build","class":"implement","agent":"claude-code","model":"claude-opus-5-5","model_sha256":null,"expected_usd_micros":2500000,"session":"sess-\u00dcNI-0042","session_sha256":null}
+{"protocol":1,"type":"request","work":"run-01m9:build","class":"implement","candidates":[{"agent":"claude-code","model":"claude-opus-5-5","model_sha256":null}],"expected_usd_micros":2500000,"session":"sess-\u00dcNI-0042","session_sha256":null}
+```
+
+A fresh request offering two candidates:
+
+```json
+{"protocol":1,"type":"request","work":"run-01m9:implement","class":"implement","candidates":[{"agent":"claude-code","model":"claude-opus-5-5","model_sha256":null},{"agent":"antigravity","model":"claude-opus-5-5","model_sha256":null}],"expected_usd_micros":2500000,"session":null,"session_sha256":null}
 ```
 
 The grant answering it, which binds a pool and its profile:
 
 ```json
-{"protocol":1,"type":"grant","work":"run-01m9:build","grant":"g-0001","pool":"claude-max-b","pool_sha256":null,"profile":"C:\\Users\\ci\\.claude-b","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
+{"protocol":1,"type":"grant","work":"run-01m9:build","grant":"g-0001","agent":"claude-code","pool":"claude-max-b","pool_sha256":null,"profile":"C:\\Users\\ci\\.claude-b","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
 ```
 
 A wait, with a reason the handler defines:
@@ -211,7 +223,7 @@ A deny of a repeated request for that work whose members differ:
 A close of the grant, limited by its pool, with its cost and the pool's reset:
 
 ```json
-{"protocol":1,"type":"close","grant":"g-0001","outcome":"limited","cost_usd_micros":2193900,"resets_at":"2026-12-08T09:00:00Z"}
+{"protocol":1,"type":"close","grant":"g-0001","outcome":"limited","cost_usd_micros":2193900,"tokens":{"input":42000,"output":8500,"cache_creation_input":12000,"cache_read_input":310000,"reasoning_output":null},"session":"sess-\u00dcNI-0042","session_sha256":null,"resets_at":"2026-12-08T09:00:00Z"}
 ```
 
 The closed answer to that close:
