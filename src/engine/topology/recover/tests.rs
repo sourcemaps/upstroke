@@ -56,31 +56,29 @@ use crate::engine::topology::seams::{HarnessTopologyHooks, TimeSource, TopologyH
 use crate::engine::topology::startup::{FailedStep, RunDirOutcome};
 
 #[cfg(test)]
-mod closure_staging;
-#[cfg(test)]
-mod container_kills;
-#[cfg(test)]
-mod credentials;
-#[cfg(test)]
 mod fault_matrix;
 #[cfg(test)]
 mod finalization;
 #[cfg(test)]
 mod handoff;
 #[cfg(test)]
-mod residue_locks;
+mod kills_and_closure;
+#[cfg(test)]
+mod publication;
+#[cfg(test)]
+mod repairs;
+#[cfg(test)]
+mod report_barriers;
 #[cfg(test)]
 mod resume_core;
 #[cfg(test)]
 mod verification;
 
-use closure_staging::BarrierHooks;
-use container_kills::{STAGING_PATH_KILL_CHILD, commit_editing, lineage_candidate_prepared};
 use finalization::tear;
-use resume_core::{ABANDONED_AT, abandon_the_build};
+use kills_and_closure::STAGING_PATH_KILL_CHILD;
+use report_barriers::BarrierHooks;
 #[cfg(target_os = "linux")]
 use verification::assert_a_later_resume_whose_every_rest_is_refused_reaches_production;
-use verification::{child_outran_the_kill, remove_packed_refs_lock_residue};
 
 const RUN_ID: &str = "01KZTPR7E00000000000000001";
 
@@ -9178,6 +9176,88 @@ fn resume_holding_manager(
     )
     .map_err(|error| refusal_after_an_expired_wait(error, past_bound))
 }
+
+// ===========================================================================
+// Helpers for retained pinned tests
+// ===========================================================================
+
+/// A lineage member's prepared candidate: it widens its lineage by the region
+/// its diff touched and takes no lease of its own.
+fn lineage_candidate_prepared(
+    fixture: &Fixture,
+    key: TaskKey,
+    root: TaskKey,
+    commit: &CommitSha,
+    tree: &CommitSha,
+    names: &crate::engine::topology::candidate::CandidateNames,
+    paths: &[&str],
+) -> TopologyEventBody {
+    let first = paths.first().expect("a candidate touches a path");
+    let TopologyEventBody::CandidatePrepared { mut data } =
+        candidate_prepared_for(fixture, key, commit, tree, names, first)
+    else {
+        panic!("candidate_prepared_for builds a candidate_prepared")
+    };
+    let region = PathSet::Prefixes {
+        paths: paths
+            .iter()
+            .map(|path| GitPath((*path).to_owned()))
+            .collect(),
+    };
+    data.actual_paths = region.clone();
+    data.lease_effect = crate::topology::events::CandidateLeaseEffect::WidensLineage {
+        root,
+        paths: region,
+    };
+    TopologyEventBody::CandidatePrepared { data }
+}
+
+/// A commit on `parent` editing several files: `commit_on` for more than one.
+fn commit_editing(
+    fixture: &Fixture,
+    parent: &str,
+    files: &[(&str, &str)],
+    message: &str,
+) -> CommitSha {
+    use crate::workspace_manager::fixture::{git, write_file};
+    let repo = &fixture.repo_root;
+    for (file, content) in files {
+        write_file(&repo.join(file), content.as_bytes());
+        git(repo, &["add", "--", file]);
+    }
+    let tree = git(repo, &["write-tree"]);
+    let commit = git(repo, &["commit-tree", &tree, "-p", parent, "-m", message]);
+    for (file, _) in files {
+        git(repo, &["rm", "-q", "-f", "--", file]);
+    }
+    CommitSha(commit)
+}
+
+thread_local! {
+    static ABANDONED_AT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn abandon_the_build(owner: &mut OwnerRecord) {
+    ABANDONED_AT.set(Some(PathBuf::from(&owner.public_dir)));
+    panic!("the build is abandoned half-way");
+}
+
+fn remove_packed_refs_lock_residue(git_dir: &Path) -> Option<PathBuf> {
+    let packed = git_dir.join("packed-refs.lock");
+    packed.exists().then(|| {
+        crate::workspace_manager::fixture::remove_file(&packed);
+        packed
+    })
+}
+
+fn child_outran_the_kill(status: &std::process::ExitStatus) -> bool {
+    status.success()
+}
+
+// ===========================================================================
+// Retained pinned tests (CLAIMS, sequential-registry, and findings)
+// ===========================================================================
 
 #[test]
 fn kill_inside_closure_recovers() {

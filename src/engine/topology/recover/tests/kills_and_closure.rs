@@ -659,58 +659,6 @@ fn a_kill_after_the_proposals_pin_leaves_a_pinned_staging_worktree_the_next_resu
     }
 }
 
-/// A lineage member's prepared candidate: it widens its lineage by the region
-/// its diff touched and takes no lease of its own.
-pub(super) fn lineage_candidate_prepared(
-    fixture: &Fixture,
-    key: TaskKey,
-    root: TaskKey,
-    commit: &CommitSha,
-    tree: &CommitSha,
-    names: &crate::engine::topology::candidate::CandidateNames,
-    paths: &[&str],
-) -> TopologyEventBody {
-    let first = paths.first().expect("a candidate touches a path");
-    let TopologyEventBody::CandidatePrepared { mut data } =
-        candidate_prepared_for(fixture, key, commit, tree, names, first)
-    else {
-        panic!("candidate_prepared_for builds a candidate_prepared")
-    };
-    let region = PathSet::Prefixes {
-        paths: paths
-            .iter()
-            .map(|path| GitPath((*path).to_owned()))
-            .collect(),
-    };
-    data.actual_paths = region.clone();
-    data.lease_effect = crate::topology::events::CandidateLeaseEffect::WidensLineage {
-        root,
-        paths: region,
-    };
-    TopologyEventBody::CandidatePrepared { data }
-}
-
-/// A commit on `parent` editing several files: `commit_on` for more than one.
-pub(super) fn commit_editing(
-    fixture: &Fixture,
-    parent: &str,
-    files: &[(&str, &str)],
-    message: &str,
-) -> CommitSha {
-    use crate::workspace_manager::fixture::{git, write_file};
-    let repo = &fixture.repo_root;
-    for (file, content) in files {
-        write_file(&repo.join(file), content.as_bytes());
-        git(repo, &["add", "--", file]);
-    }
-    let tree = git(repo, &["write-tree"]);
-    let commit = git(repo, &["commit-tree", &tree, "-p", parent, "-m", message]);
-    for (file, _) in files {
-        git(repo, &["rm", "-q", "-f", "--", file]);
-    }
-    CommitSha(commit)
-}
-
 fn refuses_end(fold: &TopologyFold, outcome: RunOutcome, halted_at: Option<TaskKey>) -> String {
     let refused = fold
         .plan_transition(&event(run_finished(outcome.clone(), halted_at)))

@@ -1213,18 +1213,6 @@ fn synthetic_cherry_pick_residue_unreferenced_objects_and_cherry_pick_head_then_
     );
 }
 
-pub(super) fn remove_packed_refs_lock_residue(git_dir: &Path) -> Option<PathBuf> {
-    let packed = git_dir.join("packed-refs.lock");
-    packed.exists().then(|| {
-        crate::workspace_manager::fixture::remove_file(&packed);
-        packed
-    })
-}
-
-pub(super) fn child_outran_the_kill(status: &std::process::ExitStatus) -> bool {
-    status.success()
-}
-
 fn plant_integration_lock(fixture: &Fixture, content: &[u8]) -> PathBuf {
     let lock = fixture
         .git_dir

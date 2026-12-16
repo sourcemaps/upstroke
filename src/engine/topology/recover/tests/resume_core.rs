@@ -1,15 +1,5 @@
 use super::*;
 
-thread_local! {
-    pub(super) static ABANDONED_AT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-pub(super) fn abandon_the_build(owner: &mut OwnerRecord) {
-    ABANDONED_AT.set(Some(PathBuf::from(&owner.public_dir)));
-    panic!("the build is abandoned half-way");
-}
-
 #[derive(Debug)]
 struct StubAdapter;
 

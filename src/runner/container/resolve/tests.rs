@@ -2328,7 +2328,7 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         "src/engine/topology/coverage/tests.rs",
         "src/engine/topology/create/tests.rs",
         "src/engine/topology/recover/tests.rs",
-        "src/engine/topology/recover/tests/credentials.rs",
+        "src/engine/topology/recover/tests/publication.rs",
         "src/engine/topology/recover/tests/resume_core.rs",
         "src/runner/container/census/tests.rs",
         "src/runner/container/fake.rs",
