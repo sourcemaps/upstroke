@@ -527,6 +527,14 @@ pub(super) fn the_windows_suite_checks_refuse_a_second_run_and_a_masked_exit() {
         .lines()
         .find(|line| line.contains("$suite = Start-Process"))
         .expect("shard witness has `$suite = Start-Process`");
+    let questions_line = script
+        .lines()
+        .next()
+        .expect("shard witness queries PATH rustc and cargo on line 1");
+    let refusal_line = script
+        .lines()
+        .nth(1)
+        .expect("shard witness refuses mismatched PATH rustc and cargo on line 2");
     let paths_line = script
         .lines()
         .nth(2)
@@ -557,8 +565,40 @@ pub(super) fn the_windows_suite_checks_refuse_a_second_run_and_a_masked_exit() {
             twice,
         ),
         (
+            "a second suite run spelled with capital `Cargo`",
+            format!("{script}Cargo test --all-targets --all-features\n"),
+            twice,
+        ),
+        (
+            "a second suite run joined onto line 1's compiler query",
+            replaced(
+                script,
+                questions_line,
+                &format!("{questions_line}; cargo test --all-targets --all-features"),
+            ),
+            twice,
+        ),
+        (
+            "a second suite run joined onto line 2's compiler refusal",
+            replaced(
+                script,
+                refusal_line,
+                &format!("{refusal_line}; cargo test --all-targets --all-features"),
+            ),
+            twice,
+        ),
+        (
             "a second Start-Process running nextest",
             format!("{script}{run_line}\n"),
+            twice,
+        ),
+        (
+            "a direct `& $Nextest Nextest Run` spelled with capitals prepended before the counted Start-Process",
+            replaced(
+                script,
+                run_line,
+                &format!("& $Nextest Nextest Run --profile ci\n{run_line}"),
+            ),
             twice,
         ),
         (
