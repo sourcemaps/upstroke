@@ -584,7 +584,14 @@ def _capture_crate_record(pkg):
         )
 
     captured_files = []
-    for filename, path in license_entries + notice_entries:
+    for filename, path in license_entries:
+        content = _read_normalized_text(path)
+        if not content:
+            raise NoticeError(
+                f"{ctx}: license file {path} is empty or whitespace-only"
+            )
+        captured_files.append((filename, content))
+    for filename, path in notice_entries:
         captured_files.append((filename, _read_normalized_text(path)))
 
     return {

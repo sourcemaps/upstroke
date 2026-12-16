@@ -95,11 +95,6 @@ if [[ -z "$target" ]]; then
   exit 2
 fi
 
-if ! command -v python3 >/dev/null 2>&1; then
-  printf 'verify-release-archive: required dependency `python3` was not found on PATH\n' >&2
-  exit 1
-fi
-
 script_path="${BASH_SOURCE[0]}"
 case "$script_path" in
   */*)
@@ -121,6 +116,11 @@ if [[ ! -f "$release_assets_script" ]]; then
 fi
 # shellcheck source=.github/scripts/release-assets.sh
 source "$release_assets_script"
+
+if ! _release_resolve_python3; then
+  printf 'verify-release-archive: required Python 3 interpreter was not found on PATH\n' >&2
+  exit 1
+fi
 
 if ! expected_archive="$(release_asset_for_target "$target")"; then
   printf 'verify-release-archive: invalid or unsupported release target: %s\n' "$target" >&2
@@ -151,7 +151,7 @@ else
   fi
 fi
 
-python3 - "$archive_path" "$target" "$expected_archive" "$expected_binary" "$repo_root" "$use_git_head" <<'PY'
+"${RELEASE_PYTHON3_CMD[@]}" - "$archive_path" "$target" "$expected_archive" "$expected_binary" "$repo_root" "$use_git_head" <<'PY'
 import gzip
 import os
 import stat

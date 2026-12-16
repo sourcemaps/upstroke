@@ -148,6 +148,58 @@ release_assets_json() {
   )
 }
 
+RELEASE_PYTHON3_CMD=()
+
+# _release_resolve_python3: probe Python 3 candidates in exact order
+# (`python3`, `python`, `py -3`) via PATH lookup and execution check with stdin
+# detached from `/dev/null`. Populates global array `RELEASE_PYTHON3_CMD` on
+# success, or resets it to `()` with a stderr diagnostic on failure.
+_release_resolve_python3() {
+  local probe='import sys; raise SystemExit(0 if sys.version_info[0] == 3 else 1)'
+  RELEASE_PYTHON3_CMD=()
+  if command -v python3 >/dev/null 2>&1 \
+    && python3 -c "$probe" </dev/null >/dev/null 2>&1; then
+    RELEASE_PYTHON3_CMD=("python3")
+    return 0
+  fi
+  if command -v python >/dev/null 2>&1 \
+    && python -c "$probe" </dev/null >/dev/null 2>&1; then
+    RELEASE_PYTHON3_CMD=("python")
+    return 0
+  fi
+  if command -v py >/dev/null 2>&1 \
+    && py -3 -c "$probe" </dev/null >/dev/null 2>&1; then
+    RELEASE_PYTHON3_CMD=("py" "-3")
+    return 0
+  fi
+  RELEASE_PYTHON3_CMD=()
+  printf 'release-assets: working Python 3 interpreter not found (probed: python3, python, py -3)\n' >&2
+  return 1
+}
+
+# release_python3_cmd: resolve a working Python 3 interpreter and print its
+# argv tokens one per line.
+release_python3_cmd() {
+  if [[ $# -ne 0 ]]; then
+    printf 'release-assets: release_python3_cmd takes no arguments\n' >&2
+    return 1
+  fi
+  _release_resolve_python3 || return 1
+  printf '%s\n' "${RELEASE_PYTHON3_CMD[@]}"
+  return $?
+}
+
+# release_run_python3 [args...]: resolve a working Python 3 interpreter and
+# execute it with all passed arguments and untouched stdin.
+release_run_python3() {
+  _release_resolve_python3 || return 1
+  if [[ $# -eq 0 ]]; then
+    "${RELEASE_PYTHON3_CMD[@]}"
+  else
+    "${RELEASE_PYTHON3_CMD[@]}" "$@"
+  fi
+}
+
 if [[ "${BASH_SOURCE[0]:-}" == "$0" ]]; then
   set -euo pipefail
 

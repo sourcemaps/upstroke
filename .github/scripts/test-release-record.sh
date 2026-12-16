@@ -1824,9 +1824,14 @@ if isinstance(gh_rel_job, dict):
         gh_idx = action_indices[0]
         files_raw = str((gh_steps[gh_idx].get("with") or {}).get("files", ""))
         listed_files = [ln.strip() for ln in files_raw.splitlines() if ln.strip()]
+        asset_prefix = "${{ runner.temp }}/release-assets/"
+        all_prefixed = all(f.startswith(asset_prefix) for f in listed_files)
+        stripped_assets = [f[len(asset_prefix):] for f in listed_files]
         check(
-            len(listed_files) == len(set(listed_files)) and set(listed_files) == set(canonical_assets),
-            f"softprops/action-gh-release files {listed_files} do not match release-assets.sh {canonical_assets}",
+            all_prefixed
+            and len(listed_files) == len(set(listed_files))
+            and set(stripped_assets) == set(canonical_assets),
+            f"softprops/action-gh-release files {listed_files} must each start with {asset_prefix!r} with unique basenames matching release-assets.sh {canonical_assets}",
         )
 
         pre_verify = [

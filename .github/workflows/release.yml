@@ -42,7 +42,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags origin master:refs/remotes/origin/master
+          git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null || git fetch --no-tags origin master:refs/remotes/origin/master
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
             echo "release tag must point to a commit reachable from master" >&2
             exit 1
@@ -707,6 +707,9 @@ jobs:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
 
       - name: Record toolchain version
         shell: bash
@@ -775,8 +778,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
           bin="target/${{ matrix.target }}/release/upstroke.exe"
-          python3 - "$bin" <<'PY'
+          release_run_python3 - "$bin" <<'PY'
           import pathlib
           import struct
           import sys
@@ -902,12 +907,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
           stage_dir="$RUNNER_TEMP/release-stage"
           rm -rf "$stage_dir"
           mkdir -p "$stage_dir"
           git show HEAD:LICENSE > "$stage_dir/LICENSE"
           git show HEAD:NOTICE > "$stage_dir/NOTICE"
-          python3 .github/scripts/generate-third-party-notices.py \
+          release_run_python3 .github/scripts/generate-third-party-notices.py \
             --target "${{ matrix.target }}" \
             --output "$stage_dir/THIRD-PARTY-NOTICES.txt"
           if [[ "$RUNNER_OS" == "Windows" ]]; then
@@ -937,7 +944,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 - "${{ matrix.archive }}" "$RUNNER_TEMP/release-stage" <<'PY'
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          release_run_python3 - "${{ matrix.archive }}" "$RUNNER_TEMP/release-stage" <<'PY'
           import os
           import sys
           import zipfile
@@ -1037,6 +1046,7 @@ jobs:
         if: steps.existing-release.outputs.publish == 'true'
         with:
           pattern: 'upstroke-*.{tar.gz,zip}'
+          path: ${{ runner.temp }}/release-assets
           merge-multiple: true
 
       - name: Verify all release archives before publication
@@ -1044,6 +1054,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          assets_dir="$RUNNER_TEMP/release-assets"
           # shellcheck source=.github/scripts/release-assets.sh
           source .github/scripts/release-assets.sh
           if (( ${#RELEASE_TARGETS[@]} == 0 || ${#RELEASE_TARGETS[@]} != ${#RELEASE_ASSETS[@]} )); then
@@ -1053,18 +1064,18 @@ jobs:
           for (( i = 0; i < ${#RELEASE_TARGETS[@]}; i++ )); do
             target="${RELEASE_TARGETS[i]}"
             asset="${RELEASE_ASSETS[i]}"
-            bash .github/scripts/verify-release-archive.sh "$asset" "$target"
+            bash .github/scripts/verify-release-archive.sh "$assets_dir/$asset" "$target" --git-head
           done
 
       - if: steps.existing-release.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            upstroke-x86_64-unknown-linux-musl.tar.gz
-            upstroke-aarch64-unknown-linux-musl.tar.gz
-            upstroke-aarch64-apple-darwin.tar.gz
-            upstroke-x86_64-apple-darwin.tar.gz
-            upstroke-x86_64-pc-windows-msvc.zip
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-unknown-linux-musl.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-aarch64-unknown-linux-musl.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-aarch64-apple-darwin.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-apple-darwin.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-pc-windows-msvc.zip
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
@@ -1104,6 +1115,7 @@ jobs:
           # re-verifying every downloaded archive proves its packaging and
           # attribution match the release contract.
           gh release verify "$GITHUB_REF_NAME"
+          assets_dir="$RUNNER_TEMP/release-assets"
           verified_dir="$RUNNER_TEMP/verified-release-assets"
           rm -rf "$verified_dir"
           mkdir -p "$verified_dir"
@@ -1120,9 +1132,9 @@ jobs:
             asset="${RELEASE_ASSETS[i]}"
             gh release verify-asset "$GITHUB_REF_NAME" "$verified_dir/$asset"
             if [[ "$PUBLISHED_IN_THIS_RUN" == "true" ]]; then
-              gh release verify-asset "$GITHUB_REF_NAME" "$asset"
+              gh release verify-asset "$GITHUB_REF_NAME" "$assets_dir/$asset"
             fi
-            bash .github/scripts/verify-release-archive.sh "$verified_dir/$asset" "$target"
+            bash .github/scripts/verify-release-archive.sh "$verified_dir/$asset" "$target" --git-head
           done
 
   crates-io:
