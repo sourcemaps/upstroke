@@ -152,6 +152,7 @@ A deny of a close of a grant the ledger holds no record of, such as a dropped on
 - Two listed pools that share one credential directory are held apart, by pool name.
 - A caller that opens 4,096 grants and closes none stops all new work, with `grants-full`, until grants are closed. Each lookup is linear in the grants kept.
 - `apply` reads no pool list: it checks neither that a granted pool is listed now, nor that it was the first free one, nor that times only move forward.
+- `Ledger::replay` starts from an empty ledger and requires every grant id from `g-0001` in order with no checkpoint, so while waits, denies, refusals and exact repeats may be omitted, the stored history of grants and their closes must be kept whole and grows without bound as grants are given.
 
 ### Changing version 1
 
