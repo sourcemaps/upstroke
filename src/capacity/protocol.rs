@@ -21,10 +21,12 @@ pub const MAX_TOKEN_BYTES: usize = 128;
 pub const MAX_NAME_TEXT_BYTES: usize = 1_024;
 pub const MAX_PROFILE_BYTES: usize = 98_301;
 pub const MAX_USD_MICROS: u64 = 1_000_000_000_000;
+pub const MAX_CANDIDATES: usize = 16;
+pub const MAX_TOKENS: u64 = 1_000_000_000_000;
 
 const LAST_SECOND: u64 = 253_402_300_799;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Token(String);
 
 impl Token {
@@ -155,6 +157,146 @@ impl Time {
 
     fn text(self) -> String {
         rfc3339_utc(self.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidate {
+    pub agent: Token,
+    pub model: Name,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Candidates {
+    first: Candidate,
+    rest: Vec<Candidate>,
+}
+
+impl Candidates {
+    pub fn new(candidates: Vec<Candidate>) -> Option<Self> {
+        if candidates.len() > MAX_CANDIDATES {
+            return None;
+        }
+        let mut iter = candidates.into_iter();
+        let first = iter.next()?;
+        let mut rest: Vec<Candidate> = Vec::with_capacity(iter.len());
+        for candidate in iter {
+            if candidate.agent == first.agent
+                || rest
+                    .iter()
+                    .any(|existing| existing.agent == candidate.agent)
+            {
+                return None;
+            }
+            rest.push(candidate);
+        }
+        Some(Self { first, rest })
+    }
+
+    pub fn first(&self) -> &Candidate {
+        &self.first
+    }
+
+    pub fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        false
+    }
+
+    pub fn iter(
+        &self,
+    ) -> std::iter::Chain<std::iter::Once<&Candidate>, std::slice::Iter<'_, Candidate>> {
+        std::iter::once(&self.first).chain(self.rest.iter())
+    }
+
+    pub fn contains_agent(&self, agent: &Token) -> bool {
+        self.iter().any(|candidate| candidate.agent == *agent)
+    }
+}
+
+impl<'a> IntoIterator for &'a Candidates {
+    type Item = &'a Candidate;
+    type IntoIter =
+        std::iter::Chain<std::iter::Once<&'a Candidate>, std::slice::Iter<'a, Candidate>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TokenCount(u64);
+
+impl TokenCount {
+    pub fn new(count: u64) -> Option<Self> {
+        (count <= MAX_TOKENS).then_some(Self(count))
+    }
+
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TokenUsage {
+    input: Option<TokenCount>,
+    output: Option<TokenCount>,
+    cache_creation_input: Option<TokenCount>,
+    cache_read_input: Option<TokenCount>,
+    reasoning_output: Option<TokenCount>,
+}
+
+impl TokenUsage {
+    pub fn new(
+        input: Option<TokenCount>,
+        output: Option<TokenCount>,
+        cache_creation_input: Option<TokenCount>,
+        cache_read_input: Option<TokenCount>,
+        reasoning_output: Option<TokenCount>,
+    ) -> Option<Self> {
+        if input.is_none()
+            && output.is_none()
+            && cache_creation_input.is_none()
+            && cache_read_input.is_none()
+            && reasoning_output.is_none()
+        {
+            return None;
+        }
+        if reasoning_output
+            .zip(output)
+            .is_some_and(|(reasoning, output)| reasoning.get() > output.get())
+        {
+            return None;
+        }
+        Some(Self {
+            input,
+            output,
+            cache_creation_input,
+            cache_read_input,
+            reasoning_output,
+        })
+    }
+
+    pub fn input(self) -> Option<TokenCount> {
+        self.input
+    }
+
+    pub fn output(self) -> Option<TokenCount> {
+        self.output
+    }
+
+    pub fn cache_creation_input(self) -> Option<TokenCount> {
+        self.cache_creation_input
+    }
+
+    pub fn cache_read_input(self) -> Option<TokenCount> {
+        self.cache_read_input
+    }
+
+    pub fn reasoning_output(self) -> Option<TokenCount> {
+        self.reasoning_output
     }
 }
 
@@ -1988,5 +2130,220 @@ mod tests {
         let line = closed.render();
         in_section("closed answer", &line);
         assert_eq!(parse_close_answer(line.as_bytes()), Ok(closed), "closed");
+    }
+
+    #[test]
+    fn candidates_enforce_bounds_and_unique_agents() {
+        let candidate = |agent: &str, model: &str| Candidate {
+            agent: listed_token(agent),
+            model: Name::of(model),
+        };
+
+        assert_eq!(Candidates::new(Vec::new()), None);
+
+        let one = candidate("claude", "claude-opus");
+        let single = Candidates::new(vec![one.clone()]).expect("one candidate is valid");
+        assert_eq!(single.len(), 1);
+        assert!(!single.is_empty());
+        assert_eq!(single.first(), &one);
+        assert!(single.contains_agent(&listed_token("claude")));
+        assert!(!single.contains_agent(&listed_token("codex")));
+
+        let sixteen_vec: Vec<Candidate> = (0..MAX_CANDIDATES)
+            .map(|i| candidate(&format!("agent-{i}"), &format!("model-{i}")))
+            .collect();
+        let expected_first = candidate("agent-0", "model-0");
+        let sixteen = Candidates::new(sixteen_vec).expect("16 distinct candidates are valid");
+        assert_eq!(sixteen.len(), MAX_CANDIDATES);
+        assert!(!sixteen.is_empty());
+        assert_eq!(sixteen.first(), &expected_first);
+        for i in 0..MAX_CANDIDATES {
+            assert!(sixteen.contains_agent(&listed_token(&format!("agent-{i}"))));
+        }
+        assert!(!sixteen.contains_agent(&listed_token("agent-16")));
+
+        let seventeen: Vec<Candidate> = (0..=MAX_CANDIDATES)
+            .map(|i| candidate(&format!("agent-{i}"), &format!("model-{i}")))
+            .collect();
+        assert_eq!(Candidates::new(seventeen), None);
+
+        let adjacent_first = vec![candidate("claude", "m1"), candidate("claude", "m2")];
+        assert_eq!(Candidates::new(adjacent_first), None);
+
+        let adjacent_rest = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m1"),
+            candidate("codex", "m2"),
+        ];
+        assert_eq!(Candidates::new(adjacent_rest), None);
+
+        let non_adjacent_first = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m2"),
+            candidate("claude", "m3"),
+        ];
+        assert_eq!(Candidates::new(non_adjacent_first), None);
+
+        let non_adjacent_rest = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m2"),
+            candidate("copilot", "m3"),
+            candidate("codex", "m4"),
+        ];
+        assert_eq!(Candidates::new(non_adjacent_rest), None);
+    }
+
+    #[test]
+    fn candidates_preserve_order_and_reject_duplicate_agents() {
+        let a = Candidate {
+            agent: listed_token("claude"),
+            model: Name::of("claude-opus"),
+        };
+        let b = Candidate {
+            agent: listed_token("codex"),
+            model: Name::of("gpt-5.4"),
+        };
+        let c = Candidate {
+            agent: listed_token("copilot"),
+            model: Name::of("claude-opus"),
+        };
+
+        let ab = Candidates::new(vec![a.clone(), b.clone()]).expect("[a, b] is valid");
+        let ba = Candidates::new(vec![b.clone(), a.clone()]).expect("[b, a] is valid");
+        assert_ne!(ab, ba);
+        assert_eq!(ab.first(), &a);
+        assert_eq!(ba.first(), &b);
+
+        let abc = Candidates::new(vec![a.clone(), b.clone(), c.clone()]).expect("[a, b, c]");
+        assert_eq!(abc.first(), &a);
+        assert_eq!(abc.len(), 3);
+        assert!(!abc.is_empty());
+
+        let via_iter: Vec<&Candidate> = abc.iter().collect();
+        assert_eq!(via_iter, vec![&a, &b, &c]);
+
+        let mut via_for = Vec::new();
+        for item in &abc {
+            via_for.push(item);
+        }
+        assert_eq!(via_for, vec![&a, &b, &c]);
+
+        let duplicate = Candidate {
+            agent: listed_token("claude"),
+            model: Name::of("claude-sonnet"),
+        };
+        assert_eq!(Candidates::new(vec![a.clone(), duplicate.clone()]), None);
+        assert_eq!(Candidates::new(vec![a, b, duplicate]), None);
+    }
+
+    #[test]
+    fn token_counts_and_usage_enforce_bounds_and_reasoning_subset() {
+        let count = |n: u64| TokenCount::new(n).expect("count within MAX_TOKENS");
+
+        let zero = count(0);
+        assert_eq!(zero.get(), 0);
+        let max = count(MAX_TOKENS);
+        assert_eq!(max.get(), MAX_TOKENS);
+        assert_eq!(TokenCount::new(MAX_TOKENS + 1), None);
+        assert_eq!(TokenCount::new(u64::MAX), None);
+        assert!(zero < count(1));
+        assert!(count(1) < max);
+
+        assert_eq!(TokenUsage::new(None, None, None, None, None), None);
+
+        let only_input = TokenUsage::new(Some(zero), None, None, None, None)
+            .expect("single input field is valid");
+        assert_eq!(only_input.input(), Some(zero));
+        assert_eq!(only_input.output(), None);
+        assert_eq!(only_input.cache_creation_input(), None);
+        assert_eq!(only_input.cache_read_input(), None);
+        assert_eq!(only_input.reasoning_output(), None);
+
+        let only_output = TokenUsage::new(None, Some(zero), None, None, None)
+            .expect("single output field is valid");
+        assert_eq!(only_output.input(), None);
+        assert_eq!(only_output.output(), Some(zero));
+        assert_eq!(only_output.cache_creation_input(), None);
+        assert_eq!(only_output.cache_read_input(), None);
+        assert_eq!(only_output.reasoning_output(), None);
+
+        let only_cache_create = TokenUsage::new(None, None, Some(zero), None, None)
+            .expect("single cache_creation_input field is valid");
+        assert_eq!(only_cache_create.input(), None);
+        assert_eq!(only_cache_create.output(), None);
+        assert_eq!(only_cache_create.cache_creation_input(), Some(zero));
+        assert_eq!(only_cache_create.cache_read_input(), None);
+        assert_eq!(only_cache_create.reasoning_output(), None);
+
+        let only_cache_read = TokenUsage::new(None, None, None, Some(zero), None)
+            .expect("single cache_read_input field is valid");
+        assert_eq!(only_cache_read.input(), None);
+        assert_eq!(only_cache_read.output(), None);
+        assert_eq!(only_cache_read.cache_creation_input(), None);
+        assert_eq!(only_cache_read.cache_read_input(), Some(zero));
+        assert_eq!(only_cache_read.reasoning_output(), None);
+
+        let only_reasoning_zero = TokenUsage::new(None, None, None, None, Some(zero))
+            .expect("single reasoning_output field with output None is valid");
+        assert_eq!(only_reasoning_zero.input(), None);
+        assert_eq!(only_reasoning_zero.output(), None);
+        assert_eq!(only_reasoning_zero.cache_creation_input(), None);
+        assert_eq!(only_reasoning_zero.cache_read_input(), None);
+        assert_eq!(only_reasoning_zero.reasoning_output(), Some(zero));
+
+        let reasoning_without_output =
+            TokenUsage::new(Some(count(100)), None, None, None, Some(max))
+                .expect("reasoning_output is accepted when output is None");
+        assert_eq!(reasoning_without_output.input(), Some(count(100)));
+        assert_eq!(reasoning_without_output.output(), None);
+        assert_eq!(reasoning_without_output.reasoning_output(), Some(max));
+
+        let equal = TokenUsage::new(None, Some(count(500)), None, None, Some(count(500)))
+            .expect("reasoning_output == output is valid");
+        assert_eq!(equal.output(), Some(count(500)));
+        assert_eq!(equal.reasoning_output(), Some(count(500)));
+
+        let equal_zero =
+            TokenUsage::new(None, Some(zero), None, None, Some(zero)).expect("0 == 0 is valid");
+        assert_eq!(equal_zero.output(), Some(zero));
+        assert_eq!(equal_zero.reasoning_output(), Some(zero));
+
+        let equal_max = TokenUsage::new(None, Some(max), None, None, Some(max))
+            .expect("MAX_TOKENS == MAX_TOKENS is valid");
+        assert_eq!(equal_max.output(), Some(max));
+        assert_eq!(equal_max.reasoning_output(), Some(max));
+
+        assert_eq!(
+            TokenUsage::new(None, Some(zero), None, None, Some(count(1))),
+            None
+        );
+        assert_eq!(
+            TokenUsage::new(None, Some(count(500)), None, None, Some(count(501))),
+            None
+        );
+        assert_eq!(
+            TokenUsage::new(
+                Some(count(1_000)),
+                Some(count(500)),
+                Some(count(10)),
+                Some(count(20)),
+                Some(count(501)),
+            ),
+            None
+        );
+
+        let all_five = TokenUsage::new(
+            Some(count(10)),
+            Some(count(50)),
+            Some(count(20)),
+            Some(count(30)),
+            Some(count(40)),
+        )
+        .expect("all five fields with reasoning_output <= output are valid");
+        assert_eq!(all_five.input(), Some(count(10)));
+        assert_eq!(all_five.output(), Some(count(50)));
+        assert_eq!(all_five.cache_creation_input(), Some(count(20)));
+        assert_eq!(all_five.cache_read_input(), Some(count(30)));
+        assert_eq!(all_five.reasoning_output(), Some(count(40)));
     }
 }
