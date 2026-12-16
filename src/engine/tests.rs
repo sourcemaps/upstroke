@@ -8345,6 +8345,59 @@ fn pr565_invalid_budget_while_worktree_is_held() {
 }
 
 #[test]
+fn pr565_run_stop_needs_config_reminder() {
+    let follow = |repeat_config: bool| {
+        let (tree, repo) = temp_engine_repo("runcfg");
+        let initial = "[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 1 }\n\
+                       [budgets]\nrun_usd = 0.005\n";
+        seed(
+            &repo,
+            "## A\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+            Some(initial),
+        );
+        let first = run_with(&options(&repo), &fake(Effect::NoEdit)).expect("legacy run");
+        assert_eq!(
+            first.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+
+        let alternate = tree.path().join("limits.toml");
+        fs::write(&alternate, format!("{initial}task_usd = 0.005\n")).expect("alternate config");
+        let mut opts = resume_options(&repo, &first.run_id);
+        opts.config_path = Some(alternate);
+        let stopped = resume_with(&opts, &fake(Effect::EditFile)).expect("resume with task limit");
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+        let report = stopped.render();
+        let (_, advice) = report
+            .rsplit_once("continue with:\n")
+            .expect("resume advice");
+        assert!(advice.contains("--budget <usd>"));
+
+        opts.budget_usd = Some(1.0);
+        if !repeat_config {
+            opts.config_path = None;
+        }
+        let end = resume_with(&opts, &fake(Effect::EditFile)).expect("raise run limit");
+        (
+            advice.to_owned(),
+            end.budget_stop.as_ref().map(|s| s.budget),
+            committed(&end, "t1"),
+            end.total_cost_usd,
+        )
+    };
+    let (advice, printed_stop, printed_commit, printed_spend) = follow(false);
+    let (_, kept_stop, kept_commit, kept_spend) = follow(true);
+    assert!(!kept_commit, "kept_stop={kept_stop:?} spend={kept_spend}");
+    assert!(
+        !printed_commit || advice.contains("--config"),
+        "task limit dropped (printed_stop={printed_stop:?} spend={printed_spend}):\n{advice}"
+    );
+}
+
+#[test]
 fn a_frontier_escalation_over_the_threshold_parks_for_approval_then_runs_it() {
     let (_tree, repo) = temp_engine_repo("approvespend");
     seed(
@@ -27866,11 +27919,13 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
                 Some(crate::events::BudgetKind::Run),
                 "{name}: the config's run ceiling stops the run first:\n{rendered}"
             );
-            let budgeted = format!("continue with:\n    upstroke resume {id} --budget <usd>\n");
+            let run_note = RunReport::budget_stop_resume_note(Some(crate::events::BudgetKind::Run))
+                .expect("a run-ceiling stop is given the config reminder note");
+            let budgeted =
+                format!("continue with:\n    upstroke resume {id} --budget <usd>\n{run_note}\n");
             assert!(
-                rendered.contains(&budgeted)
-                    && !rendered.lines().any(|line| line.starts_with("note:")),
-                "{name}: a run-ceiling stop names --budget and has no note:\n{rendered}"
+                rendered.contains(&budgeted),
+                "{name}: a run-ceiling stop names --budget and the config reminder note:\n{rendered}"
             );
             let mut raise = resume_options(&repo, &id);
             raise.private_root = None;

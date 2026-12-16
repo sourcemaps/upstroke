@@ -38,7 +38,9 @@ included, `upstroke resume <id>`, since `--budget` replaces the run ceiling alon
 the resume that would take an edit file: that command with `--amend <file>` after it, `<file>`
 printed as written. For a stop at a task ceiling the answer then adds the run-end report's note: a
 run ceiling given on an earlier command line and a config given to an earlier resume are not kept,
-and giving them again on the command keeps them. No path is put into the command: a path is not
+and giving them again on the command keeps them; for a stop at the run ceiling it adds the run-end
+report's note that a config given to an earlier resume is not kept and to give `--config` again on
+the command. No path is put into the command: a path is not
 shell text, and an edit read from
 a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
