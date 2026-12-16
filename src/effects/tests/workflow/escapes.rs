@@ -1093,6 +1093,103 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         refused_as: "test-job-split",
     },
     WorkflowEscape {
+        name: "MUT-TEST-SHARD-STEP-ABSOLVED",
+        escape: "`continue-on-error: true` on `test-linux`'s `Run test shard` step lets a shard with failing tests report success",
+        job: Some("test-linux"),
+        anchor: "      - name: Run test shard\n",
+        replacement: "      - name: Run test shard\n\
+                      \x20       continue-on-error: true\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-SHARD-STEP-DISABLED",
+        escape: "`if: false` on `test-macos`'s `Run test shard` step skips running the shard while reporting success",
+        job: Some("test-macos"),
+        anchor: "      - name: Run test shard\n",
+        replacement: "      - name: Run test shard\n\
+                      \x20       if: false\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-ARCHIVE-STEP-ABSOLVED",
+        escape: "`continue-on-error: true` on `build-tests-linux`'s `Build test archive` step absolves a failed build",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Build test archive\n",
+        replacement: "      - name: Build test archive\n\
+                      \x20       continue-on-error: true\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-ARCHIVE-STEP-DISABLED",
+        escape: "`if: false` on `build-tests-macos`'s `Build test archive` step skips compiling the macOS archive",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Build test archive\n",
+        replacement: "      - name: Build test archive\n\
+                      \x20       if: false\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-MACOS-ON-LINUX",
+        escape: "`test-macos`'s `runs-on: macos-latest` becomes `ubuntu-latest`, running all macOS shard names on Linux",
+        job: Some("test-macos"),
+        anchor: "    runs-on: macos-latest\n",
+        replacement: "    runs-on: ubuntu-latest\n",
+        refused_as: "test-job-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-FAIL-FAST-ENABLED",
+        escape: "`fail-fast: true` on `test-windows-hosted` cancels sibling Windows shards on the first failure",
+        job: Some("test-windows-hosted"),
+        anchor: "      fail-fast: false\n",
+        replacement: "      fail-fast: true\n",
+        refused_as: "test-windows-hosted-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-MATRIX-AXIS-ADDED",
+        escape: "an axis beside `test-windows-hosted`'s `include:` list collapses 16 shards into one leg",
+        job: Some("test-windows-hosted"),
+        anchor: "      matrix:\n        include:\n",
+        replacement: "      matrix:\n        os: [windows-latest]\n        include:\n",
+        refused_as: "test-windows-hosted-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-SHARD-EXCLUDED",
+        escape: "an `exclude:` entry added beside `test-windows-hosted`'s `include:` list",
+        job: Some("test-windows-hosted"),
+        anchor: "        include:\n",
+        replacement: "        exclude:\n\
+                      \x20         - shard: \"2 of 16\"\n\
+                      \x20       include:\n",
+        refused_as: "test-windows-hosted-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-MSRV-FAIL-FAST-ENABLED",
+        escape: "`fail-fast: true` on `msrv` cancels sibling target checks on the first failure",
+        job: Some("msrv"),
+        anchor: "      fail-fast: false\n",
+        replacement: "      fail-fast: true\n",
+        refused_as: "msrv-job-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-MSRV-MATRIX-EXCLUDED",
+        escape: "an `exclude:` entry added beside `msrv`'s `include:` list",
+        job: Some("msrv"),
+        anchor: "        include:\n",
+        replacement: "        exclude:\n\
+                      \x20         - os: macos-latest\n\
+                      \x20           target: aarch64-apple-darwin\n\
+                      \x20       include:\n",
+        refused_as: "msrv-job-matrix",
+    },
+    WorkflowEscape {
+        name: "MUT-MSRV-TOOLCHAIN-TARGET-DROPPED",
+        escape: "`msrv` drops `targets: ${{ matrix.target }}` from its toolchain step",
+        job: Some("msrv"),
+        anchor: "          targets: ${{ matrix.target }}\n",
+        replacement: "",
+        refused_as: "msrv-job-toolchain",
+    },
+    WorkflowEscape {
         name: "MUT-AGGREGATE-DROPS-FINDINGS-GATES",
         escape: "`merge-gate` drops `findings-gates` from `needs:`",
         job: Some("merge-gate"),

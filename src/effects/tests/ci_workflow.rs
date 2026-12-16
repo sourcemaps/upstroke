@@ -975,15 +975,23 @@ pub(super) fn the_cfg_census_evaluates_effective_predicates_against_the_valuatio
         .iter()
         .find(|site| site.rendered == "all(unix, target_os = \"macos\")")
         .expect("the stacked control");
-    assert_eq!(stacked.written, "all(unix, target_os = \"macos\")");
+    assert_eq!(
+        stacked.written, "all(unix, target_os = \"macos\")",
+        "stacked `#[cfg]`s are one item's predicate, not two items'"
+    );
     let nested = injected
         .iter()
         .find(|site| site.rendered == "all(windows, test)")
         .expect("the nested control");
-    assert_eq!(nested.written, "test");
+    assert_eq!(
+        nested.written, "test",
+        "the nested item writes only `test`; `windows` comes from the module around it"
+    );
     assert_eq!(
         compiled_by(&nested.pred).expect("decidable"),
-        BTreeSet::from(["windows-latest"])
+        BTreeSet::from(["windows-latest"]),
+        "an item inside a `#[cfg(windows)] mod` is not compiled by the Linux leg, whatever \
+         its own attribute says"
     );
 }
 
@@ -1002,21 +1010,31 @@ pub(super) fn every_platform_this_crate_configures_for_has_a_clippy_gate_the_agg
         .collect();
     assert!(
         gates.len() > CFG_GATE_FLOOR,
-        "only {} gating cfg attribute(s) found across {} files",
+        "only {} gating cfg attribute(s) found across {} files; the census is reading the \
+         wrong shape",
         gates.len(),
         sources.len()
     );
     assert!(
         gates
             .iter()
-            .any(|site| site.written == "not(any(target_os = \"linux\", target_os = \"macos\"))")
+            .any(|site| site.written == "not(any(target_os = \"linux\", target_os = \"macos\"))"),
+        "the census did not find the nested negated predicate this tree is known to carry, \
+         so it is reading a narrower grammar than the tree uses"
     );
     let under_a_file_guard: BTreeSet<&str> = gates
         .iter()
         .filter(|site| site.rendered.starts_with("all(test,") || site.rendered == "test")
         .map(|site| site.path.as_str())
         .collect();
-    assert!(under_a_file_guard.len() >= WHOLE_FILE_TEST_MODULES.len());
+    assert!(
+        under_a_file_guard.len() >= WHOLE_FILE_TEST_MODULES.len(),
+        "only {} file(s) carry a `test` guard the census resolved, and \
+         `the_whole_file_test_modules_are_resolved_from_the_declarations_not_the_file_names` \
+         resolves {} whole-file test modules on its own",
+        under_a_file_guard.len(),
+        WHOLE_FILE_TEST_MODULES.len()
+    );
 
     let mut uncovered: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for site in &gates {
@@ -1040,7 +1058,10 @@ pub(super) fn every_platform_this_crate_configures_for_has_a_clippy_gate_the_agg
     let found: BTreeSet<&str> = uncovered.keys().copied().collect();
     assert_eq!(
         found, acknowledged,
-        "uncovered cfg set moved:\n{uncovered:#?}"
+        "the set of effective predicates no CI runner compiles moved. Every such body is \
+         outside the effect denylist's reach on every job CI runs: add the platform's Clippy \
+         leg, or add a row to `NO_CI_RUNNER_COMPILES` saying why the body is unreachable on \
+         purpose.\n{uncovered:#?}"
     );
 
     for target in &CI_TARGETS {
@@ -1048,12 +1069,23 @@ pub(super) fn every_platform_this_crate_configures_for_has_a_clippy_gate_the_agg
         let witness = gates
             .iter()
             .find(|site| compiled_by(&site.pred).is_ok_and(|compiled| compiled == only));
-        assert!(witness.is_some());
+        assert!(
+            witness.is_some(),
+            "no body in this tree is compiled by `{}` alone, so nothing here establishes \
+             that its Clippy leg is needed",
+            target.runner
+        );
         let compiles_the_tuple = match cross_target(target.clippy_gate) {
             Some(triple) => triple == target.triple,
             None => target.check_runner == target.runner,
         };
-        assert!(compiles_the_tuple);
+        assert!(
+            compiles_the_tuple,
+            "the `{}` gate, `{}` on `{}`, does not compile `{}`. The census credits it with \
+             every region that tuple compiles, so it has to compile them: natively on `{}`, or \
+             by naming the tuple with `--target`.",
+            target.triple, target.clippy_gate, target.check_runner, target.triple, target.runner
+        );
     }
 
     let doc = parse_workflow(&ci_workflow_text()).expect(CI_WORKFLOW);

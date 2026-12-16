@@ -694,12 +694,12 @@ terms as a gate change is. No check enforces that either — no required check r
 reviews broke two successive lists. `scripts/` was the first: the audit gate sources
 `scripts/pr-ready-audit.sh` and, through it, `scripts/lane.sh`, and runs
 `scripts/pr-review-parse.py`, so a change confined to `scripts/` turns a required context green on a
-defect exactly as a change to the gate file does. `.cargo/` and `.config/nextest.toml`, and the CI-contract tests under `src/effects/` were the
-second, and neither sits in any directory the earlier lists named: a root `.cargo/config.toml` that
-binds a target `runner` has Cargo compile every test harness and hand each one to a wrapper that
-exits zero, an unpinned `.config/nextest.toml` could add `retries` or a `default-filter` under
-`[profile.ci]`, and the test that refuses `.cargo/config.toml` and pins `.config/nextest.toml`
-whole is itself in the tree and editable by the same pull request. `ci.yml`'s Windows test step
+defect exactly as a change to the gate file does. `.cargo/` and the CI-contract tests under `src/effects/` were the second, and neither sits in any
+directory the earlier lists named; `.config/nextest.toml` sits on the same side of that boundary. A
+root `.cargo/config.toml` that binds a target `runner` has Cargo compile every test harness and
+hand each one to a wrapper that exits zero, an unpinned `.config/nextest.toml` could add `retries`
+or a `default-filter` under `[profile.ci]`, and the test that refuses `.cargo/config.toml` and pins
+`.config/nextest.toml` whole is itself in the tree and editable by the same pull request. `ci.yml`'s Windows test step
 additionally requires a single `cargo-nextest` `Summary` line meeting the per-shard passing-test
 floor rather than trusting exit code alone. **What the property turns on
 is what a file governs, not what kind of file it is**: the test that refuses a `.cargo/config.toml`

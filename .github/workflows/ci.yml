@@ -653,7 +653,7 @@ jobs:
   # second step, `cargo build --all-targets`, makes it the witness that the
   # tree code-generates and links on current stable too, library, binaries and
   # test harnesses alike -- `cargo check` and Clippy stop before codegen, and
-  # the Windows suite's shards link with the pinned `1.97.1`, which moves
+  # `build-tests-windows` links the Windows suite with the pinned `1.97.1`, which moves
   # only by an edit to that pin. In the dev
   # profile, which is the profile every CI leg here builds; `release.yml` builds
   # the shipped artifact with `--release`. The two steps fail separately and the
