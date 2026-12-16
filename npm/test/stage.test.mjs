@@ -1,0 +1,1013 @@
+import { strict as assert } from 'node:assert';
+import { spawnSync } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { gunzipSync, gzipSync } from 'node:zlib';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const REPO_ROOT = path.resolve(__dirname, '..', '..');
+const STAGE_SCRIPT_PATH = path.join(REPO_ROOT, 'npm', 'stage.mjs');
+const PLATFORMS_PATH = path.join(REPO_ROOT, 'npm', 'platforms.json');
+const ROOT_LICENSE_PATH = path.join(REPO_ROOT, 'LICENSE');
+const ROOT_NOTICE_PATH = path.join(REPO_ROOT, 'NOTICE');
+const SHIM_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'bin', 'upstroke.js');
+
+const STAGE_TIMEOUT_MS = 15_000;
+const STAGE_PACK_TIMEOUT_MS = 60_000;
+const EXPECTED_REPO_URL = 'git+https://github.com/sourcemaps/upstroke.git';
+
+const PLATFORMS = JSON.parse(fs.readFileSync(PLATFORMS_PATH, 'utf8'));
+const ROOT_LICENSE_BYTES = fs.readFileSync(ROOT_LICENSE_PATH);
+const ROOT_NOTICE_BYTES = fs.readFileSync(ROOT_NOTICE_PATH);
+const ROOT_SHIM_BYTES = fs.readFileSync(SHIM_PATH);
+
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i += 1) {
+  let c = i;
+  for (let bit = 0; bit < 8; bit += 1) {
+    c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function sha256Hex(buf) {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+function sriSha512(buf) {
+  return `sha512-${createHash('sha512').update(buf).digest('base64')}`;
+}
+
+function withTempDirSync(prefix, fn) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  try {
+    const childTmpDir = path.join(dir, 'child-tmp');
+    fs.mkdirSync(childTmpDir);
+    return fn(dir, childTmpDir);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function writeAsciiField(buf, offset, length, value) {
+  const bytes = Buffer.from(value, 'utf8');
+  if (bytes.length > length) {
+    throw new Error(`Tar field exceeds ${length} bytes: ${JSON.stringify(value)}`);
+  }
+  bytes.copy(buf, offset);
+}
+
+/**
+ * Pure-Node POSIX ustar `.tar.gz` builder supporting regular files and symlinks.
+ */
+function buildTarGz(entries) {
+  const chunks = [];
+  const fixedMtimeOctal = `${(1700000000).toString(8).padStart(11, '0')}\0`;
+
+  for (const entry of entries) {
+    const typeflag = entry.typeflag ?? '0';
+    const mode = entry.mode ?? (typeflag === '2' ? 0o777 : 0o644);
+    const linkname = entry.linkname ?? '';
+    const content =
+      typeflag === '0'
+        ? Buffer.isBuffer(entry.content)
+          ? entry.content
+          : Buffer.from(entry.content ?? '')
+        : Buffer.alloc(0);
+
+    const header = Buffer.alloc(512, 0);
+    writeAsciiField(header, 0, 100, entry.name);
+    writeAsciiField(header, 100, 8, `${(mode & 0o7777).toString(8).padStart(7, '0')}\0`);
+    writeAsciiField(header, 108, 8, '0000000\0');
+    writeAsciiField(header, 116, 8, '0000000\0');
+    writeAsciiField(header, 124, 12, `${content.length.toString(8).padStart(11, '0')}\0`);
+    writeAsciiField(header, 136, 12, fixedMtimeOctal);
+    header.fill(0x20, 148, 156);
+    header[156] = typeflag.charCodeAt(0);
+    if (linkname.length > 0) {
+      writeAsciiField(header, 157, 100, linkname);
+    }
+    writeAsciiField(header, 257, 6, 'ustar\0');
+    writeAsciiField(header, 263, 2, '00');
+    writeAsciiField(header, 265, 32, 'root\0');
+    writeAsciiField(header, 297, 32, 'root\0');
+    writeAsciiField(header, 329, 8, '0000000\0');
+    writeAsciiField(header, 337, 8, '0000000\0');
+
+    let sum = 0;
+    for (let i = 0; i < 512; i += 1) {
+      sum += header[i];
+    }
+    writeAsciiField(header, 148, 8, `${sum.toString(8).padStart(6, '0')}\0 `);
+
+    chunks.push(header);
+    if (content.length > 0) {
+      chunks.push(content);
+      const rem = content.length % 512;
+      if (rem !== 0) {
+        chunks.push(Buffer.alloc(512 - rem, 0));
+      }
+    }
+  }
+
+  // Two 512-byte zero blocks mark end-of-archive.
+  chunks.push(Buffer.alloc(1024, 0));
+  return gzipSync(Buffer.concat(chunks));
+}
+
+/**
+ * Pure-Node STORED `.zip` builder supporting Unix external file attributes
+ * (regular files and Unix symlinks) and arbitrary raw member names.
+ */
+function buildZip(entries) {
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, 'utf8');
+    const content = Buffer.isBuffer(entry.content)
+      ? entry.content
+      : Buffer.from(entry.content ?? '');
+    const checksum = crc32(content);
+    const externalAttr = (entry.externalAttr ?? (0o100644 << 16)) >>> 0;
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0x0021, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(content.length, 18);
+    localHeader.writeUInt32LE(content.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, content);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE((3 << 8) | 20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0x0021, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(content.length, 20);
+    centralHeader.writeUInt32LE(content.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(externalAttr, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + content.length;
+  }
+
+  const centralDirBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralDirBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralDirBuf, eocd]);
+}
+
+function parseTarOctal(header, start, length, allowBase256) {
+  const slice = header.subarray(start, start + length);
+  if (allowBase256 && (slice[0] & 0x80) !== 0) {
+    let val = BigInt(slice[0] & 0x7f);
+    for (let i = 1; i < slice.length; i += 1) {
+      val = (val << 8n) | BigInt(slice[i]);
+    }
+    return Number(val);
+  }
+  const nulIdx = slice.indexOf(0);
+  const text = (nulIdx === -1 ? slice : slice.subarray(0, nulIdx)).toString('ascii').trim();
+  assert.match(text, /^[0-7]+$/, `Invalid tar octal value: ${JSON.stringify(text)}`);
+  return Number.parseInt(text, 8);
+}
+
+function readTarString(header, start, length) {
+  const slice = header.subarray(start, start + length);
+  const nulIdx = slice.indexOf(0);
+  return (nulIdx === -1 ? slice : slice.subarray(0, nulIdx)).toString('utf8');
+}
+
+function parsePaxHeaders(payload) {
+  const records = Object.create(null);
+  let pos = 0;
+  while (pos < payload.length) {
+    const spaceIdx = payload.indexOf(0x20, pos);
+    assert.ok(spaceIdx > pos, 'Malformed PAX header record');
+    const len = Number.parseInt(payload.subarray(pos, spaceIdx).toString('ascii'), 10);
+    assert.ok(Number.isInteger(len) && len > spaceIdx - pos + 1 && pos + len <= payload.length);
+    assert.strictEqual(payload[pos + len - 1], 0x0a, 'Malformed PAX header missing trailing LF');
+    const body = payload.subarray(spaceIdx + 1, pos + len - 1);
+    const eqIdx = body.indexOf(0x3d);
+    assert.ok(eqIdx > 0, 'Malformed PAX keyword=value');
+    const key = body.subarray(0, eqIdx).toString('utf8');
+    const value = body.subarray(eqIdx + 1).toString('utf8');
+    records[key] = value;
+    pos += len;
+  }
+  return records;
+}
+
+/**
+ * Independent pure-Node tar.gz reader for verifying packed npm tarballs
+ * (exact members, regular-file types only, file modes, and contents).
+ */
+function readTarGzEntries(gzBuffer) {
+  const tarBuf = gunzipSync(gzBuffer);
+  assert.ok(tarBuf.length > 0 && tarBuf.length % 512 === 0, 'Invalid tar stream length');
+
+  const entries = [];
+  const seenNames = new Set();
+  const globalPax = Object.create(null);
+  let pendingPax = null;
+  let pendingLongName = null;
+  let offset = 0;
+
+  while (offset < tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) {
+      assert.strictEqual(pendingPax, null, 'Dangling PAX header at end of tar archive');
+      assert.strictEqual(pendingLongName, null, 'Dangling GNU longname at end of tar archive');
+      for (let i = offset; i < tarBuf.length; i += 1) {
+        assert.strictEqual(tarBuf[i], 0, `Unexpected non-zero byte at tar offset ${i}`);
+      }
+      break;
+    }
+
+    const expectedChecksum = parseTarOctal(header, 148, 8, false);
+    let unsignedSum = 0;
+    let signedSum = 0;
+    for (let i = 0; i < 512; i += 1) {
+      const b = i >= 148 && i < 156 ? 0x20 : header[i];
+      unsignedSum += b;
+      signedSum += b < 128 ? b : b - 256;
+    }
+    assert.ok(
+      unsignedSum === expectedChecksum || signedSum === expectedChecksum,
+      `Tar checksum mismatch at offset ${offset}`
+    );
+
+    const typeflagByte = header[156];
+    const headerSize = parseTarOctal(header, 124, 12, true);
+    const align512 = (n) => (n === 0 ? 0 : Math.ceil(n / 512) * 512);
+
+    if (typeflagByte === 0x78) {
+      const padded = align512(headerSize);
+      assert.ok(offset + 512 + padded <= tarBuf.length, 'Truncated PAX x header');
+      const payload = tarBuf.subarray(offset + 512, offset + 512 + headerSize);
+      pendingPax = parsePaxHeaders(payload);
+      offset += 512 + padded;
+      continue;
+    }
+    if (typeflagByte === 0x67) {
+      const padded = align512(headerSize);
+      assert.ok(offset + 512 + padded <= tarBuf.length, 'Truncated PAX g header');
+      const payload = tarBuf.subarray(offset + 512, offset + 512 + headerSize);
+      for (const [k, v] of Object.entries(parsePaxHeaders(payload))) {
+        if (v === '') {
+          delete globalPax[k];
+        } else {
+          globalPax[k] = v;
+        }
+      }
+      offset += 512 + padded;
+      continue;
+    }
+    if (typeflagByte === 0x4c) {
+      const padded = align512(headerSize);
+      assert.ok(offset + 512 + padded <= tarBuf.length, 'Truncated GNU longname header');
+      let rawLong = tarBuf.subarray(offset + 512, offset + 512 + headerSize);
+      if (rawLong.length > 0 && rawLong[rawLong.length - 1] === 0) {
+        rawLong = rawLong.subarray(0, rawLong.length - 1);
+      }
+      pendingLongName = rawLong.toString('utf8');
+      offset += 512 + padded;
+      continue;
+    }
+
+    assert.ok(
+      typeflagByte === 0x30 || typeflagByte === 0x00,
+      `Unexpected non-regular tar typeflag 0x${typeflagByte.toString(16)} at offset ${offset}`
+    );
+
+    const mode = parseTarOctal(header, 100, 8, false);
+    const paxSize =
+      pendingPax && Object.prototype.hasOwnProperty.call(pendingPax, 'size')
+        ? Number.parseInt(pendingPax.size, 10)
+        : Object.prototype.hasOwnProperty.call(globalPax, 'size')
+          ? Number.parseInt(globalPax.size, 10)
+          : null;
+    const size = paxSize !== null ? paxSize : headerSize;
+
+    let name;
+    if (pendingPax && Object.prototype.hasOwnProperty.call(pendingPax, 'path')) {
+      name = pendingPax.path;
+    } else if (pendingLongName !== null) {
+      name = pendingLongName;
+    } else if (Object.prototype.hasOwnProperty.call(globalPax, 'path')) {
+      name = globalPax.path;
+    } else {
+      const baseName = readTarString(header, 0, 100);
+      const magic = header.subarray(257, 263).toString('latin1');
+      if (magic === 'ustar\0') {
+        const prefix = readTarString(header, 345, 155);
+        name = prefix.length > 0 ? `${prefix}/${baseName}` : baseName;
+      } else {
+        name = baseName;
+      }
+    }
+
+    pendingPax = null;
+    pendingLongName = null;
+
+    assert.strictEqual(seenNames.has(name), false, `Duplicate tar member: ${name}`);
+    seenNames.add(name);
+
+    const paddedSize = align512(size);
+    assert.ok(offset + 512 + paddedSize <= tarBuf.length, `Truncated tar entry payload: ${name}`);
+    const data = Buffer.from(tarBuf.subarray(offset + 512, offset + 512 + size));
+    entries.push({ name, mode, size, data });
+    offset += 512 + paddedSize;
+  }
+
+  assert.strictEqual(pendingPax, null, 'Dangling PAX header at EOF');
+  assert.strictEqual(pendingLongName, null, 'Dangling GNU longname at EOF');
+
+  return entries;
+}
+
+/**
+ * Populate `archivesDir` with synthetic release archives for all 5 platforms
+ * (4 `.tar.gz` + 1 `.zip`), returning per-target expected digests and bytes.
+ */
+function createSyntheticArchives(archivesDir, overrides = {}) {
+  fs.mkdirSync(archivesDir, { recursive: true });
+  const fixtures = new Map();
+
+  for (let i = 0; i < PLATFORMS.length; i += 1) {
+    const entry = PLATFORMS[i];
+    const override = overrides[entry.target] || {};
+    if (override.omit) {
+      continue;
+    }
+
+    const binaryBytes = Buffer.concat([
+      Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, i + 1]),
+      Buffer.from(`synthetic-upstroke-binary:${entry.target}:${entry.packageName}\n`, 'utf8'),
+    ]);
+    const thirdPartyNoticesBytes = Buffer.from(
+      `Third-party license notices for ${entry.target}\nComponent: synthetic-dep 1.0.0 (MIT OR Apache-2.0)\n`,
+      'utf8'
+    );
+
+    const defaultEntries = [
+      {
+        name: entry.binaryName,
+        content: binaryBytes,
+        mode: entry.os === 'win32' ? 0o644 : 0o755,
+      },
+      {
+        name: 'LICENSE',
+        content: ROOT_LICENSE_BYTES,
+        mode: 0o644,
+      },
+      {
+        name: 'NOTICE',
+        content: ROOT_NOTICE_BYTES,
+        mode: 0o644,
+      },
+      {
+        name: 'THIRD-PARTY-NOTICES.txt',
+        content: thirdPartyNoticesBytes,
+        mode: 0o644,
+      },
+    ];
+
+    const finalEntries = override.mutateEntries
+      ? override.mutateEntries(defaultEntries, entry)
+      : defaultEntries;
+
+    const archiveBytes =
+      entry.archiveFormat === 'tar.gz' ? buildTarGz(finalEntries) : buildZip(finalEntries);
+    const archivePath = path.join(archivesDir, entry.archiveName);
+    fs.writeFileSync(archivePath, archiveBytes);
+
+    fixtures.set(entry.target, {
+      entry,
+      archivePath,
+      archiveBytes,
+      archiveSha256: sha256Hex(archiveBytes),
+      binaryBytes,
+      binarySha256: sha256Hex(binaryBytes),
+      thirdPartyNoticesBytes,
+    });
+  }
+
+  return fixtures;
+}
+
+function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS) {
+  assert.ok(
+    typeof childTmpDir === 'string' && childTmpDir.length > 0,
+    'runStage requires a private childTmpDir inside the test temp directory'
+  );
+  const result = spawnSync(process.execPath, [STAGE_SCRIPT_PATH, ...args], {
+    cwd: REPO_ROOT,
+    env: {
+      ...process.env,
+      TMPDIR: childTmpDir,
+      TMP: childTmpDir,
+      TEMP: childTmpDir,
+    },
+    encoding: 'utf8',
+    timeout: timeoutMs,
+    killSignal: 'SIGKILL',
+  });
+  assert.strictEqual(
+    result.error,
+    undefined,
+    `stage.mjs spawn errored (timeout=${timeoutMs}ms): ${result.error ? result.error.message : ''}`
+  );
+  return result;
+}
+
+function assertStageFailedClosed(result, outDir, expectedStderrPattern) {
+  assert.strictEqual(result.signal, null);
+  assert.notStrictEqual(
+    result.status,
+    0,
+    `Expected non-zero exit code, got 0 (stdout=${JSON.stringify(result.stdout)})`
+  );
+  assert.ok(result.stderr.trim().length > 0, 'Expected diagnostic message on stderr');
+  if (expectedStderrPattern) {
+    assert.match(result.stderr, expectedStderrPattern);
+  }
+  assert.strictEqual(
+    fs.existsSync(path.join(outDir, 'manifest.json')),
+    false,
+    'Failed staging run must NOT write manifest.json'
+  );
+  assert.strictEqual(
+    fs.existsSync(path.join(outDir, 'packages')),
+    false,
+    'Failed staging run must NOT leave staged packages in --out'
+  );
+}
+
+test('full --pack staging (--version 0.2.0 --pack) into spaced output directory', () => {
+  withTempDirSync('upstroke-stage-pack-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'release archives');
+    const outDir = path.join(tmpDir, 'staged output dir');
+    const fixtures = createSyntheticArchives(archivesDir);
+
+    assert.strictEqual(fixtures.size, 5);
+    assert.strictEqual(outDir.includes(' '), true);
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir, '--pack'],
+      childTmpDir,
+      STAGE_PACK_TIMEOUT_MS
+    );
+    assert.strictEqual(result.signal, null);
+    assert.strictEqual(result.status, 0, `stage.mjs failed:\n${result.stderr}`);
+
+    // Verify manifest.json structure, ordering, and hashes.
+    const manifestPath = path.join(outDir, 'manifest.json');
+    assert.strictEqual(fs.existsSync(manifestPath), true);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+
+    assert.strictEqual(manifest.version, '0.2.0');
+    assert.strictEqual(manifest.distTag, 'latest');
+    assert.strictEqual(Array.isArray(manifest.packages), true);
+    assert.strictEqual(manifest.packages.length, 6);
+
+    const platformItems = manifest.packages.slice(0, 5);
+    const mainItem = manifest.packages[5];
+    assert.strictEqual(mainItem.name, 'upstroke');
+    assert.strictEqual(mainItem.role, 'main');
+    assert.strictEqual(mainItem.version, '0.2.0');
+    assert.strictEqual(mainItem.target, null);
+    assert.strictEqual(mainItem.binarySha256, null);
+    assert.strictEqual(mainItem.archiveName, null);
+    assert.strictEqual(mainItem.archiveSha256, null);
+
+    const expectedTarballFiles = [];
+
+    // Verify all 5 platform packages and their tarballs.
+    for (let i = 0; i < PLATFORMS.length; i += 1) {
+      const platform = PLATFORMS[i];
+      const item = platformItems[i];
+      const fixture = fixtures.get(platform.target);
+
+      assert.strictEqual(item.role, 'platform');
+      assert.strictEqual(item.name, platform.packageName);
+      assert.strictEqual(item.version, '0.2.0');
+      assert.strictEqual(item.target, platform.target);
+      assert.strictEqual(item.os, platform.os);
+      assert.strictEqual(item.cpu, platform.cpu);
+      assert.strictEqual(item.archiveName, platform.archiveName);
+      assert.strictEqual(item.binarySha256, fixture.binarySha256);
+      assert.strictEqual(item.archiveSha256, fixture.archiveSha256);
+      assert.strictEqual(typeof item.tarball, 'string');
+      assert.ok(item.tarball.startsWith('tarballs/') && item.tarball.endsWith('.tgz'));
+
+      const pkgDir = path.join(outDir, item.packageDir);
+      const pkgJson = JSON.parse(fs.readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+
+      assert.strictEqual(pkgJson.name, platform.packageName);
+      assert.strictEqual(pkgJson.version, '0.2.0');
+      assert.strictEqual(pkgJson.license, 'Apache-2.0');
+      assert.strictEqual(pkgJson.repository?.url, EXPECTED_REPO_URL);
+      assert.strictEqual('dependencies' in pkgJson, false);
+      assert.strictEqual('scripts' in pkgJson, false);
+      assert.strictEqual('main' in pkgJson, false);
+      assert.strictEqual('exports' in pkgJson, false);
+      assert.strictEqual(pkgJson.preferUnplugged, true);
+      assert.deepStrictEqual(pkgJson.os, [platform.os]);
+      assert.deepStrictEqual(pkgJson.cpu, [platform.cpu]);
+      assert.strictEqual(Array.isArray(pkgJson.files), true);
+      assert.strictEqual(pkgJson.files.includes('THIRD-PARTY-NOTICES.txt'), true);
+
+      // Byte-identical LICENSE, NOTICE, binary, and THIRD-PARTY-NOTICES.txt.
+      assert.strictEqual(
+        Buffer.compare(fs.readFileSync(path.join(pkgDir, 'LICENSE')), ROOT_LICENSE_BYTES),
+        0
+      );
+      assert.strictEqual(
+        Buffer.compare(fs.readFileSync(path.join(pkgDir, 'NOTICE')), ROOT_NOTICE_BYTES),
+        0
+      );
+      assert.strictEqual(
+        Buffer.compare(
+          fs.readFileSync(path.join(pkgDir, 'THIRD-PARTY-NOTICES.txt')),
+          fixture.thirdPartyNoticesBytes
+        ),
+        0
+      );
+      assert.strictEqual(
+        Buffer.compare(
+          fs.readFileSync(path.join(pkgDir, 'bin', platform.binaryName)),
+          fixture.binaryBytes
+        ),
+        0
+      );
+
+      // Verify tarball exists, integrity matches SRI SHA-512, members and Unix mode match.
+      const tarballPath = path.join(outDir, item.tarball);
+      assert.strictEqual(fs.statSync(tarballPath).isFile(), true);
+      expectedTarballFiles.push(path.basename(tarballPath));
+
+      const tarballBytes = fs.readFileSync(tarballPath);
+      assert.strictEqual(item.integrity, sriSha512(tarballBytes));
+
+      const tarEntries = readTarGzEntries(tarballBytes);
+      const tarByName = new Map(tarEntries.map((e) => [e.name, e]));
+      const actualMembers = tarEntries.map((e) => e.name).sort();
+      const expectedMembers = [
+        'package/LICENSE',
+        'package/NOTICE',
+        'package/README.md',
+        'package/THIRD-PARTY-NOTICES.txt',
+        `package/bin/${platform.binaryName}`,
+        'package/package.json',
+      ].sort();
+      assert.deepStrictEqual(actualMembers, expectedMembers);
+
+      assert.strictEqual(Buffer.compare(tarByName.get('package/LICENSE').data, ROOT_LICENSE_BYTES), 0);
+      assert.strictEqual(Buffer.compare(tarByName.get('package/NOTICE').data, ROOT_NOTICE_BYTES), 0);
+      assert.strictEqual(
+        Buffer.compare(tarByName.get(`package/bin/${platform.binaryName}`).data, fixture.binaryBytes),
+        0
+      );
+
+      if (platform.os !== 'win32') {
+        const binEntry = tarByName.get(`package/bin/${platform.binaryName}`);
+        assert.ok(binEntry, `Missing binary tar entry for ${platform.packageName}`);
+        assert.strictEqual(
+          binEntry.mode & 0o777,
+          0o755,
+          `Expected 0o755 on ${platform.packageName} binary, got 0o${(binEntry.mode & 0o777).toString(8)}`
+        );
+      }
+    }
+
+    // Verify main `upstroke` staged package manifest, files, and tarball.
+    const mainPkgDir = path.join(outDir, mainItem.packageDir);
+    const mainPkgJson = JSON.parse(fs.readFileSync(path.join(mainPkgDir, 'package.json'), 'utf8'));
+
+    assert.strictEqual(mainPkgJson.name, 'upstroke');
+    assert.strictEqual(mainPkgJson.version, '0.2.0');
+    assert.strictEqual(mainPkgJson.license, 'Apache-2.0');
+    assert.strictEqual(mainPkgJson.repository?.url, EXPECTED_REPO_URL);
+    assert.strictEqual('dependencies' in mainPkgJson, false);
+    assert.strictEqual('scripts' in mainPkgJson, false);
+    assert.strictEqual('main' in mainPkgJson, false);
+    assert.strictEqual('exports' in mainPkgJson, false);
+    assert.strictEqual(mainPkgJson.engines?.node, '>=18');
+
+    const expectedOptDeps = {};
+    for (const platform of PLATFORMS) {
+      expectedOptDeps[platform.packageName] = '0.2.0';
+    }
+    assert.deepStrictEqual(mainPkgJson.optionalDependencies, expectedOptDeps);
+    for (const pinnedVersion of Object.values(mainPkgJson.optionalDependencies)) {
+      assert.strictEqual(pinnedVersion, '0.2.0');
+      assert.strictEqual(pinnedVersion.startsWith('^') || pinnedVersion.startsWith('~'), false);
+    }
+
+    assert.strictEqual(
+      Buffer.compare(fs.readFileSync(path.join(mainPkgDir, 'LICENSE')), ROOT_LICENSE_BYTES),
+      0
+    );
+    assert.strictEqual(
+      Buffer.compare(fs.readFileSync(path.join(mainPkgDir, 'NOTICE')), ROOT_NOTICE_BYTES),
+      0
+    );
+
+    const mainTarballPath = path.join(outDir, mainItem.tarball);
+    assert.strictEqual(fs.statSync(mainTarballPath).isFile(), true);
+    expectedTarballFiles.push(path.basename(mainTarballPath));
+
+    const mainTarballBytes = fs.readFileSync(mainTarballPath);
+    assert.strictEqual(mainItem.integrity, sriSha512(mainTarballBytes));
+
+    const mainTarEntries = readTarGzEntries(mainTarballBytes);
+    const mainTarByName = new Map(mainTarEntries.map((e) => [e.name, e]));
+    const actualMainMembers = mainTarEntries.map((e) => e.name).sort();
+    const expectedMainMembers = [
+      'package/LICENSE',
+      'package/NOTICE',
+      'package/README.md',
+      'package/bin/upstroke.js',
+      'package/package.json',
+    ].sort();
+    assert.deepStrictEqual(actualMainMembers, expectedMainMembers);
+
+    assert.strictEqual(Buffer.compare(mainTarByName.get('package/LICENSE').data, ROOT_LICENSE_BYTES), 0);
+    assert.strictEqual(Buffer.compare(mainTarByName.get('package/NOTICE').data, ROOT_NOTICE_BYTES), 0);
+    assert.strictEqual(
+      Buffer.compare(mainTarByName.get('package/bin/upstroke.js').data, ROOT_SHIM_BYTES),
+      0
+    );
+
+    const shimTarEntry = mainTarByName.get('package/bin/upstroke.js');
+    assert.ok(shimTarEntry, 'Missing package/bin/upstroke.js in main tarball');
+    assert.strictEqual(
+      shimTarEntry.mode & 0o777,
+      0o755,
+      `Expected 0o755 on launcher shim in main tarball, got 0o${(shimTarEntry.mode & 0o777).toString(8)}`
+    );
+
+    // Ensure exact 6 staged package directories and exact 6 tarballs.
+    const actualPackageDirs = fs.readdirSync(path.join(outDir, 'packages')).sort();
+    const expectedPackageDirs = [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort();
+    assert.deepStrictEqual(actualPackageDirs, expectedPackageDirs);
+
+    const actualTarballFiles = fs.readdirSync(path.join(outDir, 'tarballs')).sort();
+    assert.deepStrictEqual(actualTarballFiles, expectedTarballFiles.sort());
+  });
+});
+
+test('pre-release staging (--version 0.2.0-rc.1, without --pack)', () => {
+  withTempDirSync('upstroke-stage-prerelease-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    createSyntheticArchives(archivesDir);
+
+    const result = runStage(
+      ['--version', '0.2.0-rc.1', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assert.strictEqual(result.signal, null);
+    assert.strictEqual(result.status, 0, `stage.mjs failed:\n${result.stderr}`);
+
+    const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+    assert.strictEqual(manifest.version, '0.2.0-rc.1');
+    assert.strictEqual(manifest.distTag, 'next');
+    assert.strictEqual(manifest.packages.length, 6);
+
+    for (const item of manifest.packages) {
+      assert.strictEqual(item.version, '0.2.0-rc.1');
+      assert.strictEqual(item.tarball, null);
+      assert.strictEqual(item.integrity, null);
+    }
+
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'tarballs')), false);
+
+    const mainPkgJson = JSON.parse(
+      fs.readFileSync(path.join(outDir, 'packages', 'upstroke', 'package.json'), 'utf8')
+    );
+    assert.strictEqual(mainPkgJson.version, '0.2.0-rc.1');
+    for (const platform of PLATFORMS) {
+      assert.strictEqual(mainPkgJson.optionalDependencies[platform.packageName], '0.2.0-rc.1');
+    }
+  });
+});
+
+test('negative: missing one of the 5 release archives fails closed', () => {
+  withTempDirSync('upstroke-stage-missing-archive-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    createSyntheticArchives(archivesDir, {
+      'aarch64-apple-darwin': { omit: true },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /Missing expected release archive/i);
+  });
+});
+
+test('negative: missing THIRD-PARTY-NOTICES.txt in tar.gz archive fails closed', () => {
+  withTempDirSync('upstroke-stage-missing-tpn-tar-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    createSyntheticArchives(archivesDir, {
+      'x86_64-unknown-linux-musl': {
+        mutateEntries: (entries) => entries.filter((e) => e.name !== 'THIRD-PARTY-NOTICES.txt'),
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /THIRD-PARTY-NOTICES\.txt/);
+  });
+});
+
+test('negative: missing THIRD-PARTY-NOTICES.txt in zip archive fails closed', () => {
+  withTempDirSync('upstroke-stage-missing-tpn-zip-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) => entries.filter((e) => e.name !== 'THIRD-PARTY-NOTICES.txt'),
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /THIRD-PARTY-NOTICES\.txt/);
+  });
+});
+
+test('negative: empty (0-byte) THIRD-PARTY-NOTICES.txt fails closed (tar.gz and zip)', () => {
+  for (const target of ['aarch64-unknown-linux-musl', 'x86_64-pc-windows-msvc']) {
+    withTempDirSync('upstroke-stage-empty-tpn-', (tmpDir, childTmpDir) => {
+      const archivesDir = path.join(tmpDir, 'archives');
+      const outDir = path.join(tmpDir, 'out');
+      createSyntheticArchives(archivesDir, {
+        [target]: {
+          mutateEntries: (entries) =>
+            entries.map((e) =>
+              e.name === 'THIRD-PARTY-NOTICES.txt' ? { ...e, content: Buffer.alloc(0) } : e
+            ),
+        },
+      });
+
+      const result = runStage(
+        ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+        childTmpDir
+      );
+      assertStageFailedClosed(result, outDir, /THIRD-PARTY-NOTICES\.txt.*must not be empty/i);
+    });
+  }
+});
+
+test('negative: CRLF-corrupted or modified NOTICE in archive fails closed', () => {
+  const crlfNotice = Buffer.from(
+    ROOT_NOTICE_BYTES.toString('utf8').replace(/\r?\n/g, '\r\n'),
+    'utf8'
+  );
+  assert.notStrictEqual(
+    Buffer.compare(crlfNotice, ROOT_NOTICE_BYTES),
+    0,
+    'Test setup requires CRLF NOTICE bytes to differ from repository NOTICE'
+  );
+  const tamperedNotice = Buffer.concat([ROOT_NOTICE_BYTES, Buffer.from('\ntampered\n', 'utf8')]);
+
+  const cases = [
+    { target: 'x86_64-apple-darwin', badNotice: crlfNotice },
+    { target: 'x86_64-pc-windows-msvc', badNotice: tamperedNotice },
+  ];
+
+  for (const { target, badNotice } of cases) {
+    withTempDirSync('upstroke-stage-bad-notice-', (tmpDir, childTmpDir) => {
+      const archivesDir = path.join(tmpDir, 'archives');
+      const outDir = path.join(tmpDir, 'out');
+      createSyntheticArchives(archivesDir, {
+        [target]: {
+          mutateEntries: (entries) =>
+            entries.map((e) => (e.name === 'NOTICE' ? { ...e, content: badNotice } : e)),
+        },
+      });
+
+      const result = runStage(
+        ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+        childTmpDir
+      );
+      assertStageFailedClosed(result, outDir, /NOTICE.*byte-identical/i);
+    });
+  }
+});
+
+test('negative: invalid SemVer strings fail closed without writing manifest', () => {
+  const invalidVersions = ['v0.2.0', '0.2', '01.2.3', '0.2.0+build1', '0.2.0-', '0.2.0 bad'];
+
+  withTempDirSync('upstroke-stage-bad-semver-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    createSyntheticArchives(archivesDir);
+
+    for (let i = 0; i < invalidVersions.length; i += 1) {
+      const badVersion = invalidVersions[i];
+      const outDir = path.join(tmpDir, `out-${i}`);
+      const result = runStage(
+        ['--version', badVersion, '--archives', archivesDir, '--out', outDir],
+        childTmpDir
+      );
+      assertStageFailedClosed(result, outDir, /Invalid SemVer/i);
+    }
+  });
+});
+
+test('negative: parent path traversal member in tar.gz archive fails closed with no escaped file', () => {
+  withTempDirSync('upstroke-stage-traversal-tar-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const sentinelName = `upstroke-tar-escape-${randomBytes(8).toString('hex')}.txt`;
+
+    createSyntheticArchives(archivesDir, {
+      'x86_64-unknown-linux-musl': {
+        mutateEntries: (entries) => [
+          { name: `../${sentinelName}`, content: Buffer.from('escaped\n', 'utf8'), mode: 0o644 },
+          ...entries,
+        ],
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /parent-traversal|\.\./i);
+
+    for (const dir of [tmpDir, childTmpDir, outDir, archivesDir, os.tmpdir(), REPO_ROOT]) {
+      assert.strictEqual(
+        fs.existsSync(path.join(dir, sentinelName)),
+        false,
+        `Traversal member must not create file in ${dir}`
+      );
+    }
+  });
+});
+
+test('negative: parent path traversal member in zip archive fails closed with no escaped file', () => {
+  withTempDirSync('upstroke-stage-traversal-zip-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const sentinelName = `upstroke-zip-escape-${randomBytes(8).toString('hex')}.txt`;
+
+    createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) => [
+          {
+            name: `../${sentinelName}`,
+            content: Buffer.from('escaped\n', 'utf8'),
+            externalAttr: (0o100644 << 16) >>> 0,
+          },
+          ...entries,
+        ],
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /path separator|parent-traversal|\.\./i);
+
+    for (const dir of [tmpDir, childTmpDir, outDir, archivesDir, os.tmpdir(), REPO_ROOT]) {
+      assert.strictEqual(
+        fs.existsSync(path.join(dir, sentinelName)),
+        false,
+        `Traversal member must not create file in ${dir}`
+      );
+    }
+  });
+});
+
+test('negative: symlink member inside tar.gz archive fails closed', () => {
+  withTempDirSync('upstroke-stage-symlink-tar-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createSyntheticArchives(archivesDir, {
+      'aarch64-unknown-linux-musl': {
+        mutateEntries: (entries) =>
+          entries.map((e) =>
+            e.name === 'THIRD-PARTY-NOTICES.txt'
+              ? { name: 'THIRD-PARTY-NOTICES.txt', typeflag: '2', linkname: 'LICENSE', mode: 0o777 }
+              : e
+          ),
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /symlink/i);
+  });
+});
+
+test('negative: symlink member inside zip archive fails closed', () => {
+  withTempDirSync('upstroke-stage-symlink-zip-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) =>
+          entries.map((e) =>
+            e.name === 'THIRD-PARTY-NOTICES.txt'
+              ? {
+                  name: 'THIRD-PARTY-NOTICES.txt',
+                  content: Buffer.from('LICENSE', 'utf8'),
+                  externalAttr: (0o120777 << 16) >>> 0,
+                }
+              : e
+          ),
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /disallowed Unix file mode type/i);
+  });
+});
+
+test('negative: unexpected extra AppleDouble member inside tar.gz archive fails closed', () => {
+  withTempDirSync('upstroke-stage-appledouble-tar-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createSyntheticArchives(archivesDir, {
+      'x86_64-apple-darwin': {
+        mutateEntries: (entries) => [
+          ...entries,
+          { name: '._upstroke', content: Buffer.from('appledouble-resource-fork\n', 'utf8'), mode: 0o644 },
+        ],
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /leading dot|\._upstroke/i);
+  });
+});
