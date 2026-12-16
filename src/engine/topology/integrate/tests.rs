@@ -2,7 +2,9 @@ use super::*;
 use crate::engine::topology::identity::ReservationKind;
 use crate::engine::topology::scaffold::{ALPHA, BETA, Run, VerifyReview};
 use crate::topology::effects::{EffectSiteId, HookPhase, ObjectSite, WorktreeSite};
-use crate::topology::events::{GenerationId, TopologyEvent};
+use crate::topology::events::{
+    GenerationId, RejectionDisposition, TopologyEvent, VerificationVerdict,
+};
 use crate::topology::fold::{TaskState, TopologyFold};
 use crate::workspace_manager::fixture::git;
 
