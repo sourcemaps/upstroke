@@ -889,7 +889,10 @@ impl RunReport {
         stopped_at: Option<events::BudgetKind>,
     ) -> Option<&'static str> {
         match stopped_at {
-            Some(events::BudgetKind::Run) => None,
+            Some(events::BudgetKind::Run) => Some(
+                "note: a config given to an earlier resume is not kept by this resume; \
+                 to keep it, give `--config` again on this command",
+            ),
             Some(events::BudgetKind::Task) | None => Some(
                 "note: a run ceiling given on an earlier command line \
                  and a config given to an earlier resume are not kept by this resume; \
@@ -1081,7 +1084,7 @@ impl RunReport {
                     "    {}",
                     Self::budget_stop_resume_command(&self.run_id, kind)
                 ));
-                let note = Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);
+                let note = Self::budget_stop_resume_note(kind);
                 if let Some(note) = note {
                     out.push(format_args!("{note}"));
                 }

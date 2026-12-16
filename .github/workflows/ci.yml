@@ -87,130 +87,26 @@ jobs:
           python-version: "3.12"
       - run: bash .github/scripts/test-pr-ready-audit.sh
 
-  # 30 minutes a leg, on every lane. While the macOS suite ran whole its
-  # leg had 45 and ubuntu's had 30. In two merge-queue entries of one head
-  # on 2026-10-29, runs 40834103792 and 40838006947, `test (macos-latest)`
-  # exceeded the 30 minutes it then had and was cancelled. The second job
-  # log contains every closing test summary, each ok; printed summaries
-  # are not a successful exit. The 45 minutes named no cause for either
-  # cancellation and repaired no test. Under them `test (macos-latest)`
-  # was the slowest job of every run that did not wait for the guest:
-  # 32m 23s of run 43705001427's 32m 32s on 2026-11-15, the harness
-  # 1,777 s for 3,888 tests on three processors, 72% of that limit. So the
-  # macOS suite was divided, at first into three shards:
-  # `engine::topology::`, the rest of `engine::`, and everything else. The
-  # same three ran on macOS in draft pull request #339 on 2026-10-18, run
-  # 39146387106: 10m 13s, 12m 10s and 12m 17s a leg. The whole leg has
-  # taken 27 to 37 minutes since, and no shard was timed at the suite the
-  # shards landed on: the CI run of the pull request that landed them is
-  # that measurement.
-  #
-  # A platform's slowest leg sets the run's wall clock. In run 44614925593
-  # on 2026-11-19 the three macOS legs took 22.2, 11.3 and 14.3 minutes,
-  # and 16.6, 11.8 and 14.5 in run 44516609416, about 4 of them fixed. The
-  # one Linux leg took 11.4 minutes, and 13.4 in the other run, about 1.6
-  # of them fixed. So that day both suites were divided by measured time,
-  # macOS into five shards and Linux into two:
-  # per-test weights from a sequential Linux run, scaled to each platform's
-  # measured wall time for each shard and blended with a uniform per-test
-  # model. The macOS
-  # five of 2026-11-19 were `engine::topology::coordinator::`, the rest of
-  # `engine::topology::`, the rest of `engine::`, `runner::`, and
-  # everything else. Their slowest leg was predicted at about 14 to 15
-  # minutes, and the slower Linux leg at about 8 to 9. Run 44667503206
-  # measured both splits for the first time. The five macOS legs took
-  # 15.8, 4.7, 8.2, 8.1 and 8.1 minutes, their libtest harnesses 721, 126,
-  # 310, 255 and 312 s, about 3.9 minutes of each leg fixed. The two Linux
-  # legs took 7.8 and 8.2 minutes, and that split stood until 2026-11-25.
-  #
-  # The macOS suite was divided again on 2026-11-20, from that run: each
-  # test's sequential Linux duration scaled so that the leg it ran in sums
-  # to that leg's measured harness, blended half and half with a uniform
-  # per-test model, and the filters chosen by a search for the slowest
-  # leg. The first leg, the 15.8 minutes, then ran only the coordinator's
-  # tests whose names begin with `a_`, and the rest of the coordinator's
-  # ran with the rest of `engine::topology::`. The slowest macOS leg was
-  # predicted at about 11.8 minutes.
-  #
-  # The macOS suite was divided again on 2026-11-22, into five legs still,
-  # each with a list of filters, and re-packed from three timed runs. The
-  # weights were the mean of each test's measured Windows times over CI runs
-  # 45045067738, 45161322179 and 45233912312, scaled by a ratio of macOS to
-  # Windows time fitted for each group of tests on the macOS legs measured
-  # with the lists before 2026-11-22 and with the first packed lists. Tests
-  # are packed into legs whole module by whole module, and a module is
-  # split by name prefix only where it alone exceeds a leg's budget.
-  #
-  # The filters were then rebalanced from each test's median time over CI
-  # runs 45259861458, 45265008874, 45269007219, 45273775506 and
-  # 45337940696, moving whole filters between legs so that each leg's
-  # median job time would be about ten minutes or less, the target until
-  # 2026-11-25; it is now about seven minutes a leg, below. The rebalance
-  # was not timed before it landed: the CI run of the pull request that
-  # landed it was its first measurement.
-  #
-  # On 2026-11-25, with the organisation's limits raised to 500 jobs and 50
-  # macOS jobs, each suite was divided again so that every leg takes about
-  # seven minutes. From the five complete runs 45503042270, 45505425187,
-  # 45506422808, 45508617577 and 45513139892, a job's fixed part is setup,
-  # compile, the two record captures and teardown: a median of 249 s on
-  # macOS, 115 s on Linux and 210 s on Windows. A run spends 2121, 722 and
-  # 4760 s running tests on the three, and a leg takes about the fixed part
-  # plus its share. The legs were set at Linux 5, macOS 12 and Windows 22;
-  # one more leg would save 24, 14 and 9 s. Each leg is predicted at
-  # 257-268 s on Linux, 418-426 on macOS and 421-428 on Windows. A Windows
-  # leg cannot finish before its slowest test:
-  # `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_after_the_effect`
-  # takes about 189 s, so that leg's floor is about 399 s. macOS gets 12
-  # legs because with the native `msrv` entry a run asks for 13 macOS jobs,
-  # so three runs at once stay within the 50 macOS jobs. The re-pack was not
-  # timed before it landed: the CI run of the pull request that lands it is
-  # its first measurement. 30 is about four times the slowest leg expected,
-  # and the limit the Linux leg already had.
-  test-linux:
-    name: test (${{ matrix.leg }})
+  # Build-once + cargo-nextest partitioning across all three target platforms
+  # (MAINTAINING.md step 3). Previously each test shard compiled the entire
+  # crate independently (5x Linux, 12x macOS, 22x Windows = 39 full compiles
+  # per CI run) and partitioned tests with hand-maintained `--skip` prefix
+  # tables. Each platform now builds a single `cargo-nextest` archive once
+  # (including `target/debug/deps` and `target/debug/build` via
+  # `.config/nextest.toml` so tests that invoke `clippy-driver`/`rustc`
+  # against `libupstroke-*.rlib` work directly from the archive on both classic
+  # and per-unit Cargo layouts), captures the platform's host acceptance and
+  # container capability records once against that exact built target directory,
+  # and uploads the archive for the sharded test matrix to execute via
+  # `--partition count:k/N` with zero compilation on test shards.
+  build-tests-linux:
+    name: build-tests (ubuntu-latest)
     needs: [classify]
     if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        # Windows is the first-class target (DESIGN.md §1) and its suite is not
-        # an afterthought: the subprocess supervisor, the cmd /C quoting and the
-        # PATHEXT resolution all behave differently per platform and are covered
-        # by tests. It is absent from `test-linux` and `test-macos` because it
-        # runs below, in `test-windows-hosted`, in twenty-two shards of its own.
-        #
-        # Seventeen legs in two jobs: the Linux suite as five shards here, the
-        # first four each named by a list of filters and the fifth by
-        # everything else, and the macOS suite as twelve in `test-macos`, the
-        # first eleven each named by a list of filters and the twelfth by
-        # everything else. The
-        # shard rule is the one `test-windows-hosted` states below, applied to
-        # each runner's legs on their own: a leg runs the tests whose names
-        # contain any of its filters and none of the filters of the legs
-        # before it, each of those a `--skip`; the last leg has no filter and
-        # runs the tests that contain none of them. So every test runs in
-        # exactly one Linux leg and in exactly one macOS leg. These legs carry
-        # no floor on the count of passing tests and the shards add none: a
-        # filter that matches no test only moves tests to a later leg of its
-        # runner, and none stops running. The workflow oracle derives each
-        # job's list from that job's row of its table of test jobs, the
-        # runner and its filters, and holds the job's matrix to it entry for
-        # entry, in order. Every `leg:` and
-        # `tests:` value is double-quoted, as in that job's table.
-        include:
-          - leg: "ubuntu-latest, 1 of 5"
-            tests: "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner engine::topology::coordinator::tests::interleaving:: engine::topology::recover:: workspace_manager::tests::s workspace::"
-          - leg: "ubuntu-latest, 2 of 5"
-            tests: "engine::topology::coordinator::tests::a_g engine::topology::coordinator::tests::a_r workspace_manager::tests::t runner::contract:: topology::census:: --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::interleaving:: --skip engine::topology::recover:: --skip workspace_manager::tests::s --skip workspace::"
-          - leg: "ubuntu-latest, 3 of 5"
-            tests: "engine::topology::attempt:: workspace_manager::tests::r runner::container:: engine::tests:: --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::interleaving:: --skip engine::topology::recover:: --skip workspace_manager::tests::s --skip workspace:: --skip engine::topology::coordinator::tests::a_g --skip engine::topology::coordinator::tests::a_r --skip workspace_manager::tests::t --skip runner::contract:: --skip topology::census::"
-          - leg: "ubuntu-latest, 4 of 5"
-            tests: "engine::topology::coordinator::tests::a_p engine::topology::coordinator::tests::a_s workspace_manager::tests::a workspace_manager::tests::e workspace_manager::tests::n --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::interleaving:: --skip engine::topology::recover:: --skip workspace_manager::tests::s --skip workspace:: --skip engine::topology::coordinator::tests::a_g --skip engine::topology::coordinator::tests::a_r --skip workspace_manager::tests::t --skip runner::contract:: --skip topology::census:: --skip engine::topology::attempt:: --skip workspace_manager::tests::r --skip runner::container:: --skip engine::tests::"
-          - leg: "ubuntu-latest, 5 of 5"
-            tests: "--skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::interleaving:: --skip engine::topology::recover:: --skip workspace_manager::tests::s --skip workspace:: --skip engine::topology::coordinator::tests::a_g --skip engine::topology::coordinator::tests::a_r --skip workspace_manager::tests::t --skip runner::contract:: --skip topology::census:: --skip engine::topology::attempt:: --skip workspace_manager::tests::r --skip runner::container:: --skip engine::tests:: --skip engine::topology::coordinator::tests::a_p --skip engine::topology::coordinator::tests::a_s --skip workspace_manager::tests::a --skip workspace_manager::tests::e --skip workspace_manager::tests::n"
+    timeout-minutes: 20
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -218,57 +114,40 @@ jobs:
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
-          # `clippy` is a TEST dependency here, not only a lint one. PR5's
-          # `expected_failures_refusals[6]` is "a disallowed primitive or
-          # effectful wrapper outside an allowlisted module fails clippy", and
-          # `effects::tests::every_declared_effect_denial_refuses_for_the_reason_
-          # it_declares` discharges it by compiling one fixture per resolution
-          # shape with `clippy-driver`. `dtolnay/rust-toolchain` installs the
-          # minimal profile, so without this the fixtures could not run in the
-          # job that runs the tests — which is `PR5-C-DOCTEST-FIXTURES-NEVER-RAN`
-          # one step removed.
           components: clippy
+
+      - name: Record Rust version
+        id: rust-version
+        run: |
+          v="$(rustc --version | awk '{print $2}')"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # The engine shells out to git and asserts on its output; runners have
-      # git but no identity, and several tests commit.
       - name: Configure git identity
         run: |
           git config --global user.email "ci@upstroke.local"
           git config --global user.name "upstroke CI"
 
-      # `the_temporary_object_scan_resolves_case_aliases_as_the_filesystem_does`
-      # requires its native casefold branch only where the leg declares that
-      # the temporary directory its suite runs under folds case; anywhere
-      # else -- the ubuntu legs, a developer's TMPDIR on case-sensitive APFS --
-      # it observes the branch instead of failing it. The macOS runner's
-      # temporary directory folds case and the ubuntu runner's does not, so
-      # each platform's job declares its own, and `test-windows-hosted` makes
-      # the same declaration for the hosted runner's NTFS. The workflow oracle
-      # pins this one step-level `env:` as a whole map (the job's row of
-      # `TEST_JOBS`), the way
-      # it pins the aggregate's: any other key here is refused. The cargo
-      # line hands libtest the leg's `matrix.tests`, on a Linux leg as on a
-      # macOS one: the shard's filters, where it has any, and its skips.
-      - run: cargo test --all-targets --all-features -- ${{ matrix.tests }}
-        env:
-          UPSTROKE_TEST_TEMP_FOLDS_CASE: ""
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
 
-      # The native HOST acceptance record for this platform (Gate7 R21's host
-      # row). `engine::tests::host_acceptance_record` is ignored by the suite
-      # above and selected here by its exact name. It drives a fresh run and a
-      # parked, answered and resumed run, both schema-4 runs on the production
-      # HostRunner through the public entry points, and prints their raw
-      # records as numbered hex lines between BEGIN and END
-      # (`src/engine/tests.rs`). `pipefail` carries Cargo's exit
-      # through `tee`. The step then refuses unless exactly that test ran and
-      # passed, and refuses a missing or incomplete frame. Printing is not
-      # acceptance: the record is decoded from this log and every digest
-      # checked. The step reuses the suite step's case-fold declaration, and
-      # the workflow oracle pins its script and that map whole, immediately
-      # after the suite.
+      - name: Build test archive
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest archive --all-targets --all-features --archive-file "$RUNNER_TEMP/upstroke-tests-linux.tar.zst"
+
       - name: Capture the native host acceptance record
         env:
           UPSTROKE_TEST_TEMP_FOLDS_CASE: ""
@@ -287,25 +166,6 @@ jobs:
               exit !ok
             }' "$log" || { echo "the host acceptance record is missing or its framing is incomplete" >&2; exit 1; }
 
-      # The container capability observation for this platform (Gate7 M2's
-      # runtime question, contract version 2 under its root audit).
-      # `runner::container::tests::container_capability_record` is ignored by
-      # the suite and selected here by its exact name. It asks the CLI the
-      # contract's bounded read-only questions -- the endpoint the CLI
-      # resolved, the daemon's version, selected version fields and three
-      # local image inspections, never a pull -- through the product's
-      # process path, reduces every endpoint-sensitive answer in memory, and
-      # prints the reduced record as numbered hex lines between BEGIN and END
-      # (`src/runner/container/tests.rs`). Every capability class
-      # passes, an absent Docker included; an unresolved process, a binding
-      # failure or a record its own decoder refuses fails the test.
-      # `pipefail` carries Cargo's exit through `tee`; the step then refuses
-      # unless exactly that test ran and passed, and refuses a missing or
-      # incomplete frame. A class is an observation, not M2 acceptance, and
-      # the Linux row is a control. Four minutes bound the 135 s the
-      # questions may request, with Cargo's start. The step adds no
-      # environment of its own; the workflow oracle pins it whole,
-      # immediately after the host acceptance capture.
       - name: Capture the container capability observation
         timeout-minutes: 4
         env:
@@ -325,47 +185,80 @@ jobs:
               exit !ok
             }' "$log" || { echo "the container capability record is missing or its framing is incomplete" >&2; exit 1; }
 
-  # The macOS legs: the suite's shards on `macos-latest`, twelve of them, each
-  # a leg of this job's matrix on a runner of its own. One job per platform
-  # since 2026-11-24, on the owner's word: until then one `test` job ran the
-  # Linux and macOS legs together, its runner read from each leg. The
-  # timeout, its history and the division's are in the comment above
-  # `test-linux`, and the shard rule is the one `test-linux`'s matrix
-  # comment states, applied to this job's legs on their own.
-  test-macos:
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-linux
+          path: ${{ runner.temp }}/upstroke-tests-linux.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-linux:
     name: test (${{ matrix.leg }})
+    needs: [classify, build-tests-linux]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: "ubuntu-latest, 1 of 4"
+            partition: "1/4"
+          - leg: "ubuntu-latest, 2 of 4"
+            partition: "2/4"
+          - leg: "ubuntu-latest, 3 of 4"
+            partition: "3/4"
+          - leg: "ubuntu-latest, 4 of 4"
+            partition: "4/4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-linux.outputs.rust_version }}
+          # `clippy` is a TEST dependency here, not only a lint one:
+          # `effects::tests::every_declared_effect_denial_refuses_for_the_reason_
+          # it_declares` compiles fixtures with `clippy-driver` against the
+          # `libupstroke-*.rlib` bundled in the nextest archive.
+          components: clippy
+
+      - name: Configure git identity
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-linux
+          path: ${{ runner.temp }}
+
+      - name: Run test shard
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: ""
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest run --profile ci --archive-file "$RUNNER_TEMP/upstroke-tests-linux.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "count:${{ matrix.partition }}"
+
+  build-tests-macos:
+    name: build-tests (macos-latest)
     needs: [classify]
     if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
     runs-on: macos-latest
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - leg: "macos-latest, 1 of 12"
-            tests: "engine::topology::coordinator::tests::interleaving::r engine::topology::coordinator::tests::a_pa engine::topology::coordinator::tests::r workspace_manager::tests::r workspace_manager::tests::t engine::tests::s"
-          - leg: "macos-latest, 2 of 12"
-            tests: "engine::topology::coordinator::tests::interleaving::e engine::topology::coordinator::tests::a_r engine::topology::integrate:: workspace_manager::tests::s engine::tests::a_s engine::tests::f --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s"
-          - leg: "macos-latest, 3 of 12"
-            tests: "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner engine::topology::coordinator::tests::a_s engine::topology::coordinator::tests::ap engine::topology::candidate:: engine::topology::coverage:: engine::tests::a_k --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f"
-          - leg: "macos-latest, 4 of 12"
-            tests: "effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ engine::topology::coordinator::tests::a_c engine::topology::coordinator::tests::c engine::topology::coordinator::tests::t workspace:: --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k"
-          - leg: "macos-latest, 5 of 12"
-            tests: "engine::topology::coordinator::tests::a_k engine::topology::coordinator::tests::a_v engine::topology::coordinator::tests::o engine::topology::recover::tests::a_ engine::tests::l --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace::"
-          - leg: "macos-latest, 6 of 12"
-            tests: "engine::topology::coordinator::tests::a_d engine::topology::coordinator::tests::a_h workspace_manager::tests::e engine::topology::ledger:: topology::census:: engine::tests::r --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l"
-          - leg: "macos-latest, 7 of 12"
-            tests: "engine::topology::coordinator::tests::interleaving::a engine::topology::recover::tests::an engine::topology::recover::tests::k engine::topology::dispatch:: engine::tests::a_t engine::tests::t --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r"
-          - leg: "macos-latest, 8 of 12"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_g engine::topology::run:: runner::container:: engine::tests::a_l engine::tests::a_p engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::recover::tests::an --skip engine::topology::recover::tests::k --skip engine::topology::dispatch:: --skip engine::tests::a_t --skip engine::tests::t"
-          - leg: "macos-latest, 9 of 12"
-            tests: "engine::topology::coordinator::tests::interleaving::s engine::topology::coordinator::tests::an engine::topology::recover::tests::t workspace_manager::tests::c workspace_manager::tests::n engine::tests::a_r --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::recover::tests::an --skip engine::topology::recover::tests::k --skip engine::topology::dispatch:: --skip engine::tests::a_t --skip engine::tests::t --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::run:: --skip runner::container:: --skip engine::tests::a_l --skip engine::tests::a_p --skip engine::tests::an"
-          - leg: "macos-latest, 10 of 12"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_an engine::topology::attempt:: workspace_manager::tests::a engine::tests::a_c engine::tests::a_d engine::tests::a_f --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::recover::tests::an --skip engine::topology::recover::tests::k --skip engine::topology::dispatch:: --skip engine::tests::a_t --skip engine::tests::t --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::run:: --skip runner::container:: --skip engine::tests::a_l --skip engine::tests::a_p --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::an --skip engine::topology::recover::tests::t --skip workspace_manager::tests::c --skip workspace_manager::tests::n --skip engine::tests::a_r"
-          - leg: "macos-latest, 11 of 12"
-            tests: "engine::topology::coordinator::tests::interleaving::i engine::topology::coordinator::tests::a_f engine::topology::coordinator::tests::a_g engine::tests::a_b runner::contract:: --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::recover::tests::an --skip engine::topology::recover::tests::k --skip engine::topology::dispatch:: --skip engine::tests::a_t --skip engine::tests::t --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::run:: --skip runner::container:: --skip engine::tests::a_l --skip engine::tests::a_p --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::an --skip engine::topology::recover::tests::t --skip workspace_manager::tests::c --skip workspace_manager::tests::n --skip engine::tests::a_r --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::attempt:: --skip workspace_manager::tests::a --skip engine::tests::a_c --skip engine::tests::a_d --skip engine::tests::a_f"
-          - leg: "macos-latest, 12 of 12"
-            tests: "--skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::coordinator::tests::r --skip workspace_manager::tests::r --skip workspace_manager::tests::t --skip engine::tests::s --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::coordinator::tests::a_r --skip engine::topology::integrate:: --skip workspace_manager::tests::s --skip engine::tests::a_s --skip engine::tests::f --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip engine::topology::coordinator::tests::a_s --skip engine::topology::coordinator::tests::ap --skip engine::topology::candidate:: --skip engine::topology::coverage:: --skip engine::tests::a_k --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_ --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::c --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::o --skip engine::topology::recover::tests::a_ --skip engine::tests::l --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::a_h --skip workspace_manager::tests::e --skip engine::topology::ledger:: --skip topology::census:: --skip engine::tests::r --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::recover::tests::an --skip engine::topology::recover::tests::k --skip engine::topology::dispatch:: --skip engine::tests::a_t --skip engine::tests::t --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::run:: --skip runner::container:: --skip engine::tests::a_l --skip engine::tests::a_p --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::an --skip engine::topology::recover::tests::t --skip workspace_manager::tests::c --skip workspace_manager::tests::n --skip engine::tests::a_r --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::attempt:: --skip workspace_manager::tests::a --skip engine::tests::a_c --skip engine::tests::a_d --skip engine::tests::a_f --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_f --skip engine::topology::coordinator::tests::a_g --skip engine::tests::a_b --skip runner::contract::"
+    timeout-minutes: 25
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -373,57 +266,40 @@ jobs:
         uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
-          # `clippy` is a TEST dependency here, not only a lint one. PR5's
-          # `expected_failures_refusals[6]` is "a disallowed primitive or
-          # effectful wrapper outside an allowlisted module fails clippy", and
-          # `effects::tests::every_declared_effect_denial_refuses_for_the_reason_
-          # it_declares` discharges it by compiling one fixture per resolution
-          # shape with `clippy-driver`. `dtolnay/rust-toolchain` installs the
-          # minimal profile, so without this the fixtures could not run in the
-          # job that runs the tests — which is `PR5-C-DOCTEST-FIXTURES-NEVER-RAN`
-          # one step removed.
           components: clippy
+
+      - name: Record Rust version
+        id: rust-version
+        run: |
+          v="$(rustc --version | awk '{print $2}')"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
-      # The engine shells out to git and asserts on its output; runners have
-      # git but no identity, and several tests commit.
       - name: Configure git identity
         run: |
           git config --global user.email "ci@upstroke.local"
           git config --global user.name "upstroke CI"
 
-      # `the_temporary_object_scan_resolves_case_aliases_as_the_filesystem_does`
-      # requires its native casefold branch only where the leg declares that
-      # the temporary directory its suite runs under folds case; anywhere
-      # else -- the ubuntu legs, a developer's TMPDIR on case-sensitive APFS --
-      # it observes the branch instead of failing it. The macOS runner's
-      # temporary directory folds case and the ubuntu runner's does not, so
-      # each platform's job declares its own, and `test-windows-hosted` makes
-      # the same declaration for the hosted runner's NTFS. The workflow oracle
-      # pins this one step-level `env:` as a whole map (the job's row of
-      # `TEST_JOBS`), the way
-      # it pins the aggregate's: any other key here is refused. The cargo
-      # line hands libtest the leg's `matrix.tests`, on a Linux leg as on a
-      # macOS one: the shard's filters, where it has any, and its skips.
-      - run: cargo test --all-targets --all-features -- ${{ matrix.tests }}
-        env:
-          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+          echo "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
 
-      # The native HOST acceptance record for this platform (Gate7 R21's host
-      # row). `engine::tests::host_acceptance_record` is ignored by the suite
-      # above and selected here by its exact name. It drives a fresh run and a
-      # parked, answered and resumed run, both schema-4 runs on the production
-      # HostRunner through the public entry points, and prints their raw
-      # records as numbered hex lines between BEGIN and END
-      # (`src/engine/tests.rs`). `pipefail` carries Cargo's exit
-      # through `tee`. The step then refuses unless exactly that test ran and
-      # passed, and refuses a missing or incomplete frame. Printing is not
-      # acceptance: the record is decoded from this log and every digest
-      # checked. The step reuses the suite step's case-fold declaration, and
-      # the workflow oracle pins its script and that map whole, immediately
-      # after the suite.
+      - name: Build test archive
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest archive --all-targets --all-features --archive-file "$RUNNER_TEMP/upstroke-tests-macos.tar.zst"
+
       - name: Capture the native host acceptance record
         env:
           UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
@@ -442,25 +318,6 @@ jobs:
               exit !ok
             }' "$log" || { echo "the host acceptance record is missing or its framing is incomplete" >&2; exit 1; }
 
-      # The container capability observation for this platform (Gate7 M2's
-      # runtime question, contract version 2 under its root audit).
-      # `runner::container::tests::container_capability_record` is ignored by
-      # the suite and selected here by its exact name. It asks the CLI the
-      # contract's bounded read-only questions -- the endpoint the CLI
-      # resolved, the daemon's version, selected version fields and three
-      # local image inspections, never a pull -- through the product's
-      # process path, reduces every endpoint-sensitive answer in memory, and
-      # prints the reduced record as numbered hex lines between BEGIN and END
-      # (`src/runner/container/tests.rs`). Every capability class
-      # passes, an absent Docker included; an unresolved process, a binding
-      # failure or a record its own decoder refuses fails the test.
-      # `pipefail` carries Cargo's exit through `tee`; the step then refuses
-      # unless exactly that test ran and passed, and refuses a missing or
-      # incomplete frame. A class is an observation, not M2 acceptance, and
-      # the Linux row is a control. Four minutes bound the 135 s the
-      # questions may request, with Cargo's start. The step adds no
-      # environment of its own; the workflow oracle pins it whole,
-      # immediately after the host acceptance capture.
       - name: Capture the container capability observation
         timeout-minutes: 4
         env:
@@ -480,240 +337,220 @@ jobs:
               exit !ok
             }' "$log" || { echo "the container capability record is missing or its framing is incomplete" >&2; exit 1; }
 
-  # The Windows suite, on every non-findings-only run: every push to master,
-  # every merge-queue entry, and every pull request that does not qualify for
-  # the `findings-gates` fast path runs it here, one suite in twenty-two shards,
-  # each a leg of this job's matrix on a windows-latest runner of its own. It is
-  # no longer a twin for the runs a picker sent off a self-hosted guest; the
-  # guest's history is below.
-  #
-  # The compiler. Step 1 installs `1.97.1`, not `stable`: the compiler the
-  # guest's image carried when the guest was retired. The pin is kept so
-  # that the suite's compiler moves by an edit here -- the install, the two
-  # lines of the suite step that refuse any other compiler and the workflow
-  # oracle's constant, together -- and not with GitHub's stable. `lint
-  # (windows)` compiles, code-generates and links the tree on current
-  # stable on every event. The install step's name and the suite step's
-  # refusal still call the version "the image's". The first of the suite
-  # step's compiler questions compiles the dependencies, which the suite
-  # would compile next anyway. `clippy` is a test dependency here, as in
-  # `test-linux` and `test-macos` above.
-  #
-  # The cache. The job carries no cache step, and the workflow oracle
-  # refuses one. Until 2026-11-20 the reason was that `master` saved a twin
-  # cache only on a push the picker sent here, so nearly every run would
-  # upload a cache nothing later read. Every push to `master` now runs these
-  # legs, so `master` would save one that pull requests and queue entries
-  # could restore. Whether that pays inside a leg's 40 minutes is not
-  # measured, and adding a cache step is a change of its own.
-  #
-  # The guest. From 2026-09-01 the suite ran as one job on an ephemeral
-  # self-hosted guest on the build box: a throwaway overlay of a frozen
-  # Server 2025 image, one job per boot. Measured 2026-09-15/16: five hosted
-  # samples of the suite on windows-latest (run 34980597250, at `126b8832`)
-  # took 1122-1499 s in the harness, 21m 30s to 28m 03s a job; the guest, on
-  # three green runs of pull request #299, took 346 s in the harness, 6m 47s
-  # to 6m 55s a job. The merge queue ran on windows-latest from 2026-09-16,
-  # and returned to the guest after its October timeouts: three queue
-  # entries of one head reached a 45-minute limit and two of the next head a
-  # 55-minute one, each cancelled before its suite reported a complete
-  # result. From 2026-11-12 a `pick-windows-home` job could send a run here
-  # instead, opt-in, through the repository variables `WINGUEST_BUSY`,
-  # `WINGUEST_QUEUE_LIMIT` and, later, `WINGUEST_PR_HOSTED`. With
-  # `WINGUEST_BUSY` set on 2026-11-19, every run came here. On 2026-11-20
-  # the guests were deleted from the build box on the owner's direction, and
-  # the picker, the guest's job and the reads of the three variables were
-  # removed from this workflow.
-  #
-  # The host acceptance capture and the container capability observation
-  # follow the suite on each leg: each runs the test it names and checks its
-  # frame, and every capability class passes, an absent Docker included.
-  #
-  # Shards, because one job no longer fits. Measured on 2026-11-15, run
-  # 43719719561, on windows-latest with four processors: the whole suite
-  # took 3,311 to 4,292 s in the harness, 59 to 76 minutes a job. Four
-  # shards by test name took 692 to 1,669 s and ran 193 + 776 + 320 + 2,218
-  # = 3,507 tests, the whole suite's count. The slowest leg that ended took
-  # 22m 53s. The 1,669 s shard, the rest of `engine::topology::`, was
-  # divided in two, which made five.
-  #
-  # Then ten, divided by measured time, because a run's slowest leg sets its
-  # wall clock. In run 44614925593 on 2026-11-19 the five legs' libtest
-  # harnesses took 1201, 508, 976, 564 and 860 s, and the slowest job took
-  # 24.3 minutes, against about 3.6 minutes fixed per leg: setup, the
-  # compiler questions, a 1m45s to 2m46s compile, and the two record
-  # captures. The nine filters of 2026-11-19 came from per-test weights of
-  # a sequential Linux run, scaled to those five measured walls and blended
-  # with a uniform per-test model. The first three divided the 1201 s shard
-  # by the opening of a test's name, `a_p`, `a_r` and the rest of `a`; the
-  # other six were module paths: the rest of
-  # `engine::topology::coordinator::`, `engine::topology::recover::`, the
-  # rest of `engine::topology::`, the rest of `engine::`, `runner::` and
-  # `workspace_manager::`, with everything else last. Their slowest leg was
-  # predicted at about 13 to 16 minutes. Run 44667503206 measured the ten
-  # for the first time. The jobs took 6.4, 8.1, 15.8, 12.1, 14.0, 10.0,
-  # 18.6, 4.5, 13.2 and 7.4 minutes, and their libtest harnesses 189, 209,
-  # 708, 498, 636, 368, 878, 76, 545 and 223 s, 4330 s in all, with about
-  # 3.8 minutes of each job fixed. The slowest, at 18.6 minutes, was the
-  # seventh, the rest of `engine::`.
-  #
-  # The ten were re-split on 2026-11-20 from that run: each test's
-  # sequential Linux duration scaled so that the leg it ran in sums to that
-  # leg's measured harness, blended half and half with a uniform per-test
-  # model, and nine filters chosen by a search for the slowest leg. The
-  # slowest leg was predicted at about 14.4 minutes.
-  #
-  # Fourteen from 2026-11-22, each of the first thirteen named by a list of
-  # filters and the last by everything else. The fourteen were first packed
-  # on 2026-11-22 from run 45045067738 alone, and run 45233912312 measured
-  # them. They were re-packed from the mean of each test's measured times
-  # over CI runs 45045067738, 45161322179 and 45233912312. Tests are packed
-  # into legs whole module by whole module, and a module is split by the
-  # opening of its tests' names only where it alone exceeds a leg's budget.
-  #
-  # The filters were then rebalanced from each test's median time over CI
-  # runs 45259861458, 45265008874, 45269007219, 45273775506 and
-  # 45337940696, moving whole filters between legs so that each leg's
-  # median job time would be about ten minutes or less, the target until
-  # 2026-11-25; it is now about seven minutes a leg. The rebalance was not
-  # timed before it landed: the CI run of the pull request that landed it
-  # was its first measurement. Twenty-two since 2026-11-25, each of the
-  # first twenty-one named by a list of filters and the last by everything
-  # else: that day's division of every suite, its runs, its fixed parts and
-  # its predictions, is in the comment above `test-linux`.
-  #
-  # Single tests set a floor under every leg: a leg takes no less than its
-  # longest test plus the job's fixed minutes. In run 45045067738 the longest
-  # single tests were
-  # `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_after_the_effect`,
-  # 249.8 s, and
-  # `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_before_the_effect`,
-  # 244.5 s. Under the re-pack from the three runs every leg's prediction,
-  # about 9 minutes a job, was above that floor.
-  #
-  # The shard rule: a leg runs the tests whose names contain any of its
-  # filters and none of the filters of the legs before it, each of those a
-  # `--skip`; the last leg has no filter and runs the tests that contain
-  # none of them. So every test runs in exactly one leg. The workflow oracle
-  # derives the table below from its filter lists and its floors, and holds
-  # this matrix to it entry for entry; the twenty-two floors sum to 1700, the
-  # floor the whole suite
-  # was held to as one job on the guest. Every `shard:` and `tests:` value
-  # is double-quoted: a `tests:` value contains `:: `, a colon and a space,
-  # which YAML reads as a mapping in a plain scalar.
-  #
-  # `fail-fast: false`, so one leg's failure does not cancel the others
-  # before they report. The aggregate reads the twenty-two legs through one
-  # result, `needs.test-windows-hosted.result`, as it reads the
-  # `test-linux`, `test-macos` and `msrv` matrices through one result each,
-  # and on every full run (every push, every merge-queue entry, and every
-  # non-findings-only pull request) it accepts `success` alone from it, as from
-  # every heavy gate; only a `pull_request` classified `findings_only` accepts
-  # `skipped` from the heavy gates once `findings-gates` succeeds. What GitHub
-  # gives a matrix whose leg did
-  # not finish is observed, not a rule stated here: a leg GitHub cancelled
-  # without a runner made its matrix `abandoned` and the aggregate red, in
-  # runs 44114671287 (`msrv`) and 44149091955 (`test`, the one job the Linux
-  # and macOS legs had before the split). No hosted shard has
-  # been lost that way yet. A `success` reported over an unfinished leg is
-  # what the rule cannot refuse.
-  #
-  # 40 minutes a leg: 1.75 times the slowest leg that ended in run
-  # 43719719561, and inside the merge queue's 60. In that run the 1,669 s
-  # shard printed every `test result: ok` line 31.6 minutes into its job
-  # and did not end. It ran to the job's limit, where the runner's clean-up
-  # killed a test process left over. That the process held the step's
-  # output until then is inferred, not seen. The limit bounds the hang; it
-  # does not repair it.
-  #
-  # It happened again on 2026-11-18, in run 44277078005: `test
-  # (windows-latest, 3 of 5)` printed `test result: ok. 700 passed; 0
-  # failed` at 09:50:41, ran until these 40 minutes cancelled it, and the
-  # job's clean-up killed an orphaned test binary,
-  # `upstroke-8ddcc7d640fdf222`. The suite step no longer pipes Cargo into
-  # `Tee-Object`, the pipe a surviving test process is inferred to have
-  # held in both runs. It waits on each process it starts and reads the
-  # suite's output from files; it lists, and asks Windows to stop, any
-  # `upstroke*` process still running, and fails for it where a harness's
-  # own exit has not already failed the step. The comment above this job's suite step says
-  # what was observed, what is inferred, and that the test which leaves
-  # the process is not established.
-  test-windows-hosted:
-    name: test (windows-latest, ${{ matrix.shard }})
-    needs: [classify]
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-macos
+          path: ${{ runner.temp }}/upstroke-tests-macos.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-macos:
+    name: test (${{ matrix.leg }})
+    needs: [classify, build-tests-macos]
     if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
-    runs-on: windows-latest
-    timeout-minutes: 40
+    runs-on: macos-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - shard: "1 of 22"
-            tests: "engine::topology::coordinator::tests::a_review_v engine::topology::coordinator::tests::a_reg engine::topology::recover::tests::a_t engine::topology::dispatch:: engine::tests::a_n engine::tests::r"
-            floor: 29
-          - shard: "2 of 22"
-            tests: "engine::topology::coordinator::tests::d engine::topology::recover::tests::f engine::topology::integrate:: workspace_manager::tests::e workspace_manager::tests::n engine::tests::a_t --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r"
-            floor: 20
-          - shard: "3 of 22"
-            tests: "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner workspace_manager::tests::c engine::tests::a_r runner::host:: agent:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t"
-            floor: 163
-          - shard: "4 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f engine::topology::recover::tests::a_kill_af engine::topology::coordinator::tests::a_pu engine::topology::coordinator::tests::a_v engine::topology::coordinator::tests::t workspace:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent::"
-            floor: 40
-          - shard: "5 of 22"
-            tests: "engine::topology::coordinator::tests::a_ref engine::topology::recover::tests::a_kill_b engine::topology::recover::tests::a_c engine::topology::run:: runner::container:: runner::contract:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace::"
-            floor: 165
-          - shard: "6 of 22"
-            tests: "engine::topology::coordinator::tests::a_review_i engine::topology::coordinator::tests::h engine::topology::recover::tests::a_f engine::topology::recover::tests::a_g engine::tests::a_b engine::tests::a_p --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract::"
-            floor: 19
-          - shard: "7 of 22"
-            tests: "effects::tests::the_production_code_region_contains_the_truncated_one engine::topology::coordinator::tests::interleaving::e engine::topology::recover::tests::a_kill_at engine::topology::recover::tests::r engine::topology::coverage:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p"
-            floor: 26
-          - shard: "8 of 22"
-            tests: "engine::topology::coordinator::tests::o engine::topology::coordinator::tests::r engine::topology::recover::tests::a_r engine::tests::a_d engine::tests::a_g engine::tests::at --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage::"
-            floor: 29
-          - shard: "9 of 22"
-            tests: "engine::topology::coordinator::tests::a_sy engine::topology::recover::tests::an workspace_manager::tests::a engine::tests::e engine::tests::f --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at"
-            floor: 85
-          - shard: "10 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r engine::topology::coordinator::tests::a_sh engine::topology::coordinator::tests::a_l engine::topology::candidate:: engine::tests::a_f --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f"
-            floor: 29
-          - shard: "11 of 22"
-            tests: "effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile engine::topology::coordinator::tests::a_ge engine::topology::coordinator::tests::a_st engine::topology::coordinator::tests::an engine::tests::a_s --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f"
-            floor: 23
-          - shard: "12 of 22"
-            tests: "engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed engine::topology::coordinator::tests::a_h engine::topology::coordinator::tests::ap engine::topology::recover::tests::k engine::tests::s --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s"
-            floor: 13
-          - shard: "13 of 22"
-            tests: "engine::topology::coordinator::tests::a_ret engine::topology::coordinator::tests::l engine::topology::finalize:: workspace_manager::tests::t engine::tests::l --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s"
-            floor: 27
-          - shard: "14 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v engine::topology::coordinator::tests::interleaving::s engine::topology::coordinator::tests::p engine::tests::a_k engine::tests::an --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l"
-            floor: 24
-          - shard: "15 of 22"
-            tests: "engine::topology::coordinator::tests::interleaving::r engine::topology::coordinator::tests::ad engine::topology::recover::tests::s workspace_manager::tests::s engine::tests::a_l --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an"
-            floor: 13
-          - shard: "16 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_an engine::topology::coordinator::tests::a_d engine::topology::coordinator::tests::c engine::topology::recover::tests::p topology::census:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l"
-            floor: 26
-          - shard: "17 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_g engine::topology::coordinator::tests::interleaving::i engine::topology::coordinator::tests::a_pa engine::topology::attempt:: engine::tests::o --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census::"
-            floor: 31
-          - shard: "18 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c engine::topology::coordinator::tests::a_c engine::topology::coordinator::tests::s engine::topology::recover::tests::t workspace_manager::tests::r --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census:: --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::attempt:: --skip engine::tests::o"
-            floor: 28
-          - shard: "19 of 22"
-            tests: "effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree engine::topology::coordinator::tests::interleaving::a engine::topology::coordinator::tests::a_f engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census:: --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::attempt:: --skip engine::tests::o --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::s --skip engine::topology::recover::tests::t --skip workspace_manager::tests::r"
-            floor: 10
-          - shard: "20 of 22"
-            tests: "engine::topology::coordinator::tests::a_res engine::topology::coordinator::tests::a_ga engine::topology::recover::tests::a_kill_i engine::topology::ledger:: --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census:: --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::attempt:: --skip engine::tests::o --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::s --skip engine::topology::recover::tests::t --skip workspace_manager::tests::r --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::coordinator::tests::a_f --skip engine::topology::coordinator::tests::a_k"
-            floor: 14
-          - shard: "21 of 22"
-            tests: "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_p engine::topology::coordinator::tests::a_pipeline_is_served_while_a_s engine::topology::coordinator::tests::e engine::tests::a_c engine::tests::t --skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census:: --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::attempt:: --skip engine::tests::o --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::s --skip engine::topology::recover::tests::t --skip workspace_manager::tests::r --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::coordinator::tests::a_f --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_res --skip engine::topology::coordinator::tests::a_ga --skip engine::topology::recover::tests::a_kill_i --skip engine::topology::ledger::"
-            floor: 25
-          - shard: "22 of 22"
-            tests: "--skip engine::topology::coordinator::tests::a_review_v --skip engine::topology::coordinator::tests::a_reg --skip engine::topology::recover::tests::a_t --skip engine::topology::dispatch:: --skip engine::tests::a_n --skip engine::tests::r --skip engine::topology::coordinator::tests::d --skip engine::topology::recover::tests::f --skip engine::topology::integrate:: --skip workspace_manager::tests::e --skip workspace_manager::tests::n --skip engine::tests::a_t --skip effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner --skip workspace_manager::tests::c --skip engine::tests::a_r --skip runner::host:: --skip agent:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f --skip engine::topology::recover::tests::a_kill_af --skip engine::topology::coordinator::tests::a_pu --skip engine::topology::coordinator::tests::a_v --skip engine::topology::coordinator::tests::t --skip workspace:: --skip engine::topology::coordinator::tests::a_ref --skip engine::topology::recover::tests::a_kill_b --skip engine::topology::recover::tests::a_c --skip engine::topology::run:: --skip runner::container:: --skip runner::contract:: --skip engine::topology::coordinator::tests::a_review_i --skip engine::topology::coordinator::tests::h --skip engine::topology::recover::tests::a_f --skip engine::topology::recover::tests::a_g --skip engine::tests::a_b --skip engine::tests::a_p --skip effects::tests::the_production_code_region_contains_the_truncated_one --skip engine::topology::coordinator::tests::interleaving::e --skip engine::topology::recover::tests::a_kill_at --skip engine::topology::recover::tests::r --skip engine::topology::coverage:: --skip engine::topology::coordinator::tests::o --skip engine::topology::coordinator::tests::r --skip engine::topology::recover::tests::a_r --skip engine::tests::a_d --skip engine::tests::a_g --skip engine::tests::at --skip engine::topology::coordinator::tests::a_sy --skip engine::topology::recover::tests::an --skip workspace_manager::tests::a --skip engine::tests::e --skip engine::tests::f --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r --skip engine::topology::coordinator::tests::a_sh --skip engine::topology::coordinator::tests::a_l --skip engine::topology::candidate:: --skip engine::tests::a_f --skip effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile --skip engine::topology::coordinator::tests::a_ge --skip engine::topology::coordinator::tests::a_st --skip engine::topology::coordinator::tests::an --skip engine::tests::a_s --skip engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed --skip engine::topology::coordinator::tests::a_h --skip engine::topology::coordinator::tests::ap --skip engine::topology::recover::tests::k --skip engine::tests::s --skip engine::topology::coordinator::tests::a_ret --skip engine::topology::coordinator::tests::l --skip engine::topology::finalize:: --skip workspace_manager::tests::t --skip engine::tests::l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v --skip engine::topology::coordinator::tests::interleaving::s --skip engine::topology::coordinator::tests::p --skip engine::tests::a_k --skip engine::tests::an --skip engine::topology::coordinator::tests::interleaving::r --skip engine::topology::coordinator::tests::ad --skip engine::topology::recover::tests::s --skip workspace_manager::tests::s --skip engine::tests::a_l --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_an --skip engine::topology::coordinator::tests::a_d --skip engine::topology::coordinator::tests::c --skip engine::topology::recover::tests::p --skip topology::census:: --skip engine::topology::coordinator::tests::a_pipeline_is_g --skip engine::topology::coordinator::tests::interleaving::i --skip engine::topology::coordinator::tests::a_pa --skip engine::topology::attempt:: --skip engine::tests::o --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c --skip engine::topology::coordinator::tests::a_c --skip engine::topology::coordinator::tests::s --skip engine::topology::recover::tests::t --skip workspace_manager::tests::r --skip effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree --skip engine::topology::coordinator::tests::interleaving::a --skip engine::topology::coordinator::tests::a_f --skip engine::topology::coordinator::tests::a_k --skip engine::topology::coordinator::tests::a_res --skip engine::topology::coordinator::tests::a_ga --skip engine::topology::recover::tests::a_kill_i --skip engine::topology::ledger:: --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_p --skip engine::topology::coordinator::tests::a_pipeline_is_served_while_a_s --skip engine::topology::coordinator::tests::e --skip engine::tests::a_c --skip engine::tests::t"
-            floor: 861
+          - leg: "macos-latest, 1 of 8"
+            partition: "1/8"
+          - leg: "macos-latest, 2 of 8"
+            partition: "2/8"
+          - leg: "macos-latest, 3 of 8"
+            partition: "3/8"
+          - leg: "macos-latest, 4 of 8"
+            partition: "4/8"
+          - leg: "macos-latest, 5 of 8"
+            partition: "5/8"
+          - leg: "macos-latest, 6 of 8"
+            partition: "6/8"
+          - leg: "macos-latest, 7 of 8"
+            partition: "7/8"
+          - leg: "macos-latest, 8 of 8"
+            partition: "8/8"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-macos.outputs.rust_version }}
+          components: clippy
+
+      - name: Configure git identity
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+          echo "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-macos
+          path: ${{ runner.temp }}
+
+      - name: Run test shard
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest run --profile ci --archive-file "$RUNNER_TEMP/upstroke-tests-macos.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "count:${{ matrix.partition }}"
+
+  # Windows build-once job on the pinned `1.97.1` toolchain. Asserts all three
+  # compiler identities (`cargo rustc`, PATH `rustc`, PATH `cargo`) before
+  # compiling the `cargo-nextest` archive, captures the Windows host acceptance
+  # and container capability records once against that exact build, and uploads
+  # the archive for the 16 hosted Windows test shards.
+  build-tests-windows:
+    name: build-tests (windows-latest)
+    needs: [classify]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install the image's toolchain
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.97.1
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Configure git identity
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
+          Expand-Archive -Path $archive -DestinationPath $dir -Force
+          Remove-Item -Force $archive
+
+      - name: Verify compiler and build test archive
+        run: |
+          $rustc = ((cargo rustc -q --lib -- --version) | Out-String).Trim(); $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
+          if ($rustc -notmatch '^rustc 1\.97\.1 ' -or $path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the suite would build on '$rustc' (Cargo's compiler), '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
+          & (Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe') nextest archive --all-targets --all-features --archive-file (Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Capture the native host acceptance record
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+        run: |
+          cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | Tee-Object -Variable capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($capture -ccontains 'test engine::tests::host_acceptance_record ... ok') -or -not ($capture -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; ')) { throw "the capture did not run exactly the one host acceptance test to a pass" }
+          $f = @($capture | Where-Object { $_ -cmatch '^UPSTROKE-HOST-ACCEPTANCE-RECORD ' } | ForEach-Object { ,($_ -split ' ') })
+          $ok = $f.Count -ge 3 -and $f[0].Count -eq 7 -and $f[-1].Count -eq 7 -and $f[0][1] -ceq 'v1' -and $f[0][2] -ceq 'BEGIN' -and $f[-1][1] -ceq 'v1' -and $f[-1][2] -ceq 'END' -and ($f[0][3..6] -join ' ') -ceq ($f[-1][3..6] -join ' ') -and $f[0][4] -ceq "$($f.Count - 2)"
+          for ($k = 1; $ok -and $k -lt $f.Count - 1; $k++) { $ok = $f[$k].Count -eq 5 -and $f[$k][1] -ceq 'v1' -and $f[$k][2] -ceq $f[0][3] -and $f[$k][3] -ceq "$k" -and $f[$k][4].Length -eq $(if ($k -lt $f.Count - 2) { 192 } else { 2 * ([long]$f[0][5] - ([long]$f[0][4] - 1) * 96) }) }
+          if (-not $ok) { throw "the host acceptance record is missing or its framing is incomplete" }
+
+      - name: Capture the container capability observation
+        timeout-minutes: 4
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+        run: |
+          cargo test --all-features --lib runner::container::tests::container_capability_record -- --ignored --exact --nocapture | Tee-Object -Variable capture
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not ($capture -ccontains 'test runner::container::tests::container_capability_record ... ok') -or -not ($capture -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; ')) { throw "the observation did not run exactly the one container capability test to a pass" }
+          $f = @($capture | Where-Object { $_ -cmatch '^UPSTROKE-CONTAINER-CAPABILITY-RECORD ' } | ForEach-Object { ,($_ -split ' ') })
+          $ok = $f.Count -ge 3 -and $f[0].Count -eq 7 -and $f[-1].Count -eq 7 -and $f[0][1] -ceq 'v1' -and $f[0][2] -ceq 'BEGIN' -and $f[-1][1] -ceq 'v1' -and $f[-1][2] -ceq 'END' -and ($f[0][3..6] -join ' ') -ceq ($f[-1][3..6] -join ' ') -and $f[0][4] -ceq "$($f.Count - 2)"
+          for ($k = 1; $ok -and $k -lt $f.Count - 1; $k++) { $ok = $f[$k].Count -eq 5 -and $f[$k][1] -ceq 'v1' -and $f[$k][2] -ceq $f[0][3] -and $f[$k][3] -ceq "$k" -and $f[$k][4].Length -eq $(if ($k -lt $f.Count - 2) { 192 } else { 2 * ([long]$f[0][5] - ([long]$f[0][4] - 1) * 96) }) }
+          if (-not $ok) { throw "the container capability record is missing or its framing is incomplete" }
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-windows
+          path: ${{ runner.temp }}/upstroke-tests-windows.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  # Hosted Windows test shards executing the prebuilt archive from
+  # `build-tests-windows` via `cargo-nextest --partition count:k/16`. Each
+  # shard enforces a floor of 107 passing tests (16 * 107 = 1,712 >= 1,700),
+  # verifies the PATH `1.97.1` toolchain matches the archive's rlibs, waits
+  # on `cargo-nextest.exe` directly via `Start-Process` (no `Tee-Object` pipe),
+  # and fails if any `upstroke*` process outlives the suite.
+  test-windows-hosted:
+    name: test (windows-latest, ${{ matrix.shard }})
+    needs: [classify, build-tests-windows]
+    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: "1 of 16"
+            partition: "1/16"
+            floor: 107
+          - shard: "2 of 16"
+            partition: "2/16"
+            floor: 107
+          - shard: "3 of 16"
+            partition: "3/16"
+            floor: 107
+          - shard: "4 of 16"
+            partition: "4/16"
+            floor: 107
+          - shard: "5 of 16"
+            partition: "5/16"
+            floor: 107
+          - shard: "6 of 16"
+            partition: "6/16"
+            floor: 107
+          - shard: "7 of 16"
+            partition: "7/16"
+            floor: 107
+          - shard: "8 of 16"
+            partition: "8/16"
+            floor: 107
+          - shard: "9 of 16"
+            partition: "9/16"
+            floor: 107
+          - shard: "10 of 16"
+            partition: "10/16"
+            floor: 107
+          - shard: "11 of 16"
+            partition: "11/16"
+            floor: 107
+          - shard: "12 of 16"
+            partition: "12/16"
+            floor: 107
+          - shard: "13 of 16"
+            partition: "13/16"
+            floor: 107
+          - shard: "14 of 16"
+            partition: "14/16"
+            floor: 107
+          - shard: "15 of 16"
+            partition: "15/16"
+            floor: 107
+          - shard: "16 of 16"
+            partition: "16/16"
+            floor: 107
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -728,176 +565,41 @@ jobs:
           git config --global user.email "ci@upstroke.local"
           git config --global user.name "upstroke CI"
 
-      # The suite, and a witness that it ran. A green `cargo test` is not that
-      # claim. A `target.<triple>.runner` bound in a `.cargo/config.toml`, in
-      # `$CARGO_HOME`, in a directory above the checkout or in the process
-      # environment makes Cargo compile every harness and hand each one to a
-      # wrapper that exits zero; a `[workspace]` in the root manifest whose
-      # `default-members` name another crate makes it build no harness of this
-      # one at all. Each is a green job over a suite that never ran, each is
-      # written somewhere a check reading this repository cannot see, and the
-      # list is not closed -- Cargo has more ways to be told this than anyone
-      # will enumerate. Counting what libtest itself reported refuses the
-      # effect instead of the causes: a suite that did not execute has no
-      # `test result: ok.` line to count. On each leg the line that starts
-      # the harnesses hands libtest the leg's `matrix.tests`, the count of
-      # passing tests is held to the leg's `matrix.floor`, and a last line
-      # prints the count. The count stays now that the suite runs on
-      # GitHub's machines. A Cargo target runner no longer reaches a leg,
-      # since Cargo only builds and the step starts each harness itself, but
-      # a `[workspace]` selection reaches GitHub's machines as it reached the
-      # guest, and a leg's floor also refuses a shard whose filter matched
-      # almost nothing. Each leg's floor is its share of 1700, the floor the
-      # whole suite was held to as one job on the guest. Removing that many
-      # tests is a deliberate act, and it edits the floors in the same
-      # change.
-      #
-      # First, though, the compiler. Step 1 installs `1.97.1`, and a green
-      # install is not yet that compiler running the suite: the toolchain
-      # action tolerates a failed `rustup default` and then verifies only
-      # `rustc +1.97.1`, so the install can report success while bare `cargo`
-      # is still the runner's preinstalled stable. The script's three
-      # questions refuse that. And the `rustc` on PATH is not the question:
-      # Cargo picks its compiler through `RUSTC`, `CARGO_BUILD_RUSTC` or a
-      # `build.rustc` in any config it reads, none of which this workflow can
-      # see. So the script asks Cargo itself --
-      # `cargo rustc --lib -- --version` runs the compiler Cargo would run,
-      # and prints its version. The `rustc` on PATH is a second question, not
-      # a substitute: the suite's own fixtures spawn bare `rustc` against
-      # what Cargo built (`effects::tests`, the log and run-directory tests),
-      # and a PATH rustc of another version fails them with an
-      # incompatible-rlib error rather than a wrong answer. So the script
-      # asks all three -- Cargo's compiler, PATH's rustc, PATH's cargo -- and
-      # refuses to run the suite unless every one is `1.97.1`: the workflow
-      # oracle holds the number in this script and the install to the one it
-      # pins, and moving the compiler edits all three together.
-      #
-      # Then the suite, built and then run, and every process the script
-      # starts waited on. Cargo builds once, with `--no-run`, and runs
-      # nothing; the script takes the test harnesses from the build's own
-      # messages and starts each in turn over the leg's `matrix.tests`, with
-      # `-Z unstable-options --report-time` after it, so that libtest writes
-      # each test's time after its result. On a stable compiler libtest takes
-      # those flags only where `RUSTC_BOOTSTRAP` is set, and the variable is
-      # kept away from Cargo: the build scripts of three crates this one
-      # builds, `anyhow`, `thiserror` and `proc-macro2`, each probe for a
-      # nightly feature, turn it on where the probe compiles with the
-      # variable set, and have Cargo run them again when it changes. A Cargo
-      # that saw it would build the three, and every harness over them,
-      # otherwise than the legs of `test-linux` and `test-macos` and a user's
-      # machine do, from a
-      # tree nobody changed. So the variable is set after the build, no
-      # `cargo` runs after it, and it ends with the step: the later steps run
-      # in processes of their own. Without `--no-run` Cargo would run every
-      # harness over the whole suite itself, untimed, before the loop ran the
-      # shard. Nothing is piped into `Tee-Object`: `Start-Process` sends each
-      # process's two streams to files in `RUNNER_TEMP`, `WaitForExit()`
-      # returns when that process ends, and the script prints the files and
-      # counts from them after the loop. The build's errors are read in a
-      # `try`, so a failed read cannot replace Cargo's code. A harness the
-      # step starts has the step's environment, without Cargo's run-time
-      # `CARGO_*` variables, its `[env]` table or its `PATH` additions, so a
-      # test reads those through `env!`, at compile time. Twice a hosted
-      # shard reported its tests and did not end. In run 43719719561, on
-      # 2026-11-15, the 1,669 s shard printed
-      # every `test result: ok` line 31.6 minutes into its job and ran to the
-      # job's limit, where the runner's clean-up killed a test process left
-      # over. In run 44277078005, on 2026-11-18, `test (windows-latest, 3 of
-      # 5)`, job 134707868382, printed `test result: ok. 700 passed; 0
-      # failed` at 09:50:41 and ran until its 40-minute limit cancelled it,
-      # and the job's clean-up killed an orphaned test binary,
-      # `upstroke-8ddcc7d640fdf222`. That much was observed: the passing
-      # result line, the hang, and the test binary killed at clean-up. The
-      # cause is inferred from it, and from Rust's `Command`, which on
-      # Windows hands a child the handles its parent holds as inheritable: a
-      # test process that outlived the suite held the pipe `Tee-Object`
-      # reads, so the pipeline never reached its end. Which test leaves the
-      # process is not established. Waiting on a process does not depend on
-      # what that process left running, and nothing the step reads is a pipe
-      # a survivor can hold open.
-      #
-      # What is left running is then the step's to report. After the last
-      # harness ends the script lists every process named `upstroke*` that
-      # is still running, with its command line, and asks Windows to stop
-      # it. It does not check that the process stopped. The listing names a
-      # process, not the test that started it. A harness's own failure comes
-      # first, with its exit code, which the loop keeps as soon as the
-      # harness ends and before it copies the harness's two outputs. Each
-      # copy has a `try` of its own: a copy that fails prints why, and ends
-      # the step only where the harness passed, since then there is nothing
-      # to count; where the harness failed the loop stops on its code. A
-      # failure while copying or reading the output or listing the processes
-      # cannot replace that code: the script prints the failure and still
-      # exits with the harness's code. Where the harnesses exited zero the
-      # same failure fails the step, because nothing was read or listed to
-      # count from. Where they exited zero and a process was left, the step
-      # throws: the suite passed, and a test leaves a process running. If
-      # the inference is wrong and a harness itself does not end, the
-      # listing is never reached, and the job's limit still ends the leg.
+      - name: Install cargo-nextest
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
+          Expand-Archive -Path $archive -DestinationPath $dir -Force
+          Remove-Item -Force $archive
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-windows
+          path: ${{ runner.temp }}
+
       - name: Test, and witness that the suite ran
         env:
           UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
         run: |
-          $rustc = ((cargo rustc -q --lib -- --version) | Out-String).Trim(); $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
-          if ($rustc -notmatch '^rustc 1\.97\.1 ' -or $path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the suite would run on '$rustc' (Cargo's compiler), '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
-          $out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $built = Join-Path $env:RUNNER_TEMP 'suite-build.json'
-          $build = Start-Process -FilePath cargo -ArgumentList 'test --all-targets --all-features --no-run --message-format=json-render-diagnostics' -NoNewWindow -PassThru -RedirectStandardOutput $built -RedirectStandardError $err; $null = $build.Handle; $build.WaitForExit(); $code = $build.ExitCode
-          if ($code -ne 0) { try { Get-Content $err } catch { "reading the build's errors failed: $_" }; exit $code }
-          $harnesses = @(Get-Content $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable }); if ($harnesses.Count -eq 0) { throw "Cargo built no test harness, so this shard would run nothing" }
-          $env:RUSTC_BOOTSTRAP = '1'; foreach ($h in $harnesses) { $suite = Start-Process -FilePath $h -ArgumentList '${{ matrix.tests }} -Z unstable-options --report-time' -NoNewWindow -PassThru -RedirectStandardOutput "$out.part" -RedirectStandardError "$err.part"; $null = $suite.Handle; $suite.WaitForExit(); $code = $suite.ExitCode; try { Get-Content "$out.part" | Add-Content $out } catch { "copying the output of $h failed: $_"; if ($code -eq 0) { throw } }; try { Get-Content "$err.part" | Add-Content $err } catch { "copying the errors of $h failed: $_"; if ($code -eq 0) { throw } }; if ($code -ne 0) { break } }
-          try { Get-Content $err; $log = Get-Content $out; $log; $left = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'upstroke%'"); foreach ($p in $left) { "left running after the suite: pid $($p.ProcessId): $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
+          $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
+          if ($path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the shard would run on '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
+          $out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $nextest = Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe'; $archive = Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst'
+          $suite = Start-Process -FilePath $nextest -ArgumentList "nextest run --profile ci --color never --archive-file `"$archive`" --workspace-remap `"$env:GITHUB_WORKSPACE`" --partition count:${{ matrix.partition }}" -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; $null = $suite.Handle; $suite.WaitForExit(); $code = $suite.ExitCode
+          try { $out_log = @(Get-Content $out); $err_log = @(Get-Content $err); $out_log; $err_log; $left = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'upstroke%'"); foreach ($p in $left) { "left running after the suite: pid $($p.ProcessId): $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
           catch { if ($code -ne 0) { "reading the suite's output or listing the processes it left failed: $_" } else { throw } }
           if ($code -ne 0) { exit $code }
           if ($left.Count -gt 0) { throw "$($left.Count) test process(es) outlived the suite, listed above: a test leaves a process running, which would hold this step open" }
-          $passed = [int](($log | Select-String -Pattern '^test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum)
-          if ($passed -lt ${{ matrix.floor }}) { throw "shard ${{ matrix.shard }} reported $passed passing tests, below its floor of ${{ matrix.floor }}: Cargo compiled the harnesses and executed almost none of this shard's tests" }
+          $summary = @($err_log | Select-String -Pattern 'Summary \[[^\]]+\]\s+\d+ tests? run:\s+(\d+) passed')
+          if ($summary.Count -ne 1) { throw "shard ${{ matrix.shard }} produced $($summary.Count) nextest summary lines, expected 1" }
+          $passed = [int]$summary[0].Matches[0].Groups[1].Value
+          if ($passed -lt ${{ matrix.floor }}) { throw "shard ${{ matrix.shard }} reported $passed passing tests, below its floor of ${{ matrix.floor }}: nextest executed too few of this shard's tests" }
           "shard ${{ matrix.shard }} reported $passed passing tests; its floor is ${{ matrix.floor }}"
-
-      # The native HOST acceptance record on each leg: the selection
-      # `test-linux` and `test-macos` make, under PowerShell, on the compiler the step above has just
-      # asserted, and the harness that step built. This step pipes Cargo
-      # into `Tee-Object` and reads Cargo's exit from `$LASTEXITCODE`; the
-      # suite step, which no longer pipes, reads its exit code from the
-      # process it waited on. The step refuses unless exactly the record's
-      # test ran and passed, and refuses a missing or incomplete frame:
-      # BEGIN first, END last with the same summary, and chunk k at
-      # position k with the tag and its exact length. The workflow oracle
-      # pins the script and its case-fold map whole, immediately after the
-      # suite-and-witness step.
-      - name: Capture the native host acceptance record
-        env:
-          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
-        run: |
-          cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | Tee-Object -Variable capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($capture -ccontains 'test engine::tests::host_acceptance_record ... ok') -or -not ($capture -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; ')) { throw "the capture did not run exactly the one host acceptance test to a pass" }
-          $f = @($capture | Where-Object { $_ -cmatch '^UPSTROKE-HOST-ACCEPTANCE-RECORD ' } | ForEach-Object { ,($_ -split ' ') })
-          $ok = $f.Count -ge 3 -and $f[0].Count -eq 7 -and $f[-1].Count -eq 7 -and $f[0][1] -ceq 'v1' -and $f[0][2] -ceq 'BEGIN' -and $f[-1][1] -ceq 'v1' -and $f[-1][2] -ceq 'END' -and ($f[0][3..6] -join ' ') -ceq ($f[-1][3..6] -join ' ') -and $f[0][4] -ceq "$($f.Count - 2)"
-          for ($k = 1; $ok -and $k -lt $f.Count - 1; $k++) { $ok = $f[$k].Count -eq 5 -and $f[$k][1] -ceq 'v1' -and $f[$k][2] -ceq $f[0][3] -and $f[$k][3] -ceq "$k" -and $f[$k][4].Length -eq $(if ($k -lt $f.Count - 2) { 192 } else { 2 * ([long]$f[0][5] - ([long]$f[0][4] - 1) * 96) }) }
-          if (-not $ok) { throw "the host acceptance record is missing or its framing is incomplete" }
-
-      # The container capability observation on each leg: the selection
-      # `test-linux` and `test-macos` make, under PowerShell, on the compiler the suite step asserted
-      # and the harness it built, immediately after the host acceptance
-      # capture. `$LASTEXITCODE` carries Cargo's exit through `Tee-Object`.
-      # The step refuses unless exactly the observation's test ran and
-      # passed, and refuses a missing or incomplete frame, as the capture
-      # above does for its record. Every capability class passes; the record
-      # is decoded from this log, and a class is not M2 acceptance. Four
-      # minutes, and no environment of its own; the workflow oracle pins the
-      # script and its case-fold map whole.
-      - name: Capture the container capability observation
-        timeout-minutes: 4
-        env:
-          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
-        run: |
-          cargo test --all-features --lib runner::container::tests::container_capability_record -- --ignored --exact --nocapture | Tee-Object -Variable capture
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not ($capture -ccontains 'test runner::container::tests::container_capability_record ... ok') -or -not ($capture -cmatch '^test result: ok\. 1 passed; 0 failed; 0 ignored; ')) { throw "the observation did not run exactly the one container capability test to a pass" }
-          $f = @($capture | Where-Object { $_ -cmatch '^UPSTROKE-CONTAINER-CAPABILITY-RECORD ' } | ForEach-Object { ,($_ -split ' ') })
-          $ok = $f.Count -ge 3 -and $f[0].Count -eq 7 -and $f[-1].Count -eq 7 -and $f[0][1] -ceq 'v1' -and $f[0][2] -ceq 'BEGIN' -and $f[-1][1] -ceq 'v1' -and $f[-1][2] -ceq 'END' -and ($f[0][3..6] -join ' ') -ceq ($f[-1][3..6] -join ' ') -and $f[0][4] -ceq "$($f.Count - 2)"
-          for ($k = 1; $ok -and $k -lt $f.Count - 1; $k++) { $ok = $f[$k].Count -eq 5 -and $f[$k][1] -ceq 'v1' -and $f[$k][2] -ceq $f[0][3] -and $f[$k][3] -ceq "$k" -and $f[$k][4].Length -eq $(if ($k -lt $f.Count - 2) { 192 } else { 2 * ([long]$f[0][5] - ([long]$f[0][4] - 1) * 96) }) }
-          if (-not $ok) { throw "the container capability record is missing or its framing is incomplete" }
 
   # The floor `Cargo.toml` publishes, checked for each of the three targets,
   # one `include:` entry apiece: the runner that checks it and its tuple,
@@ -951,7 +653,7 @@ jobs:
   # second step, `cargo build --all-targets`, makes it the witness that the
   # tree code-generates and links on current stable too, library, binaries and
   # test harnesses alike -- `cargo check` and Clippy stop before codegen, and
-  # the Windows suite's shards link with the pinned `1.97.1`, which moves
+  # `build-tests-windows` links the Windows suite with the pinned `1.97.1`, which moves
   # only by an edit to that pin. In the dev
   # profile, which is the profile every CI leg here builds; `release.yml` builds
   # the shipped artifact with `--release`. The two steps fail separately and the
@@ -992,14 +694,7 @@ jobs:
   # the package may have none:
   # `no_repository_file_adds_a_host_unit_the_macos_cross_checks_cannot_reach`
   # refuses one, and adding one means restoring a native `macos-latest`
-  # Clippy leg in the same change. The
-  # toolchain step installs that tuple's standard library, and the workflow
-  # oracle holds it to the tuple the command names. It moved off
-  # `macos-latest` when GitHub ran at most five macOS jobs at once for the
-  # account and each run asked for seven: this leg, an `msrv` leg and the five
-  # macOS test legs. Run 45175187088 shows each macOS job starting as another
-  # ended. The twelve macOS test legs still run natively, and the `msrv` leg is
-  # native again, for the reason the comment above `msrv` gives.
+  # Clippy leg in the same change.
   lint-macos:
     name: lint (macos)
     needs: [classify]
@@ -1036,15 +731,9 @@ jobs:
       - run: bash .github/scripts/test-pr-ledger-evidence.sh
       - run: bash .github/scripts/test-docs-consistency.sh
       # The audit gate's decode probe reads CPython's own bytecode, and every
-      # answer the gate asserts of it was measured on CPython 3.12. When this
-      # job's image moved from ubuntu-24.04 to ubuntu-26.04, whose inventories
-      # list Python 3.12.3 and 3.14.4, the unchanged gate printed 45 failures.
-      # The job did not print its interpreter; a private CPython 3.14.4 build
-      # prints the same 45 lines, and 3.12 passes. So the gate runs that probe
-      # on `python3.12`, refusing one that is not CPython 3.12, and this step
-      # puts one on PATH; the rest of the gate runs on the image's `python3`.
-      # Moving the version re-measures the gate's expectations in the same
-      # change. The workflow oracle allows this action one input.
+      # answer the gate asserts of it was measured on CPython 3.12. Moving the
+      # version re-measures the gate's expectations in the same change. The
+      # workflow oracle allows this action one input.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -1054,29 +743,15 @@ jobs:
   # the external rule pointed at an aggregate means adding a platform or
   # splitting a gate cannot silently leave GitHub protecting yesterday's job
   # names. `always()` makes a failed or cancelled dependency produce a failed
-  # aggregate instead of a missing required check that never settles. `classify`
-  # must succeed on every event. On `merge_group`, `push`, and every pull
-  # request whose `classify` mode is not `findings_only`, every heavy gate must
-  # succeed (`test-windows-hosted` among them), so a skipped `test-windows-hosted`
-  # is red like any skipped gate. Only on a `pull_request` classified
-  # `findings_only` may the seven heavy gates be `skipped` (or `success`, never
-  # failed/cancelled/abandoned), and then `findings-gates` must succeed.
-  # Until 2026-11-20 the aggregate required exactly one of two Windows suite
-  # jobs, the guest's or the hosted one, to succeed and the other to be
-  # skipped; with the guest retired, `test-windows-hosted` is the sole Windows
-  # suite job. `test-windows-hosted` is a matrix, read through one result as
-  # `test-linux`, `test-macos` and `msrv` are, and every full run accepts
-  # `success` alone from it. What GitHub gives a matrix whose leg did not finish is
-  # observed: a leg GitHub cancelled without a runner made its matrix
-  # `abandoned` and the aggregate red, in runs 44114671287 (`msrv`) and
-  # 44149091955 (`test`, before the split). No hosted shard has been lost
-  # that way yet. A
-  # `success` reported over an unfinished leg is what the rule cannot
+  # aggregate instead of a missing required check that never settles. What
+  # GitHub gives a matrix whose leg did not finish is observed: a leg GitHub
+  # cancelled without a runner made its matrix `abandoned` and the aggregate
+  # red. A `success` reported over an unfinished leg is what the rule cannot
   # refuse.
   merge-gate:
     name: upstroke-ci
     if: always()
-    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, test-linux, test-macos, test-windows-hosted]
+    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, build-tests-linux, build-tests-macos, build-tests-windows, test-linux, test-macos, test-windows-hosted]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -1091,6 +766,9 @@ jobs:
           LINT_WINDOWS_RESULT: ${{ needs.lint-windows.result }}
           LINT_MACOS_RESULT: ${{ needs.lint-macos.result }}
           MSRV_RESULT: ${{ needs.msrv.result }}
+          BUILD_TESTS_LINUX_RESULT: ${{ needs.build-tests-linux.result }}
+          BUILD_TESTS_MACOS_RESULT: ${{ needs.build-tests-macos.result }}
+          BUILD_TESTS_WINDOWS_RESULT: ${{ needs.build-tests-windows.result }}
           TEST_LINUX_RESULT: ${{ needs.test-linux.result }}
           TEST_MACOS_RESULT: ${{ needs.test-macos.result }}
           TEST_WINDOWS_HOSTED_RESULT: ${{ needs.test-windows-hosted.result }}
@@ -1105,7 +783,7 @@ jobs:
               echo "FINDINGS_GATES did not succeed: $FINDINGS_GATES_RESULT" >&2
               failed=1
             fi
-            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV BUILD_TESTS_LINUX BUILD_TESTS_MACOS BUILD_TESTS_WINDOWS TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
               result_var="${gate}_RESULT"
               result="${!result_var}"
               if [[ "$result" != "skipped" && "$result" != "success" ]]; then
@@ -1114,7 +792,7 @@ jobs:
               fi
             done
           else
-            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+            for gate in LINT LINT_WINDOWS LINT_MACOS MSRV BUILD_TESTS_LINUX BUILD_TESTS_MACOS BUILD_TESTS_WINDOWS TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
               result_var="${gate}_RESULT"
               result="${!result_var}"
               if [[ "$result" != "success" ]]; then

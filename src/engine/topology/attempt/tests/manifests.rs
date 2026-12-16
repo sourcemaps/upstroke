@@ -1,0 +1,1209 @@
+use super::*;
+
+#[test]
+fn a_retained_retry_revises_a_declared_resolution_to_a_deletion_and_a_settled_deletion_is_not_reapplied()
+ {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let mut run = Run::started("retained-revision");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "other side\n", "revision-other");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's first attempt starts");
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        Vec::<String>::new(),
+        "a fresh materialization has resolved nothing"
+    );
+    write_file(&dispatched.worktree.join("c.txt"), b"first resolution\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let first = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the first capture stages the declared resolution");
+    assert!(first.unresolved.is_empty());
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "the capture that acted on the manifest consumed it"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        vec!["c.txt".to_owned()],
+        "the index records what the capture resolved from unmerged stages \
+         (`git ls-files --resolve-undo`), and the read finds it"
+    );
+
+    // Attempt 2, in the retained worktree: nothing is unmerged any more, and
+    // the worker corrects itself to a deletion its tools cannot perform.
+    // PR #249's third-round regression review found this declaration went
+    // unread, the tree kept `c.txt` and the capture reported success.
+    let _second_attempt = retry_in_place(&mut run, &mut process, &dispatched, &first.tree, 2);
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    let mark = run.mark();
+    let second = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the retry's capture");
+    assert!(second.unresolved.is_empty(), "{:?}", second.unresolved);
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "consumed again: the revision was applied once"
+    );
+    let names = tree_names(&dispatched.worktree, &second.tree);
+    assert!(
+        !names.iter().any(|name| name == "c.txt")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST)
+            && names.iter().any(|name| name == "a.txt"),
+        "the revised resolution is a deletion, applied by the engine: {names:?}"
+    );
+    assert!(
+        !dispatched.worktree.join("c.txt").exists(),
+        "the engine's `git rm --force` removed the file whose staged content `rm` would \
+         otherwise have refused to touch"
+    );
+    assert_ne!(first.tree, second.tree);
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        Vec::<String>::new(),
+        "a path resolved by deletion has no index entry left for a declaration to govern"
+    );
+
+    // Attempt 3, the worker repeating itself: `deleted c.txt` declared again
+    // for a path with no entry left. The deletion stands, the declaration
+    // governs nothing — the index holds nothing the manifest governs, so it
+    // is not read — and no `git rm` runs against a pathspec that matches
+    // nothing. The worker's other edit is captured as usual, and the unread
+    // manifest is removed with the capture like any other: at `6448262e` it
+    // stayed, and a path recreated in the next attempt was governed by it in
+    // the one after (PR #249's fifth-round adequacy and manifest-contract
+    // reviews; the four-attempt test below walks that sequence).
+    let _third_attempt = retry_in_place(&mut run, &mut process, &dispatched, &second.tree, 3);
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    agent_edits(&dispatched.worktree);
+    let third = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a settled deletion is not re-applied");
+    assert!(third.unresolved.is_empty());
+    let names = tree_names(&dispatched.worktree, &third.tree);
+    assert!(
+        names.iter().any(|name| name == WORKED_PATH)
+            && !names.iter().any(|name| name == "c.txt")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+        "{names:?}"
+    );
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "a manifest the capture did not read does not outlive the capture either"
+    );
+    assert!(process.balances());
+    run.replay_twice_equal();
+}
+
+#[test]
+fn a_tracked_file_of_the_manifests_name_is_the_repositorys_and_a_conflict_repair_there_is_refused()
+{
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    // An ordinary attempt in a repository that tracks the name: the worker's
+    // edit to that file is captured like any other. The second round's
+    // unconditional exclusion kept the file's old content in the tree with no
+    // refusal (PR #249's third-round regression review, finding 1).
+    let mut run = Run::started("tracked-name-ordinary");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(
+        &head,
+        RESOLUTION_MANIFEST,
+        "old application data\n",
+        "tracks-the-name",
+    );
+    run.fixture.head = tracking;
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    write_file(
+        &dispatched.worktree.join(RESOLUTION_MANIFEST),
+        b"new application data\n",
+    );
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert!(capture.unresolved.is_empty());
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, RESOLUTION_MANIFEST),
+        b"new application data\n",
+        "the repository's file is captured with the worker's edit"
+    );
+    assert!(
+        tree_names(&dispatched.worktree, &capture.tree)
+            .iter()
+            .any(|name| name == WORKED_PATH)
+    );
+    assert!(process.balances());
+
+    // A conflict repair materialized from a candidate that carries a file of
+    // the name (the third-round record review's witness): the pick puts it in
+    // the index, and the capture that needs the manifest refuses before it
+    // stages anything, naming the collision — the repository's bytes are not
+    // declarations, and a repository that has taken the name cannot run the
+    // protocol.
+    let mut run = Run::started("tracked-name-repair");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published\n", "tracked-published");
+    let source = run.commit_changing(
+        &head,
+        &[
+            ("c.txt", Some("candidate\n")),
+            (RESOLUTION_MANIFEST, Some("the candidate's own file\n")),
+        ],
+        "tracked-candidate",
+    );
+    let (dispatched, plan) = repair_from(&mut run, &conflicting, &source);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    assert_eq!(
+        git(
+            &dispatched.worktree,
+            &["ls-files", "--", RESOLUTION_MANIFEST]
+        ),
+        RESOLUTION_MANIFEST,
+        "the pick placed the candidate's file in the index"
+    );
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let mark = run.mark();
+    let refusal = context!(run, process)
+        .capture(dispatched.site())
+        .expect_err("a conflict repair cannot be declared where the name is tracked");
+    assert!(
+        matches!(&refusal, UpstrokeError::Refused { message }
+            if message.contains("tracks `.upstroke-resolved`")
+                && message.contains("cannot be declared")),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 0);
+    assert_eq!(
+        unmerged_paths(&dispatched.worktree),
+        ["c.txt"],
+        "nothing was staged"
+    );
+    assert!(process.balances());
+
+    // The same candidate picked cleanly: no entry for the manifest to govern,
+    // so it is not read, and the candidate's file is captured as the data it
+    // is — "the manifest is never part of a candidate" is a statement about
+    // the worker's file, not about the name.
+    let mut run = Run::started("tracked-name-clean");
+    let head = run.fixture.head.clone();
+    let source = run.commit_changing(
+        &head,
+        &[
+            ("c.txt", Some("candidate\n")),
+            (RESOLUTION_MANIFEST, Some("the candidate's own file\n")),
+        ],
+        "tracked-clean-candidate",
+    );
+    let (dispatched, plan) = repair_from(&mut run, &head, &source);
+    assert_eq!(unmerged_paths(&dispatched.worktree), Vec::<String>::new());
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a clean pick captures like an ordinary attempt");
+    assert!(capture.unresolved.is_empty());
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, RESOLUTION_MANIFEST),
+        b"the candidate's own file\n"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn an_ignored_manifest_is_read_and_kept_out_of_the_candidate_by_the_ignore_rules_alone() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    // The repository ignores the engine's bookkeeping file — a reasonable
+    // thing to do — and a required clean filter is declared for it too, so
+    // that any `add` reaching the file fails loudly. The second round's
+    // exclusion, exactly naming an ignored path, made `git add -A` exit 1
+    // (PR #249's third-round manifest-contract review, finding 1).
+    let mut run = Run::started("ignored-manifest");
+    let head = run.fixture.head.clone();
+    let ignoring = run.commit_with(
+        &head,
+        ".gitignore",
+        &format!("{RESOLUTION_MANIFEST}\n"),
+        "ignores-the-name",
+    );
+    let conflicting = run.commit_with(&ignoring, "c.txt", "published\n", "ignored-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(
+        &dispatched.worktree.join(".gitattributes"),
+        format!("{RESOLUTION_MANIFEST} filter=manifest_probe\n").as_bytes(),
+    );
+    git(
+        &dispatched.worktree,
+        &["config", "filter.manifest_probe.clean", "false"],
+    );
+    git(
+        &dispatched.worktree,
+        &["config", "filter.manifest_probe.required", "true"],
+    );
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    assert_eq!(
+        git(
+            &dispatched.worktree,
+            &["check-ignore", "--", RESOLUTION_MANIFEST]
+        ),
+        RESOLUTION_MANIFEST,
+        "the manifest is ignored"
+    );
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ignored manifest is read, and nothing tries to add it");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == "c.txt")
+            && names.iter().any(|name| name == ".gitattributes")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+        "{names:?}"
+    );
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "consumed like any manifest the capture acted on: `clean -x` reaches an ignored file"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_directory_of_the_manifests_name_is_the_repositorys_and_its_contents_are_captured() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let data = format!("{RESOLUTION_MANIFEST}/data.txt");
+
+    // Untracked: the directory's contents are new files of the candidate.
+    let mut run = Run::started("directory-untracked");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    agent_edits(&dispatched.worktree);
+    write_file(
+        &dispatched
+            .worktree
+            .join(RESOLUTION_MANIFEST)
+            .join("data.txt"),
+        b"ordinary project data\n",
+    );
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == WORKED_PATH) && names.contains(&data),
+        "a directory is not the root-level protocol file, and its contents are captured: \
+         {names:?}"
+    );
+    assert!(process.balances());
+
+    // Tracked: an edit under it is captured. The second round's pathspec
+    // excluded every descendant of the name and kept the old content
+    // (PR #249's third-round manifest-contract review, finding 2).
+    let mut run = Run::started("directory-tracked");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(&head, &data, "old project data\n", "tracks-a-directory");
+    run.fixture.head = tracking;
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    write_file(
+        &dispatched
+            .worktree
+            .join(RESOLUTION_MANIFEST)
+            .join("data.txt"),
+        b"new project data\n",
+    );
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, &data),
+        b"new project data\n"
+    );
+    assert!(process.balances());
+
+    // With a conflict to declare: the name is taken by a directory, the
+    // worker cannot write the manifest there, and the capture refuses naming
+    // what holds the name rather than failing on an I/O error.
+    let mut run = Run::started("directory-conflict");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(&head, &data, "project data\n", "tracks-a-directory-too");
+    let conflicting = run.commit_with(&tracking, "c.txt", "published\n", "directory-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    let mark = run.mark();
+    let refusal = context!(run, process)
+        .capture(dispatched.site())
+        .expect_err("the name is taken");
+    assert!(
+        matches!(&refusal, UpstrokeError::Refused { message }
+            if message.contains("is a directory") && message.contains("cannot be declared")),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 0);
+    assert!(process.balances());
+}
+
+/// A file whose name begins and ends with a space, which Windows cannot hold
+/// under its usual rules; the quoted form of the grammar exists for such names.
+#[cfg(unix)]
+#[test]
+fn a_quoted_declaration_names_an_entry_exactly_whitespace_included() {
+    let mut run = Run::started("quoted-whitespace");
+    let head = run.fixture.head.clone();
+    let spaced = " c.txt ";
+    let ancestor = run.commit_with(&head, spaced, "shared\n", "space-shared");
+    let base = run.commit_with(&ancestor, spaced, "published\n", "space-published");
+    let source = run.commit_with(&ancestor, spaced, "candidate\n", "space-candidate");
+    let (dispatched, plan) = repair_from(&mut run, &base, &source);
+    assert_eq!(
+        run.fixture
+            .manager
+            .unresolved_conflicts(&dispatched.slot)
+            .expect("the unmerged read"),
+        [spaced]
+    );
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(&dispatched.worktree.join(spaced), b"resolved\n");
+
+    // Unquoted, the whitespace is trimmed away and the entry stays undeclared.
+    declare(&dispatched.worktree, "resolved  c.txt \n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a refusal is a capture");
+    assert_eq!(capture.unresolved, [spaced]);
+
+    // Quoted, the path is what the quotes hold. The second round's parser
+    // trimmed inside the quotes as well, and PR #249's third-round
+    // manifest-contract review (finding 4) found the real entry refused.
+    declare(&dispatched.worktree, "resolved \" c.txt \"\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the quoted spelling captures");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, spaced),
+        b"resolved\n"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_declared_resolution_reaches_the_configured_checks_which_decide_what_they_detect() {
+    // The worker declares a file resolved and leaves the markers in it. The
+    // capture stages what is declared — the declaration is the worker's
+    // signal, and no content read stands in for it — and what happens next
+    // is the configured validation's: with no gate and no reviewer, nothing
+    // detects the markers and the judgment accepts. `design/26` §26.4 says a
+    // wrong declaration *reaches* the ordinary gates and review; it once said
+    // it was *caught* by them, and PR #249's third-round record and
+    // manifest-contract reviews both executed this shape against that word.
+    let mut run = Run::started("wrong-declaration-reaches-judgment");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published\n", "wrong-published");
+    let (dispatched, mut plan) = repair_at(&mut run, &conflicting);
+    plan.gates.clear();
+    plan.reviewers.clear();
+    let mut process = Process::new();
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    let bytes = std::fs::read_to_string(dispatched.worktree.join("c.txt")).expect("c.txt");
+    assert!(
+        bytes.contains("<<<<<<<"),
+        "the markers are in place:\n{bytes}"
+    );
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the declaration is staged, markers and all");
+    assert!(capture.unresolved.is_empty());
+    assert!(
+        String::from_utf8_lossy(&blob_in(&dispatched.worktree, &capture.tree, "c.txt"))
+            .contains("<<<<<<<")
+    );
+    let diff = run
+        .fixture
+        .manager
+        .candidate_diff(&dispatched.slot, &capture.parent, &capture.tree)
+        .expect("diff");
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &diff,
+            crate::ir::TaskKind::Fix,
+        )
+        .expect("assessed");
+    assert!(
+        assessed.failure.is_none(),
+        "no cheap rung reads the markers: {:?}",
+        assessed.failure
+    );
+    let inputs = run.review_inputs();
+    let judgement = context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judged");
+    assert!(
+        judgement.accepted(),
+        "with no gate and no reviewer configured, the declared resolution is accepted: what \
+         a wrong declaration reaches is the configured validation, which decides what it \
+         detects"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_settled_deletion_is_not_revived_by_the_manifest_that_made_it_once_the_path_is_recreated() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    // PR #249's fourth-round regression and manifest-contract reviews, one
+    // witness each: attempt 1 declares `deleted c.txt`; attempt 2 recreates
+    // the file with a file write and leaves the manifest as it was; attempt 3
+    // edits another file. At `b2946956` the third capture found the recreated
+    // path governed again — the resolve-undo record survives the deletion,
+    // and the ordinary addition put an index entry back beside it — reread
+    // the standing declaration, and removed the file from the disk and the
+    // candidate while reporting success. The capture that acts on a manifest
+    // consumes it now, so attempts 2 and 3 have no declaration to reread, and
+    // the recreated file is what it is: an ordinary addition.
+    let mut run = Run::started("settled-deletion-recreated");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published side\n", "recreated-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's first attempt starts");
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    let first = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the declared deletion captures");
+    assert!(first.unresolved.is_empty());
+    assert!(!dispatched.worktree.join("c.txt").exists());
+    assert!(
+        !tree_names(&dispatched.worktree, &first.tree)
+            .iter()
+            .any(|name| name == "c.txt")
+    );
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "the capture that acted on the manifest consumed it"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        Vec::<String>::new(),
+        "a settled deletion governs nothing"
+    );
+
+    // Attempt 2: the worker recreates the path and declares nothing.
+    let _second_attempt = retry_in_place(&mut run, &mut process, &dispatched, &first.tree, 2);
+    write_file(
+        &dispatched.worktree.join("c.txt"),
+        b"replacement created on attempt 2\n",
+    );
+    let second = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the recreated file is an ordinary addition");
+    assert!(second.unresolved.is_empty());
+    assert_eq!(
+        blob_in(&dispatched.worktree, &second.tree, "c.txt"),
+        b"replacement created on attempt 2\n"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        vec!["c.txt".to_owned()],
+        "the index holds the path again beside the resolve-undo record that still names it: \
+         governed once more, by whatever the next manifest says — and there is none"
+    );
+
+    // Attempt 3: another edit, still no manifest. The recreated file survives
+    // on disk and in the candidate.
+    let _third_attempt = retry_in_place(&mut run, &mut process, &dispatched, &second.tree, 3);
+    agent_edits(&dispatched.worktree);
+    let mark = run.mark();
+    let third = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert!(third.unresolved.is_empty());
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    let names = tree_names(&dispatched.worktree, &third.tree);
+    assert!(names.iter().any(|name| name == WORKED_PATH));
+    assert!(
+        dispatched.worktree.join("c.txt").is_file() && names.iter().any(|name| name == "c.txt"),
+        "attempt 3 declared nothing, and the file recreated in attempt 2 is still on disk and \
+         in the candidate: {names:?}"
+    );
+    assert_eq!(
+        blob_in(&dispatched.worktree, &third.tree, "c.txt"),
+        b"replacement created on attempt 2\n"
+    );
+    assert!(process.balances());
+    run.replay_twice_equal();
+}
+
+#[test]
+fn a_manifest_standing_where_a_tracked_directory_was_hides_none_of_its_deletions() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let data = format!("{RESOLUTION_MANIFEST}/data.txt");
+
+    // An ordinary attempt (PR #249's fourth-round manifest-contract review,
+    // finding 1): the base tracks a directory of the name; the worker deletes
+    // its file and the directory with file operations, writes a regular file
+    // at the name, and edits another file. The exclusion that keeps the
+    // worker's file out is a directory prefix too, and at `b2946956` it kept
+    // the deletion of `.upstroke-resolved/data.txt` out of the candidate with
+    // it: the tree still held the file. What the index held under the name
+    // is staged by its own pathspec now, deletions included, and the file at
+    // the name — read by nothing here, since nothing is governed — stays out
+    // of the candidate and is removed with the capture.
+    let mut run = Run::started("displaced-directory");
+    let head = run.fixture.head.clone();
+    run.fixture.head = run.commit_with(
+        &head,
+        &data,
+        "repository data\n",
+        "tracks-a-directory-displaced",
+    );
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    remove_file(
+        &dispatched
+            .worktree
+            .join(RESOLUTION_MANIFEST)
+            .join("data.txt"),
+    );
+    remove_dir(&dispatched.worktree.join(RESOLUTION_MANIFEST));
+    agent_edits(&dispatched.worktree);
+    declare(&dispatched.worktree, "resolved worked.txt\n");
+    write_file(
+        &dispatched.worktree.join("sub").join(RESOLUTION_MANIFEST),
+        b"nested application data\n",
+    );
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert!(capture.unresolved.is_empty());
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == WORKED_PATH)
+            && names
+                .iter()
+                .any(|name| name == &format!("sub/{RESOLUTION_MANIFEST}"))
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST)
+            && !names.iter().any(|name| name == &data),
+        "the worker's edits and the directory's deletion are in the tree, the worker's file \
+         is not: {names:?}"
+    );
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "a manifest the capture did not read is removed all the same"
+    );
+    assert!(process.balances());
+
+    // A conflict repair whose worker removes the directory and declares: the
+    // regular file at the name is the worker's manifest, read and consumed,
+    // and the directory's deletion is in the tree beside the resolution.
+    let mut run = Run::started("displaced-directory-repair");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(
+        &head,
+        &data,
+        "repository data\n",
+        "tracks-a-directory-displaced-too",
+    );
+    let conflicting = run.commit_with(&tracking, "c.txt", "published\n", "displaced-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    remove_file(
+        &dispatched
+            .worktree
+            .join(RESOLUTION_MANIFEST)
+            .join("data.txt"),
+    );
+    remove_dir(&dispatched.worktree.join(RESOLUTION_MANIFEST));
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the file at the name is the worker's manifest");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    assert!(
+        names.iter().any(|name| name == "c.txt")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST)
+            && !names.iter().any(|name| name == &data),
+        "{names:?}"
+    );
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, "c.txt"),
+        b"resolved\n"
+    );
+    assert!(
+        !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+        "consumed"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_tracked_file_of_the_manifests_name_in_another_case_is_the_repositorys_on_every_platform() {
+    const UPPER: &str = ".UPSTROKE-RESOLVED";
+
+    // PR #249's fourth-round manifest-contract review, finding 2, natively on
+    // the Windows guest: the repository tracks `.UPSTROKE-RESOLVED` holding
+    // application data; the worker resolves a conflict and writes its
+    // manifest at the lowercase name — which, on a checkout that folds case,
+    // *is* the tracked file. At `b2946956` both exact-spelling reads answered
+    // nothing, the name was classified as the worker's manifest, the
+    // repository's file was read as declarations, and the `add -A` staged the
+    // declaration text into the candidate under the tracked name. A name the
+    // index holds in any case is the repository's now, on every platform, so
+    // that the repository means one thing wherever it is checked out; the
+    // refusal names the index's spelling.
+    let mut run = Run::started("tracked-name-in-another-case");
+    let head = run.fixture.head.clone();
+    let tracking = run.commit_with(
+        &head,
+        UPPER,
+        "application data\n",
+        "tracks-the-name-in-caps",
+    );
+    let conflicting = run.commit_with(&tracking, "c.txt", "published\n", "caps-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let folds_case = std::fs::read(dispatched.worktree.join(UPPER)).expect("the tracked file")
+        == b"resolved c.txt\n";
+    assert_eq!(
+        folds_case,
+        cfg!(any(windows, target_os = "macos")),
+        "on a checkout that folds case the worker's write to the lowercase name lands in the \
+         tracked file (measured on the Windows guest); on Linux it makes a second file"
+    );
+    let mark = run.mark();
+    let refusal = context!(run, process)
+        .capture(dispatched.site())
+        .expect_err("the name is taken, in another case");
+    assert!(
+        matches!(&refusal, UpstrokeError::Refused { message }
+            if message.contains("tracks `.UPSTROKE-RESOLVED`")
+                && message.contains("by case alone")
+                && message.contains("cannot be declared")),
+        "{refusal}"
+    );
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 0);
+    assert_eq!(
+        unmerged_paths(&dispatched.worktree),
+        ["c.txt"],
+        "nothing was staged"
+    );
+    assert!(process.balances());
+
+    // An ordinary attempt in that repository: the worker's edit to the tracked
+    // file is captured like any other, whatever the case of the name.
+    let mut run = Run::started("tracked-name-in-another-case-ordinary");
+    let head = run.fixture.head.clone();
+    run.fixture.head = run.commit_with(
+        &head,
+        UPPER,
+        "old application data\n",
+        "tracks-caps-ordinary",
+    );
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+    write_file(&dispatched.worktree.join(UPPER), b"new application data\n");
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert!(capture.unresolved.is_empty());
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, UPPER),
+        b"new application data\n"
+    );
+    assert!(
+        tree_names(&dispatched.worktree, &capture.tree)
+            .iter()
+            .any(|name| name == WORKED_PATH)
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_declaration_no_capture_read_does_not_outlive_it_so_a_recreated_path_is_governed_by_no_stale_one()
+ {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    // PR #249's fifth-round adequacy and manifest-contract reviews, one
+    // witness each, in their shape: the fourth round made the capture that
+    // *acts on* a manifest remove it, and this sequence never acts on the one
+    // it loses to. Attempt 1 declares `deleted c.txt`, consumed. Attempt 2
+    // declares `deleted c.txt` again while the path has no entry, and edits
+    // another file: nothing is governed, the manifest is not read — and at
+    // `6448262e` it was kept. Attempt 3 recreates `c.txt`: an ordinary
+    // addition, after which the index holds the path beside the resolve-undo
+    // record that survived the deletion, so the path is governed again.
+    // Attempt 4 edits another file — and at `6448262e` its capture read
+    // attempt 2's standing declaration, ran `git rm --force`, and reported
+    // success with the replacement gone from the disk and the candidate. The
+    // capture that finds nothing for a manifest to govern removes it unread
+    // now, so no declaration outlives the capture of the attempt that wrote
+    // it, whether it was acted on or not, and there is nothing for attempt
+    // 4's capture to read.
+    let mut run = Run::started("unread-declaration-recreated");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published side\n", "unread-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let manifest = dispatched.worktree.join(RESOLUTION_MANIFEST);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's first attempt starts");
+
+    // Attempt 1: the declared deletion, acted on and consumed.
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    let first = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the declared deletion captures");
+    assert!(first.unresolved.is_empty());
+    assert!(!dispatched.worktree.join("c.txt").exists());
+    assert!(
+        !manifest.exists(),
+        "consumed by the capture that acted on it"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        Vec::<String>::new(),
+        "a settled deletion governs nothing"
+    );
+
+    // Attempt 2: the worker repeats itself for the settled path and edits
+    // another file. Nothing is governed; the manifest is not read; the other
+    // edit is captured; and the manifest is removed with the capture.
+    let _second_attempt = retry_in_place(&mut run, &mut process, &dispatched, &first.tree, 2);
+    declare(&dispatched.worktree, "deleted c.txt\n");
+    agent_edits(&dispatched.worktree);
+    let mark = run.mark();
+    let second = context!(run, process)
+        .capture(dispatched.site())
+        .expect("a repeated settled deletion captures the other edit");
+    assert!(second.unresolved.is_empty());
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    let names = tree_names(&dispatched.worktree, &second.tree);
+    assert!(
+        names.iter().any(|name| name == WORKED_PATH)
+            && !names.iter().any(|name| name == "c.txt")
+            && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+        "{names:?}"
+    );
+    assert!(!dispatched.worktree.join("c.txt").exists());
+    assert!(
+        !manifest.exists(),
+        "the manifest no capture read does not outlive the capture that found it: at \
+         `6448262e` it stayed here, unread, and attempt 4 read it"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        Vec::<String>::new()
+    );
+
+    // Attempt 3: the worker recreates the path and declares nothing. An
+    // ordinary addition — and the path is governed again, the resolve-undo
+    // record having survived the deletion.
+    let _third_attempt = retry_in_place(&mut run, &mut process, &dispatched, &second.tree, 3);
+    write_file(
+        &dispatched.worktree.join("c.txt"),
+        b"replacement created on attempt 3\n",
+    );
+    let third = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the recreated file is an ordinary addition");
+    assert!(third.unresolved.is_empty());
+    assert_eq!(
+        blob_in(&dispatched.worktree, &third.tree, "c.txt"),
+        b"replacement created on attempt 3\n"
+    );
+    assert_eq!(
+        run.fixture
+            .manager
+            .resolved_conflicts(&dispatched.slot)
+            .expect("the resolve-undo read"),
+        vec!["c.txt".to_owned()],
+        "governed once more, by whatever the next manifest says — and no earlier one is there \
+         to say anything"
+    );
+    assert!(!manifest.exists());
+
+    // Attempt 4: another edit, no manifest. The state the fifth round's
+    // witnesses lost the replacement in.
+    let _fourth_attempt = retry_in_place(&mut run, &mut process, &dispatched, &third.tree, 4);
+    write_file(
+        &dispatched.worktree.join(WORKED_PATH),
+        b"unrelated fourth attempt edit\n",
+    );
+    let mark = run.mark();
+    let fourth = context!(run, process)
+        .capture(dispatched.site())
+        .expect("an ordinary capture");
+    assert!(fourth.unresolved.is_empty());
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    let names = tree_names(&dispatched.worktree, &fourth.tree);
+    assert!(
+        dispatched.worktree.join("c.txt").is_file() && names.iter().any(|name| name == "c.txt"),
+        "attempt 4 declared nothing, and the file recreated in attempt 3 is on disk and in the \
+         candidate: {names:?}"
+    );
+    assert_eq!(
+        blob_in(&dispatched.worktree, &fourth.tree, "c.txt"),
+        b"replacement created on attempt 3\n"
+    );
+    assert_eq!(
+        blob_in(&dispatched.worktree, &fourth.tree, WORKED_PATH),
+        b"unrelated fourth attempt edit\n"
+    );
+    assert!(process.balances());
+    run.replay_twice_equal();
+}
+
+#[test]
+fn an_ignored_manifest_standing_where_a_tracked_directory_was_captures() {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    let data = format!("{RESOLUTION_MANIFEST}/data.txt");
+
+    // PR #249's fifth-round regression review: the base tracks
+    // `.upstroke-resolved/data.txt` and ignores `.upstroke-resolved`; the
+    // worker deletes the file and its directory with file operations, writes
+    // its manifest at the name and edits another file. The fourth round's
+    // `add -A` of what the index held under the name staged the deletion and
+    // then exited 1 — its pathspec `<name>/` names an ignored regular file at
+    // `<name>` as a path under it, and `add -A` collects the ignored paths its
+    // pathspec names — so `git_ok` aborted the capture before the ordinary
+    // staging, `write-tree` and the gates, with the declared resolution
+    // already staged in the repair shape. `add -u` walks the index alone.
+    // Both shapes the reviewer executed: an ordinary attempt, and a conflict
+    // repair whose declaration is read from the ignored file.
+    for repair in [false, true] {
+        let mut run = Run::started(if repair {
+            "ignored-displaced-repair"
+        } else {
+            "ignored-displaced"
+        });
+        let head = run.fixture.head.clone();
+        let tracking = run.commit_with(
+            &head,
+            &data,
+            "repository data\n",
+            "ignored-displaced-tracks",
+        );
+        let ignoring = run.commit_with(
+            &tracking,
+            ".gitignore",
+            &format!("{RESOLUTION_MANIFEST}\n"),
+            "ignored-displaced-ignores",
+        );
+        let (dispatched, plan) = if repair {
+            let conflicting = run.commit_with(
+                &ignoring,
+                "c.txt",
+                "published\n",
+                "ignored-displaced-published",
+            );
+            let (dispatched, plan) = repair_at(&mut run, &conflicting);
+            assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+            (dispatched, plan)
+        } else {
+            run.fixture.head = ignoring;
+            let dispatched = run.dispatch(ALPHA, 0);
+            let plan = run.attempt_plan(ALPHA, 1);
+            (dispatched, plan)
+        };
+        let mut process = Process::new();
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the attempt starts");
+        remove_file(
+            &dispatched
+                .worktree
+                .join(RESOLUTION_MANIFEST)
+                .join("data.txt"),
+        );
+        remove_dir(&dispatched.worktree.join(RESOLUTION_MANIFEST));
+        agent_edits(&dispatched.worktree);
+        if repair {
+            write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+            declare(&dispatched.worktree, "resolved c.txt\n");
+        } else {
+            declare(&dispatched.worktree, "resolved worked.txt\n");
+        }
+        assert_eq!(
+            git(
+                &dispatched.worktree,
+                &["check-ignore", "--no-index", "--", RESOLUTION_MANIFEST]
+            ),
+            RESOLUTION_MANIFEST,
+            "the manifest is ignored"
+        );
+        let mark = run.mark();
+        let capture = context!(run, process)
+            .capture(dispatched.site())
+            .unwrap_or_else(|error| {
+                panic!(
+                    "repair={repair}: an ignored manifest standing where a tracked directory \
+                     was must capture, and the capture failed: {error}"
+                )
+            });
+        assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+        assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+        let names = tree_names(&dispatched.worktree, &capture.tree);
+        assert!(
+            names.iter().any(|name| name == WORKED_PATH)
+                && names.iter().any(|name| name == ".gitignore")
+                && !names.iter().any(|name| name == &data)
+                && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+            "repair={repair}: the edit is in the tree, the directory's file and the worker's \
+             file are not: {names:?}"
+        );
+        if repair {
+            assert_eq!(
+                blob_in(&dispatched.worktree, &capture.tree, "c.txt"),
+                b"resolved\n"
+            );
+        }
+        assert!(
+            !dispatched.worktree.join(RESOLUTION_MANIFEST).exists(),
+            "repair={repair}: removed, `clean -x` reaching an ignored file"
+        );
+        assert!(process.balances());
+    }
+}
+
+#[test]
+fn an_untracked_file_of_the_manifests_name_in_another_case_is_the_workers_where_the_checkout_folds_case()
+ {
+    use crate::workspace_manager::RESOLUTION_MANIFEST;
+
+    const VARIANT: &str = ".Upstroke-Resolved";
+
+    // PR #249's fifth-round manifest-contract review, natively on the Windows
+    // guest: an untracked `.Upstroke-Resolved` is in the directory when the
+    // worker writes its declaration through `.upstroke-resolved`. On a
+    // checkout that folds case the two names are one file, listed by the
+    // directory's spelling, and at `6448262e` the exact-spelling reads found
+    // nothing under the lowercase name: the worker's manifest was classified
+    // ignored, no exclusion was appended, the bare `add -A` staged it into the
+    // candidate as `.Upstroke-Resolved` holding the declaration text, and the
+    // `clean` — spelt as written — left it on disk. The classification now
+    // carries the spelling the checkout lists the file by, and the read, the
+    // exclusion and the removal all name it so. On a checkout that does not
+    // fold case the variant is a second file of the repository's, captured as
+    // one, and the file spelt as written is the manifest.
+    let mut run = Run::started("untracked-name-in-another-case");
+    let head = run.fixture.head.clone();
+    let conflicting = run.commit_with(&head, "c.txt", "published\n", "variant-published");
+    let (dispatched, plan) = repair_at(&mut run, &conflicting);
+    assert_eq!(unmerged_paths(&dispatched.worktree), ["c.txt"]);
+    let mut process = Process::new();
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the repair's attempt starts");
+    write_file(&dispatched.worktree.join("c.txt"), b"resolved\n");
+    write_file(
+        &dispatched.worktree.join(VARIANT),
+        b"# written first, under another case\n",
+    );
+    declare(&dispatched.worktree, "resolved c.txt\n");
+    let folds_case = std::fs::read(dispatched.worktree.join(VARIANT)).expect("the variant")
+        == b"resolved c.txt\n";
+    assert_eq!(
+        folds_case,
+        cfg!(any(windows, target_os = "macos")),
+        "on a checkout that folds case the worker's write to the lowercase name lands in the \
+         entry the directory already held (measured on the Windows guest); on Linux it makes \
+         a second file"
+    );
+    let mark = run.mark();
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("the worker's manifest is read by the spelling the checkout lists");
+    assert!(capture.unresolved.is_empty(), "{:?}", capture.unresolved);
+    assert_eq!(run.count_after(mark, STAGE, HookPhase::After), 1);
+    assert_eq!(
+        blob_in(&dispatched.worktree, &capture.tree, "c.txt"),
+        b"resolved\n"
+    );
+    let names = tree_names(&dispatched.worktree, &capture.tree);
+    if folds_case {
+        assert!(
+            !names
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(RESOLUTION_MANIFEST)),
+            "one file, the worker's manifest, kept out of the candidate under the spelling \
+             the checkout lists: {names:?}"
+        );
+        assert!(
+            !dispatched.worktree.join(RESOLUTION_MANIFEST).exists()
+                && !dispatched.worktree.join(VARIANT).exists(),
+            "and removed under that spelling"
+        );
+    } else {
+        assert!(
+            names.iter().any(|name| name == VARIANT)
+                && !names.iter().any(|name| name == RESOLUTION_MANIFEST),
+            "the variant is a second file, captured as one; the manifest is not: {names:?}"
+        );
+        assert_eq!(
+            blob_in(&dispatched.worktree, &capture.tree, VARIANT),
+            b"# written first, under another case\n"
+        );
+        assert!(
+            !dispatched.worktree.join(RESOLUTION_MANIFEST).exists()
+                && dispatched.worktree.join(VARIANT).is_file(),
+            "the manifest is removed and the second file is not"
+        );
+    }
+    assert!(process.balances());
+}
+
+#[test]
+fn a_capture_over_a_deleted_index_is_refused_at_its_first_read() {
+    let mut run = Run::started("f-capture-index");
+    let dispatched = run.dispatch(ALPHA, 0);
+    agent_edits(&dispatched.worktree);
+    let entry = git_dir(&dispatched.worktree);
+    remove_file(&entry.join("index"));
+    match super::capture_tree(&run.fixture.manager, &mut run.hooks, dispatched.site()) {
+        Err(UpstrokeError::RegistryRefused { message }) => assert!(
+            message.contains("unresolved conflicts") && message.contains("index"),
+            "{message}"
+        ),
+        other => panic!("the capture's first read refuses: {other:?}"),
+    }
+    assert!(
+        !entry.join("index").exists(),
+        "nothing the capture ran wrote the index again"
+    );
+}
+
+#[test]
+fn a_capture_whose_index_is_deleted_before_its_write_tree_is_refused_at_the_check_before_it() {
+    let mut run = Run::started("f-capture-write-tree");
+    let dispatched = run.dispatch(ALPHA, 0);
+    agent_edits(&dispatched.worktree);
+    let index = git_dir(&dispatched.worktree).join("index");
+    let manager = run.fixture.manager.clone();
+    let mut hooks = ActAtPhase {
+        inner: &mut run.hooks,
+        at: (WRITE_TREE, HookPhase::Before),
+        act: Some(Box::new(move || remove_file(&index))),
+    };
+    match super::capture_tree(&manager, &mut hooks, dispatched.site()) {
+        Err(UpstrokeError::RegistryRefused { message }) => {
+            assert!(
+                message.contains("write-tree") && message.contains("index"),
+                "{message}"
+            );
+        }
+        other => panic!("the check before the write refuses: {other:?}"),
+    }
+}

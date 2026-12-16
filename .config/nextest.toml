@@ -1,0 +1,25 @@
+[profile.default]
+# Keep compiled rlibs and proc-macro libraries beside test binaries so
+# `effects::tests::crate_under_test()` (used by effects, events::log, and
+# rundir tests) resolves `libupstroke-*.rlib` and transitive dependencies
+# directly from the extracted archive without recompiling on test shards.
+# Both Cargo layouts are listed:
+# - `debug/deps` for classic Cargo (pinned Rust 1.97.1 on Windows), and
+# - `debug/build` for Cargo's per-unit build-dir layout (Rust 1.100+ stable on
+#   Linux/macOS, where rlibs and `<unit>/fingerprint/` live under
+#   `target/debug/build/<pkg>/<unit>/`).
+archive.include = [
+    { path = "debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+    { path = "debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+]
+
+[profile.ci]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+# Warn after 60s; terminate a hung test after 10 minutes (the slowest hosted
+# Windows recovery test takes ~250s on windows-latest).
+slow-timeout = { period = "60s", terminate-after = 10 }
+# Flag child processes leaked past test completion without false-triggering
+# on normal asynchronous teardown.
+leak-timeout = "5s"

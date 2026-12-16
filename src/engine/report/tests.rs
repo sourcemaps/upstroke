@@ -190,29 +190,24 @@ fn report_layout_keeps_the_budget_resume_command_on_its_own_line() {
         spent_usd: 1.25,
         task: "t1".to_owned(),
     });
+    let run_note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Run))
+        .expect("a run-ceiling stop is given a config reminder note");
+    let expected =
+        format!("continue with:\n    upstroke resume run-1 --budget <usd>\n{run_note}\n");
     let rendered = report.render();
+    assert!(rendered.contains(&expected), "{rendered:?}");
     assert!(
-        rendered.contains("continue with:\n    upstroke resume run-1 --budget <usd>\n"),
+        rendered.starts_with(
+            "run: run-1\nbranch: upstroke/run-1 (return with: git switch -)\ngates: check [from config]\n"
+        ),
         "{rendered:?}"
-    );
-    assert!(rendered.starts_with("run: run-1\nbranch: upstroke/run-1 (return with: git switch -)\ngates: check [from config]\n"), "{rendered:?}");
-    assert!(
-        !rendered.lines().any(|line| line.starts_with("note:")),
-        "a run-ceiling stop's command is given no note: {rendered:?}"
     );
     let schema_4 = RunReport {
         questions_in_log: true,
         ..report
     }
     .render();
-    assert!(
-        schema_4.contains("continue with:\n    upstroke resume run-1 --budget <usd>\n"),
-        "{schema_4:?}"
-    );
-    assert!(
-        !schema_4.lines().any(|line| line.starts_with("note:")),
-        "a schema-4 run-ceiling stop's command is given no note: {schema_4:?}"
-    );
+    assert!(schema_4.contains(&expected), "{schema_4:?}");
 }
 
 #[test]
@@ -256,7 +251,10 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
     assert_eq!(RunReport::budget_stop_resume_note(None), Some(note));
     assert_eq!(
         RunReport::budget_stop_resume_note(Some(events::BudgetKind::Run)),
-        None
+        Some(
+            "note: a config given to an earlier resume is not kept by this resume; \
+             to keep it, give `--config` again on this command"
+        )
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Run)),
@@ -273,7 +271,7 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
 }
 
 #[test]
-fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
+fn a_task_ceiling_stop_is_noted_on_both_legacy_and_schema_4_reports() {
     let note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task))
         .expect("a task-ceiling stop is given a note");
     let report = RunReport {
@@ -291,16 +289,8 @@ fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
         ..report
     }
     .render();
-    assert!(
-        legacy.contains("continue with:\n    upstroke resume run-1\n"),
-        "{legacy:?}"
-    );
-    assert!(
-        !legacy.lines().any(|line| line.starts_with("note:")),
-        "a legacy report gives no note: {legacy:?}"
-    );
-    assert!(!legacy.contains(note), "{legacy:?}");
     let noted = format!("continue with:\n    upstroke resume run-1\n{note}\n");
+    assert!(legacy.contains(&noted), "{legacy:?}");
     assert!(schema_4.contains(&noted), "{schema_4:?}");
 }
 
