@@ -7922,6 +7922,18 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
+        fn answer_either_call_with(first: libc::c_long, second: libc::c_long, action: u32) {
+            let mut program = [
+                seccomp_load(SECCOMP_DATA_NR_OFFSET),
+                seccomp_jump_if_equal(seccomp_syscall_number(first), 1, 0),
+                seccomp_jump_if_equal(seccomp_syscall_number(second), 0, 1),
+                seccomp_return(action),
+                seccomp_return(libc::SECCOMP_RET_ALLOW),
+            ];
+            install_seccomp_policy(&mut program);
+        }
+
+        #[cfg(target_os = "linux")]
         fn answer_the_wait_on_a_descriptor_with(action: u32) {
             let (target_low, target_high) = seccomp_argument_words(0);
             let mut program = [
@@ -8254,9 +8266,10 @@ mod termination {
             let Err(message) = launch else {
                 panic!("a launch that could not take an identity started a helper anyway")
             };
+            let emfile = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
             assert!(
                 message.contains("starting Unix cleanup reaper: clone3 with CLONE_PIDFD")
-                    && message.contains("Too many open files"),
+                    && message.contains(&emfile),
                 "the failure did not name the call that had no descriptor to answer with: \
                  {message}"
             );
@@ -8410,19 +8423,23 @@ mod termination {
                 "EPERM" => (
                     libc::EPERM,
                     "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: Operation not permitted (os error 1)",
+                     through it collected nothing: Operation not permitted (os error 1)"
+                        .to_owned(),
                 ),
                 "ECHILD" => (
                     libc::ECHILD,
-                    "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: No child processes (os error 10)",
+                    format!(
+                        "ending it: SIGKILL was delivered through the helper's identity, and the \
+                         wait through it collected nothing: {}",
+                        std::io::Error::from_raw_os_error(libc::ECHILD)
+                    ),
                 ),
                 other => panic!("unknown answer {other}"),
             };
             answer_the_wait_on_a_descriptor_with(seccomp_refuse_with(errno));
             for (prefix, message) in launch_failures_before_ready() {
                 assert!(
-                    message.contains(words),
+                    message.contains(&words),
                     "the {prefix}'s refused wait was not answered where the wait was made: \
                      {message}"
                 );
@@ -10377,7 +10394,11 @@ mod termination {
                 );
                 reaper.reaper.as_mut().expect("the reaper handle").identity = identity;
             }
-            answer_call_with(libc::SYS_clock_nanosleep, seccomp_refuse_with(libc::EINTR));
+            answer_either_call_with(
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                seccomp_refuse_with(libc::EINTR),
+            );
             let rest = libc::timespec {
                 tv_sec: 1,
                 tv_nsec: 0,
@@ -10391,6 +10412,23 @@ mod termination {
                     && last_errno() == libc::EINTR
                     && asked.elapsed() < Duration::from_millis(500),
                 "every rest this thread takes is refused before it has rested at all"
+            );
+            let raw_asked = Instant::now();
+            // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives for
+            // the call, and writes nothing: the remainder pointer is null.
+            let raw_answered = unsafe {
+                libc::syscall(
+                    libc::SYS_nanosleep,
+                    std::ptr::from_ref(&rest),
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+            assert!(
+                raw_answered == -1
+                    && last_errno() == libc::EINTR
+                    && raw_asked.elapsed() < Duration::from_millis(500),
+                "every direct SYS_nanosleep this thread makes is refused before it has rested at \
+                 all"
             );
             report(&format!(
                 "through the {through}, every rest refused, the reaper is dropped"
