@@ -280,6 +280,12 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
             "src/runner/container/tests/client.rs",
             "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
         ),
+        (
+            "src/runner/contract/tests/censuses.rs",
+            "the runner contract's `#[cfg(test)]` source-census suite, moved out of line from \
+             `src/runner/contract.rs`; its process-start census documents `DockerCli` in \
+             prose and is excluded for the same reason as `fake.rs` and `container/tests.rs`",
+        ),
     ];
     let expected: BTreeSet<&str> = NAMES_A_CONTAINER_RUNTIME
         .iter()
