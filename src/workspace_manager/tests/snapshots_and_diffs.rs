@@ -183,7 +183,8 @@ fn an_ephemeral_snapshot_commit_created_before_the_intent_is_left_to_git() {
 /// the coordinator answers its messages for the length of every wait — and the
 /// attempt after it reads the sibling as absent. At `f9c88fdb` the gate
 /// returned the failed read at once, as `UpstrokeError::Io`, and no wait ran.
-/// The gate's access waits to the production deadline (the record's §9.31,
+/// The gate's access waits to the production deadline (the follow-up B record,
+/// `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.31,
 /// B14), so it asks for the wait after its first failed attempt only if time
 /// remains when it reads its clock after that attempt's veto and count. If
 /// the deadline has passed by then, wherever the time went (the attempt, its

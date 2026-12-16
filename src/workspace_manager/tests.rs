@@ -60,8 +60,9 @@ fn oid(value: &str) -> ObjectId {
 }
 // The observing scratch tree: its drop reclaims the directory and reports a
 // reclaim that failed, where `scratch` above hands back a bare path nothing
-// removes. The `canonical_prefix` tests in `containment_and_replay` build no
-// repository, so this is the fixture they take.
+// removes. The `canonical_prefix` tests below (and two `dot_dot` tests in
+// `containment_and_replay`) build no repository, so this is the fixture they
+// take.
 use crate::rundir::scratch_tree::acquire;
 // The slot-component grammar, named so the run-id restatement of it can be
 // held to the same verdicts.
@@ -14640,6 +14641,55 @@ fn an_earlier_instance_that_cannot_be_removed_refuses_the_reclaim_and_the_next_c
     assert!(!path.exists());
     assert!(registered_instances_of(&fixture.manager, &slot).is_empty());
     assert!(fixture.manager.intents().expect("intents").is_empty());
+}
+
+/// T-FIN1 (§5.4): an earlier incarnation's writer adds its instance after
+/// finalization's task scrub. The final sweep at the root's removal finds it
+/// — directory and registration — removes it through its kind's removal, and
+/// the root is removed.
+#[test]
+fn the_final_sweep_removes_an_instance_an_earlier_incarnation_added_after_the_scrub() {
+    let fixture = Fixture::created("final-sweep");
+    let earlier = of_incarnation(&fixture, "inc-0");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    for slot in fixture.manager.intents().expect("intents") {
+        fixture
+            .manager
+            .remove_worktree_proving(&mut NoHooks, &slot, WriterProof::NoWriterAlive)
+            .expect("the task scrub");
+        fixture
+            .manager
+            .remove_intent(&mut NoHooks, &slot)
+            .expect("the task scrub's intent removal");
+    }
+    let late = earlier.slot_path(&slot);
+    late_add(&fixture, &late);
+    let late_admin = super::fixture::registration_of(&fixture.manager, &late);
+
+    let (mut hooks, shared) = harness();
+    let removed = fixture
+        .manager
+        .remove_execution_root(&mut hooks)
+        .expect("finalization's last step");
+    assert!(removed, "the sweep left the root empty, and it was removed");
+    assert!(!late.exists() && !late_admin.exists());
+    assert!(registered_instances_of(&fixture.manager, &slot).is_empty());
+    let harness = shared.lock().expect("the harness");
+    assert_eq!(
+        harness.count(
+            EffectSiteId::Worktree(WorktreeSite::Remove),
+            HookPhase::After
+        ),
+        1,
+        "the instance went through its kind's removal site, once"
+    );
+    assert_eq!(
+        harness.count(
+            EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot),
+            HookPhase::After
+        ),
+        1
+    );
 }
 
 /// FUC-D5-SPLITREAD and `PR128-RESIDUE-UNREACHABLE-OBJECTS-IGNORES-THE-EXIT-STATUS`:

@@ -98,7 +98,8 @@ fn r_o3_a_task_scrub_past_a_torn_registration_leaves_no_instance_registered() {
 /// resume it in turn. Each finds no instance of its own, recreates the
 /// generation as its own, and leaves exactly one intent of it in the intents
 /// directory, its own: every earlier incarnation's intent is reclaimed before
-/// the replacement is created (erratum E-FUC-3's item 3; the record's §4.5).
+/// the replacement is created (erratum E-FUC-3's item 3; the follow-up C record,
+/// `48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md`, §4.5).
 /// At `83516466` the recreate removed the earlier instances' checkouts and
 /// registrations and kept their intents, so the counts were 2, 3 and 4 (the
 /// follow-up C record, §6.10).
@@ -171,7 +172,8 @@ fn every_resume_that_recreates_an_open_generation_leaves_one_intent_its_own() {
     );
 }
 
-/// T-RR1 (§5.2, FUC-D4-RERERE): with rerere enabled, a recorded resolution
+/// T-RR1 (follow-up C record, `48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md`,
+/// §5.2, FUC-D4-RERERE): with rerere enabled, a recorded resolution
 /// and auto-update, the repair materialization's pick reads `Conflict` with
 /// Git's markers in the file, `rr-cache` is the same names, sizes and bytes
 /// before and after, and no `MERGE_RR` exists in the slot's git dir: the pick
@@ -634,8 +636,8 @@ fn a_git_dir_over_the_byte_budget_is_refused_before_any_registry_access_on_windo
     assert!(added.join(".git").exists());
 }
 
-/// T-C1-READERS, the manager's reader: closure 1's predicate (#329's record
-/// §8.4) over every construction `fixture::registration_constructions` makes —
+/// T-C1-READERS, the manager's reader: closure 1's predicate (#329's follow-up B record,
+/// `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §8.4) over every construction `fixture::registration_constructions` makes —
 /// whole; each name of the entry removed, or the first three empty; the `.git`
 /// removed, a directory or no pointer; an entry outside the store; `commondir`
 /// or `gitdir` naming another repository or checkout; relative pointers; a link

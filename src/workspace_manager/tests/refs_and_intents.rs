@@ -402,7 +402,8 @@ fn a_compare_and_swap_refuses_a_ref_substituted_since_the_caller_recorded_it() {
     );
 }
 
-/// CAS-1 (the record's §9.21): a compare-and-swap's publishability re-check
+/// CAS-1 (the follow-up B record, `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`,
+/// §9.21): a compare-and-swap's publishability re-check
 /// waits through the call's own hooks. `integrate::publish` hands the swap the
 /// topology coordinator's hooks, whose wait answers the coordinator's messages
 /// (§9.13, R1). At `4253b2ca` the re-check asked the hook-less
@@ -913,7 +914,8 @@ fn an_integration_ref_checked_out_in_a_second_worktree_is_refused() {
 /// separate calls this test makes in that order, so the log records them in
 /// that order whatever either funnel does, and no edit to either could have
 /// moved it: the assertion restated the test's own script. It is the
-/// `PR5-WORKSPACE-022` shape, recorded on the snapshot test one screen below,
+/// `PR5-WORKSPACE-022` shape, recorded on
+/// `snapshots_and_diffs::an_ephemeral_snapshot_commit_created_before_the_intent_is_left_to_git`,
 /// where a *fresh* harness fixed it because there both events happen inside
 /// one `add_snapshot` call. Here nothing does, so the claim lives where it is
 /// enforced rather than merely performed:
@@ -1130,7 +1132,7 @@ fn reclaim_removes_a_registered_but_unpopulated_worktree() {
 /// enumeration die. Reclaimed slot by slot, `alpha`'s intent was removed before
 /// `bravo`'s worktree, so the reclaim refused there on every attempt — the
 /// intents stayed `[alpha, bravo]` and `bravo` untouched — and never reached
-/// the removal that would have repaired the store. The torn-registration tests
+/// the removal that would have repaired the store. The single-slot torn-registration tests
 /// in `tests.rs` build one slot each, which a reclaim reaches first in either order,
 /// so none of them could see it. The intent removal's own repair
 /// (`PR5-RD-002-ENGINE-RECLAIM-LOOPS`) is pinned by

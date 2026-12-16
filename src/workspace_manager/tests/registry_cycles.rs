@@ -6,6 +6,11 @@
 
 use super::*;
 
+// ---------------------------------------------------------------------------
+// #329: the tolerant registry access
+// (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §2.4–§9.34).
+// ---------------------------------------------------------------------------
+
 /// T4: two failures and then a success return the success, after three
 /// attempts, with the two failures counted. On its repository's test clock
 /// (the record's §9.33, B16), which only the waits the access asks for move,
@@ -199,8 +204,10 @@ fn the_final_attempt_follows_an_attempt_the_deadline_passed_during() {
 }
 
 /// T4: `contended_attempts` counts exactly the `Attempt` answers: two of them,
-/// then a `Return`, count two; an `Undecidable` and a `Return` count nothing
-/// (`a_registry_access_passes_two_failures_and_returns_the_success_after_them` above and
+/// then a `Return`, count two
+/// (`a_registry_access_passes_two_failures_and_returns_the_success_after_them` above);
+/// an `Undecidable` and a `Return` count nothing
+/// (`an_undecidable_veto_refuses_at_once_naming_why` above and
 /// `residue_and_locks::a_registry_access_returns_a_vetoed_failure_unchanged_after_one_attempt`).
 /// On its repository's test clock (the record's §9.33,
 /// B16), so its attempts begin before the deadline however the host schedules
@@ -817,6 +824,12 @@ fn a_linked_childs_kill_fails_its_test_within_its_bound_rather_than_wait_for_a_c
     );
 }
 
+// -----------------------------------------------------------------------
+// PR11 follow-up C (`48f2af7a:reviews/2026-10-02-pr11-follow-up-c-record.md`,
+// §2.2, §4.2–§4.7, §5.2–§5.3, §6.11–§6.15); §9.31–§9.34 references below
+// refer to the follow-up B record (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`).
+// -----------------------------------------------------------------------
+
 /// T-TAG, the manager's half: one incarnation renders one instance of a slot
 /// in any manager, and another incarnation renders another, in the same
 /// namespace; neither renders the untagged name.
@@ -1125,55 +1138,6 @@ fn the_final_sweeps_removal_waits_through_the_hooks_it_is_handed() {
     assert_eq!(super::fixture::slept_pauses(), slept, "nothing slept");
     assert!(instance_directories_of(&fixture.manager, &slot).is_empty());
     assert!(registered_instances_of(&fixture.manager, &slot).is_empty());
-}
-
-/// T-FIN1 (§5.4): an earlier incarnation's writer adds its instance after
-/// finalization's task scrub. The final sweep at the root's removal finds it
-/// — directory and registration — removes it through its kind's removal, and
-/// the root is removed.
-#[test]
-fn the_final_sweep_removes_an_instance_an_earlier_incarnation_added_after_the_scrub() {
-    let fixture = Fixture::created("final-sweep");
-    let earlier = of_incarnation(&fixture, "inc-0");
-    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
-    for slot in fixture.manager.intents().expect("intents") {
-        fixture
-            .manager
-            .remove_worktree_proving(&mut NoHooks, &slot, WriterProof::NoWriterAlive)
-            .expect("the task scrub");
-        fixture
-            .manager
-            .remove_intent(&mut NoHooks, &slot)
-            .expect("the task scrub's intent removal");
-    }
-    let late = earlier.slot_path(&slot);
-    late_add(&fixture, &late);
-    let late_admin = super::fixture::registration_of(&fixture.manager, &late);
-
-    let (mut hooks, shared) = harness();
-    let removed = fixture
-        .manager
-        .remove_execution_root(&mut hooks)
-        .expect("finalization's last step");
-    assert!(removed, "the sweep left the root empty, and it was removed");
-    assert!(!late.exists() && !late_admin.exists());
-    assert!(registered_instances_of(&fixture.manager, &slot).is_empty());
-    let harness = shared.lock().expect("the harness");
-    assert_eq!(
-        harness.count(
-            EffectSiteId::Worktree(WorktreeSite::Remove),
-            HookPhase::After
-        ),
-        1,
-        "the instance went through its kind's removal site, once"
-    );
-    assert_eq!(
-        harness.count(
-            EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot),
-            HookPhase::After
-        ),
-        1
-    );
 }
 
 /// The switch set (§2.2, §5.2, §5.3), pinned in both builders: every Git

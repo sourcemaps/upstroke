@@ -633,7 +633,9 @@ fn a_removal_records_the_one_attempt_the_unix_arm_makes() {
 
 /// The observation is this thread's, and the guard's drop ends it.
 ///
-/// Both halves matter to the control above. The suite runs at
+/// Both halves matter to the Windows control
+/// `a_worktree_whose_killed_child_is_still_closing_is_removed_not_refused` in
+/// `tests.rs`. The suite runs at
 /// `--test-threads=16` and several of its tests remove worktrees, so a
 /// process-wide counter would report a neighbour's removals as this test's; and
 /// a guard that left its observer installed would hand the closure to whatever

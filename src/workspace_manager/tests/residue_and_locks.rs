@@ -1045,6 +1045,11 @@ fn the_one_update_ref_spawn_gives_its_child_the_cleanup_lease() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// #329: the tolerant registry access
+// (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §5 to §9).
+// ---------------------------------------------------------------------------
+
 /// B16 (the record's §9.33): a [`super::RegistryClock`] reaches only the
 /// accesses of its own repository; it stands still while the host's time
 /// passes and moves by exactly what it is moved by; nested guards share it,
