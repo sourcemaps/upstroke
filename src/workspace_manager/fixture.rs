@@ -2213,7 +2213,9 @@ pub(crate) fn rest_within(tick: std::time::Duration, remaining: std::time::Durat
 /// cannot reach the rundir suite's own policies (`Refusal::Rests` is that
 /// module's): the recovery trunks' lease-wait regressions, which run it in a
 /// process of their own, a policy being its thread's for good
-/// (`PR320-R6-REG-001`).
+/// (`PR320-R6-REG-001`). Alongside those callers,
+/// `rundir::tests::rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes`
+/// directly exercises it on a dedicated thread.
 ///
 /// # Errors
 ///

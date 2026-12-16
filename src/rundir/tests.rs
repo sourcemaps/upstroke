@@ -7376,8 +7376,8 @@ fn a_group_observation_that_found_a_process_running_says_so_when_a_later_pass_me
     );
 }
 
-/// A parked fork's drop whose every rest a policy refuses --
-/// `clock_nanosleep` answering `EINTR` on the dropping thread, the refusal
+/// A parked fork's drop whose every rest a policy refuses -- `clock_nanosleep`
+/// and `nanosleep` both answering `EINTR` on the dropping thread, the refusal
 /// seen in force first -- still comes back to its bound between
 /// observations: it spends the reap bound, kills the stopped child and
 /// collects it, and returns. `std::thread::sleep` made the refused rest
@@ -7420,12 +7420,12 @@ fn a_scenario_wrapper_whose_every_rest_is_refused_still_ends_its_scenario_at_its
 
 /// A wait for a run's cleanup lease whose every rest a policy refuses still
 /// comes back to its bound between observations: a parked fork holds the
-/// lease, and `lease_released_within`, its rests `clock_nanosleep` answering
-/// `EINTR` on the waiting thread and the refusal seen in force first, reports
-/// the lease held past its 100 ms bound and returns, the holder alive.
-/// `std::thread::sleep` made the refused rest again inside itself, and the
-/// wait never returned (`PR320-R6-REG-001`; the recovery trunks' twin of this
-/// wait holds the same in
+/// lease, and `lease_released_within`, its rests `clock_nanosleep` and
+/// `nanosleep` both answering `EINTR` on the waiting thread and the refusal
+/// seen in force first, reports the lease held past its 100 ms bound and
+/// returns, the holder alive. `std::thread::sleep` made the refused rest
+/// again inside itself, and the wait never returned (`PR320-R6-REG-001`; the
+/// recovery trunks' twin of this wait holds the same in
 /// `engine::topology::recover::tests::a_later_resume_through_resume_with_whose_every_rest_is_refused_reaches_production_at_its_bound`
 /// and its two siblings). In a process of its own
 /// (`a-lease-wait-whose-every-rest-is-refused`), a wait that never came back
@@ -8007,11 +8007,12 @@ fn refuse_sleep_syscalls_on_this_thread(errno: libc::c_int) {
     install_seccomp_policy(&mut program);
 }
 
-/// A call an owner's thread is refused before the owner meets it, installed
-/// on that thread alone and asked one call it must now refuse
-/// ([`Refusal::in_force`]): a regression built on these enters the denial it
-/// is about, and one not in force fails the regression rather than passing
-/// it. Each is a seccomp policy of the thread and of every process it forks.
+/// A refusal installed on an owner's thread before the owner meets it: each
+/// refusal binds that thread alone and is asked the calls it must now refuse
+/// (alongside any allowed controls) via [`Refusal::in_force`], so a
+/// regression built on these enters the denial it is about, and one not in
+/// force fails the regression rather than passing it. Each is a seccomp
+/// policy of the thread and of every process it forks.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
@@ -8042,10 +8043,10 @@ impl Refusal {
         }
     }
 
-    /// One call this refusal must now answer, made on this thread: `Ok` when
-    /// it answered the refusal, and what it answered otherwise. Nothing here
-    /// panics or prints: a thread whose stderr is refused has no channel for
-    /// either.
+    /// The calls this refusal must now answer, made on this thread: `Ok` when
+    /// every refused call answered the refusal and any allowed control
+    /// succeeded, and what it answered otherwise. Nothing here panics or
+    /// prints: a thread whose stderr is refused has no channel for either.
     fn in_force(self) -> Result<(), String> {
         use std::io::Write as _;
         use std::os::fd::FromRawFd as _;
@@ -8415,7 +8416,7 @@ fn refused_with(failed: bool, errno: libc::c_int, call: &str) -> Result<(), Stri
 
 /// Install every refusal of `refusals` on this thread -- a refused stderr
 /// last, so that nothing installed after it can panic into a channel it has
-/// closed -- and ask each one call it must now refuse: the denial under test
+/// closed -- and ask each the calls it must now refuse: the denial under test
 /// is entered, not assumed.
 #[cfg(target_os = "linux")]
 fn refuse_on_this_thread(refusals: &[Refusal]) -> Result<(), String> {
@@ -8436,10 +8437,10 @@ fn refuse_on_this_thread(refusals: &[Refusal]) -> Result<(), String> {
 
 /// Drop `owner` on a thread of its own under `refusals`, waiting for the drop
 /// within `bound`: how long it took. The refusals bind the dropping thread
-/// alone, the calling thread keeping every call, and each is asked one call
-/// it must refuse before the drop, so the drop meets the denial under test.
-/// Nothing on the dropping thread panics or prints -- a refused stderr would
-/// make either a hang or a silence -- and the caller asserts instead.
+/// alone, the calling thread keeping every call, and each is asked the calls
+/// it must now refuse before the drop, so the drop meets the denial under
+/// test. Nothing on the dropping thread panics or prints -- a refused stderr
+/// would make either a hang or a silence -- and the caller asserts instead.
 ///
 /// # Panics
 ///
@@ -11966,9 +11967,9 @@ fn drop_a_scenario_owner_whose_group_observation_opens_are_interrupted() {
 
 /// In a process of its own: a parked fork, stopped and acknowledged, dropped
 /// with a reap bound of 100 ms on a thread whose every rest a policy refuses
-/// (`clock_nanosleep` answering `EINTR`), the refusal seen in force first.
-/// The drop spends its bound, kills the child and collects it. The pid is
-/// written first, `descendant=`.
+/// (`clock_nanosleep` and `nanosleep` both answering `EINTR`), the refusal
+/// seen in force first. The drop spends its bound, kills the child and
+/// collects it. The pid is written first, `descendant=`.
 #[cfg(target_os = "linux")]
 fn drop_a_stopped_parked_fork_whose_every_rest_is_refused() {
     use crate::workspace_manager::fixture::ParkedFork;
