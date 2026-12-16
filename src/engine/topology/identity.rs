@@ -10,6 +10,14 @@ use crate::topology::registry::TaskKey;
 
 pub use self::invocations::{Admission, InvocationEnd, InvocationLedger};
 pub use self::reservations::{ReservationKind, Reservations};
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "SlotTable is returned by InvocationLedger::slots; preserve the engine::topology::identity::SlotTable path"
+    )
+)]
+pub use self::slots::SlotTable;
 pub use self::slots::{SlotLimits, SlotPair};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,5 +166,3 @@ pub fn is_slotted(invocation: &InvocationId) -> bool {
 
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-pub use self::slots::SlotTable;
