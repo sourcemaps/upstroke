@@ -42,7 +42,7 @@ fn a_refused_transition_is_never_appended_and_a_successful_one_is_applied_after_
                 epoch: Epoch(7),
                 ..match budget_body() {
                     TopologyEventBody::BudgetExceeded { data } => data,
-                    _ => unreachable!("budget_body is a budget_exceeded"),
+                    _ => panic!("budget_body is a budget_exceeded"),
                 }
             },
         })
