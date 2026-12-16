@@ -934,6 +934,10 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
     let written = [
         "agent/proc/test_support/readiness.rs",
         "agent/proc/tests.rs",
+        "config/tests/engine_and_runner.rs",
+        "config/tests/layers.rs",
+        "config/tests/pools_and_gates.rs",
+        "config/tests/routing.rs",
         "effects/tests.rs",
         "engine/report/tests.rs",
         "engine/tests.rs",
