@@ -122,12 +122,14 @@ holds one, splits that warning across lines; when they are refused too, the repo
 same `error:` line. The document lists every pool of the pools file, in order, as `read`,
 `unavailable` or `not-asked`, with the reason for each that was not read. The reasons are codes,
 and the set can grow while `schema` stays 1: a reader goes by `state`. Under `schema` 1, each
-`read` pool's `windows` array begins with the account-wide `"five_hour"` and `"week"` rows
-(`"model": null`), followed by any `model_windows` rows, each carrying its own `"window"`
-(`"five_hour"` or `"week"`) and `"model"` (`"opus"`, `"sonnet"`, `"haiku"`, `"fable"`,
-`"third_party"`, or `"unknown"`): Claude Code's `model_scoped` entries report `"window": "week"`,
-while Antigravity's shared third-party Claude/GPT quota reports `"window": "five_hour"` and
-`"window": "week"` with `"model": "third_party"`. The command exits 0 when every write of the
+`read` pool's `windows` array begins with the leading `"five_hour"` and `"week"` rows
+(`"model": null`) — account-wide for Claude Code and Codex, and holding only the Gemini-group
+quota for Antigravity (not account-wide across its hosted third-party models) — followed by any
+`model_windows` rows, each carrying its own `"window"` (`"five_hour"` or `"week"`) and `"model"`
+(`"opus"`, `"sonnet"`, `"haiku"`, `"fable"`, `"third_party"`, or `"unknown"`): Claude Code's
+`model_scoped` entries report `"window": "week"`, while Antigravity's hosted Claude and GPT models
+draw on the separate shared third-party quota, reported in `model_windows` as `"window": "five_hour"`
+and `"window": "week"` with `"model": "third_party"`. The command exits 0 when every write of the
 document and the flush reported success, whatever each pool's state. It exits 1,
 with an `error:` line on standard error, when the configuration cannot be read or is refused, when
 a CLI it started could not be shown to have ended, or when a write of the document or the flush
