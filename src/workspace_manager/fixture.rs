@@ -3306,24 +3306,35 @@ pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS
 /// the enumeration [`without_ambient_replacement_controls`] carries, and the
 /// child measures what is left before it trusts it.
 ///
-/// **Every replacement witness in the crate goes through here** (PR #271,
-/// round 4), in `src/workspace_manager/tests.rs`, `src/gates.rs` and
-/// `src/engine/tests.rs` alike. Rounds 1, 2 and 3 each shipped one witness that
-/// could pass without its fix, and each repair reached only the witness a
-/// reviewer had named; there is now one door and no witness beside it.
+/// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
+/// extra challenge variables (called by replacement witnesses in
+/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
+/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
+/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
+/// each keeping its child helper in its own test module).
 pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
     run_challenged_replacement_witness_child(test, &[])
 }
 
-/// [`run_replacement_witness_child`], with `challenge` set on the child
-/// **after** every ambient control is taken away.
+/// The common child-launch door for replacement witnesses, with `challenge` set
+/// on the child **after** every ambient control is taken away.
 ///
-/// The door the witnesses that must beat a configured `core.useReplaceRefs =
-/// true` go through. Set before the neutralisation, a challenge is exactly
-/// what the neutralisation exists to remove, and the witness would measure
-/// an environment that never challenged it; set after, the child carries the
-/// challenge and nothing else ambient. Each such witness asserts that its
-/// challenge reached Git, at every scope it names, before it measures.
+/// **Every replacement witness in the crate goes through here** (PR #271,
+/// round 4) — either via [`run_replacement_witness_child`]
+/// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`,
+/// `src/workspace.rs`, `src/engine/tests.rs`, `src/runner/host/tests.rs`) or
+/// directly (`src/workspace_manager/tests/staging_and_scrub.rs`,
+/// `src/engine/tests.rs`), with workspace-manager child helpers retained in
+/// `src/workspace_manager/tests.rs`. Rounds 1, 2 and 3 each shipped one witness
+/// that could pass without its fix, and each repair reached only the witness a
+/// reviewer had named; there is now one door and no witness beside it.
+///
+/// For witnesses that must beat a configured `core.useReplaceRefs = true`,
+/// setting `challenge` before neutralisation would let neutralisation strip it
+/// and the witness would measure an environment that never challenged it; set
+/// after, the child carries the challenge and nothing else ambient. Each such
+/// witness asserts that its challenge reached Git, at every scope it names,
+/// before it measures.
 pub(crate) fn run_challenged_replacement_witness_child(
     test: &str,
     challenge: &[(&str, OsString)],
