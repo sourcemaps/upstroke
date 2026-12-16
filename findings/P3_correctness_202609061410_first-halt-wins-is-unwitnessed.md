@@ -45,7 +45,7 @@ stopped being true.
 
 ## What the change that takes this up should do
 
-In `src/topology/fold/tests/{selection,decisions}.rs` (which hold the halting-failure traces moved out of `src/topology/fold/tests.rs`: `selection.rs:1103`, `decisions.rs:1178`, `decisions.rs:1436`), extend a trace that already settles a halting failure so that a
+In `src/topology/fold/tests/{selection,decisions,lineages}.rs` (which hold all four halting-failure traces moved out of `src/topology/fold/tests.rs`: `selection.rs:1103`, `decisions.rs:1178`, `decisions.rs:1436`, and `lineages.rs:899` in `a_repair_members_terminal_failure_folds_its_lineage_live_and_on_replay`, which already keeps an event log and replays it), extend a trace that already settles a halting failure so that a
 second task in flight settles `Failed { halts_run: true }` afterwards, and assert
 `fold.halted_at() == Some(first)` after both — live and through the replay the other tests in that
 file already run. The witness is the mutation above: with `record_halt` assigning unconditionally,
