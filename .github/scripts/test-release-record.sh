@@ -1,19 +1,170 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Prerequisite checks (SPEC-10): fail clearly if jq or python3 is unavailable.
+if ! command -v jq >/dev/null 2>&1; then
+  echo "test-release-record: missing required prerequisite 'jq' on PATH" >&2
+  exit 1
+fi
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "test-release-record: missing required prerequisite 'python3' on PATH" >&2
+  exit 1
+fi
+
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "$tmp_dir"' EXIT
+
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/../.." && pwd)"
+release_assets_script="$script_dir/release-assets.sh"
 validator="$script_dir/validate-release-record.sh"
 draft_selector="$script_dir/release-draft-ids.sh"
+notices_generator="$script_dir/generate-third-party-notices.py"
+archive_verifier="$script_dir/verify-release-archive.sh"
+release_workflow="$repo_root/.github/workflows/release.yml"
+ci_workflow="$repo_root/.github/workflows/ci.yml"
 tag="v9.8.7"
+
+# =============================================================================
+# Suite 1: release-assets.sh, validate-release-record.sh, release-draft-ids.sh
+# =============================================================================
+
+expected_targets=$'x86_64-unknown-linux-musl\naarch64-unknown-linux-musl\naarch64-apple-darwin\nx86_64-apple-darwin\nx86_64-pc-windows-msvc'
+expected_assets=$'upstroke-x86_64-unknown-linux-musl.tar.gz\nupstroke-aarch64-unknown-linux-musl.tar.gz\nupstroke-aarch64-apple-darwin.tar.gz\nupstroke-x86_64-apple-darwin.tar.gz\nupstroke-x86_64-pc-windows-msvc.zip'
+expected_pairs=$'x86_64-unknown-linux-musl upstroke-x86_64-unknown-linux-musl.tar.gz\naarch64-unknown-linux-musl upstroke-aarch64-unknown-linux-musl.tar.gz\naarch64-apple-darwin upstroke-aarch64-apple-darwin.tar.gz\nx86_64-apple-darwin upstroke-x86_64-apple-darwin.tar.gz\nx86_64-pc-windows-msvc upstroke-x86_64-pc-windows-msvc.zip'
+expected_json='["upstroke-aarch64-apple-darwin.tar.gz","upstroke-aarch64-unknown-linux-musl.tar.gz","upstroke-x86_64-apple-darwin.tar.gz","upstroke-x86_64-pc-windows-msvc.zip","upstroke-x86_64-unknown-linux-musl.tar.gz"]'
+
+got_targets="$(bash "$release_assets_script" --targets)"
+if [[ "$got_targets" != "$expected_targets" ]]; then
+  echo "release-assets.sh --targets mismatch" >&2
+  exit 1
+fi
+got_assets="$(bash "$release_assets_script" --assets)"
+if [[ "$got_assets" != "$expected_assets" ]]; then
+  echo "release-assets.sh --assets mismatch" >&2
+  exit 1
+fi
+got_pairs="$(bash "$release_assets_script" --pairs)"
+if [[ "$got_pairs" != "$expected_pairs" ]]; then
+  echo "release-assets.sh --pairs mismatch" >&2
+  exit 1
+fi
+got_json="$(bash "$release_assets_script" --json)"
+if [[ "$got_json" != "$expected_json" ]]; then
+  echo "release-assets.sh --json mismatch: got $got_json" >&2
+  exit 1
+fi
+if ! jq -e --argjson want "$expected_json" '. == $want' <<< "$got_json" >/dev/null; then
+  echo "release-assets.sh --json did not parse as expected JSON array" >&2
+  exit 1
+fi
+
+rc=0
+bash "$release_assets_script" 2>/dev/null || rc=$?
+if [[ "$rc" -ne 2 ]]; then
+  echo "release-assets.sh with no args exited $rc, expected 2" >&2
+  exit 1
+fi
+rc=0
+bash "$release_assets_script" --unknown-flag 2>/dev/null || rc=$?
+if [[ "$rc" -ne 2 ]]; then
+  echo "release-assets.sh with unknown flag exited $rc, expected 2" >&2
+  exit 1
+fi
+
+# Verify sourced release-assets.sh helpers and rejection of unknown targets/assets.
+(
+  # shellcheck source=.github/scripts/release-assets.sh
+  source "$release_assets_script"
+
+  if (( ${#RELEASE_TARGETS[@]} != 5 || ${#RELEASE_ASSETS[@]} != 5 || ${#RELEASE_BINARIES[@]} != 5 )); then
+    echo "release-assets.sh arrays must each have 5 entries" >&2
+    exit 1
+  fi
+
+  for (( i = 0; i < 5; i++ )); do
+    t="${RELEASE_TARGETS[i]}"
+    a="${RELEASE_ASSETS[i]}"
+    b="${RELEASE_BINARIES[i]}"
+    if [[ "$(release_asset_for_target "$t")" != "$a" ]]; then
+      echo "release_asset_for_target mismatch for $t" >&2
+      exit 1
+    fi
+    if [[ "$(release_target_for_asset "$a")" != "$t" ]]; then
+      echo "release_target_for_asset mismatch for $a" >&2
+      exit 1
+    fi
+    if [[ "$(release_binary_for_target "$t")" != "$b" ]]; then
+      echo "release_binary_for_target mismatch for $t" >&2
+      exit 1
+    fi
+    if [[ "$t" == "x86_64-pc-windows-msvc" && "$b" != "upstroke.exe" ]]; then
+      echo "expected upstroke.exe for Windows target, got $b" >&2
+      exit 1
+    fi
+    if [[ "$t" != "x86_64-pc-windows-msvc" && "$b" != "upstroke" ]]; then
+      echo "expected upstroke for Unix target $t, got $b" >&2
+      exit 1
+    fi
+  done
+
+  if [[ "$(release_assets_json)" != "$expected_json" ]]; then
+    echo "sourced release_assets_json mismatch" >&2
+    exit 1
+  fi
+
+  if release_asset_for_target "x86_64-unknown-linux-gnu" >/dev/null 2>&1; then
+    echo "release_asset_for_target accepted unknown legacy target x86_64-unknown-linux-gnu" >&2
+    exit 1
+  fi
+  if release_asset_for_target "" >/dev/null 2>&1; then
+    echo "release_asset_for_target accepted empty target" >&2
+    exit 1
+  fi
+  if release_target_for_asset "upstroke-x86_64-unknown-linux-gnu.tar.gz" >/dev/null 2>&1; then
+    echo "release_target_for_asset accepted unknown legacy asset" >&2
+    exit 1
+  fi
+  if release_target_for_asset "" >/dev/null 2>&1; then
+    echo "release_target_for_asset accepted empty asset" >&2
+    exit 1
+  fi
+  if release_binary_for_target "x86_64-unknown-linux-gnu" >/dev/null 2>&1; then
+    echo "release_binary_for_target accepted unknown target" >&2
+    exit 1
+  fi
+)
+
+# Verify validate-release-record.sh CLI usage exit code (2).
+rc=0
+bash "$validator" 2>/dev/null <<< '{}' || rc=$?
+if [[ "$rc" -ne 2 ]]; then
+  echo "validate-release-record.sh with no args exited $rc, expected 2" >&2
+  exit 1
+fi
+rc=0
+bash "$validator" "" 2>/dev/null <<< '{}' || rc=$?
+if [[ "$rc" -ne 2 ]]; then
+  echo "validate-release-record.sh with empty arg exited $rc, expected 2" >&2
+  exit 1
+fi
+rc=0
+bash "$validator" "$tag" extra 2>/dev/null <<< '{}' || rc=$?
+if [[ "$rc" -ne 2 ]]; then
+  echo "validate-release-record.sh with 2 args exited $rc, expected 2" >&2
+  exit 1
+fi
 
 valid_release='{
   "tag_name": "v9.8.7",
   "immutable": true,
   "draft": false,
   "assets": [
-    {"name":"upstroke-x86_64-unknown-linux-gnu.tar.gz","state":"uploaded","digest":"sha256:0303030303030303030303030303030303030303030303030303030303030303"},
-    {"name":"upstroke-aarch64-apple-darwin.tar.gz","state":"uploaded","digest":"sha256:0101010101010101010101010101010101010101010101010101010101010101"},
-    {"name":"upstroke-x86_64-pc-windows-msvc.zip","state":"uploaded","digest":"sha256:0202020202020202020202020202020202020202020202020202020202020202"}
+    {"name":"upstroke-x86_64-unknown-linux-musl.tar.gz","state":"uploaded","digest":"sha256:0101010101010101010101010101010101010101010101010101010101010101"},
+    {"name":"upstroke-aarch64-unknown-linux-musl.tar.gz","state":"uploaded","digest":"sha256:0202020202020202020202020202020202020202020202020202020202020202"},
+    {"name":"upstroke-aarch64-apple-darwin.tar.gz","state":"uploaded","digest":"sha256:0303030303030303030303030303030303030303030303030303030303030303"},
+    {"name":"upstroke-x86_64-apple-darwin.tar.gz","state":"uploaded","digest":"sha256:0404040404040404040404040404040404040404040404040404040404040404"},
+    {"name":"upstroke-x86_64-pc-windows-msvc.zip","state":"uploaded","digest":"sha256:0505050505050505050505050505050505050505050505050505050505050505"}
   ]
 }'
 
@@ -29,10 +180,25 @@ expect_pass() {
 expect_fail() {
   local name="$1"
   local body="$2"
-  if printf '%s' "$body" | bash "$validator" "$tag" 2>/dev/null; then
-    echo "expected release fixture to fail: $name" >&2
+  local err_file="$tmp_dir/validator-stderr.txt"
+  local status=0
+  printf '%s' "$body" | bash "$validator" "$tag" 2>"$err_file" || status=$?
+  if [[ "$status" -ne 1 ]]; then
+    echo "expected release fixture to fail with exit 1 ($name), got exit $status" >&2
     exit 1
   fi
+  local err_text
+  err_text="$(cat "$err_file")"
+  if [[ "$err_text" != *"five digested assets"* ]]; then
+    echo "validator failure diagnostic ($name) did not mention five digested assets: $err_text" >&2
+    exit 1
+  fi
+  while IFS= read -r expected_asset; do
+    if [[ "$err_text" != *"$expected_asset"* ]]; then
+      echo "validator failure diagnostic ($name) did not name expected asset '$expected_asset': $err_text" >&2
+      exit 1
+    fi
+  done <<< "$expected_assets"
 }
 
 expect_pass "complete immutable release" "$valid_release"
@@ -40,10 +206,11 @@ expect_fail "mutable release" "$(jq '.immutable = false' <<< "$valid_release")"
 expect_fail "draft release" "$(jq '.draft = true' <<< "$valid_release")"
 expect_fail "wrong tag" "$(jq '.tag_name = "v9.8.6"' <<< "$valid_release")"
 expect_fail "missing asset" "$(jq 'del(.assets[0])' <<< "$valid_release")"
-expect_fail "extra asset" "$(jq '.assets += [{"name":"extra.bin","state":"uploaded","digest":"sha256:0404040404040404040404040404040404040404040404040404040404040404"}]' <<< "$valid_release")"
+expect_fail "extra asset" "$(jq '.assets += [{"name":"extra.bin","state":"uploaded","digest":"sha256:0606060606060606060606060606060606060606060606060606060606060606"}]' <<< "$valid_release")"
 expect_fail "asset without digest" "$(jq '.assets[0].digest = null' <<< "$valid_release")"
 expect_fail "malformed digest" "$(jq '.assets[0].digest = "sha256:03"' <<< "$valid_release")"
 expect_fail "asset still uploading" "$(jq '.assets[0].state = "new"' <<< "$valid_release")"
+expect_fail "legacy linux-gnu asset instead of linux-musl" "$(jq '(.assets[] | select(.name == "upstroke-x86_64-unknown-linux-musl.tar.gz")).name = "upstroke-x86_64-unknown-linux-gnu.tar.gz"' <<< "$valid_release")"
 
 release_pages='[
   [
@@ -69,5 +236,1665 @@ if printf '%s' "$foreign_draft" | bash "$draft_selector" "$tag" 2>/dev/null; the
   echo "draft selector accepted a same-tag draft owned by another principal" >&2
   exit 1
 fi
+
+# =============================================================================
+# Suite 2: Offline fixtures for generate-third-party-notices.py (r316 Q2/SPEC-9)
+# =============================================================================
+
+python3 - "$notices_generator" "$tmp_dir" <<'PY'
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+generator = sys.argv[1]
+work_root = Path(sys.argv[2]) / "suite2_notices"
+crates_root = work_root / "crates"
+crates_root.mkdir(parents=True, exist_ok=True)
+
+
+def make_crate(
+    dirname,
+    name,
+    version,
+    spdx,
+    files,
+    targets=None,
+    repository=None,
+    homepage=None,
+    symlinks=None,
+):
+    crate_dir = crates_root / dirname
+    crate_dir.mkdir(parents=True, exist_ok=True)
+    manifest = crate_dir / "Cargo.toml"
+    manifest.write_text(f'[package]\nname = "{name}"\nversion = "{version}"\n', encoding="utf-8")
+    for fname, content in files.items():
+        if isinstance(content, bytes):
+            (crate_dir / fname).write_bytes(content)
+        else:
+            (crate_dir / fname).write_text(content, encoding="utf-8")
+    if symlinks:
+        for link_name, target_path in symlinks.items():
+            os.symlink(target_path, crate_dir / link_name)
+    pkg_id = f"registry+https://github.com/rust-lang/crates.io-index#{name}@{version}"
+    return {
+        "id": pkg_id,
+        "name": name,
+        "version": version,
+        "license": spdx,
+        "repository": repository,
+        "homepage": homepage,
+        "manifest_path": str(manifest),
+        "targets": targets if targets is not None else [{"kind": ["lib"]}],
+    }
+
+
+def run_generator(target, metadata_path, output_path):
+    return subprocess.run(
+        [
+            sys.executable,
+            generator,
+            "--target",
+            target,
+            "--metadata-json",
+            str(metadata_path),
+            "--output",
+            str(output_path),
+        ],
+        capture_output=True,
+        check=False,
+    )
+
+
+# Root package
+root_dir = crates_root / "root_upstroke"
+root_dir.mkdir(parents=True, exist_ok=True)
+root_manifest = root_dir / "Cargo.toml"
+root_manifest.write_text('[package]\nname = "upstroke"\nversion = "0.2.0"\n', encoding="utf-8")
+root_pkg = {
+    "id": "path+file:///repo/upstroke#0.2.0",
+    "name": "upstroke",
+    "version": "0.2.0",
+    "license": "Apache-2.0",
+    "repository": "https://github.com/sourcemaps/upstroke",
+    "homepage": None,
+    "manifest_path": str(root_manifest),
+    "targets": [{"kind": ["bin", "lib"]}],
+}
+
+# Positive runtime crates covering every allowlisted SPDX ID, compound OR/AND,
+# parentheses, legacy slash, dynamic NOTICE, CRLF normalization, and SPEC-9 lowercase files.
+apache_notice_text = "Apache Crate Dynamic Attribution Notice\nCopyright 2026 Example Apache Author"
+win_link_apache_text = "WINDOWS-LINK LOWERCASE APACHE-2.0 VERBATIM TEXT\nLine 2 of Apache-2.0."
+win_link_mit_text = "WINDOWS-LINK LOWERCASE MIT VERBATIM TEXT\nLine 2 of MIT."
+win_link_notice_text = "WINDOWS-LINK LOWERCASE NOTICE.TXT VERBATIM TEXT\nLine 2 of notice.txt."
+
+runtime_crates = [
+    make_crate(
+        "apache_crate",
+        "apache-crate",
+        "1.0.0",
+        "Apache-2.0",
+        {"LICENSE": "Apache 2.0 License Text\n", "NOTICE": apache_notice_text + "\n"},
+        repository="https://example.invalid/apache-crate",
+    ),
+    make_crate(
+        "mit_crate",
+        "mit-crate",
+        "1.0.0",
+        "MIT",
+        {"LICENSE-MIT": b"MIT License Text With CRLF\r\nSecond Line\r\n"},
+        homepage="https://example.invalid/mit-crate",
+    ),
+    make_crate(
+        "transitive_runtime_crate",
+        "transitive-runtime-crate",
+        "2.0.0",
+        "MIT",
+        {"LICENSE": "Transitive MIT Text\n"},
+    ),
+    make_crate(
+        "bsd2_crate",
+        "bsd2-crate",
+        "1.0.0",
+        "BSD-2-Clause",
+        {"LICENSE": "BSD-2-Clause Text\n"},
+    ),
+    make_crate(
+        "bsd3_crate",
+        "bsd3-crate",
+        "1.0.0",
+        "BSD-3-Clause",
+        {"COPYING": "BSD-3-Clause Copying Text\n"},
+    ),
+    make_crate(
+        "isc_crate",
+        "isc-crate",
+        "1.0.0",
+        "ISC",
+        {"LICENSE-ISC": "ISC License Text\n"},
+    ),
+    make_crate(
+        "zlib_crate",
+        "zlib-crate",
+        "1.0.0",
+        "Zlib",
+        {"LICENSE": "Zlib License Text\n"},
+    ),
+    make_crate(
+        "unlicense_crate",
+        "unlicense-crate",
+        "1.0.0",
+        "Unlicense",
+        {"UNLICENSE": "Unlicense Dedication Text\n"},
+    ),
+    make_crate(
+        "unlicense_bare_crate",
+        "unlicense-bare-crate",
+        "1.0.0",
+        "Unlicense",
+        {},
+    ),
+    make_crate(
+        "unicode_crate",
+        "unicode-crate",
+        "1.0.0",
+        "Unicode-3.0",
+        {"LICENSE-UNICODE": "Unicode-3.0 Text\n"},
+    ),
+    make_crate(
+        "bsl_crate",
+        "bsl-crate",
+        "1.0.0",
+        "BSL-1.0",
+        {"LICENSE-BSL": "Boost Software License 1.0 Text\n"},
+    ),
+    make_crate(
+        "windows_link",
+        "windows-link",
+        "0.2.1",
+        "MIT OR Apache-2.0",
+        {
+            "license-apache-2.0": win_link_apache_text + "\n",
+            "license-mit": win_link_mit_text + "\n",
+            "notice.txt": win_link_notice_text + "\n",
+        },
+        repository="https://github.com/microsoft/windows-rs",
+    ),
+    make_crate(
+        "compound_and_crate",
+        "compound-and-crate",
+        "1.0.0",
+        "ISC AND Zlib",
+        {"LICENSE-ISC": "Compound ISC Text\n", "LICENSE-ZLIB": "Compound Zlib Text\n"},
+    ),
+    make_crate(
+        "paren_crate",
+        "paren-crate",
+        "1.0.0",
+        "(MIT OR Apache-2.0) AND Unicode-3.0",
+        {"LICENSE": "Parenthesized SPDX Text\n"},
+    ),
+    make_crate(
+        "slash_crate",
+        "slash-crate",
+        "1.0.0",
+        "MIT/Apache-2.0",
+        {"LICENSE-MIT": "Slash MIT Text\n", "LICENSE-APACHE": "Slash Apache Text\n"},
+    ),
+]
+
+# Excluded crates: dev dep (yaml-rust2 with ZERO license files!), build dep,
+# proc-macro-only dep, and a host-only transitive dep reachable only via proc-macro.
+dev_yaml = make_crate(
+    "yaml_rust2",
+    "yaml-rust2",
+    "0.10.0",
+    "MIT OR Apache-2.0",
+    {},
+)
+build_dep = make_crate(
+    "build_helper",
+    "build-helper",
+    "0.1.0",
+    "MIT",
+    {},
+)
+proc_macro_dep = make_crate(
+    "derive_macro",
+    "derive-macro",
+    "1.0.0",
+    "MIT",
+    {},
+    targets=[{"kind": ["proc-macro"]}],
+)
+host_only_transitive = make_crate(
+    "host_only_transitive",
+    "host-only-transitive",
+    "1.0.0",
+    "GPL-3.0-only",
+    {},
+    targets=[{"kind": ["lib"]}],
+)
+
+all_packages = [root_pkg] + runtime_crates + [
+    dev_yaml,
+    build_dep,
+    proc_macro_dep,
+    host_only_transitive,
+]
+
+direct_runtime = [p for p in runtime_crates if p["name"] != "transitive-runtime-crate"]
+mit_pkg = next(p for p in runtime_crates if p["name"] == "mit-crate")
+transitive_pkg = next(p for p in runtime_crates if p["name"] == "transitive-runtime-crate")
+
+root_deps = [{"pkg": p["id"], "dep_kinds": [{"kind": None}]} for p in direct_runtime]
+root_deps.extend([
+    {"pkg": dev_yaml["id"], "dep_kinds": [{"kind": "dev"}]},
+    {"pkg": build_dep["id"], "dep_kinds": [{"kind": "build"}]},
+    {"pkg": proc_macro_dep["id"], "dep_kinds": [{"kind": None}]},
+])
+
+nodes = [{"id": root_pkg["id"], "deps": root_deps}]
+for p in runtime_crates:
+    deps = []
+    if p["id"] == mit_pkg["id"]:
+        deps.append({"pkg": transitive_pkg["id"], "dep_kinds": [{"kind": None}]})
+    nodes.append({"id": p["id"], "deps": deps})
+nodes.extend([
+    {"id": dev_yaml["id"], "deps": []},
+    {"id": build_dep["id"], "deps": []},
+    {
+        "id": proc_macro_dep["id"],
+        "deps": [{"pkg": host_only_transitive["id"], "dep_kinds": [{"kind": None}]}],
+    },
+    {"id": host_only_transitive["id"], "deps": []},
+])
+
+positive_meta = {
+    "packages": all_packages,
+    "resolve": {"root": root_pkg["id"], "nodes": nodes},
+}
+positive_meta_path = work_root / "positive-metadata.json"
+positive_meta_path.write_text(json.dumps(positive_meta, indent=2), encoding="utf-8")
+
+musl_targets = ("x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+non_musl_targets = (
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+)
+
+for target in musl_targets + non_musl_targets:
+    out_path = work_root / f"notices-{target}.txt"
+    proc = run_generator(target, positive_meta_path, out_path)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Suite 2 positive control failed for {target} (rc={proc.returncode}): "
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+    raw_bytes = out_path.read_bytes()
+    if b"\r" in raw_bytes:
+        raise SystemExit(f"Suite 2 output for {target} contains CR byte")
+    text = raw_bytes.decode("utf-8")
+
+    # Every runtime crate included.
+    for p in runtime_crates:
+        header = f"=== {p['name']} {p['version']} ==="
+        if header not in text:
+            raise SystemExit(f"Suite 2 ({target}): missing runtime crate header {header!r}")
+
+    # Excluded crates (dev, build, proc-macro, host-only transitive) absent.
+    for excluded in ("yaml-rust2", "build-helper", "derive-macro", "host-only-transitive"):
+        if excluded in text:
+            raise SystemExit(f"Suite 2 ({target}): excluded crate {excluded!r} leaked into output")
+
+    # Dynamic NOTICE capture for Apache-2.0 crate.
+    if f"--- NOTICE ---\n{apache_notice_text}" not in text:
+        raise SystemExit(f"Suite 2 ({target}): dynamic NOTICE text for apache-crate not captured")
+
+    # Explicit lowercase fixture (SPEC-9): windows-link license-apache-2.0, license-mit, notice.txt.
+    for fname, expected_body in (
+        ("license-apache-2.0", win_link_apache_text),
+        ("license-mit", win_link_mit_text),
+        ("notice.txt", win_link_notice_text),
+    ):
+        needle = f"--- {fname} ---\n{expected_body}"
+        if needle not in text:
+            raise SystemExit(
+                f"Suite 2 ({target}): SPEC-9 lowercase file {fname!r} verbatim text missing"
+            )
+
+    # Static runtime notices.
+    if "Rust Standard Library" not in text:
+        raise SystemExit(f"Suite 2 ({target}): missing 'Rust Standard Library' static notice")
+    if target in musl_targets:
+        if "musl libc" not in text:
+            raise SystemExit(f"Suite 2 ({target}): missing 'musl libc' notice on musl target")
+    else:
+        if "musl libc" in text:
+            raise SystemExit(f"Suite 2 ({target}): unexpected 'musl libc' notice on non-musl target")
+
+# Determinism & LF-only: reverse packages, resolve.nodes, and every node's deps.
+reversed_meta = {
+    "packages": list(reversed(all_packages)),
+    "resolve": {
+        "root": root_pkg["id"],
+        "nodes": [
+            {"id": n["id"], "deps": list(reversed(n["deps"]))}
+            for n in reversed(nodes)
+        ],
+    },
+}
+reversed_meta_path = work_root / "positive-metadata-reversed.json"
+reversed_meta_path.write_text(json.dumps(reversed_meta, indent=2), encoding="utf-8")
+
+orig_bytes = (work_root / "notices-x86_64-unknown-linux-musl.txt").read_bytes()
+rev_out = work_root / "notices-x86_64-unknown-linux-musl-reversed.txt"
+proc = run_generator("x86_64-unknown-linux-musl", reversed_meta_path, rev_out)
+if proc.returncode != 0:
+    raise SystemExit(
+        f"Suite 2 reversed determinism run failed (rc={proc.returncode}): "
+        f"{proc.stderr.decode('utf-8', errors='replace')}"
+    )
+rev_bytes = rev_out.read_bytes()
+if b"\r" in rev_bytes:
+    raise SystemExit("Suite 2 reversed determinism output contains CR byte")
+if orig_bytes != rev_bytes:
+    raise SystemExit("Suite 2 determinism failure: reversed metadata order changed output bytes")
+
+# Negative controls (each must exit non-zero).
+outside_target = work_root / "outside-license.txt"
+outside_target.write_text("Outside target license text\n", encoding="utf-8")
+
+negative_cases = [
+    ("copyleft GPL-3.0-only", "neg_gpl", "GPL-3.0-only", {"LICENSE": "GPL text\n"}, None, False, "SPDX allowlist"),
+    (
+        "mixed copyleft MIT AND GPL-3.0-only",
+        "neg_mixed_gpl",
+        "MIT AND GPL-3.0-only",
+        {"LICENSE": "Mixed GPL text\n"},
+        None,
+        False,
+        "SPDX allowlist",
+    ),
+    (
+        "unrecognized license Proprietary-1.0",
+        "neg_proprietary",
+        "Proprietary-1.0",
+        {"LICENSE": "Proprietary text\n"},
+        None,
+        False,
+        "SPDX allowlist",
+    ),
+    (
+        "null license field",
+        "neg_null_license",
+        None,
+        {"LICENSE": "Some text\n"},
+        None,
+        False,
+        "license",
+    ),
+    (
+        "missing license field",
+        "neg_missing_license",
+        None,
+        {"LICENSE": "Some text\n"},
+        None,
+        True,
+        "license",
+    ),
+    (
+        "non-Unlicense MIT crate with zero license files",
+        "neg_mit_no_file",
+        "MIT",
+        {"README.md": "Not a license file\n"},
+        None,
+        False,
+        "no license file found",
+    ),
+    (
+        "symlink LICENSE inside crate directory",
+        "neg_symlink_license",
+        "MIT",
+        {},
+        {"LICENSE": str(outside_target)},
+        False,
+        "refusing symlink",
+    ),
+]
+
+for desc, dirname, spdx, files, symlinks, omit_license, expected_err in negative_cases:
+    bad_pkg = make_crate(dirname, dirname.replace("_", "-"), "1.0.0", spdx, files, symlinks=symlinks)
+    if omit_license:
+        bad_pkg.pop("license", None)
+    meta = {
+        "packages": [root_pkg, bad_pkg],
+        "resolve": {
+            "root": root_pkg["id"],
+            "nodes": [
+                {"id": root_pkg["id"], "deps": [{"pkg": bad_pkg["id"], "dep_kinds": [{"kind": None}]}]},
+                {"id": bad_pkg["id"], "deps": []},
+            ],
+        },
+    }
+    meta_path = work_root / f"{dirname}.json"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    out_path = work_root / f"{dirname}.txt"
+    proc = run_generator("x86_64-unknown-linux-musl", meta_path, out_path)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 1:
+        raise SystemExit(
+            f"Suite 2 negative control ({desc}) exited {proc.returncode}, expected 1: {stderr_text}"
+        )
+    if expected_err not in stderr_text:
+        raise SystemExit(
+            f"Suite 2 negative control ({desc}) stderr missing {expected_err!r}: {stderr_text!r}"
+        )
+PY
+
+# =============================================================================
+# Suite 3: Offline fixtures for verify-release-archive.sh (r316 Q2 / SPEC-4)
+# =============================================================================
+
+python3 - "$archive_verifier" "$tmp_dir" <<'PY'
+import io
+from pathlib import Path
+import subprocess
+import sys
+import tarfile
+import zipfile
+
+verifier = sys.argv[1]
+work_root = Path(sys.argv[2]) / "suite3_archives"
+repo_dir = work_root / "repo"
+repo_dir.mkdir(parents=True, exist_ok=True)
+
+license_lf = b"Apache License\nVersion 2.0, January 2004\nTest LICENSE fixture.\n"
+notice_lf = b"upstroke fixture NOTICE\nCopyright 2026 Cameron Lambert\n"
+(repo_dir / "LICENSE").write_bytes(license_lf)
+(repo_dir / "NOTICE").write_bytes(notice_lf)
+
+
+def sample_notices(target):
+    lines = [
+        "Third-Party Notices for upstroke",
+        f"Target: {target}",
+        "",
+        "=== clap 4.5.0 ===",
+        "=== serde 1.0.0 ===",
+        "=== tokio 1.40.0 ===",
+    ]
+    if target.endswith("-unknown-linux-musl"):
+        lines.append("=== libc 0.2.0 ===")
+        lines.append("=== Statically Linked Runtime Libraries ===")
+        lines.append("--- Rust Standard Library (std) ---")
+        lines.append("--- musl libc ---")
+    elif target.endswith("-apple-darwin"):
+        lines.append("=== libc 0.2.0 ===")
+        lines.append("=== Statically Linked Runtime Libraries ===")
+        lines.append("--- Rust Standard Library (std) ---")
+    elif target == "x86_64-pc-windows-msvc":
+        lines.append("=== windows-link 0.2.1 ===")
+        lines.append("=== windows-sys 0.59.0 ===")
+        lines.append("=== Statically Linked Runtime Libraries ===")
+        lines.append("--- Rust Standard Library (std) ---")
+    else:
+        raise ValueError(f"unexpected target: {target}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def write_tar_gz(path, entries):
+    """entries: list of (name, mode, data_or_None, tar_type, linkname)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as tf:
+        for name, mode, data, tar_type, linkname in entries:
+            ti = tarfile.TarInfo(name=name)
+            ti.mode = mode
+            ti.type = tar_type
+            if tar_type == tarfile.REGTYPE:
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            else:
+                ti.size = 0
+                ti.linkname = linkname or ""
+                tf.addfile(ti)
+
+
+def write_zip(path, entries):
+    """entries: list of (name, unix_mode, data)"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, unix_mode, data in entries:
+            info = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.create_system = 3
+            info.external_attr = unix_mode << 16
+            zf.writestr(info, data)
+
+
+def valid_tar_entries(target):
+    return [
+        ("upstroke", 0o755, b"\x7fELFdummy-binary-payload", tarfile.REGTYPE, None),
+        ("LICENSE", 0o644, license_lf, tarfile.REGTYPE, None),
+        ("NOTICE", 0o644, notice_lf, tarfile.REGTYPE, None),
+        ("THIRD-PARTY-NOTICES.txt", 0o644, sample_notices(target), tarfile.REGTYPE, None),
+    ]
+
+
+def valid_zip_entries(target):
+    return [
+        ("upstroke.exe", 0o100755, b"MZdummy-windows-pe-payload"),
+        ("LICENSE", 0o100644, license_lf),
+        ("NOTICE", 0o100644, notice_lf),
+        ("THIRD-PARTY-NOTICES.txt", 0o100644, sample_notices(target)),
+    ]
+
+
+def run_verify(archive_path, target):
+    return subprocess.run(
+        ["bash", verifier, str(archive_path), target, "--repo-root", str(repo_dir)],
+        capture_output=True,
+        check=False,
+    )
+
+
+def assert_pass(desc, archive_path, target):
+    proc = run_verify(archive_path, target)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Suite 3 positive control failed ({desc}, rc={proc.returncode}): "
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+
+
+def assert_fail(desc, archive_path, target, expected_err):
+    proc = run_verify(archive_path, target)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 1:
+        raise SystemExit(
+            f"Suite 3 negative control ({desc}) exited {proc.returncode}, expected 1: "
+            f"{stderr_text}"
+        )
+    if expected_err not in stderr_text:
+        raise SystemExit(
+            f"Suite 3 negative control ({desc}) stderr missing {expected_err!r}: {stderr_text!r}"
+        )
+
+
+# Positive controls for all 5 targets (explicitly covering musl, macOS, Windows).
+valid_dir = work_root / "valid"
+for target, filename in (
+    ("x86_64-unknown-linux-musl", "upstroke-x86_64-unknown-linux-musl.tar.gz"),
+    ("aarch64-unknown-linux-musl", "upstroke-aarch64-unknown-linux-musl.tar.gz"),
+    ("aarch64-apple-darwin", "upstroke-aarch64-apple-darwin.tar.gz"),
+    ("x86_64-apple-darwin", "upstroke-x86_64-apple-darwin.tar.gz"),
+):
+    p = valid_dir / filename
+    write_tar_gz(p, valid_tar_entries(target))
+    assert_pass(f"valid {filename}", p, target)
+
+win_valid = valid_dir / "upstroke-x86_64-pc-windows-msvc.zip"
+write_zip(win_valid, valid_zip_entries("x86_64-pc-windows-msvc"))
+assert_pass("valid upstroke-x86_64-pc-windows-msvc.zip", win_valid, "x86_64-pc-windows-msvc")
+
+# Negative mutations.
+musl_target = "x86_64-unknown-linux-musl"
+musl_name = "upstroke-x86_64-unknown-linux-musl.tar.gz"
+mac_target = "aarch64-apple-darwin"
+mac_name = "upstroke-aarch64-apple-darwin.tar.gz"
+win_target = "x86_64-pc-windows-msvc"
+win_name = "upstroke-x86_64-pc-windows-msvc.zip"
+
+# 1. Missing THIRD-PARTY-NOTICES.txt (.tar.gz and .zip)
+p = work_root / "neg_missing_notices_tar" / musl_name
+write_tar_gz(p, [e for e in valid_tar_entries(musl_target) if e[0] != "THIRD-PARTY-NOTICES.txt"])
+assert_fail("missing THIRD-PARTY-NOTICES.txt in tar.gz", p, musl_target, "missing required archive member: 'THIRD-PARTY-NOTICES.txt'")
+
+p = work_root / "neg_missing_notices_zip" / win_name
+write_zip(p, [e for e in valid_zip_entries(win_target) if e[0] != "THIRD-PARTY-NOTICES.txt"])
+assert_fail("missing THIRD-PARTY-NOTICES.txt in zip", p, win_target, "missing required archive member: 'THIRD-PARTY-NOTICES.txt'")
+
+# 2. Extra file README.md (.tar.gz and .zip)
+p = work_root / "neg_extra_readme_tar" / musl_name
+write_tar_gz(
+    p,
+    valid_tar_entries(musl_target) + [("README.md", 0o644, b"extra\n", tarfile.REGTYPE, None)],
+)
+assert_fail("extra README.md in tar.gz", p, musl_target, "unexpected archive member: 'README.md'")
+
+p = work_root / "neg_extra_readme_zip" / win_name
+write_zip(p, valid_zip_entries(win_target) + [("README.md", 0o100644, b"extra\n")])
+assert_fail("extra README.md in zip", p, win_target, "unexpected archive member: 'README.md'")
+
+# 3. macOS AppleDouble file ._upstroke
+p = work_root / "neg_appledouble" / mac_name
+write_tar_gz(
+    p,
+    valid_tar_entries(mac_target) + [("._upstroke", 0o644, b"appledouble", tarfile.REGTYPE, None)],
+)
+assert_fail("macOS AppleDouble ._upstroke", p, mac_target, "AppleDouble")
+
+# 4. Symlink entry inside .tar.gz AND Unix symlink entry inside .zip
+p = work_root / "neg_tar_symlink" / musl_name
+entries = [
+    ("LICENSE", 0o777, None, tarfile.SYMTYPE, "NOTICE") if e[0] == "LICENSE" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("symlink entry inside tar.gz", p, musl_target, "is a symlink")
+
+p = work_root / "neg_zip_symlink" / win_name
+entries = [
+    ("LICENSE", 0o120777, b"NOTICE") if e[0] == "LICENSE" else e
+    for e in valid_zip_entries(win_target)
+]
+write_zip(p, entries)
+assert_fail("Unix symlink entry inside zip", p, win_target, "is a Unix symlink")
+
+# 5. Path traversal ../evil and leading slash /upstroke
+p = work_root / "neg_traversal" / musl_name
+write_tar_gz(
+    p,
+    valid_tar_entries(musl_target) + [("../evil", 0o644, b"evil\n", tarfile.REGTYPE, None)],
+)
+assert_fail("path traversal ../evil", p, musl_target, "forbidden '..'")
+
+p = work_root / "neg_leading_slash" / musl_name
+entries = [
+    ("/upstroke", e[1], e[2], e[3], e[4]) if e[0] == "upstroke" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("leading slash /upstroke", p, musl_target, "forbidden leading '/'")
+
+# 6. Wrong Unix mode: 0644 on upstroke and 0755 on LICENSE
+p = work_root / "neg_bin_mode_0644" / musl_name
+entries = [
+    (e[0], 0o644, e[2], e[3], e[4]) if e[0] == "upstroke" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("wrong Unix mode 0644 on upstroke", p, musl_target, "Unix mode 0o0644; expected 0o0755")
+
+p = work_root / "neg_license_mode_0755" / musl_name
+entries = [
+    (e[0], 0o755, e[2], e[3], e[4]) if e[0] == "LICENSE" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("wrong Unix mode 0755 on LICENSE", p, musl_target, "Unix mode 0o0755; expected 0o0644")
+
+# 7. Byte-mismatched LICENSE, and CRLF \r\n LICENSE/NOTICE inside Windows .zip (SPEC-4)
+p = work_root / "neg_license_mismatch" / musl_name
+entries = [
+    (e[0], e[1], b"TAMPERED LICENSE\n", e[3], e[4]) if e[0] == "LICENSE" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("byte-mismatched LICENSE", p, musl_target, "do not match expected LICENSE")
+
+p = work_root / "neg_zip_crlf_license" / win_name
+entries = [
+    (e[0], e[1], license_lf.replace(b"\n", b"\r\n")) if e[0] == "LICENSE" else e
+    for e in valid_zip_entries(win_target)
+]
+write_zip(p, entries)
+assert_fail("CRLF LICENSE inside Windows zip (SPEC-4)", p, win_target, "archived LICENSE contains CR")
+
+p = work_root / "neg_zip_crlf_notice" / win_name
+entries = [
+    (e[0], e[1], notice_lf.replace(b"\n", b"\r\n")) if e[0] == "NOTICE" else e
+    for e in valid_zip_entries(win_target)
+]
+write_zip(p, entries)
+assert_fail("CRLF NOTICE inside Windows zip (SPEC-4)", p, win_target, "archived NOTICE contains CR")
+
+# 8. Missing target-specific THIRD-PARTY-NOTICES.txt markers
+p = work_root / "neg_missing_musl_marker" / musl_name
+bad_musl_notices = sample_notices(musl_target).replace(b"musl libc", b"generic libc")
+entries = [
+    (e[0], e[1], bad_musl_notices, e[3], e[4]) if e[0] == "THIRD-PARTY-NOTICES.txt" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p, entries)
+assert_fail("THIRD-PARTY-NOTICES.txt missing musl libc on linux-musl", p, musl_target, "'musl libc'")
+
+p = work_root / "neg_missing_win_sys_marker" / win_name
+bad_win_notices = sample_notices(win_target).replace(b"=== windows-sys ", b"=== other-sys ")
+entries = [
+    (e[0], e[1], bad_win_notices) if e[0] == "THIRD-PARTY-NOTICES.txt" else e
+    for e in valid_zip_entries(win_target)
+]
+write_zip(p, entries)
+assert_fail("THIRD-PARTY-NOTICES.txt missing windows-sys on windows-msvc", p, win_target, "'=== windows-sys '")
+
+# 9. Mismatched archive filename vs target-triple
+assert_fail(
+    "mismatched archive filename vs target-triple",
+    valid_dir / mac_name,
+    musl_target,
+    "archive basename",
+)
+PY
+
+# =============================================================================
+# Suite 4: Live release.yml structural + ci.yml nextest-parity checks (SPEC-8)
+# Pure Python 3 standard library ONLY — zero PyYAML/yaml import.
+# =============================================================================
+
+python3 - "$release_workflow" "$ci_workflow" "$release_assets_script" <<'PY'
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+release_yml_path = Path(sys.argv[1])
+ci_yml_path = Path(sys.argv[2])
+release_assets_script = sys.argv[3]
+
+KEY_VAL_RE = re.compile(r'^(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_.-]+)):(?:[ \t]+(.*)|[ \t]*)$')
+BLOCK_SCALAR_RE = re.compile(r'^[|>][+-]?$')
+PINNED_ACTION_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$')
+NEXTEST_ARCHIVE_CMD_RE = re.compile(r'(?:^|[\s"\'])nextest\s+archive\b')
+NEXTEST_RUN_CMD_RE = re.compile(r'(?:^|[\s"\'])nextest\s+run\b')
+NEXTEST_URL_RE = re.compile(
+    r'https://github\.com/nextest-rs/nextest/releases/download/'
+    r'cargo-nextest-([0-9]+\.[0-9]+\.[0-9]+)/'
+    r'cargo-nextest-([0-9]+\.[0-9]+\.[0-9]+)-([A-Za-z0-9_-]+)\.(?:tar\.gz|zip)'
+)
+UNIX_SHA_RE = re.compile(
+    r'echo\s+"([0-9a-f]{64})  \$archive"\s*\|\s*(?:sha256sum|shasum -a 256)\s+-c\s+-'
+)
+WIN_SHA_RE = re.compile(r"\$hash\s+-cne\s+'([0-9a-f]{64})'")
+
+
+def strip_yaml_comment(text):
+    """Strip an unquoted trailing YAML comment (# at start or preceded by space/tab)."""
+    s = text.strip()
+    if not s:
+        return ""
+    if s[0] == "'":
+        i = 1
+        while i < len(s):
+            if s[i] == "'":
+                if i + 1 < len(s) and s[i + 1] == "'":
+                    i += 2
+                    continue
+                return s[: i + 1]
+            i += 1
+        return s
+    if s[0] == '"':
+        i = 1
+        while i < len(s):
+            if s[i] == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if s[i] == '"':
+                return s[: i + 1]
+            i += 1
+        return s
+
+    in_single = False
+    in_double = False
+    for i, ch in enumerate(s):
+        if in_single:
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            if ch == '"' and (i == 0 or s[i - 1] != "\\"):
+                in_double = False
+        else:
+            if ch == "'" and (i == 0 or s[i - 1] in (" ", "\t", "[", ",", ":", "(", "=")):
+                in_single = True
+            elif ch == '"':
+                in_double = True
+            elif ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
+                return s[:i].rstrip()
+    return s
+
+
+def unquote_scalar(val):
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            return val[1:-1]
+    if len(val) >= 2 and val[0] == "'" and val[-1] == "'":
+        return val[1:-1].replace("''", "'")
+    return val
+
+
+def parse_inline_list(val):
+    inner = val[1:-1].strip()
+    if not inner:
+        return []
+    items = []
+    buf = []
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(inner):
+        ch = inner[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+        elif in_double:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < len(inner):
+                i += 1
+                buf.append(inner[i])
+            elif ch == '"':
+                in_double = False
+        else:
+            if ch == "'":
+                in_single = True
+                buf.append(ch)
+            elif ch == '"':
+                in_double = True
+                buf.append(ch)
+            elif ch == ",":
+                items.append(unquote_scalar("".join(buf).strip()))
+                buf = []
+            else:
+                buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        items.append(unquote_scalar(tail))
+    return items
+
+
+def parse_inline_value(raw_val):
+    cleaned = strip_yaml_comment(raw_val)
+    if cleaned == "{}":
+        return {}
+    if cleaned == "[]":
+        return []
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return parse_inline_list(cleaned)
+    return unquote_scalar(cleaned)
+
+
+def parse_workflow_yaml(path):
+    """Fail-closed pure-stdlib indentation/block parser for GitHub Actions YAML."""
+    raw_text = path.read_text(encoding="utf-8")
+    raw_lines = raw_text.splitlines()
+    n = len(raw_lines)
+
+    def line_indent(idx):
+        line = raw_lines[idx]
+        stripped = line.lstrip(" ")
+        if stripped.startswith("\t"):
+            raise ValueError(f"{path}:{idx + 1}: tab indentation is not permitted")
+        return len(line) - len(stripped)
+
+    def next_sig(idx):
+        while idx < n:
+            s = raw_lines[idx].strip()
+            if s != "" and not s.startswith("#"):
+                break
+            idx += 1
+        return idx
+
+    def consume_block_scalar(start_idx, parent_indent):
+        collected = []
+        idx = start_idx
+        while idx < n:
+            if raw_lines[idx].strip() == "":
+                collected.append("")
+                idx += 1
+            elif line_indent(idx) > parent_indent:
+                collected.append(raw_lines[idx])
+                idx += 1
+            else:
+                break
+        non_empty = [line for line in collected if line.strip() != ""]
+        if not non_empty:
+            return "", idx
+        min_ind = min(len(line) - len(line.lstrip(" ")) for line in non_empty)
+        dedented = [line[min_ind:] if len(line) >= min_ind else "" for line in collected]
+        while dedented and dedented[-1] == "":
+            dedented.pop()
+        return "\n".join(dedented), idx
+
+    def parse_mapping_entry(entry_text, line_idx, key_indent, block_parent_indent):
+        m = KEY_VAL_RE.match(entry_text)
+        if not m:
+            raise ValueError(f"{path}:{line_idx + 1}: malformed YAML mapping entry: {entry_text!r}")
+        key = m.group(1) or m.group(2) or m.group(3)
+        raw_val = (m.group(4) or "").strip()
+        val_clean = strip_yaml_comment(raw_val)
+
+        if val_clean == "":
+            nxt = next_sig(line_idx + 1)
+            if nxt < n:
+                nxt_ind = line_indent(nxt)
+                nxt_rest = raw_lines[nxt][nxt_ind:]
+                if nxt_ind > key_indent or (
+                    nxt_ind == key_indent and (nxt_rest == "-" or nxt_rest.startswith("- "))
+                ):
+                    val, after = parse_block(nxt, key_indent)
+                    return key, val, after
+            return key, None, line_idx + 1
+
+        if BLOCK_SCALAR_RE.fullmatch(val_clean):
+            val, after = consume_block_scalar(line_idx + 1, block_parent_indent)
+            return key, val, after
+
+        return key, parse_inline_value(raw_val), line_idx + 1
+
+    def parse_block(idx, min_indent):
+        idx = next_sig(idx)
+        if idx >= n or line_indent(idx) < min_indent:
+            return None, idx
+        base = line_indent(idx)
+        rest = raw_lines[idx][base:]
+
+        if rest == "-" or rest.startswith("- "):
+            items = []
+            while idx < n:
+                idx = next_sig(idx)
+                if idx >= n or line_indent(idx) != base:
+                    break
+                cur = raw_lines[idx][base:]
+                if not (cur == "-" or cur.startswith("- ")):
+                    break
+                after_dash = cur[2:] if cur.startswith("- ") else ""
+                item_indent = base + 2
+                if strip_yaml_comment(after_dash) == "":
+                    item, idx = parse_block(idx + 1, base + 1)
+                    items.append(item)
+                elif KEY_VAL_RE.match(after_dash):
+                    k, v, idx = parse_mapping_entry(after_dash, idx, item_indent, base)
+                    mapping = {k: v}
+                    while idx < n:
+                        idx = next_sig(idx)
+                        if idx >= n or line_indent(idx) != item_indent:
+                            break
+                        sib = raw_lines[idx][item_indent:]
+                        if sib == "-" or sib.startswith("- "):
+                            break
+                        k2, v2, idx = parse_mapping_entry(sib, idx, item_indent, item_indent)
+                        if k2 in mapping:
+                            raise ValueError(f"{path}:{idx}: duplicate YAML key {k2!r}")
+                        mapping[k2] = v2
+                    items.append(mapping)
+                else:
+                    items.append(parse_inline_value(after_dash))
+                    idx += 1
+            return items, idx
+
+        mapping = {}
+        while idx < n:
+            idx = next_sig(idx)
+            if idx >= n or line_indent(idx) != base:
+                break
+            cur = raw_lines[idx][base:]
+            if cur == "-" or cur.startswith("- "):
+                break
+            k, v, idx = parse_mapping_entry(cur, idx, base, base)
+            if k in mapping:
+                raise ValueError(f"{path}:{idx}: duplicate YAML key {k!r}")
+            mapping[k] = v
+        return mapping, idx
+
+    parsed, end_idx = parse_block(0, 0)
+    remaining = next_sig(end_idx)
+    if remaining != n:
+        raise ValueError(
+            f"{path}:{remaining + 1}: YAML parser stopped before EOF at line {raw_lines[remaining]!r}"
+        )
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{path}: workflow root must be a YAML mapping")
+    return parsed, raw_text
+
+
+def as_list(val):
+    if isinstance(val, list):
+        return val
+    if isinstance(val, str):
+        return [val]
+    return []
+
+
+def extract_nextest_specs(workflow, wf_name):
+    """Extract {job_id: (platform, version, sha256)} from every cargo-nextest install step."""
+    found = {}
+    jobs = workflow.get("jobs", {})
+    for job_id, job in jobs.items():
+        if not isinstance(job, dict):
+            continue
+        for step in job.get("steps") or []:
+            if not isinstance(step, dict):
+                continue
+            run_body = step.get("run")
+            if not isinstance(run_body, str) or "nextest-rs/nextest/releases/download/" not in run_body:
+                continue
+            urls = NEXTEST_URL_RE.findall(run_body)
+            if len(urls) != 1:
+                raise AssertionError(
+                    f"{wf_name} job {job_id!r}: expected exactly 1 cargo-nextest download URL, found {len(urls)}"
+                )
+            tag_ver, file_ver, platform = urls[0]
+            if tag_ver != file_ver:
+                raise AssertionError(
+                    f"{wf_name} job {job_id!r}: nextest tag version {tag_ver!r} != filename version {file_ver!r}"
+                )
+            unix_shas = UNIX_SHA_RE.findall(run_body)
+            win_shas = WIN_SHA_RE.findall(run_body)
+            if platform == "x86_64-pc-windows-msvc":
+                if "Get-FileHash -Algorithm SHA256" not in run_body or len(win_shas) != 1:
+                    raise AssertionError(
+                        f"{wf_name} job {job_id!r}: missing Windows SHA-256 verification for cargo-nextest"
+                    )
+                digest = win_shas[0]
+            else:
+                if len(unix_shas) != 1:
+                    raise AssertionError(
+                        f"{wf_name} job {job_id!r}: missing Unix SHA-256 verification for cargo-nextest"
+                    )
+                digest = unix_shas[0]
+            if job_id in found:
+                raise AssertionError(f"{wf_name} job {job_id!r}: multiple cargo-nextest install steps")
+            found[job_id] = (platform, tag_ver, digest)
+    return found
+
+
+errors = []
+
+
+def check(cond, msg):
+    if not cond:
+        errors.append(msg)
+
+
+# Load canonical release targets/archives from release-assets.sh.
+pairs_proc = subprocess.run(
+    ["bash", release_assets_script, "--pairs"],
+    capture_output=True,
+    text=True,
+    check=True,
+)
+canonical_pairs = [tuple(line.split()) for line in pairs_proc.stdout.strip().splitlines()]
+canonical_assets = [asset for _target, asset in canonical_pairs]
+check(len(canonical_pairs) == 5, f"expected 5 canonical release pairs, got {len(canonical_pairs)}")
+
+rel, rel_raw = parse_workflow_yaml(release_yml_path)
+ci, _ci_raw = parse_workflow_yaml(ci_yml_path)
+
+# 1. Top-level triggers, RUSTFLAGS, permissions.
+rel_on = rel.get("on")
+check(isinstance(rel_on, dict), "release.yml missing top-level 'on:' mapping")
+if isinstance(rel_on, dict):
+    check("workflow_dispatch" in rel_on, "release.yml missing top-level 'workflow_dispatch:' trigger")
+    push_cfg = rel_on.get("push")
+    check(
+        isinstance(push_cfg, dict) and bool(push_cfg.get("tags")),
+        "release.yml missing 'on.push.tags'",
+    )
+
+rel_env = rel.get("env")
+check(
+    isinstance(rel_env, dict) and rel_env.get("RUSTFLAGS") == "-D warnings",
+    "release.yml missing workflow-level 'RUSTFLAGS: -D warnings'",
+)
+rel_perms = rel.get("permissions")
+check(
+    isinstance(rel_perms, dict) and rel_perms.get("contents") == "read",
+    "release.yml missing top-level 'permissions: {contents: read}'",
+)
+
+jobs = rel.get("jobs")
+check(isinstance(jobs, dict) and bool(jobs), "release.yml missing 'jobs:' mapping")
+if not isinstance(jobs, dict):
+    jobs = {}
+
+# 2. Every uses: action pinned to 40-hex SHA; forbidden strings absent.
+uses_count = 0
+checkout_count = 0
+for job_id, job in jobs.items():
+    if not isinstance(job, dict):
+        continue
+    if "uses" in job:
+        uses_count += 1
+        val = str(job["uses"])
+        check(
+            bool(PINNED_ACTION_RE.fullmatch(val)),
+            f"release.yml job {job_id!r} uses unpinned action: {val!r}",
+        )
+    for idx, step in enumerate(job.get("steps") or []):
+        if not isinstance(step, dict):
+            continue
+        if "uses" in step:
+            uses_count += 1
+            val = str(step["uses"])
+            check(
+                bool(PINNED_ACTION_RE.fullmatch(val)),
+                f"release.yml job {job_id!r} step {idx} uses unpinned action: {val!r}",
+            )
+            # 3. Every actions/checkout step sets persist-credentials: false.
+            if val.startswith("actions/checkout@"):
+                checkout_count += 1
+                with_cfg = step.get("with")
+                check(
+                    isinstance(with_cfg, dict)
+                    and str(with_cfg.get("persist-credentials", "")).lower() == "false",
+                    f"release.yml job {job_id!r} step {idx} actions/checkout missing 'persist-credentials: false'",
+                )
+
+check(uses_count > 0, "release.yml parsed zero 'uses:' steps")
+check(checkout_count >= len(jobs), f"release.yml has {len(jobs)} jobs but only {checkout_count} checkout steps")
+
+for forbidden in ("extract-ci-shards.py", "fromJSON", "taiki-e/install-action"):
+    check(
+        forbidden.lower() not in rel_raw.lower(),
+        f"release.yml must not reference forbidden pattern {forbidden!r}",
+    )
+
+# 4. verify job invariants.
+verify_job = jobs.get("verify")
+check(isinstance(verify_job, dict), "release.yml missing 'verify' job")
+if isinstance(verify_job, dict):
+    verify_outputs = verify_job.get("outputs")
+    check(
+        isinstance(verify_outputs, dict) and bool(verify_outputs.get("version")),
+        "verify job must export outputs.version",
+    )
+    verify_steps = [s for s in (verify_job.get("steps") or []) if isinstance(s, dict)]
+    verify_runs = [s.get("run", "") for s in verify_steps if isinstance(s.get("run"), str)]
+    all_verify_run = "\n".join(verify_runs)
+
+    check(
+        "grep -m1 '^version'" not in all_verify_run,
+        "verify job must not use fragile `grep -m1 '^version'`",
+    )
+    check(
+        "tomllib" in all_verify_run and '["package"]["version"]' in all_verify_run,
+        "verify job must use structural Python tomllib for [package].version",
+    )
+    check(
+        any(
+            s.get("run", "").strip() == "cargo fmt --check" and "if" not in s
+            for s in verify_steps
+        ),
+        "verify job missing unconditional 'cargo fmt --check'",
+    )
+    check(
+        any(
+            s.get("run", "").strip() == "cargo clippy --locked --all-targets --all-features -- -D warnings"
+            and "if" not in s
+            for s in verify_steps
+        ),
+        "verify job missing unconditional 'cargo clippy --locked --all-targets --all-features -- -D warnings'",
+    )
+    check(
+        any(
+            s.get("run", "").strip() == "bash .github/scripts/test-release-record.sh"
+            and "if" not in s
+            for s in verify_steps
+        ),
+        "verify job missing unconditional 'bash .github/scripts/test-release-record.sh'",
+    )
+
+    ancestry_steps = [
+        s for s in verify_steps
+        if isinstance(s.get("run"), str) and "merge-base --is-ancestor" in s["run"]
+    ]
+    check(len(ancestry_steps) == 1, "verify job must have a tag-ancestry check step")
+    for s in ancestry_steps:
+        check(
+            s.get("if") == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            "verify job tag-ancestry step must be guarded for tag push so workflow_dispatch runs cleanly",
+        )
+
+    version_steps = [
+        s for s in verify_steps
+        if isinstance(s.get("run"), str) and "tomllib" in s["run"]
+    ]
+    check(len(version_steps) == 1, "verify job must have a manifest version step using tomllib")
+    for s in version_steps:
+        run_txt = s["run"]
+        check(
+            'GITHUB_EVENT_NAME' in run_txt and 'refs/tags/v*' in run_txt,
+            "verify job tag-equality check must be guarded so workflow_dispatch runs cleanly",
+        )
+
+# 5. All 4 build-tests-* jobs.
+build_specs = [
+    ("build-tests-linux-musl-x64", "x86_64-unknown-linux-musl"),
+    ("build-tests-linux-musl-arm64", "aarch64-unknown-linux-musl"),
+    ("build-tests-macos", None),
+    ("build-tests-windows", None),
+]
+for job_id, musl_target in build_specs:
+    job = jobs.get(job_id)
+    check(isinstance(job, dict), f"release.yml missing {job_id!r} job")
+    if not isinstance(job, dict):
+        continue
+    outputs = job.get("outputs")
+    check(
+        isinstance(outputs, dict) and bool(outputs.get("rust_version")),
+        f"{job_id}: must export outputs.rust_version",
+    )
+    steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
+
+    archive_steps = [
+        s for s in steps
+        if isinstance(s.get("run"), str) and NEXTEST_ARCHIVE_CMD_RE.search(s["run"])
+    ]
+    check(len(archive_steps) == 1, f"{job_id}: expected exactly 1 nextest archive step")
+    if archive_steps:
+        run_txt = archive_steps[0]["run"]
+        archive_lines = [ln for ln in run_txt.splitlines() if NEXTEST_ARCHIVE_CMD_RE.search(ln)]
+        check(len(archive_lines) == 1, f"{job_id}: expected 1 nextest archive command line")
+        if archive_lines:
+            cmd = archive_lines[0]
+            for flag in ("--locked", "--all-targets", "--all-features", ".tar.zst"):
+                check(flag in cmd, f"{job_id}: nextest archive command missing {flag!r}")
+            if musl_target is not None:
+                check(
+                    f"--target {musl_target}" in cmd,
+                    f"{job_id}: musl build missing '--target {musl_target}'",
+                )
+                check(
+                    '--config-file "$RUNNER_TEMP/nextest-musl.toml"' in cmd,
+                    f"{job_id}: musl build missing '--config-file \"$RUNNER_TEMP/nextest-musl.toml\"'",
+                )
+                check(
+                    f"{musl_target}/debug/deps" in run_txt,
+                    f"{job_id}: nextest-musl.toml missing '{musl_target}/debug/deps'",
+                )
+                check(
+                    f"{musl_target}/debug/build" in run_txt,
+                    f"{job_id}: nextest-musl.toml missing '{musl_target}/debug/build'",
+                )
+
+    upload_steps = [
+        s for s in steps
+        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+    ]
+    check(len(upload_steps) == 1, f"{job_id}: expected 1 upload-artifact step")
+    if upload_steps:
+        w = upload_steps[0].get("with") or {}
+        check(
+            str(w.get("path", "")).endswith(".tar.zst"),
+            f"{job_id}: uploaded archive path must end with .tar.zst",
+        )
+        check(
+            str(w.get("retention-days", "")) == "1",
+            f"{job_id}: upload-artifact must set retention-days: 1",
+        )
+        check(
+            str(w.get("compression-level", "")) == "0",
+            f"{job_id}: upload-artifact must set compression-level: 0",
+        )
+
+# 6. All 4 test-* jobs.
+test_specs = [
+    ("test-linux-musl-x64", "build-tests-linux-musl-x64", 4, "x86_64-unknown-linux-musl", False),
+    ("test-linux-musl-arm64", "build-tests-linux-musl-arm64", 4, "aarch64-unknown-linux-musl", False),
+    ("test-macos", "build-tests-macos", 8, None, True),
+    ("test-windows", "build-tests-windows", 16, None, True),
+]
+for job_id, build_job_id, shard_count, musl_target, needs_folds_case in test_specs:
+    job = jobs.get(job_id)
+    check(isinstance(job, dict), f"release.yml missing {job_id!r} job")
+    if not isinstance(job, dict):
+        continue
+    check(
+        build_job_id in as_list(job.get("needs")),
+        f"{job_id}: must depend on {build_job_id!r} in needs",
+    )
+
+    matrix_inc = (((job.get("strategy") or {}).get("matrix") or {}).get("include")) or []
+    partitions = [str(entry.get("partition", "")) for entry in matrix_inc if isinstance(entry, dict)]
+    expected_parts = [f"{i}/{shard_count}" for i in range(1, shard_count + 1)]
+    check(
+        partitions == expected_parts,
+        f"{job_id}: partitions must be exact contiguous 1/{shard_count}..{shard_count}/{shard_count}, got {partitions}",
+    )
+
+    steps = [s for s in (job.get("steps") or []) if isinstance(s, dict)]
+    rust_steps = [
+        s for s in steps
+        if str(s.get("uses", "")).startswith("dtolnay/rust-toolchain@")
+    ]
+    check(len(rust_steps) == 1, f"{job_id}: expected 1 dtolnay/rust-toolchain step")
+    if rust_steps:
+        rw = rust_steps[0].get("with") or {}
+        want_tc = f"${{{{ needs.{build_job_id}.outputs.rust_version }}}}"
+        check(
+            rw.get("toolchain") == want_tc,
+            f"{job_id}: toolchain must be {want_tc!r}, got {rw.get('toolchain')!r}",
+        )
+        check(
+            "clippy" in str(rw.get("components", "")),
+            f"{job_id}: rust-toolchain must install components: clippy",
+        )
+        if musl_target is not None:
+            check(
+                rw.get("targets") == musl_target,
+                f"{job_id}: musl shard must install targets: {musl_target}",
+            )
+
+    run_steps = [
+        s for s in steps
+        if isinstance(s.get("run"), str) and NEXTEST_RUN_CMD_RE.search(s["run"])
+    ]
+    check(len(run_steps) == 1, f"{job_id}: expected 1 nextest run step")
+    if run_steps:
+        rstep = run_steps[0]
+        rtxt = rstep["run"]
+        for tok in (
+            "nextest run",
+            "--profile ci",
+            "--archive-file",
+            "--workspace-remap",
+            "--partition",
+            "count:${{ matrix.partition }}",
+        ):
+            check(tok in rtxt, f"{job_id}: nextest run step missing {tok!r}")
+        if needs_folds_case:
+            step_env = rstep.get("env") or {}
+            check(
+                step_env.get("UPSTROKE_TEST_TEMP_FOLDS_CASE") == "1",
+                f"{job_id}: must set UPSTROKE_TEST_TEMP_FOLDS_CASE: '1'",
+            )
+
+# 7. test-windows specific invariants.
+win_test_job = jobs.get("test-windows")
+if isinstance(win_test_job, dict):
+    win_matrix = (((win_test_job.get("strategy") or {}).get("matrix") or {}).get("include")) or []
+    floors = []
+    for entry in win_matrix:
+        if isinstance(entry, dict) and "floor" in entry:
+            try:
+                val = int(str(entry["floor"]))
+                floors.append(val)
+            except ValueError:
+                errors.append(f"test-windows: non-integer floor {entry['floor']!r}")
+    check(
+        len(floors) == 16 and all(f > 0 for f in floors) and sum(floors) >= 1700,
+        f"test-windows: expected 16 positive shard floors summing >= 1700, got count={len(floors)} sum={sum(floors)}",
+    )
+    win_steps = [s for s in (win_test_job.get("steps") or []) if isinstance(s, dict)]
+    win_run_steps = [
+        s for s in win_steps
+        if isinstance(s.get("run"), str) and NEXTEST_RUN_CMD_RE.search(s["run"])
+    ]
+    if win_run_steps:
+        ws = win_run_steps[0]
+        wenv = ws.get("env") or {}
+        wrun = ws["run"]
+        check(
+            wenv.get("EXPECTED_RUST_VERSION") == "${{ needs.build-tests-windows.outputs.rust_version }}",
+            "test-windows: test step must pass EXPECTED_RUST_VERSION from build-tests-windows.outputs.rust_version",
+        )
+        check("EXPECTED_RUST_VERSION" in wrun and "rustc --version" in wrun and "cargo --version" in wrun,
+              "test-windows: must verify PATH rustc/cargo against EXPECTED_RUST_VERSION")
+        check("Start-Process" in wrun, "test-windows: must invoke nextest via Start-Process")
+        check("Tee-Object" not in wrun, "test-windows: must not pipe nextest via Tee-Object")
+        check(
+            "Win32_Process" in wrun and "upstroke%" in wrun,
+            "test-windows: must enforce Win32_Process upstroke% survivor guard",
+        )
+        check(
+            "Summary" in wrun and "$summary.Count -ne 1" in wrun,
+            "test-windows: must enforce single Summary line check",
+        )
+        check(
+            "${{ matrix.floor }}" in wrun,
+            "test-windows: must enforce matrix.floor against parsed passing count",
+        )
+
+# 8. Live ci.yml nextest-parity check.
+ci_nextest = extract_nextest_specs(ci, "ci.yml")
+rel_nextest = extract_nextest_specs(rel, "release.yml")
+check(len(ci_nextest) >= 6, f"ci.yml expected at least 6 cargo-nextest install jobs, found {len(ci_nextest)}")
+
+expected_rel_nextest_jobs = {
+    "build-tests-linux-musl-x64": "x86_64-unknown-linux-gnu",
+    "test-linux-musl-x64": "x86_64-unknown-linux-gnu",
+    "build-tests-linux-musl-arm64": "aarch64-unknown-linux-gnu",
+    "test-linux-musl-arm64": "aarch64-unknown-linux-gnu",
+    "build-tests-macos": "universal-apple-darwin",
+    "test-macos": "universal-apple-darwin",
+    "build-tests-windows": "x86_64-pc-windows-msvc",
+    "test-windows": "x86_64-pc-windows-msvc",
+}
+for jid, want_plat in expected_rel_nextest_jobs.items():
+    if jid not in rel_nextest:
+        errors.append(f"release.yml job {jid!r} missing SHA-256-verified cargo-nextest install")
+    elif rel_nextest[jid][0] != want_plat:
+        errors.append(
+            f"release.yml job {jid!r} downloads nextest platform {rel_nextest[jid][0]!r}, expected {want_plat!r}"
+        )
+
+
+def collapse_by_platform(specs, wf_name):
+    versions = set()
+    by_plat = {}
+    for jid, (plat, ver, sha) in specs.items():
+        versions.add(ver)
+        if plat in by_plat and by_plat[plat] != (ver, sha):
+            errors.append(
+                f"{wf_name}: inconsistent nextest pin for {plat}: {by_plat[plat]} vs {(ver, sha)} in {jid}"
+            )
+        by_plat[plat] = (ver, sha)
+    if len(versions) != 1:
+        errors.append(f"{wf_name}: expected single cargo-nextest version across jobs, got {sorted(versions)}")
+    return next(iter(versions)) if len(versions) == 1 else None, by_plat
+
+
+ci_ver, ci_by_plat = collapse_by_platform(ci_nextest, "ci.yml")
+rel_ver, rel_by_plat = collapse_by_platform(rel_nextest, "release.yml")
+
+check(
+    ci_ver is not None and rel_ver is not None and ci_ver == rel_ver,
+    f"cargo-nextest version drift between ci.yml ({ci_ver}) and release.yml ({rel_ver})",
+)
+
+for shared_plat in (
+    "x86_64-unknown-linux-gnu",
+    "universal-apple-darwin",
+    "x86_64-pc-windows-msvc",
+):
+    check(shared_plat in ci_by_plat, f"ci.yml missing cargo-nextest entry for {shared_plat}")
+    check(shared_plat in rel_by_plat, f"release.yml missing cargo-nextest entry for {shared_plat}")
+    if shared_plat in ci_by_plat and shared_plat in rel_by_plat:
+        check(
+            ci_by_plat[shared_plat] == rel_by_plat[shared_plat],
+            f"cargo-nextest SHA-256/version drift for {shared_plat}: "
+            f"ci.yml={ci_by_plat[shared_plat]} vs release.yml={rel_by_plat[shared_plat]}",
+        )
+
+arm_plat = "aarch64-unknown-linux-gnu"
+check(arm_plat in rel_by_plat, f"release.yml missing cargo-nextest entry for {arm_plat}")
+if arm_plat in rel_by_plat:
+    arm_ver, arm_sha = rel_by_plat[arm_plat]
+    check(
+        arm_ver == ci_ver,
+        f"release.yml {arm_plat} nextest version {arm_ver!r} != ci.yml version {ci_ver!r}",
+    )
+    check(
+        bool(re.fullmatch(r"[0-9a-f]{64}", arm_sha)),
+        f"release.yml {arm_plat} nextest digest is not 64-hex: {arm_sha!r}",
+    )
+
+# 9. binaries job invariants.
+bin_job = jobs.get("binaries")
+check(isinstance(bin_job, dict), "release.yml missing 'binaries' job")
+if isinstance(bin_job, dict):
+    bin_needs = set(as_list(bin_job.get("needs")))
+    want_bin_needs = {"test-linux-musl-x64", "test-linux-musl-arm64", "test-macos", "test-windows"}
+    check(
+        want_bin_needs.issubset(bin_needs),
+        f"binaries job must need all 4 test-* jobs {sorted(want_bin_needs)}, got {sorted(bin_needs)}",
+    )
+    bin_matrix = (((bin_job.get("strategy") or {}).get("matrix") or {}).get("include")) or []
+    matrix_pairs = [
+        (str(e.get("target", "")), str(e.get("archive", "")))
+        for e in bin_matrix
+        if isinstance(e, dict)
+    ]
+    check(
+        len(matrix_pairs) == len(set(matrix_pairs)) and set(matrix_pairs) == set(canonical_pairs),
+        f"binaries matrix pairs {matrix_pairs} do not match release-assets.sh {canonical_pairs}",
+    )
+
+    bin_steps = [s for s in (bin_job.get("steps") or []) if isinstance(s, dict)]
+    build_cmd_steps = [
+        s for s in bin_steps
+        if isinstance(s.get("run"), str) and "cargo build" in s["run"]
+    ]
+    check(len(build_cmd_steps) >= 2, "binaries job must have unix and windows cargo build steps")
+    for s in build_cmd_steps:
+        check("--locked" in s["run"], f"binaries cargo build step missing --locked: {s.get('name')!r}")
+
+    win_build_steps = [
+        s for s in build_cmd_steps
+        if s.get("if") == "runner.os == 'Windows'"
+    ]
+    check(len(win_build_steps) == 1, "binaries job missing dedicated Windows build step")
+    if win_build_steps:
+        win_rf = str((win_build_steps[0].get("env") or {}).get("RUSTFLAGS", ""))
+        check(
+            "-D warnings" in win_rf and "-C target-feature=+crt-static" in win_rf,
+            f"binaries Windows build must preserve '-D warnings' alongside '-C target-feature=+crt-static', got {win_rf!r}",
+        )
+
+    win_verify_steps = [
+        s for s in bin_steps
+        if s.get("if") == "runner.os == 'Windows'"
+        and isinstance(s.get("run"), str)
+        and "VCRUNTIME140" in s["run"]
+    ]
+    check(len(win_verify_steps) == 1, "binaries job missing Windows VCRUNTIME140 zero-import check")
+
+    linux_verify_steps = [
+        s for s in bin_steps
+        if s.get("if") == "runner.os == 'Linux'"
+        and isinstance(s.get("run"), str)
+        and "dynamically linked" in s["run"]
+        and "statically linked" in s["run"]
+        and "ldd" in s["run"]
+    ]
+    check(len(linux_verify_steps) == 1, "binaries job missing Linux musl static-linkage check")
+
+    mac_pkg_steps = [
+        s for s in bin_steps
+        if s.get("if") == "runner.os == 'macOS'"
+        and isinstance(s.get("run"), str)
+        and "COPYFILE_DISABLE=1" in s["run"]
+    ]
+    check(len(mac_pkg_steps) == 1, "binaries job missing COPYFILE_DISABLE=1 on macOS packaging")
+
+    all_bin_runs = "\n".join(s.get("run", "") for s in bin_steps if isinstance(s.get("run"), str))
+    check("git show HEAD:LICENSE" in all_bin_runs, "binaries job missing `git show HEAD:LICENSE` (SPEC-4)")
+    check("git show HEAD:NOTICE" in all_bin_runs, "binaries job missing `git show HEAD:NOTICE` (SPEC-4)")
+    check(
+        ".github/scripts/generate-third-party-notices.py" in all_bin_runs,
+        "binaries job must run generate-third-party-notices.py",
+    )
+    check(
+        ".github/scripts/verify-release-archive.sh" in all_bin_runs and "--git-head" in all_bin_runs,
+        "binaries job must run verify-release-archive.sh with --git-head",
+    )
+
+# 10. github-release job invariants.
+gh_rel_job = jobs.get("github-release")
+check(isinstance(gh_rel_job, dict), "release.yml missing 'github-release' job")
+if isinstance(gh_rel_job, dict):
+    check(
+        gh_rel_job.get("if") == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+        f"github-release job missing tag-push gate, got {gh_rel_job.get('if')!r}",
+    )
+    gh_steps = [s for s in (gh_rel_job.get("steps") or []) if isinstance(s, dict)]
+    action_indices = [
+        i for i, s in enumerate(gh_steps)
+        if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
+    ]
+    check(len(action_indices) == 1, "github-release job must have exactly 1 softprops/action-gh-release step")
+    if len(action_indices) == 1:
+        gh_idx = action_indices[0]
+        files_raw = str((gh_steps[gh_idx].get("with") or {}).get("files", ""))
+        listed_files = [ln.strip() for ln in files_raw.splitlines() if ln.strip()]
+        check(
+            len(listed_files) == len(set(listed_files)) and set(listed_files) == set(canonical_assets),
+            f"softprops/action-gh-release files {listed_files} do not match release-assets.sh {canonical_assets}",
+        )
+
+        pre_verify = [
+            i for i, s in enumerate(gh_steps)
+            if i < gh_idx
+            and isinstance(s.get("run"), str)
+            and ".github/scripts/verify-release-archive.sh" in s["run"]
+        ]
+        check(
+            len(pre_verify) >= 1,
+            "github-release must run verify-release-archive.sh BEFORE softprops/action-gh-release",
+        )
+
+        post_ok = False
+        saw_verify_asset_idx = None
+        for i, s in enumerate(gh_steps):
+            if i <= gh_idx or not isinstance(s.get("run"), str):
+                continue
+            rtxt = s["run"]
+            va_pos = rtxt.rfind("gh release verify-asset")
+            vra_pos = rtxt.rfind(".github/scripts/verify-release-archive.sh")
+            if va_pos != -1 and vra_pos > va_pos:
+                post_ok = True
+                break
+            if va_pos != -1 and saw_verify_asset_idx is None:
+                saw_verify_asset_idx = i
+            if saw_verify_asset_idx is not None and i > saw_verify_asset_idx and vra_pos != -1:
+                post_ok = True
+                break
+        check(
+            post_ok,
+            "github-release must run verify-release-archive.sh AFTER gh release verify-asset",
+        )
+    all_gh_runs = "\n".join(s.get("run", "") for s in gh_steps if isinstance(s.get("run"), str))
+    check(
+        ".github/scripts/validate-release-record.sh" in all_gh_runs,
+        "github-release must invoke validate-release-record.sh",
+    )
+
+# 11. crates-io job invariants.
+crates_job = jobs.get("crates-io")
+check(isinstance(crates_job, dict), "release.yml missing 'crates-io' job")
+if isinstance(crates_job, dict):
+    crates_if = str(crates_job.get("if", ""))
+    check(
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in crates_if,
+        f"crates-io job missing tag-push gate, got {crates_if!r}",
+    )
+    check(
+        "UPSTROKE_CRATES_ALLOW_PRERELEASE" in crates_if and "contains(needs.verify.outputs.version, '-')" in crates_if,
+        f"crates-io job missing pre-release guard (UPSTROKE_CRATES_ALLOW_PRERELEASE), got {crates_if!r}",
+    )
+    crates_steps = [s for s in (crates_job.get("steps") or []) if isinstance(s, dict)]
+    publish_runs = [
+        s["run"] for s in crates_steps
+        if isinstance(s.get("run"), str) and "cargo publish" in s["run"]
+    ]
+    check(len(publish_runs) == 1, "crates-io job must have exactly 1 cargo publish step")
+    for prun in publish_runs:
+        check(
+            "cargo publish --locked" in prun,
+            f"crates-io job must run 'cargo publish --locked', got {prun!r}",
+        )
+
+if errors:
+    for err in errors:
+        sys.stderr.write(f"Suite 4 workflow check failed: {err}\n")
+    sys.exit(1)
+PY
 
 echo "release record fixtures: PASS"
