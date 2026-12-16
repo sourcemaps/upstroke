@@ -830,12 +830,12 @@ fn the_rungs_allowance_is_counted_in_one_production_place() {
     };
     const SPELLINGS: &str = "\
 fn control() {
-self.charge_allowance(key, record);
-Self::charge_allowance(self, key, record);
-RunState::charge_allowance(self, key, record);
-crate::topology::fold::RunState::charge_allowance(self, key, record);
-self.recharge_allowance(key, record);
-self.charge_allowance_twice(key, record);
+    self.charge_allowance(key, record);
+    Self::charge_allowance(self, key, record);
+    RunState::charge_allowance(self, key, record);
+    crate::topology::fold::RunState::charge_allowance(self, key, record);
+    self.recharge_allowance(key, record);
+    self.charge_allowance_twice(key, record);
 }
 fn charge_allowance(&mut self) {}
 ";
