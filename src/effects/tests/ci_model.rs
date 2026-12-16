@@ -165,13 +165,11 @@ pub(super) const UPLOAD_ARTIFACT_ACTION: &str =
 pub(super) const DOWNLOAD_ARTIFACT_ACTION: &str =
     "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093";
 
-pub(super) const PINNED_ACTIONS: [&str; 6] = [
+pub(super) const PINNED_ACTIONS: [&str; 4] = [
     "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
     "dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c",
     "Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6",
     "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
-    UPLOAD_ARTIFACT_ACTION,
-    DOWNLOAD_ARTIFACT_ACTION,
 ];
 
 pub(super) const ACTION_INPUTS: [(&str, &[&str]); 6] = [

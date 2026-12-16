@@ -1394,4 +1394,46 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         replacement: "",
         refused_as: "build-tests-toolchain",
     },
+    WorkflowEscape {
+        name: "MUT-GATE-STRAY-ARTIFACT-OVERWRITE",
+        escape: "`lint-windows` adds pinned `actions/upload-artifact` and `actions/download-artifact` steps before Clippy to overwrite a source file with a clean copy",
+        job: Some("lint-windows"),
+        anchor: "      - run: cargo clippy --all-targets --all-features -- -D warnings\n",
+        replacement: "      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n\
+                      \x20       with:\n\
+                      \x20         name: decoy\n\
+                      \x20         path: fixtures\n\
+                      \x20     - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093\n\
+                      \x20       with:\n\
+                      \x20         name: decoy\n\
+                      \x20         path: src\n\
+                      \x20     - run: cargo clippy --all-targets --all-features -- -D warnings\n",
+        refused_as: "unpinned-action",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-STRAY-DOWNLOAD-ARTIFACT",
+        escape: "`build-tests-linux` adds a pinned `actions/download-artifact` step even though build jobs may only upload",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Cache cargo\n",
+        replacement: "      - name: Stray download\n\
+                      \x20       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093\n\
+                      \x20       with:\n\
+                      \x20         name: decoy\n\
+                      \x20         path: src\n\
+                      \x20     - name: Cache cargo\n",
+        refused_as: "unpinned-action",
+    },
+    WorkflowEscape {
+        name: "MUT-SHARD-STRAY-UPLOAD-ARTIFACT",
+        escape: "`test-linux` adds a pinned `actions/upload-artifact` step even though shard jobs may only download",
+        job: Some("test-linux"),
+        anchor: "      - name: Configure git identity\n",
+        replacement: "      - name: Stray upload\n\
+                      \x20       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02\n\
+                      \x20       with:\n\
+                      \x20         name: decoy\n\
+                      \x20         path: src\n\
+                      \x20     - name: Configure git identity\n",
+        refused_as: "unpinned-action",
+    },
 ];

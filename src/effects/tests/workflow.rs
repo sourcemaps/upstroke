@@ -852,11 +852,12 @@ pub(super) fn ci_build_tests_job_complaints(doc: &Yaml) -> Vec<String> {
         ));
         out.extend(upload_artifact_complaints(job, row));
         out.extend(checkout_complaints(job, id, "build-tests-checkout"));
-        out.extend(step_pin_complaints(
+        out.extend(step_pin_complaints_with_actions(
             job,
             id,
             "build-tests-run-script",
             &allowed_scripts,
+            &[UPLOAD_ARTIFACT_ACTION],
         ));
         out.extend(toolchain_complaints(
             job,
@@ -993,11 +994,12 @@ pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {
             row.run_shard,
         ));
         out.extend(checkout_complaints(job, id, "test-job-checkout"));
-        out.extend(step_pin_complaints(
+        out.extend(step_pin_complaints_with_actions(
             job,
             id,
             "test-job-run-script",
             &allowed_scripts,
+            &[DOWNLOAD_ARTIFACT_ACTION],
         ));
         out.extend(toolchain_complaints(
             job,
@@ -1292,11 +1294,12 @@ pub(super) fn ci_test_windows_hosted_job_complaints(doc: &Yaml) -> Vec<String> {
         TEST_WINDOWS_HOSTED_JOB,
         "test-windows-hosted-checkout",
     ));
-    out.extend(step_pin_complaints(
+    out.extend(step_pin_complaints_with_actions(
         job,
         TEST_WINDOWS_HOSTED_JOB,
         "test-windows-hosted-run-script",
         &TEST_WINDOWS_HOSTED_SCRIPTS,
+        &[DOWNLOAD_ARTIFACT_ACTION],
     ));
     out.extend(toolchain_complaints(
         job,
@@ -1516,6 +1519,16 @@ fn step_env_complaints(
 }
 
 fn step_pin_complaints(job: &Yaml, named: &str, code: &str, scripts: &[&str]) -> Vec<String> {
+    step_pin_complaints_with_actions(job, named, code, scripts, &[])
+}
+
+fn step_pin_complaints_with_actions(
+    job: &Yaml,
+    named: &str,
+    code: &str,
+    scripts: &[&str],
+    extra_actions: &[&str],
+) -> Vec<String> {
     let mut out = Vec::new();
     for (index, step) in steps_of(job).iter().enumerate() {
         let unpinned_script = scalar(step, "run").filter(|script| !scripts.contains(script));
@@ -1528,10 +1541,10 @@ fn step_pin_complaints(job: &Yaml, named: &str, code: &str, scripts: &[&str]) ->
         let Some(uses) = scalar(step, "uses") else {
             continue;
         };
-        if !PINNED_ACTIONS.contains(&uses) {
+        if !PINNED_ACTIONS.contains(&uses) && !extra_actions.contains(&uses) {
             out.push(format!(
                 "[unpinned-action] `{named}` step {index} uses {uses:?}, which is not one of the \
-                 pinned actions {PINNED_ACTIONS:?}."
+                 pinned actions admitted for this job ({PINNED_ACTIONS:?}, extra {extra_actions:?})."
             ));
             continue;
         }
