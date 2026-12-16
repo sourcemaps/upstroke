@@ -272,6 +272,14 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
             "src/runner/container/tests.rs",
             "the funnel's `#[cfg(test)]` suite, for the same reason",
         ),
+        (
+            "src/runner/container/tests/capabilities.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
+        (
+            "src/runner/container/tests/client.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
     ];
     let expected: BTreeSet<&str> = NAMES_A_CONTAINER_RUNTIME
         .iter()
@@ -313,8 +321,22 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
     let denied = denylist();
     let sources: String = scanned_sources()
         .into_iter()
+        .filter(|(path, _)| {
+            path != "src/effects/tests.rs" && !path.starts_with("src/effects/tests/")
+        })
         .map(|(_, source)| source)
         .collect();
+    assert!(
+        !sources.contains("UnixDatagram"),
+        "`UnixDatagram` now appears in non-effects sources (or the `src/effects/tests/` \
+         exclusion was dropped); remove the `std::os::unix::net::UnixDatagram` full-path \
+         exemption below once non-effects code names `UnixDatagram`"
+    );
+    assert!(
+        !sources.contains("every_denied_path_this_host_can_resolve_does_resolve"),
+        "`src/effects/tests.rs` leaked into the evidence haystack; keep the effects test \
+         suite excluded so test literals cannot fabricate evidence for a denied path"
+    );
     let mut checked = 0;
     for entry in denied.all() {
         let conditional = entry.path.starts_with("windows_sys::")
@@ -344,14 +366,16 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
         ];
         checked += 1;
         assert!(
-            sources.contains(item) || PACKET_ONLY.contains(&item),
+            sources.contains(item)
+                || PACKET_ONLY.contains(&item)
+                || entry.path == "std::os::unix::net::UnixDatagram",
             "`{}` names `{item}`, which appears nowhere in this tree and is not one \
              of the primitives the packet's sentence requires regardless",
             entry.path
         );
     }
     assert!(
-        checked >= 30,
+        checked >= 33,
         "only {checked} platform-conditional denials were checked"
     );
 
@@ -365,6 +389,9 @@ pub(super) fn every_platform_conditional_denial_names_something_real() {
         BTreeSet::from([
             "libc::pipe2",
             "std::os::unix::fs::symlink",
+            "std::os::unix::net::UnixDatagram",
+            "std::os::unix::net::UnixListener",
+            "std::os::unix::net::UnixStream",
             "std::os::windows::fs::symlink_dir",
             "std::os::windows::fs::symlink_file",
         ]),
@@ -421,6 +448,192 @@ pub(super) fn every_declared_effect_denial_refuses_for_the_reason_it_declares() 
             shapes.contains(required),
             "proof_tests[4] names `{required}`"
         );
+    }
+}
+
+struct SocketRefusal {
+    tag: &'static str,
+    source: &'static str,
+    denied_type: &'static str,
+}
+
+const SOCKET_FIXTURE_HEADER: &str =
+    "#![forbid(clippy::disallowed_methods, clippy::disallowed_types)]\n";
+
+const STD_NET_SOCKET_REFUSALS: &[SocketRefusal] = &[
+    SocketRefusal {
+        tag: "tcp_listener_bind",
+        source: "pub fn go() { let _ = std::net::TcpListener::bind(\"127.0.0.1:0\"); }\n",
+        denied_type: "std::net::TcpListener",
+    },
+    SocketRefusal {
+        tag: "tcp_stream_connect",
+        source: "pub fn go() { let _ = std::net::TcpStream::connect(\"127.0.0.1:1\"); }\n",
+        denied_type: "std::net::TcpStream",
+    },
+    SocketRefusal {
+        tag: "tcp_stream_connect_timeout",
+        source: "pub fn go(addr: std::net::SocketAddr) {\n\
+                 \x20   let _ = std::net::TcpStream::connect_timeout(\n\
+                 \x20       &addr,\n\
+                 \x20       std::time::Duration::from_secs(1),\n\
+                 \x20   );\n\
+                 }\n",
+        denied_type: "std::net::TcpStream",
+    },
+    SocketRefusal {
+        tag: "udp_socket_bind",
+        source: "pub fn go() { let _ = std::net::UdpSocket::bind(\"127.0.0.1:0\"); }\n",
+        denied_type: "std::net::UdpSocket",
+    },
+    SocketRefusal {
+        tag: "tcp_listener_type",
+        source: "pub fn go(_: Option<std::net::TcpListener>) {}\n",
+        denied_type: "std::net::TcpListener",
+    },
+    SocketRefusal {
+        tag: "tcp_stream_type",
+        source: "pub fn go(_: Option<std::net::TcpStream>) {}\n",
+        denied_type: "std::net::TcpStream",
+    },
+    SocketRefusal {
+        tag: "udp_socket_type",
+        source: "pub fn go(_: Option<std::net::UdpSocket>) {}\n",
+        denied_type: "std::net::UdpSocket",
+    },
+];
+
+#[cfg(unix)]
+const UNIX_SOCKET_REFUSALS: &[SocketRefusal] = &[
+    SocketRefusal {
+        tag: "unix_listener_bind",
+        source: "pub fn go() {\n\
+                 \x20   let _ = std::os::unix::net::UnixListener::bind(\"upstroke.sock\");\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixListener",
+    },
+    SocketRefusal {
+        tag: "unix_listener_bind_addr",
+        source: "pub fn go(addr: &std::os::unix::net::SocketAddr) {\n\
+                 \x20   let _ = std::os::unix::net::UnixListener::bind_addr(addr);\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixListener",
+    },
+    SocketRefusal {
+        tag: "unix_stream_connect",
+        source: "pub fn go() {\n\
+                 \x20   let _ = std::os::unix::net::UnixStream::connect(\"upstroke.sock\");\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixStream",
+    },
+    SocketRefusal {
+        tag: "unix_stream_connect_addr",
+        source: "pub fn go(addr: &std::os::unix::net::SocketAddr) {\n\
+                 \x20   let _ = std::os::unix::net::UnixStream::connect_addr(addr);\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixStream",
+    },
+    SocketRefusal {
+        tag: "unix_stream_pair",
+        source: "pub fn go() { let _ = std::os::unix::net::UnixStream::pair(); }\n",
+        denied_type: "std::os::unix::net::UnixStream",
+    },
+    SocketRefusal {
+        tag: "unix_datagram_bind",
+        source: "pub fn go() {\n\
+                 \x20   let _ = std::os::unix::net::UnixDatagram::bind(\"upstroke.sock\");\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixDatagram",
+    },
+    SocketRefusal {
+        tag: "unix_datagram_bind_addr",
+        source: "pub fn go(addr: &std::os::unix::net::SocketAddr) {\n\
+                 \x20   let _ = std::os::unix::net::UnixDatagram::bind_addr(addr);\n\
+                 }\n",
+        denied_type: "std::os::unix::net::UnixDatagram",
+    },
+    SocketRefusal {
+        tag: "unix_datagram_unbound",
+        source: "pub fn go() { let _ = std::os::unix::net::UnixDatagram::unbound(); }\n",
+        denied_type: "std::os::unix::net::UnixDatagram",
+    },
+    SocketRefusal {
+        tag: "unix_datagram_pair",
+        source: "pub fn go() { let _ = std::os::unix::net::UnixDatagram::pair(); }\n",
+        denied_type: "std::os::unix::net::UnixDatagram",
+    },
+    SocketRefusal {
+        tag: "unix_listener_type",
+        source: "pub fn go(_: Option<std::os::unix::net::UnixListener>) {}\n",
+        denied_type: "std::os::unix::net::UnixListener",
+    },
+    SocketRefusal {
+        tag: "unix_stream_type",
+        source: "pub fn go(_: Option<std::os::unix::net::UnixStream>) {}\n",
+        denied_type: "std::os::unix::net::UnixStream",
+    },
+    SocketRefusal {
+        tag: "unix_datagram_type",
+        source: "pub fn go(_: Option<std::os::unix::net::UnixDatagram>) {}\n",
+        denied_type: "std::os::unix::net::UnixDatagram",
+    },
+];
+
+pub(super) fn socket_denials_refuse_types_and_constructors() {
+    let tree = scratch_dir("socket_denials");
+    let scratch = tree.path();
+
+    let control = format!(
+        "{SOCKET_FIXTURE_HEADER}\
+         use std::net::{{IpAddr, Shutdown, SocketAddr}};\n\
+         pub fn go(_: (SocketAddr, IpAddr)) -> Shutdown {{\n\
+         \x20   Shutdown::Write\n\
+         }}\n"
+    );
+    let (ok, diagnostics) = lint_fixture(scratch, "control", &control);
+    assert!(
+        ok && diagnostics.is_empty(),
+        "the permitted socket-value control did not compile clean, so no refusal below is \
+         evidence of anything:\n{diagnostics:#?}"
+    );
+
+    let check = |cases: &[SocketRefusal]| {
+        for case in cases {
+            let source = format!("{SOCKET_FIXTURE_HEADER}{}", case.source);
+            let (ok, diagnostics) = lint_fixture(scratch, case.tag, &source);
+            assert!(
+                !ok,
+                "the `{}` fixture compiled instead of failing under forbid: {diagnostics:#?}",
+                case.tag
+            );
+            let emitted: BTreeSet<&str> =
+                diagnostics.iter().map(|(lint, _)| lint.as_str()).collect();
+            assert_eq!(
+                emitted,
+                BTreeSet::from(["clippy::disallowed_types"]),
+                "the `{}` fixture emitted {emitted:?}, not exactly \
+                 {{\"clippy::disallowed_types\"}}: {diagnostics:#?}",
+                case.tag
+            );
+            let expected = format!("`{}`", case.denied_type);
+            assert!(
+                diagnostics
+                    .iter()
+                    .any(|(_, message)| message.contains(&expected)),
+                "the `{}` fixture was denied, but no diagnostic message named {expected}: \
+                 {diagnostics:#?}",
+                case.tag
+            );
+        }
+    };
+
+    assert_eq!(STD_NET_SOCKET_REFUSALS.len(), 7);
+    check(STD_NET_SOCKET_REFUSALS);
+
+    #[cfg(unix)]
+    {
+        assert_eq!(UNIX_SOCKET_REFUSALS.len(), 12);
+        check(UNIX_SOCKET_REFUSALS);
     }
 }
 

@@ -35,6 +35,6 @@ questions. Write the chosen derivation into design/26's event authority list bes
 `run_finished` fields, then refuse a record that disagrees with it the way the halt attribution
 is refused. Two fixtures record counts that no state produced and would have to be repointed in
 the same change: `run_finished` in src/topology/fold/tests.rs (`merged: 1, parked: 0`, constant
-across every outcome the grid asserts) and `run_finished` in src/topology/census.rs
+across every outcome the grid asserts) and `run_finished` in src/topology/census/tests.rs:685
 (`merged: 0, parked: 0`, offered as a candidate transition at every explored state, including
 states with a merged task).
