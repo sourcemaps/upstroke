@@ -1209,7 +1209,7 @@ fn the_ledger_rows_hosts_and_classes_are_spelt_as_the_design_spells_them() {
     assert_eq!(spellings.len(), rows.len(), "two rows share an id");
 
     // `Host` names reach a reader through every per-host assertion message in
-    // this file, and the two are the whole of the type.
+    // `self_test.rs` and `bijection.rs`, and the two are the whole of the type.
     assert_eq!(Host::Windows.name(), "windows");
     assert_eq!(Host::Unix.name(), "unix");
     assert_eq!(Host::Windows.to_string(), "windows");
