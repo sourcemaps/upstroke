@@ -41,7 +41,7 @@ not reached either, because the code answers `NotEnding`. So a mutation that del
 `Ending(Parked)` and the census then asserts the mirror's `!backoff_pending`, which is already
 false — and passes. The oracle agrees with the mutant it exists to catch.
 
-`topology::fold::tests::pending_backoff_blocks_parked_and_complete_and_never_blocks_halted_or_budget`
+`topology::fold::tests::replay::pending_backoff_blocks_parked_and_complete_and_never_blocks_halted_or_budget`
 does catch that mutation, through `grid_state`, which reaches `Backoff::DeferredTask` by
 `run.set_state(MID, TaskState::Deferred)` — the state where the two definitions agree. So the
 class is covered and only the census's independence is not.

@@ -932,6 +932,10 @@ pub(super) const CFG_GATE_FLOOR: usize = 350;
 
 pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::new(|| {
     let written = [
+        "agent/adapter/built_program_tests.rs",
+        "agent/adapter/probe_identity_tests.rs",
+        "agent/adapter/tests.rs",
+        "agent/adapter/tests/rate_limits.rs",
         "agent/proc/test_support/readiness.rs",
         "agent/proc/tests.rs",
         "effects/tests.rs",
@@ -970,11 +974,22 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "topology/effects/tests/inventory.rs",
         "topology/effects/tests/registry.rs",
         "topology/effects/tests/self_test.rs",
+        "topology/events/tests.rs",
+        "topology/events/tests/compatibility.rs",
+        "topology/events/tests/round_trip.rs",
+        "topology/events/tests/validation.rs",
         "topology/fold/tests.rs",
         "topology/fold/tests/amend.rs",
+        "topology/fold/tests/attempts.rs",
+        "topology/fold/tests/decisions.rs",
+        "topology/fold/tests/integration.rs",
+        "topology/fold/tests/lineages.rs",
         "topology/fold/tests/outcome.rs",
         "topology/fold/tests/predicates.rs",
         "topology/fold/tests/questions.rs",
+        "topology/fold/tests/replay.rs",
+        "topology/fold/tests/selection.rs",
+        "topology/fold/tests/startup.rs",
         "workspace_manager/fixture.rs",
         "workspace_manager/tests.rs",
     ];
