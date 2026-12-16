@@ -1,9 +1,14 @@
 //! Window reader for Antigravity (`agy usage --json`).
 //!
-//! Parses the single JSON object printed by `agy usage --json` and reads the
-//! unique Gemini group's `5h` and `weekly` buckets, ignoring third-party
-//! sibling groups (`model_windows` is always [`ModelWindows::Absent`]) and
-//! carrying no answer timestamp (`as_of` is `None`).
+//! Parses the single JSON object printed by `agy usage --json`, reading the
+//! unique Gemini group's `5h` and `weekly` buckets into `windows` and the
+//! optional sibling third-party group (`"Claude and GPT models"` / `3p-*`) into
+//! `model_windows` ([`ModelWindows::Read`] with [`Model::ThirdParty`] and
+//! [`WindowPeriod::FiveHour`] / [`WindowPeriod::Week`], [`ModelWindows::Absent`]
+//! when no third-party group is present, or [`ModelWindows::Unreadable`] when
+//! multiple third-party groups appear or the third-party group's `buckets` are
+//! malformed, without voiding valid primary Gemini `windows`), while carrying
+//! no answer timestamp (`as_of` is `None`).
 //!
 //! Unlike Claude Code and Codex, whose window readers preserve each CLI's
 //! reported percentage number verbatim, Antigravity reports a remaining share
@@ -21,7 +26,7 @@
 
 use serde_json::{Map, Number, Value};
 
-use super::{ModelWindows, Reason, WindowState, Windows};
+use super::{Model, ModelWindows, Reason, Window, WindowPeriod, WindowState, Windows};
 
 pub(crate) const ARGUMENTS: [&str; 2] = ["usage", "--json"];
 pub(crate) const REQUEST: &str = "";
@@ -30,6 +35,12 @@ pub(crate) const REQUEST: &str = "";
 pub(crate) struct Judged {
     pub(crate) windows: Windows,
     pub(crate) model_windows: ModelWindows,
+}
+
+enum ThirdPartyGroup<'a> {
+    Absent,
+    Unique(&'a Map<String, Value>),
+    Multiple,
 }
 
 pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
@@ -52,45 +63,76 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
         return Err(Reason::CliAnswerUnrecognised);
     };
     let mut gemini = None;
+    let mut third_party = ThirdPartyGroup::Absent;
     for entry in groups {
         let Some(group) = entry.as_object() else {
             return Err(Reason::CliAnswerUnrecognised);
         };
-        if is_gemini_group(group) {
+        let gemini_match = is_gemini_group(group);
+        let third_party_match = is_third_party_group(group);
+        if gemini_match && third_party_match {
+            return Err(Reason::CliAnswerUnrecognised);
+        }
+        if gemini_match {
             if gemini.is_some() {
                 return Err(Reason::CliAnswerUnrecognised);
             }
             gemini = Some(group);
+        } else if third_party_match {
+            third_party = match third_party {
+                ThirdPartyGroup::Absent => ThirdPartyGroup::Unique(group),
+                ThirdPartyGroup::Unique(_) | ThirdPartyGroup::Multiple => ThirdPartyGroup::Multiple,
+            };
         }
     }
     let Some(gemini) = gemini else {
         return Err(Reason::CliAnswerUnrecognised);
     };
-    let Some(buckets) = gemini.get("buckets").and_then(Value::as_array) else {
-        return Err(Reason::CliAnswerUnrecognised);
+    let windows = parse_group_buckets(gemini, received).ok_or(Reason::CliAnswerUnrecognised)?;
+    let model_windows = match third_party {
+        ThirdPartyGroup::Absent => ModelWindows::Absent,
+        ThirdPartyGroup::Multiple => ModelWindows::Unreadable,
+        ThirdPartyGroup::Unique(group) => match parse_group_buckets(group, received) {
+            Some(parsed) => ModelWindows::Read(vec![
+                Window {
+                    period: WindowPeriod::FiveHour,
+                    model: Model::ThirdParty,
+                    state: parsed.five_hour,
+                },
+                Window {
+                    period: WindowPeriod::Week,
+                    model: Model::ThirdParty,
+                    state: parsed.week,
+                },
+            ]),
+            None => ModelWindows::Unreadable,
+        },
     };
+    Ok(Judged {
+        windows,
+        model_windows,
+    })
+}
+
+fn parse_group_buckets(group: &Map<String, Value>, received: u64) -> Option<Windows> {
+    let buckets = group.get("buckets").and_then(Value::as_array)?;
     let mut five_hour = None;
     let mut week = None;
     for entry in buckets {
-        let Some(bucket) = entry.as_object() else {
-            return Err(Reason::CliAnswerUnrecognised);
-        };
+        let bucket = entry.as_object()?;
         let slot = match bucket.get("window").and_then(Value::as_str) {
             Some("5h") => &mut five_hour,
             Some("weekly") => &mut week,
-            _ => return Err(Reason::CliAnswerUnrecognised),
+            _ => return None,
         };
         if slot.is_some() {
-            return Err(Reason::CliAnswerUnrecognised);
+            return None;
         }
         *slot = Some(window_state(bucket, received));
     }
-    Ok(Judged {
-        windows: Windows {
-            five_hour: five_hour.unwrap_or(WindowState::Absent),
-            week: week.unwrap_or(WindowState::Absent),
-        },
-        model_windows: ModelWindows::Absent,
+    Some(Windows {
+        five_hour: five_hour.unwrap_or(WindowState::Absent),
+        week: week.unwrap_or(WindowState::Absent),
     })
 }
 
@@ -114,6 +156,37 @@ fn is_gemini_group(group: &Map<String, Value>) -> bool {
                 })
         });
     by_name || by_buckets
+}
+
+fn is_third_party_group(group: &Map<String, Value>) -> bool {
+    let by_name = group
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|name| contains_ascii_case_insensitive(name, b"claude"));
+    let by_buckets = group
+        .get("buckets")
+        .and_then(Value::as_array)
+        .is_some_and(|buckets| {
+            !buckets.is_empty()
+                && buckets.iter().all(|bucket| {
+                    bucket
+                        .as_object()
+                        .and_then(|object| object.get("id"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id.starts_with("3p-"))
+                })
+        });
+    by_name || by_buckets
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 fn window_state(bucket: &Map<String, Value>, received: u64) -> WindowState {
@@ -161,6 +234,7 @@ mod tests {
     const LIVE_RECEIVED: u64 = 1_797_364_800; // 2026-12-15T20:00:00Z
     const LIVE_FIVE_HOUR_RESET_UNIX: u64 = 1_797_377_381; // 2026-12-15T23:29:41Z
     const LIVE_WEEKLY_RESET_UNIX: u64 = 1_797_820_181; // 2026-12-21T02:29:41Z
+    const LIVE_THIRD_PARTY_WEEKLY_RESET_UNIX: u64 = 1_797_613_566; // 2026-12-18T17:06:06Z
 
     // Reconstructed from the 2026-12-15 `agy 1.5.31 usage --json` record. The top-level keys,
     // status and zero counters, group names and order, bucket IDs and order, `remaining_fraction`
@@ -241,6 +315,21 @@ mod tests {
         }
     }
 
+    fn third_party_windows(five_hour: WindowState, week: WindowState) -> ModelWindows {
+        ModelWindows::Read(vec![
+            Window {
+                period: WindowPeriod::FiveHour,
+                model: Model::ThirdParty,
+                state: five_hour,
+            },
+            Window {
+                period: WindowPeriod::Week,
+                model: Model::ThirdParty,
+                state: week,
+            },
+        ])
+    }
+
     fn assert_used_percent_json<'a>(
         state: &'a WindowState,
         expected_json: &str,
@@ -261,7 +350,7 @@ mod tests {
     }
 
     #[test]
-    fn live_agy_1_5_31_compact_and_pretty_envelopes_parse_identically_with_absent_model_windows() {
+    fn live_agy_1_5_31_compact_and_pretty_envelopes_parse_gemini_and_third_party_windows() {
         assert!(LIVE_COMPACT.ends_with('\n'));
         assert_eq!(LIVE_COMPACT.lines().count(), 1);
         let parsed: Value =
@@ -275,10 +364,17 @@ mod tests {
             .strip_suffix('\n')
             .expect("live fixture ends in a line feed");
 
-        let expected = judged_windows(
-            read_number("22.6", Some(LIVE_FIVE_HOUR_RESET_UNIX)),
-            read_number("61.26", Some(LIVE_WEEKLY_RESET_UNIX)),
+        let expected_model_windows = third_party_windows(
+            read_int(0, None),
+            read_int(0, Some(LIVE_THIRD_PARTY_WEEKLY_RESET_UNIX)),
         );
+        let expected = Judged {
+            windows: Windows {
+                five_hour: read_number("22.6", Some(LIVE_FIVE_HOUR_RESET_UNIX)),
+                week: read_number("61.26", Some(LIVE_WEEKLY_RESET_UNIX)),
+            },
+            model_windows: expected_model_windows.clone(),
+        };
         for (label, stdout) in [
             ("compact with newline", LIVE_COMPACT),
             ("compact without newline", compact_without_newline),
@@ -286,12 +382,21 @@ mod tests {
         ] {
             let judged = judge(stdout, LIVE_RECEIVED).expect(label);
             assert_eq!(judged, expected, "{label}");
-            assert_eq!(judged.model_windows, ModelWindows::Absent, "{label}");
+            assert_eq!(judged.model_windows, expected_model_windows, "{label}");
             let five_hour_number =
                 assert_used_percent_json(&judged.windows.five_hour, "22.6", label);
             assert_eq!(five_hour_number.as_u64(), None, "{label}");
             let week_number = assert_used_percent_json(&judged.windows.week, "61.26", label);
             assert_eq!(week_number.as_u64(), None, "{label}");
+            let ModelWindows::Read(listed) = &judged.model_windows else {
+                panic!("expected ModelWindows::Read for {label}, got {judged:?}");
+            };
+            let first = listed.first().expect("3p five_hour row");
+            let second = listed.get(1).expect("3p week row");
+            let three_p_5h = assert_used_percent_json(&first.state, "0", label);
+            assert_eq!(three_p_5h.as_u64(), Some(0), "{label}");
+            let three_p_week = assert_used_percent_json(&second.state, "0", label);
+            assert_eq!(three_p_week.as_u64(), Some(0), "{label}");
         }
     }
 
@@ -324,25 +429,42 @@ mod tests {
         let odd_non_array_buckets = r#"{"name":"Legacy models","buckets":"not-an-array"}"#;
         let odd_unnamed_empty = r#"{"buckets":[]}"#;
 
-        let augmented = format!(
-            concat!(
-                r#"{{"status":"SUCCESS","usage":{{"input_tokens":12,"output_tokens":34}},"#,
-                r#""as_of":"2020-01-01T00:00:00Z","extra_root":{{"nested":[1,null]}},"#,
-                r#""command":{{"name":"usage","description":"Quota usage","version":"1.5.31","#,
-                r#""extra_command":true,"data":{{"description":"Account quota","#,
-                r#""account_tier":"pro","extra_data":[1,"x"],"groups":[{},{},{},{},{}]}}}}}}"#,
-                "\n",
-            ),
+        let wrap_augmented = |groups: &[&str]| {
+            format!(
+                concat!(
+                    r#"{{"status":"SUCCESS","usage":{{"input_tokens":12,"output_tokens":34}},"#,
+                    r#""as_of":"2020-01-01T00:00:00Z","extra_root":{{"nested":[1,null]}},"#,
+                    r#""command":{{"name":"usage","description":"Quota usage","version":"1.5.31","#,
+                    r#""extra_command":true,"data":{{"description":"Account quota","#,
+                    r#""account_tier":"pro","extra_data":[1,"x"],"groups":[{}]}}}}}}"#,
+                    "\n",
+                ),
+                groups.join(","),
+            )
+        };
+
+        let unrelated_only = wrap_augmented(&[
+            gemini_with_extras,
+            odd_missing_buckets,
+            odd_non_array_buckets,
+            odd_unnamed_empty,
+        ]);
+        let judged = judge(&unrelated_only, RECEIVED)
+            .expect("unknown sibling keys and unrelated non-Gemini groups are ignored");
+        assert_eq!(judged, expected);
+        assert_eq!(judged.model_windows, ModelWindows::Absent);
+
+        let with_malformed_3p = wrap_augmented(&[
             odd_before,
             gemini_with_extras,
             odd_missing_buckets,
             odd_non_array_buckets,
             odd_unnamed_empty,
-        );
-        let judged = judge(&augmented, RECEIVED)
-            .expect("unknown sibling keys and odd non-Gemini groups are ignored");
-        assert_eq!(judged, expected);
-        assert_eq!(judged.model_windows, ModelWindows::Absent);
+        ]);
+        let judged_malformed = judge(&with_malformed_3p, RECEIVED)
+            .expect("malformed third-party group does not void valid primary Gemini windows");
+        assert_eq!(judged_malformed.windows, expected.windows);
+        assert_eq!(judged_malformed.model_windows, ModelWindows::Unreadable);
     }
 
     #[test]
@@ -934,10 +1056,13 @@ mod tests {
             "Claude and GPT models",
             &[&bucket("3p-5h", "5h", "1", None)],
         );
-        let expected = judged_windows(
-            read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
-            read_int(50, Some(WEEKLY_RESET_UNIX)),
-        );
+        let expected = Judged {
+            windows: Windows {
+                five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+                week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+            },
+            model_windows: third_party_windows(read_int(0, None), WindowState::Absent),
+        };
 
         for name in [
             "Gemini models",
@@ -966,10 +1091,13 @@ mod tests {
         ]);
         assert_eq!(
             judge(&primary_both, RECEIVED),
-            Ok(judged_windows(
-                read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
-                read_int(50, Some(WEEKLY_RESET_UNIX)),
-            ))
+            Ok(Judged {
+                windows: Windows {
+                    five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+                    week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+                },
+                model_windows: third_party_windows(read_int(0, None), WindowState::Absent),
+            })
         );
 
         let primary_one = envelope(&[&group("Primary Models", &[&gemini_5h])]);
@@ -1292,5 +1420,735 @@ mod tests {
             )),
             "lower bound 2020-01-01T00:00:00Z is enforced even when timestamp > received"
         );
+    }
+
+    #[test]
+    fn third_party_group_parses_five_hour_and_weekly_buckets_with_q2_conversion_and_resets() {
+        let gemini = group(
+            "Gemini models",
+            &[
+                &bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET)),
+                &bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET)),
+            ],
+        );
+        let expected_gemini = Windows {
+            five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+            week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+        };
+
+        let three_p_5h = bucket("3p-5h", "5h", "0.5576", Some(FIVE_HOUR_RESET));
+        let three_p_weekly = bucket("3p-weekly", "weekly", "0.7788", Some(WEEKLY_RESET));
+        let forward_3p = group("Claude and GPT models", &[&three_p_5h, &three_p_weekly]);
+        let reversed_3p = group("Claude and GPT models", &[&three_p_weekly, &three_p_5h]);
+        let expected = Judged {
+            windows: expected_gemini.clone(),
+            model_windows: third_party_windows(
+                read_number("44.24", Some(FIVE_HOUR_RESET_UNIX)),
+                read_number("22.12", Some(WEEKLY_RESET_UNIX)),
+            ),
+        };
+        for (label, stdout) in [
+            (
+                "gemini then 3p [5h, weekly]",
+                envelope(&[&gemini, &forward_3p]),
+            ),
+            (
+                "gemini then 3p [weekly, 5h]",
+                envelope(&[&gemini, &reversed_3p]),
+            ),
+            (
+                "3p [5h, weekly] then gemini",
+                envelope(&[&forward_3p, &gemini]),
+            ),
+            (
+                "3p [weekly, 5h] then gemini",
+                envelope(&[&reversed_3p, &gemini]),
+            ),
+        ] {
+            let judged = judge(&stdout, RECEIVED).expect(label);
+            assert_eq!(judged, expected, "{label}");
+            let ModelWindows::Read(listed) = &judged.model_windows else {
+                panic!("expected ModelWindows::Read for {label}, got {judged:?}");
+            };
+            let first = listed.first().expect("3p five_hour row");
+            let second = listed.get(1).expect("3p week row");
+            assert_eq!(first.period, WindowPeriod::FiveHour, "{label}");
+            assert_eq!(first.model, Model::ThirdParty, "{label}");
+            assert_eq!(second.period, WindowPeriod::Week, "{label}");
+            assert_eq!(second.model, Model::ThirdParty, "{label}");
+            let five_hour_number = assert_used_percent_json(&first.state, "44.24", label);
+            assert_eq!(five_hour_number.as_u64(), None, "{label}");
+            let week_number = assert_used_percent_json(&second.state, "22.12", label);
+            assert_eq!(week_number.as_u64(), None, "{label}");
+        }
+
+        let whole_edges = [
+            ("1", 0_u64, "0"),
+            ("1.0", 0_u64, "0"),
+            ("0", 100_u64, "100"),
+            ("0.0", 100_u64, "100"),
+            ("0.7", 30_u64, "30"),
+            ("0.99999", 0_u64, "0"),
+            ("0.00001", 100_u64, "100"),
+        ];
+        for (fraction, expected_int, expected_json) in whole_edges {
+            let b_5h = bucket("3p-5h", "5h", fraction, None);
+            let b_week = bucket("3p-weekly", "weekly", fraction, None);
+            let stdout = envelope(&[&gemini, &group("Claude and GPT models", &[&b_5h, &b_week])]);
+            let judged = judge(&stdout, RECEIVED)
+                .unwrap_or_else(|reason| panic!("{fraction} failed with {reason:?}"));
+            assert_eq!(
+                judged,
+                Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        read_int(expected_int, None),
+                        read_int(expected_int, None),
+                    ),
+                },
+                "{fraction}"
+            );
+            let ModelWindows::Read(listed) = &judged.model_windows else {
+                panic!("expected ModelWindows::Read for {fraction}");
+            };
+            for window in listed {
+                let number = assert_used_percent_json(&window.state, expected_json, fraction);
+                assert_eq!(
+                    number.as_u64(),
+                    Some(expected_int),
+                    "{fraction} must produce JSON integer {expected_int}"
+                );
+                assert!(
+                    !number.to_string().contains('.'),
+                    "{fraction} produced decimal text {number}"
+                );
+            }
+        }
+
+        for (label, reset_time) in [
+            ("absent", None),
+            ("null", Some("null")),
+            ("empty string", Some("\"\"")),
+        ] {
+            let b_5h = bucket("3p-5h", "5h", "1", reset_time);
+            let b_week = bucket("3p-weekly", "weekly", "0.7", reset_time);
+            let stdout = envelope(&[&gemini, &group("Claude and GPT models", &[&b_5h, &b_week])]);
+            assert_eq!(
+                judge(&stdout, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(read_int(0, None), read_int(30, None)),
+                }),
+                "idle reset_time={label}"
+            );
+        }
+
+        for (label, reset_time, expected_unix) in [
+            ("utc received + 1", "\"2026-12-16T00:00:01Z\"", RECEIVED + 1),
+            (
+                "fractional received + 1",
+                "\"2026-12-16T00:00:01.999999Z\"",
+                RECEIVED + 1,
+            ),
+            (
+                "offset received + 1",
+                "\"2026-12-16T01:00:01+01:00\"",
+                RECEIVED + 1,
+            ),
+            (
+                "upper bound 2099-12-31T23:59:59Z",
+                "\"2099-12-31T23:59:59Z\"",
+                super::super::claude::TIMES_BEFORE - 1,
+            ),
+        ] {
+            let b_5h = bucket("3p-5h", "5h", "0.5576", Some(reset_time));
+            let b_week = bucket("3p-weekly", "weekly", "0.7788", Some(reset_time));
+            let stdout = envelope(&[&gemini, &group("Claude and GPT models", &[&b_5h, &b_week])]);
+            assert_eq!(
+                judge(&stdout, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        read_number("44.24", Some(expected_unix)),
+                        read_number("22.12", Some(expected_unix)),
+                    ),
+                }),
+                "future reset_time={label}"
+            );
+        }
+    }
+
+    #[test]
+    fn third_party_group_matches_ascii_case_insensitive_claude_name_or_all_3p_bucket_ids() {
+        let gemini = group(
+            "Gemini models",
+            &[
+                &bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET)),
+                &bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET)),
+            ],
+        );
+        let expected_gemini = Windows {
+            five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+            week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+        };
+
+        let generic_5h = bucket("slot-5h", "5h", "0.6", Some(FIVE_HOUR_RESET));
+        let generic_weekly = bucket("slot-weekly", "weekly", "0.8", Some(WEEKLY_RESET));
+        let expected_matched = Judged {
+            windows: expected_gemini.clone(),
+            model_windows: third_party_windows(
+                read_int(40, Some(FIVE_HOUR_RESET_UNIX)),
+                read_int(20, Some(WEEKLY_RESET_UNIX)),
+            ),
+        };
+        for name in [
+            "Claude and GPT models",
+            "CLAUDE",
+            "claude",
+            "cLaUdE",
+            "Partner Claude & GPT",
+            "Third-party (ClAuDe)",
+            "prefix\u{00e9}Claude",
+        ] {
+            let stdout = envelope(&[&gemini, &group(name, &[&generic_5h, &generic_weekly])]);
+            assert_eq!(
+                judge(&stdout, RECEIVED),
+                Ok(expected_matched.clone()),
+                "matching name={name}"
+            );
+        }
+
+        let expected_absent = Judged {
+            windows: expected_gemini.clone(),
+            model_windows: ModelWindows::Absent,
+        };
+        for name in [
+            "Claud",
+            "Claud\u{00e9}",
+            "GPT models",
+            "Third-party models",
+            "",
+        ] {
+            let stdout = envelope(&[&gemini, &group(name, &[&generic_5h, &generic_weekly])]);
+            assert_eq!(
+                judge(&stdout, RECEIVED),
+                Ok(expected_absent.clone()),
+                "non-matching name={name}"
+            );
+        }
+
+        let id_5h = bucket("3p-5h", "5h", "0.6", Some(FIVE_HOUR_RESET));
+        let id_weekly = bucket("3p-weekly", "weekly", "0.8", Some(WEEKLY_RESET));
+        let fallback_both_named = group("Third-party", &[&id_5h, &id_weekly]);
+        let fallback_both_unnamed = format!(r#"{{"buckets":[{id_5h},{id_weekly}]}}"#);
+        let fallback_both_null_name = format!(r#"{{"name":null,"buckets":[{id_5h},{id_weekly}]}}"#);
+        for (label, candidate) in [
+            ("Third-party named", fallback_both_named),
+            ("unnamed", fallback_both_unnamed),
+            ("null name", fallback_both_null_name),
+        ] {
+            assert_eq!(
+                judge(&envelope(&[&gemini, &candidate]), RECEIVED),
+                Ok(expected_matched.clone()),
+                "3p- fallback ({label})"
+            );
+        }
+
+        let fallback_one = group("Third-party", &[&id_5h]);
+        assert_eq!(
+            judge(&envelope(&[&gemini, &fallback_one]), RECEIVED),
+            Ok(Judged {
+                windows: expected_gemini,
+                model_windows: third_party_windows(
+                    read_int(40, Some(FIVE_HOUR_RESET_UNIX)),
+                    WindowState::Absent,
+                ),
+            })
+        );
+
+        let other_weekly = bucket("other-weekly", "weekly", "0.8", Some(WEEKLY_RESET));
+        let missing_id =
+            r#"{"window":"weekly","remaining_fraction":0.8,"reset_time":"2026-12-23T00:00:00Z"}"#;
+        let numeric_id = r#"{"id":42,"window":"weekly","remaining_fraction":0.8}"#;
+        let null_id = r#"{"id":null,"window":"weekly","remaining_fraction":0.8}"#;
+        let uppercase_id = bucket("3P-5h", "5h", "0.6", Some(FIVE_HOUR_RESET));
+        let no_dash_id = bucket("3p", "5h", "0.6", Some(FIVE_HOUR_RESET));
+        let non_prefix_id = bucket("x-3p-5h", "5h", "0.6", Some(FIVE_HOUR_RESET));
+
+        let rejected = [
+            ("empty buckets", group("Third-party", &[])),
+            ("uppercase 3P- id", group("Third-party", &[&uppercase_id])),
+            ("3p id without dash", group("Third-party", &[&no_dash_id])),
+            (
+                "3p- not at start of id",
+                group("Third-party", &[&non_prefix_id]),
+            ),
+            (
+                "mixed 3p- and other- ids",
+                group("Third-party", &[&id_5h, &other_weekly]),
+            ),
+            (
+                "one bucket missing id",
+                group("Third-party", &[&id_5h, missing_id]),
+            ),
+            (
+                "one bucket numeric id",
+                group("Third-party", &[&id_5h, numeric_id]),
+            ),
+            (
+                "one bucket null id",
+                group("Third-party", &[&id_5h, null_id]),
+            ),
+            (
+                "non-object bucket alongside 3p- bucket",
+                group("Third-party", &[&id_5h, "null"]),
+            ),
+        ];
+        for (label, candidate) in rejected {
+            assert_eq!(
+                judge(&envelope(&[&gemini, &candidate]), RECEIVED),
+                Ok(expected_absent.clone()),
+                "rejected fallback: {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_single_or_empty_third_party_buckets_stay_distinct_and_per_window_errors_isolate() {
+        let gemini = group(
+            "Gemini models",
+            &[
+                &bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET)),
+                &bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET)),
+            ],
+        );
+        let expected_gemini = Windows {
+            five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+            week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+        };
+        let healthy_3p_5h = bucket("3p-5h", "5h", "0.5576", Some(FIVE_HOUR_RESET));
+        let healthy_3p_weekly = bucket("3p-weekly", "weekly", "0.7788", Some(WEEKLY_RESET));
+        let expected_3p_5h = read_number("44.24", Some(FIVE_HOUR_RESET_UNIX));
+        let expected_3p_weekly = read_number("22.12", Some(WEEKLY_RESET_UNIX));
+
+        assert_eq!(
+            judge(&envelope(&[&gemini]), RECEIVED),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: ModelWindows::Absent,
+            }),
+            "zero 3p groups yields ModelWindows::Absent"
+        );
+        assert_eq!(
+            judge(
+                &envelope(&[&gemini, &group("Claude and GPT models", &[&healthy_3p_5h])]),
+                RECEIVED,
+            ),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: third_party_windows(expected_3p_5h.clone(), WindowState::Absent),
+            }),
+            "5h-only 3p group leaves week Absent"
+        );
+        assert_eq!(
+            judge(
+                &envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&healthy_3p_weekly]),
+                ]),
+                RECEIVED,
+            ),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: third_party_windows(WindowState::Absent, expected_3p_weekly.clone()),
+            }),
+            "weekly-only 3p group leaves five_hour Absent"
+        );
+        assert_eq!(
+            judge(
+                &envelope(&[&gemini, &group("Claude and GPT models", &[])]),
+                RECEIVED,
+            ),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: third_party_windows(WindowState::Absent, WindowState::Absent),
+            }),
+            "empty 3p buckets yields [FiveHour(Absent), Week(Absent)]"
+        );
+
+        let invalid_fractions = [
+            "-0", "-0.0", "-0.01", "1.01", "null", "\"0.5\"", "true", "[]", "{}",
+        ];
+        for invalid in invalid_fractions {
+            let bad_5h = bucket("3p-5h", "5h", invalid, Some(FIVE_HOUR_RESET));
+            let stdout_bad_5h = envelope(&[
+                &gemini,
+                &group("Claude and GPT models", &[&bad_5h, &healthy_3p_weekly]),
+            ]);
+            assert_eq!(
+                judge(&stdout_bad_5h, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        WindowState::Unreadable,
+                        expected_3p_weekly.clone(),
+                    ),
+                }),
+                "bad 3p 5h remaining_fraction={invalid}"
+            );
+
+            let bad_weekly = bucket("3p-weekly", "weekly", invalid, Some(WEEKLY_RESET));
+            let stdout_bad_weekly = envelope(&[
+                &gemini,
+                &group("Claude and GPT models", &[&healthy_3p_5h, &bad_weekly]),
+            ]);
+            assert_eq!(
+                judge(&stdout_bad_weekly, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        expected_3p_5h.clone(),
+                        WindowState::Unreadable,
+                    ),
+                }),
+                "bad 3p weekly remaining_fraction={invalid}"
+            );
+        }
+
+        let missing_5h = r#"{"id":"3p-5h","window":"5h","reset_time":"2026-12-16T05:00:00Z"}"#;
+        assert_eq!(
+            judge(
+                &envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[missing_5h, &healthy_3p_weekly]),
+                ]),
+                RECEIVED,
+            ),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: third_party_windows(
+                    WindowState::Unreadable,
+                    expected_3p_weekly.clone(),
+                ),
+            }),
+            "missing 3p 5h remaining_fraction"
+        );
+        let missing_weekly =
+            r#"{"id":"3p-weekly","window":"weekly","reset_time":"2026-12-23T00:00:00Z"}"#;
+        assert_eq!(
+            judge(
+                &envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&healthy_3p_5h, missing_weekly]),
+                ]),
+                RECEIVED,
+            ),
+            Ok(Judged {
+                windows: expected_gemini.clone(),
+                model_windows: third_party_windows(expected_3p_5h.clone(), WindowState::Unreadable),
+            }),
+            "missing 3p weekly remaining_fraction"
+        );
+
+        let invalid_resets = [
+            ("equal to received", "\"2026-12-16T00:00:00Z\""),
+            ("before received", "\"2026-12-15T23:59:59Z\""),
+            ("before 2020-01-01T00:00:00Z", "\"2019-12-31T23:59:59Z\""),
+            ("at 2100-01-01T00:00:00Z", "\"2100-01-01T00:00:00Z\""),
+            ("malformed text", "\"soon\""),
+            ("whitespace string", "\" \""),
+            ("unix integer", "1796220600"),
+            ("boolean true", "true"),
+            ("array", "[]"),
+            ("object", "{}"),
+        ];
+        for (label, reset_time) in invalid_resets {
+            let bad_5h = bucket("3p-5h", "5h", "0.5576", Some(reset_time));
+            let stdout_bad_5h = envelope(&[
+                &gemini,
+                &group("Claude and GPT models", &[&bad_5h, &healthy_3p_weekly]),
+            ]);
+            assert_eq!(
+                judge(&stdout_bad_5h, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        WindowState::Unreadable,
+                        expected_3p_weekly.clone(),
+                    ),
+                }),
+                "bad 3p 5h reset_time ({label})"
+            );
+
+            let bad_weekly = bucket("3p-weekly", "weekly", "0.7788", Some(reset_time));
+            let stdout_bad_weekly = envelope(&[
+                &gemini,
+                &group("Claude and GPT models", &[&healthy_3p_5h, &bad_weekly]),
+            ]);
+            assert_eq!(
+                judge(&stdout_bad_weekly, RECEIVED),
+                Ok(Judged {
+                    windows: expected_gemini.clone(),
+                    model_windows: third_party_windows(
+                        expected_3p_5h.clone(),
+                        WindowState::Unreadable,
+                    ),
+                }),
+                "bad 3p weekly reset_time ({label})"
+            );
+        }
+    }
+
+    #[test]
+    fn multiple_or_malformed_third_party_groups_mark_model_windows_unreadable_without_voiding_gemini()
+     {
+        let gemini = group(
+            "Gemini models",
+            &[
+                &bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET)),
+                &bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET)),
+            ],
+        );
+        let expected = Ok(Judged {
+            windows: Windows {
+                five_hour: read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
+                week: read_int(50, Some(WEEKLY_RESET_UNIX)),
+            },
+            model_windows: ModelWindows::Unreadable,
+        });
+
+        let valid_5h = bucket("3p-5h", "5h", "0.5576", Some(FIVE_HOUR_RESET));
+        let valid_weekly = bucket("3p-weekly", "weekly", "0.7788", Some(WEEKLY_RESET));
+        let second_5h = bucket("3p-5h-dup", "5h", "0.6", Some(FIVE_HOUR_RESET));
+        let second_weekly = bucket("3p-weekly-dup", "weekly", "0.4", Some(WEEKLY_RESET));
+
+        let by_name_a = group(
+            "Claude models",
+            &[&bucket("slot-5h", "5h", "0.5576", Some(FIVE_HOUR_RESET))],
+        );
+        let by_name_b = group(
+            "Claude and GPT models",
+            &[&bucket(
+                "slot-weekly",
+                "weekly",
+                "0.7788",
+                Some(WEEKLY_RESET),
+            )],
+        );
+        let by_name_empty = group("CLAUDE", &[]);
+        let by_ids_a = group("Partner A", &[&valid_5h]);
+        let by_ids_b = group("Partner B", &[&valid_weekly]);
+
+        let mut cases: Vec<(&str, String)> = vec![
+            (
+                "two 3p groups by name",
+                envelope(&[&gemini, &by_name_a, &by_name_b]),
+            ),
+            (
+                "two 3p groups by name with second empty",
+                envelope(&[&gemini, &by_name_a, &by_name_empty]),
+            ),
+            (
+                "two 3p groups by 3p- bucket IDs",
+                envelope(&[&gemini, &by_ids_a, &by_ids_b]),
+            ),
+            (
+                "one 3p group by name then one by 3p- IDs",
+                envelope(&[&gemini, &by_name_a, &by_ids_a]),
+            ),
+            (
+                "one 3p group by 3p- IDs then one by name",
+                envelope(&[&by_ids_a, &gemini, &by_name_a]),
+            ),
+            (
+                "three 3p groups",
+                envelope(&[&gemini, &by_name_a, &by_name_b, &by_ids_a]),
+            ),
+            (
+                "missing buckets field",
+                envelope(&[&gemini, r#"{"name":"Claude and GPT models"}"#]),
+            ),
+            (
+                "duplicate 5h alone",
+                envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&valid_5h, &second_5h]),
+                ]),
+            ),
+            (
+                "duplicate 5h on unnamed 3p- group",
+                envelope(&[
+                    &gemini,
+                    &format!(r#"{{"buckets":[{valid_5h},{second_5h}]}}"#),
+                ]),
+            ),
+            (
+                "duplicate 5h with weekly",
+                envelope(&[
+                    &gemini,
+                    &group(
+                        "Claude and GPT models",
+                        &[&valid_5h, &valid_weekly, &second_5h],
+                    ),
+                ]),
+            ),
+            (
+                "duplicate weekly alone",
+                envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&valid_weekly, &second_weekly]),
+                ]),
+            ),
+            (
+                "duplicate weekly with 5h",
+                envelope(&[
+                    &gemini,
+                    &group(
+                        "Claude and GPT models",
+                        &[&valid_5h, &valid_weekly, &second_weekly],
+                    ),
+                ]),
+            ),
+            (
+                "missing window field alone",
+                envelope(&[
+                    &gemini,
+                    &group(
+                        "Claude and GPT models",
+                        &[r#"{"id":"3p-5h","remaining_fraction":0.5576}"#],
+                    ),
+                ]),
+            ),
+            (
+                "missing window field beside valid sibling",
+                envelope(&[
+                    &gemini,
+                    &group(
+                        "Claude and GPT models",
+                        &[
+                            &valid_5h,
+                            r#"{"id":"3p-weekly","remaining_fraction":0.7788}"#,
+                        ],
+                    ),
+                ]),
+            ),
+        ];
+
+        for bad_buckets in ["null", "{}", "\"5h\"", "42", "true"] {
+            cases.push((
+                "non-array buckets",
+                envelope(&[
+                    &gemini,
+                    &format!(r#"{{"name":"Claude and GPT models","buckets":{bad_buckets}}}"#),
+                ]),
+            ));
+        }
+        for bad_entry in ["null", "[]", "\"5h\"", "42", "true"] {
+            cases.push((
+                "non-object bucket alone",
+                envelope(&[&gemini, &group("Claude and GPT models", &[bad_entry])]),
+            ));
+            cases.push((
+                "non-object bucket beside valid bucket",
+                envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&valid_5h, bad_entry]),
+                ]),
+            ));
+        }
+        for bad_window in [
+            "\"daily\"",
+            "\"5H\"",
+            "\"WEEKLY\"",
+            "\"week\"",
+            "\"\"",
+            "\"5h \"",
+            "null",
+            "5",
+            "true",
+            "[]",
+            "{}",
+        ] {
+            let malformed =
+                format!(r#"{{"id":"3p-other","window":{bad_window},"remaining_fraction":0.5}}"#);
+            cases.push((
+                "invalid window alone",
+                envelope(&[&gemini, &group("Claude and GPT models", &[&malformed])]),
+            ));
+            cases.push((
+                "invalid window beside valid bucket",
+                envelope(&[
+                    &gemini,
+                    &group("Claude and GPT models", &[&valid_5h, &malformed]),
+                ]),
+            ));
+        }
+
+        for (label, stdout) in cases {
+            assert_eq!(judge(&stdout, RECEIVED), expected, "{label}: {stdout}");
+        }
+    }
+
+    #[test]
+    fn group_matching_both_gemini_and_third_party_voids_the_read() {
+        let valid_gemini = group(
+            "Gemini models",
+            &[
+                &bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET)),
+                &bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET)),
+            ],
+        );
+        let generic_5h = bucket("slot-5h", "5h", "0.7", Some(FIVE_HOUR_RESET));
+        let three_p_5h = bucket("3p-5h", "5h", "0.5576", Some(FIVE_HOUR_RESET));
+        let three_p_weekly = bucket("3p-weekly", "weekly", "0.7788", Some(WEEKLY_RESET));
+        let gemini_5h = bucket("gemini-5h", "5h", "0.7", Some(FIVE_HOUR_RESET));
+        let gemini_weekly = bucket("gemini-weekly", "weekly", "0.5", Some(WEEKLY_RESET));
+
+        let both_by_name = group("Gemini and Claude models", &[&generic_5h]);
+        let both_by_name_mixed = group("GEMINI + cLaUdE", &[]);
+        let gemini_name_3p_bucket = group("Gemini models", &[&three_p_5h]);
+        let gemini_name_3p_buckets = group("Gemini models", &[&three_p_5h, &three_p_weekly]);
+        let claude_name_gemini_bucket = group("Claude models", &[&gemini_5h]);
+        let claude_name_gemini_buckets =
+            group("Claude and GPT models", &[&gemini_5h, &gemini_weekly]);
+
+        let cases = [
+            ("Gemini and Claude by name", envelope(&[&both_by_name])),
+            (
+                "mixed-case Gemini and Claude empty",
+                envelope(&[&both_by_name_mixed]),
+            ),
+            (
+                "Gemini name with 3p-5h",
+                envelope(&[&gemini_name_3p_bucket]),
+            ),
+            (
+                "Gemini name with 3p-5h and 3p-weekly",
+                envelope(&[&gemini_name_3p_buckets]),
+            ),
+            (
+                "Claude name with gemini-5h",
+                envelope(&[&claude_name_gemini_bucket]),
+            ),
+            (
+                "Claude name with gemini-5h and gemini-weekly",
+                envelope(&[&claude_name_gemini_buckets]),
+            ),
+            (
+                "ambiguous group after valid Gemini group",
+                envelope(&[&valid_gemini, &claude_name_gemini_bucket]),
+            ),
+            (
+                "ambiguous group before valid Gemini group",
+                envelope(&[&gemini_name_3p_bucket, &valid_gemini]),
+            ),
+        ];
+        for (label, stdout) in cases {
+            assert_eq!(
+                judge(&stdout, RECEIVED),
+                Err(Reason::CliAnswerUnrecognised),
+                "{label}"
+            );
+        }
     }
 }
