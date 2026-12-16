@@ -75,7 +75,7 @@ fn the_barrier_is_the_only_topology_route_from_a_proven_prefix_to_an_append_hand
     }
     assert_eq!(
         callers,
-        vec![("engine/topology/recover.rs".to_owned(), 1)],
+        vec![("engine/topology/recover/chain.rs".to_owned(), 1)],
         "a proven prefix becomes an append handle in exactly one production place in the topology \
          engine, and that place is `BarrierHeld::from`"
     );

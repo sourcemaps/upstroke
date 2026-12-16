@@ -2810,6 +2810,8 @@ fn the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold() {
         "src/engine/topology/observe.rs",
         "src/engine/topology/reachability.rs",
         "src/engine/topology/recover.rs",
+        "src/engine/topology/recover/chain.rs",
+        "src/engine/topology/recover/residue.rs",
         "src/engine/topology/repair.rs",
         "src/engine/topology/report.rs",
         "src/engine/topology/run.rs",
