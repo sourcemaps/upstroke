@@ -1081,6 +1081,11 @@ impl RunReport {
                             self.branch
                         ));
                         out.push(format_args!("    {command}"));
+                        let note =
+                            Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);
+                        if let Some(note) = note {
+                            out.push(format_args!("{note}"));
+                        }
                     }
                     None => {
                         out.push(format_args!(
@@ -1095,10 +1100,6 @@ impl RunReport {
                         };
                         out.push(format_args!("{refusal}"));
                     }
-                }
-                let note = Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);
-                if let Some(note) = note {
-                    out.push(format_args!("{note}"));
                 }
             }
             RunOutcome::Parked => {

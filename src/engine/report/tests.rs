@@ -286,46 +286,56 @@ fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
             None,
             "{bad_id:?}"
         );
-        let report = RunReport {
-            run_id: bad_id.to_owned(),
-            budget_stop: Some(events::BudgetExceeded {
-                budget: events::BudgetKind::Run,
-                limit_usd: 0.05,
-                spent_usd: 0.06,
-                task: "t1".to_owned(),
-            }),
-            ..report()
-        };
-        let rendered = report.render();
-        assert!(
-            !rendered.contains(&format!("upstroke resume {bad_id}")),
-            "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
-        );
-        assert!(
-            rendered.contains(&format!(
-                "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
-            )),
-            "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
-        );
-        assert!(
-            rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
-            "legacy report should give safe guidance for {bad_id:?}:\n{rendered}"
-        );
+        for budget_kind in [events::BudgetKind::Run, events::BudgetKind::Task] {
+            let report = RunReport {
+                run_id: bad_id.to_owned(),
+                budget_stop: Some(events::BudgetExceeded {
+                    budget: budget_kind,
+                    limit_usd: 0.05,
+                    spent_usd: 0.06,
+                    task: "t1".to_owned(),
+                }),
+                ..report()
+            };
+            let rendered = report.render();
+            assert!(
+                !rendered.contains(&format!("upstroke resume {bad_id}")),
+                "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("on this command"),
+                "legacy report must not emit a command note when the command is suppressed for {bad_id:?}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )),
+                "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
+                "legacy report should give safe guidance for {bad_id:?}:\n{rendered}"
+            );
 
-        let schema_4_rendered = RunReport {
-            questions_in_log: true,
-            ..report
+            let schema_4_rendered = RunReport {
+                questions_in_log: true,
+                ..report
+            }
+            .render();
+            assert!(
+                !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
+                "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                !schema_4_rendered.contains("on this command"),
+                "schema-4 report must not emit a command note when the command is suppressed for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                schema_4_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !schema_4_rendered.contains("quote it for your shell"),
+                "schema-4 report should explain the ULID restriction for {bad_id:?}:\n{schema_4_rendered}"
+            );
         }
-        .render();
-        assert!(
-            !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
-            "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
-        );
-        assert!(
-            schema_4_rendered.contains("schema-4 resume refuses non-ULID run ids")
-                && !schema_4_rendered.contains("quote it for your shell"),
-            "schema-4 report should explain the ULID restriction for {bad_id:?}:\n{schema_4_rendered}"
-        );
     }
 }
 

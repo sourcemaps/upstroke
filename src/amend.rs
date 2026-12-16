@@ -206,11 +206,17 @@ impl DryRun {
             } => {
                 let run = &self.run;
                 match resume {
-                    Some(command) => out.push(format_args!(
-                        "not checked: run {run} is stopped ({reason}) and takes no record until it \
-                         is resumed. The resume that takes an edit file asks the fold itself, after \
-                         its recovery and before it dispatches anything: {command}"
-                    )),
+                    Some(command) => {
+                        out.push(format_args!(
+                            "not checked: run {run} is stopped ({reason}) and takes no record \
+                             until it is resumed. The resume that takes an edit file asks the fold \
+                             itself, after its recovery and before it dispatches anything: \
+                             {command}"
+                        ));
+                        if let Some(note) = note {
+                            out.push(format_args!("{note}"));
+                        }
+                    }
                     None => {
                         out.push(format_args!(
                             "not checked: run {run} is stopped ({reason}) and takes no record \
@@ -222,9 +228,6 @@ impl DryRun {
                             crate::util::terminal::schema_4_non_shell_safe_resume_note(run)
                         ));
                     }
-                }
-                if let Some(note) = note {
-                    out.push(format_args!("{note}"));
                 }
             }
         }
@@ -1910,33 +1913,39 @@ mod tests {
                 "schema-4 status should explain ULID refusal for {bad_id:?}:\n{status_rendered}"
             );
 
-            let stopped_tree =
-                crate::workspace_manager::fixture::scratch("amend-non-canonical-budget");
-            let stopped_repo = stopped_tree.path();
-            let _budget = Schema4Run::budget_stopped(stopped_repo, bad_id, BudgetKind::Run);
-            let file = stopped_repo.join("edit.md");
-            crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
-            let stopped = dry_run(stopped_repo, bad_id, &file).expect("amend dry_run");
-            let amend_rendered = stopped.render();
-            let refusal = crate::workspace_manager::WorkspaceManager::derive(
-                stopped_repo,
-                stopped_repo,
-                bad_id,
-                "review",
-            )
-            .expect_err("schema-4 workspace rejects this run id");
-            assert!(refusal.to_string().contains("ULID"), "{refusal}");
-            assert!(
-                !amend_rendered.contains(&format!("upstroke resume {bad_id}")),
-                "amend --dry-run must not print unquoted resume for {bad_id:?}:\n{amend_rendered}"
-            );
-            assert!(
-                amend_rendered.contains(&format!(
-                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
-                )) && amend_rendered.contains("schema-4 resume refuses non-ULID run ids")
-                    && !amend_rendered.contains("quote it for your shell"),
-                "amend --dry-run should explain ULID refusal for {bad_id:?}:\n{amend_rendered}"
-            );
+            for budget_kind in [BudgetKind::Run, BudgetKind::Task] {
+                let stopped_tree =
+                    crate::workspace_manager::fixture::scratch("amend-non-canonical-budget");
+                let stopped_repo = stopped_tree.path();
+                let _budget = Schema4Run::budget_stopped(stopped_repo, bad_id, budget_kind);
+                let file = stopped_repo.join("edit.md");
+                crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
+                let stopped = dry_run(stopped_repo, bad_id, &file).expect("amend dry_run");
+                let amend_rendered = stopped.render();
+                let refusal = crate::workspace_manager::WorkspaceManager::derive(
+                    stopped_repo,
+                    stopped_repo,
+                    bad_id,
+                    "review",
+                )
+                .expect_err("schema-4 workspace rejects this run id");
+                assert!(refusal.to_string().contains("ULID"), "{refusal}");
+                assert!(
+                    !amend_rendered.contains(&format!("upstroke resume {bad_id}")),
+                    "amend --dry-run must not print unquoted resume for {bad_id:?}:\n{amend_rendered}"
+                );
+                assert!(
+                    !amend_rendered.contains("on this command"),
+                    "amend --dry-run must not emit a command note when the command is suppressed for {bad_id:?}:\n{amend_rendered}"
+                );
+                assert!(
+                    amend_rendered.contains(&format!(
+                        "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                    )) && amend_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                        && !amend_rendered.contains("quote it for your shell"),
+                    "amend --dry-run should explain ULID refusal for {bad_id:?}:\n{amend_rendered}"
+                );
+            }
         }
     }
 }

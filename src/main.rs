@@ -568,13 +568,23 @@ fn prompt_for_answer(repo_root: &std::path::Path, question_id: &str) -> anyhow::
     Ok(line)
 }
 
+fn format_answer_id(id: &str) -> String {
+    if id
+        .chars()
+        .all(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\\' | '"'))
+    {
+        id.to_owned()
+    } else {
+        format!("{id:?}")
+    }
+}
+
 fn format_answer_output(recorded: &answer::Answered) -> String {
-    let receipt = one_line(format!(
+    let receipt = format!(
         "recorded an answer to {} on run {}",
-        recorded.question_id, recorded.run_id
-    ))
-    .replace('\u{2028}', "\\u{2028}")
-    .replace('\u{2029}', "\\u{2029}");
+        format_answer_id(&recorded.question_id),
+        format_answer_id(&recorded.run_id),
+    );
     let follow_up = if recorded.run_is_live {
         "that run is live; it will pick this up and un-park the task".to_owned()
     } else {
@@ -2080,6 +2090,32 @@ mod tests {
             safe,
             "recorded an answer to q-1 on run 01M9YM71NATSJN677AQHJCP23K\n\
              continue the run with:\n    upstroke resume 01M9YM71NATSJN677AQHJCP23K"
+        );
+
+        // PR566-ANSWER-RECEIPT-ESCAPE-COLLISION: U+2028 and literal `\u{2028}` must not collide.
+        let unicode_sep = format_answer_output(&answer::Answered {
+            run_id: "run-1".to_owned(),
+            question_id: "q\u{2028}x".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        let literal_escape = format_answer_output(&answer::Answered {
+            run_id: "run-1".to_owned(),
+            question_id: r"q\u{2028}x".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        assert_ne!(
+            unicode_sep, literal_escape,
+            "distinct question ids must produce distinct receipts"
+        );
+        assert!(
+            !unicode_sep.contains('\u{2028}') && !literal_escape.contains('\u{2028}'),
+            "neither receipt may contain raw U+2028"
         );
     }
 }
