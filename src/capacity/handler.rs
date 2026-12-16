@@ -1,4 +1,23 @@
-//! Extended notes: `docs/internals/capacity/handler.md`
+//! Pure, deterministic decision ledger for the first stage of the capacity handler
+//! (design §13 and §27). It performs no I/O, reads no clock or environment, and
+//! uses no interior mutability.
+//!
+//! Call [`Ledger::decide`], then pass the returned [`Record`] to [`Ledger::apply`].
+//! On `Ok(())`, send `record.line()` followed by a single LF (`\n`). On
+//! `Err(Unfollowed)`, send nothing and decide again against the current ledger.
+//! With no intervening application on the same ledger, a fresh decision returns
+//! `Ok(())` from `apply` unless it issues a new grant when `grants_given == u64::MAX`.
+//! Applying a record reads no pool listing and requires no monotonic timestamps.
+//! The caller persists the record history and bounds its size.
+//!
+//! The ledger and its records own their values independently (CODING_STANDARDS.md §6).
+//! Applying a record clones the `Request`, `Grant`, `Close`,
+//! and `Closed` values the ledger keeps. Closing moves the existing request and
+//! grant from `open` to `closed`. Deciding clones repeat grants and close answers,
+//! bindings borrowed from `Listed`, and tokens shared by a request or close and
+//! its answer. Internally, `session_place` clones an `Option<Binding>` for
+//! comparison in `decide_session` and `apply_grant`. The `mine.clone()` call
+//! copies a borrowing iterator. [`Record::line`] clones nothing.
 
 #![forbid(
     clippy::disallowed_methods,
@@ -15,24 +34,41 @@ use super::protocol::{
     Request, Time, Token, Wait, parse_close, parse_request,
 };
 
+/// Fallback hold of 600 seconds (10 minutes) for a bound pool after a `limited`
+/// close when `resets_at` is absent or `resets_at <= closed.at`.
 pub const UNKNOWN_RESET_HOLD_SECONDS: u64 = 600;
+/// Caps concurrent open grants at 4,096. Once full, new work receives
+/// `grants-full` after the open-work repeat check.
 pub const MAX_OPEN_GRANTS: usize = 4_096;
+/// Retains at most 4,096 closed grants in close order. The oldest is evicted first.
+/// An evicted grant answers `unknown-grant` on close and no longer places
+/// sessions or holds pools.
 pub const MAX_CLOSED_GRANTS: usize = 4_096;
 
+/// One pool currently listed for an agent, supplied to [`Ledger::decide`] in pools-file order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    /// Agent for which this pool is listed.
     pub agent: Token,
+    /// Listed pool and its optional profile.
     pub binding: Binding,
 }
 
+/// Outcome of one [`Ledger::decide`] call and the unit of history persisted
+/// for [`Ledger::apply`] and [`Ledger::replay`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Record {
+    /// Capacity request and its grant, wait, or denial.
     Asked { request: Request, answer: Answer },
+    /// Close request and its acknowledgement or denial.
     Closed { close: Close, answer: CloseAnswer },
+    /// Reason a protocol line was refused and the time of that decision.
     Refused { refusal: Refusal, at: Time },
 }
 
 impl Record {
+    /// Renders the single-line JSON answer without a trailing LF or any clones.
+    /// For [`Record::Refused`], synthesizes a `Deny` with `work: None`.
     pub fn line(&self) -> String {
         match self {
             Self::Asked { answer, .. } => answer.render(),
@@ -50,10 +86,15 @@ impl Record {
     }
 }
 
+/// Zero-payload `Copy` error from [`Ledger::apply`] or [`Ledger::replay`] when
+/// a record cannot follow the current ledger state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("the record cannot follow this ledger's state")]
 pub struct Unfollowed;
 
+/// Pure in-memory ledger for capacity grants, pool holds, and session placement.
+/// Tracks `grants_given` and bounded open and closed grants. It has no interior
+/// mutability, so [`Ledger::decide`] leaves it unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Ledger {
     grants_given: u64,
@@ -78,10 +119,30 @@ struct ClosedGrant {
 }
 
 impl Ledger {
+    /// Creates an empty ledger, equivalent to `Default::default()`, with zero
+    /// grants given and no open or closed grants.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Applies a grant or `closed` answer the current ledger could have written.
+    /// Exact repeats, waits, denials, and [`Record::Refused`] return `Ok(())`
+    /// without mutation. Closing evicts the oldest closed grant if the count
+    /// exceeds [`MAX_CLOSED_GRANTS`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Unfollowed)` and leaves the ledger unchanged in these cases.
+    ///
+    /// - A grant repeats open work with a different `Request` or `Grant`.
+    /// - A new grant arrives when `grants_given == u64::MAX` or `open.len() >= MAX_OPEN_GRANTS`.
+    /// - A new grant has `grant.work != request.work`, a `grant.grant` other than
+    ///   `g-{next:04}` for `next = grants_given + 1`, or `grant.as_of.is_some()`.
+    /// - A new grant binds a pool held at `grant.at` or its binding disagrees
+    ///   with the existing session placement.
+    /// - A `closed` answer has `closed.grant != close.grant`, names an unknown
+    ///   or dropped grant, or repeats a retained close with a different `Close`
+    ///   or `Closed` value.
     pub fn apply(&mut self, record: &Record) -> Result<(), Unfollowed> {
         match record {
             Record::Asked { request, answer } => match answer {
@@ -96,6 +157,11 @@ impl Ledger {
         }
     }
 
+    /// Rebuilds the ledger by applying `records` in order from [`Ledger::new`].
+    ///
+    /// # Errors
+    ///
+    /// Returns `Err(Unfollowed)` on the first record rejected by [`Ledger::apply`].
     pub fn replay(records: &[Record]) -> Result<Self, Unfollowed> {
         let mut ledger = Self::new();
         for record in records {
@@ -104,6 +170,13 @@ impl Ledger {
         Ok(ledger)
     }
 
+    /// Decides one protocol line at `now` against `pools` without mutating the ledger.
+    /// Tries `parse_request` first and calls `parse_close` only on `Refusal::UnknownType`.
+    /// For a request, checks open-work repeats, then [`MAX_OPEN_GRANTS`], then
+    /// session placement. Otherwise it grants the agent's first non-held pool,
+    /// waits with `pools-busy` if all are held, or grants unbound if none are listed.
+    /// Never panics. Both `reason_token` and `grant_id` fall back to
+    /// `Refusal::Malformed.reason()` if token construction fails.
     pub fn decide(&self, line: &[u8], now: Time, pools: &[Listed]) -> Record {
         let request = match parse_request(line) {
             Ok(request) => request,
