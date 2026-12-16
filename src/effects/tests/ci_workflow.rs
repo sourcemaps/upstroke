@@ -174,16 +174,40 @@ pub(super) fn no_repository_file_overrides_what_ci_compiles_or_runs() {
     assert!(
         present.is_empty(),
         "these files outrank `{CI_WORKFLOW}` and this contract reads only the workflow: \
-         {present:?}."
+         {present:?}. A toolchain file replaces the compiler every leg runs; a Cargo config \
+         can bind a target runner that reports success without executing a test binary. \
+         Adding one is a deliberate act: extend this contract in the same change."
     );
-    let manifest: toml::Value =
-        toml::from_str(&fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml"))
-            .expect("Cargo.toml parses");
+    let manifest_raw = fs::read_to_string(root.join("Cargo.toml")).expect("Cargo.toml");
+    let manifest: toml::Value = toml::from_str(&manifest_raw).expect("Cargo.toml parses");
     assert!(
         manifest.get("workspace").is_none(),
         "Cargo.toml declares a workspace, so `--all-targets --all-features` no longer selects \
-         this crate."
+         this crate: `default-members` decides, and a member with no tests makes every CI \
+         command succeed without running this suite."
     );
+    let custom_harnesses = custom_harness_complaints(&manifest);
+    assert!(
+        custom_harnesses.is_empty(),
+        "Cargo.toml declares target(s) with `harness = false`: {custom_harnesses:?}. \
+         `cargo-nextest` drives every archived test binary through libtest's `--list --format \
+         terse` / `--exact --nocapture` protocol, so a custom harness target either fails \
+         listing across all three OSes or silently lists zero tests (closing \
+         `PR405-CUSTOM-HARNESS-GETS-LIBTEST-FLAGS`)."
+    );
+    for (label, extra) in [
+        ("lib", "\n[lib]\nharness = false\n"),
+        ("test", "\n[[test]]\nname = \"custom\"\nharness = false\n"),
+        ("bench", "\n[[bench]]\nname = \"custom\"\nharness = false\n"),
+    ] {
+        let mutated: toml::Value =
+            toml::from_str(&format!("{manifest_raw}{extra}")).expect("mutated Cargo.toml parses");
+        let refused = custom_harness_complaints(&mutated);
+        assert!(
+            !refused.is_empty(),
+            "adding `{label}` with `harness = false` to Cargo.toml was not refused"
+        );
+    }
     let nextest_cfg = fs::read_to_string(root.join(".config/nextest.toml"))
         .expect(".config/nextest.toml must exist so build-once archives include debug/deps");
     let nextest_complaints = nextest_config_complaints(&nextest_cfg);
@@ -206,6 +230,35 @@ pub(super) fn no_repository_file_overrides_what_ci_compiles_or_runs() {
             "adding `{label}` to `.config/nextest.toml` was not refused"
         );
     }
+}
+
+fn custom_harness_complaints(manifest: &toml::Value) -> Vec<String> {
+    let mut complaints = Vec::new();
+    if let Some(lib) = manifest.get("lib") {
+        if let Some(harness) = lib.get("harness") {
+            if harness.as_bool() != Some(true) {
+                complaints.push(format!("[lib] harness = {harness}"));
+            }
+        }
+    }
+    for section in ["bin", "test", "example", "bench"] {
+        if let Some(entries) = manifest.get(section).and_then(toml::Value::as_array) {
+            for (index, entry) in entries.iter().enumerate() {
+                if let Some(harness) = entry.get("harness") {
+                    if harness.as_bool() != Some(true) {
+                        let name = entry
+                            .get("name")
+                            .and_then(toml::Value::as_str)
+                            .unwrap_or("<unnamed>");
+                        complaints.push(format!(
+                            "[[{section}]] #{index} ({name}) harness = {harness}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    complaints
 }
 
 fn nextest_config_complaints(raw: &str) -> Vec<String> {
@@ -297,7 +350,11 @@ pub(super) fn no_repository_file_adds_a_host_unit_the_macos_cross_checks_cannot_
     let complaints = host_unit_complaints(&repo_root());
     assert!(
         complaints.is_empty(),
-        "the package declares a host unit: {}.",
+        "the package declares a host unit: {}. Only `lint (macos)` runs on Linux, with \
+         `--target aarch64-apple-darwin`; the macOS `msrv` entry is native. So a host unit (a \
+         build script or a proc-macro) is linted for the Linux host and its macOS branches are \
+         never linted; adding one requires restoring a native `macos-latest` Clippy leg in the \
+         same change (finding `PR412-MACOS-HOST-UNITS-UNLINTED`).",
         complaints.join("; ")
     );
 }
@@ -661,7 +718,9 @@ pub(super) fn the_msrv_leg_checks_the_floor_the_manifest_publishes_on_every_plat
     assert!(
         matches!((install_at, check_at), (Some(install), Some(check)) if install < check),
         "the `{MSRV_JOB}` leg installs toolchain `{expected}` at step {install_at:?} and runs \
-         `{MSRV_COMMAND}` at step {check_at:?}."
+         `{MSRV_COMMAND}` at step {check_at:?}. The install has to come first: it selects the \
+         toolchain for the steps that follow it, and a check above it compiles on whatever \
+         the runner image shipped."
     );
 }
 
@@ -684,7 +743,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
     let refused_control = rustflags_complaints(&control);
     assert!(
         refused_control.is_empty(),
-        "the conforming probe is refused:\n{}",
+        "the conforming probe is refused, so no refusal below is evidence of anything:\n{}",
         refused_control.join("\n")
     );
 
@@ -701,7 +760,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags",
         ),
         (
-            "an allow appended after the deny",
+            "an allow appended after the deny, which every `contains` reading accepts",
             probe(
                 "env:\n  RUSTFLAGS: -D warnings -A clippy::disallowed_methods\n",
                 PLAIN,
@@ -714,7 +773,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags",
         ),
         (
-            "the encoded form at workflow scope",
+            "the encoded form at workflow scope, which Cargo reads first",
             probe(
                 "env:\n  RUSTFLAGS: -D warnings\n  CARGO_ENCODED_RUSTFLAGS: ''\n",
                 PLAIN,
@@ -950,7 +1009,10 @@ pub(super) fn the_cfg_census_evaluates_effective_predicates_against_the_valuatio
         .collect();
     assert_eq!(
         rendered, CONTROL_GATES,
-        "the control fixture produced the wrong gates"
+        "the control fixture produced the wrong gates. `haiku` or `plan9` among them is a \
+         non-gating form counted as a gate; a missing `all(...)` is a stacked attribute or a \
+         module guard the scan did not conjoin; `android` is a `let` binding read as a \
+         predicate, and a `cfg(` from `fn cfg(bits: u32)` is a parameter list read as one."
     );
 
     let by_form: BTreeMap<CfgForm, Vec<&str>> =
@@ -964,11 +1026,14 @@ pub(super) fn the_cfg_census_evaluates_effective_predicates_against_the_valuatio
             });
     assert_eq!(
         by_form.get(&CfgForm::Attribute).map(Vec::as_slice),
-        Some(["target_os = \"haiku\""].as_slice())
+        Some(["target_os = \"haiku\""].as_slice()),
+        "`#[cfg_attr(P, attr)]` applies an attribute conditionally; the item is compiled \
+         everywhere and it is not a platform demand"
     );
     assert_eq!(
         by_form.get(&CfgForm::Macro).map(Vec::as_slice),
-        Some(["target_os = \"plan9\""].as_slice())
+        Some(["target_os = \"plan9\""].as_slice()),
+        "`cfg!(P)` is an expression: both arms around it compile on every platform"
     );
 
     let stacked = injected
