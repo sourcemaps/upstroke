@@ -2,8 +2,9 @@
 //! refusals for ambient repository-wide variables and linked registries, and
 //! the engine's fixed Git switches and environment bindings.
 //!
-//! Pure configuration, path-validation, and byte-parsing helpers; zero
-//! filesystem mutations or subprocess spawns.
+//! Read-only environment and symlink validation, configuration, and
+//! byte-parsing helpers; zero governed effects, filesystem mutations, or
+//! subprocess spawns.
 
 // **This child states its own lint level and inherits nothing.** A Rust lint
 // level is scoped by the module tree rather than by the file, so an out-of-line
@@ -34,8 +35,10 @@ use super::refusal::{NotAbsolute, Refusal};
 /// is defined against the objects the repository holds and never against that
 /// rewriting (`design/15_design_event_log_resume_run_layout.md`, "What an exact
 /// snapshot is exact against"), so this pair is set on every child that runs
-/// Git over one: the manager's own commands ([`WorkspaceManager::command`]),
-/// the manager's read-only reads ([`read_only_git`], which [`read_only_git_ok`]
+/// Git over one: the manager's own commands
+/// ([`WorkspaceManager::command`](super::WorkspaceManager::command)),
+/// the manager's read-only reads ([`read_only_git`](super::read_only_git), which
+/// [`read_only_git_ok`](super::read_only_git_ok)
 /// is the only other way to reach), and every role process either runner spawns
 /// (`HostEnvironment::compose`, `ContainerEnvironment::compose`), which clear
 /// the ambient environment and so would otherwise drop it.
@@ -73,10 +76,10 @@ pub(crate) const COMMON_DIR: &str = "GIT_COMMON_DIR";
 
 /// The [`COMMON_DIR`] a Git child is started with, as the code that composes
 /// the child's environment reports it: this manager's builder for its own
-/// children ([`WorkspaceManager::composed_common_dir`]), and a runner for the
+/// children ([`WorkspaceManager::composed_common_dir`](super::WorkspaceManager::composed_common_dir)), and a runner for the
 /// process it starts for a request (`Runner::composed_common_dir`). Closure
 /// 1's check reads it as the guarded child's Git context
-/// ([`registration_whole`]).
+/// ([`registration_whole`](super::registration_whole)).
 ///
 /// It reports what the child is started with. It is not a claim about every
 /// Git command a process runs later, whose own code can change its
@@ -188,7 +191,7 @@ pub(super) const ALTERNATES_SEPARATOR: u8 = b':';
 /// has no entry, and Git links none (`if (!alt || !*alt) return;`).
 ///
 /// `prelock::check` runs it as its first statement, and
-/// [`WorkspaceManager::derive`] runs it again before its first Git child, so a
+/// [`WorkspaceManager::derive`](super::WorkspaceManager::derive) runs it again before its first Git child, so a
 /// fresh schema-4 run refuses in its pre-lock checks, and every path that makes
 /// or reuses a slot, a resume's included, refuses before it does.
 ///
@@ -404,7 +407,7 @@ fn octal_digit(byte: u8) -> Option<u8> {
 /// of links, which `canonicalize` follows to its end.
 ///
 /// It starts no process and writes nothing; what precedes it in
-/// [`WorkspaceManager::derive`] is the manager's one read-only
+/// [`WorkspaceManager::derive`](super::WorkspaceManager::derive) is the manager's one read-only
 /// `git rev-parse --git-common-dir`, which finds `common_git_dir`.
 ///
 /// # Errors
@@ -451,13 +454,13 @@ pub(super) fn refuse_linked_registry(
 ///
 /// Spelled once, here, because two readers depend on it being one spelling:
 /// the engine's ref naming (`engine::topology::candidate` re-exports it) and
-/// [`WorkspaceManager::reclaim_own_ref_lock`], which reclaims a Git lock file
+/// [`WorkspaceManager::reclaim_own_ref_lock`](super::WorkspaceManager::reclaim_own_ref_lock), which reclaims a Git lock file
 /// only under the run's own namespace.
 pub const RUN_REF_ROOT: &str = "refs/upstroke/runs";
 
 /// The command-scope configuration every Git child the manager starts runs
-/// under, in both of its builders ([`WorkspaceManager::command`] and
-/// [`read_only_git`]), one list so that the two cannot drift (the follow-up C
+/// under, in both of its builders ([`WorkspaceManager::command`](super::WorkspaceManager::command) and
+/// [`read_only_git`](super::read_only_git)), one list so that the two cannot drift (the follow-up C
 /// record, §2.2 and §5.2-§5.3; `DESIGN.md` §15, "Engine Git children"):
 ///
 /// - `maintenance.auto=false` and `gc.auto=0`: no Git process an engine

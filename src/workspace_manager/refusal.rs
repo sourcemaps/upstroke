@@ -25,10 +25,6 @@ use thiserror::Error;
 
 use crate::error::UpstrokeError;
 
-#[allow(unused_imports)]
-use super::WorktreeRecord;
-#[allow(unused_imports)]
-use super::env::{ALTERNATE_OBJECT_DIRECTORIES, WORK_TREE_SELECTORS, refuse_linked_registry};
 use super::{SnapshotObject, is_canonical_ulid};
 
 /// The runtime refusals this module owns, as values.
@@ -245,7 +241,7 @@ pub enum Refusal {
     /// object this write would not produce. Git writes the new object id into
     /// the lock before the rename that publishes it, so the interrupted writer
     /// was writing something else, and whoever it was the lock is not this
-    /// engine's to reclaim ([`WorkspaceManager::reclaim_own_ref_lock`]).
+    /// engine's to reclaim ([`WorkspaceManager::reclaim_own_ref_lock`](super::WorkspaceManager::reclaim_own_ref_lock)).
     #[error(
         "refusing to write `{refname}`: Git's lock file {} exists and names a value this write \
          would not produce, so it is not the residue of an engine write of this ref; it is left in \
@@ -264,7 +260,7 @@ pub enum Refusal {
     /// the instant in which it deletes the loose ref; with the ref packed,
     /// nothing the repository records separates a prune holding the lock now
     /// from an engine writer that died holding it, so it is left
-    /// ([`WorkspaceManager::reclaim_own_ref_lock`]).
+    /// ([`WorkspaceManager::reclaim_own_ref_lock`](super::WorkspaceManager::reclaim_own_ref_lock)).
     #[error(
         "refusing to write `{refname}`: Git's lock file {} exists and the ref is in packed-refs, \
          so a `git pack-refs --prune` may hold the lock at this instant and nothing the repository \
@@ -284,7 +280,7 @@ pub enum Refusal {
     /// committed between the reclaim's read and the swap, and its prune may
     /// remove the loose ref the swap wrote. The swap is therefore not
     /// recorded; the next resume reads the ref as it then stands
-    /// ([`WorkspaceManager::compare_and_swap_ref`]).
+    /// ([`WorkspaceManager::compare_and_swap_ref`](super::WorkspaceManager::compare_and_swap_ref)).
     #[error(
         "`{refname}` was swapped to {new} after its lock file was reclaimed, and packed-refs now \
          holds it at {packed}: a `git pack-refs` ran during the reclaim and its prune may remove \
@@ -299,11 +295,11 @@ pub enum Refusal {
         packed: String,
     },
 
-    /// A value offered as an [`ObjectId`] that is not one: not a full
+    /// A value offered as an [`ObjectId`](super::ObjectId) that is not one: not a full
     /// hexadecimal id of either hash length, or the null id, which
     /// `design/26` step 5 measures as a condition rather than an id. An exact
     /// snapshot is taken of, and checked out at, values that name an object,
-    /// so [`SnapshotInput`] and [`Snapshot`] are built from this type only.
+    /// so [`SnapshotInput`](super::SnapshotInput) and [`Snapshot`](super::Snapshot) are built from this type only.
     #[error("refusing `{value}` as an object id: {why}")]
     NotAnObjectId {
         /// The value as it was offered.
@@ -313,7 +309,7 @@ pub enum Refusal {
     },
 
     /// A snapshot input the repository does not resolve to itself. An
-    /// [`ObjectId`] is a spelling; a ref spelt as hexadecimal of the other
+    /// [`ObjectId`](super::ObjectId) is a spelling; a ref spelt as hexadecimal of the other
     /// object format's length is one too, and `git worktree add` follows it
     /// (measured, git 2.43: in a SHA-256 repository a branch named with forty
     /// hexadecimal characters checks out wherever the branch points, and the
@@ -339,7 +335,7 @@ pub enum Refusal {
         resolved: Option<String>,
         /// The object type the value does name, when the repository was asked
         /// (only the unpeelable case asks: see
-        /// [`WorkspaceManager::refuse_unless_resolves_to_itself`]).
+        /// [`WorkspaceManager::refuse_unless_resolves_to_itself`](super::WorkspaceManager::refuse_unless_resolves_to_itself)).
         found_type: Option<String>,
     },
 
@@ -385,7 +381,7 @@ pub enum Refusal {
     /// `WriteIntent` and `Add` each carry their own hooks — so the ordering
     /// cannot be a single funnel body. It is enforced here instead: an add
     /// whose intent is not already durable would create a worktree that
-    /// [`WorkspaceManager::reclaim_intents`] can never find, which is exactly
+    /// [`WorkspaceManager::reclaim_intents`](super::WorkspaceManager::reclaim_intents) can never find, which is exactly
     /// the leak `enforcement_domains.external_physical` writes the intent to
     /// prevent ("a durable per-owner recovery record in its row, reclaimed at
     /// process start (never 'empty')").
@@ -453,7 +449,7 @@ pub enum Refusal {
         found: String,
     },
 
-    /// R-C-RELSTORE's start refusal ([`refuse_relative_repository_wide_names`]):
+    /// R-C-RELSTORE's start refusal ([`refuse_relative_repository_wide_names`](super::env::refuse_relative_repository_wide_names)):
     /// the coordinator inherits a repository-wide name whose value, or one of
     /// whose alternates entries, is not an absolute path. It names the variable
     /// and says to export it as an absolute path.
@@ -470,7 +466,7 @@ pub enum Refusal {
         why: NotAbsolute,
     },
 
-    /// R-C-REGISTRY part 1's start refusal ([`refuse_linked_registry`]): the
+    /// R-C-REGISTRY part 1's start refusal ([`refuse_linked_registry`](super::env::refuse_linked_registry)): the
     /// run's `worktrees` registry resolves outside its common directory and no
     /// `GIT_COMMON_DIR` is inherited. It names the entry and its target.
     #[error(
@@ -572,7 +568,7 @@ pub fn repo_key_v1(canonical_common_git_dir: &Path) -> String {
 
 /// `<private_root>/workspaces/<repo_key>/<run_id>`, recorded exactly.
 ///
-/// `run_id` is the canonical ULID: [`WorkspaceManager::derive`] refuses any
+/// `run_id` is the canonical ULID: [`WorkspaceManager::derive`](super::WorkspaceManager::derive) refuses any
 /// other spelling with [`refuse_unplain_run_id`] before calling this, because
 /// `join` would let an absolute id replace the prefix, `.` or `..` would name
 /// another directory, and a case variant would name this one twice.

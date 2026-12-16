@@ -21,7 +21,6 @@ use std::path::Path;
 
 use crate::topology::paths::PathSet;
 
-#[allow(unused_imports)]
 use super::WorkspaceManager;
 
 /// What a repair materialization observed in its worktree; see

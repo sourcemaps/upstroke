@@ -19,8 +19,6 @@
 use std::path::PathBuf;
 
 use super::Slot;
-#[allow(unused_imports)]
-use super::WorkspaceManager;
 
 /// One kind of path a funnel primitive acts through after its `Before` hook.
 ///
@@ -34,7 +32,7 @@ use super::WorkspaceManager;
 /// working directory of every child a funnel spawns, before it does anything
 /// else, and no role here covers that resolution:
 /// [`Primitive::git_working_dirs`] names the working directories each
-/// primitive runs a Git child in, [`WorkspaceManager::git_discovery_paths`]
+/// primitive runs a Git child in, [`WorkspaceManager::git_discovery_paths`](super::WorkspaceManager::git_discovery_paths)
 /// resolves the discovery paths behind them — the `.git` directory, file or
 /// link of the base and of the checkout, and `commondir`, `objects`, `refs`,
 /// `packed-refs`, `index` and `config` read through it — and
@@ -64,12 +62,12 @@ pub(crate) enum ActedThrough {
     /// `hooks-none`, every Git command's `core.hooksPath`.
     HooksPath,
     /// The worktree's registration under the common git dir, or under the
-    /// store's target pinned at derivation ([`RegistrationStore`]): its admin
+    /// store's target pinned at derivation ([`RegistrationStore`](super::RegistrationStore)): its admin
     /// directory, and the `gitdir` and `locked` entries inside it.
     Registration,
 }
 
-/// What [`WorkspaceManager::reclaim_intents`] did and what it left alone.
+/// What [`WorkspaceManager::reclaim_intents`](super::WorkspaceManager::reclaim_intents) did and what it left alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reclaimed {
     /// The slots whose intents were found and whose worktree and intent were
@@ -100,7 +98,7 @@ pub struct Reclaimed {
 pub enum WriterProof {
     /// Nothing: an add of some slot of this root may be in flight. A
     /// registration whose `gitdir` is empty refuses the removal before any
-    /// mutation, as [`WorkspaceManager::remove_worktree`] documents.
+    /// mutation, as [`WorkspaceManager::remove_worktree`](super::WorkspaceManager::remove_worktree) documents.
     Unknown,
     /// No add of this execution root's slots is alive — an add being the
     /// one child that creates a registration, and so the one writer this
@@ -244,7 +242,7 @@ impl Primitive {
     /// The paths of the nine roles this primitive acts through after its
     /// `Before` hook, in the order they are walked. The Git-running primitives
     /// list `HooksPath` even though the Git runner walks it again for every
-    /// command ([`WorkspaceManager::revalidate_hooks_path`]); the runner's
+    /// command ([`WorkspaceManager::revalidate_hooks_path`](super::WorkspaceManager::revalidate_hooks_path)); the runner's
     /// walk is what also covers the reads and the reference transactions.
     pub(crate) fn acted_through(self) -> &'static [ActedThrough] {
         use ActedThrough as A;
@@ -286,7 +284,7 @@ impl Primitive {
     ///
     /// Empty for a primitive that spawns no Git child inside its funnel: the
     /// two intent primitives, and the two execution-root primitives, whose
-    /// only Git child is [`WorkspaceManager::revalidate`]'s enumeration
+    /// only Git child is [`WorkspaceManager::revalidate`](super::WorkspaceManager::revalidate)'s enumeration
     /// *before* the hook. What a primitive does before its `Before` hook is
     /// outside this table, as it is outside [`Self::acted_through`].
     ///

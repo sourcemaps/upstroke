@@ -79,6 +79,11 @@ use crate::util::{DurabilityLedger, DurableStep, EntryObserved};
 // ---------------------------------------------------------------------------
 
 mod env;
+#[allow(
+    unused_imports,
+    reason = "preserves crate::workspace_manager::* pub(crate) re-export paths for constants consumed inside env.rs and workspace_manager::tests; #[expect] fails under --all-targets because test targets use them"
+)]
+pub(crate) use self::env::{ALTERNATE_OBJECT_DIRECTORIES, REPOSITORY_WIDE_PATHS};
 pub(crate) use self::env::{
     COMMON_DIR, INDEX_SELECTOR, WORK_TREE_SELECTORS, keeps_common_dir,
     refuse_relative_repository_wide_names,
@@ -7890,8 +7895,8 @@ impl Drop for RegistryClock {
 
 #[cfg(test)]
 use self::env::{
-    ALTERNATE_OBJECT_DIRECTORIES, ALTERNATES_SEPARATOR, REPOSITORY_WIDE_PATHS, alternate_entries,
-    not_absolute_alternates, refuse_relative_repository_wide_values,
+    ALTERNATES_SEPARATOR, alternate_entries, not_absolute_alternates,
+    refuse_relative_repository_wide_values,
 };
 
 #[cfg(test)]
