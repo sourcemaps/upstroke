@@ -173,7 +173,7 @@ fn a_reclaim_failure_on_the_normal_path_is_reported() {
     );
     assert_eq!(
         reported,
-        Some(Report::Raised(message.clone())),
+        Some(Report::Raised(message)),
         "on the normal path the report IS the panic, and the record must say so"
     );
     assert!(reclaimed, "the re-armed fallback did not reclaim the tree");
