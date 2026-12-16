@@ -71,9 +71,10 @@ pub(crate) fn resume_command(run_id: &str, suffix: &str) -> Option<String> {
 pub(crate) fn non_shell_safe_resume_note(run_id: &str) -> String {
     format!(
         "no copyable resume command printed: run id {run_id:?} is not shell-safe; look up the \
-         exact directory name under .upstroke/runs/, put any resume options before `--`, and pass \
-         the literal id without shell expansion (for example, single quotes in POSIX shells or an \
-         unambiguous prefix / non-cmd.exe argv call on Windows)"
+         exact directory name under .upstroke/runs/, check that it is unique ignoring ASCII case, \
+         put any resume options before `--`, and pass that name as one literal argument without \
+         shell expansion (or pass a shell-safe, unambiguous prefix, or invoke upstroke directly \
+         with a non-cmd.exe argv call on Windows)"
     )
 }
 
@@ -95,9 +96,10 @@ pub fn answer_resume_advice(run_id: &str) -> String {
         Some(command) => format!("continue the run with:\n    {command}"),
         None => format!(
             "no copyable resume command printed: run id {run_id:?} is not shell-safe (for a \
-             legacy run, look up the exact directory name under .upstroke/runs/, put any resume \
-             options before `--`, and pass the literal id without shell expansion — for example, \
-             single quotes in POSIX shells or an unambiguous prefix / non-cmd.exe argv call on \
+             legacy run, look up the exact directory name under .upstroke/runs/, check that it \
+             is unique ignoring ASCII case, put any resume options before `--`, and pass that \
+             name as one literal argument without shell expansion — or pass a shell-safe, \
+             unambiguous prefix, or invoke upstroke directly with a non-cmd.exe argv call on \
              Windows; schema-4 resume refuses non-ULID run ids)"
         ),
     }
@@ -164,6 +166,8 @@ mod tests {
             "%PATH%",
             "a\\b",
             "x\n\x1b[2Jy",
+            "x\u{2028}y",
+            "x\u{2029}y",
             "caf\u{00e9}",
         ] {
             assert!(
@@ -181,25 +185,29 @@ mod tests {
             let answer_note = answer_resume_advice(unsafe_id);
             for note in [&legacy_note, &schema_4_note, &answer_note] {
                 assert!(
-                    note.chars().all(|c| !c.is_control()),
-                    "note must sanitize control chars for {unsafe_id:?}: {note:?}"
+                    note.chars()
+                        .all(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}'),
+                    "note must sanitize control and Unicode line-break chars for {unsafe_id:?}: {note:?}"
                 );
                 assert!(
                     !note.contains(&format!("upstroke resume {unsafe_id}")),
                     "note must not embed raw resume command for {unsafe_id:?}: {note:?}"
                 );
                 assert!(
-                    !note.contains("quote it for your shell"),
-                    "note must not give blanket shell-quoting advice: {note:?}"
+                    !note.contains("quote it for your shell") && !note.contains("single quotes"),
+                    "note must not give blanket or apostrophe-breaking quoting advice: {note:?}"
                 );
             }
-            assert!(legacy_note.contains("before `--`"), "{legacy_note:?}");
-            assert!(legacy_note.contains("non-cmd.exe"), "{legacy_note:?}");
+            for note in [&legacy_note, &answer_note] {
+                assert!(note.contains("before `--`"), "{note:?}");
+                assert!(note.contains("ignoring ASCII case"), "{note:?}");
+                assert!(note.contains("shell-safe, unambiguous prefix"), "{note:?}");
+                assert!(note.contains("non-cmd.exe"), "{note:?}");
+            }
             assert!(
                 schema_4_note.contains("refuses non-ULID run ids"),
                 "{schema_4_note:?}"
             );
-            assert!(answer_note.contains("before `--`"), "{answer_note:?}");
             assert!(
                 answer_note.contains("refuses non-ULID run ids"),
                 "{answer_note:?}"

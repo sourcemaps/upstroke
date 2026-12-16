@@ -509,18 +509,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                 (None, None, false) => Reply::Text(prompt_for_answer(&repo_root, &question_id)?),
             };
             let recorded = answer::answer(&repo_root, &question_id, reply)?;
-            println!(
-                "{}",
-                one_line(format!(
-                    "recorded an answer to {} on run {}",
-                    recorded.question_id, recorded.run_id
-                ))
-            );
-            if recorded.run_is_live {
-                println!("that run is live; it will pick this up and un-park the task");
-            } else {
-                println!("{}", answer_resume_advice(&recorded.run_id));
-            }
+            println!("{}", format_answer_output(&recorded));
             Ok(ExitCode::SUCCESS)
         }
         Command::Amend {
@@ -577,6 +566,21 @@ fn prompt_for_answer(repo_root: &std::path::Path, question_id: &str) -> anyhow::
             .context("reading an answer from stdin")?;
     }
     Ok(line)
+}
+
+fn format_answer_output(recorded: &answer::Answered) -> String {
+    let receipt = one_line(format!(
+        "recorded an answer to {} on run {}",
+        recorded.question_id, recorded.run_id
+    ))
+    .replace('\u{2028}', "\\u{2028}")
+    .replace('\u{2029}', "\\u{2029}");
+    let follow_up = if recorded.run_is_live {
+        "that run is live; it will pick this up and un-park the task".to_owned()
+    } else {
+        answer_resume_advice(&recorded.run_id)
+    };
+    format!("{receipt}\n{follow_up}")
 }
 
 #[cfg(test)]
@@ -2009,26 +2013,73 @@ mod tests {
 
     #[test]
     fn answer_receipt_sanitizes_newlines_and_controls_in_run_and_question_ids() {
-        let receipt = one_line(format!(
-            "recorded an answer to {} on run {}",
-            "q-1\nforged", "id\ncontinue the run with:\n    upstroke resume evil\x1b[2J"
-        ));
+        let hostile_id =
+            "id\ncontinue the run with:\n    upstroke resume evil\x1b[2J\u{2028}ls\u{2029}ps";
+        let stopped = format_answer_output(&answer::Answered {
+            run_id: hostile_id.to_owned(),
+            question_id: "q-1\r\nforged\u{2028}q".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        let stopped_lines: Vec<&str> = stopped.lines().collect();
+        assert_eq!(stopped_lines.len(), 2, "stopped output: {stopped:?}");
+        for line in &stopped_lines {
+            assert!(
+                line.chars()
+                    .all(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}'),
+                "output line must stay single-line and control-free: {line:?}"
+            );
+        }
         assert!(
-            !receipt.contains('\n') && receipt.chars().all(|c| !c.is_control()),
-            "receipt must stay on one control-free line: {receipt:?}"
+            stopped_lines[0].starts_with("recorded an answer to "),
+            "{stopped:?}"
         );
-        let source = std::fs::read_to_string(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("src")
-                .join("main.rs"),
-        )
-        .expect("read src/main.rs")
-        .replace("\r\n", "\n");
         assert!(
-            source.contains(
-                "one_line(format!(\n                    \"recorded an answer to {} on run {}\""
-            ),
-            "Command::Answer must pass its receipt through one_line"
+            stopped_lines[1].starts_with("no copyable resume command printed:"),
+            "{stopped:?}"
+        );
+        assert!(
+            !stopped.contains("\n    upstroke resume ")
+                && !stopped.contains("continue the run with:\n"),
+            "{stopped:?}"
+        );
+
+        let live = format_answer_output(&answer::Answered {
+            run_id: hostile_id.to_owned(),
+            question_id: "q-1\nforged\u{2029}q".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: true,
+        });
+        let live_lines: Vec<&str> = live.lines().collect();
+        assert_eq!(live_lines.len(), 2, "live output: {live:?}");
+        assert!(
+            live_lines[0]
+                .chars()
+                .all(|c| !c.is_control() && c != '\u{2028}' && c != '\u{2029}'),
+            "live receipt line must stay single-line and control-free: {:?}",
+            live_lines[0]
+        );
+        assert_eq!(
+            live_lines[1],
+            "that run is live; it will pick this up and un-park the task"
+        );
+
+        let safe = format_answer_output(&answer::Answered {
+            run_id: "01M9YM71NATSJN677AQHJCP23K".to_owned(),
+            question_id: "q-1".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        assert_eq!(
+            safe,
+            "recorded an answer to q-1 on run 01M9YM71NATSJN677AQHJCP23K\n\
+             continue the run with:\n    upstroke resume 01M9YM71NATSJN677AQHJCP23K"
         );
     }
 }
