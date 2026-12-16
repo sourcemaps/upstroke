@@ -39,6 +39,7 @@ exclude = [
     "docs/index.html",
     "docs/CNAME",
     "scripts/",
+    "/npm/",
 ]
 
 [dependencies]
