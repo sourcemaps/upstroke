@@ -14,7 +14,7 @@ lifecycle.
 
 ## Before a change is sent
 
-Run all nine baseline checks from the repository root before pushing (CI enforces the same nine gates across Linux, macOS, and Windows — running the compiled test targets via build-once `cargo-nextest` archives with one process per test, while the local baseline runs `cargo test --all-targets --all-features` in a single libtest process per target):
+Run all nine baseline checks from the repository root before pushing (CI enforces the same nine gates — formatting and the five Bash gates in `lint` on Linux, and Clippy, MSRV, and the compiled test targets via build-once `cargo-nextest` archives with one process per test across Linux, macOS, and Windows — while the local baseline runs `cargo test --all-targets --all-features` in a single libtest process per target):
 
 ```bash
 cargo fmt --check

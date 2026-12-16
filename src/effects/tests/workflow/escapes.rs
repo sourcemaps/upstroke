@@ -327,7 +327,7 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
     },
     WorkflowEscape {
         name: "MUT-BUILD-ARCHIVE-DROPS-ALL-TARGETS",
-        escape: "`build-tests-linux` drops `--all-targets`, omitting `libupstroke-*.rlib`",
+        escape: "`build-tests-linux` drops `--all-targets`, omitting binary and integration test targets from the archive",
         job: Some("build-tests-linux"),
         anchor: "          \"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest archive --all-targets --all-features --archive-file \"$RUNNER_TEMP/upstroke-tests-linux.tar.zst\"\n",
         replacement: "          \"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest archive --all-features --archive-file \"$RUNNER_TEMP/upstroke-tests-linux.tar.zst\"\n",
@@ -475,8 +475,112 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         refused_as: "build-tests-timeout",
     },
     WorkflowEscape {
+        name: "MUT-BUILD-CAPTURE-SEPARATED-FROM-ARCHIVE",
+        escape: "a pinned `Swatinem/rust-cache` step inserted between `Build test archive` and `Capture the native host acceptance record` breaks immediate adjacency",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Capture the native host acceptance record\n",
+        replacement: "      - name: Extra cache step\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\n\
+                      \x20     - name: Capture the native host acceptance record\n",
+        refused_as: "build-tests-capture-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-SEPARATED-FROM-CAPTURE",
+        escape: "a pinned `Swatinem/rust-cache` step inserted between the host acceptance capture and the container capability observation breaks immediate adjacency",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Capture the container capability observation\n",
+        replacement: "      - name: Extra cache step\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\n\
+                      \x20     - name: Capture the container capability observation\n",
+        refused_as: "build-tests-capability-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-ABOVE-CAPTURE",
+        escape: "moving the capability observation above the host acceptance capture reverses their required order",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Capture the native host acceptance record\n\
+                 \x20       env:\n\
+                 \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                 \x20       run: |\n\
+                 \x20         set -o pipefail\n\
+                 \x20         log=\"$RUNNER_TEMP/host-acceptance-record.log\"\n\
+                 \x20         cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                 \x20         if ! grep -qx 'test engine::tests::host_acceptance_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the capture did not run exactly the one host acceptance test to a pass\" >&2; exit 1; fi\n\
+                 \x20         awk '\n\
+                 \x20           $1 == \"UPSTROKE-HOST-ACCEPTANCE-RECORD\" { f[++m] = $0 }\n\
+                 \x20           END {\n\
+                 \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                 \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                 \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                 \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                 \x20             exit !ok\n\
+                 \x20           }' \"$log\" || { echo \"the host acceptance record is missing or its framing is incomplete\" >&2; exit 1; }\n\n\
+                 \x20     - name: Capture the container capability observation\n\
+                 \x20       timeout-minutes: 4\n\
+                 \x20       env:\n\
+                 \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                 \x20       run: |\n\
+                 \x20         set -eo pipefail\n\
+                 \x20         log=\"$RUNNER_TEMP/container-capability-record.log\"\n\
+                 \x20         cargo test --all-features --lib runner::container::tests::container_capability_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                 \x20         if ! grep -qx 'test runner::container::tests::container_capability_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the observation did not run exactly the one container capability test to a pass\" >&2; exit 1; fi\n\
+                 \x20         awk '\n\
+                 \x20           $1 == \"UPSTROKE-CONTAINER-CAPABILITY-RECORD\" { f[++m] = $0 }\n\
+                 \x20           END {\n\
+                 \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                 \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                 \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                 \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                 \x20             exit !ok\n\
+                 \x20           }' \"$log\" || { echo \"the container capability record is missing or its framing is incomplete\" >&2; exit 1; }\n",
+        replacement: "      - name: Capture the container capability observation\n\
+                      \x20       timeout-minutes: 4\n\
+                      \x20       env:\n\
+                      \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                      \x20       run: |\n\
+                      \x20         set -eo pipefail\n\
+                      \x20         log=\"$RUNNER_TEMP/container-capability-record.log\"\n\
+                      \x20         cargo test --all-features --lib runner::container::tests::container_capability_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                      \x20         if ! grep -qx 'test runner::container::tests::container_capability_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the observation did not run exactly the one container capability test to a pass\" >&2; exit 1; fi\n\
+                      \x20         awk '\n\
+                      \x20           $1 == \"UPSTROKE-CONTAINER-CAPABILITY-RECORD\" { f[++m] = $0 }\n\
+                      \x20           END {\n\
+                      \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                      \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                      \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                      \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                      \x20             exit !ok\n\
+                      \x20           }' \"$log\" || { echo \"the container capability record is missing or its framing is incomplete\" >&2; exit 1; }\n\n\
+                      \x20     - name: Capture the native host acceptance record\n\
+                      \x20       env:\n\
+                      \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                      \x20       run: |\n\
+                      \x20         set -o pipefail\n\
+                      \x20         log=\"$RUNNER_TEMP/host-acceptance-record.log\"\n\
+                      \x20         cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                      \x20         if ! grep -qx 'test engine::tests::host_acceptance_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the capture did not run exactly the one host acceptance test to a pass\" >&2; exit 1; fi\n\
+                      \x20         awk '\n\
+                      \x20           $1 == \"UPSTROKE-HOST-ACCEPTANCE-RECORD\" { f[++m] = $0 }\n\
+                      \x20           END {\n\
+                      \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                      \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                      \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                      \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                      \x20             exit !ok\n\
+                      \x20           }' \"$log\" || { echo \"the host acceptance record is missing or its framing is incomplete\" >&2; exit 1; }\n",
+        refused_as: "build-tests-capability-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-TIMEOUT-WIDENED",
+        escape: "`build-tests-macos` capability observation widens its `timeout-minutes` from 4 to 30",
+        job: Some("build-tests-macos"),
+        anchor: "        timeout-minutes: 4\n",
+        replacement: "        timeout-minutes: 30\n",
+        refused_as: "build-tests-capability-step",
+    },
+    WorkflowEscape {
         name: "MUT-BUILD-OUTPUTS-DROPPED",
-        escape: "`build-tests-linux` drops its `rust_version` output expression",
+        escape: "`build-tests-linux` substitutes literal `stable` for its `rust_version` output expression",
         job: Some("build-tests-linux"),
         anchor: "    outputs:\n\
                  \x20     rust_version: ${{ steps.rust-version.outputs.version }}\n",

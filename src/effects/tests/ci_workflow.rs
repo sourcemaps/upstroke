@@ -676,7 +676,8 @@ pub(super) fn the_msrv_leg_checks_the_floor_the_manifest_publishes_on_every_plat
     assert_eq!(
         three_component("nightly"),
         "nightly",
-        "a manifest value this does not understand must reach the equality below unchanged"
+        "a manifest value this does not understand must reach the equality below unchanged \
+         and fail there with both strings quoted, not be normalised into agreement"
     );
 
     let doc = parse_workflow(&ci_workflow_text()).expect(CI_WORKFLOW);
@@ -817,7 +818,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags-override",
         ),
         (
-            "a job-level rebinding in lower case",
+            "a job-level rebinding in lower case, which is `RUSTFLAGS` on Windows",
             probe(
                 PINNED,
                 "    runs-on: windows-latest\n    env:\n      rustflags: -A warnings\n    \
@@ -869,7 +870,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags-persisted",
         ),
         (
-            "the PowerShell form",
+            "the PowerShell form, which shares no syntax with the bash one",
             probe(
                 PINNED,
                 "    runs-on: windows-latest\n    steps:\n      - run: Add-Content -Path \
@@ -878,7 +879,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags-persisted",
         ),
         (
-            "the cmd form",
+            "the cmd form, where the file is reached as a percent variable",
             probe(
                 PINNED,
                 "    runs-on: windows-latest\n    steps:\n      - run: echo \
@@ -887,7 +888,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags-persisted",
         ),
         (
-            "a heredoc",
+            "a heredoc, with the name and the redirection on different lines",
             probe(
                 PINNED,
                 "    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          cat >> \
@@ -896,7 +897,7 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
             "rustflags-persisted",
         ),
         (
-            "flags scoped to one command",
+            "flags scoped to one command, with no env file in sight",
             probe(
                 PINNED,
                 "    runs-on: ubuntu-latest\n    steps:\n      - run: RUSTFLAGS=-A warnings \
@@ -952,7 +953,8 @@ pub(super) fn the_workflow_scope_rustflags_pin_refuses_weakening_and_every_overr
         let complaints = rustflags_complaints(&parsed);
         assert!(
             complaints.is_empty(),
-            "{shape} was refused. Document:\n{document}\nComplaints: {complaints:#?}"
+            "{shape} was refused, so this scan reads substrings rather than whole names. \
+             Document:\n{document}\nComplaints: {complaints:#?}"
         );
     }
 }

@@ -1,9 +1,10 @@
 ## 2. Automated baseline
 
 Every change MUST pass the nine local baseline commands from the repository root (CI enforces the
-same nine gates across Linux, macOS, and Windows, executing the compiled `--all-targets
---all-features` test targets via build-once `cargo-nextest` archives with one process per test
-while the local command runs them in libtest):
+same nine gates — formatting and the five Bash gates in `lint` on Linux, and Clippy, MSRV, and the
+compiled `--all-targets --all-features` test targets via build-once `cargo-nextest` archives with
+one process per test across Linux, macOS, and Windows — while the local command runs the suite in
+libtest):
 
 ```bash
 cargo fmt --check

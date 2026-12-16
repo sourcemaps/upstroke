@@ -123,5 +123,7 @@ How a lost hosted macOS leg has looked here, read from the job records and check
 
 ## What the change that takes this up should do
 
-Keep the leg's 30-minute limit and every test the leg runs, with no retry, skip or weaker assertion.
+Keep the leg's pinned shard time limit (20 minutes after PR #543's build-once archive move; 30
+minutes at the time of this sighting) and every test the leg runs, with no retry, skip or weaker
+assertion.
 Make observable, for a leg that did not succeed, whether it began a step.

@@ -228,6 +228,8 @@ The [the final sweep closure PR](https://github.com/sourcemaps/upstroke/pulls?q=
 
 ## What the change that takes this up should do
 
-Keep the leg's 40-minute limit and every test the leg runs, with no retry, skip or weaker assertion.
+Keep the leg's pinned shard time limit (25 minutes after PR #543's build-once archive move; 40
+minutes at the time of this sighting) and every test the leg runs, with no retry, skip or weaker
+assertion.
 
 Make observable, when a limit ends the leg, what the build and each harness had written by then.
