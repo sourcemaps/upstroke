@@ -125,8 +125,10 @@ cmd = "cargo test"
   under the container runner, where the container is the boundary
   ([design/20](design/20_design_safety_and_permissions.md)).
 - **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
-  A task that ran on the reviewer's own CLI and model is reviewed by a model from another family;
-  the same model pinned through a different CLI is not detected. A fresh run is not created if
+  A task that ran on the reviewer's own underlying model — matched by canonical model identity
+  across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or
+  Copilot — is reviewed by a model from another family; distinct or uncatalogued aliases under a
+  different model name through another CLI are not detected. A fresh run is not created if
   that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md));
   only a run an older binary created (schema 1–3) warns and falls back to the
   frozen same-model reviewer. The Codex roster-upgrade refusal in
