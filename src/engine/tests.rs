@@ -8398,6 +8398,50 @@ fn pr565_run_stop_needs_config_reminder() {
 }
 
 #[test]
+fn pr565_budget_stop_preserves_operator_notes() {
+    let (_tree, repo) = temp_engine_repo("budget-kept");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 1 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+    assert_eq!(kept_pins(&repo).len(), 1);
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    opts.budget_usd = Some(0.005);
+    let report = resume_with(&opts, &fake(Effect::EditFile)).expect("resume");
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded);
+    let warning = warning_with(&report, "remain in this checkout").expect("guarded recovery");
+    assert!(warning.contains("operator-notes.txt"), "{warning}");
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "pre-dispatch budget stop must preserve files left in place by guarded recovery"
+    );
+}
+
+#[test]
 fn a_frontier_escalation_over_the_threshold_parks_for_approval_then_runs_it() {
     let (_tree, repo) = temp_engine_repo("approvespend");
     seed(

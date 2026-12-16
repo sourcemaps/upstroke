@@ -500,6 +500,7 @@ impl Run<'_> {
         };
         let stem = format!("{index:02}-{}", util::filename_component(task.id.as_str()));
 
+        let mut uncommitted_retry = false;
         loop {
             let rung_index = self.progress_of(index)?.rung;
             let Some(rung) = chain.rungs.get(rung_index) else {
@@ -512,14 +513,17 @@ impl Run<'_> {
             };
             if let Some(exceeded) = self.budget_breach(index) {
                 self.emit(EventBody::BudgetExceeded { data: exceeded })?;
-                if let Err(error) = workspace.discard_uncommitted() {
-                    self.warnings.push(format!(
-                        "the budget stopped the run, but the working tree could not be cleaned: \
-                         {error}"
-                    ));
+                if uncommitted_retry {
+                    if let Err(error) = workspace.discard_uncommitted() {
+                        self.warnings.push(format!(
+                            "the budget stopped the run, but the working tree could not be cleaned: \
+                             {error}"
+                        ));
+                    }
                 }
                 return Ok(false);
             }
+            uncommitted_retry = false;
 
             let profile = super::assembly::implementer_profile(
                 super::assembly::ImplementerBinding::of_rung(
@@ -895,7 +899,9 @@ impl Run<'_> {
             )]
             let next = next.expect("a failed attempt has a ladder decision");
 
-            if !matches!(next, Next::RetrySameRung { resume: true }) {
+            if matches!(next, Next::RetrySameRung { resume: true }) {
+                uncommitted_retry = true;
+            } else {
                 self.workspace.discard_uncommitted()?;
             }
 
