@@ -12,7 +12,7 @@
     reason = "the CLI binary is the §13 output surface: stdout carries results, stderr carries diagnostics"
 )]
 
-use std::io::{BufRead, IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -259,10 +259,14 @@ mod containment {
 use containment::Contained;
 
 fn main() -> ExitCode {
-    match run() {
+    report_exit(run())
+}
+
+fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {
+    match outcome {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("{}", error_text(&error));
+            let _ = writeln!(std::io::stderr(), "{}", error_text(&error));
             ExitCode::FAILURE
         }
     }
@@ -1419,33 +1423,47 @@ mod tests {
         assert_eq!(error_text(&refused), "error: left\n  right");
     }
 
-    fn main_error_print(source: &str) -> Option<String> {
-        let code = upstroke::effects::production_code(source);
-        let signature = "fn main() -> ExitCode {";
+    fn fn_body_range(code: &str, signature: &str) -> Option<(usize, usize)> {
         let open = code.find(signature)? + signature.len() - 1;
         let mut depth = 0_usize;
-        let mut close = None;
         for (at, byte) in code.bytes().enumerate().skip(open) {
             if byte == b'{' {
                 depth += 1;
             } else if byte == b'}' {
                 depth -= 1;
                 if depth == 0 {
-                    close = Some(at);
-                    break;
+                    return Some((open, at));
                 }
             }
         }
-        let body = code.get(open..=close?)?;
-        if !body.contains("run()") || body.matches("!(").count() != 1 {
-            return None;
-        }
-        let whole_body = source
-            .get(open..=close?)?
+        None
+    }
+
+    fn main_error_print(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let (main_open, main_close) = fn_body_range(&code, "fn main() -> ExitCode {")?;
+        let main_whole = source
+            .get(main_open..=main_close)?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let expected = "{ match run() { Ok(code) => code, Err(error) => { eprintln!(\"{}\", error_text(&error)); ExitCode::FAILURE } } }";
+        if main_whole != "{ report_exit(run()) }" {
+            return None;
+        }
+        let (open, close) = fn_body_range(
+            &code,
+            "fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {",
+        )?;
+        let body = code.get(open..=close)?;
+        if body.matches("!(").count() != 1 {
+            return None;
+        }
+        let whole_body = source
+            .get(open..=close)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = "{ match outcome { Ok(code) => code, Err(error) => { let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error)); ExitCode::FAILURE } } }";
         if whole_body != expected {
             return None;
         }
@@ -1462,10 +1480,8 @@ mod tests {
         )
         .expect("read this file");
         let source = source.replace("\r\n", "\n");
-        assert_eq!(
-            main_error_print(&source).as_deref(),
-            Some("eprintln!(\"{}\", error_text(&error));")
-        );
+        let expected_line = "let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error));";
+        assert_eq!(main_error_print(&source).as_deref(), Some(expected_line));
 
         let injected = source.replacen(
             "        Err(error) => {\n",
@@ -1475,29 +1491,40 @@ mod tests {
         assert_ne!(injected, source, "nothing was injected");
         assert!(
             main_error_print(&injected).is_none(),
+            "a raw print in `report_exit` went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {{\n                return ExitCode::FAILURE;\n            }}\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a second write to stderr in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a write through std::io::Write in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            "    report_exit(run())\n",
+            "    eprintln!(\"raw\");\n    report_exit(run())\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
             "a raw print in `main` went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {\n                return ExitCode::FAILURE;\n            }\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a second write to stderr in main went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a write through std::io::Write in main went unseen"
         );
     }
 
@@ -2003,6 +2030,210 @@ mod tests {
             assert!(
                 !refresh_supplies_the_process_snapshot(&injected),
                 "{what} went unseen"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        const CHILD_MODE: &str = "PR576_CLI_DETACHED_STDERR_CHILD";
+        const CHILD_REPO: &str = "PR576_CLI_DETACHED_STDERR_REPO";
+
+        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            let repo = PathBuf::from(std::env::var_os(CHILD_REPO).expect("child repo"));
+            std::env::set_current_dir(&repo).expect("chdir repo");
+            let cli = Cli::try_parse_from(["upstroke", "run", "plan.md"]).expect("parse cli");
+            let outcome = run_wired(cli.command, &mut upstroke::agent::proc::NoHooks);
+            let close = mode == "closed";
+            if close {
+                let err = outcome
+                    .as_ref()
+                    .expect_err("closing stderr after detached prompt must return Err");
+                let text = format!("{err:#}");
+                assert!(
+                    text.contains("standard error"),
+                    "expected standard error write failure, got: {text}"
+                );
+                let _ = report_exit(outcome);
+                std::process::exit(1);
+            } else {
+                assert!(
+                    outcome.is_ok(),
+                    "open-stderr control should park cleanly, got: {:?}",
+                    outcome.as_ref().err()
+                );
+                let _ = report_exit(outcome);
+                std::process::exit(i32::from(EXIT_PARKED));
+            }
+        }
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for close in [false, true] {
+            let work = TempDir(std::env::temp_dir().join(format!(
+                "upstroke-pr576-cli-stderr-{}-{}",
+                if close { "closed" } else { "open" },
+                upstroke::ulid::ulid()
+            )));
+            let root = &work.0;
+            let repo = root.join("repo");
+            let home = root.join("home");
+            std::fs::create_dir_all(&repo).expect("create repo");
+            std::fs::create_dir_all(&home).expect("create home");
+
+            let stub = root.join("claude");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   --version) echo '2.1.0' ;;\n\
+                   --help) echo '-p --output-format --model --settings --setting-sources --permission-mode --effort low medium high xhigh max' ;;\n\
+                   *'auth status'*) echo '{\"loggedIn\":true}' ;;\n\
+                   *) echo '{\"result\":\"UPSTROKE-QUESTION: Which widget?\"}' ;;\n\
+                 esac\n",
+            )
+            .expect("write stub claude");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            std::fs::write(
+                repo.join("plan.md"),
+                "## Implement widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nImplement it.\n",
+            )
+            .expect("write plan");
+            std::fs::write(
+                repo.join("upstroke.toml"),
+                "[routing]\nimplement = { chain = [\"mid\"] }\nreview = { enabled = false }\n\
+                 [[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n\
+                 [interaction]\nwait_on_block_secs = 1\n",
+            )
+            .expect("write config");
+
+            let path_env = format!("{}:/usr/bin:/bin", root.display());
+            for args in [
+                &["init", "-qb", "main"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@example.test"],
+                &["add", "."],
+                &["commit", "-qm", "seed"],
+            ] {
+                let st = ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env_clear()
+                    .env("PATH", &path_env)
+                    .env("HOME", &home)
+                    .env("TMPDIR", root)
+                    .env("LC_ALL", "C")
+                    .status()
+                    .expect("run git");
+                assert!(st.success(), "git {args:?} failed: {st}");
+            }
+
+            let mut child = ProcessCommand::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &home)
+                .env("TMPDIR", root)
+                .env("LC_ALL", "C")
+                .env(CHILD_MODE, if close { "closed" } else { "open" })
+                .env(CHILD_REPO, &repo)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn child");
+
+            let stderr = child.stderr.take().expect("child stderr");
+            let (tx, rx) = mpsc::channel::<Option<String>>();
+            let reader = std::thread::spawn(move || {
+                let mut buf = std::io::BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    match buf.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            let stop = close && line.contains("Nobody is attached to this run");
+                            let _ = tx.send(Some(line));
+                            if stop {
+                                // Drop `buf` (`ChildStderr`) immediately so the child's
+                                // stderr pipe closes while the detached wait is sleeping.
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let mut seen_prompt = false;
+            let mut captured = String::new();
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("timed out waiting for detached prompt (close={close}):\n{captured}");
+                }
+                match rx.recv_timeout(remaining) {
+                    Ok(Some(line)) => {
+                        captured.push_str(&line);
+                        if line.contains("Nobody is attached to this run") {
+                            seen_prompt = true;
+                            if close {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("timed out reading stderr (close={close}):\n{captured}");
+                    }
+                }
+            }
+            drop(rx);
+            let _ = reader.join();
+            let status = loop {
+                if let Some(st) = child.try_wait().expect("try_wait") {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!("child did not exit before deadline (close={close}):\n{captured}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert!(
+                seen_prompt,
+                "child never printed detached prompt (close={close}, status={status}):\n{captured}"
+            );
+            assert_eq!(
+                status.code(),
+                Some(if close { 1 } else { i32::from(EXIT_PARKED) }),
+                "unexpected exit code (close={close}):\n{captured}"
             );
         }
     }

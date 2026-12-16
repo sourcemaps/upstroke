@@ -32611,7 +32611,9 @@ fn detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wa
                 self.0.set(calls);
                 assert_eq!(calls, 1, "expected a single 1s sleep before budget expiry");
                 let mut stdout = std::io::stdout();
-                writeln!(stdout, "{READY}").expect("signal parent");
+                // Frame the marker with a leading newline because libtest prints
+                // `test <name> ... ` without a newline under RUST_TEST_THREADS=1.
+                writeln!(stdout, "\n{READY}").expect("signal parent");
                 stdout.flush().expect("flush signal");
                 std::io::stdin()
                     .read_exact(&mut [0])
@@ -32663,19 +32665,50 @@ fn detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wa
         .stderr(Stdio::piped())
         .spawn()
         .expect("start child");
-    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(Some(line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let mut seen_ready = false;
     let mut captured_stdout = String::new();
     loop {
-        let mut line = String::new();
-        let n = stdout.read_line(&mut line).expect("read child stdout");
-        if n == 0 {
-            break;
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for child readiness marker:\n{captured_stdout}");
         }
-        captured_stdout.push_str(&line);
-        if line.trim() == READY {
-            seen_ready = true;
-            break;
+        match rx.recv_timeout(remaining) {
+            Ok(Some(line)) => {
+                captured_stdout.push_str(&line);
+                let trimmed = line.trim();
+                if trimmed == READY || trimmed.ends_with(READY) {
+                    seen_ready = true;
+                    break;
+                }
+            }
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out reading child readiness marker:\n{captured_stdout}");
+            }
         }
     }
     assert!(
@@ -32689,8 +32722,23 @@ fn detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wa
         .expect("child stdin")
         .write_all(b"g")
         .expect("resume child");
-    let _ = stdout.read_to_string(&mut captured_stdout);
-    let status = child.wait().expect("wait for child");
+    while let Ok(Some(line)) =
+        rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+    {
+        captured_stdout.push_str(&line);
+    }
+    let _ = reader.join();
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait for child") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child did not exit before deadline:\n{captured_stdout}");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
     assert!(
         status.success(),
         "closing stderr during wait failed ({status}):\n{captured_stdout}"
