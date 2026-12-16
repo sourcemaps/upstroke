@@ -8,7 +8,9 @@ row is its permanent record (below), and it is outside this directory and the re
 sweep. `deferred` findings, `security-trust` findings, P3 `accepted-risk` findings from
 uncategorised reviews, and P2+ `accepted-risk` findings are filed here.
 
-**When a finding is resolved, delete the file.** This directory is the tracked open-finding queue
+**When a finding is resolved — or retired by an owner-directed sweep of unwitnessed,
+non-mandatory-standard-breaching P3s under `MAINTAINING.md` (*Tech debt sweeps*) — delete the
+file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and
 nothing to filter.
 
@@ -113,7 +115,7 @@ A deleted finding is not lost. Three things outlive it:
   its disposition, including the ones fixed before merge. That table is validated by
   `validate-pr-body.sh` and `validate-pr-ledger-evidence.sh` and is the auditable record.
 - **Git history.** `git log --diff-filter=D -- findings/ reviews/findings/` lists every finding
-  ever closed, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
+  ever closed or retired by an owner-directed P3 sweep, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
   `reviews/findings/` until 2026-09-12, so a finding closed before then was deleted from the old
   path and `-- findings/` alone cannot see it: on this history the two-prefix query names 75
   closures and the one-prefix query names 1, and the closure of
