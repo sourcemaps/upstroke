@@ -3,12 +3,12 @@ use super::*;
 // ---------------------------------------------------------------------------
 // The scratch guard itself
 //
-// The emit test fixtures own a run-directory tree for the length of one test. These
-// measure that ownership: that a root is taken rather than found, that a
+// The emit test fixtures own a run-directory tree for the length of one test.
+// These measure that ownership: that a root is taken rather than found, that a
 // creation which fails part-way still leaves a guard over what it did create,
-// that both exits reclaim, that a reclaim which fails is reported on the normal
-// path and suppressed on the unwinding one, and that an absence claim is proof
-// rather than a stat that declined to answer.
+// that a reclaim which fails is reported on the normal path, and that an
+// absence claim is proof rather than a stat that declined to answer (reclaim
+// on an unwind and suppression while unwinding stay in `tests.rs`).
 // ---------------------------------------------------------------------------
 
 /// Two acquisitions under one tag get two roots, and neither touches the other.
@@ -376,8 +376,8 @@ fn confirmed_absence_is_proof_rather_than_a_stat_that_declined_to_answer() {
 /// order, so the guard runs after `log` — which holds an open handle on
 /// `events.jsonl` inside the very tree being removed. Windows refuses to remove
 /// a directory while a handle beneath it is open, so the wrong field order
-/// turns every fixture drop on that host into a failed reclaim, which this
-/// file's `Drop` raises.
+/// turns every fixture drop on that host into a failed reclaim, which
+/// `OwnedTree`'s `Drop` raises.
 ///
 /// On Linux this passes under either order; it is the Windows leg of the matrix
 /// that measures it, which is stated rather than claimed.

@@ -1187,12 +1187,13 @@ fn a_refusal_before_the_append_was_entered_does_not_run_the_protocol() {
 // ---------------------------------------------------------------------------
 // The scratch guard itself
 //
-// Everything above owns a run-directory tree for the length of one test. These
-// measure that ownership: that a root is taken rather than found, that a
-// creation which fails part-way still leaves a guard over what it did create,
-// that both exits reclaim, that a reclaim which fails is reported on the normal
-// path and suppressed on the unwinding one, and that an absence claim is proof
-// rather than a stat that declined to answer.
+// Everything above owns a run-directory tree for the length of one test. The
+// two tests below measure reclaim on both exits and suppression while
+// unwinding; `scratch_guard` measures the rest of that ownership (that a root
+// is taken rather than found, that a creation which fails part-way still
+// leaves a guard over what it did create, that a failed reclaim is reported on
+// the normal path, and that an absence claim is proof rather than a stat that
+// declined to answer).
 // ---------------------------------------------------------------------------
 
 /// The payload of a caught panic, as a string.
