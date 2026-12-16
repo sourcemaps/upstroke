@@ -48,7 +48,8 @@ source, documentation, workflows, release machinery and this file.
    Earlier history: from 2026-09-01 to 2026-11-20 the Windows suite ran on ephemeral self-hosted
    guests until their retirement on 2026-11-20; from 2026-11-25 to 2026-12-15 each hosted shard
    compiled independently (5 Linux, 12 macOS, 22 Windows) and partitioned libtest with
-   hand-maintained `--skip` test-name prefix tables and `RUSTC_BOOTSTRAP=1` `--report-time`.
+   hand-maintained `--skip` test-name prefix tables (with `RUSTC_BOOTSTRAP=1` `--report-time` on
+   Windows).
 
    A Windows-only failure that does not follow the change is a test whose outcome depends on
    the runner, which is repaired in the test, not dismissed as the machine's.
@@ -58,7 +59,9 @@ source, documentation, workflows, release machinery and this file.
    without a ruling when all of these hold:
 
    1. One test failed, in one job, and any other job that did not pass was cancelled by GitHub
-      without a runner; or no test failed and every job that did not pass was cancelled by GitHub.
+      without a runner or skipped because a `build-tests-*` job it needed did not pass; or no test
+      failed and every job that did not pass was cancelled by GitHub (or skipped because a
+      `build-tests-*` job cancelled by GitHub did not pass).
    2. A job with a failed test ended inside its time limit and, where its leg has a passing-test
       floor, met it.
    3. The diff (`git diff origin/master...HEAD`) changes no line other than comments in the failing

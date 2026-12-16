@@ -378,6 +378,7 @@ fn windows_suite_wait_complaints(script: &str) -> Vec<&'static str> {
          image's {GOLDEN_IMAGE_TOOLCHAIN}: a compiler was chosen by something other than this \
          workflow\" }}"
     );
+    let paths = "$out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $nextest = Join-Path $env:RUNNER_TEMP 'nextest-bin\\cargo-nextest.exe'; $archive = Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst'";
     let catches = "catch { if ($code -ne 0) { \"reading the suite's output or listing the processes it left failed: $_\" } else { throw } }";
     let run_prefix = "$suite = Start-Process -FilePath $nextest -ArgumentList \"nextest run --profile ci --color never --archive-file `\"$archive`\" --workspace-remap `\"$env:GITHUB_WORKSPACE`\" --partition count:${{ matrix.partition }}\" ";
     let lines: Vec<&str> = script.lines().collect();
@@ -428,17 +429,24 @@ fn windows_suite_wait_complaints(script: &str) -> Vec<&'static str> {
     }
     let starts = script.to_ascii_lowercase().matches("start-process").count();
     let opens_whole = lines.first().copied() == Some(questions)
-        && lines.get(1).copied() == Some(refusal.as_str());
-    let invokes_cargo_after_check = lines.iter().skip(2).any(|line| {
-        line.replace("cargo-nextest.exe", "")
-            .to_ascii_lowercase()
-            .contains("cargo")
+        && lines.get(1).copied() == Some(refusal.as_str())
+        && lines.get(2).copied() == Some(paths);
+    let extra_runner_invocation = lines.iter().enumerate().skip(3).any(|(index, line)| {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("cargo") {
+            return true;
+        }
+        if Some(index) == run_at {
+            lower.matches("$nextest").count() != 1 || lower.matches("nextest run").count() != 1
+        } else {
+            lower.contains("$nextest") || lower.contains("nextest run")
+        }
     });
-    if !opens_whole || starts != 1 || invokes_cargo_after_check {
+    if !opens_whole || starts != 1 || extra_runner_invocation {
         out.push(
-            "is not the compiler check on lines 1-2 followed by exactly one `Start-Process` \
-             running nextest and no extra `cargo` invocation (so the suite cannot run twice or \
-             recompile on the shard)",
+            "is not the compiler check and path bindings on lines 1-3 followed by exactly one \
+             `Start-Process` running nextest and no extra `cargo` or nextest invocation (so the \
+             suite cannot run twice or recompile on the shard)",
         );
     }
     let after = |offset: usize| run_at.and_then(|at| lines.get(at + offset).copied());
@@ -519,6 +527,10 @@ pub(super) fn the_windows_suite_checks_refuse_a_second_run_and_a_masked_exit() {
         .lines()
         .find(|line| line.contains("$suite = Start-Process"))
         .expect("shard witness has `$suite = Start-Process`");
+    let paths_line = script
+        .lines()
+        .nth(2)
+        .expect("shard witness binds log, nextest, and archive paths on line 3");
     let replaced = |text: &str, from: &str, to: &str| -> String {
         assert_eq!(
             text.matches(from).count(),
@@ -547,6 +559,46 @@ pub(super) fn the_windows_suite_checks_refuse_a_second_run_and_a_masked_exit() {
         (
             "a second Start-Process running nextest",
             format!("{script}{run_line}\n"),
+            twice,
+        ),
+        (
+            "a direct `& $nextest nextest run` prepended before the counted Start-Process",
+            replaced(
+                script,
+                run_line,
+                &format!(
+                    "& $nextest nextest run --profile ci --archive-file \"$archive\" --workspace-remap \"$env:GITHUB_WORKSPACE\" --partition count:${{{{ matrix.partition }}}}\n{run_line}"
+                ),
+            ),
+            twice,
+        ),
+        (
+            "a direct Join-Path `cargo-nextest.exe` call prepended before the counted Start-Process",
+            replaced(
+                script,
+                run_line,
+                &format!(
+                    "& (Join-Path $env:RUNNER_TEMP 'nextest-bin\\cargo-nextest.exe') nextest run --profile ci --archive-file \"$archive\" --workspace-remap \"$env:GITHUB_WORKSPACE\" --partition count:${{{{ matrix.partition }}}}\n{run_line}"
+                ),
+            ),
+            twice,
+        ),
+        (
+            "a direct `& $nextest nextest run` appended onto line 3's path bindings",
+            replaced(
+                script,
+                paths_line,
+                &format!("{paths_line}; & $nextest nextest run --profile ci"),
+            ),
+            twice,
+        ),
+        (
+            "a second `& $nextest nextest run` appended onto the Start-Process line",
+            replaced(
+                script,
+                run_line,
+                &format!("{run_line}; & $nextest nextest run --profile ci"),
+            ),
             twice,
         ),
         (

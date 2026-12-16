@@ -1301,4 +1301,97 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         replacement: "    needs: [classify, lint, lint-windows, lint-macos, msrv, build-tests-linux, build-tests-macos, build-tests-windows, test-linux, test-macos, test-windows-hosted]\n",
         refused_as: "aggregate-needs",
     },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPTURE-STEP-DISABLED",
+        escape: "a step-level `if: false` on `build-tests-macos`'s host acceptance capture skips the capture while reporting success",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Capture the native host acceptance record\n",
+        replacement: "      - name: Capture the native host acceptance record\n\
+                      \x20       if: false\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPTURE-STEP-ABSOLVED",
+        escape: "`continue-on-error: true` on `build-tests-macos`'s host acceptance capture absolves a failed capture",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Capture the native host acceptance record\n",
+        replacement: "      - name: Capture the native host acceptance record\n\
+                      \x20       continue-on-error: true\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-STEP-DISABLED",
+        escape: "a step-level `if: false` on `build-tests-macos`'s container capability observation skips the observation while reporting success",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Capture the container capability observation\n",
+        replacement: "      - name: Capture the container capability observation\n\
+                      \x20       if: false\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-STEP-RUN-WHEN-NOT-CANCELLED",
+        escape: "`if: ${{ !cancelled() }}` on `build-tests-macos`'s container capability observation lets it run even after an earlier capture failure",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Capture the container capability observation\n",
+        replacement: "      - name: Capture the container capability observation\n\
+                      \x20       if: ${{ !cancelled() }}\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-STEP-ABSOLVED",
+        escape: "`continue-on-error: true` on `build-tests-macos`'s container capability observation absolves a failed observation",
+        job: Some("build-tests-macos"),
+        anchor: "      - name: Capture the container capability observation\n",
+        replacement: "      - name: Capture the container capability observation\n\
+                      \x20       continue-on-error: true\n",
+        refused_as: "unexpected-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-RUST-VERSION-MOVED",
+        escape: "moving `Record Rust version` away from step 2 breaks the step-index pin immediately after `Install Rust`",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Record Rust version\n",
+        replacement: "      - name: Extra cache before version\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
+                      \x20     - name: Record Rust version\n",
+        refused_as: "build-tests-outputs",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-NEXTEST-SEPARATED-FROM-ARCHIVE",
+        escape: "inserting a pinned step between `Install cargo-nextest` and `Build test archive` breaks install-to-archive adjacency",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Build test archive\n",
+        replacement: "      - name: Extra cache before archive\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
+                      \x20     - name: Build test archive\n",
+        refused_as: "build-tests-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-UPLOAD-SEPARATED-FROM-CAPABILITY",
+        escape: "inserting a pinned step between `Capture the container capability observation` and `Upload test archive` breaks observation-to-upload adjacency",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Upload test archive\n",
+        replacement: "      - name: Extra cache before upload\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
+                      \x20     - name: Upload test archive\n",
+        refused_as: "build-tests-upload",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-DOWNLOAD-SEPARATED-FROM-SHARD",
+        escape: "inserting a pinned step between `Download test archive` and `Run test shard` breaks download-to-shard adjacency",
+        job: Some("test-linux"),
+        anchor: "      - name: Run test shard\n",
+        replacement: "      - name: Extra cache before shard\n\
+                      \x20       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2\n\
+                      \x20     - name: Run test shard\n",
+        refused_as: "test-job-download",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CLIPPY-COMPONENT-DROPPED",
+        escape: "`build-tests-linux` drops `components: clippy` from `Install Rust`",
+        job: Some("build-tests-linux"),
+        anchor: "          components: clippy\n",
+        replacement: "",
+        refused_as: "build-tests-toolchain",
+    },
 ];

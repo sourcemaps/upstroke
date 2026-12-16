@@ -731,7 +731,9 @@ jobs:
       - run: bash .github/scripts/test-pr-ledger-evidence.sh
       - run: bash .github/scripts/test-docs-consistency.sh
       # The audit gate's decode probe reads CPython's own bytecode, and every
-      # answer the gate asserts of it was measured on CPython 3.12.
+      # answer the gate asserts of it was measured on CPython 3.12. Moving the
+      # version re-measures the gate's expectations in the same change. The
+      # workflow oracle allows this action one input.
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
@@ -741,7 +743,11 @@ jobs:
   # the external rule pointed at an aggregate means adding a platform or
   # splitting a gate cannot silently leave GitHub protecting yesterday's job
   # names. `always()` makes a failed or cancelled dependency produce a failed
-  # aggregate instead of a missing required check that never settles.
+  # aggregate instead of a missing required check that never settles. What
+  # GitHub gives a matrix whose leg did not finish is observed: a leg GitHub
+  # cancelled without a runner made its matrix `abandoned` and the aggregate
+  # red. A `success` reported over an unfinished leg is what the rule cannot
+  # refuse.
   merge-gate:
     name: upstroke-ci
     if: always()
