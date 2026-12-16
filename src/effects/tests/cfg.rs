@@ -969,7 +969,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "topology/effects/tests/bijection.rs",
         "topology/effects/tests/inventory.rs",
         "topology/effects/tests/registry.rs",
-        "topology/effects/tests/residue.rs",
+        "topology/effects/tests/self_test.rs",
         "topology/fold/tests.rs",
         "topology/fold/tests/amend.rs",
         "topology/fold/tests/outcome.rs",

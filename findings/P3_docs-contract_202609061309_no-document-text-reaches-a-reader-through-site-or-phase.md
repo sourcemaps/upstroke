@@ -45,7 +45,9 @@ phase fields are wanted as typed values (which is what the same paragraph's
 first sentence asks of `BijectionFailure`), retype them as `EffectSiteId` and
 `EntryPhase`. The message text is unchanged by the retyping — both implement
 `Display` and every `#[error]` format string uses `{site}` and `{phase}` — and
-no test in the tree constructs or reads those fields (all 39 `RegistryError::`
-sites in `src/topology/effects/tests.rs` match with `{ .. }`), so the change is
+no test in the tree constructs or reads those fields (all 45 `RegistryError::`
+match sites in `src/topology/effects/tests/registry.rs` (36) and
+`src/topology/effects/tests/self_test.rs` (9) ignore `site` and `phase` with
+`..`), so the change is
 confined to the one file. Do the design sentence and the code in the same change,
 per §13.

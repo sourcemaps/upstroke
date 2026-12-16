@@ -10,7 +10,7 @@ mod inventory;
 #[cfg(test)]
 mod registry;
 #[cfg(test)]
-mod residue;
+mod self_test;
 
 // -----------------------------------------------------------------------
 // The independent tables
@@ -585,133 +585,6 @@ fn attribute_map() -> BTreeMap<&'static str, (ResourceRow, FaultRow, SiteScope, 
 }
 
 // -----------------------------------------------------------------------
-// Rows, fault rows, scope, adjacency
-// -----------------------------------------------------------------------
-
-#[test]
-fn every_site_carries_the_row_fault_row_scope_and_adjacency_the_design_gives_it() {
-    let table = attribute_map();
-    let sites = EffectSiteId::all();
-    assert_eq!(
-        table.len(),
-        sites.len(),
-        "the expected-attribute table and the inventory are different sizes"
-    );
-    for site in &sites {
-        let name = site.name();
-        let (row, fault, scope, adjacent) = *table
-            .get(name.as_str())
-            .unwrap_or_else(|| panic!("{name} has no expected-attribute row"));
-        assert_eq!(site.row(), row, "{name} row");
-        assert_eq!(site.fault_row(), fault, "{name} fault row");
-        assert_eq!(site.scope(), scope, "{name} scope");
-        assert_eq!(site.adjacent(), adjacent, "{name} adjacency");
-    }
-    // Total in the other direction too: a table row naming a site that
-    // does not exist is a table that stopped describing the enums.
-    for name in table.keys() {
-        EffectSiteId::from_name(name)
-            .unwrap_or_else(|error| panic!("expected-attribute table: {error}"));
-    }
-}
-
-#[test]
-fn the_adjacency_vocabulary_is_the_logs_vocabulary() {
-    // A1 froze the twenty-four tags; this module mirrors them, and the
-    // mirror is checked rather than assumed. A tag renamed in `events.rs`
-    // has to break here.
-    assert_eq!(DurableEvent::ALL.len(), TOPOLOGY_EVENT_KINDS.len());
-    for (mine, theirs) in DurableEvent::ALL.iter().zip(TOPOLOGY_EVENT_KINDS.iter()) {
-        assert_eq!(&mine.kind(), theirs, "the vocabularies diverged");
-    }
-    // Every adjacency names one of them.
-    for site in EffectSiteId::all() {
-        if let Some(kind) = site.adjacent().event() {
-            assert!(
-                TOPOLOGY_EVENT_KINDS.contains(&kind.kind()),
-                "{site} is ordered against `{kind}`, which the log never writes"
-            );
-        }
-    }
-    // Exactly the Event group and the two husk-removal sites have no
-    // adjacency: an append site *is* the event, and a census runs outside
-    // any run's log.
-    let unordered: BTreeSet<String> = EffectSiteId::all()
-        .into_iter()
-        .filter(|site| site.adjacent() == Adjacent::None)
-        .map(|site| site.name())
-        .collect();
-    let mut expected: BTreeSet<String> = EventSite::ALL
-        .iter()
-        .map(|site| EffectSiteId::Event(*site).name())
-        .collect();
-    expected.insert("RunDir.RemovePrivateHusk".to_owned());
-    expected.insert("RunDir.RemovePublicHusk".to_owned());
-    assert_eq!(unordered, expected);
-}
-
-#[test]
-fn the_observable_orders_are_the_ones_the_adjacency_admits() {
-    // Crossed over every site rather than sampled: the relation is
-    // "`Before` admits effect-before-event, `After` admits
-    // event-before-effect, no adjacency admits neither", and a site that
-    // broke it would be one whose registry entry could carry an order the
-    // design never produced.
-    let mut before = 0;
-    let mut after = 0;
-    let mut neither = 0;
-    for site in EffectSiteId::all() {
-        match site.adjacent() {
-            Adjacent::Before(_) => {
-                assert_eq!(
-                    site.observable_orders(),
-                    &[ObservableOrder::EffectBeforeEvent],
-                    "{site}"
-                );
-                before += 1;
-            }
-            Adjacent::After(_) => {
-                assert_eq!(
-                    site.observable_orders(),
-                    &[ObservableOrder::EventBeforeEffect],
-                    "{site}"
-                );
-                after += 1;
-            }
-            Adjacent::None => {
-                assert!(site.observable_orders().is_empty(), "{site}");
-                neither += 1;
-            }
-        }
-    }
-    // All three arms are populated, so the crossing is a crossing.
-    assert!(
-        before > 0 && after > 0 && neither > 0,
-        "{before}/{after}/{neither}"
-    );
-}
-
-#[test]
-fn a_site_name_no_group_declares_is_refused() {
-    for name in [
-        "RunDir.NoSuchSite",
-        "NoSuchGroup.CreatePublicDir",
-        "CreatePublicDir",
-        "RunDir.createpublicdir",
-        "RunDir.CreatePublicDir ",
-        "",
-    ] {
-        let error = EffectSiteId::from_name(name).expect_err("must be refused");
-        assert_eq!(error.name, name);
-        assert!(error.to_string().contains(name), "{error}");
-    }
-    // And the round trip holds for every real one.
-    for site in EffectSiteId::all() {
-        assert_eq!(EffectSiteId::from_name(&site.name()), Ok(site));
-    }
-}
-
-// -----------------------------------------------------------------------
 // ST-07: the framework self-test
 //
 // A synthetic exercise — nothing here performs an effect — of the whole
@@ -1044,160 +917,6 @@ fn self_test_registry(host: Host) -> Vec<RegistryEntry> {
     registry.entries().to_vec()
 }
 
-#[test]
-fn a_point_and_a_mode_are_one_coverage_coordinate_and_not_two_axes() {
-    // `completeness_rule` requires "every parent-side sub-effect point (in
-    // every injection mode it supports) ... observed executed at least
-    // once". The unit of coverage is the pair, and the suite only ever
-    // recorded matrices in which the pair happened to be recoverable from
-    // its halves: drive both points in both modes and a harness that
-    // reports the Cartesian product of the points it saw and the modes it
-    // saw is indistinguishable from one that keeps them together, and a
-    // harness whose `Synced` queries silently answer for `Written` is
-    // indistinguishable too.
-    //
-    // Both mutations die on an *asymmetric* matrix: one where the set of
-    // observed points and the set of observed modes have a product
-    // strictly larger than what was observed.
-    let site = EffectSiteId::Event(EventSite::AppendFirst);
-    let written = SubEffectPoint::Written;
-    let synced = SubEffectPoint::Synced;
-    let kill = InjectionMode::Kill;
-    let err = InjectionMode::ErrorReturn;
-    let at = |point, mode| HookPhase::Point { point, mode };
-    let fire = |harness: &mut HookHarness, point, mode| {
-        harness.arm(site, point, mode).expect("a legal arming");
-        harness.hook(site, at(point, mode));
-        harness.disarm();
-    };
-
-    // (a) One cell. Its own row and its own column stay empty, which is
-    //     what a per-point or per-mode record cannot say.
-    let mut one = HookHarness::new();
-    fire(&mut one, written, kill);
-    assert!(one.observed(site, at(written, kill)));
-    assert_eq!(one.count(site, at(written, kill)), 1);
-    for (point, mode) in [(written, err), (synced, kill), (synced, err)] {
-        assert!(
-            !one.observed(site, at(point, mode)),
-            "{point}/{mode:?} was reported present after only Written/Kill ran"
-        );
-        assert_eq!(one.count(site, at(point, mode)), 0, "{point}/{mode:?}");
-    }
-    assert_eq!(one.coverage().len(), 1, "{:?}", one.coverage());
-    assert_eq!(one.executions(), 1);
-
-    // (b) The anti-diagonal. Points {Written, Synced} and modes {Kill,
-    //     ErrorReturn} were each observed, and the two cells that were not
-    //     observed are exactly the ones their product invents.
-    let mut diagonal = HookHarness::new();
-    fire(&mut diagonal, written, kill);
-    fire(&mut diagonal, synced, err);
-    assert!(diagonal.observed(site, at(written, kill)));
-    assert!(
-        diagonal.observed(site, at(synced, err)),
-        "a Synced query answered about Written"
-    );
-    assert!(
-        !diagonal.observed(site, at(written, err)),
-        "an unobserved cell was reported present by the product of its axes"
-    );
-    assert!(
-        !diagonal.observed(site, at(synced, kill)),
-        "an unobserved cell was reported present by the product of its axes"
-    );
-    assert_eq!(diagonal.coverage().len(), 2, "{:?}", diagonal.coverage());
-    let recorded: BTreeSet<String> = diagonal
-        .coverage()
-        .iter()
-        .map(|seen| seen.phase.to_string())
-        .collect();
-    assert_eq!(
-        recorded,
-        BTreeSet::from(["Written/kill".to_owned(), "Synced/error-return".to_owned()])
-    );
-
-    // (c) The other anti-diagonal, so neither cell of the pair is the one
-    //     that happens to be reachable by a mutation's fallback.
-    let mut mirrored = HookHarness::new();
-    fire(&mut mirrored, written, err);
-    fire(&mut mirrored, synced, kill);
-    assert!(mirrored.observed(site, at(written, err)));
-    assert!(mirrored.observed(site, at(synced, kill)));
-    assert!(!mirrored.observed(site, at(written, kill)));
-    assert!(!mirrored.observed(site, at(synced, err)));
-
-    // (d) Reachability is the same coordinate and the same claim: walking
-    //     past Synced in one mode does not report the other mode reached.
-    let mut reached = HookHarness::new();
-    reached.hook(site, at(synced, kill));
-    assert!(reached.reached_point(site, synced, kill));
-    assert!(!reached.reached_point(site, synced, err));
-    assert!(!reached.reached_point(site, written, kill));
-
-    // (e) And the bijection reads the coordinate, not the axes: with a
-    //     complete registry and the anti-diagonal harness, the two absent
-    //     cells are the two reported unobserved — by name, so a checker
-    //     that reported the wrong pair fails here too.
-    let host = Host::current();
-    let inventory = vec![site];
-    let entries: Vec<RegistryEntry> = [
-        EntryPhase::Before,
-        EntryPhase::After,
-        EntryPhase::Point {
-            point: written,
-            mode: kill,
-        },
-        EntryPhase::Point {
-            point: written,
-            mode: err,
-        },
-        EntryPhase::Point {
-            point: SubEffectPoint::WrittenFull,
-            mode: err,
-        },
-        EntryPhase::Point {
-            point: synced,
-            mode: kill,
-        },
-        EntryPhase::Point {
-            point: synced,
-            mode: err,
-        },
-    ]
-    .into_iter()
-    .map(|phase| hook_entry(site, phase))
-    .collect();
-
-    let mut harness = HookHarness::new();
-    harness.hook(site, HookPhase::Before);
-    harness.hook(site, HookPhase::After);
-    fire(&mut harness, written, kill);
-    fire(&mut harness, synced, err);
-    fire(&mut harness, SubEffectPoint::WrittenFull, err);
-    let unobserved: BTreeSet<HookPhase> = check_bijection(&inventory, &harness, &entries, host)
-        .into_iter()
-        .filter_map(|failure| match failure {
-            BijectionFailure::Unobserved { phase, .. } => Some(phase),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        unobserved,
-        BTreeSet::from([
-            HookPhase::Point {
-                point: written,
-                mode: err,
-            },
-            HookPhase::Point {
-                point: synced,
-                mode: kill,
-            },
-        ]),
-        "the bijection did not report exactly the two coordinates that did not run"
-    );
-}
-
 // -----------------------------------------------------------------------
 // effect_sites.json and the wire forms
 // -----------------------------------------------------------------------
@@ -1263,6 +982,116 @@ fn the_generated_inventory_describes_every_site_and_invents_none() {
     assert_eq!(modules.len(), 7, "{modules:?}");
 }
 
+/// Every JSON pointer in `value` that addresses an object.
+fn object_pointers(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            out.push(prefix.to_owned());
+            for (key, child) in map {
+                let escaped = key.replace('~', "~0").replace('/', "~1");
+                object_pointers(child, &format!("{prefix}/{escaped}"), out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                object_pointers(child, &format!("{prefix}/{index}"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_reachable_object_of_both_wire_forms_refuses_an_unknown_field() {
+    // Strictness applied recursively and *proved* recursively: rather than
+    // naming the types that carry `deny_unknown_fields`, this walks the
+    // serialized documents and injects a key at every object node there
+    // is. A type reachable only through a payload — the shape A1's review
+    // found unprotected — is a node here like any other.
+    let mut checked = 0;
+
+    let inventory = serde_json::to_value(effect_sites()).expect("serialize");
+    let mut pointers = Vec::new();
+    object_pointers(&inventory, "", &mut pointers);
+    assert!(pointers.len() > 100, "{}", pointers.len());
+    for pointer in &pointers {
+        let mut document = inventory.clone();
+        document
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("an object pointer addresses an object")
+            .insert("upstroke_unknown_probe".to_owned(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<Vec<EffectSiteExport>>(document).is_err(),
+            "effect_sites.json accepted an unknown field at `{pointer}`"
+        );
+        checked += 1;
+    }
+
+    // The registry's own document, built to contain every variant that has
+    // an object form: all five phases, all three evidence shapes, both
+    // orders, and a residue entry with its synthetic and sampling records.
+    let mut entries = self_test_registry(Host::current());
+    entries.push(hook_entry(
+        EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+        EntryPhase::Point {
+            point: SubEffectPoint::IdUnread,
+            mode: InjectionMode::Kill,
+        },
+    ));
+    let shapes: BTreeSet<String> = entries
+        .iter()
+        .map(|entry| format!("{}", entry.phase))
+        .collect();
+    assert!(shapes.len() >= 5, "{shapes:?}");
+    let registry = serde_json::to_value(&entries).expect("serialize");
+    let mut pointers = Vec::new();
+    object_pointers(&registry, "", &mut pointers);
+    assert!(pointers.len() > 60, "{}", pointers.len());
+    for pointer in &pointers {
+        let mut document = registry.clone();
+        document
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("an object pointer addresses an object")
+            .insert("upstroke_unknown_probe".to_owned(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<Vec<RegistryEntry>>(document).is_err(),
+            "registry.json accepted an unknown field at `{pointer}`"
+        );
+        checked += 1;
+    }
+
+    // The coverage record the harness produces is the third document a
+    // gate attaches, and it is walked too.
+    let mut harness = HookHarness::new();
+    for site in self_test_inventory() {
+        if site.skipped_on_fast_path() || !site.scope().is_claimed() {
+            continue;
+        }
+        drive(&mut harness, site, Host::current());
+    }
+    let coverage = serde_json::to_value(harness.coverage()).expect("serialize");
+    let mut pointers = Vec::new();
+    object_pointers(&coverage, "", &mut pointers);
+    assert!(pointers.len() > 20, "{}", pointers.len());
+    for pointer in &pointers {
+        let mut document = coverage.clone();
+        document
+            .pointer_mut(pointer)
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("an object pointer addresses an object")
+            .insert("upstroke_unknown_probe".to_owned(), serde_json::json!(1));
+        assert!(
+            serde_json::from_value::<Vec<Observation>>(document).is_err(),
+            "the coverage record accepted an unknown field at `{pointer}`"
+        );
+        checked += 1;
+    }
+
+    assert!(checked > 200, "only {checked} object paths were probed");
+}
+
 #[test]
 fn the_wire_form_refuses_an_entry_naming_a_site_the_enums_do_not_declare() {
     // `completeness_rule`: "entries for sites absent from the enums are
@@ -1292,4 +1121,24 @@ fn the_wire_form_refuses_an_entry_naming_a_site_the_enums_do_not_declare() {
     let inventory = effect_sites_json().expect("serialize");
     let forged = inventory.replace("Lock.ObserveCleanupHold", "Lock.ObserveCleanupLease");
     assert!(serde_json::from_str::<Vec<EffectSiteExport>>(&forged).is_err());
+}
+
+#[test]
+fn the_coverage_record_round_trips_and_names_its_phases() {
+    let host = Host::current();
+    let harness = self_test_harness(host);
+    let json = serde_json::to_string(harness.coverage()).expect("serialize");
+    let back: Vec<Observation> = serde_json::from_str(&json).expect("round-trips");
+    assert_eq!(back, harness.coverage());
+    assert!(json.contains(r#""phase":"before""#), "{json:.300}");
+    assert!(json.contains(r#""phase":"after""#));
+    assert!(
+        json.contains(r#""point":{"point":"sync_prefix","mode":"error_return"}"#),
+        "{json}"
+    );
+    // Nothing in the record can name a residue class: the type has no
+    // variant for one, which is the first half of "a residue class is
+    // never counted as an executed hook".
+    assert!(!json.contains("residue"), "{json}");
+    assert!(!json.contains("object_internal"), "{json}");
 }

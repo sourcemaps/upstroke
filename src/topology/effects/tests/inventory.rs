@@ -222,6 +222,37 @@ fn every_group_names_the_funnel_module_the_design_confines_it_to() {
     }
 }
 
+// -----------------------------------------------------------------------
+// Rows, fault rows, scope, adjacency
+// -----------------------------------------------------------------------
+
+#[test]
+fn every_site_carries_the_row_fault_row_scope_and_adjacency_the_design_gives_it() {
+    let table = attribute_map();
+    let sites = EffectSiteId::all();
+    assert_eq!(
+        table.len(),
+        sites.len(),
+        "the expected-attribute table and the inventory are different sizes"
+    );
+    for site in &sites {
+        let name = site.name();
+        let (row, fault, scope, adjacent) = *table
+            .get(name.as_str())
+            .unwrap_or_else(|| panic!("{name} has no expected-attribute row"));
+        assert_eq!(site.row(), row, "{name} row");
+        assert_eq!(site.fault_row(), fault, "{name} fault row");
+        assert_eq!(site.scope(), scope, "{name} scope");
+        assert_eq!(site.adjacent(), adjacent, "{name} adjacency");
+    }
+    // Total in the other direction too: a table row naming a site that
+    // does not exist is a table that stopped describing the enums.
+    for name in table.keys() {
+        EffectSiteId::from_name(name)
+            .unwrap_or_else(|error| panic!("expected-attribute table: {error}"));
+    }
+}
+
 #[test]
 fn every_site_the_design_names_in_prose_exists_in_the_enums() {
     for name in NAMED_IN_THE_DESIGN {
@@ -434,6 +465,41 @@ fn every_fault_matrix_row_exists_and_the_ones_sites_use_are_used() {
 }
 
 #[test]
+fn the_adjacency_vocabulary_is_the_logs_vocabulary() {
+    // A1 froze the twenty-four tags; this module mirrors them, and the
+    // mirror is checked rather than assumed. A tag renamed in `events.rs`
+    // has to break here.
+    assert_eq!(DurableEvent::ALL.len(), TOPOLOGY_EVENT_KINDS.len());
+    for (mine, theirs) in DurableEvent::ALL.iter().zip(TOPOLOGY_EVENT_KINDS.iter()) {
+        assert_eq!(&mine.kind(), theirs, "the vocabularies diverged");
+    }
+    // Every adjacency names one of them.
+    for site in EffectSiteId::all() {
+        if let Some(kind) = site.adjacent().event() {
+            assert!(
+                TOPOLOGY_EVENT_KINDS.contains(&kind.kind()),
+                "{site} is ordered against `{kind}`, which the log never writes"
+            );
+        }
+    }
+    // Exactly the Event group and the two husk-removal sites have no
+    // adjacency: an append site *is* the event, and a census runs outside
+    // any run's log.
+    let unordered: BTreeSet<String> = EffectSiteId::all()
+        .into_iter()
+        .filter(|site| site.adjacent() == Adjacent::None)
+        .map(|site| site.name())
+        .collect();
+    let mut expected: BTreeSet<String> = EventSite::ALL
+        .iter()
+        .map(|site| EffectSiteId::Event(*site).name())
+        .collect();
+    expected.insert("RunDir.RemovePrivateHusk".to_owned());
+    expected.insert("RunDir.RemovePublicHusk".to_owned());
+    assert_eq!(unordered, expected);
+}
+
+#[test]
 fn an_adjacency_before_a_kind_is_not_the_adjacency_after_it() {
     // `effect_site_inventory.identity` requires adjacency to be "exactly
     // Before(kind), After(kind), or None" — so the direction is half the
@@ -547,6 +613,47 @@ fn observable_orders_of(adjacent: Adjacent) -> &'static [ObservableOrder] {
         Adjacent::After(_) => &[ObservableOrder::EventBeforeEffect],
         Adjacent::None => &[],
     }
+}
+
+#[test]
+fn the_observable_orders_are_the_ones_the_adjacency_admits() {
+    // Crossed over every site rather than sampled: the relation is
+    // "`Before` admits effect-before-event, `After` admits
+    // event-before-effect, no adjacency admits neither", and a site that
+    // broke it would be one whose registry entry could carry an order the
+    // design never produced.
+    let mut before = 0;
+    let mut after = 0;
+    let mut neither = 0;
+    for site in EffectSiteId::all() {
+        match site.adjacent() {
+            Adjacent::Before(_) => {
+                assert_eq!(
+                    site.observable_orders(),
+                    &[ObservableOrder::EffectBeforeEvent],
+                    "{site}"
+                );
+                before += 1;
+            }
+            Adjacent::After(_) => {
+                assert_eq!(
+                    site.observable_orders(),
+                    &[ObservableOrder::EventBeforeEffect],
+                    "{site}"
+                );
+                after += 1;
+            }
+            Adjacent::None => {
+                assert!(site.observable_orders().is_empty(), "{site}");
+                neither += 1;
+            }
+        }
+    }
+    // All three arms are populated, so the crossing is a crossing.
+    assert!(
+        before > 0 && after > 0 && neither > 0,
+        "{before}/{after}/{neither}"
+    );
 }
 
 #[test]
@@ -1019,7 +1126,9 @@ fn a_residue_class_is_not_a_hook_phase() {
     // The type says so: an `EntryPhase::Residue` has no hook phase, and a
     // hook phase has no residue class. This is the first of the two places
     // the framework refuses to count a class as an execution — the second
-    // is the format, below, which refuses the claim even when it is made.
+    // is the format, in
+    // `registry::a_residue_class_entry_with_an_executed_hook_claim_is_refused`,
+    // which refuses the claim even when it is made.
     let class = EntryPhase::Residue {
         class: ResidueClass::ObjectInternal,
     };
@@ -1126,724 +1235,21 @@ fn the_ledger_rows_hosts_and_classes_are_spelt_as_the_design_spells_them() {
 }
 
 #[test]
-fn the_framework_self_test_round_trips_through_enums_harness_and_registry() {
-    // ST-07's proof test for this slice, in one place: a site set out of
-    // the enums, driven through the harness in both injection modes, with
-    // a residue-class entry, checked by the bijection.
-    //
-    // Run for both hosts and not only for [`Host::current`]. The fixture,
-    // the harness and the check all take the host as a parameter, so a
-    // Linux box can build and check the Windows shape; leaving that to the
-    // Windows CI cell is how a self-test acquires a platform it has never
-    // been run against.
-    for host in Host::ALL.iter().copied() {
-        let inventory = self_test_inventory();
-        let harness = self_test_harness(host);
-        let entries = self_test_registry(host);
-        let failures = check_bijection(&inventory, &harness, &entries, host);
-        assert!(failures.is_empty(), "{host}: {failures:#?}");
+fn a_site_name_no_group_declares_is_refused() {
+    for name in [
+        "RunDir.NoSuchSite",
+        "NoSuchGroup.CreatePublicDir",
+        "CreatePublicDir",
+        "RunDir.createpublicdir",
+        "RunDir.CreatePublicDir ",
+        "",
+    ] {
+        let error = EffectSiteId::from_name(name).expect_err("must be refused");
+        assert_eq!(error.name, name);
+        assert!(error.to_string().contains(name), "{error}");
     }
-
-    let host = Host::current();
-    let inventory = self_test_inventory();
-    let harness = self_test_harness(host);
-    let entries = self_test_registry(host);
-
-    let failures = check_bijection(&inventory, &harness, &entries, host);
-    assert!(failures.is_empty(), "{failures:#?}");
-
-    // The exercise was real: both injection modes were executed, the
-    // kill-only point was executed in kill mode, and the sites a fast
-    // sequence skips executed in neither.
-    let append = EffectSiteId::Event(EventSite::AppendFirst);
-    for mode in InjectionMode::ALL {
-        for point in [SubEffectPoint::Written, SubEffectPoint::Synced] {
-            assert!(
-                harness.observed(append, HookPhase::Point { point, mode: *mode }),
-                "{append} {point} {mode:?}"
-            );
-        }
-    }
-    let commit_tree = EffectSiteId::Object(ObjectSite::CandidateCommitTree);
-    assert!(harness.observed(
-        commit_tree,
-        HookPhase::Point {
-            point: SubEffectPoint::IdUnread,
-            mode: InjectionMode::Kill,
-        }
-    ));
-    assert!(!harness.observed(
-        commit_tree,
-        HookPhase::Point {
-            point: SubEffectPoint::IdUnread,
-            mode: InjectionMode::ErrorReturn,
-        }
-    ));
-    // The three sites a fast publication skips ran on the stale-candidate
-    // path and in none of the fast sequences: both halves, because the
-    // no-execution record is a claim about the traces and not a claim that
-    // the site never runs. A suite that had never driven them would
-    // satisfy the second half by having no coverage at all.
-    for site in fast_path_skipped() {
-        assert!(
-            harness.touched(site),
-            "{site} was never driven, so its hook phases have no coverage"
-        );
-        for sequence in harness.fast_sequences() {
-            assert!(
-                !sequence.ran(site),
-                "{site} ran inside the fast sequence {}",
-                sequence.name()
-            );
-        }
-        for phase in HookPhase::PHASES {
-            assert!(harness.observed(site, *phase), "{site}/{phase}");
-        }
-    }
-    // The Legacy site was never driven and never entered, and the check
-    // passed anyway — `scope` says it carries no requirement.
-    let legacy = EffectSiteId::Event(EventSite::LegacyAppend);
-    assert!(!harness.touched(legacy));
-    assert!(!entries.iter().any(|entry| entry.site == legacy));
-}
-
-/// The shape of the self-test fixture on one host: how many entries it
-/// holds and how many distinct values each field the format reads takes
-/// across them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FixtureShape {
-    entries: usize,
-    order: usize,
-    fault_row: usize,
-    rows: usize,
-    detail: usize,
-    resume_action: usize,
-    label: usize,
-    evidence_kind: usize,
-    test_name: usize,
-    bound_to_before: usize,
-    sampling: usize,
-}
-
-/// Measure one host's fixture. Takes the host as a parameter rather than
-/// reading [`Host::current`], so the numbers below are checked for both
-/// platforms wherever the suite runs.
-fn fixture_shape(host: Host) -> FixtureShape {
-    let entries = self_test_registry(host);
-    let distinct = |mut values: Vec<String>| -> usize {
-        values.sort();
-        values.dedup();
-        values.len()
-    };
-    FixtureShape {
-        entries: entries.len(),
-        order: distinct(entries.iter().map(|e| format!("{:?}", e.order)).collect()),
-        fault_row: distinct(entries.iter().map(|e| e.fault_row.to_string()).collect()),
-        rows: distinct(
-            entries
-                .iter()
-                .map(|e| format!("{:?}", e.expected_residue.rows))
-                .collect(),
-        ),
-        detail: distinct(
-            entries
-                .iter()
-                .map(|e| e.expected_residue.detail.clone())
-                .collect(),
-        ),
-        resume_action: distinct(entries.iter().map(|e| e.resume_action.clone()).collect()),
-        label: distinct(entries.iter().map(|e| format!("{:?}", e.label)).collect()),
-        evidence_kind: distinct(
-            entries
-                .iter()
-                .map(|e| match &e.evidence {
-                    Evidence::Executed { .. } => "executed".to_owned(),
-                    Evidence::RecoveryProven { .. } => "recovery".to_owned(),
-                    Evidence::NotExecuted { .. } => "not-executed".to_owned(),
-                })
-                .collect(),
-        ),
-        test_name: distinct(
-            entries
-                .iter()
-                .filter_map(|e| match &e.evidence {
-                    Evidence::Executed { test, .. } | Evidence::NotExecuted { test, .. } => {
-                        Some(test.clone())
-                    }
-                    Evidence::RecoveryProven { .. } => None,
-                })
-                .collect(),
-        ),
-        bound_to_before: entries
-            .iter()
-            .filter(|e| e.phase.resumes_as_before())
-            .count(),
-        sampling: entries
-            .iter()
-            .filter(|e| matches!(e.evidence, Evidence::RecoveryProven { .. }))
-            .count(),
-    }
-}
-
-/// What each host's fixture has to look like.
-///
-/// Two literals, and both asserted on every host. PR3-ST07-013's second
-/// half: the predecessor of this test read `Platform::host()` and asserted
-/// a single hard-coded total of 39. That total is the *Unix* shape.
-/// `Spawn.AmbientJobJoined` supports kill and error-return while the other
-/// three Windows containment points and all four Unix ones are kill-only,
-/// so a Windows fixture holds one entry more — and CLAUDE.md makes Windows
-/// a first-class target whose CI cell runs this very suite. A number
-/// measured on one platform and asserted on both is a red matrix cell that
-/// the platform which produced it can never see.
-///
-/// So the shapes are computed for both hosts here, on whichever host is
-/// running. A Linux box proves the Windows numbers and a Windows box proves
-/// the Unix ones.
-const FIXTURE_SHAPES: &[(Host, FixtureShape)] = &[
-    (
-        Host::Unix,
-        FixtureShape {
-            entries: 41,
-            order: 3,
-            fault_row: 6,
-            rows: 10,
-            detail: 17,
-            resume_action: 8,
-            label: 2,
-            evidence_kind: 3,
-            test_name: 37,
-            bound_to_before: 5,
-            sampling: 4,
-        },
-    ),
-    (
-        Host::Windows,
-        FixtureShape {
-            entries: 42,
-            order: 3,
-            fault_row: 6,
-            rows: 9,
-            detail: 18,
-            resume_action: 9,
-            label: 2,
-            evidence_kind: 3,
-            test_name: 38,
-            bound_to_before: 5,
-            sampling: 4,
-        },
-    ),
-];
-
-#[test]
-fn the_self_test_fixture_varies_every_field_it_reads() {
-    // Counts, not prose. A field with one distinct value across the
-    // fixture cannot prove that anything reads that field, so each of
-    // these is asserted to take more than one — and the ones that are
-    // deliberately constant say so.
-    assert_eq!(FIXTURE_SHAPES.len(), Host::ALL.len());
-    // The table is a literal, so the message prints what the fixture
-    // actually is when the two disagree: a bare `assert_eq!` on a struct of
-    // eleven numbers is otherwise a puzzle to re-derive by hand.
-    for (host, expected) in FIXTURE_SHAPES.iter().copied() {
-        let measured = fixture_shape(host);
-        assert_eq!(
-            measured, expected,
-            "the {host} fixture measured {measured:?}, table says {expected:?}"
-        );
-    }
-    // Every count above is at least two except the ones named here, so a
-    // table edited to a pile of ones would not pass by being a table.
-    for (host, shape) in FIXTURE_SHAPES.iter().copied() {
-        for (name, count) in [
-            ("order", shape.order),
-            ("fault_row", shape.fault_row),
-            ("expected_residue.rows", shape.rows),
-            ("expected_residue.detail", shape.detail),
-            ("resume_action", shape.resume_action),
-            ("label", shape.label),
-            ("evidence kind", shape.evidence_kind),
-        ] {
-            assert!(count >= 2, "{host}: {name} takes {count} distinct values");
-        }
-    }
-    // The two hosts differ in exactly the containment points: one more
-    // entry on Windows, one more evidence test name with it, and the same
-    // number of everything the platform does not touch.
-    let unix = fixture_shape(Host::Unix);
-    let windows = fixture_shape(Host::Windows);
-    assert_eq!(windows.entries, unix.entries + 1);
-    assert_eq!(windows.test_name, unix.test_name + 1);
-    assert_eq!(windows.sampling, unix.sampling);
-    assert_eq!(windows.bound_to_before, unix.bound_to_before);
-    assert_eq!(windows.order, unix.order);
-    assert_eq!(windows.fault_row, unix.fault_row);
-    // One fewer distinct row-list on Windows, and it is the interesting
-    // one: the Unix containment points leave `[R28]`, the Windows ones
-    // leave `[]`, and `[]` is already the before phase of every creation.
-    // Under the shipped authority both platforms answered `[R22]` and this
-    // difference did not exist.
-    assert_eq!(windows.rows, unix.rows - 1);
-
-    // Every `BeforeState` answer occurs in the fixture, so each one is
-    // carried through the format — `hook_entry`, `validate_entry`,
-    // `check_bijection` — rather than only through the table. The two
-    // non-empty answers name the *same* row and differ only in the words
-    // the format compares, so a fixture holding one of them and not the
-    // other could not show that the format tells them apart.
-    let classified: BTreeSet<BeforeState> = self_test_inventory()
-        .into_iter()
-        .map(EffectSiteId::before_state)
-        .collect();
-    assert_eq!(
-        classified,
-        BTreeSet::from([
-            BeforeState::Absent,
-            BeforeState::PrecursorDurable,
-            BeforeState::Present,
-        ]),
-        "the self-test fixture no longer exercises every before-phase answer"
-    );
-    assert_eq!(
-        EffectSiteId::Worktree(WorktreeSite::Remove).before_state(),
-        BeforeState::Present
-    );
-    assert_eq!(
-        EffectSiteId::Worktree(WorktreeSite::AddStaging).before_state(),
-        BeforeState::PrecursorDurable
-    );
-
-    // The rest is host-independent and is asserted on both fixtures.
-    for host in Host::ALL.iter().copied() {
-        let entries = self_test_registry(host);
-
-        // The entries whose phase `structure` gives "the before-phase
-        // action" carry their site's own before-phase action and are not
-        // free to vary.
-        for entry in entries.iter().filter(|e| e.phase.resumes_as_before()) {
-            assert_eq!(
-                entry.resume_action,
-                entry.site.semantics(EntryPhase::Before).action.text(),
-                "{host}: {}/{}",
-                entry.site,
-                entry.phase
-            );
-        }
-
-        // Both before-phase classifications occur in the fixture, so the
-        // registry the bijection passes on is one that exercises each. The
-        // `[R9]` entry is the one the shipped authority refused.
-        let before: Vec<&RegistryEntry> = entries
-            .iter()
-            .filter(|e| e.phase == EntryPhase::Before)
-            .collect();
-        assert!(
-            before
-                .iter()
-                .any(|e| e.expected_residue.rows == vec![ResourceRow::R9]
-                    && e.site == EffectSiteId::Worktree(WorktreeSite::Remove)),
-            "{host}: no before-phase entry carries a target that is already durable"
-        );
-        assert!(
-            before.iter().any(|e| e.expected_residue.rows.is_empty()),
-            "{host}: no before-phase entry carries an absent target"
-        );
-
-        // The residue entries differ in every field a checker reads: the
-        // frozen N, the histogram, and whether the internal window was hit.
-        let sampling: Vec<SamplingRecord> = entries
-            .iter()
-            .filter_map(|e| match &e.evidence {
-                Evidence::RecoveryProven { sampling, .. } => Some(*sampling),
-                _ => None,
-            })
-            .collect();
-        let distinct = |mut values: Vec<String>| -> usize {
-            values.sort();
-            values.dedup();
-            values.len()
-        };
-        assert_eq!(sampling.len(), 4);
-        assert_eq!(
-            distinct(sampling.iter().map(|s| s.n.to_string()).collect()),
-            sampling.len(),
-            "{host}: frozen N is per site"
-        );
-        assert_eq!(
-            distinct(
-                sampling
-                    .iter()
-                    .map(|s| format!("{:?}", s.histogram))
-                    .collect()
-            ),
-            sampling.len(),
-            "{host}: the histogram is per site"
-        );
-        let hit: Vec<u32> = sampling.iter().map(|s| s.histogram.internal).collect();
-        assert!(
-            hit.contains(&0) && hit.iter().any(|count| *count > 0),
-            "{host}: one class never hit and the rest hit: {hit:?}"
-        );
-        // Every residue element the inventory can construct is constructed
-        // across the four.
-        let elements: BTreeSet<ResidueElement> = entries
-            .iter()
-            .filter_map(|e| match &e.evidence {
-                Evidence::RecoveryProven { synthetic, .. } => Some(synthetic.clone()),
-                _ => None,
-            })
-            .flatten()
-            .map(|record| record.element)
-            .collect();
-        assert_eq!(elements.len(), 8, "{host}: {elements:?}");
-    }
-}
-
-#[test]
-fn the_harness_reports_no_execution_that_did_not_happen() {
-    // The §7 empty-coverage proof, and the whole reason the harness exists
-    // as a type rather than as a boolean per site.
-    let mut harness = HookHarness::new();
-    assert!(harness.coverage().is_empty());
-    assert_eq!(harness.executions(), 0);
-
-    // Arm every injection the whole inventory admits, and fire none.
-    let mut armed = 0;
+    // And the round trip holds for every real one.
     for site in EffectSiteId::all() {
-        for point in site.sub_effects() {
-            for mode in point.modes() {
-                harness.arm(site, *point, *mode).expect("a legal arming");
-                armed += 1;
-            }
-        }
-    }
-    assert!(armed > 20, "the arming was not vacuous: {armed}");
-    assert!(
-        harness.coverage().is_empty(),
-        "arming an injection recorded an execution: {:?}",
-        harness.coverage()
-    );
-    assert_eq!(harness.executions(), 0);
-    for site in EffectSiteId::all() {
-        assert!(!harness.touched(site), "{site}");
-        for phase in HookPhase::PHASES {
-            assert!(!harness.observed(site, *phase), "{site}");
-        }
-    }
-    // And a bijection over a site nothing ran through fails, rather than
-    // passing because the coverage report was empty.
-    let site = EffectSiteId::Event(EventSite::AppendFirst);
-    let failures = check_bijection(&[site], &harness, &[], Host::current());
-    assert!(
-        failures
-            .iter()
-            .any(|failure| matches!(failure, BijectionFailure::Unobserved { .. })),
-        "{failures:#?}"
-    );
-}
-
-#[test]
-fn no_execution_evidence_holds_inside_an_exercised_fast_sequence_or_it_holds_nothing() {
-    // ST-07: "the fast-path no-execution record shows that no staging,
-    // cherry-pick, or prepared-pin site executed **for any fast
-    // sequence**". A fresh harness has touched nothing, so `!touched(site)`
-    // is true of it — and of a process that never ran an integration, or
-    // ran one and forgot to hook it. The record has to hold *within* a
-    // sequence that demonstrably happened, so every direction below is a
-    // way it can fail to.
-    let host = Host::current();
-    let inventory = self_test_inventory();
-    let entries = self_test_registry(host);
-    let skipped = fast_path_skipped();
-    assert_eq!(skipped.len(), 3, "the three sites a fast sequence skips");
-
-    // The shape that passes, for contrast.
-    assert!(check_bijection(&inventory, &self_test_harness(host), &entries, host).is_empty());
-
-    // (a) An empty harness. This is the withheld mutation exactly: "treat
-    // an empty harness as sufficient no-execution evidence without an
-    // explicit entry bound to an exercised trace."
-    let empty = HookHarness::new();
-    assert!(empty.fast_sequences().is_empty());
-    let failures = check_bijection(&inventory, &empty, &entries, host);
-    for site in &skipped {
-        assert!(
-            failures.iter().any(|failure| matches!(
-                failure,
-                BijectionFailure::NoFastSequenceExercised { site: named } if named == site
-            )),
-            "{site}'s absence was substantiated by a harness that ran nothing: {failures:#?}"
-        );
-    }
-
-    // (b) A harness that ran the fast sites but recorded no sequence: the
-    // executions happened and nothing says they were a fast integration,
-    // so there is still no trace the absence is measured inside.
-    let mut unrecorded = HookHarness::new();
-    for site in self_test_inventory() {
-        if site.skipped_on_fast_path() || !site.scope().is_claimed() {
-            continue;
-        }
-        drive(&mut unrecorded, site, host);
-    }
-    assert!(unrecorded.executions() > 0);
-    assert!(unrecorded.fast_sequences().is_empty());
-    assert!(
-        check_bijection(&inventory, &unrecorded, &entries, host)
-            .iter()
-            .any(|failure| matches!(failure, BijectionFailure::NoFastSequenceExercised { .. }))
-    );
-
-    // (c) A second fast sequence the record says nothing about. One
-    // sequence cannot witness another, so a record naming only the first
-    // is silent about whether the second cherry-picked anything.
-    let mut extra = self_test_harness(host);
-    extra.begin_fast_sequence("fast/seq-2");
-    drive(
-        &mut extra,
-        EffectSiteId::Event(EventSite::AppendFirst),
-        host,
-    );
-    extra.end_fast_sequence();
-    let failures = check_bijection(&inventory, &extra, &entries, host);
-    for site in &skipped {
-        assert!(
-            failures.iter().any(|failure| matches!(
-                failure,
-                BijectionFailure::UnwitnessedFastSequence { site: named, sequence, observed: false }
-                    if named == site && sequence == "fast/seq-2"
-            )),
-            "{site} said nothing about a fast sequence the suite ran: {failures:#?}"
-        );
-    }
-
-    // (d) A record naming a sequence the harness never exercised — the
-    // forgery direction, where the evidence is invented rather than
-    // missing.
-    let mut invented = entries.clone();
-    for entry in &mut invented {
-        if let Evidence::NotExecuted { sequences, .. } = &mut entry.evidence {
-            sequences.push("fast/seq-that-never-ran".to_owned());
-        }
-    }
-    let failures = check_bijection(&inventory, &self_test_harness(host), &invented, host);
-    assert!(
-        failures.iter().any(|failure| matches!(
-            failure,
-            BijectionFailure::UnknownFastSequence { sequence, .. }
-                if sequence == "fast/seq-that-never-ran"
-        )),
-        "{failures:#?}"
-    );
-
-    // (e) A site that actually ran inside a recorded fast sequence. The
-    // exact-base decision is made before any staging effect, so a
-    // cherry-pick inside a fast sequence is INV-09 broken, and the record
-    // that says it did not happen is the thing that must fail.
-    let mut cherry_picked = HookHarness::new();
-    for sequence in FAST_SEQUENCES {
-        cherry_picked.begin_fast_sequence(sequence);
-        for site in self_test_inventory() {
-            if !site.scope().is_claimed() {
-                continue;
-            }
-            if site.skipped_on_fast_path()
-                && site != EffectSiteId::Object(ObjectSite::ProposalCherryPick)
-            {
-                continue;
-            }
-            drive(&mut cherry_picked, site, host);
-        }
-        cherry_picked.end_fast_sequence();
-    }
-    let failures = check_bijection(&inventory, &cherry_picked, &entries, host);
-    let cherry = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
-    assert!(
-        failures.iter().any(|failure| matches!(
-            failure,
-            BijectionFailure::ExecutedInFastSequence { site: named, .. }
-                if *named == cherry
-        )),
-        "a cherry-pick inside a fast sequence passed its own no-execution record: \
-             {failures:#?}"
-    );
-    // And the other two, which did not run, are still clean of that
-    // particular failure — so the report names what happened rather than
-    // failing everything at once.
-    for site in &skipped {
-        if *site == cherry {
-            continue;
-        }
-        assert!(
-            !failures.iter().any(|failure| matches!(
-                failure,
-                BijectionFailure::ExecutedInFastSequence { site: named, .. }
-                    if named == site
-            )),
-            "{site} was reported as executing and it did not"
-        );
-    }
-
-    // (f) A site whose hook the harness recorded inside an exercised fast
-    // sequence the record does not name. Two observations, both from the
-    // inputs: the record says nothing about `fast/seq-2`, and the harness
-    // recorded the site's hook in it. The report carries both in one failure,
-    // so a reader learns of the observation now rather than a round later by
-    // adding the sequence to the record and reading `ExecutedInFastSequence`
-    // then. Until `ffe26ca` the `else` placement reported the gap with the
-    // observation withheld; between `ffe26ca` and `c2b6b6c` the observation
-    // was reported as a failure of its own asserting a rule `DESIGN.md` did
-    // not then contain (pass 3 on `c2b6b6c`); at `4fb81b3` the field was
-    // called `executed`, which claims more than a harness that sees only its
-    // own hook can know (pass 4 on `4fb81b3`).
-    let mut ran_unnamed = self_test_harness(host);
-    ran_unnamed.begin_fast_sequence("fast/seq-2");
-    drive(&mut ran_unnamed, cherry, host);
-    ran_unnamed.end_fast_sequence();
-    let failures = check_bijection(&inventory, &ran_unnamed, &entries, host);
-    assert!(
-        failures.iter().any(|failure| matches!(
-            failure,
-            BijectionFailure::UnwitnessedFastSequence { site: named, sequence, observed: true }
-                if *named == cherry && sequence == "fast/seq-2"
-        )),
-        "a cherry-pick hook inside an unnamed fast sequence was reported as a gap with the \
-             observation withheld: {failures:#?}"
-    );
-    // And no contradiction is reported, because the record made no claim
-    // about `fast/seq-2` to contradict.
-    assert!(
-        !failures.iter().any(|failure| matches!(
-            failure,
-            BijectionFailure::ExecutedInFastSequence { site: named, sequence }
-                if *named == cherry && sequence == "fast/seq-2"
-        )),
-        "an unnamed sequence was reported as a contradiction of the record: {failures:#?}"
-    );
-
-    // (g) The format refuses a record that names no sequence at all,
-    // before the bijection is reached.
-    let first_skipped = *skipped
-        .first()
-        .expect("the three sites a fast sequence skips");
-    let mut unwitnessed = no_execution_entry(first_skipped);
-    if let Evidence::NotExecuted { sequences, .. } = &mut unwitnessed.evidence {
-        sequences.clear();
-    }
-    assert!(matches!(
-        validate_entry(&unwitnessed),
-        Err(RegistryError::UnwitnessedNoExecution { .. })
-    ));
-    if let Evidence::NotExecuted { sequences, .. } = &mut unwitnessed.evidence {
-        *sequences = vec!["   ".to_owned()];
-    }
-    assert!(matches!(
-        validate_entry(&unwitnessed),
-        Err(RegistryError::UnwitnessedNoExecution { .. })
-    ));
-}
-
-#[test]
-fn a_fast_path_record_that_is_simply_absent_fails_like_any_other_missing_entry() {
-    // PR3-ST07-012, the omission direction — the one the malformed-record
-    // cases above cannot reach.
-    //
-    // The predecessor of this branch opened with
-    //
-    //     let no_execution = entries.iter().any(|e| e.site == site
-    //         && e.phase == EntryPhase::NoExecution);
-    //     if no_execution { ... }
-    //
-    // so *whether* the fast-path requirement existed was read off the
-    // entries being checked. Delete all three records and every check of
-    // them is skipped: `check_bijection` returns no failure for a registry
-    // that contains no fast-path absence proof at all. A completeness
-    // oracle that asks the artifact whether it is required is not a
-    // completeness oracle. `completeness_rule` — "any missing link fails";
-    // ST-07 — "the fast-path no-execution record shows that no staging,
-    // cherry-pick, or prepared-pin site executed for any fast sequence".
-    //
-    // The requirement now comes from `skipped_on_fast_path()`, a property
-    // of the site, and this test is that mutation.
-    for host in Host::ALL.iter().copied() {
-        let inventory = self_test_inventory();
-        let harness = self_test_harness(host);
-        let entries = self_test_registry(host);
-        let skipped = fast_path_skipped();
-        assert!(check_bijection(&inventory, &harness, &entries, host).is_empty());
-
-        // Delete all three, leaving every ordinary entry and every
-        // observation exactly as it was.
-        let stripped: Vec<RegistryEntry> = entries
-            .iter()
-            .filter(|entry| entry.phase != EntryPhase::NoExecution)
-            .cloned()
-            .collect();
-        assert_eq!(
-            entries.len() - stripped.len(),
-            3,
-            "the fixture did not carry three records to delete"
-        );
-        let failures = check_bijection(&inventory, &harness, &stripped, host);
-        for site in &skipped {
-            assert!(
-                failures.iter().any(|failure| matches!(
-                    failure,
-                    BijectionFailure::MissingEntry { site: named, phase, .. }
-                        if named == site && *phase == EntryPhase::NoExecution
-                )),
-                "{host}: {site} has no fast-path record and the bijection did not say so: \
-                     {failures:#?}"
-            );
-        }
-        // Every ordinary requirement still holds, so the report is about
-        // the three missing records and not about a fixture that fell
-        // apart around them.
-        assert!(
-            !failures
-                .iter()
-                .any(|failure| matches!(failure, BijectionFailure::Unobserved { .. })),
-            "{host}: {failures:#?}"
-        );
-
-        // And deleting one of the three is caught too, so the check is per
-        // site rather than "at least one record exists somewhere".
-        for site in &skipped {
-            let one_gone: Vec<RegistryEntry> = entries
-                .iter()
-                .filter(|entry| !(entry.site == *site && entry.phase == EntryPhase::NoExecution))
-                .cloned()
-                .collect();
-            assert_eq!(one_gone.len(), entries.len() - 1);
-            let failures = check_bijection(&inventory, &harness, &one_gone, host);
-            assert!(
-                failures.iter().any(|failure| matches!(
-                    failure,
-                    BijectionFailure::MissingEntry { site: named, phase, .. }
-                        if named == site && *phase == EntryPhase::NoExecution
-                )),
-                "{host}: {site}'s record could be dropped alone: {failures:#?}"
-            );
-            // Precisely that site, and precisely that claim. A record that
-            // is absent also says nothing about each sequence the harness
-            // ran, which is a true report and the only other one: one
-            // `MissingEntry` plus one `UnwitnessedFastSequence` per
-            // exercised sequence, and nothing about the other two sites or
-            // about any ordinary coverage.
-            assert_eq!(
-                failures.len(),
-                1 + harness.fast_sequences().len(),
-                "{host}: dropping {site}'s record reported more than its absence: \
-                     {failures:#?}"
-            );
-            for failure in &failures {
-                let named = match failure {
-                    BijectionFailure::MissingEntry { site, .. }
-                    | BijectionFailure::UnwitnessedFastSequence { site, .. } => *site,
-                    other => panic!("{host}: unexpected failure {other:?}"),
-                };
-                assert_eq!(named, *site, "{host}: {failures:#?}");
-            }
-        }
+        assert_eq!(EffectSiteId::from_name(&site.name()), Ok(site));
     }
 }

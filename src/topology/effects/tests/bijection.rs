@@ -1,1228 +1,667 @@
 use super::*;
 
-#[test]
-fn a_pruning_sites_after_phase_records_the_objects_it_released() {
-    // `structure`: "the pruning sites' after-phase entries record the
-    // released objects as R27 residue". The framework shipped with one
-    // `After | Point => vec![self.row()]` arm, so the packet-required entry
-    // was *refused* and the wrong one — a removed worktree still held by
-    // R9 — was the only one the format would take.
-    let removed = EffectSiteId::Worktree(WorktreeSite::Remove);
-    assert_eq!(removed.row(), ResourceRow::R9, "the row it accounted for");
-    assert_eq!(
-        removed.expected_rows(EntryPhase::After),
-        vec![ResourceRow::R27],
-        "a forced removal releases its index-referenced objects and keeps nothing"
-    );
+// -----------------------------------------------------------------------
+// The bijection's failure directions
+// -----------------------------------------------------------------------
 
-    let mut entry = hook_entry(removed, EntryPhase::After);
-    validate_entry(&entry).expect("the packet-required released-object entry");
-    entry.expected_residue.rows = vec![removed.row()];
-    assert!(
-        matches!(
-            validate_entry(&entry),
-            Err(RegistryError::WrongResidueRows { .. })
-        ),
-        "a removed worktree is still accounted for by the row it no longer occupies"
-    );
-
-    // Every pruning site the packet names, and only those: `Worktree.Remove`
-    // and `Worktree.RemoveStaging`, `Snapshot.Remove`, and `Ref.Delete*`.
-    let released: BTreeSet<String> = EffectSiteId::all()
-        .into_iter()
-        .filter(|site| site.after_effect() == AfterEffect::Released)
-        .map(|site| site.name())
-        .collect();
-    assert_eq!(
-        released,
-        BTreeSet::from([
-            "Worktree.Remove".to_owned(),
-            "Worktree.RemoveStaging".to_owned(),
-            "Snapshot.Remove".to_owned(),
-            "Ref.DeleteCandidatesRef".to_owned(),
-            "Ref.DeleteCandidatePin".to_owned(),
-            "Ref.DeletePreparedPin".to_owned(),
-        ])
-    );
-    for site in EffectSiteId::all() {
-        if site.after_effect() != AfterEffect::Released {
-            continue;
-        }
-        assert_eq!(
-            site.expected_rows(EntryPhase::After),
-            vec![ResourceRow::R27],
-            "{site}"
-        );
-        assert_eq!(
-            site.semantics(EntryPhase::After).artifact,
-            ResidueArtifact::Released,
-            "{site}"
-        );
-    }
+/// A mutilation of the passing self-test state, and the failure it must
+/// produce.
+struct Direction {
+    name: &'static str,
+    break_it: fn(&mut HookHarness, &mut Vec<RegistryEntry>),
+    expect: fn(&BijectionFailure) -> bool,
 }
 
 #[test]
-fn both_commit_tree_sites_leave_an_unrecorded_id_at_r27() {
-    // "IdUnread for the two commit-tree sites (hook; R27 object without a
-    // recorded id)". Both, and stated rather than inherited from `row()`:
-    // `row()` is R27 for both today, which is exactly why moving one of
-    // them to R24 survived the suite.
-    let id_unread = EntryPhase::Point {
-        point: SubEffectPoint::IdUnread,
-        mode: InjectionMode::Kill,
-    };
-    let sites: Vec<EffectSiteId> = EffectSiteId::all()
-        .into_iter()
-        .filter(|site| site.sub_effects().contains(&SubEffectPoint::IdUnread))
-        .collect();
-    assert_eq!(
-        sites,
-        vec![
-            EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
-            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
-        ],
-        "the two the packet names, in inventory order"
-    );
-    for site in sites {
-        assert_eq!(
-            site.expected_rows(id_unread),
-            vec![ResourceRow::R27],
-            "{site}"
-        );
-        let semantics = site.semantics(id_unread);
-        assert_eq!(semantics.artifact, ResidueArtifact::IdNotRecorded, "{site}");
-        assert_eq!(
-            semantics.action,
-            site.semantics(EntryPhase::Before).action,
-            "{site}: \"resume action = the before-phase action\""
-        );
-        let mut entry = hook_entry(site, id_unread);
-        validate_entry(&entry).expect("the packet's own entry");
-        entry.expected_residue.rows = vec![ResourceRow::R24];
-        assert!(matches!(
-            validate_entry(&entry),
-            Err(RegistryError::WrongResidueRows { .. })
-        ));
-    }
-}
+fn the_bijection_fails_on_every_missing_link() {
+    // Each direction asserted positively — the checker must *reject*, and
+    // reject with the failure that names what went wrong. A test that only
+    // showed the checker accepting valid input would pass for a checker
+    // that accepted everything.
+    let host = Host::current();
 
-/// Every site of the inventory and what its *after* phase leaves, written
-/// out by dotted name from the packet's own words rather than derived from
-/// the enums.
-///
-/// Independent of the production table in the way that matters: production
-/// classifies by variant pattern, in eleven grouped matches, and this is a
-/// flat list keyed by the name the wire format uses. A production arm that
-/// merges two variants, moves one between buckets, or acquires a default
-/// disagrees with a row here; a site added to a group and forgotten here
-/// fails the totality assertion below rather than passing unclassified.
-///
-/// Reading:
-///
-/// * `Referenced` — the site publishes something and its own `row()`
-///   references it afterwards.
-/// * `Unreferenced` — "unreferenced R27 for the commit-tree sites".
-/// * `Released` — a pruning site: "the release of objects to R27 is never
-///   a separate effect but the after-phase residue of the pruning sites
-///   (Worktree.Remove, Snapshot.Remove, Ref.Delete*), whose entries record
-///   it", and `effect_phases_covered`'s "worktree/staging/snapshot ...
-///   removals (forced; with the objects they referenced released to R27
-///   and administrative residue removed)".
-/// * `Removed` — a removal with no objects to release: the row that
-///   accounted for what it removed holds nothing afterwards.
-/// * `NoEffect` — the four sites the design says perform no effect.
-const AFTER_EFFECT_ORACLE: &[(&str, AfterEffect)] = &[
-    ("Worktree.CreateExecutionRoot", AfterEffect::Referenced),
-    ("Worktree.RemoveExecutionRoot", AfterEffect::Removed),
-    ("Worktree.WriteIntent", AfterEffect::Referenced),
-    ("Worktree.Add", AfterEffect::Referenced),
-    ("Worktree.Verify", AfterEffect::NoEffect),
-    ("Worktree.Remove", AfterEffect::Released),
-    ("Worktree.RemoveIntent", AfterEffect::Removed),
-    ("Worktree.WriteStagingIntent", AfterEffect::Referenced),
-    ("Worktree.AddStaging", AfterEffect::Referenced),
-    ("Worktree.RemoveStaging", AfterEffect::Released),
-    ("Worktree.RemoveStagingIntent", AfterEffect::Removed),
-    ("Snapshot.WriteIntent", AfterEffect::Referenced),
-    ("Snapshot.Add", AfterEffect::Referenced),
-    ("Snapshot.Remove", AfterEffect::Released),
-    ("Snapshot.RemoveIntent", AfterEffect::Removed),
-    ("Ref.CreateIntegration", AfterEffect::Referenced),
-    ("Ref.CompareAndSwapIntegration", AfterEffect::Referenced),
-    ("Ref.CreateCandidates", AfterEffect::Referenced),
-    ("Ref.DeleteCandidatesRef", AfterEffect::Released),
-    ("Ref.PinCandidatePrepared", AfterEffect::Referenced),
-    ("Ref.DeleteCandidatePin", AfterEffect::Released),
-    ("Ref.PinPrepared", AfterEffect::Referenced),
-    ("Ref.DeletePreparedPin", AfterEffect::Released),
-    ("Object.CandidateStage", AfterEffect::Referenced),
-    ("Object.CandidateWriteTree", AfterEffect::Referenced),
-    ("Object.SnapshotCommitTree", AfterEffect::Unreferenced),
-    ("Object.CandidateCommitTree", AfterEffect::Unreferenced),
-    ("Object.ProposalCherryPick", AfterEffect::Referenced),
-    ("Object.RepairMaterialize", AfterEffect::Referenced),
-    ("RunDir.CreatePublicDir", AfterEffect::Referenced),
-    ("RunDir.StageMarker", AfterEffect::Referenced),
-    ("RunDir.PublishMarker", AfterEffect::Referenced),
-    ("RunDir.RemoveMarker", AfterEffect::Removed),
-    ("RunDir.CreatePrivateDir", AfterEffect::Referenced),
-    ("RunDir.StageOwnerRecord", AfterEffect::Referenced),
-    ("RunDir.PublishOwnerRecord", AfterEffect::Referenced),
-    ("RunDir.StageCommitRecord", AfterEffect::Referenced),
-    ("RunDir.PublishCommitRecord", AfterEffect::Referenced),
-    ("RunDir.WritePlan", AfterEffect::Referenced),
-    ("RunDir.WriteReport", AfterEffect::Referenced),
-    ("RunDir.WriteQuestionPayload", AfterEffect::Referenced),
-    ("RunDir.RemovePrivateHusk", AfterEffect::Removed),
-    ("RunDir.RemovePublicHusk", AfterEffect::Removed),
-    ("Event.OpenLog", AfterEffect::Referenced),
-    ("Event.ProvePrefixStable", AfterEffect::NoEffect),
-    ("Event.AppendFirst", AfterEffect::Referenced),
-    ("Event.Append", AfterEffect::Referenced),
-    ("Event.AppendInformational", AfterEffect::Referenced),
-    ("Event.LegacyOpenLog", AfterEffect::Referenced),
-    ("Event.LegacyAppend", AfterEffect::Referenced),
-    ("Answer.StageWrite", AfterEffect::Referenced),
-    ("Answer.PublishRename", AfterEffect::Referenced),
-    ("Answer.Ingest", AfterEffect::NoEffect),
-    ("Lock.AcquireRun", AfterEffect::Referenced),
-    ("Lock.AcquireWorktree", AfterEffect::Referenced),
-    ("Lock.ProbeCleanupExclusive", AfterEffect::MomentaryHold),
-    ("Lock.Release", AfterEffect::Removed),
-    ("Lock.CreateWorktreeLockFile", AfterEffect::Referenced),
-    ("Lock.ObserveCleanupHold", AfterEffect::NoEffect),
-    ("Report.Write", AfterEffect::Referenced),
-    ("Process.Spawn", AfterEffect::Referenced),
-    ("Process.Terminate", AfterEffect::Removed),
-    ("Container.WriteIntent", AfterEffect::Referenced),
-    ("Container.Create", AfterEffect::Referenced),
-    ("Container.Start", AfterEffect::Referenced),
-    ("Container.MountGitView", AfterEffect::Referenced),
-    ("Container.Stop", AfterEffect::Referenced),
-    ("Container.Remove", AfterEffect::Removed),
-    ("Container.UnmountGitView", AfterEffect::Removed),
-    ("Container.RemoveIntent", AfterEffect::Removed),
-];
-
-/// Every site and the before-phase state the packet gives it, written by
-/// name.
-///
-/// PR3-ST07-011's witness table. A second, independent statement of
-/// `before_state()` — not a derivation from it and not a derivation from
-/// `after_effect()` either, which is why it is a literal list of seventy
-/// names rather than a rule. The shipped authority answered "nothing is
-/// durable" for all seventy, which is a rule that is right for forty-nine
-/// of them and inverts the registry's verdict on the other twenty-one.
-///
-/// The twenty-one are every removal and release, plus the two in-place
-/// replacements the fault matrix puts after an artifact that exists:
-/// `Ref.CompareAndSwapIntegration` (T-FAST reads the head H before the CAS)
-/// and `Container.Start`/`Container.Stop` (T-CONTAINER: "container created
-/// ... and verified; docker start issued; ... the invocation running").
-const BEFORE_STATE_ORACLE: &[(&str, BeforeState)] = &[
-    ("Worktree.CreateExecutionRoot", BeforeState::Absent),
-    ("Worktree.RemoveExecutionRoot", BeforeState::Present),
-    ("Worktree.WriteIntent", BeforeState::Absent),
-    ("Worktree.Add", BeforeState::PrecursorDurable),
-    ("Worktree.Verify", BeforeState::Absent),
-    ("Worktree.Remove", BeforeState::Present),
-    ("Worktree.RemoveIntent", BeforeState::Present),
-    ("Worktree.WriteStagingIntent", BeforeState::Absent),
-    ("Worktree.AddStaging", BeforeState::PrecursorDurable),
-    ("Worktree.RemoveStaging", BeforeState::Present),
-    ("Worktree.RemoveStagingIntent", BeforeState::Present),
-    ("Snapshot.WriteIntent", BeforeState::Absent),
-    ("Snapshot.Add", BeforeState::PrecursorDurable),
-    ("Snapshot.Remove", BeforeState::Present),
-    ("Snapshot.RemoveIntent", BeforeState::Present),
-    ("Ref.CreateIntegration", BeforeState::Absent),
-    ("Ref.CompareAndSwapIntegration", BeforeState::Present),
-    ("Ref.CreateCandidates", BeforeState::Absent),
-    ("Ref.DeleteCandidatesRef", BeforeState::Present),
-    ("Ref.PinCandidatePrepared", BeforeState::Absent),
-    ("Ref.DeleteCandidatePin", BeforeState::Present),
-    ("Ref.PinPrepared", BeforeState::Absent),
-    ("Ref.DeletePreparedPin", BeforeState::Present),
-    ("Object.CandidateStage", BeforeState::Absent),
-    ("Object.CandidateWriteTree", BeforeState::Absent),
-    ("Object.SnapshotCommitTree", BeforeState::Absent),
-    ("Object.CandidateCommitTree", BeforeState::Absent),
-    ("Object.ProposalCherryPick", BeforeState::Absent),
-    ("Object.RepairMaterialize", BeforeState::Absent),
-    ("RunDir.CreatePublicDir", BeforeState::Absent),
-    ("RunDir.StageMarker", BeforeState::Absent),
-    ("RunDir.PublishMarker", BeforeState::PrecursorDurable),
-    ("RunDir.RemoveMarker", BeforeState::Present),
-    ("RunDir.CreatePrivateDir", BeforeState::Absent),
-    ("RunDir.StageOwnerRecord", BeforeState::Absent),
-    ("RunDir.PublishOwnerRecord", BeforeState::PrecursorDurable),
-    ("RunDir.StageCommitRecord", BeforeState::Absent),
-    ("RunDir.PublishCommitRecord", BeforeState::PrecursorDurable),
-    ("RunDir.WritePlan", BeforeState::Absent),
-    ("RunDir.WriteReport", BeforeState::Absent),
-    ("RunDir.WriteQuestionPayload", BeforeState::Absent),
-    ("RunDir.RemovePrivateHusk", BeforeState::Present),
-    ("RunDir.RemovePublicHusk", BeforeState::Present),
-    ("Event.OpenLog", BeforeState::Absent),
-    ("Event.ProvePrefixStable", BeforeState::Absent),
-    ("Event.AppendFirst", BeforeState::Absent),
-    ("Event.Append", BeforeState::Absent),
-    ("Event.AppendInformational", BeforeState::Absent),
-    ("Event.LegacyOpenLog", BeforeState::Absent),
-    ("Event.LegacyAppend", BeforeState::Absent),
-    ("Answer.StageWrite", BeforeState::Absent),
-    ("Answer.PublishRename", BeforeState::PrecursorDurable),
-    ("Answer.Ingest", BeforeState::Absent),
-    ("Lock.AcquireRun", BeforeState::Absent),
-    ("Lock.AcquireWorktree", BeforeState::Absent),
-    ("Lock.ProbeCleanupExclusive", BeforeState::Absent),
-    ("Lock.Release", BeforeState::Present),
-    ("Lock.CreateWorktreeLockFile", BeforeState::Absent),
-    ("Lock.ObserveCleanupHold", BeforeState::Absent),
-    ("Report.Write", BeforeState::Absent),
-    ("Process.Spawn", BeforeState::Absent),
-    ("Process.Terminate", BeforeState::Present),
-    ("Container.WriteIntent", BeforeState::Absent),
-    ("Container.Create", BeforeState::PrecursorDurable),
-    ("Container.Start", BeforeState::Present),
-    ("Container.MountGitView", BeforeState::Absent),
-    ("Container.Stop", BeforeState::Present),
-    ("Container.Remove", BeforeState::Present),
-    ("Container.UnmountGitView", BeforeState::Present),
-    ("Container.RemoveIntent", BeforeState::Present),
-];
-
-/// The rows a fault at a point leaves holding something, as the packet
-/// states them and not as `residue_rows` computes them.
-///
-/// Four answers, which is the point: the predecessor of `residue_rows`
-/// returned the site's own row for thirteen of the fifteen points, and the
-/// oracle that checked it recorded only a `bool` for "R27 or the site row"
-/// — so it could not have expressed, let alone caught, a containment point
-/// claiming R22 while its own artifact said the coordinator left no host
-/// process at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OracleRows {
-    /// The row the site's own `row()` names.
-    SiteRow,
-    /// R27 and nothing else.
-    R27,
-    /// R28 and nothing else — a surviving Unix reaper's cleanup hold (or a
-    /// surviving engine `git update-ref` child's, which holds the same lease).
-    R28,
-    /// No row at all.
-    NoRow,
-}
-
-impl OracleRows {
-    /// The rows this answer names at a site whose own row is `site_row`.
-    fn rows(self, site_row: ResourceRow) -> Vec<ResourceRow> {
-        match self {
-            Self::SiteRow => vec![site_row],
-            Self::R27 => vec![ResourceRow::R27],
-            Self::R28 => vec![ResourceRow::R28],
-            Self::NoRow => Vec::new(),
-        }
-    }
-}
-
-/// Every `(point, mode)` and the semantics the packet gives it: the rows
-/// the residue sits at, the artifact, and the tabled recovery.
-///
-/// Total over the whole product, not only the pairs
-/// [`SubEffectPoint::modes`] admits, because
-/// [`SubEffectPoint::resume_action`] is.
-const POINT_ORACLE: &[(
-    SubEffectPoint,
-    InjectionMode,
-    OracleRows,
-    ResidueArtifact,
-    ResumeAction,
-)] = &[
-    (
-        SubEffectPoint::IdUnread,
-        InjectionMode::Kill,
-        OracleRows::R27,
-        ResidueArtifact::IdNotRecorded,
-        ResumeAction::ResumeUnperformed,
-    ),
-    (
-        SubEffectPoint::IdUnread,
-        InjectionMode::ErrorReturn,
-        OracleRows::R27,
-        ResidueArtifact::IdNotRecorded,
-        ResumeAction::ResumeUnperformed,
-    ),
-    (
-        SubEffectPoint::Written,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::UnsyncedBytes,
-        ResumeAction::NextOpenConverges,
-    ),
-    (
-        SubEffectPoint::Written,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::UnsyncedBytes,
-        ResumeAction::AppendErrorProtocol,
-    ),
-    (
-        SubEffectPoint::WrittenFull,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::UnsyncedLine,
-        ResumeAction::NextOpenConverges,
-    ),
-    (
-        SubEffectPoint::WrittenFull,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::UnsyncedLine,
-        ResumeAction::AppendErrorProtocol,
-    ),
-    (
-        SubEffectPoint::Synced,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::SyncedLine,
-        ResumeAction::NextOpenConverges,
-    ),
-    (
-        SubEffectPoint::Synced,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::SyncedLine,
-        ResumeAction::AppendErrorProtocol,
-    ),
-    (
-        SubEffectPoint::Create,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::LogCreated,
-        ResumeAction::NextOpenConverges,
-    ),
-    (
-        SubEffectPoint::Create,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::LogCreated,
-        ResumeAction::RefuseResumably,
-    ),
-    (
-        SubEffectPoint::TruncateTornTail,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::TornTailTruncated,
-        ResumeAction::NextOpenConverges,
-    ),
-    (
-        SubEffectPoint::TruncateTornTail,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::TornTailTruncated,
-        ResumeAction::RefuseResumably,
-    ),
-    (
-        SubEffectPoint::SyncPrefix,
-        InjectionMode::Kill,
-        OracleRows::SiteRow,
-        ResidueArtifact::PrefixPossiblyNonDurable,
-        ResumeAction::RefuseResumably,
-    ),
-    (
-        SubEffectPoint::SyncPrefix,
-        InjectionMode::ErrorReturn,
-        OracleRows::SiteRow,
-        ResidueArtifact::PrefixPossiblyNonDurable,
-        ResumeAction::RefuseResumably,
-    ),
-    (
-        SubEffectPoint::AmbientJobJoined,
-        InjectionMode::Kill,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::AmbientJobJoined,
-        InjectionMode::ErrorReturn,
-        OracleRows::NoRow,
-        ResidueArtifact::NoProcessSpawned,
-        ResumeAction::RefuseUnspawned,
-    ),
-    (
-        SubEffectPoint::CreatedSuspended,
-        InjectionMode::Kill,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::CreatedSuspended,
-        InjectionMode::ErrorReturn,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::PrivateJobAssigned,
-        InjectionMode::Kill,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::PrivateJobAssigned,
-        InjectionMode::ErrorReturn,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::Resumed,
-        InjectionMode::Kill,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::Resumed,
-        InjectionMode::ErrorReturn,
-        OracleRows::NoRow,
-        ResidueArtifact::NoHostProcess,
-        ResumeAction::AmbientHandleTerminates,
-    ),
-    (
-        SubEffectPoint::ReaperStarted,
-        InjectionMode::Kill,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::ReaperStarted,
-        InjectionMode::ErrorReturn,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::PreExecPgidAndRegister,
-        InjectionMode::Kill,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::PreExecPgidAndRegister,
-        InjectionMode::ErrorReturn,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::Exec,
-        InjectionMode::Kill,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::Exec,
-        InjectionMode::ErrorReturn,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::Registered,
-        InjectionMode::Kill,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-    (
-        SubEffectPoint::Registered,
-        InjectionMode::ErrorReturn,
-        OracleRows::R28,
-        ResidueArtifact::ReaperHeldGroup,
-        ResumeAction::ReaperSettlesGroup,
-    ),
-];
-
-#[test]
-fn the_residue_and_recovery_authority_is_exhaustive_and_says_what_the_packet_says() {
-    // The class this test is against, not the three symptoms of it: before
-    // the typed authority, `expected_rows` answered `vec![self.row()]` for
-    // the after phase and every point of every site, `expected_residue.detail`
-    // was read by nothing at all, and `resume_action` had to be non-blank
-    // and, for two phases out of five, equal to another entry's string.
-    // Three fields, one of them partly wrong and two of them unchecked, and
-    // no per-site statement anywhere the compiler could see.
-    //
-    // So: every site, every phase, against a table written by name.
-
-    // (1) The after-phase oracle is total over the inventory and agrees
-    //     with the enums. Totality first: an oracle that silently omitted
-    //     a site would let production answer for it unchallenged.
-    let inventory: BTreeSet<String> = EffectSiteId::all()
-        .into_iter()
-        .map(|site| site.name())
-        .collect();
-    let oracle: BTreeMap<&str, AfterEffect> = AFTER_EFFECT_ORACLE.iter().copied().collect();
-    assert_eq!(
-        oracle.len(),
-        AFTER_EFFECT_ORACLE.len(),
-        "the oracle names a site twice"
-    );
-    assert_eq!(
-        oracle
-            .keys()
-            .map(|name| (*name).to_owned())
-            .collect::<BTreeSet<String>>(),
-        inventory,
-        "the oracle and the enums disagree about what the inventory is"
-    );
-    assert_eq!(oracle.len(), INVENTORY_SIZE);
-    for site in EffectSiteId::all() {
-        assert_eq!(
-            site.after_effect(),
-            oracle
-                .get(site.name().as_str())
-                .copied()
-                .expect("the oracle is total over the inventory, asserted above"),
-            "{site}'s after phase"
-        );
-    }
-
-    // (1b) The before-phase oracle, the same way and to the same standard.
-    let before_oracle: BTreeMap<&str, BeforeState> = BEFORE_STATE_ORACLE.iter().copied().collect();
-    assert_eq!(
-        before_oracle.len(),
-        BEFORE_STATE_ORACLE.len(),
-        "the before-state oracle names a site twice"
-    );
-    assert_eq!(
-        before_oracle
-            .keys()
-            .map(|name| (*name).to_owned())
-            .collect::<BTreeSet<String>>(),
-        inventory,
-        "the before-state oracle and the enums disagree about what the inventory is"
-    );
-    assert_eq!(before_oracle.len(), INVENTORY_SIZE);
-    for site in EffectSiteId::all() {
-        assert_eq!(
-            site.before_state(),
-            before_oracle
-                .get(site.name().as_str())
-                .copied()
-                .expect("the oracle is total over the inventory, asserted above"),
-            "{site}'s before phase"
-        );
-    }
-    // All three classifications occur, and none is a rounding error: an
-    // oracle that said `Absent` for sixty-nine sites would restate the
-    // defect and pass, and one that collapsed the two non-empty answers
-    // would restate PR3-ST07-014's.
-    let count = |state: BeforeState| {
-        EffectSiteId::all()
-            .into_iter()
-            .filter(|site| site.before_state() == state)
-            .count()
-    };
-    let (absent, precursor, present) = (
-        count(BeforeState::Absent),
-        count(BeforeState::PrecursorDurable),
-        count(BeforeState::Present),
-    );
-    assert_eq!(
-        present, 21,
-        "the sites whose primitive acts on something already durable"
-    );
-    assert_eq!(
-        precursor, 8,
-        "the second halves of the two-step pairs the packet names as pairs"
-    );
-    assert_eq!(absent, 41);
-    assert_eq!(absent + precursor + present, EffectSiteId::all().len());
-    // The two non-empty classifications name the same row and must not
-    // carry the same words, or the third classification is decoration.
-    assert_ne!(
-        ResidueArtifact::PrecursorDurable.detail(),
-        ResidueArtifact::TargetIntact.detail()
-    );
-    assert_ne!(
-        ResidueArtifact::PrecursorDurable.detail(),
-        ResidueArtifact::Nothing.detail()
-    );
-    // And every site classified `PrecursorDurable` is the second half of a
-    // pair whose first half is a site of the same group and the same row,
-    // classified `Absent`. A site with no such partner is not a two-step
-    // protocol and does not belong here.
-    for site in EffectSiteId::all() {
-        if site.before_state() != BeforeState::PrecursorDurable {
-            continue;
-        }
-        assert!(
-            EffectSiteId::all().into_iter().any(|other| {
-                other != site
-                    && other.group() == site.group()
-                    && other.row() == site.row()
-                    && other.before_state() == BeforeState::Absent
-                    && other.after_effect() == AfterEffect::Referenced
-            }),
-            "{site} claims a durable precursor and no site of its group and row makes one"
-        );
-    }
-    // And it is *not* `after_effect` wearing a second name. If it were, a
-    // mutation of one table would move the other and no test between them
-    // could see it. Two sites separate them in each direction.
-    let cas = EffectSiteId::Ref(RefSite::CompareAndSwapIntegration);
-    assert_eq!(cas.after_effect(), AfterEffect::Referenced);
-    assert_eq!(cas.before_state(), BeforeState::Present);
-    let add = EffectSiteId::Worktree(WorktreeSite::Add);
-    assert_eq!(add.after_effect(), AfterEffect::Referenced);
-    assert_eq!(add.before_state(), BeforeState::PrecursorDurable);
-    let intent = EffectSiteId::Worktree(WorktreeSite::WriteIntent);
-    assert_eq!(intent.after_effect(), AfterEffect::Referenced);
-    assert_eq!(intent.before_state(), BeforeState::Absent);
-    let verify = EffectSiteId::Worktree(WorktreeSite::Verify);
-    assert_eq!(verify.after_effect(), AfterEffect::NoEffect);
-    assert_eq!(
-        verify.before_state(),
-        BeforeState::Absent,
-        "a read-only observation performs nothing at either phase"
-    );
-    for state in [
-        BeforeState::Absent,
-        BeforeState::PrecursorDurable,
-        BeforeState::Present,
-    ] {
-        assert!(
-            EffectSiteId::all().into_iter().any(|site| {
-                site.after_effect() == AfterEffect::Referenced && site.before_state() == state
-            }),
-            "the `Referenced` after-effect class does not reach {state:?}, so one table could \
-                 be determining the other"
-        );
-    }
-    // Every class is exercised by some site, so no arm of the enum is
-    // asserted only against itself.
-    for effect in [
-        AfterEffect::NoEffect,
-        AfterEffect::Referenced,
-        AfterEffect::Unreferenced,
-        AfterEffect::Released,
-        AfterEffect::Removed,
-        AfterEffect::MomentaryHold,
-    ] {
-        assert!(
-            EffectSiteId::all()
-                .into_iter()
-                .any(|site| site.after_effect() == effect),
-            "{effect:?} classifies no site"
-        );
-    }
-    // `NoEffect` is exactly the read-only claim, from the other direction.
-    for site in EffectSiteId::all() {
-        assert_eq!(
-            site.after_effect() == AfterEffect::NoEffect,
-            site.is_read_only(),
-            "{site}"
-        );
-    }
-
-    // (2) The point oracle, over the whole (point, mode) product. Two
-    //     probe rows, not one: a table that answered `vec![site_row]`
-    //     everywhere would satisfy a single-probe check for every point
-    //     whose oracle answer happens to be `SiteRow`, and the containment
-    //     answers are exactly the ones that must *not* move with the site.
-    assert_eq!(
-        POINT_ORACLE.len(),
-        SubEffectPoint::ALL.len() * InjectionMode::ALL.len(),
-        "the point oracle is not total over the product"
-    );
-    for (point, mode, rows, artifact, action) in POINT_ORACLE.iter().copied() {
-        for probe_row in [ResourceRow::R21, ResourceRow::R22] {
-            assert_eq!(
-                point.residue_rows(probe_row),
-                rows.rows(probe_row),
-                "{point}'s residue rows at a site whose row is {probe_row}"
-            );
-        }
-        assert_eq!(
-            point.residue_artifact(mode),
-            artifact,
-            "{point}/{mode:?}'s artifact"
-        );
-        assert_eq!(
-            point.resume_action(mode),
-            action,
-            "{point}/{mode:?}'s resume action"
-        );
-    }
-    // The four answers all occur, so no arm of the oracle is asserted only
-    // against itself, and each occurs where the packet puts it.
-    let probe_row = ResourceRow::R21;
-    let answering = |rows: Vec<ResourceRow>| -> Vec<SubEffectPoint> {
-        SubEffectPoint::ALL
-            .iter()
-            .copied()
-            .filter(|point| point.residue_rows(probe_row) == rows)
-            .collect()
-    };
-    assert_eq!(
-        answering(vec![ResourceRow::R27]),
-        vec![SubEffectPoint::IdUnread],
-        "\"IdUnread ... R27 object without a recorded id\""
-    );
-    // `containment_sub_effects`, Windows: "a coordinator kill after any of
-    // these leaves no host process".
-    assert_eq!(
-        answering(Vec::new()),
-        vec![
-            SubEffectPoint::AmbientJobJoined,
-            SubEffectPoint::CreatedSuspended,
-            SubEffectPoint::PrivateJobAssigned,
-            SubEffectPoint::Resumed,
-        ],
-        "the Windows containment points"
-    );
-    // Unix: "leaves a group the reaper settles while holding R28".
-    assert_eq!(
-        answering(vec![ResourceRow::R28]),
-        vec![
-            SubEffectPoint::ReaperStarted,
-            SubEffectPoint::PreExecPgidAndRegister,
-            SubEffectPoint::Exec,
-            SubEffectPoint::Registered,
-        ],
-        "the Unix containment points"
-    );
-    assert_eq!(
-        answering(vec![probe_row]).len(),
-        SubEffectPoint::ALL.len() - 9,
-        "the append and open points"
-    );
-    // The platform half is not an accident of which points were listed:
-    // every point that leaves no row is a Windows point and every point
-    // that leaves R28 is a Unix one, stated from `platform()`.
-    for point in SubEffectPoint::ALL.iter().copied() {
-        match point.platform() {
-            Platform::Windows => assert!(
-                point.residue_rows(probe_row).is_empty(),
-                "{point} is a Windows containment point and must leave no row"
-            ),
-            Platform::Unix => assert_eq!(
-                point.residue_rows(probe_row),
-                vec![ResourceRow::R28],
-                "{point} is a Unix containment point and must leave the reaper's hold"
-            ),
-            Platform::Any => assert!(
-                !point.residue_rows(probe_row).is_empty()
-                    && point.residue_rows(probe_row) != vec![ResourceRow::R28],
-                "{point}"
-            ),
-        }
-    }
-    // R22 is the row for a host-process handle, and no containment point
-    // leaves one: that was the shipped answer for all eight of them.
-    for point in SubEffectPoint::ALL.iter().copied() {
-        if point.platform() == Platform::Any {
-            continue;
-        }
-        assert!(
-            !point
-                .residue_rows(ResourceRow::R22)
-                .contains(&ResourceRow::R22),
-            "{point} still claims the R22 handle the dying coordinator does not have"
-        );
-    }
-    assert!(
-        SubEffectPoint::ALL
-            .iter()
-            .any(|point| point.resume_action(InjectionMode::Kill)
-                != point.resume_action(InjectionMode::ErrorReturn)),
-        "no point's recovery reads the mode, so the mode is not part of the coordinate"
-    );
-
-    // (3) The phase-uniform half, over every site — stated once here
-    //     because `structure` states it once.
-    for site in EffectSiteId::all() {
-        let before = site.semantics(EntryPhase::Before);
-        match site.before_state() {
-            BeforeState::Absent => {
-                assert!(before.rows.is_empty(), "{site}");
-                assert_eq!(before.artifact, ResidueArtifact::Nothing, "{site}");
-            }
-            // The two classifications that name the same row and must not
-            // carry the same words: the row holds the intent, or it holds
-            // the target — and only one of the two is the thing this
-            // site's primitive is about to act on.
-            BeforeState::PrecursorDurable => {
-                assert_eq!(before.rows, vec![site.row()], "{site}");
-                assert_eq!(before.artifact, ResidueArtifact::PrecursorDurable, "{site}");
-            }
-            BeforeState::Present => {
-                assert_eq!(before.rows, vec![site.row()], "{site}");
-                assert_eq!(before.artifact, ResidueArtifact::TargetIntact, "{site}");
-            }
-        }
-        // The action is the one thing the before phase *is* uniform in,
-        // and it has to stay that way: `resumes_as_before` binds two other
-        // phases to it.
-        assert_eq!(before.action, ResumeAction::ResumeUnperformed, "{site}");
-
-        let none = site.semantics(EntryPhase::NoExecution);
-        assert!(none.rows.is_empty(), "{site}");
-        assert_eq!(none.artifact, ResidueArtifact::NotReached, "{site}");
-        assert_eq!(none.action, ResumeAction::NotExecuted, "{site}");
-
-        let after = site.semantics(EntryPhase::After);
-        match site.after_effect() {
-            AfterEffect::NoEffect => {
-                assert!(after.rows.is_empty(), "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::NoEffectPerformed, "{site}");
-                assert_eq!(after.action, ResumeAction::RepeatObservation, "{site}");
-            }
-            AfterEffect::Referenced => {
-                assert_eq!(after.rows, vec![site.row()], "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::Referenced, "{site}");
-                assert_eq!(after.action, ResumeAction::AdoptPerformed, "{site}");
-            }
-            AfterEffect::Unreferenced => {
-                assert_eq!(after.rows, vec![ResourceRow::R27], "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::Unreferenced, "{site}");
-                assert_eq!(after.action, ResumeAction::AdoptPerformed, "{site}");
-            }
-            AfterEffect::Released => {
-                assert_eq!(after.rows, vec![ResourceRow::R27], "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::Released, "{site}");
-                assert_eq!(after.action, ResumeAction::ReclaimReleased, "{site}");
-            }
-            AfterEffect::Removed => {
-                assert!(after.rows.is_empty(), "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::Removed, "{site}");
-                assert_eq!(after.action, ResumeAction::AdoptPerformed, "{site}");
-            }
-            AfterEffect::MomentaryHold => {
-                assert!(after.rows.is_empty(), "{site}");
-                assert_eq!(after.artifact, ResidueArtifact::HoldReleased, "{site}");
-                assert_eq!(after.action, ResumeAction::RepeatProbe, "{site}");
-            }
-        }
-
-        for class in site.residue_classes() {
-            let phase = EntryPhase::Residue { class: *class };
-            let semantics = site.semantics(phase);
-            if site.row() == ResourceRow::R27 {
-                assert_eq!(semantics.rows, vec![ResourceRow::R27], "{site}");
-                assert_eq!(
-                    semantics.artifact,
-                    ResidueArtifact::ObjectsUnreferenced,
-                    "{site}"
-                );
-            } else {
-                assert_eq!(semantics.rows, vec![ResourceRow::R27, site.row()], "{site}");
-                assert_eq!(
-                    semantics.artifact,
-                    ResidueArtifact::ObjectsAndAdministrativeResidue,
-                    "{site}"
-                );
-            }
-            assert_eq!(semantics.action, ResumeAction::ResumeUnperformed, "{site}");
-        }
-
-        for point in site.sub_effects() {
-            for mode in InjectionMode::ALL {
-                let phase = EntryPhase::Point {
-                    point: *point,
-                    mode: *mode,
-                };
-                let semantics = site.semantics(phase);
-                assert_eq!(
-                    semantics.rows,
-                    point.residue_rows(site.row()),
-                    "{site}/{phase}"
-                );
-                assert_eq!(
-                    semantics.artifact,
-                    point.residue_artifact(*mode),
-                    "{site}/{phase}"
-                );
-                assert_eq!(
-                    semantics.action,
-                    point.resume_action(*mode),
-                    "{site}/{phase}"
-                );
-            }
-        }
-    }
-
-    // (4) `resumes_as_before` is the authority's own answer and not a
-    //     second opinion beside it: for every phase but the before phase
-    //     itself, the phase is bound to the before-phase action exactly
-    //     when the authority tables that action for it.
-    for site in EffectSiteId::all() {
-        let before = site.semantics(EntryPhase::Before).action;
-        let mut phases = vec![EntryPhase::After, EntryPhase::NoExecution];
-        for class in site.residue_classes() {
-            phases.push(EntryPhase::Residue { class: *class });
-        }
-        for point in site.sub_effects() {
-            for mode in InjectionMode::ALL {
-                phases.push(EntryPhase::Point {
-                    point: *point,
-                    mode: *mode,
-                });
-            }
-        }
-        for phase in phases {
-            assert_eq!(
-                phase.resumes_as_before(),
-                site.semantics(phase).action == before,
-                "{site}/{phase}"
-            );
-        }
-    }
-
-    // (5) The words are distinguishable. Validation is by string equality,
-    //     so two artifacts or two actions sharing a phrase would be one
-    //     claim wearing two names, and a blank one would be no claim.
-    let details: BTreeSet<&str> = ResidueArtifact::ALL
-        .iter()
-        .map(|artifact| artifact.detail())
-        .collect();
-    assert_eq!(details.len(), ResidueArtifact::ALL.len());
-    assert!(details.iter().all(|detail| !detail.trim().is_empty()));
-    let actions: BTreeSet<&str> = ResumeAction::ALL
-        .iter()
-        .map(|action| action.text())
-        .collect();
-    assert_eq!(actions.len(), ResumeAction::ALL.len());
-    assert!(actions.iter().all(|action| !action.trim().is_empty()));
-    // And `ALL` is every variant of each, checked by a match rather than a
-    // count that a new variant would leave behind.
-    for artifact in ResidueArtifact::ALL {
-        match artifact {
-            ResidueArtifact::Nothing
-            | ResidueArtifact::TargetIntact
-            | ResidueArtifact::PrecursorDurable
-            | ResidueArtifact::NotReached
-            | ResidueArtifact::NoEffectPerformed
-            | ResidueArtifact::Referenced
-            | ResidueArtifact::Unreferenced
-            | ResidueArtifact::Released
-            | ResidueArtifact::Removed
-            | ResidueArtifact::IdNotRecorded
-            | ResidueArtifact::ObjectsUnreferenced
-            | ResidueArtifact::ObjectsAndAdministrativeResidue
-            | ResidueArtifact::UnsyncedBytes
-            | ResidueArtifact::UnsyncedLine
-            | ResidueArtifact::SyncedLine
-            | ResidueArtifact::LogCreated
-            | ResidueArtifact::TornTailTruncated
-            | ResidueArtifact::PrefixPossiblyNonDurable
-            | ResidueArtifact::NoHostProcess
-            | ResidueArtifact::NoProcessSpawned
-            | ResidueArtifact::ReaperHeldGroup
-            | ResidueArtifact::HoldReleased => {}
-        }
-    }
-    assert_eq!(
-        ResidueArtifact::ALL
-            .iter()
-            .copied()
-            .collect::<BTreeSet<ResidueArtifact>>()
-            .len(),
-        ResidueArtifact::ALL.len()
-    );
-    for action in ResumeAction::ALL {
-        match action {
-            ResumeAction::ResumeUnperformed
-            | ResumeAction::NotExecuted
-            | ResumeAction::AdoptPerformed
-            | ResumeAction::ReclaimReleased
-            | ResumeAction::RepeatObservation
-            | ResumeAction::AppendErrorProtocol
-            | ResumeAction::NextOpenConverges
-            | ResumeAction::RefuseResumably
-            | ResumeAction::AmbientHandleTerminates
-            | ResumeAction::ReaperSettlesGroup
-            | ResumeAction::RefuseUnspawned
-            | ResumeAction::RepeatProbe => {}
-        }
-    }
-    assert_eq!(
-        ResumeAction::ALL
-            .iter()
-            .copied()
-            .collect::<BTreeSet<ResumeAction>>()
-            .len(),
-        ResumeAction::ALL.len()
-    );
-}
-
-#[test]
-fn the_format_reads_the_detail_and_the_action_of_every_claimed_coordinate() {
-    // Exhaustiveness of the *check*, not only of the table: for every
-    // claimed site and every phase that site admits, a wrong detail and a
-    // wrong action are each refused. A typed authority nothing consults at
-    // some coordinate is the same gap in a nicer shape.
-    let mut coordinates = 0;
-    for site in EffectSiteId::claimed() {
-        let mut phases = vec![EntryPhase::Before, EntryPhase::After];
-        if site.skipped_on_fast_path() {
-            phases.push(EntryPhase::NoExecution);
-        }
-        for class in site.residue_classes() {
-            phases.push(EntryPhase::Residue { class: *class });
-        }
-        for point in site.sub_effects() {
-            for mode in point.modes() {
-                phases.push(EntryPhase::Point {
-                    point: *point,
-                    mode: *mode,
-                });
-            }
-        }
-        for phase in phases {
-            let semantics = site.semantics(phase);
-            let sound = RegistryEntry {
-                site,
-                phase,
-                order: if phase == EntryPhase::NoExecution {
-                    None
-                } else {
-                    only_order(site)
-                },
-                fault_row: site.fault_row(),
-                expected_residue: ExpectedResidue {
-                    rows: semantics.rows.clone(),
-                    detail: semantics.artifact.detail().to_owned(),
-                },
-                resume_action: semantics.action.text().to_owned(),
-                label: phase.required_label(),
-                evidence: match phase {
-                    EntryPhase::NoExecution => Evidence::NotExecuted {
-                        test: "st07::oracle".to_owned(),
-                        passed: true,
-                        sequences: vec!["fast/seq-0".to_owned()],
-                    },
-                    EntryPhase::Residue { .. } => Evidence::RecoveryProven {
-                        synthetic: site
-                            .residue_elements()
-                            .iter()
-                            .map(|element| SyntheticRecord {
-                                element: *element,
-                                constructed: true,
-                                classified: ObjectResidue::Internal,
-                                recovered: true,
-                            })
-                            .collect(),
-                        sampling: SamplingRecord {
-                            n: 7,
-                            histogram: ClassHistogram {
-                                none: 7,
-                                internal: 0,
-                                after: 0,
-                            },
-                            unclassified: 0,
-                            recovered: true,
-                        },
-                    },
-                    EntryPhase::Before | EntryPhase::After | EntryPhase::Point { .. } => {
-                        Evidence::Executed {
-                            test: "st07::oracle".to_owned(),
-                            passed: true,
+    let directions: &[Direction] = &[
+        Direction {
+            name: "an unobserved before-phase",
+            break_it: |harness, _| {
+                *harness = HookHarness::new();
+                for site in self_test_inventory() {
+                    if site.skipped_on_fast_path() || !site.scope().is_claimed() {
+                        continue;
+                    }
+                    if site == EffectSiteId::Event(EventSite::AppendFirst) {
+                        // Drive everything but the before phase.
+                        for point in site.sub_effects() {
+                            for mode in point.modes() {
+                                harness.hook(
+                                    site,
+                                    HookPhase::Point {
+                                        point: *point,
+                                        mode: *mode,
+                                    },
+                                );
+                            }
+                        }
+                        harness.hook(site, HookPhase::After);
+                    } else {
+                        drive(harness, site, Host::current());
+                    }
+                }
+            },
+            expect: |failure| {
+                matches!(
+                    failure,
+                    BijectionFailure::Unobserved {
+                        phase: HookPhase::Before,
+                        ..
+                    }
+                )
+            },
+        },
+        Direction {
+            name: "an unobserved injection mode",
+            break_it: |harness, _| {
+                *harness = HookHarness::new();
+                for site in self_test_inventory() {
+                    if site.skipped_on_fast_path() || !site.scope().is_claimed() {
+                        continue;
+                    }
+                    harness.hook(site, HookPhase::Before);
+                    for point in site.sub_effects() {
+                        if !point.platform().required_on(Host::current()) {
+                            continue;
+                        }
+                        for mode in point.modes() {
+                            // Every point in every mode but one: the
+                            // error-return half of a sync.
+                            if *point == SubEffectPoint::Synced
+                                && *mode == InjectionMode::ErrorReturn
+                            {
+                                continue;
+                            }
+                            harness.hook(
+                                site,
+                                HookPhase::Point {
+                                    point: *point,
+                                    mode: *mode,
+                                },
+                            );
                         }
                     }
-                },
-            };
-            validate_entry(&sound).unwrap_or_else(|error| {
-                panic!("{site}/{phase} is not a well-formed coordinate: {error}")
-            });
-
-            // The rows, at every coordinate and not only at the handful
-            // the witness tests name. `structure`'s three fields are
-            // checked by the same sweep or the weakest of them is checked
-            // by nobody: before the per-site before-phase authority
-            // existed, `rows` was the only one of the three that was read
-            // at all, and it still answered one value for seventy sites.
-            let mut wrong_rows = sound.clone();
-            wrong_rows.expected_residue.rows = if semantics.rows.is_empty() {
-                vec![ResourceRow::R27]
-            } else {
-                Vec::new()
-            };
-            assert!(
+                    harness.hook(site, HookPhase::After);
+                }
+            },
+            expect: |failure| {
                 matches!(
-                    validate_entry(&wrong_rows),
-                    Err(RegistryError::WrongResidueRows { .. })
-                ),
-                "{site}/{phase} accepted ledger rows it does not leave"
-            );
-
-            let mut wrong_detail = sound.clone();
-            wrong_detail.expected_residue.detail = "durable state of some kind".to_owned();
-            assert!(
+                    failure,
+                    BijectionFailure::Unobserved {
+                        phase: HookPhase::Point {
+                            point: SubEffectPoint::Synced,
+                            mode: InjectionMode::ErrorReturn,
+                        },
+                        ..
+                    }
+                )
+            },
+        },
+        Direction {
+            name: "a missing entry",
+            break_it: |_, entries| {
+                entries.retain(|entry| {
+                    entry.key()
+                        != (
+                            EffectSiteId::Event(EventSite::AppendFirst),
+                            EntryPhase::After,
+                            None,
+                        )
+                });
+            },
+            expect: |failure| matches!(failure, BijectionFailure::MissingEntry { .. }),
+        },
+        Direction {
+            name: "evidence that did not pass",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::Executed { passed, .. } = &mut entry.evidence {
+                        *passed = false;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| matches!(failure, BijectionFailure::MissingEvidence { .. }),
+        },
+        Direction {
+            name: "a residue element that was never constructed",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { synthetic, .. } = &mut entry.evidence {
+                        synthetic
+                            .first_mut()
+                            .expect("a residue entry lists at least one element")
+                            .constructed = false;
+                        break;
+                    }
+                }
+            },
+            // The three predicates over a synthetic record are three
+            // failures and not one, so each direction below is pinned by
+            // the failure that names it. Under the one shared
+            // `MissingEvidence` these three rows expected the same value
+            // and a checker that read `constructed` three times would have
+            // satisfied all of them.
+            expect: |failure| {
                 matches!(
-                    validate_entry(&wrong_detail),
-                    Err(RegistryError::WrongResidueDetail { .. })
-                ),
-                "{site}/{phase} accepted a residue description it does not have"
-            );
-
-            let mut wrong_action = sound.clone();
-            wrong_action.resume_action = "resume somehow".to_owned();
-            assert!(
+                    failure,
+                    BijectionFailure::ResidueElementNotConstructed { .. }
+                )
+            },
+        },
+        Direction {
+            name: "a residue element that did not recover",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { synthetic, .. } = &mut entry.evidence {
+                        synthetic
+                            .first_mut()
+                            .expect("a residue entry lists at least one element")
+                            .recovered = false;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| {
+                matches!(failure, BijectionFailure::ResidueElementNotRecovered { .. })
+            },
+        },
+        Direction {
+            name: "a residue element that classified as something else",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { synthetic, .. } = &mut entry.evidence {
+                        synthetic
+                            .first_mut()
+                            .expect("a residue entry lists at least one element")
+                            .classified = ObjectResidue::After;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| {
                 matches!(
-                    validate_entry(&wrong_action),
-                    Err(RegistryError::WrongResumeAction { .. })
-                ),
-                "{site}/{phase} accepted a resume action the matrix does not table"
-            );
+                    failure,
+                    BijectionFailure::ResidueElementMisclassified {
+                        classified: ObjectResidue::After,
+                        expected: ObjectResidue::Internal,
+                        ..
+                    }
+                )
+            },
+        },
+        Direction {
+            name: "an unclassifiable sampled residue",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { sampling, .. } = &mut entry.evidence {
+                        // Kept summing to N, so this is the unclassifiable
+                        // failure and not the accounting one.
+                        sampling.histogram.after -= 2;
+                        sampling.unclassified = 2;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| matches!(failure, BijectionFailure::UnclassifiableResidue { .. }),
+        },
+        Direction {
+            name: "a sampling record with no samples",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { sampling, .. } = &mut entry.evidence {
+                        sampling.n = 0;
+                        sampling.histogram = ClassHistogram::default();
+                        break;
+                    }
+                }
+            },
+            expect: |failure| matches!(failure, BijectionFailure::MissingSampling { .. }),
+        },
+        Direction {
+            name: "a histogram that does not account for the samples",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { sampling, .. } = &mut entry.evidence {
+                        sampling.histogram.none += 1;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| matches!(failure, BijectionFailure::SamplingUnaccounted { .. }),
+        },
+        Direction {
+            // The frontier reviewer's reproduction at `ffe26ca`. The check
+            // summed with `saturating_add`, and a saturating sum agrees with
+            // an `n` of `u32::MAX` whatever the histogram holds, so this
+            // record — one sample more than `n` accounts for — produced no
+            // `SamplingUnaccounted` and the document passed. `validate_entry`
+            // does not read these counts, so the bijection is the only check
+            // that can.
+            name: "a histogram whose saturating total equals n",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { sampling, .. } = &mut entry.evidence {
+                        sampling.n = u32::MAX;
+                        sampling.histogram = ClassHistogram {
+                            none: u32::MAX,
+                            internal: 1,
+                            after: 0,
+                        };
+                        sampling.unclassified = 0;
+                        sampling.recovered = true;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| {
+                matches!(
+                    failure,
+                    BijectionFailure::SamplingUnaccounted {
+                        n: u32::MAX,
+                        counted,
+                        ..
+                    } if *counted == u64::from(u32::MAX) + 1
+                )
+            },
+        },
+        Direction {
+            name: "a sampled residue that did not recover",
+            break_it: |_, entries| {
+                for entry in entries.iter_mut() {
+                    if let Evidence::RecoveryProven { sampling, .. } = &mut entry.evidence {
+                        sampling.recovered = false;
+                        break;
+                    }
+                }
+            },
+            expect: |failure| matches!(failure, BijectionFailure::UnrecoveredSampling { .. }),
+        },
+        Direction {
+            // A no-execution record is additional evidence, not a
+            // substitute for the ordinary bijection. Drop one of the
+            // skipped sites' ordinary entries and the check has to notice,
+            // or "it did not run on the fast path" is a way to be excused
+            // from coverage entirely.
+            name: "a no-execution site missing its ordinary after entry",
+            break_it: |_, entries| {
+                let cherry = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+                entries.retain(|entry| !(entry.site == cherry && entry.phase == EntryPhase::After));
+            },
+            expect: |failure| {
+                matches!(
+                    failure,
+                    BijectionFailure::MissingEntry { site, phase, .. }
+                        if *site == EffectSiteId::Object(ObjectSite::ProposalCherryPick)
+                            && *phase == EntryPhase::After
+                )
+            },
+        },
+        Direction {
+            // The same claim from the harness side: the record says
+            // nothing about what happens off the fast path, so an
+            // unobserved hook there is still an unobserved hook.
+            name: "a no-execution site whose hooks were never observed",
+            break_it: |harness, _| {
+                let mut replacement = HookHarness::new();
+                for sequence in FAST_SEQUENCES {
+                    replacement.begin_fast_sequence(sequence);
+                    replacement.end_fast_sequence();
+                }
+                *harness = replacement;
+            },
+            expect: |failure| {
+                matches!(
+                    failure,
+                    BijectionFailure::Unobserved { site, .. }
+                        if *site == EffectSiteId::Ref(RefSite::PinPrepared)
+                )
+            },
+        },
+        Direction {
+            name: "an entry for a site outside the inventory",
+            break_it: |_, entries| {
+                entries.push(hook_entry(
+                    EffectSiteId::Lock(LockSite::AcquireRun),
+                    EntryPhase::Before,
+                ));
+            },
+            expect: |failure| matches!(failure, BijectionFailure::EntryOutsideInventory { .. }),
+        },
+        Direction {
+            name: "an entry the format would have refused",
+            break_it: |_, entries| {
+                entries
+                    .first_mut()
+                    .expect("the self-test registry is not empty")
+                    .fault_row = FaultRow::TResume;
+            },
+            expect: |failure| matches!(failure, BijectionFailure::InvalidEntry { .. }),
+        },
+    ];
 
-            coordinates += 1;
-        }
+    for direction in directions {
+        let mut harness = self_test_harness(host);
+        let mut entries = self_test_registry(host);
+        (direction.break_it)(&mut harness, &mut entries);
+        let failures = check_bijection(&self_test_inventory(), &harness, &entries, host);
+        assert!(
+            failures.iter().any(direction.expect),
+            "`{}` did not produce its failure: {failures:#?}",
+            direction.name
+        );
     }
+    assert_eq!(directions.len(), 16, "every direction above is exercised");
+
+    // The unbroken state passes, so each direction above is the *only*
+    // difference between passing and failing.
     assert!(
-        coordinates > 150,
-        "the sweep covered {coordinates} coordinates, which is not the inventory"
+        check_bijection(
+            &self_test_inventory(),
+            &self_test_harness(host),
+            &self_test_registry(host),
+            host
+        )
+        .is_empty()
     );
 }
 
 #[test]
-fn the_bijection_refuses_a_hand_edited_slice_that_keys_one_coordinate_twice() {
-    // `check_bijection` is documented to revalidate a bare slice because a
-    // registry.json hand-edited between a gate and a review never went
-    // through `insert`. `structure` keys entries by site x phase x order,
-    // so two entries at one key are two answers to one question — and
-    // `check_evidence` reads whichever it reaches first. Both entries below
-    // are individually valid and they disagree about the evidence, which is
-    // the case a first-or-last policy decides silently.
+fn residue_element_failures_display_the_wire_spelling_not_the_debug_one() {
+    // `SWEEP-RESIDUE-AUTHORITY-001`: these three failures used to write
+    // `{element:?}`, the derive's `IndexLock` spelling, while every document
+    // the registry serialises spells the same element `index_lock`
+    // (`ResidueElement::wire_name`). A reader comparing the two would not
+    // know they name one element. Each failure's rendered text has to
+    // contain the wire spelling and not the Debug one.
+    let element = ResidueElement::IndexLock;
+    let site = EffectSiteId::Event(EventSite::AppendFirst);
+    let phase = EntryPhase::Before;
+
+    let not_constructed = BijectionFailure::ResidueElementNotConstructed {
+        site,
+        phase,
+        element,
+    };
+    let not_recovered = BijectionFailure::ResidueElementNotRecovered {
+        site,
+        phase,
+        element,
+    };
+    let misclassified = BijectionFailure::ResidueElementMisclassified {
+        site,
+        phase,
+        element,
+        classified: ObjectResidue::After,
+        expected: ObjectResidue::Internal,
+    };
+
+    for failure in [not_constructed, not_recovered, misclassified] {
+        let text = failure.to_string();
+        assert!(
+            text.contains(element.wire_name()),
+            "`{text}` does not contain the wire spelling `{}`",
+            element.wire_name()
+        );
+        assert!(
+            !text.contains("IndexLock"),
+            "`{text}` still carries the Debug spelling"
+        );
+    }
+}
+
+#[test]
+fn a_phase_bound_to_the_before_action_reports_the_before_entry_it_has_none_to_bind_to() {
+    // `check_bijection` states the resumes-as-before relation between two
+    // entries, and its third arm — there is no before-phase entry to bind to
+    // — was unwitnessed. The two arms that are witnessed both have one:
+    // `the_format_refuses_residue_and_resume_semantics_the_site_does_not_have`
+    // doctors the action and reads `ResumeActionNotBeforeAction`, and the
+    // passing fixture is the agreeing case. Delete the before entry and the
+    // coverage sweep reports it once on its own account, so the relation's
+    // own report is a *count*, not a variant: one per bound phase, plus the
+    // sweep's.
     let host = Host::current();
     let commit_tree = EffectSiteId::Object(ObjectSite::CandidateCommitTree);
-    let mut entries = self_test_registry(host);
-    let position = entries
+    let entries = self_test_registry(host);
+    let bound = entries
         .iter()
-        .position(|entry| entry.site == commit_tree && entry.phase == EntryPhase::After)
-        .expect("the fixture carries an after-phase entry");
-    let original = entries
-        .get(position)
+        .filter(|entry| entry.site == commit_tree && entry.phase.resumes_as_before())
+        .count();
+    assert!(
+        bound >= 2,
+        "the fixture must carry more than one phase bound to the before action: {bound}"
+    );
+
+    let stripped: Vec<RegistryEntry> = entries
+        .iter()
+        .filter(|entry| !(entry.site == commit_tree && entry.phase == EntryPhase::Before))
         .cloned()
-        .expect("the position the search above returned");
-    let mut second = original.clone();
-    second.evidence = Evidence::Executed {
-        test: "st07::a-different-test".to_owned(),
-        passed: false,
+        .collect();
+    assert_eq!(stripped.len(), entries.len() - 1);
+    let failures = check_bijection(
+        &self_test_inventory(),
+        &self_test_harness(host),
+        &stripped,
+        host,
+    );
+    let reported = failures
+        .iter()
+        .filter(|failure| {
+            matches!(
+                failure,
+                BijectionFailure::MissingEntry {
+                    site,
+                    phase: EntryPhase::Before,
+                    ..
+                } if *site == commit_tree
+            )
+        })
+        .count();
+    assert_eq!(
+        reported,
+        bound + 1,
+        "the relation did not report the before entry each bound phase needs: {failures:#?}"
+    );
+
+    // The contrast: dropping a phase that is *not* bound to the before action
+    // is reported once, by the coverage sweep alone.
+    let without_after: Vec<RegistryEntry> = entries
+        .iter()
+        .filter(|entry| !(entry.site == commit_tree && entry.phase == EntryPhase::After))
+        .cloned()
+        .collect();
+    let failures = check_bijection(
+        &self_test_inventory(),
+        &self_test_harness(host),
+        &without_after,
+        host,
+    );
+    assert_eq!(
+        failures
+            .iter()
+            .filter(|failure| matches!(
+                failure,
+                BijectionFailure::MissingEntry {
+                    site,
+                    phase: EntryPhase::After,
+                    ..
+                } if *site == commit_tree
+            ))
+            .count(),
+        1,
+        "{failures:#?}"
+    );
+}
+
+#[test]
+fn a_fast_sequence_the_harness_observed_nothing_in_is_not_an_exercised_one() {
+    // Pass 5 on `da3204f`, finding 1 (P2). `begin_fast_sequence` records a
+    // sequence the moment it is called, so a suite that begins and ends every
+    // name with no funnel in between had "fast sequences", and a record
+    // naming each of them held within all of them vacuously. With ordinary
+    // coverage satisfied outside the sequences — which is what keeps
+    // `Unobserved` from masking the hole, as it does in the Direction that
+    // builds empty sequences — `check_bijection` answered an empty vector for
+    // a run in which no exact-base integration happened. The same inference
+    // pass 4 removed from the `observed` field, one level up: exercised was
+    // being inferred from the map being non-empty.
+    let host = Host::current();
+    let inventory = self_test_inventory();
+    let entries = self_test_registry(host);
+
+    let mut hollow = HookHarness::new();
+    for sequence in FAST_SEQUENCES {
+        hollow.begin_fast_sequence(sequence);
+        hollow.end_fast_sequence();
+    }
+    for site in &inventory {
+        if !site.scope().is_claimed() {
+            continue;
+        }
+        drive(&mut hollow, *site, host);
+    }
+    assert_eq!(hollow.fast_sequences().len(), FAST_SEQUENCES.len());
+    assert!(
+        hollow
+            .fast_sequences()
+            .iter()
+            .all(|sequence| sequence.touched().is_empty()),
+        "the fixture's sequences must be empty for this test to mean anything"
+    );
+
+    let failures = check_bijection(&inventory, &hollow, &entries, host);
+    let mut empty: Vec<&str> = failures
+        .iter()
+        .filter_map(|failure| match failure {
+            BijectionFailure::EmptyFastSequence { sequence } => Some(sequence.as_str()),
+            _ => None,
+        })
+        .collect();
+    empty.sort_unstable();
+    let mut expected: Vec<&str> = FAST_SEQUENCES.to_vec();
+    expected.sort_unstable();
+    assert_eq!(
+        empty, expected,
+        "every empty sequence is reported once, by name: {failures:#?}"
+    );
+    // And nothing else: ordinary coverage, every record and every name are
+    // satisfied, so the empty sequences are the only thing wrong with this
+    // run — which is exactly why the check used to answer empty.
+    assert_eq!(
+        failures.len(),
+        FAST_SEQUENCES.len(),
+        "the hollow run reported something besides its empty sequences: {failures:#?}"
+    );
+}
+
+#[test]
+fn an_empty_inventory_still_checks_fast_traces_without_claiming_they_ended() {
+    let host = Host::current();
+    let mut harness = HookHarness::new();
+    assert!(check_bijection(&[], &harness, &[], host).is_empty());
+
+    // The sequence is still open. EmptyFastSequence says what was observed,
+    // and must not claim that end_fast_sequence has been called.
+    harness.begin_fast_sequence("fast/open");
+    let failure = BijectionFailure::EmptyFastSequence {
+        sequence: "fast/open".to_owned(),
     };
-    assert_eq!(second.key(), original.key(), "the same key");
-    assert_ne!(second, original, "and a different claim");
-    validate_entry(&second).expect("individually valid");
-    entries.insert(position + 1, second.clone());
+    let failures = check_bijection(&[], &harness, &[], host);
+    assert_eq!(failures, [failure]);
+    assert_eq!(
+        failures
+            .first()
+            .expect("the open empty trace must report its missing observation")
+            .to_string(),
+        "the fast sequence `fast/open` has no hook observed inside it; a \
+         trace the harness saw nothing in is not an exercised fast integration"
+    );
+
+    // A hook observation satisfies the trace check even before the sequence
+    // closes. With no inventoried sites there is no ordinary coverage to add.
+    harness.hook(
+        EffectSiteId::Event(EventSite::AppendFirst),
+        HookPhase::Before,
+    );
+    assert!(check_bijection(&[], &harness, &[], host).is_empty());
+    harness.end_fast_sequence();
+    assert!(check_bijection(&[], &harness, &[], host).is_empty());
+
+    harness.begin_fast_sequence("fast/closed");
+    harness.end_fast_sequence();
+    assert_eq!(
+        check_bijection(&[], &harness, &[], host),
+        [BijectionFailure::EmptyFastSequence {
+            sequence: "fast/closed".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn every_failing_residue_element_is_reported_with_its_own_element_and_predicate() {
+    // Pass 2 on `2421651`, finding 2: the three element Directions above each
+    // break `synthetic[0]` alone and match the variant alone, so a checker
+    // that reported the first bad element and stopped — the `break`
+    // `SWEEP-BIJECTION-003` removed — or one that reported a constant element,
+    // would pass all three. This is the witness those Directions are not:
+    // several distinct elements failing at once, in different predicates,
+    // one of them in two at once, and the exact set of `(variant, element)`
+    // pairs asserted — every one present, nothing else of the family.
+    let host = Host::current();
+    let cherry = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+    let elements = cherry.residue_elements();
+    assert_eq!(elements.len(), 7, "the fixture site lists seven elements");
+    let residue = EntryPhase::Residue {
+        class: ResidueClass::ObjectInternal,
+    };
+
+    let mut entries = self_test_registry(host);
+    let entry = entries
+        .iter_mut()
+        .find(|entry| entry.site == cherry && entry.phase == residue)
+        .expect("the self-test registry carries the cherry-pick residue entry");
+    let Evidence::RecoveryProven { synthetic, .. } = &mut entry.evidence else {
+        panic!("a residue entry carries recovery-proven evidence");
+    };
+    // Four elements broken, in the middle and at the end of the list rather
+    // than at index 0, so a checker that only ever reads the first record
+    // has nothing to report.
+    let mut broken = 0;
+    for record in synthetic.iter_mut() {
+        match record.element {
+            ResidueElement::IndexLock => {
+                record.constructed = false;
+                broken += 1;
+            }
+            ResidueElement::MergeHead => {
+                record.recovered = false;
+                broken += 1;
+            }
+            ResidueElement::SequencerState => {
+                record.classified = ObjectResidue::After;
+                broken += 1;
+            }
+            // Two predicates on one element: both are reported, separately.
+            ResidueElement::CherryPickHead => {
+                record.constructed = false;
+                record.recovered = false;
+                broken += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        broken, 4,
+        "the fixture carries the four elements this test breaks"
+    );
 
     let failures = check_bijection(
         &self_test_inventory(),
@@ -1230,105 +669,331 @@ fn the_bijection_refuses_a_hand_edited_slice_that_keys_one_coordinate_twice() {
         &entries,
         host,
     );
+    let mut reported: Vec<(&str, ResidueElement)> = failures
+        .iter()
+        .filter_map(|failure| match failure {
+            BijectionFailure::ResidueElementNotConstructed { site, element, .. }
+                if *site == cherry =>
+            {
+                Some(("not-constructed", *element))
+            }
+            BijectionFailure::ResidueElementNotRecovered { site, element, .. }
+                if *site == cherry =>
+            {
+                Some(("not-recovered", *element))
+            }
+            BijectionFailure::ResidueElementMisclassified {
+                site,
+                element,
+                classified,
+                expected,
+                ..
+            } if *site == cherry => {
+                assert_eq!(*classified, ObjectResidue::After, "{failures:#?}");
+                assert_eq!(*expected, ObjectResidue::Internal, "{failures:#?}");
+                Some(("misclassified", *element))
+            }
+            _ => None,
+        })
+        .collect();
+    reported.sort();
+    let mut expected = vec![
+        ("not-constructed", ResidueElement::IndexLock),
+        ("not-recovered", ResidueElement::MergeHead),
+        ("misclassified", ResidueElement::SequencerState),
+        ("not-constructed", ResidueElement::CherryPickHead),
+        ("not-recovered", ResidueElement::CherryPickHead),
+    ];
+    expected.sort();
+    assert_eq!(
+        reported, expected,
+        "the report did not name every failing element with its own predicate: {failures:#?}"
+    );
+    // And nothing else of the family: the three healthy elements and the
+    // sampling record produce no residue-element failure.
     assert!(
-        failures
-            .iter()
-            .any(|failure| matches!(failure, BijectionFailure::DuplicateEntry { count: 2, .. })),
-        "a slice keying one coordinate twice passed: {failures:#?}"
+        !failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::MissingEvidence { site, .. } if *site == cherry
+        )),
+        "{failures:#?}"
     );
-
-    // The order the two are written in must not decide the verdict: with
-    // the failing entry first, the same duplicate is reported.
-    let mut reversed = self_test_registry(host);
-    reversed.insert(position, second);
-    let failures = check_bijection(
-        &self_test_inventory(),
-        &self_test_harness(host),
-        &reversed,
-        host,
-    );
-    assert!(
-        failures
-            .iter()
-            .any(|failure| matches!(failure, BijectionFailure::DuplicateEntry { count: 2, .. })),
-        "the duplicate was reported only in one written order: {failures:#?}"
-    );
-
-    // The constructor refuses it too, so the two paths agree.
-    let mut registry = FaultRegistry::new();
-    for entry in self_test_registry(host) {
-        registry.insert(entry).expect("the fixture inserts");
-    }
-    let held = registry
-        .get(commit_tree, EntryPhase::After, only_order(commit_tree))
-        .expect("the after-phase entry")
-        .clone();
-    assert!(matches!(
-        registry.insert(held),
-        Err(RegistryError::DuplicateEntry { .. })
-    ));
 }
 
 #[test]
-fn the_sampling_histogram_totals_its_three_counts_and_saturates() {
-    // `ClassHistogram::total` is public and this family reads it nowhere:
-    // `check_evidence` deliberately sums the three fields itself in `u64`,
-    // because a saturating `u32` sum agrees with an `n` of `u32::MAX`
-    // whatever the histogram holds — the reproduction the
-    // "a histogram whose saturating total equals n" direction carries. That
-    // makes the checker's arithmetic its own and leaves this function with no
-    // caller here at all, so its own behaviour is stated here.
-    assert_eq!(ClassHistogram::default().total(), 0);
-    assert_eq!(
-        ClassHistogram {
-            none: 3,
-            internal: 4,
-            after: 5,
+fn a_never_hit_internal_class_passes_and_an_unclassifiable_one_does_not() {
+    // Both directions of `completeness_rule`'s one explicit exemption:
+    // "an unclassifiable residue fails; a never-hit Internal class does
+    // not fail".
+    let host = Host::current();
+    let site = EffectSiteId::Object(ObjectSite::CandidateStage);
+    let inventory = vec![site];
+    let mut harness = HookHarness::new();
+    drive(&mut harness, site, host);
+
+    let entries = |n: u32, internal: u32, unclassified: u32| -> Vec<RegistryEntry> {
+        let mut registry = FaultRegistry::new();
+        for phase in [EntryPhase::Before, EntryPhase::After] {
+            registry.insert(hook_entry(site, phase)).expect("hook");
         }
-        .total(),
-        12
-    );
-    // Each field is added, and none is added twice.
-    for (histogram, total) in [
-        (
-            ClassHistogram {
-                none: 1,
-                internal: 0,
-                after: 0,
-            },
-            1,
-        ),
-        (
-            ClassHistogram {
-                none: 0,
-                internal: 1,
-                after: 0,
-            },
-            1,
-        ),
-        (
-            ClassHistogram {
-                none: 0,
-                internal: 0,
-                after: 1,
-            },
-            1,
-        ),
-    ] {
-        assert_eq!(histogram.total(), total, "{histogram:?}");
-    }
-    // Exact, not saturating: `total` sums three `u32`s in `u64`, so the
-    // boundary case that a `u32` sum answered as `u32::MAX` (wrong by one) is
-    // answered correctly. Pinned here so a return to a narrower sum fails.
-    let saturated = ClassHistogram {
-        none: u32::MAX,
-        internal: 1,
-        after: 0,
+        let mut residue = residue_entry(site, n, internal);
+        if unclassified > 0 {
+            if let Evidence::RecoveryProven { sampling, .. } = &mut residue.evidence {
+                sampling.histogram.after -= unclassified;
+                sampling.unclassified = unclassified;
+            }
+        }
+        registry.insert(residue).expect("residue");
+        registry.entries().to_vec()
     };
-    assert_eq!(saturated.total(), u64::from(u32::MAX) + 1);
+
+    // Never hit: the histogram's internal count is zero and the check
+    // passes. Hitting the internal window is recorded, never required.
+    let never_hit = entries(40, 0, 0);
+    assert!(never_hit.iter().any(|entry| matches!(
+        &entry.evidence,
+        Evidence::RecoveryProven { sampling, .. } if sampling.histogram.internal == 0
+    )));
+    assert!(
+        check_bijection(&inventory, &harness, &never_hit, host).is_empty(),
+        "a never-hit internal class must not fail"
+    );
+    // Hit: also passes.
+    assert!(check_bijection(&inventory, &harness, &entries(40, 9, 0), host).is_empty());
+    // Unclassifiable: fails, and fails by name.
+    let failures = check_bijection(&inventory, &harness, &entries(40, 9, 3), host);
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::UnclassifiableResidue { count, .. } if *count == 3
+        )),
+        "{failures:#?}"
+    );
+}
+
+#[test]
+fn a_legacy_site_carries_no_bijection_requirement_and_a_claimed_one_does() {
+    let host = Host::current();
+    let legacy = EffectSiteId::Event(EventSite::LegacyAppend);
+    let shared = EffectSiteId::Event(EventSite::Append);
+    let harness = HookHarness::new();
+
+    // Nothing observed, nothing entered, and the Legacy site is silent.
+    assert!(check_bijection(&[legacy], &harness, &[], host).is_empty());
+    // The same emptiness for its Shared neighbour is a pile of failures.
+    let failures = check_bijection(&[shared], &harness, &[], host);
+    assert!(!failures.is_empty(), "a Shared site must carry the claim");
+    assert!(
+        failures
+            .iter()
+            .any(|f| matches!(f, BijectionFailure::Unobserved { .. }))
+    );
+    assert!(
+        failures
+            .iter()
+            .any(|f| matches!(f, BijectionFailure::MissingEntry { .. }))
+    );
+    // The exemption is by scope, not by group: the two sites differ in
+    // nothing else that the checker reads.
+    assert_eq!(legacy.group(), shared.group());
+    assert_eq!(legacy.row(), shared.row());
+    assert_eq!(legacy.fault_row(), shared.fault_row());
+    assert_ne!(legacy.scope(), shared.scope());
+}
+
+#[test]
+fn a_point_is_required_on_its_own_platform_and_not_on_the_other() {
+    // ST-07's evidence "executes each point on its platform", both ways: a
+    // Unix suite is not asked for the Windows containment steps, and a
+    // Windows suite is not asked for the Unix ones — but each is asked for
+    // its own.
+    let spawn = EffectSiteId::Process(ProcessSite::Spawn);
+    for host in Host::ALL.iter().copied() {
+        let mut harness = HookHarness::new();
+        drive(&mut harness, spawn, host);
+        let mut registry = FaultRegistry::new();
+        for phase in [EntryPhase::Before, EntryPhase::After] {
+            registry.insert(hook_entry(spawn, phase)).expect("hook");
+        }
+        for point in spawn.sub_effects() {
+            if !point.platform().required_on(host) {
+                continue;
+            }
+            for mode in point.modes() {
+                registry
+                    .insert(hook_entry(
+                        spawn,
+                        EntryPhase::Point {
+                            point: *point,
+                            mode: *mode,
+                        },
+                    ))
+                    .expect("point");
+            }
+        }
+        let entries = registry.entries().to_vec();
+        assert!(
+            check_bijection(&[spawn], &harness, &entries, host).is_empty(),
+            "{host}"
+        );
+        // The other platform's check over the same evidence fails, which is
+        // what makes the scoping a scoping rather than a hole.
+        let other = host.other();
+        let failures = check_bijection(&[spawn], &harness, &entries, other);
+        assert!(
+            failures
+                .iter()
+                .any(|f| matches!(f, BijectionFailure::Unobserved { .. })),
+            "{host} evidence must not satisfy {other}: {failures:#?}"
+        );
+    }
+    // Four Windows points and four Unix ones, and `Any` points are
+    // required on both.
+    let windows = spawn
+        .sub_effects()
+        .iter()
+        .filter(|point| point.platform() == Platform::Windows)
+        .count();
+    let unix = spawn
+        .sub_effects()
+        .iter()
+        .filter(|point| point.platform() == Platform::Unix)
+        .count();
+    assert_eq!((windows, unix), (4, 4));
+    for host in Host::ALL.iter().copied() {
+        assert!(SubEffectPoint::Written.platform().required_on(host));
+    }
+}
+
+#[test]
+fn there_is_no_host_on_which_a_containment_point_is_unrequired() {
+    // PR3-ST07-013. `required_on` used to take a `Platform` as its host, and
+    // its last arm was `(Self::Windows, _) | (Self::Unix, _) => false` — so
+    // `Platform::Any`, which means "a point that exists everywhere", read as
+    // "a host that is neither platform". `check_bijection(&[spawn], &empty
+    // harness, &two entries, Platform::Any)` then returned success with all
+    // eight containment points unobserved, unentered and unentried: the
+    // strongest claim ST-07 makes about the process funnel, erased by
+    // passing an enum variant that is not a machine.
+    //
+    // The repair is the type: `Host` has two values and no third to pass.
+    // This test is the property that fix buys, stated over the whole
+    // product so that it cannot be true of one host and vacuous on the
+    // other, and so that a later `Host` variant has to break it.
+    assert_eq!(Host::ALL.len(), 2, "a host is Windows or it is Unix");
     assert_eq!(
-        u64::from(saturated.none) + u64::from(saturated.internal) + u64::from(saturated.after),
-        u64::from(u32::MAX) + 1,
-        "the sum that does not saturate is the one the bijection makes"
+        Host::current(),
+        if cfg!(windows) {
+            Host::Windows
+        } else {
+            Host::Unix
+        },
+        "the default host is the one this build actually runs on"
+    );
+    assert_ne!(Host::current().other(), Host::current());
+    assert_eq!(
+        Host::current().platform(),
+        if cfg!(windows) {
+            Platform::Windows
+        } else {
+            Platform::Unix
+        }
+    );
+    let spawn = EffectSiteId::Process(ProcessSite::Spawn);
+
+    // (1) Over every host, every point of every site is required on at
+    //     least one of them, and every containment point on exactly one.
+    for point in SubEffectPoint::ALL {
+        let required: Vec<Host> = Host::ALL
+            .iter()
+            .copied()
+            .filter(|host| point.platform().required_on(*host))
+            .collect();
+        assert!(
+            !required.is_empty(),
+            "{point} is required on no host at all, so no suite has to execute it"
+        );
+        match point.platform() {
+            Platform::Any => assert_eq!(required.len(), 2, "{point}"),
+            Platform::Windows => assert_eq!(required, vec![Host::Windows], "{point}"),
+            Platform::Unix => assert_eq!(required, vec![Host::Unix], "{point}"),
+        }
+    }
+
+    // (2) The failing call, now for both hosts: an empty harness and a
+    //     registry carrying only the two hook phases is refused on every
+    //     host, and refused *for the containment points* rather than only
+    //     for the hooks. Under the old wildcard the `Platform::Any` call
+    //     returned an empty vector.
+    for host in Host::ALL.iter().copied() {
+        let mut harness = HookHarness::new();
+        harness.hook(spawn, HookPhase::Before);
+        harness.hook(spawn, HookPhase::After);
+        let entries = vec![
+            hook_entry(spawn, EntryPhase::Before),
+            hook_entry(spawn, EntryPhase::After),
+        ];
+        let failures = check_bijection(&[spawn], &harness, &entries, host);
+        let unobserved: Vec<&HookPhase> = failures
+            .iter()
+            .filter_map(|failure| match failure {
+                BijectionFailure::Unobserved { phase, .. } => Some(phase),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            unobserved.len(),
+            match host {
+                // AmbientJobJoined supports both modes; the other three
+                // Windows points and all four Unix points are kill-only.
+                Host::Windows => 5,
+                Host::Unix => 4,
+            },
+            "{host}: {failures:#?}"
+        );
+        for point in spawn.sub_effects() {
+            if !point.platform().required_on(host) {
+                continue;
+            }
+            assert!(
+                unobserved.iter().any(|phase| matches!(
+                    phase,
+                    HookPhase::Point { point: seen, .. } if seen == point
+                )),
+                "{host} accepted a check in which {point} never executed"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_bijection_over_the_whole_claimed_inventory_fails_for_this_slice() {
+    // Non-vacuity. The check is only as strong as the inventory it is
+    // handed, so this slice states plainly what it has *not* covered: run
+    // the same check over every Topology and Shared site and it fails,
+    // because PR3 builds the frame and PR7-PR10 fill it.
+    let host = Host::current();
+    let claimed = EffectSiteId::claimed();
+    assert!(claimed.len() >= 60, "{}", claimed.len());
+    let failures = check_bijection(
+        &claimed,
+        &self_test_harness(host),
+        &self_test_registry(host),
+        host,
+    );
+    assert!(
+        failures.len() > 100,
+        "a framework whose full inventory nearly passes in PR3 is a framework \
+             that is not checking anything: {}",
+        failures.len()
+    );
+    // And it fails for the right reason: sites no funnel exists for yet.
+    assert!(
+        failures.iter().any(|failure| matches!(
+            failure,
+            BijectionFailure::Unobserved { site, .. }
+                if *site == EffectSiteId::RunDir(RunDirSite::PublishCommitRecord)
+        )),
+        "{failures:#?}"
     );
 }
