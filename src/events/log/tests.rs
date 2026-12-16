@@ -2803,6 +2803,7 @@ fn the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold() {
         "src/engine/topology/candidate.rs",
         "src/engine/topology/closure.rs",
         "src/engine/topology/create.rs",
+        "src/engine/topology/create/steps.rs",
         "src/engine/topology/emit.rs",
         "src/engine/topology/finalize.rs",
         "src/engine/topology/integrate.rs",
