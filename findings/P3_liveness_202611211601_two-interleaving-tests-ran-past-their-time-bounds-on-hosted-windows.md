@@ -5,7 +5,7 @@ disposition: deferred
 category: liveness
 pr: TBD
 reviewed_sha: b73d347af70806578051ddd58a439c0db9269a7f
-location: src/engine/topology/coordinator.rs:11345
+location: src/engine/topology/coordinator/tests.rs:2022
 provenance: undetermined
 first_bad:
 guard: the change that records per-test durations on the hosted Windows legs and makes each interleaving bound report, when it passes, how long its scenario ran and how far it got (the run's configuration and order and its scheduler points for a reduced-limit run; the cell and whether the kill child had reported its kill for a finalization cell), so that a recurrence tells a slow runner, where the scenario was still advancing when the bound passed while other long tests ran beside it, from a real stall, where it stopped advancing well before the bound; or a recurrence of either failure on any leg, whichever comes first
