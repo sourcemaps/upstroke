@@ -941,35 +941,39 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct RecordingSleeper(std::cell::RefCell<Vec<Duration>>);
+    struct RecordingSleeper {
+        max_calls: usize,
+        sleeps: std::cell::RefCell<Vec<Duration>>,
+    }
 
     impl RecordingSleeper {
+        fn bounded(max_calls: usize) -> Self {
+            Self {
+                max_calls,
+                sleeps: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
         fn sleeps(&self) -> Vec<Duration> {
-            self.0.borrow().clone()
+            self.sleeps.borrow().clone()
         }
     }
 
     impl Sleeper for RecordingSleeper {
         fn sleep(&self, duration: Duration) {
-            self.0.borrow_mut().push(duration);
+            let mut sleeps = self.sleeps.borrow_mut();
+            let call = sleeps.len() + 1;
+            assert!(
+                call <= self.max_calls,
+                "poll {call}, wait {duration:?}, exceeded cap {}",
+                self.max_calls
+            );
+            sleeps.push(duration);
         }
     }
 
     #[test]
     fn positive_budget_expires_with_a_zero_poll_interval() {
-        #[derive(Default)]
-        struct BoundedSleeper(std::cell::Cell<u32>, std::cell::RefCell<Vec<Duration>>);
-
-        impl Sleeper for BoundedSleeper {
-            fn sleep(&self, duration: Duration) {
-                let calls = self.0.get() + 1;
-                self.0.set(calls);
-                assert!(calls <= 4, "poll {calls}, wait {duration:?}, budget 1ns");
-                self.1.borrow_mut().push(duration);
-            }
-        }
-
         let tree = scratch("zero-poll-budget");
         let dir = tree.path().to_path_buf();
         let question = Question {
@@ -980,7 +984,7 @@ mod tests {
             options: vec![],
         };
         for poll in [Duration::from_nanos(1), Duration::ZERO] {
-            let sleeper = BoundedSleeper::default();
+            let sleeper = RecordingSleeper::bounded(4);
             let source =
                 EventLogAnswers::with_poll(dir.clone(), Duration::from_nanos(1), poll, &sleeper);
             assert_eq!(
@@ -988,7 +992,7 @@ mod tests {
                 Answer::Unanswered
             );
             assert_eq!(
-                *sleeper.1.borrow(),
+                sleeper.sleeps(),
                 vec![Duration::from_nanos(1)],
                 "poll {poll:?} with 1ns budget should sleep 1ns once and expire"
             );
@@ -1000,7 +1004,7 @@ mod tests {
         let tree = scratch("zero-poll-fallback");
         let dir = tree.path().to_path_buf();
 
-        let ten_secs = RecordingSleeper::default();
+        let ten_secs = RecordingSleeper::bounded(4);
         let answers = EventLogAnswers::with_poll(
             dir.clone(),
             Duration::from_secs(10),
@@ -1025,7 +1029,7 @@ mod tests {
             "spent budget stays exhausted on subsequent calls"
         );
 
-        let seven_secs = RecordingSleeper::default();
+        let seven_secs = RecordingSleeper::bounded(4);
         let answers = EventLogAnswers::with_poll(
             dir.clone(),
             Duration::from_secs(7),
@@ -1041,7 +1045,7 @@ mod tests {
             vec![EventLogAnswers::DEFAULT_POLL, Duration::from_secs(2)]
         );
 
-        let zero_budget = RecordingSleeper::default();
+        let zero_budget = RecordingSleeper::bounded(0);
         let answers =
             EventLogAnswers::with_poll(dir.clone(), Duration::ZERO, Duration::ZERO, &zero_budget);
         assert_eq!(
@@ -1055,12 +1059,20 @@ mod tests {
             id: QuestionId,
             record: AnswerRecord,
             after: std::cell::Cell<usize>,
+            max_calls: usize,
             sleeps: std::cell::RefCell<Vec<Duration>>,
         }
 
         impl Sleeper for RecordingArrivingSleeper {
             fn sleep(&self, duration: Duration) {
-                self.sleeps.borrow_mut().push(duration);
+                let mut sleeps = self.sleeps.borrow_mut();
+                let call = sleeps.len() + 1;
+                assert!(
+                    call <= self.max_calls,
+                    "poll {call}, wait {duration:?}, exceeded cap {}",
+                    self.max_calls
+                );
+                sleeps.push(duration);
                 let remaining = self.after.get();
                 if remaining == 0 {
                     return;
@@ -1080,6 +1092,7 @@ mod tests {
                 text: "arrived under fallback poll".to_owned(),
             }),
             after: std::cell::Cell::new(2),
+            max_calls: 6,
             sleeps: std::cell::RefCell::new(Vec::new()),
         };
         let answers =
@@ -1117,7 +1130,7 @@ mod tests {
     fn event_log_answers_new_polls_at_the_five_second_default_interval() {
         let tree = scratch("default-poll-interval");
         let dir = tree.path().to_path_buf();
-        let recording = RecordingSleeper::default();
+        let recording = RecordingSleeper::bounded(4);
         let answers = EventLogAnswers::new(dir, Duration::from_secs(12), &recording);
         assert_eq!(
             answers.resolve(&question()).expect("resolve 12s"),
