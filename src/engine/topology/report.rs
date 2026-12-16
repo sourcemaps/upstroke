@@ -392,7 +392,7 @@ impl TopologyReport {
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "run {}: {} (epoch {}, incarnation {})",
-            self.run_id,
+            crate::util::terminal::display_run_id(&self.run_id),
             self.outcome
                 .as_ref()
                 .map_or_else(|| "in progress".to_owned(), outcome_label),

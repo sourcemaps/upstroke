@@ -12,7 +12,9 @@ use crate::events::{
     LadderRetry, QuestionAttribution, ReviewPassOutcome, RunOutcome, TaskDeferred, TaskFailed,
 };
 use crate::ir::Answer;
-use crate::util::terminal::{TerminalLines, non_shell_safe_resume_note, one_line, resume_command};
+use crate::util::terminal::{
+    TerminalLines, display_run_id, non_shell_safe_resume_note, one_line, resume_command,
+};
 
 pub(super) fn render(status: &RunStatus) -> String {
     let report = status.report();
@@ -65,7 +67,7 @@ pub(super) fn render(status: &RunStatus) -> String {
     }
     out.push(format_args!(
         "transcripts: {}",
-        status.paths.private.display()
+        display_run_id(&status.paths.private.display().to_string())
     ));
     rendered.push_str(&out.into_string());
     rendered
@@ -75,7 +77,11 @@ pub(super) fn describe(event: &Event) -> String {
     let (at, zone) = clock_of(&event.ts).unwrap_or((event.ts.as_str(), ""));
     let body = match &event.body {
         EventBody::RunStarted { data } => {
-            format!("run {} started on {}", data.run_id, data.branch)
+            format!(
+                "run {} started on {}",
+                display_run_id(&data.run_id),
+                data.branch
+            )
         }
         EventBody::RunResumed { data } => {
             let mut line = format!(

@@ -63,9 +63,9 @@ pub(crate) fn resume_command(run_id: &str, suffix: &str) -> Option<String> {
     is_shell_safe_run_id(run_id).then(|| format!("upstroke resume {run_id}{suffix}"))
 }
 
-/// Formats a run id for display in headers preceding resume advice so Unicode
-/// line/paragraph separators (`\u{2028}`, `\u{2029}`) cannot split a header row
-/// in Unicode-aware readers before the resume refusal is printed.
+/// Formats a run id or run-id-bearing path for terminal display so Unicode
+/// line/paragraph separators (`\u{2028}`, `\u{2029}`) cannot split a row in
+/// Unicode-aware readers before the resume refusal is printed.
 #[must_use]
 pub(crate) fn display_run_id(run_id: &str) -> std::borrow::Cow<'_, str> {
     if run_id.contains(['\u{2028}', '\u{2029}']) {

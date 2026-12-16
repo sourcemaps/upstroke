@@ -161,9 +161,9 @@ impl DryRun {
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "amend --dry-run: run {}, {} committed line(s) of {}",
-            self.run,
+            crate::util::terminal::display_run_id(&self.run),
             self.committed,
-            self.log.display()
+            crate::util::terminal::display_run_id(&self.log.display().to_string())
         ));
         if self.running {
             out.push(format_args!(
@@ -283,9 +283,9 @@ impl Offer {
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "resume --amend: run {}, {} committed line(s) of {}",
-            self.run,
+            crate::util::terminal::display_run_id(&self.run),
             self.committed,
-            self.log.display()
+            crate::util::terminal::display_run_id(&self.log.display().to_string())
         ));
         match &self.composed {
             Err(problems) => {
@@ -1893,15 +1893,24 @@ mod tests {
     #[test]
     fn dry_run_and_schema_4_status_omit_copyable_resume_command_for_non_shell_safe_run_ids() {
         #[cfg(unix)]
-        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'", "trial*"];
+        const BAD_IDS: &[&str] = &[
+            "review copy",
+            "01ABCZT'JR'",
+            "trial*",
+            "x\u{2028}FORGED\u{2029}y",
+        ];
         #[cfg(not(unix))]
-        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'"];
+        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'", "x\u{2028}FORGED\u{2029}y"];
         for &bad_id in BAD_IDS {
             let tree = crate::workspace_manager::fixture::scratch("amend-non-canonical");
             let repo = tree.path();
             let _interrupted = Schema4Run::started(repo, bad_id);
             let status = crate::status::load(repo, Some(bad_id)).expect("schema-4 status");
             let status_rendered = crate::status::render(&status);
+            assert!(
+                !status_rendered.contains('\u{2028}') && !status_rendered.contains('\u{2029}'),
+                "schema-4 status must escape Unicode line/paragraph separators for {bad_id:?}:\n{status_rendered}"
+            );
             assert!(
                 !status_rendered.contains(&format!("upstroke resume {bad_id}")),
                 "schema-4 status must not print unquoted resume for {bad_id:?}:\n{status_rendered}"
@@ -1923,6 +1932,10 @@ mod tests {
                 crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
                 let stopped = dry_run(stopped_repo, bad_id, &file).expect("amend dry_run");
                 let amend_rendered = stopped.render();
+                assert!(
+                    !amend_rendered.contains('\u{2028}') && !amend_rendered.contains('\u{2029}'),
+                    "amend --dry-run must escape Unicode line/paragraph separators for {bad_id:?}:\n{amend_rendered}"
+                );
                 let refusal = crate::workspace_manager::WorkspaceManager::derive(
                     stopped_repo,
                     stopped_repo,

@@ -1024,13 +1024,15 @@ impl RunReport {
                      answers it"
                 ));
             } else {
+                let payloads = std::path::Path::new(".upstroke")
+                    .join("runs")
+                    .join(&self.run_id)
+                    .join("questions")
+                    .display()
+                    .to_string();
                 out.push(format_args!(
                     "  payloads: {}",
-                    std::path::Path::new(".upstroke")
-                        .join("runs")
-                        .join(&self.run_id)
-                        .join("questions")
-                        .display()
+                    util::terminal::display_run_id(&payloads)
                 ));
             }
         }

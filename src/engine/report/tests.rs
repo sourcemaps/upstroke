@@ -274,7 +274,19 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
 
 #[test]
 fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
-    for bad_id in ["review copy", "01ABCZT'JR'", "trial*"] {
+    let asked = QuestionRecord::open(Question {
+        id: QuestionId::from("q-1"),
+        kind: QuestionKind::Unblock,
+        affected_tasks: vec![TaskId::from("t1")],
+        context: "which widget format".to_owned(),
+        options: Vec::new(),
+    });
+    for bad_id in [
+        "review copy",
+        "01ABCZT'JR'",
+        "trial*",
+        "x\u{2028}FORGED\u{2029}y",
+    ] {
         assert_eq!(RunReport::budget_resume_command(bad_id), None, "{bad_id:?}");
         assert_eq!(
             RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Run)),
@@ -289,6 +301,7 @@ fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
         for budget_kind in [events::BudgetKind::Run, events::BudgetKind::Task] {
             let report = RunReport {
                 run_id: bad_id.to_owned(),
+                questions: vec![asked.clone()],
                 budget_stop: Some(events::BudgetExceeded {
                     budget: budget_kind,
                     limit_usd: 0.05,
@@ -298,6 +311,10 @@ fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
                 ..report()
             };
             let rendered = report.render();
+            assert!(
+                !rendered.contains('\u{2028}') && !rendered.contains('\u{2029}'),
+                "legacy report must escape Unicode line/paragraph separators for {bad_id:?}:\n{rendered}"
+            );
             assert!(
                 !rendered.contains(&format!("upstroke resume {bad_id}")),
                 "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
@@ -322,6 +339,10 @@ fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
                 ..report
             }
             .render();
+            assert!(
+                !schema_4_rendered.contains('\u{2028}') && !schema_4_rendered.contains('\u{2029}'),
+                "schema-4 report must escape Unicode line/paragraph separators for {bad_id:?}:\n{schema_4_rendered}"
+            );
             assert!(
                 !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
                 "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
