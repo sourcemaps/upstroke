@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- The capacity handler's protocol version 1 (still pre-release, updated under `"protocol": 1`;
+  `DESIGN.md` §27, with §10 and §13 updated to match) and its pure first-stage decision ledger now
+  support multi-candidate cross-adapter requests. On the wire, `request` replaces single
+  `agent`/`model`/`model_sha256` with an ordered, non-empty `candidates` array of 1 to 16 map-only
+  `{agent, model, model_sha256}` objects with distinct exact `agent` tokens (and requires exactly 1
+  candidate when resuming a non-null `session`/`session_sha256`); `grant` now carries a non-null
+  `agent` naming the granted candidate's agent (even on an unbound grant); and `close` now carries
+  nullable `tokens` (a map-only object with all five required keys `input`, `output`,
+  `cache_creation_input`, `cache_read_input`, and `reasoning_output`, each null or in
+  `0..=1_000_000_000_000`, at least one non-null when present, and `reasoning_output <= output` when
+  both are non-null) and nullable `session`/`session_sha256` (both required null when `outcome` is
+  `not-started`). In the ledger, ordinary placement scans `candidates` in caller order and each
+  candidate's listed pools in file order, granting the first unheld listed pool; whenever any
+  candidate has a listed pool, unlisted candidates are skipped and all-held listed pools wait
+  `pools-busy` until the earliest hold end, issuing an unbound grant on `candidates[0].agent` only
+  when no candidate has a listed pool. Session placement matches kept non-`not-started` grants
+  globally across all agents on both `request.session` and `close.session` by SHA-256 (denying
+  `session-agent-mismatch` if any matching grant belongs to another agent) before falling back to
+  same-agent `by_work`. Active rate-limit holds live in a dedicated `(grant.agent, pool_sha256)`
+  table separate from the 4,096-entry closed-grant ring (`MAX_CLOSED_GRANTS`), so evicting old
+  closed grants past `MAX_CLOSED_GRANTS` never drops a still-active hold (expired holds are pruned
+  when a later open grant closes). Repeat checks now include the exact ordered `candidates` list on
+  `request` and `tokens` plus `session`/`session_sha256` on `close`, and `Ledger::apply` and
+  `Ledger::replay` verify `grant.agent` membership, unbound first-candidate binding, active holds,
+  and session placement without consulting live pool lists or window readings.
+  `upstroke capacity serve`, its connection transport, Upstroke's own client, live window readings,
+  and cost or token ranking are not built yet, and no run asks for capacity.
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
   (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows on the
   host runner; upstroke itself calls no model, stores nothing, reads no credential store, and
