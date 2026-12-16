@@ -53,38 +53,35 @@ fn each_agent_probe_request_names_its_own_agent_in_every_field() {
 }
 
 fn use_sites(source: &str) -> Vec<String> {
+    let blanked = crate::effects::blank_comments(source);
     let mut kept: Vec<String> = Vec::new();
     let mut skipping_to: Option<String> = None;
-    let lines: Vec<&str> = source.lines().collect();
-    let mut index = 0;
-    while index < lines.len() {
-        let line = lines[index];
+    let lines: Vec<&str> = blanked.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
         if let Some(closing) = &skipping_to {
-            if line == closing.as_str() {
+            if line.trim_end() == closing.as_str() {
                 skipping_to = None;
             }
-            index += 1;
             continue;
         }
-        let trimmed = line.trim_start();
-        let indent = &line[..line.len() - trimmed.len()];
+        let trimmed_start = line.trim_start();
+        let trimmed = trimmed_start.trim_end();
+        let indent = line
+            .strip_suffix(trimmed_start)
+            .expect("trimmed_start is a suffix of line");
         if trimmed.starts_with("mod probe_ordinal {")
             || (trimmed == "#[cfg(test)]"
-                && lines
-                    .get(index + 1)
-                    .is_some_and(|next| next.trim_start().starts_with("mod ")))
+                && lines.get(index + 1).is_some_and(|next| {
+                    let next_code = next.trim();
+                    next_code.starts_with("mod ") && next_code.ends_with('{')
+                }))
         {
             skipping_to = Some(format!("{indent}}}"));
-            index += 1;
             continue;
         }
-        if trimmed.contains("probe_ordinal::")
-            && !trimmed.starts_with("//")
-            && !trimmed.starts_with("*")
-        {
+        if trimmed.contains("probe_ordinal::") {
             kept.push(trimmed.to_owned());
         }
-        index += 1;
     }
     kept
 }
@@ -212,4 +209,67 @@ fn every_probe_call_site_passes_its_own_ordinal_constant() {
         total_sites += calls;
     }
     assert_eq!(total_sites, 14, "the adapters' probe call sites moved");
+}
+
+#[test]
+fn use_sites_counts_trailing_ordinals_after_out_of_line_tests_module() {
+    let source = include_str!("../antigravity.rs");
+    let base_hits = use_sites(source);
+    assert_eq!(base_hits.len(), 2, "antigravity has two base probe sites");
+
+    let with_trailing = format!("{source}\nconst _: u32 = probe_ordinal::VERSION;\n");
+    let trailing_hits = use_sites(&with_trailing);
+    assert_eq!(
+        trailing_hits.len(),
+        base_hits.len() + 1,
+        "trailing `probe_ordinal::` reference after `#[cfg(test)] mod tests;` must be counted"
+    );
+    assert!(
+        trailing_hits
+            .iter()
+            .any(|site| site == "const _: u32 = probe_ordinal::VERSION;"),
+        "trailing reference missing from `use_sites`: {trailing_hits:?}"
+    );
+
+    let normalized = source.replace("\r\n", "\n");
+    let with_line_comment = normalized.replacen(
+        "mod tests;",
+        "mod tests; // Covers probe_ordinal::VERSION.",
+        1,
+    );
+    assert_ne!(
+        with_line_comment, normalized,
+        "antigravity.rs must declare `mod tests;`"
+    );
+    assert_eq!(
+        use_sites(&with_line_comment).len(),
+        base_hits.len(),
+        "a line comment on `mod tests;` naming an ordinal must not count as a production site"
+    );
+
+    let with_block_comment_and_fn = normalized.replacen(
+        "mod tests;",
+        "mod tests; /* note {\n*/\nfn trailing() {\n    let _ = probe_ordinal::VERSION;\n}",
+        1,
+    );
+    assert_eq!(
+        use_sites(&with_block_comment_and_fn).len(),
+        base_hits.len() + 1,
+        "a multiline block comment ending in `{{` on `mod tests;` must not put `use_sites` into \
+         skip mode for a subsequent function"
+    );
+
+    let bare_out_of_line = "#[cfg(test)]\nmod tests;\nconst _: u32 = probe_ordinal::VERSION;\n";
+    assert_eq!(
+        use_sites(bare_out_of_line),
+        vec!["const _: u32 = probe_ordinal::VERSION;".to_owned()],
+        "semicolon-terminated `mod tests;` must not put `use_sites` into skip mode"
+    );
+
+    let inline_module = "#[cfg(test)]\nmod tests {\n    const _: u32 = probe_ordinal::VERSION;\n}\nconst _: u32 = probe_ordinal::HELP;\n";
+    assert_eq!(
+        use_sites(inline_module),
+        vec!["const _: u32 = probe_ordinal::HELP;".to_owned()],
+        "brace-delimited inline `#[cfg(test)] mod tests` must still be skipped while trailing code is scanned"
+    );
 }
