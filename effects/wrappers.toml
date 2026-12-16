@@ -954,7 +954,7 @@ effect_free = [
 # the precedent, and `ContainerRuntime`'s inspections are classified the same
 # way beside it). Nothing here creates, writes, renames or removes a path, and
 # the spawn that follows a resolution is the parent's `HostRunner::run`, which
-# `runner::contract::tests::every_production_process_start_is_classified` accounts for
+# `runner::contract::tests::censuses::every_production_process_start_is_classified` accounts for
 # under `src/runner/host.rs`.
 [[module]]
 path = "src/runner/host/naming.rs"
@@ -991,7 +991,7 @@ effect_free = [
 # resolution is required to call them ("resolved by read-only inspection"). They
 # do start a `docker` subprocess, and that subprocess start is accounted by
 # `src/runner/container.rs`'s row in
-# `runner::contract::tests::every_production_process_start_is_classified` rather than
+# `runner::contract::tests::censuses::every_production_process_start_is_classified` rather than
 # here.
 [[module]]
 path = "src/runner/container.rs"

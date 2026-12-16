@@ -52,12 +52,23 @@ pub(super) const PACKET_PRIMITIVES: &[&str] = &[
 pub(super) const PACKET_TYPES: &[&str] = &[
     "std::fs::DirBuilder",
     "std::fs::OpenOptions",
+    "std::net::TcpListener",
+    "std::net::TcpStream",
+    "std::net::UdpSocket",
+    "std::os::unix::net::UnixDatagram",
+    "std::os::unix::net::UnixListener",
+    "std::os::unix::net::UnixStream",
     "std::process::Command",
 ];
 
 pub(super) fn host_conditional_paths() -> Vec<&'static str> {
     if cfg!(windows) {
-        vec!["std::os::unix::fs::symlink"]
+        vec![
+            "std::os::unix::fs::symlink",
+            "std::os::unix::net::UnixDatagram",
+            "std::os::unix::net::UnixListener",
+            "std::os::unix::net::UnixStream",
+        ]
     } else if cfg!(target_os = "macos") {
         vec![
             "std::os::windows::fs::symlink_dir",

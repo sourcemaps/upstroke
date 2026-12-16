@@ -1232,6 +1232,23 @@ pub(crate) fn run_kill_child(test: &str, env: &[(&str, &OsStr)]) -> std::process
     command.status().expect("spawn the kill child")
 }
 
+/// Run this test binary with `--list --format=terse`, passing `current_exe()`
+/// directly as an OS path without UTF-8 conversion. On Unix, sets an ASCII
+/// `argv[0]` so libtest's `std::env::args()` succeeds even when `current_exe()`
+/// resolves to a non-UTF-8 path via an ASCII symlink.
+pub(crate) fn list_current_tests() -> Output {
+    let mut command = Command::new(std::env::current_exe().expect("this test binary"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.arg0("upstroke-test");
+    }
+    command
+        .args(["--list", "--format=terse"])
+        .output()
+        .expect("libtest listing executes the current test binary")
+}
+
 /// [`run_kill_child`] with a deadline: `Some` with the child's exit status
 /// once it ends within `bound`, and `None` when it has not — and then the
 /// child has been killed and reaped before this returns, so a child that

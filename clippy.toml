@@ -246,6 +246,20 @@ disallowed-types = [
     { path = "std::fs::OpenOptions", reason = "UPSTROKE-EFFECT: the general door to a writable handle; funnels never return one" },
     { path = "std::fs::DirBuilder", reason = "UPSTROKE-EFFECT R18/R21: directory creation is a funnel site" },
     { path = "std::process::Command", reason = "UPSTROKE-EFFECT R22: process start goes through the Runner (Process.Spawn)" },
+
+    # -- socket types -----------------------------------------------------
+    # A denied type is refused wherever its path is written (an import, a type
+    # annotation, a constructor path, or a `pub use` re-export), whereas an
+    # inferred receiver or a `pub type` alias exported from an allowlisted
+    # module writes no socket type path. The value types (`SocketAddr*`,
+    # `IpAddr*`, `Shutdown`) and `Incoming` (unconstructible outside `std`)
+    # remain permitted.
+    { path = "std::os::unix::net::UnixListener", reason = "UPSTROKE-EFFECT: a listening local socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixStream", reason = "UPSTROKE-EFFECT: a connected local socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::os::unix::net::UnixDatagram", reason = "UPSTROKE-EFFECT: a local datagram socket; the local connection for runs is `capacity serve`'s (design §18)", allow-invalid = true },
+    { path = "std::net::TcpListener", reason = "UPSTROKE-EFFECT: a listening TCP socket; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::TcpStream", reason = "UPSTROKE-EFFECT: a TCP connection; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
+    { path = "std::net::UdpSocket", reason = "UPSTROKE-EFFECT: a UDP socket; `capacity serve` listens on a local connection (design §18), and only the capacity tracker makes a network request (design §20)" },
 ]
 
 # The macros that reach an external effect and that no method entry can catch,

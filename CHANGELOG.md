@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
+  (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows on the
+  host runner; upstroke itself calls no model, stores nothing, reads no credential store, and
+  nothing routes on the readings (though `agy usage --json` itself may refresh and save an expired
+  token). Only the default login is asked (multiple default-account Antigravity pools deduplicate to
+  one call); an Antigravity pool naming a `profile` reads `not-asked`
+  (`profile-not-supported-for-agent`). Under the container runner, each Antigravity subscription
+  pool reads `not-asked` (`runner-is-container`). On the host runner, setting `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` (any value, empty included) stops default-account Antigravity pools
+  (`override-variable-set`), and the window reader strips `GEMINI*` and `GOOGLE*` variables
+  alongside `CLAUDE*`, `ANTHROPIC*`, `CODEX*`, and `OPENAI*` from every CLI subprocess it starts.
+  The reader parses stdout as one strict JSON object, selects the unique Gemini group, ignores
+  non-Gemini groups, and reports `model_windows` as `absent`, with `as_of` and `age_seconds` set to
+  `null`. Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
+  hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
+  decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero
+  `remaining_fraction` that parses as JSON marks only that window `unreadable`, whereas a JSON
+  number too large to represent as an `f64` (such as `1e400`) anywhere in the document fails parsing
+  and voids the whole read (`cli-answer-unrecognised`). An absent, `null`, or empty `reset_time`
+  yields `resets_at: null`, while an invalid, out-of-range, or non-future `reset_time` marks only
+  that window `unreadable` without voiding its sibling.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
@@ -52,8 +74,16 @@
   header `connect` writes in the pools file now says when it carries a `profile` and the usage keys.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
-  `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
-  capacity.
+  `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic
+  first-stage decision ledger. It handles requests and closes. A request sent again unchanged while
+  its work's grant is open gets that grant again. A close sent again unchanged gets the same
+  `closed` answer. Neither repeat changes the ledger.
+  It tracks up to 4,096 open grants and 4,096 closed grants. A `limited` close holds
+  the pool until reset, or for 600 seconds if the reset time is unknown. A session stays with its
+  pool. The ledger can `apply` and `replay` decision records. Its own reason codes are `pools-busy`,
+  `session-pool-busy`, `session-pool-gone` and `grants-full`. It reports `as_of: null` because
+  it holds no window readings. `upstroke capacity serve`, its connection transport and Upstroke's
+  own client do not exist yet, and no run asks for capacity.
 - When the machine-level settings file and the repository's are read together, a warning the
   machine-level file raises whose own text holds that file's path, in a key or a value, is given
   once, against the machine-level file, where the settings laid together raise it in the same
@@ -129,10 +159,20 @@
 - The report `run` and `resume` print when a run stops at a task ceiling, and `upstroke status` of a
   legacy run so stopped, now give `upstroke resume <id>` rather than `upstroke resume <id> --budget
   <usd>`, which replaced the run ceiling and left the task ceiling that stopped the run; raise
-  `[budgets] task_usd` and resume. For a schema-4 run, a note line under the command, there and in
-  `upstroke amend --dry-run`'s answer, says a run ceiling given on an earlier command line and a
-  config given to an earlier resume are not kept by that resume, and to give them again on that
-  command; a legacy run gets no note (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`).
+  `[budgets] task_usd` and resume. For both legacy and schema-4 runs (and, for schema-4 runs, in
+  `upstroke amend --dry-run`'s answer), a note line under the command says a run ceiling given on an
+  earlier command line and a config given to an earlier resume are not kept by that resume, and to
+  give them again on that command; a stop at the run ceiling prints a note reminding operators to
+  give `--config` again if an earlier resume used an alternate config
+  (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`, `PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
+- Legacy (schema 1–3) `upstroke resume <id> --budget <usd>` now honours `--budget` instead of
+  silently ignoring it, and validates the value before taking the worktree lock (refusing `0`,
+  negative, `NaN`, and `inf`). A budget stop on a legacy resume whose guarded recovery left files
+  in place preserves them instead of discarding them (emitting a warning naming remaining uncommitted
+  paths if a rejected retry also ran), and a subsequent legacy resume on a dirty checkout after a
+  post-interruption budget stop refuses before discarding or dispatching, naming the uncommitted
+  paths and advising the operator to move, revert, or remove them (or use `--config` for a ceiling
+  edit) before resuming again (`PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
 - `upstroke resume <run> --amend <file> [--basis <text>]` is new: before it dispatches anything, the
   resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
   ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
