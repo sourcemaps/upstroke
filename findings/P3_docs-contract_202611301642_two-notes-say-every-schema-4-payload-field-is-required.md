@@ -22,13 +22,14 @@ guard: the docs change that next edits any of these sentences, naming the schema
    field".
 3. `src/topology/events/tests.rs:715`,
    `a_question_answered_keeps_its_words_and_an_older_record_reads_without_them`, serializes a
-   current `QuestionAnswered4` (`src/topology/events.rs:617`), the payload of a `question_answered`
-   record, removes its `text` key and decodes what is left (`:732-745`); its comment at `:711-712`
-   says a record written before the field existed "decodes with no words".
+   current `QuestionAnswered4` (`src/topology/events.rs:619`), the payload of a `question_answered`
+   record, removes its `text` key and decodes what is left (`src/topology/events/tests.rs:727-745`);
+   its comment at `src/topology/events/tests.rs:711-712` says a record written before the field
+   existed "decodes with no words".
 4. `src/topology/events/tests.rs:833`,
    `an_empty_mount_list_is_omitted_and_an_absent_one_reads_as_empty`, reads a `RunnerPolicy`, the
-   type of `RunStarted4`'s `runner` field (`src/topology/events.rs:452`, `:457`), with no `mounts`
-   key, and asserts that "an absent list reads" (`:851-854`).
+   type of `RunStarted4`'s `runner` field (`src/topology/events.rs:454`, `:459`), with no `mounts`
+   key, and asserts that "an absent list reads" (`src/topology/events/tests.rs:851-854`).
 5. Both tests pass on `master` (below): each payload reads with a field absent, where the sentences
    above say every schema-4 payload field is required.
 
