@@ -1,6 +1,7 @@
 {
   "name": "upstroke",
   "version": "0.0.0-dev",
+  "private": true,
   "description": "Headless orchestration engine for AI coding agents — the conductor, not an instrument",
   "license": "Apache-2.0",
   "homepage": "https://github.com/sourcemaps/upstroke",

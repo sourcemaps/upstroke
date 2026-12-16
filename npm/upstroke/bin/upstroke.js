@@ -211,14 +211,6 @@ function main() {
       ) {
         return;
       }
-      if (
-        sig === 'SIGINT' &&
-        process.platform !== 'win32' &&
-        process.stdin &&
-        process.stdin.isTTY
-      ) {
-        return;
-      }
       try {
         child.kill(sig);
       } catch (err) {

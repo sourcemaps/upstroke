@@ -67,6 +67,22 @@ dependencies:
 - `2` — Run parked on unanswered questions, or a command-line usage error.
 - `3` — Run stopped at its budget (raise the budget and run `upstroke resume`).
 
+## Unattended runs
+
+Node.js resets inherited ignored `SIGHUP` dispositions to default at startup and when spawning the
+native binary, so `nohup upstroke ...` invoked through the npm launcher does not survive a terminal
+close or SSH disconnect. The running attempt terminates mid-flight, though the run can be continued
+with `upstroke resume <run-id>`.
+
+For unattended runs, use one of these alternatives:
+
+- Run inside `tmux` or `screen`.
+- Detach into a new session with `setsid` (for example:
+  `setsid upstroke run plan.md --budget 15 > run.log 2>&1 < /dev/null &`).
+- Invoke the platform package's native binary directly under `nohup`, or install natively via Cargo
+  (`cargo install upstroke --locked`) or
+  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
+
 ## Links and license
 
 - Repository: [https://github.com/sourcemaps/upstroke](https://github.com/sourcemaps/upstroke)

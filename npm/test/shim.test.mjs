@@ -11,10 +11,135 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const SHIM_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'bin', 'upstroke.js');
+const MAIN_PACKAGE_JSON_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'package.json');
 const PLATFORMS_PATH = path.join(REPO_ROOT, 'npm', 'platforms.json');
 
 const CHILD_TIMEOUT_MS = 15_000;
 const IS_WIN32 = process.platform === 'win32';
+
+const PYTHON_PTY_SIGINT_HELPER = [
+  'import json',
+  'import os',
+  'import pty',
+  'import select',
+  'import signal',
+  'import subprocess',
+  'import sys',
+  'import time',
+  '',
+  'if sys.version_info[0] < 3:',
+  '    sys.stderr.write("Python 3 is required\\n")',
+  '    sys.exit(1)',
+  '',
+  'node_bin = sys.argv[1]',
+  'shim_path = sys.argv[2]',
+  'pkg_root = sys.argv[3]',
+  '',
+  'master_fd = None',
+  'slave_fd = None',
+  'proc = None',
+  'stdout_chunks = []',
+  'stderr_chunks = []',
+  'signal_sent = False',
+  'timed_out = False',
+  'returncode = None',
+  '',
+  'try:',
+  '    master_fd, slave_fd = pty.openpty()',
+  '    proc = subprocess.Popen(',
+  '        [node_bin, shim_path],',
+  '        stdin=slave_fd,',
+  '        stdout=subprocess.PIPE,',
+  '        stderr=subprocess.PIPE,',
+  '        cwd=pkg_root,',
+  '        start_new_session=True,',
+  '        close_fds=True,',
+  '    )',
+  '    os.close(slave_fd)',
+  '    slave_fd = None',
+  '',
+  '    stdout_fd = proc.stdout.fileno()',
+  '    stderr_fd = proc.stderr.fileno()',
+  '    read_fds = [stdout_fd, stderr_fd]',
+  '    stdout_bytes = b""',
+  '    deadline = time.monotonic() + 10.0',
+  '',
+  '    while read_fds:',
+  '        remaining = deadline - time.monotonic()',
+  '        if remaining <= 0:',
+  '            timed_out = True',
+  '            break',
+  '        ready, _, _ = select.select(read_fds, [], [], min(remaining, 0.25))',
+  '        for fd in ready:',
+  '            chunk = os.read(fd, 4096)',
+  '            if not chunk:',
+  '                read_fds.remove(fd)',
+  '                continue',
+  '            if fd == stdout_fd:',
+  '                stdout_chunks.append(chunk)',
+  '                stdout_bytes += chunk',
+  '                if not signal_sent and b"READY_TTY\\n" in stdout_bytes:',
+  '                    signal_sent = True',
+  '                    try:',
+  '                        os.kill(proc.pid, signal.SIGINT)',
+  '                    except ProcessLookupError:',
+  '                        pass',
+  '            else:',
+  '                stderr_chunks.append(chunk)',
+  '',
+  '    if not timed_out:',
+  '        remaining = max(0.0, deadline - time.monotonic())',
+  '        try:',
+  '            returncode = proc.wait(timeout=remaining)',
+  '        except subprocess.TimeoutExpired:',
+  '            timed_out = True',
+  'finally:',
+  '    if proc is not None:',
+  '        if proc.poll() is None or timed_out:',
+  '            try:',
+  '                os.kill(-proc.pid, signal.SIGKILL)',
+  '            except ProcessLookupError:',
+  '                pass',
+  '            try:',
+  '                proc.wait(timeout=2.0)',
+  '            except subprocess.TimeoutExpired:',
+  '                pass',
+  '        for stream in (proc.stdout, proc.stderr):',
+  '            if stream is not None:',
+  '                try:',
+  '                    stream.close()',
+  '                except OSError:',
+  '                    pass',
+  '    if slave_fd is not None:',
+  '        try:',
+  '            os.close(slave_fd)',
+  '        except OSError:',
+  '            pass',
+  '    if master_fd is not None:',
+  '        try:',
+  '            os.close(master_fd)',
+  '        except OSError:',
+  '            pass',
+  '',
+  'stdout_text = b"".join(stdout_chunks).decode("utf-8", errors="replace")',
+  'stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")',
+  'if timed_out:',
+  '    sys.stderr.write(',
+  '        f"PTY SIGINT helper timed out after 10s (signal_sent={signal_sent}, "',
+  '        f"stdout={stdout_text!r}, stderr={stderr_text!r})\\n"',
+  '    )',
+  '    sys.exit(1)',
+  '',
+  'print(',
+  '    json.dumps(',
+  '        {',
+  '            "returncode": returncode,',
+  '            "stdout": stdout_text,',
+  '            "stderr": stderr_text,',
+  '        }',
+  '    )',
+  ')',
+].join('\n');
 
 const require = createRequire(import.meta.url);
 const shim = require(SHIM_PATH);
@@ -259,25 +384,61 @@ async function runInteractiveShim(copiedShimPath, args, { cwd, env, readyMarker,
   });
 }
 
+function runPythonPtyHelper(args, { cwd, env }) {
+  const candidates = ['python3', 'python'];
+  let lastResult = null;
+  for (let i = 0; i < candidates.length; i += 1) {
+    const py = candidates[i];
+    const result = spawnSync(py, args, {
+      cwd,
+      env,
+      encoding: 'utf8',
+      timeout: CHILD_TIMEOUT_MS,
+      killSignal: 'SIGKILL',
+    });
+    if (result.error && result.error.code === 'ENOENT' && i < candidates.length - 1) {
+      lastResult = result;
+      continue;
+    }
+    return result;
+  }
+  return lastResult;
+}
+
 test('shim table parity with platforms.json and launcher file hygiene', () => {
   const rawShim = fs.readFileSync(SHIM_PATH);
-  assert.strictEqual(
-    rawShim.includes(0x0d),
-    false,
-    'npm/upstroke/bin/upstroke.js must use LF line endings only'
-  );
-  assert.strictEqual(
-    rawShim.toString('utf8').startsWith('#!/usr/bin/env node\n'),
-    true,
-    'npm/upstroke/bin/upstroke.js must begin with a Unix node shebang'
-  );
-
   if (!IS_WIN32) {
+    assert.strictEqual(
+      rawShim.includes(0x0d),
+      false,
+      'npm/upstroke/bin/upstroke.js must use LF line endings only'
+    );
+    assert.strictEqual(
+      rawShim.toString('utf8').startsWith('#!/usr/bin/env node\n'),
+      true,
+      'npm/upstroke/bin/upstroke.js must begin with a Unix node shebang'
+    );
+
     const stat = fs.statSync(SHIM_PATH);
     assert.notStrictEqual(
       stat.mode & 0o111,
       0,
       `npm/upstroke/bin/upstroke.js must have executable mode bits (got 0o${(stat.mode & 0o777).toString(8)})`
+    );
+  } else {
+    for (let i = 0; i < rawShim.length; i += 1) {
+      if (rawShim[i] === 0x0d) {
+        assert.ok(
+          i + 1 < rawShim.length && rawShim[i + 1] === 0x0a,
+          `npm/upstroke/bin/upstroke.js contains stray lone CR (0x0d) byte at offset ${i}`
+        );
+      }
+    }
+    const normalizedShim = rawShim.toString('utf8').replace(/\r\n/g, '\n');
+    assert.strictEqual(
+      normalizedShim.startsWith('#!/usr/bin/env node\n'),
+      true,
+      'npm/upstroke/bin/upstroke.js must begin with a Unix node shebang'
     );
   }
 
@@ -305,6 +466,15 @@ test('shim table parity with platforms.json and launcher file hygiene', () => {
 
   assert.strictEqual(shim.lookupPlatform('win32', 'arm64'), null);
   assert.strictEqual(shim.lookupPlatform('freebsd', 'x64'), null);
+});
+
+test('dev template npm/upstroke/package.json declares "private": true', () => {
+  const mainPackageJson = JSON.parse(fs.readFileSync(MAIN_PACKAGE_JSON_PATH, 'utf8'));
+  assert.strictEqual(
+    mainPackageJson.private,
+    true,
+    'npm/upstroke/package.json must declare "private": true to prevent accidental direct publishing'
+  );
 });
 
 test(
@@ -505,6 +675,79 @@ test(
       assert.strictEqual(result.code, 0, `stderr=${JSON.stringify(result.stderr)}`);
       assert.strictEqual(result.stdout.includes('STUB_GOT_SIGINT'), true);
       assert.strictEqual(result.stderr, '');
+    });
+  }
+);
+
+test(
+  'Unix TTY SIGINT sent directly to shim PID is forwarded to stub and settles cleanly',
+  IS_WIN32 || !hostPlatform
+    ? { skip: 'Unix signal forwarding is skipped on win32 or unsupported platforms' }
+    : {},
+  () => {
+    withTempDirSync('upstroke-shim-sigint-tty-', (tmpDir) => {
+      const stubSource = [
+        "'use strict';",
+        'if (!(process.stdin && process.stdin.isTTY === true)) {',
+        "  process.stderr.write('expected TTY stdin\\n');",
+        '  process.exit(97);',
+        '}',
+        'const safetyTimer = setTimeout(() => process.exit(98), 5000);',
+        "process.on('SIGINT', () => {",
+        '  clearTimeout(safetyTimer);',
+        "  process.stdout.write('STUB_GOT_SIGINT\\n');",
+        '  process.exit(0);',
+        '});',
+        "process.stdout.write('READY_TTY\\n');",
+        '',
+      ].join('\n');
+
+      const { pkgRoot, copiedShimPath } = createShimFixture(tmpDir, stubSource);
+      const pyResult = runPythonPtyHelper(
+        ['-I', '-c', PYTHON_PTY_SIGINT_HELPER, process.execPath, copiedShimPath, pkgRoot],
+        {
+          cwd: pkgRoot,
+          env: buildCleanEnv(),
+        }
+      );
+
+      assert.strictEqual(
+        pyResult.error,
+        undefined,
+        `Python PTY helper errored (timeout=${CHILD_TIMEOUT_MS}ms): ${pyResult.error ? pyResult.error.message : ''}`
+      );
+      assert.strictEqual(
+        pyResult.signal,
+        null,
+        `Python PTY helper terminated by signal ${pyResult.signal} (stderr=${JSON.stringify(pyResult.stderr)})`
+      );
+      assert.strictEqual(
+        pyResult.status,
+        0,
+        `Python PTY helper failed with status ${pyResult.status} (stdout=${JSON.stringify(pyResult.stdout)}, stderr=${JSON.stringify(pyResult.stderr)})`
+      );
+
+      const result = JSON.parse(pyResult.stdout);
+      assert.strictEqual(
+        result.returncode,
+        0,
+        `Expected shim exit code 0 on TTY SIGINT, got ${result.returncode} (stdout=${JSON.stringify(result.stdout)}, stderr=${JSON.stringify(result.stderr)})`
+      );
+      assert.strictEqual(
+        result.stdout.includes('READY_TTY'),
+        true,
+        `Expected READY_TTY in stdout, got ${JSON.stringify(result.stdout)}`
+      );
+      assert.strictEqual(
+        result.stdout.includes('STUB_GOT_SIGINT'),
+        true,
+        `Expected STUB_GOT_SIGINT in stdout, got ${JSON.stringify(result.stdout)}`
+      );
+      assert.strictEqual(
+        result.stderr,
+        '',
+        `Expected empty stderr, got ${JSON.stringify(result.stderr)}`
+      );
     });
   }
 );
