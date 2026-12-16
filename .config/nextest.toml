@@ -20,6 +20,6 @@ final-status-level = "slow"
 # Warn after 60s; terminate a hung test after 10 minutes (the slowest hosted
 # Windows recovery test takes ~250s on windows-latest).
 slow-timeout = { period = "60s", terminate-after = 10 }
-# Catch child processes leaked past test completion without false-triggering
+# Flag child processes leaked past test completion without false-triggering
 # on normal asynchronous teardown.
 leak-timeout = "5s"

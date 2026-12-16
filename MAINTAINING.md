@@ -30,9 +30,10 @@ source, documentation, workflows, release machinery and this file.
 
    **Build-once + `cargo-nextest` sharding (Linux 4, macOS 8, Windows 16).** Each target OS runs
    one `build-tests-*` job that installs the SHA-256-verified `cargo-nextest` release binary,
-   compiles `--all-targets --all-features` once into a `.tar.zst` archive (including
-   `target/debug/deps` via `.config/nextest.toml` so `crate_under_test()` fixtures resolve
-   `libupstroke-*.rlib` without recompiling), captures the platform's host acceptance record and
+   compiles `--all-targets --all-features` once into a `.tar.zst` archive (including both
+   `target/debug/deps` and `target/debug/build` via `.config/nextest.toml` so `crate_under_test()`
+   fixtures resolve `libupstroke-*.rlib` across both classic and per-unit Cargo layouts without
+   recompiling), captures the platform's host acceptance record and
    container capability observation once against that exact build, and uploads the archive for the
    platform's test matrix. Each shard downloads the prebuilt archive and runs
    `cargo-nextest nextest run --profile ci --archive-file ... --partition count:k/N` with zero
