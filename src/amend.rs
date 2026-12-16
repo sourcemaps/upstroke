@@ -1888,10 +1888,11 @@ mod tests {
 
     #[test]
     fn dry_run_and_schema_4_status_omit_copyable_resume_command_for_non_shell_safe_run_ids() {
-        let mut bad_ids = vec!["review copy", "01ABCZT'JR'"];
         #[cfg(unix)]
-        bad_ids.push("trial*");
-        for bad_id in bad_ids {
+        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'", "trial*"];
+        #[cfg(not(unix))]
+        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'"];
+        for &bad_id in BAD_IDS {
             let tree = crate::workspace_manager::fixture::scratch("amend-non-canonical");
             let repo = tree.path();
             let _interrupted = Schema4Run::started(repo, bad_id);
