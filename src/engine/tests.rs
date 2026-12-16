@@ -8440,19 +8440,21 @@ fn pr565_budget_stop_preserves_operator_notes() {
         "pre-dispatch budget stop must preserve files left in place by guarded recovery"
     );
     // PR565-NEXT-RESUME-DELETES-PRESERVED-FILE & PR565-SKIPPED-DISCARD-LOGGED-AS-DISCARDED:
-    // repeating the budget-limited resume starts zero workers, preserves the file, warns naming
-    // it, and records zero discarded paths in RunResumed / status.
+    // repeating the budget-limited resume refuses naming the uncommitted file before touching
+    // the tree or event log, starts zero workers, and records zero discards in status.
     let idle = fake(Effect::EditFile);
-    let again = resume_with(&opts, &idle).expect("repeat resume at the same ceiling");
-    assert_eq!(again.outcome(), RunOutcome::BudgetExceeded);
+    let again_err = resume_with(&opts, &idle).expect_err("repeat resume must refuse dirty tree");
+    let again_msg = again_err.to_string();
+    assert!(
+        again_msg.contains("operator-notes.txt") && again_msg.contains("nothing was discarded"),
+        "{again_msg}"
+    );
     assert!(idle.adapter.runs().is_empty());
     assert_eq!(
         fs::read_to_string(&notes).ok().as_deref(),
         Some("only copy"),
         "repeating a budget-stopped resume must not discard preserved files before dispatch"
     );
-    let repeat_warn = warning_with(&again, "remain in this checkout").expect("preserved warning");
-    assert!(repeat_warn.contains("operator-notes.txt"), "{repeat_warn}");
     let status_out = crate::status::render(
         &crate::status::load(&repo, Some(&id)).expect("load status after repeat resume"),
     );
@@ -8461,16 +8463,63 @@ fn pr565_budget_stop_preserves_operator_notes() {
         "status must not report a discard that never happened:\n{status_out}"
     );
 
-    // PR565-RAISED-BUDGET-RESUME-DELETES-PRESERVED-FILE: following the report's own advice
-    // with a higher --budget must also preserve operator-notes.txt instead of running git clean.
+    // PR565-RAISED-BUDGET-RESUME-DELETES-PRESERVED-FILE &
+    // PR565-BUDGET-STOP-KEEP-COMMITS-OPERATOR-FILES: following the report's advice with a higher
+    // --budget while operator-notes.txt is still in the checkout refuses rather than deleting it
+    // or staging it into the task commit; once the operator moves it out, the resume completes
+    // cleanly without committing it.
     opts.budget_usd = Some(10.0);
-    let finished = resume_with(&opts, &fake(Effect::EditFile)).expect("resume with raised budget");
-    assert_eq!(finished.outcome(), RunOutcome::Complete, "{finished:?}");
-    assert!(committed(&finished, "t1"), "{finished:?}");
+    let raised_idle = fake(Effect::EditFile);
+    let raised_err =
+        resume_with(&opts, &raised_idle).expect_err("raised-budget resume must refuse dirty tree");
+    let raised_msg = raised_err.to_string();
+    assert!(
+        raised_msg.contains("operator-notes.txt") && raised_msg.contains("nothing was discarded"),
+        "{raised_msg}"
+    );
+    assert!(raised_idle.adapter.runs().is_empty());
     assert_eq!(
         fs::read_to_string(&notes).ok().as_deref(),
         Some("only copy"),
-        "raised-budget resume must preserve operator-notes.txt"
+        "raised-budget refusal must preserve operator-notes.txt untouched"
+    );
+
+    fs::remove_file(&notes).expect("operator moves notes out of the checkout");
+    let finished = resume_with(&opts, &fake(Effect::EditFile)).expect("resume after clearing tree");
+    assert_eq!(finished.outcome(), RunOutcome::Complete, "{finished:?}");
+    assert!(committed(&finished, "t1"), "{finished:?}");
+    assert!(
+        !repo.join("operator-notes.txt").exists(),
+        "operator-notes.txt must not be committed as agent output"
+    );
+}
+
+#[test]
+fn pr565_multi_retry_budget_stop_hands_back_a_clean_tree() {
+    let (_tree, repo) = temp_engine_repo("budget-multi-retry");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 3 }\n"),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    // Each rejected EditFile attempt spends 0.06 (0.05 worker + 0.01 review): attempt 1 dirties
+    // agent-output.txt (0.06 < 0.10), attempt 2 appends to the same path (0.12 >= 0.10).
+    opts.budget_usd = Some(0.10);
+    let rejected = source(
+        vec![Effect::EditFile, Effect::EditFile],
+        vec![ReviewBehavior::Fail, ReviewBehavior::Fail],
+    );
+    let stopped = run_with(&opts, &rejected).expect("run stops at budget after two retries");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert_eq!(rejected.adapter.runs().len(), 2);
+
+    let workspace = Workspace::open(&repo).expect("open");
+    let left = workspace.uncommitted_summary().expect("status");
+    assert!(
+        left.is_empty(),
+        "budget stop after repeated resumed retries must clean rejected output: {left:?}"
     );
 }
 

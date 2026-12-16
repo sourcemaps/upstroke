@@ -525,9 +525,6 @@ impl Run<'_> {
                 }
                 return Ok(false);
             }
-            uncommitted_retry = false;
-            let before_uncommitted = workspace.uncommitted_summary().ok();
-
             let profile = super::assembly::implementer_profile(
                 super::assembly::ImplementerBinding::of_rung(
                     rung,
@@ -904,10 +901,11 @@ impl Run<'_> {
             let next = next.expect("a failed attempt has a ladder decision");
 
             if matches!(next, Next::RetrySameRung { resume: true }) {
-                uncommitted_retry = workspace.uncommitted_summary().ok() != before_uncommitted;
+                uncommitted_retry = true;
             } else {
                 self.workspace.discard_uncommitted()?;
                 self.preserved_leftovers = false;
+                uncommitted_retry = false;
             }
 
             match next {
