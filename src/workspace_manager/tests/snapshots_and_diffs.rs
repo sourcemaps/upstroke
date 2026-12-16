@@ -386,6 +386,33 @@ fn an_observer_lists_the_worktrees_from_both_hooks_of_a_removal() {
     );
 }
 
+/// An integration snapshot **creates no object**, and two snapshot names in
+/// one repository are two live checkouts (`PR5-CONF-007`, `PR5-CONF-008`).
+///
+/// One function, two clauses of `workspace_candidates`, and neither had a
+/// witness — both mutations survived the whole suite:
+///
+/// * make the `SnapshotInput::Commit` arm fabricate an ephemeral commit and
+///   return it as the head, against "integration snapshots check out the
+///   proposal or head commit and **create no object**";
+/// * ignore the supplied `SnapshotName`, derive one slot from the judged
+///   tree and hand back the existing checkout on later calls, against "one
+///   snapshot for the gate set and one fresh snapshot per reviewer, **never
+///   reused across roles or attempts**".
+///
+/// The measured cause was the same for both: `SnapshotInput::Commit` and
+/// `SnapshotName::review` were **constructed nowhere in the crate**, and
+/// `add_snapshot`'s two callers each used a separate fixture, so no fixture
+/// ever held two snapshots alive at once. The recorded carry justification
+/// said a second live request needed orchestration "PR5's scope stops
+/// before"; it is two calls in one fixture, and here they are.
+/// `review-common`'s standing ruling is the general form: *"'No production
+/// caller' has a shelf life of one slice."*
+///
+/// The two axes are the *input variant* and the *name*, and this test is one
+/// test rather than two because the surviving pair is one function: every
+/// other `add_snapshot` call in the tree holds both constant at
+/// `Tree`/`gates(0, 1, 1)`.
 #[test]
 fn snapshots_create_no_object_for_a_commit_and_never_share_a_checkout() {
     let fixture = Fixture::created("snapshot-clauses");

@@ -40,19 +40,6 @@ use super::fixture::{
     without_ambient_replacement_controls, write_file, write_include_path,
 };
 
-#[cfg(test)]
-mod containment_and_replay;
-#[cfg(test)]
-mod refs_and_intents;
-#[cfg(test)]
-mod registry_cycles;
-#[cfg(test)]
-mod residue_and_locks;
-#[cfg(test)]
-mod snapshots_and_diffs;
-#[cfg(test)]
-mod staging_and_scrub;
-
 /// `value`, which the fixture read from Git, as the [`ObjectId`] every
 /// snapshot input is built from.
 fn oid(value: &str) -> ObjectId {
@@ -5503,33 +5490,6 @@ fn register_unpopulated(fixture: &Fixture, path: &Path) {
     fs::remove_dir_all(path).expect("un-populate the checkout");
 }
 
-/// An integration snapshot **creates no object**, and two snapshot names in
-/// one repository are two live checkouts (`PR5-CONF-007`, `PR5-CONF-008`).
-///
-/// One function, two clauses of `workspace_candidates`, and neither had a
-/// witness — both mutations survived the whole suite:
-///
-/// * make the `SnapshotInput::Commit` arm fabricate an ephemeral commit and
-///   return it as the head, against "integration snapshots check out the
-///   proposal or head commit and **create no object**";
-/// * ignore the supplied `SnapshotName`, derive one slot from the judged
-///   tree and hand back the existing checkout on later calls, against "one
-///   snapshot for the gate set and one fresh snapshot per reviewer, **never
-///   reused across roles or attempts**".
-///
-/// The measured cause was the same for both: `SnapshotInput::Commit` and
-/// `SnapshotName::review` were **constructed nowhere in the crate**, and
-/// `add_snapshot`'s two callers each used a separate fixture, so no fixture
-/// ever held two snapshots alive at once. The recorded carry justification
-/// said a second live request needed orchestration "PR5's scope stops
-/// before"; it is two calls in one fixture, and here they are.
-/// `review-common`'s standing ruling is the general form: *"'No production
-/// caller' has a shelf life of one slice."*
-///
-/// The two axes are the *input variant* and the *name*, and this test is one
-/// test rather than two because the surviving pair is one function: every
-/// other `add_snapshot` call in the tree holds both constant at
-/// `Tree`/`gates(0, 1, 1)`.
 /// PR11's registry lock (the working record's R-X). Threads add and remove
 /// snapshots through their own clones of one manager, as the coordinator's
 /// pipelines do beside its task and staging worktrees: every removal prunes the
@@ -18477,3 +18437,16 @@ fn core_ignorecase_helper() {
         other => panic!("no scope `{other}`"),
     }
 }
+
+#[cfg(test)]
+mod containment_and_replay;
+#[cfg(test)]
+mod refs_and_intents;
+#[cfg(test)]
+mod registry_cycles;
+#[cfg(test)]
+mod residue_and_locks;
+#[cfg(test)]
+mod snapshots_and_diffs;
+#[cfg(test)]
+mod staging_and_scrub;
