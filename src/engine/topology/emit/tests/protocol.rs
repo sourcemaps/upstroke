@@ -1,5 +1,9 @@
 use super::*;
 
+// ---------------------------------------------------------------------------
+// The emit path's own order
+// ---------------------------------------------------------------------------
+
 /// `emit`: "a `FoldError` aborts **before any write**", and `apply_delta` runs
 /// "only after the funnel returned `Ok`".
 ///
@@ -367,6 +371,10 @@ fn the_harness_event_observer_can_ask_for_the_torn_written_shape() {
     assert_eq!(default_bytes, torn_bytes);
     assert!(default_bytes.ends_with(b"\n"));
 }
+
+// ---------------------------------------------------------------------------
+// The production emitter is this protocol, not a second copy of it
+// ---------------------------------------------------------------------------
 
 /// [`super::super::super::run::RunEmitter`] reaches the append-error protocol, and
 /// **all five obligations are observed with the caller in the loop**.

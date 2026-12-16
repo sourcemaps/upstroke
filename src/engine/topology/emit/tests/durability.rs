@@ -1,5 +1,9 @@
 use super::*;
 
+// ---------------------------------------------------------------------------
+// The barrier, before anything acts on what it proved
+// ---------------------------------------------------------------------------
+
 /// `stable_prefix_barrier` (2): "`Event.OpenLog.SyncPrefix` successfully syncs
 /// the complete surviving prefix … so that every newline-terminated line the
 /// process can see is durable, **incl. a line an earlier process wrote but
@@ -239,6 +243,10 @@ fn open_sync_failure_refuses_resumably_with_no_fold_derived_effect() {
     // And the log replays twice to the fold a further open recovers.
     assert_replays_twice_to_the_next_open(&paths);
 }
+
+// ---------------------------------------------------------------------------
+// The append-error protocol, one fault shape at a time
+// ---------------------------------------------------------------------------
 
 /// T-APPEND (e-w): "`write_all` failed after a partial write". The durable
 /// state is the previous prefix, and `authoritative_state` is explicit that

@@ -1,5 +1,9 @@
 use super::*;
 
+// ---------------------------------------------------------------------------
+// The informational append's phases and points, each driven to its recovery
+// ---------------------------------------------------------------------------
+
 /// Gate 5's strict re-audit, row 116: `Event.AppendInformational` after.
 ///
 /// The line is written and synced, and the process dies at the phase that
@@ -66,6 +70,10 @@ fn a_kill_after_the_informational_line_is_synced_converges_on_the_next_open() {
     .concat();
     the_next_open_converges(&fixture, &line, "synced");
 }
+
+// ---------------------------------------------------------------------------
+// The log's open points, each killed and the next open driven over what it left
+// ---------------------------------------------------------------------------
 
 /// The child killed at `point` while it opens `path`.
 ///
