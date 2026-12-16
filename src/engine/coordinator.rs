@@ -526,6 +526,7 @@ impl Run<'_> {
                 return Ok(false);
             }
             uncommitted_retry = false;
+            let before_uncommitted = workspace.uncommitted_summary().ok();
 
             let profile = super::assembly::implementer_profile(
                 super::assembly::ImplementerBinding::of_rung(
@@ -881,6 +882,7 @@ impl Run<'_> {
                 self.workspace
                     .advance_prepared_commit(&result.candidate_branch_ref, &prepared)?;
                 self.workspace.discard_uncommitted()?;
+                self.preserved_leftovers = false;
                 self.emit(EventBody::TaskCommitted {
                     task: task_id.clone(),
                     data: events::TaskCommitted {
@@ -902,9 +904,10 @@ impl Run<'_> {
             let next = next.expect("a failed attempt has a ladder decision");
 
             if matches!(next, Next::RetrySameRung { resume: true }) {
-                uncommitted_retry = true;
+                uncommitted_retry = workspace.uncommitted_summary().ok() != before_uncommitted;
             } else {
                 self.workspace.discard_uncommitted()?;
+                self.preserved_leftovers = false;
             }
 
             match next {

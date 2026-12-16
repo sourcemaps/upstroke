@@ -663,16 +663,22 @@ pub(super) fn resume_harness_inner_on(
         }
     }
 
-    let discarded: Vec<String> = match &guarded {
-        Some((.., held)) => discarded
-            .into_iter()
-            .filter(|path| !held.left_in_place.contains(path))
-            .collect(),
-        None => discarded,
+    let keep_budget_stop_leftovers = guarded.is_none()
+        && replayed.state.budget_stop.is_some()
+        && !discarded.is_empty()
+        && has_unsettled_kept_interruption(&replayed.events, &replayed.state, &run_id, &workspace)?;
+    let (discarded, budget_stop_kept) = match &guarded {
+        Some((.., held)) => (
+            discarded
+                .into_iter()
+                .filter(|path| !held.left_in_place.contains(path))
+                .collect::<Vec<_>>(),
+            Vec::new(),
+        ),
+        None if keep_budget_stop_leftovers => (Vec::new(), discarded),
+        None => (discarded, Vec::new()),
     };
-    let immediate_budget_stop =
-        pre_dispatch_budget_exhausted(&replayed.state, &analysis.plan, budgets);
-    if !discarded.is_empty() && !(guarded.is_none() && immediate_budget_stop) {
+    if !discarded.is_empty() {
         warnings.push(format!(
             "discarded {} uncommitted path(s) left by the interrupted run: {}",
             discarded.len(),
@@ -681,6 +687,14 @@ pub(super) fn resume_harness_inner_on(
         if guarded.is_none() {
             workspace.discard_uncommitted()?;
         }
+    }
+    if !budget_stop_kept.is_empty() {
+        warnings.push(format!(
+            "{} uncommitted path(s) remain in this checkout from before this resume; nothing \
+             removed them: {}",
+            budget_stop_kept.len(),
+            budget_stop_kept.join(", ")
+        ));
     }
     if !kept.is_empty() {
         warnings.push(format!(
@@ -779,7 +793,8 @@ pub(super) fn resume_harness_inner_on(
         exhausted_pools: prior_signals.clone(),
         preserved_leftovers: guarded
             .as_ref()
-            .is_some_and(|(.., held)| !held.left_in_place.is_empty()),
+            .is_some_and(|(.., held)| !held.left_in_place.is_empty())
+            || !budget_stop_kept.is_empty(),
         #[cfg(test)]
         after_candidate_capture: None,
     };
@@ -874,48 +889,52 @@ fn render_effort_policy(policy: ResolvedEffortPolicy) -> String {
     )
 }
 
+fn has_unsettled_kept_interruption(
+    events: &[events::Event],
+    state: &RunState,
+    run_id: &str,
+    workspace: &Workspace,
+) -> Result<bool, UpstrokeError> {
+    for event in events.iter().rev() {
+        match &event.body {
+            EventBody::TaskCommitted { .. }
+            | EventBody::LadderEscalated { .. }
+            | EventBody::TaskDeferred { .. }
+            | EventBody::TaskFailed { .. }
+            | EventBody::TaskParked { .. } => return Ok(false),
+            EventBody::LadderRetry { data, .. } if !data.resume => return Ok(false),
+            EventBody::AttemptFinished {
+                transition: Some(transition),
+                ..
+            } if !matches!(
+                transition.as_ref(),
+                events::AttemptTransition::Retry(retry) if retry.resume
+            ) =>
+            {
+                return Ok(false);
+            }
+            EventBody::AttemptInterrupted { task, attempt, .. } => {
+                if let Some(task_index) = state.index_of(task) {
+                    let kept_pin = format!(
+                        "{}{KEPT_PIN_SUFFIX}",
+                        prepared_pin_ref(run_id, task_index, *attempt)
+                    );
+                    if workspace.prepared_pin_target(&kept_pin)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
 fn last_committed_sha(events: &[events::Event]) -> Option<String> {
     events.iter().rev().find_map(|event| match &event.body {
         EventBody::TaskCommitted { data, .. } => Some(data.sha.clone()),
         _ => None,
     })
-}
-
-fn pre_dispatch_budget_exhausted(state: &RunState, plan: &Plan, budgets: config::Budgets) -> bool {
-    let task_spend = |index: usize| -> f64 {
-        state.progress.get(index).map_or(0.0, |progress| {
-            progress
-                .records
-                .iter()
-                .map(|record| {
-                    record.cost_usd.unwrap_or(0.0) + record.review_cost_usd().unwrap_or(0.0)
-                })
-                .sum()
-        })
-    };
-    if let Some(limit) = budgets.run_usd {
-        let total: f64 = (0..state.progress.len()).map(task_spend).sum();
-        if total >= limit {
-            return true;
-        }
-    }
-    if let Some(limit) = budgets.task_usd {
-        let next_ready = (0..plan.tasks.len()).find(|&i| {
-            matches!(state.states.get(i), Some(TaskState::Pending))
-                && plan.tasks[i].depends_on.iter().all(|dep| {
-                    plan.tasks
-                        .iter()
-                        .position(|t| t.id == *dep)
-                        .is_none_or(|j| matches!(state.states.get(j), Some(TaskState::Done(_))))
-                })
-        });
-        if let Some(index) = next_ready {
-            if task_spend(index) >= limit {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn unrecorded_commit(

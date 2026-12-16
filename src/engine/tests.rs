@@ -8439,8 +8439,9 @@ fn pr565_budget_stop_preserves_operator_notes() {
         Some("only copy"),
         "pre-dispatch budget stop must preserve files left in place by guarded recovery"
     );
-    // PR565-NEXT-RESUME-DELETES-PRESERVED-FILE: repeating the budget-limited resume starts
-    // zero workers and must still preserve the file kept by the first resume.
+    // PR565-NEXT-RESUME-DELETES-PRESERVED-FILE & PR565-SKIPPED-DISCARD-LOGGED-AS-DISCARDED:
+    // repeating the budget-limited resume starts zero workers, preserves the file, warns naming
+    // it, and records zero discarded paths in RunResumed / status.
     let idle = fake(Effect::EditFile);
     let again = resume_with(&opts, &idle).expect("repeat resume at the same ceiling");
     assert_eq!(again.outcome(), RunOutcome::BudgetExceeded);
@@ -8449,6 +8450,27 @@ fn pr565_budget_stop_preserves_operator_notes() {
         fs::read_to_string(&notes).ok().as_deref(),
         Some("only copy"),
         "repeating a budget-stopped resume must not discard preserved files before dispatch"
+    );
+    let repeat_warn = warning_with(&again, "remain in this checkout").expect("preserved warning");
+    assert!(repeat_warn.contains("operator-notes.txt"), "{repeat_warn}");
+    let status_out = crate::status::render(
+        &crate::status::load(&repo, Some(&id)).expect("load status after repeat resume"),
+    );
+    assert!(
+        !status_out.contains("uncommitted path(s) discarded"),
+        "status must not report a discard that never happened:\n{status_out}"
+    );
+
+    // PR565-RAISED-BUDGET-RESUME-DELETES-PRESERVED-FILE: following the report's own advice
+    // with a higher --budget must also preserve operator-notes.txt instead of running git clean.
+    opts.budget_usd = Some(10.0);
+    let finished = resume_with(&opts, &fake(Effect::EditFile)).expect("resume with raised budget");
+    assert_eq!(finished.outcome(), RunOutcome::Complete, "{finished:?}");
+    assert!(committed(&finished, "t1"), "{finished:?}");
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "raised-budget resume must preserve operator-notes.txt"
     );
 }
 
