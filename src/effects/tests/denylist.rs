@@ -272,6 +272,14 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
             "src/runner/container/tests.rs",
             "the funnel's `#[cfg(test)]` suite, for the same reason",
         ),
+        (
+            "src/runner/container/tests/capabilities.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
+        (
+            "src/runner/container/tests/client.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
     ];
     let expected: BTreeSet<&str> = NAMES_A_CONTAINER_RUNTIME
         .iter()
