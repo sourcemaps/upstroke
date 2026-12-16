@@ -121,68 +121,6 @@ fn emit_returns_the_event_a_replay_of_this_log_yields() {
     );
 }
 
-/// A refusal from *before* the append was entered is not an outcome-unknown
-/// append, and the protocol does not run for it.
-///
-/// The distinction is decidable rather than described: the funnel poisons its
-/// handle on every entered failure and on no pre-entry one, so `emit` reads
-/// `poisoned_at` on both sides of the call. Without that, a poisoned-handle
-/// refusal would run the whole protocol — poison the fold, cancel the
-/// reservations, reopen the log — for an append that never touched a byte.
-#[test]
-fn a_refusal_before_the_append_was_entered_does_not_run_the_protocol() {
-    let mut fixture = Fixture::started("not-entered");
-    let sealed = fixture.log_bytes();
-
-    // Poison the handle without poisoning the fold, which is exactly the state
-    // the funnel is in after an entered failure and the fold is not.
-    fixture.arm(
-        EventSite::Append,
-        SubEffectPoint::Synced,
-        InjectionMode::ErrorReturn,
-    );
-    let error = fixture.emit(budget_body()).expect_err("the sync fails");
-    assert!(error.append_error().is_some());
-    assert!(fixture.log.poisoned_at().is_some());
-    fixture.disarm();
-
-    // Now un-poison the fold, leaving the handle poisoned. A real coordinator
-    // never reaches this state; the point is that if it did, the protocol would
-    // not run a second time on an append that was refused at the door.
-    fixture.fold = resume(&fixture.paths).into_log_and_fold().3;
-    let after_reopen = fixture.log_bytes();
-    let error = fixture
-        .emit(pool_body())
-        .expect_err("a poisoned handle appends nothing");
-    match &error {
-        EmitError::NotEntered(cause) => {
-            assert!(cause.to_string().contains("handle is poisoned"), "{cause}")
-        }
-        other => panic!("a pre-entry refusal ran the protocol: {other}"),
-    }
-    assert!(error.wrote_nothing());
-    assert_eq!(
-        fixture.log_bytes(),
-        after_reopen,
-        "a refusal at the door still wrote"
-    );
-    assert!(
-        after_reopen.starts_with(&sealed) && after_reopen.len() > sealed.len(),
-        "the first failure's line is durable, so the second emit really is a later one"
-    );
-    assert!(
-        !fixture.fold.is_poisoned(),
-        "the protocol ran for an append that was never entered"
-    );
-    // And nothing else the protocol does happened either.
-    assert!(fixture.reservations.is_empty() && fixture.invocations.balances());
-    assert!(
-        fixture.non_event_sites().is_empty(),
-        "{:?}",
-        fixture.non_event_sites()
-    );
-}
-
 /// Every schema-4 append site reaches the protocol, and each reports under its
 /// own site.
 ///
@@ -429,10 +367,6 @@ fn the_harness_event_observer_can_ask_for_the_torn_written_shape() {
     assert_eq!(default_bytes, torn_bytes);
     assert!(default_bytes.ends_with(b"\n"));
 }
-
-// ---------------------------------------------------------------------------
-// The production emitter is this protocol, not a second copy of it
-// ---------------------------------------------------------------------------
 
 /// [`super::super::super::run::RunEmitter`] reaches the append-error protocol, and
 /// **all five obligations are observed with the caller in the loop**.

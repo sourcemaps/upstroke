@@ -1,26 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// The scratch guard itself
-//
-// Everything above owns a run-directory tree for the length of one test. These
-// measure that ownership: that a root is taken rather than found, that a
-// creation which fails part-way still leaves a guard over what it did create,
-// that both exits reclaim, that a reclaim which fails is reported on the normal
-// path and suppressed on the unwinding one, and that an absence claim is proof
-// rather than a stat that declined to answer.
-// ---------------------------------------------------------------------------
-
-/// The payload of a caught panic, as a string.
-fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
-    payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied())
-        .unwrap_or_default()
-        .to_owned()
-}
-
 /// Two acquisitions under one tag get two roots, and neither touches the other.
 ///
 /// The hazard this closes is the whole of `PR64-OWNERSHIP-001`. The replaced
@@ -117,46 +96,6 @@ fn a_creation_that_fails_part_way_still_leaves_a_reclaiming_guard() {
     assert!(
         confirmed_absent(&root),
         "a creation that failed part-way leaked its public half: {error}"
-    );
-}
-
-/// The guard reclaims on an unwind as well as on a normal return.
-///
-/// A fixture that reclaimed at the end of its body leaks its tree on exactly
-/// the runs that matter — the failing ones — and a suite that leaks a directory
-/// per failing fixture is how a build box exhausts its inodes while `df` still
-/// reports free space.
-#[test]
-fn a_guard_reclaims_on_an_unwind_as_well_as_on_a_normal_return() {
-    let scratch = Scratch::acquire("normal-return");
-    let returned = scratch.root().to_path_buf();
-    assert!(
-        confirmed_present(&returned),
-        "the tree is there to begin with"
-    );
-    drop(scratch);
-    assert!(
-        confirmed_absent(&returned),
-        "a normal return left its tree behind"
-    );
-
-    let scratch = Scratch::acquire("unwound");
-    let unwound = scratch.root().to_path_buf();
-    assert!(
-        confirmed_present(&unwound),
-        "the tree is there to begin with"
-    );
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let _held_across_the_panic = scratch;
-        panic!("a fixture failing the way a failing fixture fails");
-    }));
-    assert!(
-        outcome.is_err(),
-        "the closure panics, or nothing was measured"
-    );
-    assert!(
-        confirmed_absent(&unwound),
-        "a tree survived the unwind that dropped its guard"
     );
 }
 
@@ -307,75 +246,6 @@ fn a_reclaim_failure_while_already_unwinding_is_suppressed() {
         "the report must name the tree and what happened: {message:?}"
     );
     assert!(reclaimed, "the re-armed fallback did not reclaim the tree");
-}
-
-/// An **ordinary** fixture's unwinding reclaim failure still reports, with
-/// nobody holding its slot.
-///
-/// `PR78-EMIT-UNWIND-REPORT-LOST`. The suppressed arm used to put its line in
-/// the fixture's own [`ParkedSlot`] and nowhere else. Every `Scratch` owns that
-/// slot, and an ordinary fixture is the only thing holding it — so the slot died
-/// with the owner and the leak was silent. It read as covered because the two
-/// injected witnesses clone the slot out first, which is precisely the shape no
-/// real fixture has.
-///
-/// So this witness takes **no** `parked()` clone. What is left is the channel
-/// every fixture actually has: [`report_reclaim_failure`], the scratch
-/// subsystem's own fallible reporter. Three things are measured — the process
-/// did not abort, the payload that comes back is still the closure's own, and
-/// the refused tree really was left on disk for the outer guard to take.
-///
-/// That the line reaches **stderr** is not assertable from here: redirecting
-/// fd 2 needs `unsafe`, and a subprocess needs `Command`, which a
-/// `TOPOLOGY_MODULE` may not name. Nor is it assertable from any branch of
-/// this file — the `Report::Reported { delivered }` record is written by the
-/// same arm whose behaviour is in question, so a reporter rewritten to format
-/// the line and return `Ok(())` without writing certifies itself and stays
-/// green (`PR78-EMIT-UNWIND-REPORT-ORACLE`). Delivery is therefore asserted
-/// from **outside the process**, by the reporter's own module:
-/// `rundir::scratch_tree`'s witness
-/// `an_unobserved_unwind_report_reaches_the_process_stderr` spawns exactly
-/// this test as a child of the test binary and reads the report off the
-/// child's actual fd 2 — with a silence control over a succeeding reclaim,
-/// and a full-stderr control (Linux-gated, `/dev/full`) that fails the real
-/// write and holds this same arm to its suppression.
-///
-/// The outer tree is what reclaims here, and it has to be: the token comes back
-/// into a slot nobody is watching, which is the ordinary fixture's situation and
-/// the whole subject of the finding.
-#[test]
-fn an_unwinding_reclaim_failure_reports_with_no_observer_on_the_slot() {
-    /// The failure under test — the one an abort would erase.
-    const UNDER_TEST: &str = "the failure an unobserved fixture is carrying";
-
-    let outer = acquire(&std::env::temp_dir(), "unobserved-outer").expect("the outer tree");
-    let scratch = Scratch::acquire_refusing_reclaim(outer.path(), "unobserved");
-    let root = scratch.root().to_path_buf();
-
-    let outcome = std::panic::catch_unwind(AssertUnwindSafe(move || {
-        let _dropped_while_unwinding = scratch;
-        panic!("{UNDER_TEST}");
-    }));
-    // The control: a refusal that had removed the tree anyway would leave
-    // nothing for the arm under test to report.
-    let survived = confirmed_present(&root);
-
-    drop(outer);
-    let reclaimed = confirmed_absent(&root);
-
-    assert!(
-        survived,
-        "the refusing remover removed the tree anyway, so nothing here was measured"
-    );
-    let message = panic_message(&outcome.expect_err("the closure panics"));
-    assert_eq!(
-        message, UNDER_TEST,
-        "an unobserved fixture's reclaim failure replaced the failure under test"
-    );
-    assert!(
-        reclaimed,
-        "the outer guard did not take the tree its refused child left behind"
-    );
 }
 
 /// A clone shares one tree, one owner and one token; the last holder reclaims.
