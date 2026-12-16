@@ -58,6 +58,7 @@ canonical corpus, before the first release that writes schema-4 logs. Every line
 stays readable. The events note says that an empty `mounts` list is not written and that an
 explicit `"mounts": []` "reads as empty too" (`docs/internals/topology/events.md:357-360`,
 `:371-372`). The check as worded would therefore refuse a `run_started` or `run_resumed` line that
-carries one (`src/topology/events.rs:457`, `:518`), and the test at `:3098-3105` decodes one as a
-`RunnerPolicy`, not through `parse_log`. The change keeps that reading or changes that note on
-purpose.
+carries one (`src/topology/events.rs:459`, `:520`), and the test
+`an_empty_mount_list_is_omitted_and_an_absent_one_reads_as_empty` at
+`src/topology/events/tests.rs:856-863` decodes one as a `RunnerPolicy`, not through `parse_log`.
+The change keeps that reading or changes that note on purpose.

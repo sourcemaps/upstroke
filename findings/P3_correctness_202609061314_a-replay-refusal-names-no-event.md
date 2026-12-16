@@ -27,9 +27,9 @@ was refused, and re-deriving it means folding the log again by hand.
 
 ## What the change that takes this up should do
 
-Not by wrapping `replay`'s error. `src/topology/fold/tests.rs` pins, in
-`refused_live_and_on_replay` and in
-`every_guarded_event_is_refused_the_same_way_live_and_on_a_hostile_replay`, that the
+Not by wrapping `replay`'s error. `src/topology/fold/tests.rs` (in
+`refused_live_and_on_replay`) and `src/topology/fold/tests/replay.rs` (in
+`every_guarded_event_is_refused_the_same_way_live_and_on_a_hostile_replay`) pin that the
 live path and a replay of the same prefix refuse with an **equal** `FoldError` — the
 observable form of "one transition function for a live run and for a replay". The live
 path has no line number to carry, so adding one to the replay path alone breaks that

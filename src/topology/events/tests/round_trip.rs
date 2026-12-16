@@ -1,0 +1,673 @@
+use super::*;
+
+#[test]
+fn every_kind_is_represented_exactly_once_and_the_list_agrees() {
+    let events = every_kind();
+    let kinds: Vec<&str> = events.iter().map(TopologyEventBody::kind).collect();
+    assert_eq!(kinds, TOPOLOGY_EVENT_KINDS.to_vec());
+    assert_eq!(events.len(), TOPOLOGY_EVENT_KINDS.len());
+
+    let mut sorted = kinds.clone();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), kinds.len(), "a tag is used by two variants");
+
+    let transactions = events.iter().filter(|body| body.is_transaction()).count();
+    assert_eq!(transactions, TOPOLOGY_TRANSACTION_KINDS);
+    assert_eq!(
+        events.len() - transactions,
+        3,
+        "the informational class is capacity_snapshot, pool_exhausted, design_defect"
+    );
+}
+
+#[test]
+fn the_wire_tag_of_every_event_is_the_kind_it_reports() {
+    for body in every_kind() {
+        let value = payload_of(&body);
+        let tag = value
+            .get("event")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("{} has no tag", body.kind()));
+        assert_eq!(tag, body.kind());
+        assert!(
+            TOPOLOGY_EVENT_KINDS.contains(&tag),
+            "{tag} is not in the declared vocabulary"
+        );
+    }
+}
+
+#[test]
+fn every_event_round_trips_through_json_unchanged() {
+    for body in every_kind() {
+        let event = TopologyEvent {
+            ts: "2026-08-17T03:04:05.678Z".to_owned(),
+            body,
+        };
+        let json = serde_json::to_string(&event).expect("serialize");
+        let back: TopologyEvent = serde_json::from_str(&json)
+            .unwrap_or_else(|error| panic!("{}: {error}", event.body.kind()));
+        assert_eq!(back, event, "{}", event.body.kind());
+    }
+}
+
+#[test]
+fn the_envelope_is_a_timestamp_a_tag_and_a_payload_and_nothing_else() {
+    for body in every_kind() {
+        let value = payload_of(&body);
+        let object = value.as_object().expect("object");
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["data", "event", "ts"], "{}", body.kind());
+    }
+}
+
+#[test]
+fn a_transaction_refuses_an_unknown_field_and_an_informational_record_ignores_it() {
+    for body in every_kind() {
+        let mut value = payload_of(&body);
+        value
+            .get_mut("data")
+            .and_then(serde_json::Value::as_object_mut)
+            .unwrap_or_else(|| panic!("{} has no payload object", body.kind()))
+            .insert(
+                "Ünknown Field  ".to_owned(),
+                serde_json::Value::from("injected"),
+            );
+        let parsed = serde_json::from_value::<TopologyEvent>(value);
+        assert_eq!(
+            parsed.is_err(),
+            body.is_transaction(),
+            "{} accepted/refused an unknown field against its class",
+            body.kind()
+        );
+    }
+}
+
+#[test]
+fn a_question_answered_transaction_refuses_an_attribution_key() {
+    let canonical = every_kind()
+        .iter()
+        .zip(canonical_events())
+        .find(|(body, _)| body.kind() == "question_answered")
+        .map(|(_, canonical)| canonical)
+        .expect("the corpus has a question_answered payload");
+    serde_json::from_value::<TopologyEvent>(canonical.clone())
+        .expect("the canonical question_answered decodes before anything is added");
+
+    for (key, value) in [
+        ("attribution", serde_json::Value::from("design_defect")),
+        ("attribution", serde_json::Value::from("discovered_hole")),
+        ("citation", serde_json::Value::from("§5 objective 2")),
+    ] {
+        let mut on_the_payload = canonical.clone();
+        on_the_payload["data"][key] = value.clone();
+        let refused = serde_json::from_value::<TopologyEvent>(on_the_payload)
+            .expect_err("the transaction takes no attribution");
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "unknown field `{key}`, expected one of `key`, `question`, `answer`, `via`, \
+                 `text`"
+            ),
+            "on the payload"
+        );
+
+        let mut on_the_answer = canonical.clone();
+        on_the_answer["data"]["answer"][key] = value;
+        let refused = serde_json::from_value::<TopologyEvent>(on_the_answer)
+            .expect_err("the answer takes no attribution either");
+        assert_eq!(
+            refused.to_string(),
+            format!("unknown field `{key}`, expected `option_index` or `binding_override`"),
+            "on the answer"
+        );
+    }
+}
+
+fn object_paths(value: &serde_json::Value, at: Vec<String>, found: &mut Vec<Vec<String>>) {
+    match value {
+        serde_json::Value::Object(map) => {
+            found.push(at.clone());
+            for (key, child) in map {
+                let mut deeper = at.clone();
+                deeper.push(key.clone());
+                object_paths(child, deeper, found);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                let mut deeper = at.clone();
+                deeper.push(format!("[{index}]"));
+                object_paths(child, deeper, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn walk<'a>(
+    value: &'a mut serde_json::Value,
+    path: &[String],
+) -> Option<&'a mut serde_json::Value> {
+    let mut cursor = value;
+    for step in path {
+        cursor = match step.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(index) => cursor.get_mut(index.parse::<usize>().ok()?)?,
+            None => cursor.get_mut(step)?,
+        };
+    }
+    Some(cursor)
+}
+
+fn is_informational_payload(kind: &str, path: &[String]) -> bool {
+    matches!(
+        kind,
+        "capacity_snapshot" | "pool_exhausted" | "design_defect"
+    ) && path.first().is_some_and(|step| step == "data")
+}
+
+fn is_open_map(path: &[String]) -> bool {
+    path.last().is_some_and(|step| step == "credential_volumes")
+}
+
+fn embeds_a_legacy_record(path: &[String]) -> bool {
+    const ROOTS: [&[&str]; 11] = [
+        &["data", "gate_cmds"],
+        &["data", "chains"],
+        &["data", "effort_policy"],
+        &["data", "reviews"],
+        &["data", "record"],
+        &["data", "attempt"],
+        &["data", "verification", "reviews"],
+        &["data", "spawn", "entry", "ladder", "effort"],
+        &["data", "spawn", "entry", "reviews", "primary"],
+        &["data", "spawn", "entry", "reviews", "alternative"],
+        &["data", "spawn", "entry", "reviews", "second_opinion"],
+    ];
+    ROOTS.iter().any(|root| {
+        let under_repair = path.first().is_some_and(|step| step == "data")
+            && path.get(1).is_some_and(|step| step == "repair")
+            && root.get(1).is_some_and(|step| *step == "spawn");
+        let rooted: Vec<&str> = if under_repair {
+            let mut rewritten = vec!["data", "spawn"];
+            rewritten.extend(path.iter().skip(2).map(String::as_str));
+            rewritten
+        } else {
+            path.iter().map(String::as_str).collect()
+        };
+        rooted.len() >= root.len() && &rooted[..root.len()] == *root
+    })
+}
+
+#[test]
+fn an_unknown_field_is_refused_at_every_object_boundary_of_every_transaction() {
+    let mut visited = 0_usize;
+    let mut lenient = 0_usize;
+    for (body, canonical) in every_kind().iter().zip(canonical_events()) {
+        let kind = body.kind();
+        let mut paths = Vec::new();
+        object_paths(&canonical, Vec::new(), &mut paths);
+        assert!(
+            paths.len() > 1,
+            "{kind} has no nested object to inject into"
+        );
+        for path in paths {
+            if is_open_map(&path) {
+                continue;
+            }
+            let mut value = canonical.clone();
+            walk(&mut value, &path)
+                .and_then(serde_json::Value::as_object_mut)
+                .unwrap_or_else(|| panic!("{kind} {path:?} is not an object"))
+                .insert(
+                    "Ünknown Field  ".to_owned(),
+                    serde_json::Value::from("injected"),
+                );
+            let refused = serde_json::from_value::<TopologyEvent>(value).is_err();
+            let expected = !is_informational_payload(kind, &path);
+            assert_eq!(
+                refused, expected,
+                "{kind} at {path:?}: refused={refused}, required={expected}"
+            );
+            visited += 1;
+            if !expected {
+                lenient += 1;
+            }
+        }
+    }
+    assert_eq!(
+        visited, 138,
+        "the corpus covers a different number of object boundaries than it did"
+    );
+    assert_eq!(
+        lenient, 4,
+        "the lenient boundaries are the three informational payloads plus \
+         capacity_snapshot's one pool object"
+    );
+}
+
+#[test]
+fn a_record_reused_from_the_legacy_schemas_is_read_strictly_inside_a_transaction() {
+    let finished = AttemptFinished4 {
+        key: task_key(5),
+        generation: GenerationId(2),
+        attempt: AttemptNumber(3),
+        record: Box::new(attempt_record()),
+        settlement: AttemptSettlement::Closed {
+            transition: SettlementTransition::Retry,
+            lease: LeaseDisposition::PredictedRetained,
+        },
+    };
+    let mut value = payload_of(&TopologyEventBody::AttemptFinished {
+        data: Box::new(finished),
+    });
+    value["data"]["record"]
+        .as_object_mut()
+        .expect("legacy record")
+        .insert("future_column".to_owned(), serde_json::Value::from(1));
+    assert!(
+        serde_json::from_value::<TopologyEvent>(value).is_err(),
+        "a schema-4 transaction accepted an unknown field in an embedded legacy record"
+    );
+
+    let mut legacy = serde_json::to_value(attempt_record()).expect("serialize");
+    legacy
+        .as_object_mut()
+        .expect("object")
+        .insert("future_column".to_owned(), serde_json::Value::from(1));
+    assert!(
+        serde_json::from_value::<AttemptRecord>(legacy).is_ok(),
+        "tightening reached the legacy decoder"
+    );
+}
+
+#[test]
+fn a_known_null_survives_the_strict_door_and_an_unknown_null_does_not() {
+    let mut record = serde_json::to_value(attempt_record()).expect("serialize");
+    let object = record.as_object_mut().expect("object");
+    object.insert("cost_usd".to_owned(), serde_json::Value::Null);
+    object.insert("session_id".to_owned(), serde_json::Value::Null);
+    let mut value = payload_of(&TopologyEventBody::AttemptFinished {
+        data: Box::new(AttemptFinished4 {
+            key: task_key(5),
+            generation: GenerationId(2),
+            attempt: AttemptNumber(3),
+            record: Box::new(attempt_record()),
+            settlement: AttemptSettlement::Closed {
+                transition: SettlementTransition::Succeeded,
+                lease: LeaseDisposition::PredictedReleased,
+            },
+        }),
+    });
+    value["data"]["record"] = record.clone();
+    let parsed: TopologyEvent =
+        serde_json::from_value(value.clone()).expect("an explicit null is a known value");
+    let TopologyEventBody::AttemptFinished { data } = parsed.body else {
+        unreachable!("built as an attempt_finished")
+    };
+    assert_eq!(data.record.cost_usd, None);
+    assert_eq!(data.record.session_id, None);
+
+    value["data"]["record"]
+        .as_object_mut()
+        .expect("object")
+        .insert("future_column".to_owned(), serde_json::Value::Null);
+    assert!(serde_json::from_value::<TopologyEvent>(value).is_err());
+}
+
+#[test]
+fn every_required_payload_field_is_refused_when_it_is_absent() {
+    let mut deletions = 0_usize;
+    for (body, canonical) in every_kind().iter().zip(canonical_events()) {
+        let kind = body.kind();
+        if !body.is_transaction() {
+            continue;
+        }
+        let mut paths = Vec::new();
+        object_paths(&canonical, Vec::new(), &mut paths);
+        for path in paths {
+            if is_open_map(&path) || embeds_a_legacy_record(&path) {
+                continue;
+            }
+            let keys: Vec<String> = {
+                let mut probe = canonical.clone();
+                walk(&mut probe, &path)
+                    .and_then(|node| node.as_object().cloned())
+                    .unwrap_or_else(|| panic!("{kind} {path:?}"))
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, _)| key)
+                    .collect()
+            };
+            for key in keys {
+                let mut value = canonical.clone();
+                walk(&mut value, &path)
+                    .and_then(serde_json::Value::as_object_mut)
+                    .expect("object")
+                    .remove(&key)
+                    .expect("present");
+                assert!(
+                    serde_json::from_value::<TopologyEvent>(value).is_err(),
+                    "{kind} was accepted without {path:?}.{key}"
+                );
+                deletions += 1;
+            }
+        }
+    }
+    assert_eq!(
+        deletions, 398,
+        "the corpus requires a different number of fields than it did"
+    );
+}
+
+#[test]
+fn a_runner_record_differs_in_the_field_that_moved_and_no_other() {
+    let cases: Vec<(RunnerField, MoveRunner)> = vec![
+        (RunnerField::Kind, |policy| {
+            policy.kind = RunnerKind::Host;
+        }),
+        (RunnerField::Policy, |policy| {
+            policy.policy = RunnerContract::HostV1;
+        }),
+        (RunnerField::ImageReference, |policy| {
+            if let Some(image) = policy.image.as_mut() {
+                image.reference = "ghcr.io/Example-Org/upstroke-Runner:v2.2".to_owned();
+            }
+        }),
+        (RunnerField::ImageId, |policy| {
+            if let Some(image) = policy.image.as_mut() {
+                image.id =
+                    "sha256:00000000000000000000000000000000000000000000000000000000deadbeef"
+                        .to_owned();
+            }
+        }),
+        (RunnerField::ImageDigest, |policy| {
+            if let Some(image) = policy.image.as_mut() {
+                image.digest = None;
+            }
+        }),
+        (RunnerField::ImagePresence, |policy| {
+            policy.image = None;
+        }),
+        (RunnerField::CredentialVolumes, |policy| {
+            policy.credential_volumes = Some(volumes(&[
+                ("zeta-agent", "upstroke-creds-Zeta"),
+                ("alpha-agent", "upstroke-creds-ALPHA  "),
+                ("mid-agent", "upstroke-creds-Mid"),
+            ]));
+        }),
+        (RunnerField::Mounts, |policy| {
+            policy.mounts = mounted_runner().mounts;
+        }),
+    ];
+
+    let base = container_runner();
+    assert_eq!(base.difference(&base.clone()), None);
+    assert_eq!(base, base.clone());
+
+    for (field, moved) in cases {
+        let mut other = base.clone();
+        moved(&mut other);
+        assert_ne!(other, base, "moving {field} left the record equal");
+        assert_eq!(
+            base.difference(&other),
+            Some(field),
+            "moving {field} was reported as something else"
+        );
+        assert_eq!(other.difference(&base), Some(field));
+    }
+}
+
+#[test]
+fn the_first_difference_reported_is_the_most_structural_one() {
+    let base = container_runner();
+    let mut wholly_different = host_runner();
+    wholly_different.image = base.image.clone();
+    assert_eq!(base.difference(&wholly_different), Some(RunnerField::Kind));
+
+    let mut policy_only = base.clone();
+    policy_only.policy = RunnerContract::HostV1;
+    if let Some(image) = policy_only.image.as_mut() {
+        image.id = "sha256:different".to_owned();
+    }
+    assert_eq!(base.difference(&policy_only), Some(RunnerField::Policy));
+}
+
+#[test]
+fn a_credential_volume_set_is_a_set_and_not_an_ordered_list() {
+    let forwards = container_runner();
+    let mut backwards = container_runner();
+    backwards.credential_volumes = Some(volumes(&[
+        ("alpha-agent", "upstroke-creds-ALPHA  "),
+        ("zeta-agent", "upstroke-creds-Zeta"),
+    ]));
+    assert_eq!(forwards.difference(&backwards), None);
+    assert_eq!(forwards, backwards);
+
+    for changed in [
+        volumes(&[
+            ("zeta-agent", "upstroke-creds-Zeta"),
+            ("alpha-agent", "upstroke-creds-ALPHA  "),
+            ("mid-agent", "upstroke-creds-Mid"),
+        ]),
+        volumes(&[("zeta-agent", "upstroke-creds-Zeta")]),
+        volumes(&[
+            ("zeta-agent", "upstroke-creds-Zeta"),
+            ("alpha-agent", "upstroke-creds-alpha"),
+        ]),
+        BTreeMap::new(),
+    ] {
+        let mut other = container_runner();
+        other.credential_volumes = Some(changed);
+        assert_eq!(
+            forwards.difference(&other),
+            Some(RunnerField::CredentialVolumes)
+        );
+    }
+
+    let mut empty = container_runner();
+    empty.credential_volumes = Some(BTreeMap::new());
+    let mut absent = container_runner();
+    absent.credential_volumes = None;
+    assert_eq!(
+        empty.difference(&absent),
+        Some(RunnerField::CredentialVolumes)
+    );
+}
+
+fn frozen_kind_of(contract: RunnerContract) -> RunnerKind {
+    match contract {
+        RunnerContract::HostV1 => RunnerKind::Host,
+        RunnerContract::ContainerV1 => RunnerKind::Container,
+    }
+}
+
+#[test]
+fn each_runner_contract_belongs_to_the_kind_the_packet_gives_it() {
+    assert_eq!(RunnerContract::HostV1.kind(), RunnerKind::Host);
+    assert_eq!(RunnerContract::ContainerV1.kind(), RunnerKind::Container);
+    assert_ne!(
+        RunnerContract::HostV1.kind(),
+        RunnerContract::ContainerV1.kind()
+    );
+    for contract in [RunnerContract::HostV1, RunnerContract::ContainerV1] {
+        assert_eq!(contract.kind(), frozen_kind_of(contract));
+    }
+}
+
+fn image_grid() -> Vec<Option<ImageIdentity>> {
+    let mut images = vec![None];
+    for reference in ["ghcr.io/Example-Org/upstroke-Runner:v2.1", ""] {
+        for id in ["sha256:1122", ""] {
+            for digest in [None, Some("sha256:ffee".to_owned())] {
+                images.push(Some(ImageIdentity {
+                    reference: reference.to_owned(),
+                    id: id.to_owned(),
+                    digest,
+                }));
+            }
+        }
+    }
+    images
+}
+
+#[test]
+fn runner_completeness_is_decided_over_every_kind_and_field_combination() {
+    let mut cells = 0_u32;
+    let mut complete = 0_u32;
+    for kind in [RunnerKind::Host, RunnerKind::Container] {
+        for contract in [RunnerContract::HostV1, RunnerContract::ContainerV1] {
+            for image in image_grid() {
+                for creds in [None, Some(BTreeMap::new()), Some(volumes(&[("a", "v")]))] {
+                    let policy = RunnerPolicy {
+                        kind,
+                        policy: contract,
+                        image: image.clone(),
+                        credential_volumes: creds.clone(),
+                        mounts: Vec::new(),
+                    };
+                    let expected = if frozen_kind_of(contract) != kind {
+                        Err(RunnerRecordDefect::ContractDoesNotMatchKind)
+                    } else {
+                        match kind {
+                            RunnerKind::Host => {
+                                if image.is_some() || creds.is_some() {
+                                    Err(RunnerRecordDefect::HostWithContainerFields)
+                                } else {
+                                    Ok(())
+                                }
+                            }
+                            RunnerKind::Container => match &image {
+                                None => Err(RunnerRecordDefect::ContainerWithoutImage),
+                                Some(image)
+                                    if image.reference.is_empty() || image.id.is_empty() =>
+                                {
+                                    Err(RunnerRecordDefect::ImageNotIdentified)
+                                }
+                                Some(_) if creds.is_none() => {
+                                    Err(RunnerRecordDefect::ContainerWithoutCredentialVolumes)
+                                }
+                                Some(_) => Ok(()),
+                            },
+                        }
+                    };
+                    assert_eq!(
+                        policy.completeness(),
+                        expected,
+                        "kind {kind:?}, contract {contract:?}, image {image:?}, creds {creds:?}"
+                    );
+                    cells += 1;
+                    if expected.is_ok() {
+                        complete += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cells, 2 * 2 * 9 * 3, "the grid was not crossed in full");
+    assert!(complete > 0 && complete < cells);
+    assert_eq!(
+        RunnerPolicy {
+            kind: RunnerKind::Container,
+            policy: RunnerContract::ContainerV1,
+            image: Some(ImageIdentity {
+                reference: "ghcr.io/Example-Org/upstroke-Runner:v2.1".to_owned(),
+                id: "sha256:1122".to_owned(),
+                digest: Some("sha256:ffee".to_owned()),
+            }),
+            credential_volumes: Some(volumes(&[("a", "v")])),
+            mounts: Vec::new(),
+        }
+        .completeness(),
+        Ok(()),
+        "an ordinary complete container record with a reported digest was refused"
+    );
+}
+
+#[test]
+fn a_missing_digest_is_a_complete_record_but_not_an_equal_one() {
+    let mut without = container_runner();
+    if let Some(image) = without.image.as_mut() {
+        image.digest = None;
+    }
+    assert_eq!(without.completeness(), Ok(()));
+    assert_eq!(
+        container_runner().difference(&without),
+        Some(RunnerField::ImageDigest)
+    );
+}
+
+#[test]
+fn two_independently_built_identical_runners_are_the_same_runner() {
+    let pairs: Vec<(&str, RunnerPolicy, RunnerPolicy)> = vec![
+        ("a complete host runner", host_runner(), host_runner()),
+        (
+            "a container whose runtime reported no digest",
+            no_digest_runner(),
+            no_digest_runner(),
+        ),
+        (
+            "a container needing no credentials",
+            empty_credentials_runner(),
+            empty_credentials_runner(),
+        ),
+        (
+            "an ordinary container",
+            container_runner(),
+            container_runner(),
+        ),
+    ];
+    for (name, mine, theirs) in pairs {
+        assert_eq!(
+            mine.completeness(),
+            Ok(()),
+            "{name} is not a complete record"
+        );
+        assert_eq!(mine, theirs, "{name} is not equal to itself");
+        assert_eq!(mine.difference(&theirs), None, "{name} differs from itself");
+        assert_eq!(
+            theirs.difference(&mine),
+            None,
+            "{name} differs from itself the other way round"
+        );
+    }
+}
+
+#[test]
+fn an_image_id_is_compared_byte_for_byte_in_both_directions() {
+    let base_id = "sha256:11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff";
+    let movers: [(&str, String); 6] = [
+        ("one interior byte", base_id.replacen("55", "45", 1)),
+        ("ASCII case only", base_id.to_ascii_uppercase()),
+        ("the first byte", format!("Sha256{}", &base_id[6..])),
+        (
+            "the last byte",
+            format!("{}0", &base_id[..base_id.len() - 1]),
+        ),
+        ("a longer id with the same prefix", format!("{base_id}00")),
+        (
+            "a shorter id with the same prefix",
+            base_id[..base_id.len() - 2].to_owned(),
+        ),
+    ];
+    for (name, moved) in movers {
+        assert_ne!(moved, base_id, "the {name} mover did not move anything");
+        let mut other = container_runner();
+        other
+            .image
+            .as_mut()
+            .expect("a container image")
+            .id
+            .clone_from(&moved);
+        assert_eq!(
+            container_runner().difference(&other),
+            Some(RunnerField::ImageId),
+            "an id differing by {name} was accepted"
+        );
+        assert_eq!(
+            other.difference(&container_runner()),
+            Some(RunnerField::ImageId)
+        );
+    }
+}

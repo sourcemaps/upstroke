@@ -874,7 +874,7 @@ fn charge_allowance(&mut self) {}
         "each settlement applier's body names `charge_allowance` exactly once, and the map \
          on the left is what the fold's production region actually spells. This half is \
          lexical and says nothing about what the appliers CALL; \
-         `topology::fold::tests::an_interrupted_attempt_refunds_the_rungs_allowance` is the \
+         `topology::fold::tests::selection::an_interrupted_attempt_refunds_the_rungs_allowance` is the \
          half that reads the charge off the state. A `0` here is an applier whose body no \
          longer names the charge at all — the shape of the 2026-08-27 defect, an operator \
          handed a free attempt on a rung already paid for; a `2` is one applier naming it \

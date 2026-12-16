@@ -273,6 +273,14 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
             "the funnel's `#[cfg(test)]` suite, for the same reason",
         ),
         (
+            "src/runner/container/tests/capabilities.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
+        (
+            "src/runner/container/tests/client.rs",
+            "a `#[cfg(test)]` submodule of `src/runner/container/tests.rs`, for the same reason",
+        ),
+        (
             "src/runner/contract/tests/censuses.rs",
             "the runner contract's `#[cfg(test)]` source-census suite, moved out of line from \
              `src/runner/contract.rs`; its process-start census documents `DockerCli` in \
