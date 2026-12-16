@@ -415,6 +415,30 @@ fn every_production_process_start_is_classified() {
             "src/topology/events.rs",
             "the event vocabulary: data, and it stays data",
         ),
+        (
+            "src/topology/events/attempts.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
+        (
+            "src/topology/events/ids.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
+        (
+            "src/topology/events/merge.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
+        (
+            "src/topology/events/run.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
+        (
+            "src/topology/events/runner.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
+        (
+            "src/topology/events/strict.rs",
+            "the event vocabulary: data, and it stays data",
+        ),
     ] {
         let source = std::fs::read_to_string(root.join(file)).expect("read the event log");
         let code = crate::effects::production_code(&source);

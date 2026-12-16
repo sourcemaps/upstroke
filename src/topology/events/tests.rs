@@ -1,16 +1,27 @@
+use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
 use crate::events::EffectiveAttribution;
 
 use super::*;
-use crate::events::{FailureRecord, PoolSnapshot, ReviewPassOutcome};
-use crate::gates::ShellKind;
-use crate::ir::{Artifact, ArtifactId, Plan, PlanSource, Task, TaskId, TaskKind, Usage};
-use crate::ladder::{FailureKind, FailureOrigin};
-use crate::review::PassBinding;
-use crate::topology::registry::{
-    Admission, FrozenLadder, FrozenReviews, FrozenTaskSpec, Lineage, Origin, TaskRegistry,
+use crate::events::{
+    AttemptRecord, BudgetKind, ChainSummary, DesignDefect, FailureRecord, GateSummary,
+    PoolSnapshot, ReviewPassOutcome, ReviewRecord, RunOutcome,
 };
+use crate::gates::ShellKind;
+use crate::ir::{
+    Artifact, ArtifactId, Effort, Plan, PlanSource, QuestionId, QuestionKind, ResolvedEffortPolicy,
+    Task, TaskId, TaskKind, Tier, Usage,
+};
+use crate::ladder::{FailureKind, FailureOrigin};
+use crate::review::{PassBinding, ReviewPlan};
+use crate::topology::paths::{PathPolicy, PathSet};
+use crate::topology::registry::{
+    Admission, FrozenLadder, FrozenReviews, FrozenRung, FrozenTaskSpec, Lineage, Origin, TaskEntry,
+    TaskRegistry,
+};
+use crate::topology::schema::TOPOLOGY_SCHEMA;
 
 #[cfg(test)]
 mod compatibility;
