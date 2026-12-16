@@ -6,11 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { gunzipSync, gzipSync } from 'node:zlib';
+import { deflateRawSync, gunzipSync, gzipSync } from 'node:zlib';
 
 import {
+  MAX_ARCHIVE_EXPANDED_BYTES,
   assertExpectedBinaryMagic,
   assertPackSupportedOnPlatform,
+  inspectTarGzBuffer,
   normalizeCrlfToLf,
   stagePackages,
 } from '../stage.mjs';
@@ -160,7 +162,7 @@ function buildTarGz(entries) {
 }
 
 /**
- * Pure-Node STORED `.zip` builder supporting Unix external file attributes
+ * Pure-Node STORED/DEFLATE `.zip` builder supporting Unix external file attributes
  * (regular files and Unix symlinks) and arbitrary raw member names.
  */
 function buildZip(entries) {
@@ -174,34 +176,39 @@ function buildZip(entries) {
       ? entry.content
       : Buffer.from(entry.content ?? '');
     const checksum = crc32(content);
+    const useDeflate = Boolean(entry.deflate);
+    const compressionMethod = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflateRawSync(content) : content;
+    const declaredUncompressedSize =
+      entry.declaredSize !== undefined ? entry.declaredSize : content.length;
     const externalAttr = (entry.externalAttr ?? (0o100644 << 16)) >>> 0;
 
     const localHeader = Buffer.alloc(30);
     localHeader.writeUInt32LE(0x04034b50, 0);
     localHeader.writeUInt16LE(20, 4);
     localHeader.writeUInt16LE(0x0800, 6);
-    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(compressionMethod, 8);
     localHeader.writeUInt16LE(0, 10);
     localHeader.writeUInt16LE(0x0021, 12);
     localHeader.writeUInt32LE(checksum, 14);
-    localHeader.writeUInt32LE(content.length, 18);
-    localHeader.writeUInt32LE(content.length, 22);
+    localHeader.writeUInt32LE(payload.length, 18);
+    localHeader.writeUInt32LE(declaredUncompressedSize, 22);
     localHeader.writeUInt16LE(nameBuf.length, 26);
     localHeader.writeUInt16LE(0, 28);
 
-    localParts.push(localHeader, nameBuf, content);
+    localParts.push(localHeader, nameBuf, payload);
 
     const centralHeader = Buffer.alloc(46);
     centralHeader.writeUInt32LE(0x02014b50, 0);
     centralHeader.writeUInt16LE((3 << 8) | 20, 4);
     centralHeader.writeUInt16LE(20, 6);
     centralHeader.writeUInt16LE(0x0800, 8);
-    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(compressionMethod, 10);
     centralHeader.writeUInt16LE(0, 12);
     centralHeader.writeUInt16LE(0x0021, 14);
     centralHeader.writeUInt32LE(checksum, 16);
-    centralHeader.writeUInt32LE(content.length, 20);
-    centralHeader.writeUInt32LE(content.length, 24);
+    centralHeader.writeUInt32LE(payload.length, 20);
+    centralHeader.writeUInt32LE(declaredUncompressedSize, 24);
     centralHeader.writeUInt16LE(nameBuf.length, 28);
     centralHeader.writeUInt16LE(0, 30);
     centralHeader.writeUInt16LE(0, 32);
@@ -211,7 +218,7 @@ function buildZip(entries) {
     centralHeader.writeUInt32LE(offset, 42);
 
     centralParts.push(centralHeader, nameBuf);
-    offset += localHeader.length + nameBuf.length + content.length;
+    offset += localHeader.length + nameBuf.length + payload.length;
   }
 
   const centralDirBuf = Buffer.concat(centralParts);
@@ -556,13 +563,13 @@ function findExecutableOnPath(toolName) {
   return null;
 }
 
-function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS, extraEnv = {}) {
+function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS, extraEnv = {}, cwd = REPO_ROOT) {
   assert.ok(
     typeof childTmpDir === 'string' && childTmpDir.length > 0,
     'runStage requires a private childTmpDir inside the test temp directory'
   );
   const result = spawnSync(process.execPath, [STAGE_SCRIPT_PATH, ...args], {
-    cwd: REPO_ROOT,
+    cwd,
     env: {
       ...process.env,
       TMPDIR: childTmpDir,
@@ -1786,10 +1793,14 @@ test('atomic publish: non-existent --out stays absent on manifest ENOSPC and cle
     const expectedPackageDirs = [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort();
     assert.deepStrictEqual(actualPackageDirs, expectedPackageDirs);
     if (process.platform !== 'win32') {
+      const probeDir = path.join(outParent, 'umask-probe');
+      fs.mkdirSync(probeDir);
+      const expectedMode = fs.statSync(probeDir).mode & 0o777;
+      fs.rmdirSync(probeDir);
       assert.strictEqual(
         fs.statSync(outDir).mode & 0o777,
-        0o755,
-        'Committed --out directory must have 0o755 permissions on non-win32'
+        expectedMode,
+        `Committed --out directory must match umask-derived mode 0o${expectedMode.toString(8)} on non-win32`
       );
     }
     assert.deepStrictEqual(
@@ -1799,7 +1810,7 @@ test('atomic publish: non-existent --out stays absent on manifest ENOSPC and cle
   });
 });
 
-test('atomic publish: pre-existing empty --out rolls back cleanly on manifest ENOSPC and EPERM fallback ENOSPC, then retry succeeds', () => {
+test('atomic publish: pre-existing empty --out stays empty on manifest ENOSPC and clean retry succeeds', () => {
   withTempDirSync('upstroke-stage-atomic-existing-', (tmpDir) => {
     const archivesDir = path.join(tmpDir, 'archives');
     const outParent = path.join(tmpDir, 'publish-parent');
@@ -1815,7 +1826,6 @@ test('atomic publish: pre-existing empty --out rolls back cleanly on manifest EN
       pack: false,
     };
 
-    // Part 1: Pre-existing empty --out + injected ENOSPC on manifest.json write.
     const originalWriteFileSync = fs.writeFileSync;
     let writeFaultCalls = 0;
     try {
@@ -1849,125 +1859,6 @@ test('atomic publish: pre-existing empty --out rolls back cleanly on manifest EN
       []
     );
 
-    // Part 2: Simulated Windows/mount-point fallback where whole-dir renameSync throws EPERM
-    // and moving manifest.json into outDir throws ENOSPC after packages/ was already moved.
-    const originalRenameSync = fs.renameSync;
-    let wholeDirEpermCount = 0;
-    let manifestEnospcCount = 0;
-    let packagesPresentBeforeRollback = false;
-    try {
-      fs.renameSync = function patchedRenameSync(oldPath, newPath) {
-        if (
-          typeof oldPath === 'string' &&
-          typeof newPath === 'string' &&
-          path.basename(oldPath).startsWith('.upstroke-stage-publish-') &&
-          path.resolve(newPath) === path.resolve(outDir)
-        ) {
-          wholeDirEpermCount += 1;
-          const err = new Error(`EPERM: operation not permitted, rename '${oldPath}' -> '${newPath}'`);
-          err.code = 'EPERM';
-          throw err;
-        }
-        if (
-          typeof newPath === 'string' &&
-          path.basename(newPath) === 'manifest.json' &&
-          path.resolve(path.dirname(newPath)) === path.resolve(outDir)
-        ) {
-          packagesPresentBeforeRollback = fs.existsSync(path.join(outDir, 'packages'));
-          manifestEnospcCount += 1;
-          const err = new Error(`ENOSPC: no space left on device, rename '${oldPath}' -> '${newPath}'`);
-          err.code = 'ENOSPC';
-          throw err;
-        }
-        return originalRenameSync.call(this, oldPath, newPath);
-      };
-
-      assert.throws(
-        () => stagePackages(options),
-        (err) => err && err.code === 'ENOSPC'
-      );
-    } finally {
-      fs.renameSync = originalRenameSync;
-    }
-
-    assert.strictEqual(wholeDirEpermCount, 1, 'Expected whole-dir renameSync to hit EPERM fallback');
-    assert.strictEqual(manifestEnospcCount, 1, 'Expected fallback manifest move to hit ENOSPC');
-    assert.strictEqual(
-      packagesPresentBeforeRollback,
-      true,
-      'Expected packages/ to exist in outDir before manifest move failed, verifying rollback'
-    );
-    assert.strictEqual(fs.existsSync(outDir), true);
-    assert.deepStrictEqual(
-      fs.readdirSync(outDir),
-      [],
-      'Pre-existing empty --out must be rolled back to completely empty after fallback ENOSPC'
-    );
-    assert.deepStrictEqual(
-      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
-      []
-    );
-
-    // Part 3: Read-only parent (EROFS on mkdtempSync) fallback rolls back on ENOSPC and succeeds on clean retry.
-    const rofsOutDir = path.join(outParent, 'out-rofs');
-    fs.mkdirSync(rofsOutDir, { recursive: true });
-    const rofsOptions = { ...options, outDir: rofsOutDir };
-    const originalMkdtempSync = fs.mkdtempSync;
-    let rofsFallbackCount = 0;
-    let rofsManifestEnospcCount = 0;
-    try {
-      fs.mkdtempSync = function patchedMkdtempSync(prefix, ...rest) {
-        if (typeof prefix === 'string' && path.basename(prefix).startsWith('.upstroke-stage-publish-')) {
-          rofsFallbackCount += 1;
-          const err = new Error(`EROFS: read-only file system, mkdtemp '${prefix}'`);
-          err.code = 'EROFS';
-          throw err;
-        }
-        return originalMkdtempSync.call(this, prefix, ...rest);
-      };
-      fs.renameSync = function patchedRenameSyncForRofs(oldPath, newPath) {
-        if (
-          typeof newPath === 'string' &&
-          path.basename(newPath) === 'manifest.json' &&
-          path.resolve(path.dirname(newPath)) === path.resolve(rofsOutDir)
-        ) {
-          rofsManifestEnospcCount += 1;
-          const err = new Error(`ENOSPC: no space left on device, rename '${oldPath}' -> '${newPath}'`);
-          err.code = 'ENOSPC';
-          throw err;
-        }
-        return originalRenameSync.call(this, oldPath, newPath);
-      };
-
-      assert.throws(
-        () => stagePackages(rofsOptions),
-        (err) => err && err.code === 'ENOSPC'
-      );
-      assert.deepStrictEqual(
-        fs.readdirSync(rofsOutDir),
-        [],
-        'Pre-existing empty --out must roll back to empty when read-only parent fallback fails'
-      );
-
-      // Clear ENOSPC while keeping EROFS on parent: read-only parent fallback must publish cleanly.
-      fs.renameSync = originalRenameSync;
-      const rofsManifest = stagePackages(rofsOptions);
-      assert.strictEqual(rofsManifest.version, '0.2.0');
-      assert.strictEqual(rofsManifest.packages.length, 6);
-      assert.strictEqual(fs.existsSync(path.join(rofsOutDir, 'manifest.json')), true);
-      assert.deepStrictEqual(
-        fs.readdirSync(path.join(rofsOutDir, 'packages')).sort(),
-        [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort()
-      );
-    } finally {
-      fs.renameSync = originalRenameSync;
-      fs.mkdtempSync = originalMkdtempSync;
-    }
-
-    assert.strictEqual(rofsFallbackCount, 2);
-    assert.strictEqual(rofsManifestEnospcCount, 1);
-
-    // Part 4: Retrying with the exact same options on outDir succeeds cleanly.
     const manifest = stagePackages(options);
     assert.strictEqual(manifest.version, '0.2.0');
     assert.strictEqual(manifest.packages.length, 6);
@@ -1979,5 +1870,783 @@ test('atomic publish: pre-existing empty --out rolls back cleanly on manifest EN
       fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
       []
     );
+  });
+});
+
+test(
+  'atomic publish: pre-existing --out preserves mode (0o700, 0o750) and new --out respects umask 0o077',
+  process.platform === 'win32'
+    ? { skip: 'POSIX directory mode and umask test is skipped on win32' }
+    : {},
+  () => {
+    withTempDirSync('upstroke-stage-perms-', (tmpDir, childTmpDir) => {
+      const archivesDir = path.join(tmpDir, 'archives');
+      createSyntheticArchives(archivesDir);
+
+      for (const desiredMode of [0o700, 0o750]) {
+        const outParent = path.join(tmpDir, `parent-${desiredMode.toString(8)}`);
+        const outDir = path.join(outParent, 'out');
+        fs.mkdirSync(outParent, { recursive: true });
+        fs.mkdirSync(outDir, { mode: desiredMode });
+        fs.chmodSync(outDir, desiredMode);
+        const initialFullMode = fs.statSync(outDir).mode & 0o7777;
+        assert.strictEqual(initialFullMode & 0o777, desiredMode);
+
+        const manifest = stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir,
+          repoRoot: REPO_ROOT,
+          pack: false,
+        });
+        assert.strictEqual(manifest.version, '0.2.0');
+        assert.strictEqual(fs.existsSync(path.join(outDir, 'manifest.json')), true);
+        const finalFullMode = fs.statSync(outDir).mode & 0o7777;
+        assert.strictEqual(
+          finalFullMode,
+          initialFullMode,
+          `Pre-existing --out mode 0o${initialFullMode.toString(8)} must be preserved (got 0o${finalFullMode.toString(8)})`
+        );
+        assert.strictEqual(finalFullMode & 0o777, desiredMode);
+        assert.deepStrictEqual(
+          fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+          []
+        );
+      }
+
+      // Newly created --out under restrictive umask 0o077 must get 0o700, not hardcoded 0o755.
+      const umaskParent = path.join(tmpDir, 'umask-parent');
+      const umaskOutDir = path.join(umaskParent, 'out');
+      fs.mkdirSync(umaskParent, { recursive: true });
+
+      const umaskScript = [
+        'import { pathToFileURL } from "node:url";',
+        'process.umask(0o077);',
+        'const { stagePackages } = await import(pathToFileURL(process.env.UPSTROKE_STAGE_SCRIPT).href);',
+        'stagePackages({',
+        '  version: "0.2.0",',
+        '  archivesDir: process.env.UPSTROKE_ARCHIVES_DIR,',
+        '  outDir: process.env.UPSTROKE_OUT_DIR,',
+        '  repoRoot: process.env.UPSTROKE_REPO_ROOT,',
+        '  pack: false,',
+        '});',
+      ].join('\n');
+
+      const child = spawnSync(process.execPath, ['--input-type=module', '-e', umaskScript], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          TMPDIR: childTmpDir,
+          TMP: childTmpDir,
+          TEMP: childTmpDir,
+          UPSTROKE_STAGE_SCRIPT: STAGE_SCRIPT_PATH,
+          UPSTROKE_ARCHIVES_DIR: archivesDir,
+          UPSTROKE_OUT_DIR: umaskOutDir,
+          UPSTROKE_REPO_ROOT: REPO_ROOT,
+        },
+        encoding: 'utf8',
+        timeout: STAGE_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
+      });
+      assert.strictEqual(child.error, undefined);
+      assert.strictEqual(child.signal, null);
+      assert.strictEqual(child.status, 0, `umask child failed:\n${child.stderr}`);
+      assert.strictEqual(fs.existsSync(path.join(umaskOutDir, 'manifest.json')), true);
+      assert.strictEqual(
+        fs.statSync(umaskOutDir).mode & 0o777,
+        0o700,
+        'Newly created --out under umask 0o077 must have mode 0o700, not 0o755'
+      );
+      assert.deepStrictEqual(
+        fs.readdirSync(umaskParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    });
+  }
+);
+
+test('atomic publish: pre-existing empty --out under unwritable parent (0o555 and EROFS) is refused cleanly', () => {
+  withTempDirSync('upstroke-stage-unwritable-parent-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    createSyntheticArchives(archivesDir);
+
+    if (process.platform !== 'win32' && !(typeof process.getuid === 'function' && process.getuid() === 0)) {
+      const roParent = path.join(tmpDir, 'ro-parent');
+      const roOutDir = path.join(roParent, 'out');
+      fs.mkdirSync(roOutDir, { recursive: true });
+      fs.chmodSync(roParent, 0o555);
+      try {
+        assert.throws(
+          () =>
+            stagePackages({
+              version: '0.2.0',
+              archivesDir,
+              outDir: roOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+            }),
+          (err) => {
+            assert.ok(err instanceof Error);
+            assert.strictEqual(err.code, 'EACCES');
+            assert.match(err.message, /Cannot atomically publish/i);
+            assert.match(err.message, /not writable/i);
+            assert.ok(
+              err.message.includes(path.join(roOutDir, 'staged')),
+              `Expected actionable subdirectory suggestion in error: ${err.message}`
+            );
+            return true;
+          }
+        );
+
+        // Verify refusal happened early before inspecting/extracting archives.
+        assert.throws(
+          () =>
+            stagePackages({
+              version: '0.2.0',
+              archivesDir: path.join(tmpDir, 'missing-archives-should-not-be-read'),
+              outDir: roOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+            }),
+          (err) => err instanceof Error && err.code === 'EACCES' && /not writable/i.test(err.message)
+        );
+
+        assert.deepStrictEqual(
+          fs.readdirSync(roOutDir),
+          [],
+          'Refused unwritable-parent run must leave pre-existing empty --out untouched'
+        );
+      } finally {
+        fs.chmodSync(roParent, 0o755);
+      }
+    }
+
+    // Mocked EROFS on sibling mkdtempSync (cross-platform, also exercises publish-time refusal).
+    const rofsParent = path.join(tmpDir, 'rofs-parent');
+    const rofsOutDir = path.join(rofsParent, 'out');
+    fs.mkdirSync(rofsOutDir, { recursive: true });
+
+    const originalMkdtempSync = fs.mkdtempSync;
+    let rofsCalls = 0;
+    try {
+      fs.mkdtempSync = function patchedMkdtempSync(prefix, ...rest) {
+        if (typeof prefix === 'string' && path.basename(prefix).startsWith('.upstroke-stage-publish-')) {
+          rofsCalls += 1;
+          const err = new Error(`EROFS: read-only file system, mkdtemp '${prefix}'`);
+          err.code = 'EROFS';
+          throw err;
+        }
+        return originalMkdtempSync.call(this, prefix, ...rest);
+      };
+
+      assert.throws(
+        () =>
+          stagePackages({
+            version: '0.2.0',
+            archivesDir,
+            outDir: rofsOutDir,
+            repoRoot: REPO_ROOT,
+            pack: false,
+          }),
+        (err) => {
+          assert.ok(err instanceof Error);
+          assert.strictEqual(err.code, 'EROFS');
+          assert.match(err.message, /Cannot atomically publish/i);
+          assert.match(err.message, /not writable/i);
+          assert.match(err.message, /EROFS/);
+          assert.ok(
+            err.message.includes(path.join(rofsOutDir, 'staged')),
+            `Expected actionable subdirectory suggestion in error: ${err.message}`
+          );
+          return true;
+        }
+      );
+    } finally {
+      fs.mkdtempSync = originalMkdtempSync;
+    }
+
+    assert.strictEqual(rofsCalls, 1);
+    assert.deepStrictEqual(
+      fs.readdirSync(rofsOutDir),
+      [],
+      'Mocked EROFS refusal must leave pre-existing empty --out completely untouched'
+    );
+    assert.deepStrictEqual(
+      fs.readdirSync(rofsParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+  });
+});
+
+test('atomic publish: concurrent race preserves winner output (POSIX and simulated Windows)', () => {
+  withTempDirSync('upstroke-stage-race-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const fixtures = createSyntheticArchives(archivesDir);
+    const expectedPackageDirs = [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort();
+
+    function assertWinnerIntact(outDir, expectedVersion) {
+      const manifestPath = path.join(outDir, 'manifest.json');
+      assert.strictEqual(fs.existsSync(manifestPath), true, 'Winner manifest.json must remain intact');
+      const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      assert.strictEqual(manifest.version, expectedVersion);
+      assert.strictEqual(manifest.packages.length, 6);
+      assert.deepStrictEqual(fs.readdirSync(path.join(outDir, 'packages')).sort(), expectedPackageDirs);
+      for (const platform of PLATFORMS) {
+        const fixture = fixtures.get(platform.target);
+        const stagedBin = fs.readFileSync(
+          path.join(outDir, 'packages', platform.packageDir, 'bin', platform.binaryName)
+        );
+        assert.strictEqual(Buffer.compare(stagedBin, fixture.binaryBytes), 0);
+      }
+    }
+
+    // Part 1: POSIX writable-parent race where concurrent winner populates outDir before loser renames.
+    if (process.platform !== 'win32') {
+      const posixParent = path.join(tmpDir, 'posix-race-parent');
+      const posixOutDir = path.join(posixParent, 'out');
+      fs.mkdirSync(posixOutDir, { recursive: true });
+
+      const winnerOptions = {
+        version: '0.2.0',
+        archivesDir,
+        outDir: posixOutDir,
+        repoRoot: REPO_ROOT,
+        pack: false,
+      };
+      const loserOptions = {
+        version: '0.2.1',
+        archivesDir,
+        outDir: posixOutDir,
+        repoRoot: REPO_ROOT,
+        pack: false,
+      };
+
+      const originalRenameSync = fs.renameSync;
+      let raceTriggered = false;
+      try {
+        fs.renameSync = function patchedRenameSync(oldPath, newPath) {
+          if (
+            !raceTriggered &&
+            typeof oldPath === 'string' &&
+            typeof newPath === 'string' &&
+            path.basename(oldPath) === 'out' &&
+            path.basename(path.dirname(oldPath)).startsWith('.upstroke-stage-publish-') &&
+            path.resolve(newPath) === path.resolve(posixOutDir)
+          ) {
+            raceTriggered = true;
+            fs.renameSync = originalRenameSync;
+            stagePackages(winnerOptions);
+            return originalRenameSync.call(this, oldPath, newPath);
+          }
+          return originalRenameSync.call(this, oldPath, newPath);
+        };
+
+        assert.throws(
+          () => stagePackages(loserOptions),
+          (err) => err && (err.code === 'ENOTEMPTY' || err.code === 'EEXIST')
+        );
+      } finally {
+        fs.renameSync = originalRenameSync;
+      }
+
+      assert.strictEqual(raceTriggered, true);
+      assertWinnerIntact(posixOutDir, '0.2.0');
+      assert.deepStrictEqual(
+        fs.readdirSync(posixParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    }
+
+    // Part 2: Simulated Windows (platform: 'win32') clean pre-existing empty outDir uses rmdirSync + renameSync.
+    {
+      const winCleanParent = path.join(tmpDir, 'win-clean-parent');
+      const winCleanOutDir = path.join(winCleanParent, 'out');
+      fs.mkdirSync(winCleanOutDir, { recursive: true });
+
+      const originalRmdirSync = fs.rmdirSync;
+      const originalRenameSync = fs.renameSync;
+      const ops = [];
+      try {
+        fs.rmdirSync = function spiedRmdirSync(target, ...rest) {
+          if (typeof target === 'string' && path.resolve(target) === path.resolve(winCleanOutDir)) {
+            ops.push('rmdir');
+          }
+          return originalRmdirSync.call(this, target, ...rest);
+        };
+        fs.renameSync = function spiedRenameSync(oldPath, newPath) {
+          if (typeof newPath === 'string' && path.resolve(newPath) === path.resolve(winCleanOutDir)) {
+            ops.push('rename');
+          }
+          return originalRenameSync.call(this, oldPath, newPath);
+        };
+
+        const manifest = stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir: winCleanOutDir,
+          repoRoot: REPO_ROOT,
+          pack: false,
+          platform: 'win32',
+        });
+        assert.strictEqual(manifest.version, '0.2.0');
+      } finally {
+        fs.rmdirSync = originalRmdirSync;
+        fs.renameSync = originalRenameSync;
+      }
+
+      assert.deepStrictEqual(ops, ['rmdir', 'rename']);
+      assertWinnerIntact(winCleanOutDir, '0.2.0');
+      assert.deepStrictEqual(
+        fs.readdirSync(winCleanParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    }
+
+    // Part 3: Simulated Windows race where winner populates outDir before loser calls rmdirSync.
+    {
+      const winParent = path.join(tmpDir, 'win-race-rmdir-parent');
+      const winOutDir = path.join(winParent, 'out');
+      fs.mkdirSync(winOutDir, { recursive: true });
+
+      const originalRmdirSync = fs.rmdirSync;
+      let raceTriggered = false;
+      try {
+        fs.rmdirSync = function patchedRmdirSync(target, ...rest) {
+          if (
+            !raceTriggered &&
+            typeof target === 'string' &&
+            path.resolve(target) === path.resolve(winOutDir)
+          ) {
+            raceTriggered = true;
+            fs.rmdirSync = originalRmdirSync;
+            stagePackages({
+              version: '0.2.0',
+              archivesDir,
+              outDir: winOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+              platform: 'win32',
+            });
+            return originalRmdirSync.call(this, target, ...rest);
+          }
+          return originalRmdirSync.call(this, target, ...rest);
+        };
+
+        assert.throws(
+          () =>
+            stagePackages({
+              version: '0.2.1',
+              archivesDir,
+              outDir: winOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+              platform: 'win32',
+            }),
+          (err) => err && (err.code === 'ENOTEMPTY' || err.code === 'EEXIST')
+        );
+      } finally {
+        fs.rmdirSync = originalRmdirSync;
+      }
+
+      assert.strictEqual(raceTriggered, true);
+      assertWinnerIntact(winOutDir, '0.2.0');
+      assert.deepStrictEqual(
+        fs.readdirSync(winParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    }
+
+    // Part 4: Simulated Windows race where winner publishes between loser's rmdirSync and renameSync (EEXIST).
+    {
+      const winParent = path.join(tmpDir, 'win-race-rename-parent');
+      const winOutDir = path.join(winParent, 'out');
+      fs.mkdirSync(winOutDir, { recursive: true });
+
+      const originalRenameSync = fs.renameSync;
+      let raceTriggered = false;
+      try {
+        fs.renameSync = function patchedRenameSync(oldPath, newPath) {
+          if (
+            !raceTriggered &&
+            typeof oldPath === 'string' &&
+            typeof newPath === 'string' &&
+            path.basename(oldPath) === 'out' &&
+            path.basename(path.dirname(oldPath)).startsWith('.upstroke-stage-publish-') &&
+            path.resolve(newPath) === path.resolve(winOutDir)
+          ) {
+            raceTriggered = true;
+            fs.renameSync = originalRenameSync;
+            stagePackages({
+              version: '0.2.0',
+              archivesDir,
+              outDir: winOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+              platform: 'win32',
+            });
+            const err = new Error(`EEXIST: file already exists, rename '${oldPath}' -> '${newPath}'`);
+            err.code = 'EEXIST';
+            throw err;
+          }
+          return originalRenameSync.call(this, oldPath, newPath);
+        };
+
+        assert.throws(
+          () =>
+            stagePackages({
+              version: '0.2.1',
+              archivesDir,
+              outDir: winOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+              platform: 'win32',
+            }),
+          (err) => err && err.code === 'EEXIST'
+        );
+      } finally {
+        fs.renameSync = originalRenameSync;
+      }
+
+      assert.strictEqual(raceTriggered, true);
+      assertWinnerIntact(winOutDir, '0.2.0');
+      assert.deepStrictEqual(
+        fs.readdirSync(winParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    }
+
+    // Part 5: Simulated Windows non-collision error after rmdirSync recreates empty outDir and propagates original error.
+    {
+      const winParent = path.join(tmpDir, 'win-noncollision-parent');
+      const winOutDir = path.join(winParent, 'out');
+      fs.mkdirSync(winOutDir, { recursive: true });
+
+      const originalRenameSync = fs.renameSync;
+      let injected = false;
+      try {
+        fs.renameSync = function patchedRenameSync(oldPath, newPath) {
+          if (
+            !injected &&
+            typeof oldPath === 'string' &&
+            typeof newPath === 'string' &&
+            path.basename(oldPath) === 'out' &&
+            path.basename(path.dirname(oldPath)).startsWith('.upstroke-stage-publish-') &&
+            path.resolve(newPath) === path.resolve(winOutDir)
+          ) {
+            injected = true;
+            const err = new Error(`EIO: i/o error, rename '${oldPath}' -> '${newPath}'`);
+            err.code = 'EIO';
+            throw err;
+          }
+          return originalRenameSync.call(this, oldPath, newPath);
+        };
+
+        assert.throws(
+          () =>
+            stagePackages({
+              version: '0.2.0',
+              archivesDir,
+              outDir: winOutDir,
+              repoRoot: REPO_ROOT,
+              pack: false,
+              platform: 'win32',
+            }),
+          (err) => err && err.code === 'EIO'
+        );
+      } finally {
+        fs.renameSync = originalRenameSync;
+      }
+
+      assert.strictEqual(injected, true);
+      assert.strictEqual(fs.existsSync(winOutDir), true);
+      assert.deepStrictEqual(fs.readdirSync(winOutDir), []);
+      assert.deepStrictEqual(
+        fs.readdirSync(winParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+        []
+      );
+    }
+  });
+});
+
+test('negative: refuses --out matching CWD, ancestor of CWD, or filesystem root without mutating CWD', () => {
+  withTempDirSync('upstroke-stage-cwd-guard-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    createSyntheticArchives(archivesDir);
+
+    // Part 1: CLI child process running with cwd === empty outDir and --out .
+    const cwdOutDir = path.join(tmpDir, 'caller-cwd');
+    fs.mkdirSync(cwdOutDir, { recursive: true });
+    const beforeStat = fs.statSync(cwdOutDir);
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', '.'],
+      childTmpDir,
+      STAGE_TIMEOUT_MS,
+      {},
+      cwdOutDir
+    );
+    assertStageFailedClosed(
+      result,
+      cwdOutDir,
+      /current working directory or an ancestor.*staged/i
+    );
+    assert.deepStrictEqual(fs.readdirSync(cwdOutDir), []);
+    if (process.platform !== 'win32') {
+      const afterStat = fs.statSync(cwdOutDir);
+      assert.strictEqual(afterStat.dev, beforeStat.dev);
+      assert.strictEqual(afterStat.ino, beforeStat.ino);
+    }
+    assert.deepStrictEqual(
+      fs.readdirSync(tmpDir).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+
+    // Part 2: outDir is an ancestor of process.cwd().
+    const ancestorOutDir = path.join(tmpDir, 'ancestor-out');
+    const nestedCwd = path.join(ancestorOutDir, 'nested', 'work');
+    fs.mkdirSync(nestedCwd, { recursive: true });
+
+    const savedCwd = process.cwd();
+    try {
+      process.chdir(nestedCwd);
+      assert.throws(
+        () =>
+          stagePackages({
+            version: '0.2.0',
+            archivesDir,
+            outDir: ancestorOutDir,
+            repoRoot: REPO_ROOT,
+            pack: false,
+          }),
+        /current working directory or an ancestor.*staged/i
+      );
+    } finally {
+      process.chdir(savedCwd);
+    }
+    assert.strictEqual(fs.existsSync(nestedCwd), true);
+
+    // Part 3: Filesystem root is refused cleanly before staging.
+    const fsRoot = path.parse(tmpDir).root;
+    assert.throws(
+      () =>
+        stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir: fsRoot,
+          repoRoot: REPO_ROOT,
+          pack: false,
+        }),
+      /filesystem root/i
+    );
+  });
+});
+
+test(
+  'negative: FIFO replacing repo-root platform manifest fails immediately without hanging',
+  process.platform === 'win32'
+    ? { skip: 'POSIX mkfifo FIFO test is skipped on win32' }
+    : {},
+  () => {
+    withTempDirSync('upstroke-stage-fifo-', (tmpDir, childTmpDir) => {
+      const tempRepoRoot = path.join(tmpDir, 'repo-root');
+      const archivesDir = path.join(tmpDir, 'archives');
+      const outDir = path.join(tmpDir, 'out');
+
+      createTempRepoRoot(tempRepoRoot);
+      createSyntheticArchives(archivesDir);
+
+      const platformsPath = path.join(tempRepoRoot, 'npm', 'platforms.json');
+      fs.unlinkSync(platformsPath);
+      const mkfifo = spawnSync('mkfifo', [platformsPath], { encoding: 'utf8' });
+      assert.strictEqual(mkfifo.error, undefined, `mkfifo failed to spawn: ${mkfifo.error?.message}`);
+      assert.strictEqual(mkfifo.status, 0, `mkfifo failed: ${mkfifo.stderr}`);
+      assert.strictEqual(fs.lstatSync(platformsPath).isFIFO(), true);
+
+      const result = runStage(
+        [
+          '--version',
+          '0.2.0',
+          '--archives',
+          archivesDir,
+          '--out',
+          outDir,
+          '--repo-root',
+          tempRepoRoot,
+        ],
+        childTmpDir,
+        5_000
+      );
+      assertStageFailedClosed(result, outDir, /platform manifest.*must be a regular file/i);
+      assert.strictEqual(fs.existsSync(outDir), false);
+    });
+  }
+);
+
+test('inspectTarGzBuffer enforces maxExpandedBytes and exports MAX_ARCHIVE_EXPANDED_BYTES', () => {
+  assert.strictEqual(MAX_ARCHIVE_EXPANDED_BYTES, 256 * 1024 * 1024);
+
+  const bombTarGz = buildTarGz([
+    {
+      name: 'upstroke',
+      content: Buffer.alloc(64 * 1024, 0),
+      mode: 0o755,
+    },
+  ]);
+  assert.ok(
+    bombTarGz.length < 1024,
+    `Expected highly compressible tar.gz fixture (<1024 bytes), got ${bombTarGz.length} bytes`
+  );
+
+  assert.throws(
+    () => inspectTarGzBuffer(bombTarGz, { maxExpandedBytes: 4096 }),
+    /exceeds maximum allowed limit.*4096/i
+  );
+
+  for (const invalidLimit of [0, -1, 1.5, '4096', null, NaN, Infinity]) {
+    assert.throws(
+      () => inspectTarGzBuffer(bombTarGz, { maxExpandedBytes: invalidLimit }),
+      /positive safe integer/i
+    );
+  }
+
+  const entries = inspectTarGzBuffer(bombTarGz, { maxExpandedBytes: 128 * 1024 });
+  assert.strictEqual(entries.length, 1);
+  assert.strictEqual(entries[0].name, 'upstroke');
+  assert.strictEqual(entries[0].size, 64 * 1024);
+});
+
+test('negative: stagePackages enforces maxArchiveExpandedBytes on oversized tar.gz and DEFLATE zip archives', () => {
+  const capBytes = 32 * 1024;
+
+  // Case 1: Highly compressible oversized .tar.gz archive.
+  withTempDirSync('upstroke-stage-bomb-tar-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const bigElf = Buffer.concat([
+      Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]),
+      Buffer.alloc(128 * 1024, 0),
+    ]);
+
+    const fixtures = createSyntheticArchives(archivesDir, {
+      'x86_64-unknown-linux-musl': {
+        mutateEntries: (entries) =>
+          entries.map((e) => (e.name === 'upstroke' ? { ...e, content: bigElf } : e)),
+      },
+    });
+    const tarArchiveSize = fs.statSync(fixtures.get('x86_64-unknown-linux-musl').archivePath).size;
+    assert.ok(
+      tarArchiveSize < capBytes,
+      `Expected compressed tar.gz (${tarArchiveSize} bytes) to be smaller than expansion cap (${capBytes} bytes)`
+    );
+
+    assert.throws(
+      () =>
+        stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir,
+          repoRoot: REPO_ROOT,
+          pack: false,
+          maxArchiveExpandedBytes: capBytes,
+        }),
+      /exceeds maximum allowed limit.*32768/i
+    );
+    assert.strictEqual(fs.existsSync(outDir), false);
+  });
+
+  // Case 2: Highly compressible oversized DEFLATE .zip archive (honest declared size).
+  withTempDirSync('upstroke-stage-bomb-zip-declared-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const bigPe = Buffer.concat([
+      Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x00, 0x01]),
+      Buffer.alloc(128 * 1024, 0),
+    ]);
+
+    const fixtures = createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) =>
+          entries.map((e) =>
+            e.name === 'upstroke.exe' ? { ...e, content: bigPe, deflate: true } : { ...e, deflate: true }
+          ),
+      },
+    });
+    const zipArchiveSize = fs.statSync(fixtures.get('x86_64-pc-windows-msvc').archivePath).size;
+    assert.ok(
+      zipArchiveSize < capBytes,
+      `Expected compressed zip (${zipArchiveSize} bytes) to be smaller than expansion cap (${capBytes} bytes)`
+    );
+
+    assert.throws(
+      () =>
+        stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir,
+          repoRoot: REPO_ROOT,
+          pack: false,
+          maxArchiveExpandedBytes: capBytes,
+        }),
+      /declared expanded size.*exceeds maximum allowed limit.*32768/i
+    );
+    assert.strictEqual(fs.existsSync(outDir), false);
+  });
+
+  // Case 3: Spoofed small declaredSize in a DEFLATE .zip archive still fails closed cleanly.
+  withTempDirSync('upstroke-stage-bomb-zip-spoofed-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const bigPe = Buffer.concat([
+      Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x00, 0x01]),
+      Buffer.alloc(128 * 1024, 0),
+    ]);
+
+    const fixtures = createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) =>
+          entries.map((e) =>
+            e.name === 'upstroke.exe'
+              ? { ...e, content: bigPe, deflate: true, declaredSize: 64 }
+              : { ...e, deflate: true }
+          ),
+      },
+    });
+    const zipArchiveSize = fs.statSync(fixtures.get('x86_64-pc-windows-msvc').archivePath).size;
+    assert.ok(
+      zipArchiveSize < capBytes,
+      `Expected compressed zip (${zipArchiveSize} bytes) to be smaller than expansion cap (${capBytes} bytes)`
+    );
+
+    assert.throws(
+      () =>
+        stagePackages({
+          version: '0.2.0',
+          archivesDir,
+          outDir,
+          repoRoot: REPO_ROOT,
+          pack: false,
+          maxArchiveExpandedBytes: capBytes,
+        }),
+      /exceeds maximum allowed limit|Bad CRC-32/i
+    );
+    assert.strictEqual(fs.existsSync(outDir), false);
+  });
+
+  // Positive control: normal synthetic archives succeed under the same 32 KiB cap.
+  withTempDirSync('upstroke-stage-bomb-control-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    createSyntheticArchives(archivesDir);
+
+    const manifest = stagePackages({
+      version: '0.2.0',
+      archivesDir,
+      outDir,
+      repoRoot: REPO_ROOT,
+      pack: false,
+      maxArchiveExpandedBytes: capBytes,
+    });
+    assert.strictEqual(manifest.version, '0.2.0');
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'manifest.json')), true);
   });
 });

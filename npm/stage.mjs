@@ -34,10 +34,11 @@ const MACHO_MAGICS = new Set([
   0xcafebabe, // Universal/fat Mach-O (FAT_MAGIC)
 ]);
 
+export const MAX_ARCHIVE_EXPANDED_BYTES = 256 * 1024 * 1024;
+
 const PYTHON_ZIP_EXTRACT_SCRIPT = [
   'import json',
   'import os',
-  'import shutil',
   'import stat',
   'import sys',
   'import zipfile',
@@ -49,8 +50,8 @@ const PYTHON_ZIP_EXTRACT_SCRIPT = [
   'if sys.version_info[0] < 3:',
   '    fail("Python 3 is required to extract zip archives")',
   '',
-  'if len(sys.argv) != 4:',
-  '    fail("Expected arguments: archive_path extract_dir expected_json")',
+  'if len(sys.argv) != 5:',
+  '    fail("Expected arguments: archive_path extract_dir expected_json max_expanded_bytes")',
   '',
   'archive_path = sys.argv[1]',
   'extract_dir = sys.argv[2]',
@@ -58,6 +59,13 @@ const PYTHON_ZIP_EXTRACT_SCRIPT = [
   '    expected = json.loads(sys.argv[3])',
   'except Exception as exc:',
   '    fail(f"Invalid expected member list JSON: {exc}")',
+  '',
+  'try:',
+  '    max_bytes = int(sys.argv[4])',
+  'except Exception as exc:',
+  '    fail(f"Invalid max_expanded_bytes value: {exc}")',
+  'if max_bytes <= 0:',
+  '    fail(f"max_expanded_bytes must be a positive integer, got {max_bytes}")',
   '',
   'if not isinstance(expected, list) or not all(isinstance(x, str) for x in expected):',
   '    fail("Expected member list must be an array of strings")',
@@ -112,7 +120,16 @@ const PYTHON_ZIP_EXTRACT_SCRIPT = [
   '        extra = sorted(seen - expected_set)',
   '        fail(f"Zip archive member mismatch (missing={missing}, extra={extra})")',
   '',
+  '    total_declared = 0',
+  '    for info in verified:',
+  '        if not isinstance(info.file_size, int) or info.file_size < 0:',
+  '            fail(f"Zip member {info.filename!r} has invalid declared size: {info.file_size!r}")',
+  '        total_declared += info.file_size',
+  '    if total_declared > max_bytes:',
+  '        fail(f"Zip archive declared expanded size ({total_declared} bytes) exceeds maximum allowed limit ({max_bytes} bytes)")',
+  '',
   '    extract_real = os.path.realpath(extract_dir)',
+  '    total_extracted = 0',
   '    for info in verified:',
   '        dest = os.path.join(extract_real, info.filename)',
   '        dest_real = os.path.realpath(dest)',
@@ -131,7 +148,14 @@ const PYTHON_ZIP_EXTRACT_SCRIPT = [
   '            raise',
   '        with out_f:',
   '            with zf.open(info, "r") as in_f:',
-  '                shutil.copyfileobj(in_f, out_f, 1024 * 1024)',
+  '                while True:',
+  '                    chunk = in_f.read(min(1024 * 1024, (max_bytes - total_extracted) + 1))',
+  '                    if not chunk:',
+  '                        break',
+  '                    total_extracted += len(chunk)',
+  '                    if total_extracted > max_bytes:',
+  '                        fail(f"Zip archive expanded size exceeds maximum allowed limit ({max_bytes} bytes)")',
+  '                    out_f.write(chunk)',
 ].join('\n');
 
 function isPlainObject(value) {
@@ -160,6 +184,16 @@ function copyFileExactMode(srcPath, destPath, mode) {
   fs.chmodSync(destPath, mode);
 }
 
+function resolveMaxExpandedBytes(value, label = 'maxExpandedBytes') {
+  if (value === undefined) {
+    return MAX_ARCHIVE_EXPANDED_BYTES;
+  }
+  if (!Number.isSafeInteger(value) || value <= 0) {
+    throw new Error(`${label} must be a positive safe integer, got ${JSON.stringify(value)}`);
+  }
+  return value;
+}
+
 function moveDirectory(srcDir, destDir) {
   try {
     fs.renameSync(srcDir, destDir);
@@ -170,18 +204,6 @@ function moveDirectory(srcDir, destDir) {
     }
   }
   copyDirectoryRecursive(srcDir, destDir);
-}
-
-function moveFile(srcPath, destPath, mode) {
-  try {
-    fs.renameSync(srcPath, destPath);
-    return;
-  } catch (err) {
-    if (!err || (err.code !== 'EXDEV' && err.code !== 'EPERM')) {
-      throw err;
-    }
-  }
-  copyFileExactMode(srcPath, destPath, mode);
 }
 
 function copyDirectoryRecursive(srcDir, destDir) {
@@ -201,7 +223,8 @@ function copyDirectoryRecursive(srcDir, destDir) {
 }
 
 function assertRegularNonEmptyFile(filePath, label) {
-  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const flags =
+    fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK || 0) | (fs.constants.O_NOFOLLOW || 0);
   let fd;
   try {
     fd = fs.openSync(filePath, flags);
@@ -209,7 +232,7 @@ function assertRegularNonEmptyFile(filePath, label) {
     if (err && err.code === 'ELOOP') {
       throw new Error(`Required ${label} at "${filePath}" must be a regular file (symlink refused)`);
     }
-    if (err && err.code === 'EISDIR') {
+    if (err && (err.code === 'EISDIR' || err.code === 'ENXIO')) {
       throw new Error(`Required ${label} at "${filePath}" must be a regular file`);
     }
     const detail = err && err.message ? err.message : String(err);
@@ -395,13 +418,127 @@ function assertSafeFlatFilename(name, label) {
   }
 }
 
+function isSameOrAncestorOfCwd(outDir, outStat) {
+  let cwd;
+  try {
+    cwd = process.cwd();
+  } catch {
+    return false;
+  }
+
+  if (process.platform === 'win32') {
+    let outReal;
+    try {
+      outReal = path.resolve(fs.realpathSync(outDir)).toLowerCase();
+    } catch {
+      outReal = path.resolve(outDir).toLowerCase();
+    }
+    let cwdReal;
+    try {
+      cwdReal = path.resolve(fs.realpathSync(cwd)).toLowerCase();
+    } catch {
+      cwdReal = path.resolve(cwd).toLowerCase();
+    }
+    if (cwdReal === outReal) {
+      return true;
+    }
+    const prefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
+    return cwdReal.startsWith(prefix);
+  }
+
+  try {
+    const cwdStat = fs.statSync(cwd);
+    if (cwdStat.dev === outStat.dev && cwdStat.ino === outStat.ino) {
+      return true;
+    }
+  } catch {
+    // Continue walking ancestors below if direct statSync(cwd) fails.
+  }
+
+  let cur;
+  try {
+    cur = fs.realpathSync(cwd);
+  } catch {
+    cur = cwd;
+  }
+  cur = path.resolve(cur);
+
+  while (true) {
+    try {
+      const curStat = fs.statSync(cur);
+      if (curStat.dev === outStat.dev && curStat.ino === outStat.ino) {
+        return true;
+      }
+    } catch {
+      // Keep walking upward if an intermediate component cannot be stat'd.
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) {
+      break;
+    }
+    cur = parent;
+  }
+
+  return false;
+}
+
+function makeUnwritableParentError(outDir, outParent, cause) {
+  const code = cause && typeof cause.code === 'string' ? cause.code : 'EACCES';
+  const err = new Error(
+    `Cannot atomically publish to "${outDir}": parent directory "${outParent}" is not writable for atomic publication (${code}); pass a non-existent subdirectory inside the writable directory, e.g. "${path.join(outDir, 'staged')}"`
+  );
+  if (cause && typeof cause.code === 'string') {
+    err.code = cause.code;
+  }
+  return err;
+}
+
+function assertOutParentWritableEarly(outDir) {
+  if (process.platform === 'win32') {
+    return;
+  }
+  const outParent = path.dirname(outDir);
+  let ancestor = outParent;
+  while (true) {
+    try {
+      fs.statSync(ancestor);
+      break;
+    } catch (err) {
+      if (err && err.code === 'ENOENT') {
+        const parent = path.dirname(ancestor);
+        if (parent === ancestor) {
+          return;
+        }
+        ancestor = parent;
+        continue;
+      }
+      if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+        throw makeUnwritableParentError(outDir, outParent, err);
+      }
+      return;
+    }
+  }
+  try {
+    fs.accessSync(ancestor, fs.constants.W_OK);
+  } catch (err) {
+    if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+      throw makeUnwritableParentError(outDir, outParent, err);
+    }
+  }
+}
+
 function assertOutDirReady(outDir) {
+  if (path.dirname(outDir) === outDir) {
+    throw new Error(
+      `Refusing --out "${outDir}": cannot atomically publish to a filesystem root; pass a subdirectory path instead`
+    );
+  }
   let stat;
   try {
     stat = fs.lstatSync(outDir);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return false;
+      return { existed: false, mode: null };
     }
     const detail = err && err.message ? err.message : String(err);
     throw new Error(`Cannot inspect --out path "${outDir}": ${detail}`);
@@ -409,45 +546,18 @@ function assertOutDirReady(outDir) {
   if (!stat.isDirectory()) {
     throw new Error(`Refusing --out "${outDir}": path already exists and is not a directory`);
   }
+  if (isSameOrAncestorOfCwd(outDir, stat)) {
+    throw new Error(
+      `Refusing --out "${outDir}": target directory is the current working directory or an ancestor of it; pass a subdirectory path instead (for example, --out ./staged)`
+    );
+  }
   const existing = fs.readdirSync(outDir);
   if (existing.length > 0) {
     throw new Error(
       `Refusing --out "${outDir}": directory is not empty (${existing.length} existing entries)`
     );
   }
-  return true;
-}
-
-function publishEntriesIntoExistingOutDir(sourceDir, outDir, includeTarballs) {
-  if (!assertOutDirReady(outDir)) {
-    throw new Error(`Expected --out "${outDir}" to exist as an empty directory`);
-  }
-
-  const publishedTargets = [];
-  try {
-    const destPackages = path.join(outDir, 'packages');
-    publishedTargets.push(destPackages);
-    moveDirectory(path.join(sourceDir, 'packages'), destPackages);
-
-    if (includeTarballs) {
-      const destTarballs = path.join(outDir, 'tarballs');
-      publishedTargets.push(destTarballs);
-      moveDirectory(path.join(sourceDir, 'tarballs'), destTarballs);
-    }
-
-    const destManifest = path.join(outDir, 'manifest.json');
-    publishedTargets.push(destManifest);
-    moveFile(path.join(sourceDir, 'manifest.json'), destManifest, 0o644);
-  } catch (err) {
-    for (const target of publishedTargets) {
-      try {
-        fs.rmSync(target, { recursive: true, force: true });
-      } catch {
-        // Ignore secondary cleanup errors so the original error propagates.
-      }
-    }
-    throw err;
-  }
+  return { existed: true, mode: stat.mode & 0o7777 };
 }
 
 /**
@@ -836,6 +946,10 @@ export function inspectTarGzBuffer(gzBuffer, options = {}) {
   }
 
   const allowSubpaths = Boolean(normalizedOpts.allowSubpaths);
+  const maxExpandedBytes = resolveMaxExpandedBytes(
+    normalizedOpts.maxExpandedBytes,
+    'maxExpandedBytes'
+  );
   let expectedSet = null;
   if (normalizedOpts.expectedMembers !== undefined && normalizedOpts.expectedMembers !== null) {
     if (
@@ -852,10 +966,24 @@ export function inspectTarGzBuffer(gzBuffer, options = {}) {
 
   let tarBuf;
   try {
-    tarBuf = gunzipSync(rawGz);
+    tarBuf = gunzipSync(rawGz, { maxOutputLength: maxExpandedBytes });
   } catch (err) {
+    if (
+      err &&
+      (err.code === 'ERR_BUFFER_TOO_LARGE' ||
+        /cannot create a Buffer larger than|maxOutputLength/i.test(String(err.message || '')))
+    ) {
+      throw new Error(
+        `Tar archive decompressed size exceeds maximum allowed limit (${maxExpandedBytes} bytes)`
+      );
+    }
     const detail = err && err.message ? err.message : String(err);
     throw new Error(`Failed to gunzip tar.gz buffer: ${detail}`);
+  }
+  if (tarBuf.length > maxExpandedBytes) {
+    throw new Error(
+      `Tar archive decompressed size exceeds maximum allowed limit (${maxExpandedBytes} bytes)`
+    );
   }
 
   if (tarBuf.length === 0 || tarBuf.length % 512 !== 0) {
@@ -1284,7 +1412,14 @@ function loadAndValidateMainTemplate(repoRoot, platforms) {
   return template;
 }
 
-function runPythonZipExtractor(snapshotPath, originalArchivePath, extractDir, expectedFiles) {
+function runPythonZipExtractor(
+  snapshotPath,
+  originalArchivePath,
+  extractDir,
+  expectedFiles,
+  maxExpandedBytes
+) {
+  const resolvedMaxBytes = resolveMaxExpandedBytes(maxExpandedBytes, 'maxExpandedBytes');
   const args = [
     '-I',
     '-c',
@@ -1292,6 +1427,7 @@ function runPythonZipExtractor(snapshotPath, originalArchivePath, extractDir, ex
     snapshotPath,
     extractDir,
     JSON.stringify(expectedFiles),
+    String(resolvedMaxBytes),
   ];
   const candidates = ['python3', 'python'];
   for (let i = 0; i < candidates.length; i += 1) {
@@ -1321,13 +1457,16 @@ function extractArchiveSafely(
   originalArchivePath,
   archiveBytes,
   extractDir,
-  expectedMembers
+  expectedMembers,
+  maxExpandedBytes
 ) {
+  const resolvedMaxBytes = resolveMaxExpandedBytes(maxExpandedBytes, 'maxExpandedBytes');
   if (entry.archiveFormat === 'tar.gz') {
     try {
       inspectTarGzBuffer(archiveBytes, {
         allowSubpaths: false,
         expectedMembers,
+        maxExpandedBytes: resolvedMaxBytes,
       });
     } catch (err) {
       const detail = err && err.message ? err.message : String(err);
@@ -1347,7 +1486,13 @@ function extractArchiveSafely(
   }
 
   if (entry.archiveFormat === 'zip') {
-    runPythonZipExtractor(snapshotPath, originalArchivePath, extractDir, expectedMembers);
+    runPythonZipExtractor(
+      snapshotPath,
+      originalArchivePath,
+      extractDir,
+      expectedMembers,
+      resolvedMaxBytes
+    );
     return;
   }
 
@@ -1431,8 +1576,15 @@ function buildCleanNpmEnv(npmCacheDir) {
   return env;
 }
 
-function runNpmPack(pkgDir, tarballsDir, npmEnv, expectedName, expectedVersion) {
-  assertPackSupportedOnPlatform();
+function runNpmPack(
+  pkgDir,
+  tarballsDir,
+  npmEnv,
+  expectedName,
+  expectedVersion,
+  platform = process.platform
+) {
+  assertPackSupportedOnPlatform(platform);
   const packArgs = ['pack', '--pack-destination', tarballsDir, '--json'];
 
   let stdout;
@@ -1491,6 +1643,14 @@ export function stagePackages(options) {
   const rawOut = options.outDir !== undefined ? options.outDir : options.out;
   const rawRepoRoot = options.repoRoot !== undefined ? options.repoRoot : DEFAULT_REPO_ROOT;
   const pack = Boolean(options.pack);
+  const publishPlatform = options.platform !== undefined ? options.platform : process.platform;
+  if (typeof publishPlatform !== 'string' || publishPlatform.length === 0) {
+    throw new Error('stagePackages option platform must be a non-empty string when provided');
+  }
+  const maxArchiveExpandedBytes = resolveMaxExpandedBytes(
+    options.maxArchiveExpandedBytes,
+    'maxArchiveExpandedBytes'
+  );
 
   const { version, distTag } = validateSemver(rawVersion);
 
@@ -1505,15 +1665,17 @@ export function stagePackages(options) {
   }
 
   if (pack) {
-    assertPackSupportedOnPlatform();
+    assertPackSupportedOnPlatform(publishPlatform);
   }
 
   const repoRoot = path.resolve(rawRepoRoot);
   const archivesDir = path.resolve(rawArchives);
   const outDir = path.resolve(rawOut);
 
-  // Refuse --out early if it already exists as a non-directory or non-empty directory.
+  // Refuse --out early if it is a filesystem root, CWD/ancestor, non-directory,
+  // non-empty directory, or under an unwritable parent on POSIX.
   assertOutDirReady(outDir);
+  assertOutParentWritableEarly(outDir);
 
   let repoRootStat;
   try {
@@ -1614,7 +1776,8 @@ export function stagePackages(options) {
             archivePath,
             archiveBytes,
             extractDir,
-            expectedMembers
+            expectedMembers,
+            maxArchiveExpandedBytes
           );
         } finally {
           fs.rmSync(snapshotDir, { recursive: true, force: true });
@@ -1791,7 +1954,8 @@ export function stagePackages(options) {
             workTarballsDir,
             npmEnv,
             item.manifestEntry.name,
-            version
+            version,
+            publishPlatform
           );
           if (seenTarballs.has(filename)) {
             throw new Error(`Duplicate tarball filename produced by npm pack: ${filename}`);
@@ -1808,6 +1972,7 @@ export function stagePackages(options) {
           const tarEntries = inspectTarGzBuffer(tarballBytes, {
             allowSubpaths: true,
             expectedMembers: item.expectedTarMembers,
+            maxExpandedBytes: maxArchiveExpandedBytes,
           });
 
           if (item.executableTarMember !== null) {
@@ -1850,80 +2015,90 @@ export function stagePackages(options) {
     };
 
     // Final fail-closed check before staging output on the same filesystem as --out.
-    const outDirExisted = assertOutDirReady(outDir);
+    const latestOutDir = assertOutDirReady(outDir);
     const outParent = path.dirname(outDir);
-    if (!outDirExisted) {
-      fs.mkdirSync(outParent, { recursive: true });
+    if (!latestOutDir.existed) {
+      try {
+        fs.mkdirSync(outParent, { recursive: true });
+      } catch (err) {
+        if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+          throw makeUnwritableParentError(outDir, outParent, err);
+        }
+        throw err;
+      }
     }
 
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
     const includeTarballs = pack && workTarballsDir !== null;
 
-    let publishDir = null;
-    if (!outDirExisted || outParent !== outDir) {
-      try {
-        publishDir = fs.mkdtempSync(path.join(outParent, '.upstroke-stage-publish-'));
-      } catch (err) {
-        if (outDirExisted && err && (err.code === 'EACCES' || err.code === 'EROFS')) {
-          publishDir = null;
-        } else {
-          throw err;
-        }
+    let wrapperDir;
+    try {
+      wrapperDir = fs.mkdtempSync(path.join(outParent, '.upstroke-stage-publish-'));
+    } catch (err) {
+      if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+        throw makeUnwritableParentError(outDir, outParent, err);
       }
+      throw err;
     }
 
-    if (publishDir === null) {
-      // Pre-existing empty --out under a read-only parent (or filesystem root):
-      // stage manifest in workDir and publish into --out with rollback on any failure.
-      writeFileExactMode(path.join(workDir, 'manifest.json'), manifestJson, 0o644);
-      publishEntriesIntoExistingOutDir(workDir, outDir, includeTarballs);
-      return manifest;
-    }
-
+    const publishDir = path.join(wrapperDir, 'out');
     let publishDirCommitted = false;
     let commitErr = null;
     try {
+      fs.mkdirSync(publishDir, { mode: latestOutDir.existed ? 0o700 : 0o777 });
       moveDirectory(workPackagesDir, path.join(publishDir, 'packages'));
       if (includeTarballs) {
         moveDirectory(workTarballsDir, path.join(publishDir, 'tarballs'));
       }
       writeFileExactMode(path.join(publishDir, 'manifest.json'), manifestJson, 0o644);
-      if (process.platform !== 'win32') {
-        fs.chmodSync(publishDir, 0o755);
+      if (latestOutDir.existed && publishPlatform !== 'win32') {
+        fs.chmodSync(publishDir, latestOutDir.mode);
       }
 
-      if (!outDirExisted) {
+      if (!latestOutDir.existed) {
+        fs.renameSync(publishDir, outDir);
+        publishDirCommitted = true;
+      } else if (publishPlatform !== 'win32') {
         fs.renameSync(publishDir, outDir);
         publishDirCommitted = true;
       } else {
+        fs.rmdirSync(outDir);
         try {
           fs.renameSync(publishDir, outDir);
           publishDirCommitted = true;
         } catch (err) {
+          const code = err && err.code;
           if (
-            !err ||
-            (err.code !== 'EPERM' &&
-              err.code !== 'EEXIST' &&
-              err.code !== 'ENOTEMPTY' &&
-              err.code !== 'EBUSY' &&
-              err.code !== 'EXDEV')
+            code !== 'EEXIST' &&
+            code !== 'ENOTEMPTY' &&
+            code !== 'EPERM' &&
+            code !== 'EACCES'
           ) {
-            throw err;
+            try {
+              fs.mkdirSync(outDir);
+            } catch {
+              // Best-effort recreation of the empty directory; preserve original error.
+            }
           }
-          publishEntriesIntoExistingOutDir(publishDir, outDir, includeTarballs);
+          throw err;
         }
       }
     } catch (err) {
       commitErr = err;
       throw err;
     } finally {
-      if (!publishDirCommitted) {
+      if (!publishDirCommitted && process.platform !== 'win32') {
         try {
-          fs.rmSync(publishDir, { recursive: true, force: true });
-        } catch (cleanupErr) {
-          if (commitErr === null) {
-            throw cleanupErr;
-          }
+          fs.chmodSync(publishDir, 0o700);
+        } catch {
+          // Best-effort mode restoration before cleanup.
+        }
+      }
+      try {
+        fs.rmSync(wrapperDir, { recursive: true, force: true });
+      } catch (cleanupErr) {
+        if (commitErr === null) {
+          throw cleanupErr;
         }
       }
     }
