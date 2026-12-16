@@ -8101,6 +8101,158 @@ fn a_resume_that_does_not_raise_the_ceiling_stops_again_rather_than_running_past
 }
 
 #[test]
+fn legacy_resume_with_a_higher_budget_flag_continues_past_configured_run_ceiling() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetflag");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some(
+            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\n\
+                 [budgets]\nrun_usd = 0.05\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert!(!committed(&stopped, "t2"));
+
+    let mut resume_opts = resume_options(&repo, &stopped.run_id);
+    resume_opts.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &resume_opts,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume with higher --budget");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+    assert!(
+        resumed.budget_stop.is_none(),
+        "the stop the raised --budget cleared must not still be reported"
+    );
+}
+
+#[test]
+fn legacy_resume_honors_a_budget_flag_when_no_run_ceiling_is_configured() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetenforce");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n"),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.budget_usd = Some(0.05);
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert!(!committed(&stopped, "t2"));
+
+    let mut same_ceiling = resume_options(&repo, &stopped.run_id);
+    same_ceiling.budget_usd = Some(0.05);
+    let source = fake(Effect::EditFile);
+    let again = resume_harness(
+        &same_ceiling,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume at same --budget");
+    assert_eq!(again.outcome(), RunOutcome::BudgetExceeded, "{again:?}");
+    assert!(!committed(&again, "t2"));
+    assert_eq!(
+        again.budget_stop.as_ref().map(|stop| stop.limit_usd),
+        Some(0.05)
+    );
+
+    let mut higher_ceiling = resume_options(&repo, &stopped.run_id);
+    higher_ceiling.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &higher_ceiling,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume with higher --budget");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+    assert!(resumed.budget_stop.is_none());
+}
+
+#[test]
+fn legacy_resume_refuses_an_invalid_budget_flag() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetbad");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some(
+            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\n\
+                 [budgets]\nrun_usd = 0.05\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    let log_path = rundir::public_dir(&repo, &stopped.run_id).join(rundir::EVENT_LOG);
+    let log_before = fs::read(&log_path).expect("read event log");
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut resume_opts = resume_options(&repo, &stopped.run_id);
+        resume_opts.budget_usd = Some(bad);
+        let source = fake(Effect::EditFile);
+        let err = resume_harness(
+            &resume_opts,
+            &Harness {
+                adapters: &source,
+                answers: None,
+                sleeper: None,
+            },
+        )
+        .expect_err("invalid --budget must be refused");
+        assert!(
+            matches!(err, UpstrokeError::Refused { ref message } if message.contains("--budget")),
+            "expected Refused naming --budget for {bad:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(&log_path).expect("read event log after refusals"),
+        log_before,
+        "refused resumes must not mutate the event log"
+    );
+
+    let mut valid = resume_options(&repo, &stopped.run_id);
+    valid.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &valid,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("valid resume succeeds after refused attempts");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+}
+
+#[test]
 fn a_frontier_escalation_over_the_threshold_parks_for_approval_then_runs_it() {
     let (_tree, repo) = temp_engine_repo("approvespend");
     seed(

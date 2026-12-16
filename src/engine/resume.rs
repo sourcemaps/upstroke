@@ -131,6 +131,7 @@ pub(super) fn resume_harness_inner_on(
     run_opts.max_defers = opts.max_defers;
     run_opts.private_root = opts.private_root.clone();
     run_opts.wait_on_block = opts.wait_on_block;
+    run_opts.budget_usd = opts.budget_usd;
     let wait_on_block = opts.wait_on_block;
 
     // This run's ceilings were fixed when it started. Today's `[engine]` keys
