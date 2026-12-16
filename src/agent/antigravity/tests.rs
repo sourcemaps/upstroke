@@ -1,3 +1,9 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
 #[cfg(test)]
 mod suite {
     use std::sync::mpsc::{Sender, channel};
