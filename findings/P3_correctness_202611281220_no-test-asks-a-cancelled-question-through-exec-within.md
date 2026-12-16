@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 446
 reviewed_sha: af0b64b737c48c1b1881fc498ef3b930f2a7e5e5
-location: src/runner/container/tests.rs:9832
+location: src/runner/container/tests/capabilities.rs:776
 provenance: introduced_by_feature
 first_bad:
 guard: the test-only pull request, on its own claim branch, that makes a test fail when exec_within hands its question any stop but the recording one, changing no production line
@@ -28,9 +28,13 @@ the cancellation. With only `exec_within` changed to hand the question
 `cancellation.is_cancelled()` directly, both of the change's tests stayed green, and the
 observation failed with "the end it met was a signal, after 53 ms".
 
-The change's two tests call `answer_within` and `answer_recording_stop` directly
-(`src/runner/container/tests.rs:9741-9875`), so no edit confined to `exec_within`
-(`src/runner/container.rs:1098-1125`) changes their outcome.
+The change's two tests (`an_unanswered_docker_question_names_the_end_it_met_and_the_time_it_ran`
+and `an_unanswered_docker_question_names_its_cancellation_only_when_its_stop_fired`,
+`src/runner/container/tests/capabilities.rs:704-837`, followed by
+`an_unanswered_docker_question_names_its_cancellation_even_when_its_output_was_limited` at
+`src/runner/container/tests/capabilities.rs:840-872`) call `answer_within` and
+`answer_recording_stop` directly, so no edit confined to `exec_within`
+(`src/runner/container.rs:1112-1139`) changes their outcome.
 
 #446's second pair of passes, on `d302e2c9`, found a second substitution of the same kind:
 `exec_within` handing the funnel the raw predicate and asking the recording stop only after the
