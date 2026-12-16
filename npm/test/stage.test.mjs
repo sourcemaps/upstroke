@@ -8,7 +8,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
-import { assertPackSupportedOnPlatform, normalizeCrlfToLf } from '../stage.mjs';
+import {
+  assertExpectedBinaryMagic,
+  assertPackSupportedOnPlatform,
+  normalizeCrlfToLf,
+  stagePackages,
+} from '../stage.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -414,8 +419,19 @@ function createSyntheticArchives(archivesDir, overrides = {}) {
       continue;
     }
 
+    let magicHeader;
+    if (entry.os === 'linux') {
+      magicHeader = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, i + 1]);
+    } else if (entry.os === 'darwin') {
+      magicHeader = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x00, i + 1]);
+    } else if (entry.os === 'win32') {
+      magicHeader = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x00, i + 1]);
+    } else {
+      throw new Error(`Unsupported synthetic fixture OS: ${entry.os}`);
+    }
+
     const binaryBytes = Buffer.concat([
-      Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x00, i + 1]),
+      magicHeader,
       Buffer.from(`synthetic-upstroke-binary:${entry.target}:${entry.packageName}\n`, 'utf8'),
     ]);
     const thirdPartyNoticesBytes = Buffer.from(
@@ -635,6 +651,101 @@ test('normalizeCrlfToLf converts CRLF to LF, preserves LF buffers, and refuses s
       /custom-fixture-label.*stray lone CR/i
     );
   }
+});
+
+test('assertExpectedBinaryMagic validates ELF, all 5 Mach-O magics, and PE MZ per target OS', () => {
+  const linuxEntry = PLATFORMS.find((p) => p.os === 'linux');
+  const darwinEntry = PLATFORMS.find((p) => p.os === 'darwin');
+  const win32Entry = PLATFORMS.find((p) => p.os === 'win32');
+  assert.ok(linuxEntry && darwinEntry && win32Entry);
+
+  const elfBuf = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]);
+  const elfSlicedBacking = new Uint8Array([0x00, 0x00, 0x7f, 0x45, 0x4c, 0x46, 0x02]);
+  const elfUint8View = elfSlicedBacking.subarray(2);
+
+  assert.doesNotThrow(() => assertExpectedBinaryMagic(elfBuf, linuxEntry));
+  assert.doesNotThrow(() => assertExpectedBinaryMagic(elfUint8View, linuxEntry));
+  assert.throws(
+    () => assertExpectedBinaryMagic(elfBuf, darwinEntry),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(darwinEntry.binaryName));
+      assert.ok(err.message.includes(darwinEntry.archiveName));
+      assert.ok(err.message.includes(darwinEntry.target));
+      assert.match(err.message, /Mach-O/);
+      assert.match(err.message, /0x7f454c46/);
+      return true;
+    }
+  );
+  assert.throws(
+    () => assertExpectedBinaryMagic(elfBuf, win32Entry),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.ok(err.message.includes(win32Entry.binaryName));
+      assert.ok(err.message.includes(win32Entry.archiveName));
+      assert.ok(err.message.includes(win32Entry.target));
+      assert.match(err.message, /Windows PE.*"MZ"/);
+      assert.match(err.message, /0x7f454c46/);
+      return true;
+    }
+  );
+
+  const machoCases = [
+    { hex: 'feedface', bytes: [0xfe, 0xed, 0xfa, 0xce, 0x00, 0x01] },
+    { hex: 'feedfacf', bytes: [0xfe, 0xed, 0xfa, 0xcf, 0x00, 0x02] },
+    { hex: 'cefaedfe', bytes: [0xce, 0xfa, 0xed, 0xfe, 0x00, 0x03] },
+    { hex: 'cffaedfe', bytes: [0xcf, 0xfa, 0xed, 0xfe, 0x00, 0x04] },
+    { hex: 'cafebabe', bytes: [0xca, 0xfe, 0xba, 0xbe, 0x00, 0x05] },
+  ];
+  for (const { hex, bytes } of machoCases) {
+    const machoBuf = Buffer.from(bytes);
+    assert.doesNotThrow(() => assertExpectedBinaryMagic(machoBuf, darwinEntry));
+    assert.doesNotThrow(() => assertExpectedBinaryMagic(new Uint8Array(bytes), darwinEntry));
+    assert.throws(
+      () => assertExpectedBinaryMagic(machoBuf, linuxEntry),
+      new RegExp(`ELF.*0x${hex}`)
+    );
+    assert.throws(
+      () => assertExpectedBinaryMagic(machoBuf, win32Entry),
+      new RegExp(`Windows PE.*"MZ".*0x${hex}`)
+    );
+  }
+
+  const mzBuf = Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x03, 0x00]);
+  const mzMinBuf = Buffer.from([0x4d, 0x5a]);
+  assert.doesNotThrow(() => assertExpectedBinaryMagic(mzBuf, win32Entry));
+  assert.doesNotThrow(() => assertExpectedBinaryMagic(mzMinBuf, win32Entry));
+  assert.doesNotThrow(() => assertExpectedBinaryMagic(new Uint8Array([0x4d, 0x5a]), win32Entry));
+  assert.throws(() => assertExpectedBinaryMagic(mzBuf, linuxEntry), /ELF.*0x4d5a9000/);
+  assert.throws(() => assertExpectedBinaryMagic(mzBuf, darwinEntry), /Mach-O.*0x4d5a9000/);
+
+  const invalidBytesCases = [
+    Buffer.alloc(0),
+    Buffer.from([0x7f]),
+    Buffer.from([0x4d]),
+    Buffer.from([0x7f, 0x45, 0x4c]),
+    Buffer.from('fixture', 'utf8'),
+  ];
+  for (const badBytes of invalidBytesCases) {
+    assert.throws(() => assertExpectedBinaryMagic(badBytes, linuxEntry), /ELF/);
+    assert.throws(() => assertExpectedBinaryMagic(badBytes, darwinEntry), /Mach-O/);
+    assert.throws(() => assertExpectedBinaryMagic(badBytes, win32Entry), /Windows PE.*"MZ"/);
+  }
+
+  assert.throws(
+    () =>
+      assertExpectedBinaryMagic(elfBuf, {
+        target: 'x86_64-unknown-freebsd',
+        os: 'freebsd',
+        binaryName: 'upstroke',
+        archiveName: 'upstroke-x86_64-unknown-freebsd.tar.gz',
+      }),
+    /Unsupported target OS.*"freebsd"/i
+  );
+  assert.throws(
+    () => assertExpectedBinaryMagic('MZ', win32Entry),
+    /Buffer or Uint8Array/i
+  );
 });
 
 test('full --pack staging (--version 0.2.0 --pack) into spaced output directory', () => {
@@ -1547,3 +1658,326 @@ test(
     });
   }
 );
+
+test('negative: ELF binary inside Windows zip archive fails closed with PE/MZ magic mismatch', () => {
+  withTempDirSync('upstroke-stage-magic-elf-in-win-', (tmpDir, childTmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+    const elfBytes = Buffer.concat([
+      Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00]),
+      Buffer.from('elf-disguised-as-windows-exe\n', 'utf8'),
+    ]);
+
+    createSyntheticArchives(archivesDir, {
+      'x86_64-pc-windows-msvc': {
+        mutateEntries: (entries) =>
+          entries.map((e) => (e.name === 'upstroke.exe' ? { ...e, content: elfBytes } : e)),
+      },
+    });
+
+    const result = runStage(
+      ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+      childTmpDir
+    );
+    assertStageFailedClosed(
+      result,
+      outDir,
+      /upstroke\.exe.*upstroke-x86_64-pc-windows-msvc\.zip.*(?:Windows PE|MZ).*0x7f454c46/i
+    );
+  });
+});
+
+test('negative: cross-platform binaries in Linux and macOS tar.gz archives fail closed', () => {
+  const crossOsCases = [
+    {
+      label: 'windows-mz-in-linux',
+      target: 'x86_64-unknown-linux-musl',
+      binaryName: 'upstroke',
+      wrongBytes: Buffer.concat([
+        Buffer.from([0x4d, 0x5a, 0x90, 0x00, 0x00, 0x01]),
+        Buffer.from('windows-pe-in-linux-archive\n', 'utf8'),
+      ]),
+      expectedPattern: /upstroke.*x86_64-unknown-linux-musl.*ELF.*0x4d5a9000/i,
+    },
+    {
+      label: 'linux-elf-in-darwin',
+      target: 'aarch64-apple-darwin',
+      binaryName: 'upstroke',
+      wrongBytes: Buffer.concat([
+        Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x01]),
+        Buffer.from('linux-elf-in-macos-archive\n', 'utf8'),
+      ]),
+      expectedPattern: /upstroke.*aarch64-apple-darwin.*Mach-O.*0x7f454c46/i,
+    },
+  ];
+
+  for (const { label, target, binaryName, wrongBytes, expectedPattern } of crossOsCases) {
+    withTempDirSync(`upstroke-stage-magic-${label}-`, (tmpDir, childTmpDir) => {
+      const archivesDir = path.join(tmpDir, 'archives');
+      const outDir = path.join(tmpDir, 'out');
+
+      createSyntheticArchives(archivesDir, {
+        [target]: {
+          mutateEntries: (entries) =>
+            entries.map((e) => (e.name === binaryName ? { ...e, content: wrongBytes } : e)),
+        },
+      });
+
+      const result = runStage(
+        ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+        childTmpDir
+      );
+      assertStageFailedClosed(result, outDir, expectedPattern);
+    });
+  }
+});
+
+test('atomic publish: non-existent --out stays absent on manifest ENOSPC and clean retry succeeds', () => {
+  withTempDirSync('upstroke-stage-atomic-new-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outParent = path.join(tmpDir, 'publish-parent');
+    const outDir = path.join(outParent, 'out');
+    createSyntheticArchives(archivesDir);
+
+    const options = {
+      version: '0.2.0',
+      archivesDir,
+      outDir,
+      repoRoot: REPO_ROOT,
+      pack: false,
+    };
+
+    const originalWriteFileSync = fs.writeFileSync;
+    let injectedCalls = 0;
+    try {
+      fs.writeFileSync = function patchedWriteFileSync(filePath, ...rest) {
+        if (typeof filePath === 'string' && path.basename(filePath) === 'manifest.json') {
+          injectedCalls += 1;
+          const err = new Error(`ENOSPC: no space left on device, write '${filePath}'`);
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return originalWriteFileSync.call(this, filePath, ...rest);
+      };
+
+      assert.throws(
+        () => stagePackages(options),
+        (err) => err && err.code === 'ENOSPC'
+      );
+    } finally {
+      fs.writeFileSync = originalWriteFileSync;
+    }
+
+    assert.strictEqual(injectedCalls, 1, 'Expected ENOSPC fault on manifest.json write');
+    assert.strictEqual(fs.existsSync(outDir), false, 'Failed run must leave non-existent --out absent');
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'packages')), false);
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'manifest.json')), false);
+    assert.deepStrictEqual(
+      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      [],
+      'Failed run must remove all sibling .upstroke-stage-publish-* directories'
+    );
+
+    const manifest = stagePackages(options);
+    assert.strictEqual(manifest.version, '0.2.0');
+    assert.strictEqual(manifest.packages.length, 6);
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'manifest.json')), true);
+    const actualPackageDirs = fs.readdirSync(path.join(outDir, 'packages')).sort();
+    const expectedPackageDirs = [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort();
+    assert.deepStrictEqual(actualPackageDirs, expectedPackageDirs);
+    if (process.platform !== 'win32') {
+      assert.strictEqual(
+        fs.statSync(outDir).mode & 0o777,
+        0o755,
+        'Committed --out directory must have 0o755 permissions on non-win32'
+      );
+    }
+    assert.deepStrictEqual(
+      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+  });
+});
+
+test('atomic publish: pre-existing empty --out rolls back cleanly on manifest ENOSPC and EPERM fallback ENOSPC, then retry succeeds', () => {
+  withTempDirSync('upstroke-stage-atomic-existing-', (tmpDir) => {
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outParent = path.join(tmpDir, 'publish-parent');
+    const outDir = path.join(outParent, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    createSyntheticArchives(archivesDir);
+
+    const options = {
+      version: '0.2.0',
+      archivesDir,
+      outDir,
+      repoRoot: REPO_ROOT,
+      pack: false,
+    };
+
+    // Part 1: Pre-existing empty --out + injected ENOSPC on manifest.json write.
+    const originalWriteFileSync = fs.writeFileSync;
+    let writeFaultCalls = 0;
+    try {
+      fs.writeFileSync = function patchedWriteFileSync(filePath, ...rest) {
+        if (typeof filePath === 'string' && path.basename(filePath) === 'manifest.json') {
+          writeFaultCalls += 1;
+          const err = new Error(`ENOSPC: no space left on device, write '${filePath}'`);
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return originalWriteFileSync.call(this, filePath, ...rest);
+      };
+
+      assert.throws(
+        () => stagePackages(options),
+        (err) => err && err.code === 'ENOSPC'
+      );
+    } finally {
+      fs.writeFileSync = originalWriteFileSync;
+    }
+
+    assert.strictEqual(writeFaultCalls, 1);
+    assert.strictEqual(fs.existsSync(outDir), true);
+    assert.deepStrictEqual(
+      fs.readdirSync(outDir),
+      [],
+      'Pre-existing empty --out must remain completely empty after manifest write ENOSPC'
+    );
+    assert.deepStrictEqual(
+      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+
+    // Part 2: Simulated Windows/mount-point fallback where whole-dir renameSync throws EPERM
+    // and moving manifest.json into outDir throws ENOSPC after packages/ was already moved.
+    const originalRenameSync = fs.renameSync;
+    let wholeDirEpermCount = 0;
+    let manifestEnospcCount = 0;
+    let packagesPresentBeforeRollback = false;
+    try {
+      fs.renameSync = function patchedRenameSync(oldPath, newPath) {
+        if (
+          typeof oldPath === 'string' &&
+          typeof newPath === 'string' &&
+          path.basename(oldPath).startsWith('.upstroke-stage-publish-') &&
+          path.resolve(newPath) === path.resolve(outDir)
+        ) {
+          wholeDirEpermCount += 1;
+          const err = new Error(`EPERM: operation not permitted, rename '${oldPath}' -> '${newPath}'`);
+          err.code = 'EPERM';
+          throw err;
+        }
+        if (
+          typeof newPath === 'string' &&
+          path.basename(newPath) === 'manifest.json' &&
+          path.resolve(path.dirname(newPath)) === path.resolve(outDir)
+        ) {
+          packagesPresentBeforeRollback = fs.existsSync(path.join(outDir, 'packages'));
+          manifestEnospcCount += 1;
+          const err = new Error(`ENOSPC: no space left on device, rename '${oldPath}' -> '${newPath}'`);
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return originalRenameSync.call(this, oldPath, newPath);
+      };
+
+      assert.throws(
+        () => stagePackages(options),
+        (err) => err && err.code === 'ENOSPC'
+      );
+    } finally {
+      fs.renameSync = originalRenameSync;
+    }
+
+    assert.strictEqual(wholeDirEpermCount, 1, 'Expected whole-dir renameSync to hit EPERM fallback');
+    assert.strictEqual(manifestEnospcCount, 1, 'Expected fallback manifest move to hit ENOSPC');
+    assert.strictEqual(
+      packagesPresentBeforeRollback,
+      true,
+      'Expected packages/ to exist in outDir before manifest move failed, verifying rollback'
+    );
+    assert.strictEqual(fs.existsSync(outDir), true);
+    assert.deepStrictEqual(
+      fs.readdirSync(outDir),
+      [],
+      'Pre-existing empty --out must be rolled back to completely empty after fallback ENOSPC'
+    );
+    assert.deepStrictEqual(
+      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+
+    // Part 3: Read-only parent (EROFS on mkdtempSync) fallback rolls back on ENOSPC and succeeds on clean retry.
+    const rofsOutDir = path.join(outParent, 'out-rofs');
+    fs.mkdirSync(rofsOutDir, { recursive: true });
+    const rofsOptions = { ...options, outDir: rofsOutDir };
+    const originalMkdtempSync = fs.mkdtempSync;
+    let rofsFallbackCount = 0;
+    let rofsManifestEnospcCount = 0;
+    try {
+      fs.mkdtempSync = function patchedMkdtempSync(prefix, ...rest) {
+        if (typeof prefix === 'string' && path.basename(prefix).startsWith('.upstroke-stage-publish-')) {
+          rofsFallbackCount += 1;
+          const err = new Error(`EROFS: read-only file system, mkdtemp '${prefix}'`);
+          err.code = 'EROFS';
+          throw err;
+        }
+        return originalMkdtempSync.call(this, prefix, ...rest);
+      };
+      fs.renameSync = function patchedRenameSyncForRofs(oldPath, newPath) {
+        if (
+          typeof newPath === 'string' &&
+          path.basename(newPath) === 'manifest.json' &&
+          path.resolve(path.dirname(newPath)) === path.resolve(rofsOutDir)
+        ) {
+          rofsManifestEnospcCount += 1;
+          const err = new Error(`ENOSPC: no space left on device, rename '${oldPath}' -> '${newPath}'`);
+          err.code = 'ENOSPC';
+          throw err;
+        }
+        return originalRenameSync.call(this, oldPath, newPath);
+      };
+
+      assert.throws(
+        () => stagePackages(rofsOptions),
+        (err) => err && err.code === 'ENOSPC'
+      );
+      assert.deepStrictEqual(
+        fs.readdirSync(rofsOutDir),
+        [],
+        'Pre-existing empty --out must roll back to empty when read-only parent fallback fails'
+      );
+
+      // Clear ENOSPC while keeping EROFS on parent: read-only parent fallback must publish cleanly.
+      fs.renameSync = originalRenameSync;
+      const rofsManifest = stagePackages(rofsOptions);
+      assert.strictEqual(rofsManifest.version, '0.2.0');
+      assert.strictEqual(rofsManifest.packages.length, 6);
+      assert.strictEqual(fs.existsSync(path.join(rofsOutDir, 'manifest.json')), true);
+      assert.deepStrictEqual(
+        fs.readdirSync(path.join(rofsOutDir, 'packages')).sort(),
+        [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort()
+      );
+    } finally {
+      fs.renameSync = originalRenameSync;
+      fs.mkdtempSync = originalMkdtempSync;
+    }
+
+    assert.strictEqual(rofsFallbackCount, 2);
+    assert.strictEqual(rofsManifestEnospcCount, 1);
+
+    // Part 4: Retrying with the exact same options on outDir succeeds cleanly.
+    const manifest = stagePackages(options);
+    assert.strictEqual(manifest.version, '0.2.0');
+    assert.strictEqual(manifest.packages.length, 6);
+    assert.strictEqual(fs.existsSync(path.join(outDir, 'manifest.json')), true);
+    const actualPackageDirs = fs.readdirSync(path.join(outDir, 'packages')).sort();
+    const expectedPackageDirs = [...PLATFORMS.map((p) => p.packageDir), 'upstroke'].sort();
+    assert.deepStrictEqual(actualPackageDirs, expectedPackageDirs);
+    assert.deepStrictEqual(
+      fs.readdirSync(outParent).filter((name) => name.startsWith('.upstroke-stage-publish-')),
+      []
+    );
+  });
+});

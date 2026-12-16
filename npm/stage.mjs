@@ -26,6 +26,14 @@ const NPM_PACKAGE_NAME_RE = /^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/
 const OS_CPU_RE = /^[a-z0-9_-]+$/;
 const WINDOWS_DRIVE_RE = /^[A-Za-z]:/;
 
+const MACHO_MAGICS = new Set([
+  0xfeedface, // 32-bit big-endian Mach-O (MH_MAGIC)
+  0xfeedfacf, // 64-bit big-endian Mach-O (MH_MAGIC_64)
+  0xcefaedfe, // 32-bit little-endian Mach-O (MH_CIGAM)
+  0xcffaedfe, // 64-bit little-endian Mach-O (MH_CIGAM_64)
+  0xcafebabe, // Universal/fat Mach-O (FAT_MAGIC)
+]);
+
 const PYTHON_ZIP_EXTRACT_SCRIPT = [
   'import json',
   'import os',
@@ -164,6 +172,18 @@ function moveDirectory(srcDir, destDir) {
   copyDirectoryRecursive(srcDir, destDir);
 }
 
+function moveFile(srcPath, destPath, mode) {
+  try {
+    fs.renameSync(srcPath, destPath);
+    return;
+  } catch (err) {
+    if (!err || (err.code !== 'EXDEV' && err.code !== 'EPERM')) {
+      throw err;
+    }
+  }
+  copyFileExactMode(srcPath, destPath, mode);
+}
+
 function copyDirectoryRecursive(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   for (const dirent of fs.readdirSync(srcDir, { withFileTypes: true })) {
@@ -270,6 +290,84 @@ export function normalizeCrlfToLf(buffer, label = 'input') {
   return out;
 }
 
+function formatObservedMagic(bytes, requiredLen) {
+  if (bytes.length < requiredLen) {
+    const hex = bytes.length > 0 ? ` (0x${bytes.toString('hex')})` : '';
+    return `${bytes.length} byte(s)${hex}, shorter than required ${requiredLen} bytes`;
+  }
+  const sampleLen = Math.min(bytes.length, 4);
+  return `0x${bytes.subarray(0, sampleLen).toString('hex')}`;
+}
+
+/**
+ * Validate that extracted binary bytes begin with the expected executable
+ * magic header for the platform entry's target OS (`linux` ELF, `darwin`
+ * Mach-O / fat Mach-O, or `win32` PE `MZ`).
+ */
+export function assertExpectedBinaryMagic(binaryBytes, entry) {
+  let bytes;
+  if (Buffer.isBuffer(binaryBytes)) {
+    bytes = binaryBytes;
+  } else if (binaryBytes instanceof Uint8Array) {
+    bytes = Buffer.from(binaryBytes.buffer, binaryBytes.byteOffset, binaryBytes.byteLength);
+  } else {
+    throw new Error('assertExpectedBinaryMagic requires a Buffer or Uint8Array for binaryBytes');
+  }
+
+  if (!isPlainObject(entry)) {
+    throw new Error('assertExpectedBinaryMagic requires a platform entry object');
+  }
+
+  const binaryName =
+    typeof entry.binaryName === 'string' && entry.binaryName.length > 0
+      ? entry.binaryName
+      : '<unknown-binary>';
+  const archiveName =
+    typeof entry.archiveName === 'string' && entry.archiveName.length > 0
+      ? entry.archiveName
+      : '<unknown-archive>';
+  const target =
+    typeof entry.target === 'string' && entry.target.length > 0 ? entry.target : '<unknown-target>';
+  const targetOs = entry.os;
+
+  if (targetOs === 'linux') {
+    if (
+      bytes.length < 4 ||
+      bytes[0] !== 0x7f ||
+      bytes[1] !== 0x45 ||
+      bytes[2] !== 0x4c ||
+      bytes[3] !== 0x46
+    ) {
+      throw new Error(
+        `Extracted binary "${binaryName}" in "${archiveName}" for target ${target} (${targetOs}) does not match expected ELF magic bytes (0x7f454c46, "\\x7fELF"); observed ${formatObservedMagic(bytes, 4)}`
+      );
+    }
+    return;
+  }
+
+  if (targetOs === 'darwin') {
+    if (bytes.length < 4 || !MACHO_MAGICS.has(bytes.readUInt32BE(0))) {
+      throw new Error(
+        `Extracted binary "${binaryName}" in "${archiveName}" for target ${target} (${targetOs}) does not match expected Mach-O magic bytes (0xfeedface, 0xfeedfacf, 0xcefaedfe, 0xcffaedfe, or 0xcafebabe); observed ${formatObservedMagic(bytes, 4)}`
+      );
+    }
+    return;
+  }
+
+  if (targetOs === 'win32') {
+    if (bytes.length < 2 || bytes[0] !== 0x4d || bytes[1] !== 0x5a) {
+      throw new Error(
+        `Extracted binary "${binaryName}" in "${archiveName}" for target ${target} (${targetOs}) does not match expected Windows PE "MZ" magic bytes (0x4d5a); observed ${formatObservedMagic(bytes, 2)}`
+      );
+    }
+    return;
+  }
+
+  throw new Error(
+    `Unsupported target OS ${JSON.stringify(targetOs)} for binary "${binaryName}" in "${archiveName}" (${target})`
+  );
+}
+
 function assertSafeFlatFilename(name, label) {
   if (typeof name !== 'string' || name.length === 0) {
     throw new Error(`${label} must be a non-empty string`);
@@ -303,7 +401,7 @@ function assertOutDirReady(outDir) {
     stat = fs.lstatSync(outDir);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return;
+      return false;
     }
     const detail = err && err.message ? err.message : String(err);
     throw new Error(`Cannot inspect --out path "${outDir}": ${detail}`);
@@ -316,6 +414,39 @@ function assertOutDirReady(outDir) {
     throw new Error(
       `Refusing --out "${outDir}": directory is not empty (${existing.length} existing entries)`
     );
+  }
+  return true;
+}
+
+function publishEntriesIntoExistingOutDir(sourceDir, outDir, includeTarballs) {
+  if (!assertOutDirReady(outDir)) {
+    throw new Error(`Expected --out "${outDir}" to exist as an empty directory`);
+  }
+
+  const publishedTargets = [];
+  try {
+    const destPackages = path.join(outDir, 'packages');
+    publishedTargets.push(destPackages);
+    moveDirectory(path.join(sourceDir, 'packages'), destPackages);
+
+    if (includeTarballs) {
+      const destTarballs = path.join(outDir, 'tarballs');
+      publishedTargets.push(destTarballs);
+      moveDirectory(path.join(sourceDir, 'tarballs'), destTarballs);
+    }
+
+    const destManifest = path.join(outDir, 'manifest.json');
+    publishedTargets.push(destManifest);
+    moveFile(path.join(sourceDir, 'manifest.json'), destManifest, 0o644);
+  } catch (err) {
+    for (const target of publishedTargets) {
+      try {
+        fs.rmSync(target, { recursive: true, force: true });
+      } catch {
+        // Ignore secondary cleanup errors so the original error propagates.
+      }
+    }
+    throw err;
   }
 }
 
@@ -1543,6 +1674,7 @@ export function stagePackages(options) {
             `Extracted binary "${entry.binaryName}" in "${entry.archiveName}" must not be empty`
           );
         }
+        assertExpectedBinaryMagic(binaryBytes, entry);
         binarySha256 = sha256Hex(binaryBytes);
       } finally {
         fs.rmSync(extractDir, { recursive: true, force: true });
@@ -1717,20 +1849,84 @@ export function stagePackages(options) {
       packages: stagedItems.map((item) => item.manifestEntry),
     };
 
-    // Final fail-closed check before publishing staged output into --out.
-    assertOutDirReady(outDir);
-    fs.mkdirSync(outDir, { recursive: true });
-
-    moveDirectory(workPackagesDir, path.join(outDir, 'packages'));
-    if (pack && workTarballsDir !== null) {
-      moveDirectory(workTarballsDir, path.join(outDir, 'tarballs'));
+    // Final fail-closed check before staging output on the same filesystem as --out.
+    const outDirExisted = assertOutDirReady(outDir);
+    const outParent = path.dirname(outDir);
+    if (!outDirExisted) {
+      fs.mkdirSync(outParent, { recursive: true });
     }
 
-    writeFileExactMode(
-      path.join(outDir, 'manifest.json'),
-      `${JSON.stringify(manifest, null, 2)}\n`,
-      0o644
-    );
+    const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
+    const includeTarballs = pack && workTarballsDir !== null;
+
+    let publishDir = null;
+    if (!outDirExisted || outParent !== outDir) {
+      try {
+        publishDir = fs.mkdtempSync(path.join(outParent, '.upstroke-stage-publish-'));
+      } catch (err) {
+        if (outDirExisted && err && (err.code === 'EACCES' || err.code === 'EROFS')) {
+          publishDir = null;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    if (publishDir === null) {
+      // Pre-existing empty --out under a read-only parent (or filesystem root):
+      // stage manifest in workDir and publish into --out with rollback on any failure.
+      writeFileExactMode(path.join(workDir, 'manifest.json'), manifestJson, 0o644);
+      publishEntriesIntoExistingOutDir(workDir, outDir, includeTarballs);
+      return manifest;
+    }
+
+    let publishDirCommitted = false;
+    let commitErr = null;
+    try {
+      moveDirectory(workPackagesDir, path.join(publishDir, 'packages'));
+      if (includeTarballs) {
+        moveDirectory(workTarballsDir, path.join(publishDir, 'tarballs'));
+      }
+      writeFileExactMode(path.join(publishDir, 'manifest.json'), manifestJson, 0o644);
+      if (process.platform !== 'win32') {
+        fs.chmodSync(publishDir, 0o755);
+      }
+
+      if (!outDirExisted) {
+        fs.renameSync(publishDir, outDir);
+        publishDirCommitted = true;
+      } else {
+        try {
+          fs.renameSync(publishDir, outDir);
+          publishDirCommitted = true;
+        } catch (err) {
+          if (
+            !err ||
+            (err.code !== 'EPERM' &&
+              err.code !== 'EEXIST' &&
+              err.code !== 'ENOTEMPTY' &&
+              err.code !== 'EBUSY' &&
+              err.code !== 'EXDEV')
+          ) {
+            throw err;
+          }
+          publishEntriesIntoExistingOutDir(publishDir, outDir, includeTarballs);
+        }
+      }
+    } catch (err) {
+      commitErr = err;
+      throw err;
+    } finally {
+      if (!publishDirCommitted) {
+        try {
+          fs.rmSync(publishDir, { recursive: true, force: true });
+        } catch (cleanupErr) {
+          if (commitErr === null) {
+            throw cleanupErr;
+          }
+        }
+      }
+    }
 
     return manifest;
   } finally {
