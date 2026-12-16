@@ -281,6 +281,7 @@ pub(super) fn run_harness_inner_with_id(
         warnings,
         unanswerable: Vec::new(),
         exhausted_pools: BTreeMap::new(),
+        preserved_leftovers: false,
         #[cfg(test)]
         after_candidate_capture: opts.after_candidate_capture,
     };
@@ -357,6 +358,7 @@ pub(super) struct Run<'a> {
     pub(super) warnings: Vec<String>,
     pub(super) unanswerable: Vec<QuestionId>,
     pub(super) exhausted_pools: BTreeMap<String, Option<String>>,
+    pub(super) preserved_leftovers: bool,
     #[cfg(test)]
     pub(super) after_candidate_capture: Option<AfterCandidateCapture>,
 }
@@ -513,7 +515,7 @@ impl Run<'_> {
             };
             if let Some(exceeded) = self.budget_breach(index) {
                 self.emit(EventBody::BudgetExceeded { data: exceeded })?;
-                if uncommitted_retry {
+                if uncommitted_retry && !self.preserved_leftovers {
                     if let Err(error) = workspace.discard_uncommitted() {
                         self.warnings.push(format!(
                             "the budget stopped the run, but the working tree could not be cleaned: \

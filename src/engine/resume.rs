@@ -670,7 +670,9 @@ pub(super) fn resume_harness_inner_on(
             .collect(),
         None => discarded,
     };
-    if !discarded.is_empty() {
+    let immediate_budget_stop =
+        pre_dispatch_budget_exhausted(&replayed.state, &analysis.plan, budgets);
+    if !discarded.is_empty() && !(guarded.is_none() && immediate_budget_stop) {
         warnings.push(format!(
             "discarded {} uncommitted path(s) left by the interrupted run: {}",
             discarded.len(),
@@ -775,6 +777,9 @@ pub(super) fn resume_harness_inner_on(
         warnings,
         unanswerable: Vec::new(),
         exhausted_pools: prior_signals.clone(),
+        preserved_leftovers: guarded
+            .as_ref()
+            .is_some_and(|(.., held)| !held.left_in_place.is_empty()),
         #[cfg(test)]
         after_candidate_capture: None,
     };
@@ -874,6 +879,43 @@ fn last_committed_sha(events: &[events::Event]) -> Option<String> {
         EventBody::TaskCommitted { data, .. } => Some(data.sha.clone()),
         _ => None,
     })
+}
+
+fn pre_dispatch_budget_exhausted(state: &RunState, plan: &Plan, budgets: config::Budgets) -> bool {
+    let task_spend = |index: usize| -> f64 {
+        state.progress.get(index).map_or(0.0, |progress| {
+            progress
+                .records
+                .iter()
+                .map(|record| {
+                    record.cost_usd.unwrap_or(0.0) + record.review_cost_usd().unwrap_or(0.0)
+                })
+                .sum()
+        })
+    };
+    if let Some(limit) = budgets.run_usd {
+        let total: f64 = (0..state.progress.len()).map(task_spend).sum();
+        if total >= limit {
+            return true;
+        }
+    }
+    if let Some(limit) = budgets.task_usd {
+        let next_ready = (0..plan.tasks.len()).find(|&i| {
+            matches!(state.states.get(i), Some(TaskState::Pending))
+                && plan.tasks[i].depends_on.iter().all(|dep| {
+                    plan.tasks
+                        .iter()
+                        .position(|t| t.id == *dep)
+                        .is_none_or(|j| matches!(state.states.get(j), Some(TaskState::Done(_))))
+                })
+        });
+        if let Some(index) = next_ready {
+            if task_spend(index) >= limit {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn unrecorded_commit(

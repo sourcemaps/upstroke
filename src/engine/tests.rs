@@ -8439,6 +8439,63 @@ fn pr565_budget_stop_preserves_operator_notes() {
         Some("only copy"),
         "pre-dispatch budget stop must preserve files left in place by guarded recovery"
     );
+    // PR565-NEXT-RESUME-DELETES-PRESERVED-FILE: repeating the budget-limited resume starts
+    // zero workers and must still preserve the file kept by the first resume.
+    let idle = fake(Effect::EditFile);
+    let again = resume_with(&opts, &idle).expect("repeat resume at the same ceiling");
+    assert_eq!(again.outcome(), RunOutcome::BudgetExceeded);
+    assert!(idle.adapter.runs().is_empty());
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "repeating a budget-stopped resume must not discard preserved files before dispatch"
+    );
+}
+
+#[test]
+fn pr565_retry_budget_stop_preserves_operator_notes() {
+    let (_tree, repo) = temp_engine_repo("budget-kept-retry");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 3 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+    assert_eq!(kept_pins(&repo).len(), 1);
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    opts.budget_usd = Some(0.015);
+    let worker = fake(Effect::Error);
+    let report = resume_with(&opts, &worker).expect("resume");
+    assert_eq!(worker.adapter.runs().len(), 1);
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded);
+    let warning = warning_with(&report, "remain in this checkout").expect("guarded recovery");
+    assert!(warning.contains("operator-notes.txt"), "{warning}");
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "same-session retry budget stop must preserve files left in place by guarded recovery"
+    );
 }
 
 #[test]
