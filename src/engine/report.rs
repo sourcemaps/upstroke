@@ -1088,10 +1088,12 @@ impl RunReport {
                              resuming.",
                             self.branch
                         ));
-                        out.push(format_args!(
-                            "{}",
+                        let refusal = if self.questions_in_log {
+                            util::terminal::schema_4_non_shell_safe_resume_note(&self.run_id)
+                        } else {
                             util::terminal::non_shell_safe_resume_note(&self.run_id)
-                        ));
+                        };
+                        out.push(format_args!("{refusal}"));
                     }
                 }
                 let note = Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);

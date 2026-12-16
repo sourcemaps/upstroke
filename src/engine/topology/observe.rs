@@ -271,7 +271,7 @@ impl Observed {
                     ));
                     out.push(format_args!(
                         "{}",
-                        crate::util::terminal::non_shell_safe_resume_note(&self.run_id)
+                        crate::util::terminal::schema_4_non_shell_safe_resume_note(&self.run_id)
                     ));
                 }
             }

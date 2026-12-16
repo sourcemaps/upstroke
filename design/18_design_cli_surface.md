@@ -44,8 +44,12 @@ a pipe cannot be read again, so the operator names the file, or supplies the edi
 every printed `upstroke resume` command (`status`, run-end budget reports, `amend --dry-run`, and
 `answer` on a stopped run) emits a copyable command only when the run id is shell-safe across POSIX
 and Windows shells (ASCII alphanumeric first byte, remaining bytes ASCII alphanumeric or `-`, `_`,
-`.`); otherwise it omits the copyable command and tells the operator to quote the id for their
-shell. Control
+`.`); otherwise it omits the copyable command, prints the id with injective Rust debug escaping so
+control characters and whitespace variants stay distinguishable, explains that schema-4 resume
+refuses non-ULID run ids, and for legacy runs directs the operator to the exact directory name under
+`.upstroke/runs/` with options placed before `--` and literal argument passing (avoiding `cmd.exe`
+percent expansion). `upstroke answer` also passes its receipt line through single-line terminal
+sanitation so a run id holding a newline cannot forge a following command line. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
 

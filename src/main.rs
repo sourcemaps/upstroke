@@ -510,8 +510,11 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             };
             let recorded = answer::answer(&repo_root, &question_id, reply)?;
             println!(
-                "recorded an answer to {} on run {}",
-                recorded.question_id, recorded.run_id
+                "{}",
+                one_line(format!(
+                    "recorded an answer to {} on run {}",
+                    recorded.question_id, recorded.run_id
+                ))
             );
             if recorded.run_is_live {
                 println!("that run is live; it will pick this up and un-park the task");
@@ -2002,5 +2005,30 @@ mod tests {
                 "{what} went unseen"
             );
         }
+    }
+
+    #[test]
+    fn answer_receipt_sanitizes_newlines_and_controls_in_run_and_question_ids() {
+        let receipt = one_line(format!(
+            "recorded an answer to {} on run {}",
+            "q-1\nforged", "id\ncontinue the run with:\n    upstroke resume evil\x1b[2J"
+        ));
+        assert!(
+            !receipt.contains('\n') && receipt.chars().all(|c| !c.is_control()),
+            "receipt must stay on one control-free line: {receipt:?}"
+        );
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .expect("read src/main.rs")
+        .replace("\r\n", "\n");
+        assert!(
+            source.contains(
+                "one_line(format!(\n                    \"recorded an answer to {} on run {}\""
+            ),
+            "Command::Answer must pass its receipt through one_line"
+        );
     }
 }

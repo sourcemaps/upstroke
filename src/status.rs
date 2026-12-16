@@ -948,7 +948,9 @@ mod tests {
             "hostile run id must not print a copyable resume command: {rendered:?}"
         );
         assert!(
-            rendered.contains("no copyable resume command printed: run id x \\u{1b}[2Jy"),
+            rendered.contains(&format!(
+                "no copyable resume command printed: run id {hostile:?} is not shell-safe"
+            )),
             "{rendered:?}"
         );
         assert!(
@@ -963,7 +965,15 @@ mod tests {
 
     #[test]
     fn non_shell_safe_run_ids_omit_copyable_resume_command_in_legacy_status() {
-        for bad_id in ["review copy", "01ABCZT'JR'", "trial*"] {
+        let mut rendered_by_id = std::collections::BTreeMap::new();
+        for bad_id in [
+            "review copy",
+            "review\tcopy",
+            "01ABCZT'JR'",
+            "trial*",
+            "--help",
+            "trial%TAG%",
+        ] {
             let state = RunState::new(vec!["t1".to_owned()]);
             let status = RunStatus {
                 run_id: bad_id.to_owned(),
@@ -1020,11 +1030,21 @@ mod tests {
             );
             assert!(
                 rendered.contains(&format!(
-                    "no copyable resume command printed: run id {bad_id} is not shell-safe"
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
                 )),
                 "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
             );
+            assert!(
+                rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
+                "{bad_id:?} should give safe option-delimiter and Windows guidance:\n{rendered}"
+            );
+            rendered_by_id.insert(bad_id, rendered);
         }
+        assert_ne!(
+            rendered_by_id.get("review\tcopy"),
+            rendered_by_id.get("review copy"),
+            "tab and space run ids must produce distinct legacy status refusal notes"
+        );
     }
 
     #[test]

@@ -219,7 +219,7 @@ impl DryRun {
                         ));
                         out.push(format_args!(
                             "{}",
-                            crate::util::terminal::non_shell_safe_resume_note(run)
+                            crate::util::terminal::schema_4_non_shell_safe_resume_note(run)
                         ));
                     }
                 }
@@ -1904,9 +1904,10 @@ mod tests {
             );
             assert!(
                 status_rendered.contains(&format!(
-                    "no copyable resume command printed: run id {bad_id} is not shell-safe"
-                )),
-                "schema-4 status should explain refusal for {bad_id:?}:\n{status_rendered}"
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )) && status_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !status_rendered.contains("quote it for your shell"),
+                "schema-4 status should explain ULID refusal for {bad_id:?}:\n{status_rendered}"
             );
 
             let stopped_tree =
@@ -1917,15 +1918,24 @@ mod tests {
             crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
             let stopped = dry_run(stopped_repo, bad_id, &file).expect("amend dry_run");
             let amend_rendered = stopped.render();
+            let refusal = crate::workspace_manager::WorkspaceManager::derive(
+                stopped_repo,
+                stopped_repo,
+                bad_id,
+                "review",
+            )
+            .expect_err("schema-4 workspace rejects this run id");
+            assert!(refusal.to_string().contains("ULID"), "{refusal}");
             assert!(
                 !amend_rendered.contains(&format!("upstroke resume {bad_id}")),
                 "amend --dry-run must not print unquoted resume for {bad_id:?}:\n{amend_rendered}"
             );
             assert!(
                 amend_rendered.contains(&format!(
-                    "no copyable resume command printed: run id {bad_id} is not shell-safe"
-                )),
-                "amend --dry-run should explain refusal for {bad_id:?}:\n{amend_rendered}"
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )) && amend_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !amend_rendered.contains("quote it for your shell"),
+                "amend --dry-run should explain ULID refusal for {bad_id:?}:\n{amend_rendered}"
             );
         }
     }

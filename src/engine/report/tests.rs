@@ -303,9 +303,28 @@ fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
         );
         assert!(
             rendered.contains(&format!(
-                "no copyable resume command printed: run id {bad_id} is not shell-safe"
+                "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
             )),
             "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
+            "legacy report should give safe guidance for {bad_id:?}:\n{rendered}"
+        );
+
+        let schema_4_rendered = RunReport {
+            questions_in_log: true,
+            ..report
+        }
+        .render();
+        assert!(
+            !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
+            "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
+        );
+        assert!(
+            schema_4_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                && !schema_4_rendered.contains("quote it for your shell"),
+            "schema-4 report should explain the ULID restriction for {bad_id:?}:\n{schema_4_rendered}"
         );
     }
 }

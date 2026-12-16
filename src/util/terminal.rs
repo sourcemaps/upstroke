@@ -43,7 +43,7 @@ impl TerminalLines {
 /// POSIX shells, PowerShell, and `cmd.exe` without word-splitting, globbing,
 /// quote stripping, flag confusion, or control-character loss.
 #[must_use]
-pub fn is_shell_safe_run_id(id: &str) -> bool {
+pub(crate) fn is_shell_safe_run_id(id: &str) -> bool {
     let mut bytes = id.bytes();
     let Some(first) = bytes.next() else {
         return false;
@@ -59,18 +59,32 @@ pub fn is_shell_safe_run_id(id: &str) -> bool {
 /// `suffix` is empty or additional flags/placeholders starting with a space
 /// (for example `" --budget <usd>"` or `" --amend <file>"`).
 #[must_use]
-pub fn resume_command(run_id: &str, suffix: &str) -> Option<String> {
+pub(crate) fn resume_command(run_id: &str, suffix: &str) -> Option<String> {
     is_shell_safe_run_id(run_id).then(|| format!("upstroke resume {run_id}{suffix}"))
 }
 
-/// Explanation printed in place of a copyable `upstroke resume` command when a
-/// run id is not shell-safe. Control characters in `run_id` are sanitized.
+/// Explanation printed in place of a copyable `upstroke resume` command for a
+/// legacy run whose id is not shell-safe. Uses Rust debug escaping (`{run_id:?}`)
+/// so distinct ids (for example, tab versus space) remain distinguishable with
+/// no control characters emitted.
 #[must_use]
-pub fn non_shell_safe_resume_note(run_id: &str) -> String {
+pub(crate) fn non_shell_safe_resume_note(run_id: &str) -> String {
     format!(
-        "no copyable resume command printed: run id {} is not shell-safe; quote it for your \
-         shell when calling upstroke resume",
-        one_line(run_id.to_owned())
+        "no copyable resume command printed: run id {run_id:?} is not shell-safe; look up the \
+         exact directory name under .upstroke/runs/, put any resume options before `--`, and pass \
+         the literal id without shell expansion (for example, single quotes in POSIX shells or an \
+         unambiguous prefix / non-cmd.exe argv call on Windows)"
+    )
+}
+
+/// Explanation printed in place of a copyable `upstroke resume` command for a
+/// schema-4 run whose id is not shell-safe (and therefore cannot be a canonical
+/// 26-character ULID, which schema-4 resume requires).
+#[must_use]
+pub(crate) fn schema_4_non_shell_safe_resume_note(run_id: &str) -> String {
+    format!(
+        "no copyable resume command printed: run id {run_id:?} is not shell-safe and is not a \
+         canonical 26-character ULID; schema-4 resume refuses non-ULID run ids"
     )
 }
 
@@ -79,7 +93,13 @@ pub fn non_shell_safe_resume_note(run_id: &str) -> String {
 pub fn answer_resume_advice(run_id: &str) -> String {
     match resume_command(run_id, "") {
         Some(command) => format!("continue the run with:\n    {command}"),
-        None => non_shell_safe_resume_note(run_id),
+        None => format!(
+            "no copyable resume command printed: run id {run_id:?} is not shell-safe (for a \
+             legacy run, look up the exact directory name under .upstroke/runs/, put any resume \
+             options before `--`, and pass the literal id without shell expansion — for example, \
+             single quotes in POSIX shells or an unambiguous prefix / non-cmd.exe argv call on \
+             Windows; schema-4 resume refuses non-ULID run ids)"
+        ),
     }
 }
 
@@ -125,6 +145,7 @@ mod tests {
         for unsafe_id in [
             "",
             "review copy",
+            "review\tcopy",
             "01ABCZT'JR'",
             "01ABC\"JR\"",
             "trial*",
@@ -132,12 +153,14 @@ mod tests {
             "trial[1]",
             "-leading-dash",
             "--budget",
+            "--help",
             ".hidden",
             "..",
             "a;b",
             "$(id)",
             "`id`",
             "$HOME",
+            "trial%TAG%",
             "%PATH%",
             "a\\b",
             "x\n\x1b[2Jy",
@@ -153,16 +176,48 @@ mod tests {
                 None,
                 "{unsafe_id:?}"
             );
-            let note = non_shell_safe_resume_note(unsafe_id);
+            let legacy_note = non_shell_safe_resume_note(unsafe_id);
+            let schema_4_note = schema_4_non_shell_safe_resume_note(unsafe_id);
+            let answer_note = answer_resume_advice(unsafe_id);
+            for note in [&legacy_note, &schema_4_note, &answer_note] {
+                assert!(
+                    note.chars().all(|c| !c.is_control()),
+                    "note must sanitize control chars for {unsafe_id:?}: {note:?}"
+                );
+                assert!(
+                    !note.contains(&format!("upstroke resume {unsafe_id}")),
+                    "note must not embed raw resume command for {unsafe_id:?}: {note:?}"
+                );
+                assert!(
+                    !note.contains("quote it for your shell"),
+                    "note must not give blanket shell-quoting advice: {note:?}"
+                );
+            }
+            assert!(legacy_note.contains("before `--`"), "{legacy_note:?}");
+            assert!(legacy_note.contains("non-cmd.exe"), "{legacy_note:?}");
             assert!(
-                note.chars().all(|c| !c.is_control()),
-                "note must sanitize control chars for {unsafe_id:?}: {note:?}"
+                schema_4_note.contains("refuses non-ULID run ids"),
+                "{schema_4_note:?}"
             );
+            assert!(answer_note.contains("before `--`"), "{answer_note:?}");
             assert!(
-                !note.contains(&format!("upstroke resume {unsafe_id}")),
-                "note must not embed raw resume command for {unsafe_id:?}: {note:?}"
+                answer_note.contains("refuses non-ULID run ids"),
+                "{answer_note:?}"
             );
-            assert_eq!(answer_resume_advice(unsafe_id), note);
         }
+
+        // PR566-LOSSY-RESUME-ID: distinct ids differing only by tab vs space stay distinct.
+        assert_ne!(
+            non_shell_safe_resume_note("review\tcopy"),
+            non_shell_safe_resume_note("review copy")
+        );
+        assert_ne!(
+            schema_4_non_shell_safe_resume_note("review\tcopy"),
+            schema_4_non_shell_safe_resume_note("review copy")
+        );
+        assert_ne!(
+            answer_resume_advice("review\tcopy"),
+            answer_resume_advice("review copy")
+        );
     }
 }
