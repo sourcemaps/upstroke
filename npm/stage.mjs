@@ -418,74 +418,10 @@ function assertSafeFlatFilename(name, label) {
   }
 }
 
-function isSameOrAncestorOfCwd(outDir, outStat) {
-  let cwd;
-  try {
-    cwd = process.cwd();
-  } catch {
-    return false;
-  }
-
-  if (process.platform === 'win32') {
-    let outReal;
-    try {
-      outReal = path.resolve(fs.realpathSync(outDir)).toLowerCase();
-    } catch {
-      outReal = path.resolve(outDir).toLowerCase();
-    }
-    let cwdReal;
-    try {
-      cwdReal = path.resolve(fs.realpathSync(cwd)).toLowerCase();
-    } catch {
-      cwdReal = path.resolve(cwd).toLowerCase();
-    }
-    if (cwdReal === outReal) {
-      return true;
-    }
-    const prefix = outReal.endsWith(path.sep) ? outReal : `${outReal}${path.sep}`;
-    return cwdReal.startsWith(prefix);
-  }
-
-  try {
-    const cwdStat = fs.statSync(cwd);
-    if (cwdStat.dev === outStat.dev && cwdStat.ino === outStat.ino) {
-      return true;
-    }
-  } catch {
-    // Continue walking ancestors below if direct statSync(cwd) fails.
-  }
-
-  let cur;
-  try {
-    cur = fs.realpathSync(cwd);
-  } catch {
-    cur = cwd;
-  }
-  cur = path.resolve(cur);
-
-  while (true) {
-    try {
-      const curStat = fs.statSync(cur);
-      if (curStat.dev === outStat.dev && curStat.ino === outStat.ino) {
-        return true;
-      }
-    } catch {
-      // Keep walking upward if an intermediate component cannot be stat'd.
-    }
-    const parent = path.dirname(cur);
-    if (parent === cur) {
-      break;
-    }
-    cur = parent;
-  }
-
-  return false;
-}
-
 function makeUnwritableParentError(outDir, outParent, cause) {
   const code = cause && typeof cause.code === 'string' ? cause.code : 'EACCES';
   const err = new Error(
-    `Cannot atomically publish to "${outDir}": parent directory "${outParent}" is not writable for atomic publication (${code}); pass a non-existent subdirectory inside the writable directory, e.g. "${path.join(outDir, 'staged')}"`
+    `Cannot atomically stage to "${outDir}": parent directory "${outParent}" is not writable for atomic staging (${code}); pass a new directory path inside a writable parent directory`
   );
   if (cause && typeof cause.code === 'string') {
     err.code = cause.code;
@@ -528,36 +464,23 @@ function assertOutParentWritableEarly(outDir) {
 }
 
 function assertOutDirReady(outDir) {
-  if (path.dirname(outDir) === outDir) {
-    throw new Error(
-      `Refusing --out "${outDir}": cannot atomically publish to a filesystem root; pass a subdirectory path instead`
-    );
-  }
-  let stat;
   try {
-    stat = fs.lstatSync(outDir);
+    fs.lstatSync(outDir);
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return { existed: false, mode: null };
+      if (path.dirname(outDir) === outDir) {
+        throw new Error(
+          `Refusing --out "${outDir}": cannot atomically stage to a filesystem root; pass a new directory path that does not exist yet`
+        );
+      }
+      return;
     }
     const detail = err && err.message ? err.message : String(err);
     throw new Error(`Cannot inspect --out path "${outDir}": ${detail}`);
   }
-  if (!stat.isDirectory()) {
-    throw new Error(`Refusing --out "${outDir}": path already exists and is not a directory`);
-  }
-  if (isSameOrAncestorOfCwd(outDir, stat)) {
-    throw new Error(
-      `Refusing --out "${outDir}": target directory is the current working directory or an ancestor of it; pass a subdirectory path instead (for example, --out ./staged)`
-    );
-  }
-  const existing = fs.readdirSync(outDir);
-  if (existing.length > 0) {
-    throw new Error(
-      `Refusing --out "${outDir}": directory is not empty (${existing.length} existing entries)`
-    );
-  }
-  return { existed: true, mode: stat.mode & 0o7777 };
+  throw new Error(
+    `Refusing --out "${outDir}": path already exists; pass a new directory path that does not exist yet`
+  );
 }
 
 /**
@@ -1672,8 +1595,8 @@ export function stagePackages(options) {
   const archivesDir = path.resolve(rawArchives);
   const outDir = path.resolve(rawOut);
 
-  // Refuse --out early if it is a filesystem root, CWD/ancestor, non-directory,
-  // non-empty directory, or under an unwritable parent on POSIX.
+  // Refuse --out early if the path already exists (in any form), is a
+  // filesystem root, or sits under an unwritable parent on POSIX.
   assertOutDirReady(outDir);
   assertOutParentWritableEarly(outDir);
 
@@ -2015,17 +1938,15 @@ export function stagePackages(options) {
     };
 
     // Final fail-closed check before staging output on the same filesystem as --out.
-    const latestOutDir = assertOutDirReady(outDir);
+    assertOutDirReady(outDir);
     const outParent = path.dirname(outDir);
-    if (!latestOutDir.existed) {
-      try {
-        fs.mkdirSync(outParent, { recursive: true });
-      } catch (err) {
-        if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
-          throw makeUnwritableParentError(outDir, outParent, err);
-        }
-        throw err;
+    try {
+      fs.mkdirSync(outParent, { recursive: true });
+    } catch (err) {
+      if (err && (err.code === 'EACCES' || err.code === 'EROFS' || err.code === 'EPERM')) {
+        throw makeUnwritableParentError(outDir, outParent, err);
       }
+      throw err;
     }
 
     const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
@@ -2045,44 +1966,14 @@ export function stagePackages(options) {
     let publishDirCommitted = false;
     let commitErr = null;
     try {
-      fs.mkdirSync(publishDir, { mode: latestOutDir.existed ? 0o700 : 0o777 });
+      fs.mkdirSync(publishDir, { mode: 0o777 });
       moveDirectory(workPackagesDir, path.join(publishDir, 'packages'));
       if (includeTarballs) {
         moveDirectory(workTarballsDir, path.join(publishDir, 'tarballs'));
       }
       writeFileExactMode(path.join(publishDir, 'manifest.json'), manifestJson, 0o644);
-      if (latestOutDir.existed && publishPlatform !== 'win32') {
-        fs.chmodSync(publishDir, latestOutDir.mode);
-      }
-
-      if (!latestOutDir.existed) {
-        fs.renameSync(publishDir, outDir);
-        publishDirCommitted = true;
-      } else if (publishPlatform !== 'win32') {
-        fs.renameSync(publishDir, outDir);
-        publishDirCommitted = true;
-      } else {
-        fs.rmdirSync(outDir);
-        try {
-          fs.renameSync(publishDir, outDir);
-          publishDirCommitted = true;
-        } catch (err) {
-          const code = err && err.code;
-          if (
-            code !== 'EEXIST' &&
-            code !== 'ENOTEMPTY' &&
-            code !== 'EPERM' &&
-            code !== 'EACCES'
-          ) {
-            try {
-              fs.mkdirSync(outDir);
-            } catch {
-              // Best-effort recreation of the empty directory; preserve original error.
-            }
-          }
-          throw err;
-        }
-      }
+      fs.renameSync(publishDir, outDir);
+      publishDirCommitted = true;
     } catch (err) {
       commitErr = err;
       throw err;
