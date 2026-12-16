@@ -515,8 +515,29 @@ impl Run<'_> {
             };
             if let Some(exceeded) = self.budget_breach(index) {
                 self.emit(EventBody::BudgetExceeded { data: exceeded })?;
-                if uncommitted_retry && !self.preserved_leftovers {
-                    if let Err(error) = workspace.discard_uncommitted() {
+                if uncommitted_retry {
+                    if self.preserved_leftovers {
+                        match workspace.uncommitted_summary() {
+                            Ok(paths) if !paths.is_empty() => {
+                                self.warnings.push(format!(
+                                    "the budget stopped the run after a rejected retry while \
+                                     preserved leftovers were in the checkout, so the working \
+                                     tree was not cleaned and still holds uncommitted path(s) \
+                                     (including any rejected retry edits): {}",
+                                    paths.join(", ")
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                self.warnings.push(format!(
+                                    "the budget stopped the run after a rejected retry while \
+                                     preserved leftovers were in the checkout, so the working \
+                                     tree was not cleaned, and listing uncommitted paths failed: \
+                                     {error}"
+                                ));
+                            }
+                        }
+                    } else if let Err(error) = workspace.discard_uncommitted() {
                         self.warnings.push(format!(
                             "the budget stopped the run, but the working tree could not be cleaned: \
                              {error}"

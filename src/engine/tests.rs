@@ -8474,7 +8474,10 @@ fn pr565_budget_stop_preserves_operator_notes() {
         resume_with(&opts, &raised_idle).expect_err("raised-budget resume must refuse dirty tree");
     let raised_msg = raised_err.to_string();
     assert!(
-        raised_msg.contains("operator-notes.txt") && raised_msg.contains("nothing was discarded"),
+        raised_msg.contains("operator-notes.txt")
+            && raised_msg.contains("nothing was discarded")
+            && raised_msg.contains("--config")
+            && !raised_msg.contains("Move, commit, or remove"),
         "{raised_msg}"
     );
     assert!(raised_idle.adapter.runs().is_empty());
@@ -8488,9 +8491,12 @@ fn pr565_budget_stop_preserves_operator_notes() {
     let finished = resume_with(&opts, &fake(Effect::EditFile)).expect("resume after clearing tree");
     assert_eq!(finished.outcome(), RunOutcome::Complete, "{finished:?}");
     assert!(committed(&finished, "t1"), "{finished:?}");
+    let committed_files = git_in(&repo, &["show", "--name-only", "--format=", "HEAD"]);
     assert!(
-        !repo.join("operator-notes.txt").exists(),
-        "operator-notes.txt must not be committed as agent output"
+        !committed_files
+            .lines()
+            .any(|line| line.trim() == "operator-notes.txt"),
+        "operator-notes.txt must not be committed as agent output:\n{committed_files}"
     );
 }
 
@@ -8566,6 +8572,67 @@ fn pr565_retry_budget_stop_preserves_operator_notes() {
         fs::read_to_string(&notes).ok().as_deref(),
         Some("only copy"),
         "same-session retry budget stop must preserve files left in place by guarded recovery"
+    );
+}
+
+#[test]
+fn pr565_preserved_retry_budget_stop_names_rejected_output() {
+    let (_tree, repo) = temp_engine_repo("budget-kept-retry-edit");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 3 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    // Prior NoEdit spent 0.01; one rejected EditFile attempt spends 0.06 (total 0.07 >= 0.05).
+    opts.budget_usd = Some(0.05);
+    let rejected = source(vec![Effect::EditFile], vec![ReviewBehavior::Fail]);
+    let report = resume_with(&opts, &rejected).expect("resume");
+    assert_eq!(rejected.adapter.runs().len(), 1);
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded, "{report:?}");
+    let retry_warn = warning_with(&report, "rejected retry").expect("rejected retry warning");
+    assert!(
+        retry_warn.contains("agent-output.txt") && retry_warn.contains("operator-notes.txt"),
+        "rejected retry warning must name both rejected output and operator file: {retry_warn}"
+    );
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "operator-notes.txt must remain preserved"
+    );
+
+    opts.budget_usd = Some(10.0);
+    let next_err = resume_with(&opts, &fake(Effect::EditFile))
+        .expect_err("next resume must refuse naming both files");
+    let next_msg = next_err.to_string();
+    assert!(
+        next_msg.contains("agent-output.txt")
+            && next_msg.contains("operator-notes.txt")
+            && next_msg.contains("rejected retry")
+            && next_msg.contains("--config"),
+        "{next_msg}"
     );
 }
 

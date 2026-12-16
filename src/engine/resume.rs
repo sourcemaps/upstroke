@@ -670,9 +670,12 @@ pub(super) fn resume_harness_inner_on(
     {
         return Err(refuse(format!(
             "the prior resume stopped at a budget ceiling after an interrupted attempt with {} \
-             uncommitted path(s) in this checkout; nothing was discarded so those files are \
-             neither deleted nor committed as task output: {}. Move, commit, or remove them, \
-             then resume again.",
+             uncommitted path(s) in this checkout; nothing was discarded so preserved operator \
+             files are neither deleted nor committed as task output (if a rejected retry also ran \
+             before the budget stop, its edits are listed here too): {}. Move, revert, or remove \
+             them (do not commit them on the run branch, because resume requires HEAD to match \
+             the recorded commit; to raise a config ceiling without editing tracked files, pass \
+             an external file via `--config`), then resume again.",
             discarded.len(),
             discarded.join(", ")
         )));
