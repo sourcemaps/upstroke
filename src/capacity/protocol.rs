@@ -25,7 +25,10 @@ pub const MAX_TOKEN_BYTES: usize = 128;
 pub const MAX_NAME_TEXT_BYTES: usize = 1_024;
 pub const MAX_PROFILE_BYTES: usize = 98_301;
 pub const MAX_USD_MICROS: u64 = 1_000_000_000_000;
+/// Maximum number of offered `(agent, model)` candidates (`16`) in a [`Request`] (design §27).
 pub const MAX_CANDIDATES: usize = 16;
+/// Upper bound (`1_000_000_000_000`) on any single [`TokenCount`] reported in a [`Close`]
+/// (design §27).
 pub const MAX_TOKENS: u64 = 1_000_000_000_000;
 
 const LAST_SECOND: u64 = 253_402_300_799;
@@ -164,12 +167,17 @@ impl Time {
     }
 }
 
+/// One offered `(agent, model)` candidate in a capacity [`Request`] (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
+    /// Offered agent adapter id (unique within a [`Candidates`] list).
     pub agent: Token,
+    /// Model name that this candidate will run.
     pub model: Name,
 }
 
+/// Non-empty, ordered list of `1..=MAX_CANDIDATES` [`Candidate`] entries with unique `agent`
+/// tokens (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidates {
     first: Candidate,
@@ -177,6 +185,8 @@ pub struct Candidates {
 }
 
 impl Candidates {
+    /// Validates `candidates`; returns `None` if empty, exceeding [`MAX_CANDIDATES`] (`16`), or
+    /// containing duplicate `agent` tokens (design §27 cross-member rule 1).
     pub fn new(candidates: Vec<Candidate>) -> Option<Self> {
         if candidates.len() > MAX_CANDIDATES {
             return None;
@@ -197,24 +207,29 @@ impl Candidates {
         Some(Self { first, rest })
     }
 
+    /// Returns the caller's first-preference [`Candidate`].
     pub fn first(&self) -> &Candidate {
         &self.first
     }
 
+    /// Returns the number of offered candidates (`1..=MAX_CANDIDATES`).
     pub fn len(&self) -> usize {
         1 + self.rest.len()
     }
 
+    /// Always returns `false` because [`Candidates`] is guaranteed non-empty.
     pub fn is_empty(&self) -> bool {
         false
     }
 
+    /// Iterates over offered candidates in caller order.
     pub fn iter(
         &self,
     ) -> std::iter::Chain<std::iter::Once<&Candidate>, std::slice::Iter<'_, Candidate>> {
         std::iter::once(&self.first).chain(self.rest.iter())
     }
 
+    /// Reports whether any offered candidate matches `agent` by exact equality.
     pub fn contains_agent(&self, agent: &Token) -> bool {
         self.iter().any(|candidate| candidate.agent == *agent)
     }
@@ -230,19 +245,24 @@ impl<'a> IntoIterator for &'a Candidates {
     }
 }
 
+/// Non-negative token count bounded by [`MAX_TOKENS`] (design §27).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct TokenCount(u64);
 
 impl TokenCount {
+    /// Builds a bounded token count; returns `None` if `count > MAX_TOKENS` (design §27).
     pub fn new(count: u64) -> Option<Self> {
         (count <= MAX_TOKENS).then_some(Self(count))
     }
 
+    /// Returns the raw token count.
     pub fn get(self) -> u64 {
         self.0
     }
 }
 
+/// Grant-local token counts reported on [`Close`], carrying at least one present count
+/// (design §27).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TokenUsage {
     input: Option<TokenCount>,
@@ -253,6 +273,8 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
+    /// Returns `None` if all five counts are `None`, or if both `reasoning_output` and `output`
+    /// are `Some` with `reasoning_output > output` (design §27 cross-member rule 4).
     pub fn new(
         input: Option<TokenCount>,
         output: Option<TokenCount>,
@@ -283,27 +305,33 @@ impl TokenUsage {
         })
     }
 
+    /// Returns the grant-local input token count, if known.
     pub fn input(self) -> Option<TokenCount> {
         self.input
     }
 
+    /// Returns the grant-local output token count, if known.
     pub fn output(self) -> Option<TokenCount> {
         self.output
     }
 
+    /// Returns the grant-local cache-creation input token count, if known.
     pub fn cache_creation_input(self) -> Option<TokenCount> {
         self.cache_creation_input
     }
 
+    /// Returns the grant-local cache-read input token count, if known.
     pub fn cache_read_input(self) -> Option<TokenCount> {
         self.cache_read_input
     }
 
+    /// Returns the informational reasoning subset of `output` tokens, if known.
     pub fn reasoning_output(self) -> Option<TokenCount> {
         self.reasoning_output
     }
 }
 
+/// Validated version-1 capacity `request` message (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     work: Token,
@@ -323,6 +351,8 @@ pub struct Binding {
 pub struct Grant {
     pub work: Token,
     pub grant: Token,
+    /// Granted candidate's agent adapter id; always present, even on an unbound grant
+    /// (design §27).
     pub agent: Token,
     pub binding: Option<Binding>,
     pub at: Time,
@@ -355,6 +385,7 @@ pub enum Outcome {
     Unknown,
 }
 
+/// Validated version-1 capacity `close` message (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Close {
     grant: Token,
@@ -391,6 +422,8 @@ pub enum CloseAnswer {
 }
 
 impl Request {
+    /// Builds a `request`; returns `None` if `session` is `Some` and `candidates.len() != 1`
+    /// (session resume requires a single candidate, design §27 cross-member rule 2).
     pub fn new(
         work: Token,
         class: Token,
@@ -410,22 +443,27 @@ impl Request {
         })
     }
 
+    /// Returns the work identifier token.
     pub fn work(&self) -> &Token {
         &self.work
     }
 
+    /// Returns the work class token.
     pub fn class(&self) -> &Token {
         &self.class
     }
 
+    /// Returns the ordered offered [`Candidates`].
     pub fn candidates(&self) -> &Candidates {
         &self.candidates
     }
 
+    /// Returns the optional grant-local cost forecast hint.
     pub fn expected(&self) -> Option<UsdMicros> {
         self.expected
     }
 
+    /// Returns the session name being resumed, or `None` for a new session.
     pub fn session(&self) -> Option<&Name> {
         self.session.as_ref()
     }
@@ -452,6 +490,8 @@ impl Answer {
 }
 
 impl Close {
+    /// Builds a `close`; returns `None` if `outcome` is [`Outcome::NotStarted`] and `session`
+    /// is `Some` (design §27 cross-member rule 5).
     pub fn new(
         grant: Token,
         outcome: Outcome,
@@ -471,22 +511,27 @@ impl Close {
         })
     }
 
+    /// Returns the grant id being closed.
     pub fn grant(&self) -> &Token {
         &self.grant
     }
 
+    /// Returns the outcome reported for the grant.
     pub fn outcome(&self) -> Outcome {
         self.outcome
     }
 
+    /// Returns the optional grant-local API-equivalent cost.
     pub fn cost(&self) -> Option<UsdMicros> {
         self.cost
     }
 
+    /// Returns the optional grant-local [`TokenUsage`].
     pub fn tokens(&self) -> Option<TokenUsage> {
         self.tokens
     }
 
+    /// Returns the optional resulting session reported by the close.
     pub fn session(&self) -> Option<&Name> {
         self.session.as_ref()
     }

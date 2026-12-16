@@ -203,7 +203,7 @@ A name sent by its digest cannot be shown as text. When a pool is granted with n
 ### Upstroke's own client (not built)
 
 1. It is a trait with one method per exchange, over these types only: `ask(&Request) -> Result<Answer, Unreached>` and `close(&Close) -> Result<CloseAnswer, Unreached>`. `Unreached` means no version-1 answer was read: no connection, a lost reply, or a line the reader refused. It is never made into a `deny`: a deny is the handler's decision, and `Unreached` is what §13's fallback, or its wait, acts on. After it, the same request or close may be sent again (see **Exchanges safe to repeat**).
-2. When the client is built, its test installs a client that grants a pool and profile the run's own policy would not choose, under a grant id no other gives, and asserts that the worker started under that profile and that the attempt recorded that pool and that id. That test fails if the run asks, records the id and binds by its own policy.
+2. When the client is built, its test installs a client that grants an offered agent, pool and profile the run's own policy would not choose, under a grant id no other gives, and asserts that the worker started under that granted agent (`grant.agent`) and profile and that the attempt recorded that pool and that id. That test fails if the run picks its agent before asking, or asks, records the id and binds by its own policy.
 3. The engine starts a worker only from a value whose one constructor is private to the client's module.
 
 ### Examples
