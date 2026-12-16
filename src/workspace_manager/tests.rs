@@ -41,28 +41,27 @@ use super::fixture::{
 };
 
 #[cfg(test)]
-mod cleanup_locks;
+mod containment_and_replay;
 #[cfg(test)]
-mod containment_naming;
-#[cfg(test)]
-mod refs_objects;
+mod refs_and_intents;
 #[cfg(test)]
 mod registry_cycles;
 #[cfg(test)]
-mod residue_hooks;
+mod residue_and_locks;
 #[cfg(test)]
-mod staging_scrub;
+mod snapshots_and_diffs;
+#[cfg(test)]
+mod staging_and_scrub;
 
 /// `value`, which the fixture read from Git, as the [`ObjectId`] every
 /// snapshot input is built from.
 fn oid(value: &str) -> ObjectId {
     ObjectId::new(value.to_owned()).expect("an id the fixture read from Git")
 }
-
 // The observing scratch tree: its drop reclaims the directory and reports a
 // reclaim that failed, where `scratch` above hands back a bare path nothing
-// removes. The `canonical_prefix` tests below build no repository, so this is
-// the fixture they take.
+// removes. The `canonical_prefix` tests in `containment_and_replay` build no
+// repository, so this is the fixture they take.
 use crate::rundir::scratch_tree::acquire;
 // The slot-component grammar, named so the run-id restatement of it can be
 // held to the same verdicts.
@@ -127,6 +126,10 @@ fn lane_sites() -> Vec<EffectSiteId> {
         })
         .collect()
 }
+
+// -----------------------------------------------------------------------
+// R18: repo_key and the execution root
+// -----------------------------------------------------------------------
 
 /// Every entry under `top`, by path relative to it: its kind, its permission
 /// bits, and a file's bytes or a link's target. What "untouched" is measured by.
@@ -2396,6 +2399,93 @@ fn assert_the_refusal_names_the_held_base(
     );
 }
 
+/// A base handed to `derive` in its **8.3 spelling** is refused under the
+/// canonical spelling the manager holds, and the assertion
+/// `refs_and_intents::the_commit_tree_funnels_refuse_a_base_exchanged_at_the_before_hook`
+/// makes holds for it. On the hosted `windows-latest` lane every fixture under
+/// `TEMP` reaches `derive` through an 8.3 alias, because `TEMP` there is
+/// `C:\Users\RUNNER~1\…`; this builds the case on purpose, so a lane whose
+/// `TEMP` is spelled long runs it too.
+///
+/// The fixture's base and private root are re-spelled through
+/// `GetShortPathNameW`, the call that produces aliases like `RUNNER~1`, and a
+/// second manager is derived from the re-spelled pair, as `Fixture` derives
+/// its own on that lane. Four assertions, in the order a failure reads:
+///
+/// 1. **The 8.3 spelling is not the canonical one.** 8.3 name creation is a
+///    per-volume setting and is often off, and for a path none of whose
+///    components has an 8.3 name `GetShortPathNameW` answers the long
+///    spelling. Without this assertion, where that answer is the canonical
+///    spelling byte for byte, the test still fails, at assertion 3, but later
+///    and with a message that does not point at the volume; and where it
+///    differs from the canonical spelling only in ASCII case, assertion 3
+///    passes, because its `contains` is case-sensitive, and so does every
+///    assertion after it: the test passes with nothing re-spelled but case.
+///    So this fails first, naming the spellings, rather than passing or
+///    skipping: a skip is counted like a pass in the suite's own totals. It
+///    compares ignoring ASCII case, and must: with `!=`, a case-only answer
+///    passes it and the test is green without the case it exists for. The
+///    comparison is with the canonical spelling and not the fixture's,
+///    because where `TEMP` is already an alias, as on the hosted lane, the
+///    fixture's spelling is one too and re-spelling it need not change it.
+/// 2. **`derive` holds the canonical spelling**, not the 8.3 one it was
+///    handed.
+/// 3. **The assertion `refs_and_intents::the_commit_tree_funnels_refuse_a_base_exchanged_at_the_before_hook`
+///    made at `567c4b7f` fails here.** It is
+///    the control, with the 8.3 spelling standing where the fixture's stood:
+///    the refusal names its reason and does not carry that spelling.
+/// 4. **The assertion it makes now passes here**, through the same helper.
+#[cfg(windows)]
+#[test]
+fn a_base_derived_from_its_8dot3_spelling_is_refused_under_the_spelling_the_manager_holds() {
+    for (site, label) in [
+        (ObjectSite::SnapshotCommitTree, "snapshot"),
+        (ObjectSite::CandidateCommitTree, "candidate"),
+    ] {
+        let fixture = Fixture::created(&format!("commit-tree-8dot3-base-{label}"));
+        let canonical = strip_verbatim(fixture.base.canonicalize().expect("canonical base"));
+        let base = short_spelling(&fixture.base);
+        let private = short_spelling(&fixture.private);
+        assert!(
+            !base.as_os_str().eq_ignore_ascii_case(canonical.as_os_str()),
+            "{label}: GetShortPathNameW answered {} for {}, which is its canonical spelling {} \
+             but for ASCII case, so no component of it has an 8.3 alias and the case this test \
+             exists for cannot be built on this volume; a pass would pin nothing \
+             (`fsutil 8dot3name query <volume>` reports its setting)",
+            base.display(),
+            fixture.base.display(),
+            canonical.display()
+        );
+        let manager = WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-1")
+            .expect("derive the manager over the 8.3 spelling");
+        assert_eq!(
+            manager.base(),
+            canonical.as_path(),
+            "{label}: handed {}, derive must hold the canonical spelling",
+            base.display()
+        );
+
+        let victim = victim_clone(&fixture, "victim-repo");
+        let objects_before = all_objects(&victim);
+        let error =
+            exchange_the_base_at_a_commit_tree_funnel(&fixture, &manager, &base, site, &victim);
+        let message = refusal_of(&error);
+        assert!(
+            !(message.contains("the managed base is not a real directory")
+                && message.contains(&base.display().to_string())),
+            "{label}: the fixture-spelling assertion holds for {}, so the refusal carries the \
+             spelling derive was handed and this is not the case the test exists for: {message}",
+            base.display()
+        );
+        assert_the_refusal_names_the_held_base(label, &manager, &error);
+        assert_eq!(
+            all_objects(&victim),
+            objects_before,
+            "{label}: no object was written into the repository the link named"
+        );
+    }
+}
+
 /// `path` as `GetShortPathNameW` spells it: each component that has an 8.3
 /// alias by that alias, the rest as they are. A path with no alias on it comes
 /// back unchanged rather than as an error, which is why the caller checks the
@@ -2497,6 +2587,79 @@ fn every_git_discovery_path_the_table_names_is_outside_the_walk() {
         if cfg!(windows) { (12, 5) } else { (17, 0) },
         "the table generated {driven} driven and {skipped} skipped cases; a working directory \
          added to or dropped from `Primitive::git_working_dirs` changes this number"
+    );
+}
+
+/// The omission the table could not see: a primitive that acts through a Git
+/// working directory the table does not name.
+///
+/// One cell per primitive and candidate directory. At the `Before` hook the
+/// candidate's `.git` is renamed aside and replaced by [`NOT_A_REPOSITORY`],
+/// so a Git child running there exits `128`; the table predicts the outcome
+/// and the cell asserts it. A primitive that grows a Git child in a directory
+/// `Primitive::git_working_dirs` does not name fails its "still succeeds"
+/// cell, and one that stops running a child in a directory the table names
+/// fails its "fails" cell.
+///
+/// **The managed base cannot be probed this way for a primitive that runs a
+/// child in a slot checkout**, and those cells are skipped rather than
+/// guessed: a linked worktree's git dir *is* `<base>/.git/worktrees/<name>`,
+/// so renaming `<base>/.git` aside disables the slot's children too and the
+/// probe cannot tell the two apart. Every other cell is driven.
+#[test]
+fn no_primitive_acts_through_a_git_working_directory_the_table_does_not_name() {
+    let mut driven = 0_usize;
+    let mut skipped = 0_usize;
+    let mut absent = 0_usize;
+    for primitive in every_primitive() {
+        for candidate in Candidate::ALL {
+            let case = SubstitutionCase::new(primitive);
+            let sibling = case.sibling_checkout();
+            let Some(target) = case.candidate_path(*candidate, sibling.as_deref()) else {
+                absent += 1;
+                continue;
+            };
+            let named = candidate.named_by(primitive);
+            if *candidate == Candidate::ManagedBase
+                && primitive
+                    .git_working_dirs()
+                    .contains(&GitWorkingDirectory::SlotCheckout)
+            {
+                skipped += 1;
+                continue;
+            }
+            let mut hooks = PoisonAtBefore {
+                site: case.site,
+                target: target.clone(),
+            };
+
+            let outcome = case.run(&mut hooks);
+            if named {
+                assert!(
+                    outcome.is_err(),
+                    "{primitive:?}: the table names {candidate:?} as a working directory of its \
+                     Git children, and a child cannot have run in {} with no repository there",
+                    target.display()
+                );
+            } else {
+                outcome.unwrap_or_else(|error| {
+                    panic!(
+                        "{primitive:?}: the table does not name {candidate:?}, so nothing this \
+                         primitive does may depend on a repository at {}: {}",
+                        target.display(),
+                        refusal_of(&error)
+                    )
+                });
+            }
+            driven += 1;
+        }
+    }
+    assert_eq!(
+        (driven, skipped, absent),
+        (78, 5, 13),
+        "the matrix is sixteen primitives over {} candidates; a candidate or a working directory \
+         added to or dropped from the table changes these numbers",
+        Candidate::ALL.len()
     );
 }
 
@@ -3446,7 +3609,7 @@ fn slot_taking_fallible_primitives() -> BTreeSet<String> {
 }
 
 /// The scan itself, over text rather than over a path, so
-/// [`the_slot_primitive_scan_reads_code_and_never_prose`] can inject a
+/// [`refs_and_intents::the_slot_primitive_scan_reads_code_and_never_prose`] can inject a
 /// violation into it. Returns the names and how many `pub fn`s were examined.
 fn slot_taking_fallible_primitives_in(source: &str) -> (BTreeSet<String>, usize) {
     // **Comments and string literals blanked first** (§12: "a census of Rust
@@ -3475,6 +3638,10 @@ fn slot_taking_fallible_primitives_in(source: &str) -> (BTreeSet<String>, usize)
     }
     (names, seen_fns)
 }
+
+// -----------------------------------------------------------------------
+// INV-17: the ref primitives
+// -----------------------------------------------------------------------
 
 /// CAS-1's observer: every wait of a registry access the call makes is
 /// counted, and either mends the registration the witness tore, so that the
@@ -4002,6 +4169,10 @@ fn a_packed_or_nested_unexpected_ref_refuses_too() {
     );
 }
 
+// -----------------------------------------------------------------------
+// Intents: synced before the add, and reclaimed
+// -----------------------------------------------------------------------
+
 /// A refusal at `Before(Worktree.Add)` refuses **before any effect**
 /// (`PR5-CONF-003`).
 ///
@@ -4016,7 +4187,8 @@ fn a_packed_or_nested_unexpected_ref_refuses_too() {
 /// which that file defines as "reaches no effect of its own".
 ///
 /// The two axes this crosses are the *hook answer* and the *filesystem*. The
-/// sibling below holds the hook answer at `Proceed` and reads the durability
+/// sibling `refs_and_intents::the_intent_and_its_directory_are_synced_before_the_add_begins`
+/// holds the hook answer at `Proceed` and reads the durability
 /// ledger; every other add test proceeds too. What varies here is the
 /// answer — `Injection::Error` at the add's Before — and what is held
 /// constant is the state the effect would change: the scaffolding directory
@@ -4280,6 +4452,76 @@ impl TornBehindAnother {
             }),
             "neither slot is registered: {records:?}"
         );
+    }
+}
+
+/// **The fail-closed half, pinned so that no later simplification turns the
+/// repair fail-open:** a torn registration that no intent of this execution
+/// root names is never removed, skipped, scanned around or read as absent, and
+/// the reclaim refuses on Git's enumeration of it — the same refusal whichever
+/// order the reclaim removes worktrees and intents in.
+///
+/// Two shapes, each torn the way a killed `git worktree add` tears it: the
+/// user's own linked worktree outside the execution root, and a checkout in
+/// one of this root's slot namespaces that no intent names. The forced
+/// removal repairs only an administrative directory it has bound to the slot
+/// being removed, and an intent's removal only one bound to a slot another
+/// intent names (`PR5-RD-002-ENGINE-RECLAIM-LOOPS`), so neither is the
+/// reclaim's: both are left byte for byte, with their checkouts, and the
+/// reclaim's one intent outlives the refusal. The path reaches Git as the
+/// bytes it is, so a scratch root whose name no UTF-8 spells tears the
+/// registration of the checkout the test names and not of another.
+#[test]
+fn a_torn_registration_no_intent_names_still_refuses_the_reclaim() {
+    for shape in ["foreign", "unintended"] {
+        let fixture = Fixture::created(&format!("torn-unproved-{shape}"));
+        let alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
+        let torn = if shape == "foreign" {
+            fixture.root.join("user-worktree")
+        } else {
+            fixture.manager.slot_path(&fixture.task("charlie", 1))
+        };
+        git_os(
+            &fixture.base,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new("add"),
+                OsStr::new("-q"),
+                OsStr::new("--detach"),
+                torn.as_os_str(),
+                OsStr::new(&fixture.head),
+            ],
+        );
+        let admin = tear_registration(&fixture.manager, &torn);
+        assert_enumeration_dies_on(&fixture, &admin);
+        let admin_before = tree_bytes(&admin);
+        let checkout_before = tree_bytes(&torn);
+
+        let message = refusal_of(
+            &fixture
+                .manager
+                .reclaim_intents(&mut NoHooks)
+                .expect_err("a torn registration no intent names refuses the reclaim"),
+        );
+        assert!(
+            message.contains("commondir"),
+            "{shape}: the refusal is Git's enumeration dying on the torn registration: {message}"
+        );
+        assert_eq!(
+            tree_bytes(&admin),
+            admin_before,
+            "{shape}: the torn registration is untouched"
+        );
+        assert_eq!(
+            tree_bytes(&torn),
+            checkout_before,
+            "{shape}: and so is its checkout"
+        );
+        assert!(
+            fixture.manager.intent_path(&alpha).exists(),
+            "{shape}: the refusal comes before the reclaim removes its intent"
+        );
+        assert_enumeration_dies_on(&fixture, &admin);
     }
 }
 
@@ -5260,6 +5502,108 @@ fn register_unpopulated(fixture: &Fixture, path: &Path) {
     fs::remove_dir_all(path).expect("un-populate the checkout");
 }
 
+/// An integration snapshot **creates no object**, and two snapshot names in
+/// one repository are two live checkouts (`PR5-CONF-007`, `PR5-CONF-008`).
+///
+/// One function, two clauses of `workspace_candidates`, and neither had a
+/// witness — both mutations survived the whole suite:
+///
+/// * make the `SnapshotInput::Commit` arm fabricate an ephemeral commit and
+///   return it as the head, against "integration snapshots check out the
+///   proposal or head commit and **create no object**";
+/// * ignore the supplied `SnapshotName`, derive one slot from the judged
+///   tree and hand back the existing checkout on later calls, against "one
+///   snapshot for the gate set and one fresh snapshot per reviewer, **never
+///   reused across roles or attempts**".
+///
+/// The measured cause was the same for both: `SnapshotInput::Commit` and
+/// `SnapshotName::review` were **constructed nowhere in the crate**, and
+/// `add_snapshot`'s two callers each used a separate fixture, so no fixture
+/// ever held two snapshots alive at once. The recorded carry justification
+/// said a second live request needed orchestration "PR5's scope stops
+/// before"; it is two calls in one fixture, and here they are.
+/// `review-common`'s standing ruling is the general form: *"'No production
+/// caller' has a shelf life of one slice."*
+///
+/// The two axes are the *input variant* and the *name*, and this test is one
+/// test rather than two because the surviving pair is one function: every
+/// other `add_snapshot` call in the tree holds both constant at
+/// `Tree`/`gates(0, 1, 1)`.
+/// PR11's registry lock (the working record's R-X). Threads add and remove
+/// snapshots through their own clones of one manager, as the coordinator's
+/// pipelines do beside its task and staging worktrees: every removal prunes the
+/// repository's registry and every funnel enumerates it, and Git 2.43's registry
+/// is not safe against itself (`git worktree add` raced by `prune` or `list`
+/// fails, measured in the record's §8), so the lock is what keeps every cycle
+/// here from failing.
+///
+/// **Since #329 its accesses wait to the production deadline** (#329's record,
+/// §9.31, B14). Under the tolerant registry access they race each other's
+/// registry writes and are attempted again, and one attempt the platform
+/// makes slow must not spend the test build's 500 ms first.
+#[test]
+fn concurrent_snapshot_adds_and_removals_on_one_repository_never_fail() {
+    const THREADS: u32 = 4;
+    const ROUNDS: u32 = 30;
+
+    let fixture = Fixture::created("registry-lock");
+    let _deadline = super::RegistryDeadline::hold(
+        fixture.manager.common_git_dir(),
+        PRODUCTION_REGISTRY_DEADLINE,
+    );
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..THREADS)
+            .map(|thread| {
+                let manager = fixture.manager.clone();
+                let head = fixture.head.clone();
+                scope.spawn(move || {
+                    let mut failures = Vec::new();
+                    for round in 1..=ROUNDS {
+                        let name = SnapshotName::gates(thread, 0, round);
+                        match manager.add_snapshot(
+                            &mut NoHooks,
+                            &name,
+                            &SnapshotInput::Commit(oid(&head)),
+                        ) {
+                            Ok(snapshot) => {
+                                if let Err(error) = manager.remove_snapshot(&mut NoHooks, &snapshot)
+                                {
+                                    failures.push(format!("removing {name}: {error}"));
+                                }
+                            }
+                            Err(error) => failures.push(format!("adding {name}: {error}")),
+                        }
+                    }
+                    failures
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("a worker thread"))
+            .collect()
+    });
+    assert!(
+        failures.is_empty(),
+        "{} of {} add/remove cycles failed: {failures:#?}",
+        failures.len(),
+        THREADS * ROUNDS
+    );
+    assert!(
+        fixture.manager.intents().expect("intents").is_empty(),
+        "every snapshot went with its intent"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .worktree_records()
+            .expect("the registry enumerates")
+            .len(),
+        1,
+        "only the base checkout is still registered"
+    );
+}
+
 /// R7 (#329's record, §9.14): a sibling snapshot whose checkout cannot be read,
 /// as a Windows checkout whose deletion is pending cannot. On `test (winguest)`
 /// the test above failed once, "adding k3-g0-a16-gates: failed to read
@@ -5400,8 +5744,57 @@ fn a_sibling_whose_checkout_is_a_link_to_nothing_refuses_the_add_at_once() {
     );
 }
 
+/// Review round 4's `R4-REG-1` (the PR11 record, §13): `LinkedChild::spawn`
+/// started the reader of the child's stdout before anything owned the child, so
+/// a reader thread the system could not create unwound past a bare
+/// `std::process::Child`, whose drop neither kills nor reaps, and the child
+/// outlived its failed constructor. The reader is refused for real here -- its
+/// builder asks for a stack no address space can map, so the thread's creation
+/// fails in the OS (`pthread_create` answers `EAGAIN`) -- and the constructor must
+/// unwind through the owner's drop, leaving nothing under the child's pid, not
+/// even a zombie. The child is given a name no test has, so it runs nothing and
+/// leaves nothing of its own. Unix, because what answers for a pid is
+/// `fixture::process_exists`; the construction is the same code on Windows.
+#[cfg(unix)]
+#[test]
+fn a_linked_child_whose_reader_cannot_be_started_is_killed_and_reaped() {
+    const NO_SUCH_TEST: &str = "workspace_manager::tests::no_test_is_named_this";
+    let scratch = scratch("linked-reader-refused");
+    let stderr = scratch.path().join("stderr.log");
+    let asked = std::cell::Cell::new(None);
+    let refusal = panic_message(|| {
+        drop(super::fixture::LinkedChild::spawn_with(
+            NO_SUCH_TEST,
+            &[],
+            &stderr,
+            |pid| {
+                asked.set(Some(pid));
+                crate::agent::proc::test_support::readiness::unstartable_reader()
+            },
+        ));
+    });
+    let pid = asked
+        .get()
+        .expect("the constructor spawned its child and asked for the child's reader");
+    let refusal = refusal.unwrap_or_else(|| {
+        panic!("the linked child {pid} was constructed although its reader could not be started")
+    });
+    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| {
+            stat.rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split(' ').next().map(str::to_owned))
+        })
+        .map_or_else(String::new, |state| format!(" (its state: {state})"));
+    assert!(
+        !super::fixture::process_exists(pid),
+        "the linked child {pid} outlived its failed constructor, neither killed nor reaped{state}; \
+         the constructor failed with: {refusal}"
+    );
+}
+
 /// Spawned by
-/// [`a_snapshot_ignores_a_replacement_object_and_materialises_the_judged_tree`].
+/// [`snapshots_and_diffs::a_snapshot_ignores_a_replacement_object_and_materialises_the_judged_tree`].
 #[test]
 #[ignore = "subprocess helper"]
 fn snapshot_replacement_helper() {
@@ -5606,7 +5999,7 @@ fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> ProcessOutpu
 }
 
 /// Spawned by
-/// [`a_role_process_in_a_snapshot_reads_the_judged_tree_not_a_replacement`].
+/// [`snapshots_and_diffs::a_role_process_in_a_snapshot_reads_the_judged_tree_not_a_replacement`].
 #[test]
 #[ignore = "subprocess helper"]
 fn role_process_replacement_helper() {
@@ -6019,6 +6412,102 @@ fn probe_outcome(status: std::process::ExitStatus) -> String {
     }
 }
 
+/// Every name in the enumeration earns its place, and the measurement catches
+/// what no name list reaches (PR #271, rounds 3 and 4).
+///
+/// The neutralisation is only *exercised* when the control it removes is
+/// actually set, and CI sets none of them -- so without this grid a name could
+/// be dropped from [`without_ambient_replacement_controls`] and nothing would
+/// go red until a reviewer exported it, which is exactly how rounds 1 and 2
+/// were found.
+///
+/// **Each row is run three times, and the first run is why the other two mean
+/// anything** (round 4). [`Leg::Controlled`] establishes that the row's own
+/// dimension is replacement-live before the treatment goes in;
+/// [`Leg::Treated`] adds the treatment and nothing else, so a failure there is
+/// the row's; [`Leg::Neutralised`] sets the hostile values as an operator would
+/// and requires the neutralisation to win. A treated leg that ends in anything
+/// but `0` or [`REPLACEMENT_DISABLED_EXIT`] is a **setup failure** and is
+/// reported as one rather than counted as suppression -- a malformed
+/// configuration file makes `git` exit `128`, and a grid that reads that as
+/// evidence is a grid that passes for the wrong reason.
+///
+/// Every row is reported rather than the first failing one, because a grid that
+/// stops at row 3 tells a CI run's reader nothing about rows 4 to 12.
+///
+/// `HOME`, `XDG_CONFIG_HOME` and `GIT_TEMPLATE_DIR` are in the grid and in
+/// **neither** name list: the first two are closed by pinning
+/// `GIT_CONFIG_GLOBAL`, the third by a name of its own in
+/// `REPLACEMENT_CONTROLS_REMOVED`, and their treated legs fail in the
+/// measurement rather than in the name check. That is the half of the closure
+/// that does not depend on the enumeration being complete, and this is where it
+/// is witnessed doing the work.
+#[test]
+fn the_neutraliser_defeats_every_ambient_control_it_enumerates() {
+    let tree = scratch("replacement-controls");
+    let root = tree.path();
+    let rows = hostile_replacement_environments(root);
+    assert_eq!(
+        rows.len(),
+        12,
+        "one row per mechanism, plus the combination"
+    );
+
+    let mut wrong: Vec<String> = Vec::new();
+    let mut inert: Vec<&str> = Vec::new();
+    for row in &rows {
+        let name = row.name;
+        let controlled = run_replacement_control_probe(row, Leg::Controlled);
+        let attributable = controlled.code() == Some(0);
+        if !attributable {
+            wrong.push(format!(
+                "`{name}`: the controlled baseline for this row is not \
+                 replacement-live -- {} -- so nothing the treatment does below \
+                 is attributable to the treatment",
+                probe_outcome(controlled)
+            ));
+        }
+
+        let treated = run_replacement_control_probe(row, Leg::Treated);
+        match treated.code() {
+            Some(0) => {
+                if row.reach == Reach::EveryGit && attributable {
+                    wrong.push(format!(
+                        "`{name}` is not a control at all on this Git: the probe \
+                         passed with it set over a controlled baseline, so the \
+                         neutralised leg above it proves nothing"
+                    ));
+                }
+                inert.push(name);
+            }
+            Some(code) if code == REPLACEMENT_DISABLED_EXIT => {}
+            _ => wrong.push(format!(
+                "`{name}`: the treated leg neither observed a live read nor a \
+                 suppressed one -- {} -- and a setup that never ran is not \
+                 evidence that this row suppresses anything",
+                probe_outcome(treated)
+            )),
+        }
+
+        let neutralised = run_replacement_control_probe(row, Leg::Neutralised);
+        if !neutralised.success() {
+            wrong.push(format!(
+                "`{name}` survived the neutralisation: {}",
+                probe_outcome(neutralised)
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "the enumeration does not hold on this Git: {wrong:#?}"
+    );
+    assert!(
+        inert.len() < rows.len(),
+        "no row is a control on the Git running this suite, so this grid \
+         measured nothing at all"
+    );
+}
+
 /// `GIT_CONFIG` captures a fixture's own configuration write, and the
 /// neutralisation takes it away before the write happens (PR #271, round 3).
 ///
@@ -6143,7 +6632,7 @@ fn replacement_control_probe_helper() {
     }
 }
 
-/// Spawned by [`quiescence_holds_when_the_recorded_tree_carries_a_replacement`].
+/// Spawned by [`snapshots_and_diffs::quiescence_holds_when_the_recorded_tree_carries_a_replacement`].
 ///
 /// [`assert_replacement_controls_pinned`] is the round-3 repair, and it is the
 /// first statement for a reason: it refuses the enumerated controls by name and
@@ -9292,6 +9781,86 @@ fn sampled_git_child_spawn_runs_the_sampled_program() {
     }
 }
 
+/// [`SampledChild::program`] is [`super::fixture::sampled_git`]'s: on
+/// Windows the real `<MinGW prefix>\bin\git.exe` (`mingw64`, or `ucrt64` on
+/// newer images), and `git` by name elsewhere.
+#[test]
+fn sampled_git_child_runs_the_resolved_real_git_on_windows() {
+    let program = SampledChild::program();
+    assert_eq!(program, super::fixture::sampled_git());
+    if cfg!(windows) {
+        // The MinGW prefix varies by Git for Windows build (CI's hosted image used `ucrt64`);
+        // `cmd\git.exe` and the Git root's `bin\git.exe` are launchers and fail this check.
+        assert!(
+            is_mingw_real_git(program),
+            "the census sampler runs {program:?}, not the real git"
+        );
+    } else {
+        assert_eq!(program, Path::new("git"));
+    }
+}
+
+/// A sampled git's own children die with its kill, on every platform: git
+/// runs an alias whose shell writes `started`, then waits on its stdin, then
+/// writes `late`; once `started` exists the child is killed, its stdin is
+/// then closed, and after the wait `late` does not exist. On Unix the
+/// process-group kill passes it and a kill of the direct child alone
+/// (`Child::kill`) fails it, because the surviving shell reads end-of-file
+/// and writes `late` before the group empties, and the wait awaits that; on
+/// Windows it is what shows the job's kill reaches what git started.
+///
+/// The alias holds no quote of its own: bare words, `;` and `>` mean the
+/// same to Git for Windows' `sh` and to a Unix `sh`, and an argument with no
+/// quote in it passes through Windows' command line back to git unchanged.
+#[test]
+fn a_sampled_childs_own_children_die_with_its_kill() {
+    let tree = scratch("sampled-git-own-children");
+    let repository = tree.path();
+    git(repository, &["init", "-q"]);
+    let started = repository.join("started");
+    let late = repository.join("late");
+    let mut command = SampledChild::command(
+        SampledChild::program(),
+        repository,
+        &[
+            "-c".to_owned(),
+            "alias.hold=!echo started > started; read hold; echo late > late".to_owned(),
+            "hold".to_owned(),
+        ],
+    );
+    command.stdin(Stdio::piped());
+    let mut child = SampledChild::spawn_command(command);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let mut seen = started.exists();
+    while !seen && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        seen = started.exists();
+    }
+    // Killed and reaped whether or not the shell got going, so a failure
+    // below leaves nothing running. Its stdin is closed between the two: a
+    // shell the kill missed reads end-of-file there and writes `late`, and
+    // the wait does not end until every process git started is gone.
+    let killed = child.kill();
+    drop(child.child.stdin.take());
+    let status = child.wait().expect("reap the sampled git child");
+    assert!(
+        seen,
+        "the alias's shell never wrote {} within 60 s; git ended {status:?}",
+        started.display()
+    );
+    assert!(
+        !late.exists(),
+        "{} exists: a process the sampled git started outlived its kill (the kill answered \
+         {killed:?})",
+        late.display()
+    );
+    assert_eq!(
+        launch_end(&status),
+        LaunchEnd::Killed,
+        "the sampled git ended {status:?}, not by the kill (the kill answered {killed:?})"
+    );
+}
+
 /// One site's sampling run: the packet's record, and the per-sample
 /// observations it was tallied from.
 ///
@@ -9346,6 +9915,131 @@ fn tally(observed: &[Option<ObjectResidue>]) -> (ClassHistogram, u32) {
     (histogram, unclassified)
 }
 
+/// No sampled funnel builds a Git argument from a literal (Fable's
+/// `PR5-CONF-004`).
+///
+/// Sharing the lists makes the *transcription* impossible.
+/// `command_internal_sub_effects` (ii) says the sampled child is "the Git
+/// child of the site", and a child spawned with a different argv is a
+/// different child however faithful the list is. The two axes are the *shared
+/// list* and the *call site that uses it*: sharing covers the first, and only
+/// reading the call sites can see the second.
+///
+/// # This is a tripwire, not a guarantee, and it says so
+///
+/// **Every claim this census used to make has been withdrawn**, over three
+/// frontier passes that each walked around it a different way (PR #136,
+/// findings `PR136-P3-SAMPLED-ARGV-CENSUS-IS-FAIL-OPEN`,
+/// `PR136-PASS2-P1-CENSUS-EXTENT-FORGED-BY-A-LITERAL` and
+/// `PR136-PASS3-P1-CENSUS-EXTENT-FORGED-BY-A-DECOY`). A census over source
+/// text cannot hold a behaviour claim, and this one has now been shown not to
+/// three times:
+///
+/// * a sibling spelling: `argv.push("--ignore-errors".into())` adds a fixed
+///   Git argument and moves neither `OsString::from` count;
+/// * a false boundary: a raw string holding a line of four spaces and a brace
+///   ended the body early, so the declared counts were satisfied by what was
+///   injected before the cut;
+/// * a decoy: the scan takes the **first global** `.find` of the signature and
+///   never proves the match is in `impl WorkspaceManager`, so an earlier
+///   method of that name with an empty body on another type absorbs it while
+///   the real one grows an argument.
+///
+/// The first two are closed — literals are counted, the extent comes from the
+/// blanked text. **The third is not, and no third repair is being attempted**:
+/// two passes produced two forgeries, and a third piece of machinery in the
+/// same place is what this pull request stopped doing.
+///
+/// So what it asserts is exactly this and nothing more: **these four funnel
+/// bodies contain no inline literal Git argument, and hold the declared number
+/// of literals and `OsString::from` arguments, today.** It is a tripwire that
+/// catches a careless edit. It does not establish that the sampled child runs
+/// the funnel's argv, and **§12's domain-boundary requirement is unmet here**,
+/// which the row records rather than this doc pretending otherwise. The
+/// structural version — comparing what the funnel passes against what
+/// `sampled_command` passes, as values at run time — needs a seam in the
+/// parent's argv construction and is a deferred row.
+#[test]
+fn no_sampled_funnel_builds_its_argv_from_a_literal() {
+    // (function, how many `OsString::from(<expression>)` arguments it adds
+    // beyond its shared list, how many string literals its body holds at all,
+    // and what those literals are).
+    const SAMPLED: &[(&str, usize, usize, &str)] = &[
+        (
+            "pub fn add_worktree(",
+            1,
+            1,
+            "the commit is the dynamic argument, the path is a PathBuf; the one literal is \
+             the `operation: \"create\"` field of a Filesystem error, not a Git argument",
+        ),
+        (
+            "pub fn candidate_stage(",
+            2,
+            0,
+            "two dynamic arguments and no literal: `CANDIDATE_STAGE_MANIFEST_EXCLUSION` \
+             completed by the manifest's spelling, appended to the shared list only when an \
+             untracked, unignored regular file holds the manifest's name (`manifest_name`), \
+             which the sampler's populated worktree never does, so its child runs the list \
+             bare as the funnel does there; and `CANDIDATE_STAGE_MANIFEST_CLEAN_PATHSPEC` \
+             completed the same way, the argument of the separate `clean` child that removes \
+             the worker's manifest; the declared-resolution children it runs before the \
+             sampled `add -A` take their argv from `DeclaredResolution::argv`, whose fixed \
+             words are `RESOLUTION_ADD_ARGV` and `RESOLUTION_RM_ARGV`",
+        ),
+        (
+            "pub fn candidate_write_tree(",
+            0,
+            1,
+            "no dynamic argument; the one literal is the name closure 1's check before the \
+             write gives the read in its refusal (`answered_whole`, the external-prune \
+             follow-up), not a Git argument",
+        ),
+        (
+            "pub fn proposal_cherry_pick(",
+            1,
+            2,
+            "the commit to pick is the dynamic argument; the two literals are the argv of a \
+             SECOND, unsampled Git child, `git rev-parse HEAD`, which this funnel runs after \
+             the pick to read the proposal commit",
+        ),
+    ];
+    // CRLF normalized first: the Windows legs check this tree out with it,
+    // and `find("\n    }\n")` does not match `\r\n    }\r\n`. Measured — this
+    // census passed on Linux and panicked "the function ends" on the guest.
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
+            .expect("the funnel module's source")
+            .replace("\r\n", "\n");
+    for (signature, dynamic, literal, what) in SAMPLED {
+        let counts = sampled_argv_counts(&source, signature);
+        assert_eq!(
+            counts.from_literal, 0,
+            "`{signature}` builds {} Git argument(s) from a string literal; every fixed \
+                 argument belongs in the shared list the kill sampler reads, or the sampler \
+                 stops running the command the funnel runs",
+            counts.from_literal
+        );
+        assert_eq!(
+            counts.dynamic, *dynamic,
+            "`{signature}` adds {} dynamic Git argument(s), not {dynamic} ({what}); if that \
+                 is deliberate, `sampled_command` needs the same one",
+            counts.dynamic
+        );
+        // The literal count, which is what the two above do not see (PR #136
+        // pass 1, finding 3): `"--ignore-errors".into()` is a fixed Git
+        // argument beside the shared list and moves neither of them. Every
+        // literal a body holds is declared, so growing one — for an argument
+        // or for anything else — is a number that stops matching rather than
+        // a change nobody reads.
+        assert_eq!(
+            counts.literals, *literal,
+            "`{signature}` holds {} string literal(s), not {literal} ({what}); a literal \
+                 added here may be a Git argument the kill sampler does not run",
+            counts.literals
+        );
+    }
+}
+
 /// How many `OsString::from("…")` and how many `OsString::from(…)` the body of
 /// `signature` holds, in that order.
 ///
@@ -9359,7 +10053,7 @@ fn tally(observed: &[Option<ObjectResidue>]) -> (ClassHistogram, u32) {
 /// `OsString::from(` is most likely to be written.
 ///
 /// Takes the source as text so
-/// [`the_sampled_argv_census_counts_code_and_never_comments`] can drive it
+/// [`residue_and_locks::the_sampled_argv_census_counts_code_and_never_comments`] can drive it
 /// against an injected violation.
 fn sampled_argv_counts(source: &str, signature: &str) -> SampledArgvCounts {
     // **The extent is found structurally, the counting is not** (PR #136
@@ -10276,7 +10970,8 @@ const RUNG_SPIN_WITHIN: std::time::Duration = std::time::Duration::from_millis(2
 /// sampler's exact per-command firing count forbids, and it sleeps to
 /// within 4 ms of its aim, less than the 148.31 ms by which the macOS job's
 /// latest kill was late. `elapsed` and `sleep` are arguments so that the
-/// tests below can hand this a fake clock and a fake sleeper.
+/// tests in `residue_and_locks` and `kill_git_child_waits_out_its_rung_on_the_clock_and_sleeper_it_is_given`
+/// below can hand this a fake clock and a fake sleeper.
 fn wait_out_rung(
     after: std::time::Duration,
     mut elapsed: impl FnMut() -> std::time::Duration,
@@ -10435,7 +11130,9 @@ fn wait_out_rung_on_a_fake_clock(
 /// on the child's own clock asks it for a sleep before any reading of the
 /// fake clock, which it refuses at once. A launch pushed to the sampler's
 /// own log in place of the recorder leaves the test's `Vec` empty. The
-/// three tests above drive [`wait_out_rung`] itself, and stayed green with
+/// three tests in `residue_and_locks` (`a_rung_inside_the_spin_margin_is_never_slept`,
+/// `a_sleep_that_overshoots_inside_the_margin_does_not_make_the_kill_late`,
+/// `a_rung_already_passed_returns_without_waiting`) drive [`wait_out_rung`] itself, and stayed green with
 /// the first.
 ///
 /// The 735.527593 ms pass on the fake clock alone, so the launch's `fired`,
@@ -10744,6 +11441,187 @@ fn object_presence(base: &Path, id: &str) -> String {
         output.status,
         String::from_utf8_lossy(&output.stderr).trim()
     )
+}
+
+/// [`report_sample`] names what a failed sample left, each field of it: a
+/// slot built as `sample_site` builds one for `Object.ProposalCherryPick`,
+/// whose `HEAD` reflog ends in a torn line naming an object no repository
+/// holds, reported with a kill record and a refusal handed to it.
+///
+/// The reflog is written where the store binds the worktree's registration
+/// (`registration_of`), not where the report looks for it, so a report that
+/// read another reflog misses these bytes. The alive answer is asked twice,
+/// of a child spawned as a sampled child is that waits on its stdin, and
+/// then of the same child once it has ended, so neither a constant answer
+/// nor a dropped one passes: on Unix it is the child's process group that
+/// is asked, on Windows its job's active process count.
+#[test]
+fn the_census_sample_report_names_what_a_failed_sample_left() {
+    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+    let fixture = Fixture::created("sample-report");
+    let slot = sample_slot(site, &fixture, 0);
+    fixture
+        .manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("intent");
+    let path = fixture.manager.slot_path(&slot);
+    fixture
+        .manager
+        .add_worktree(&mut NoHooks, &slot, &fixture.head)
+        .expect("worktree");
+    populate_for_sampling(site, &path);
+    let reflog_file = super::fixture::registration_of(&fixture.manager, &path)
+        .join("logs")
+        .join("HEAD");
+
+    let zero = "0".repeat(40);
+    let missing = "0123456789abcdef0123456789abcdef01234567";
+    let head = &fixture.head;
+    // The last line is torn mid-entry, without its newline.
+    let reflog = format!(
+        "{zero} {head} upstroke tests <tests@upstroke.local> 1700000000 +0000\treset: moving to \
+         {head}\n{head} {missing} upstroke tests <tests@upstr"
+    );
+    write_file(&reflog_file, reflog.as_bytes());
+
+    // A child that lives until its stdin closes, spawned as a sampled child
+    // is: in a process group of its own on Unix, in a job of its own on
+    // Windows.
+    let mut waiting = SampledChild::command(
+        SampledChild::program(),
+        &path,
+        &["cat-file".to_owned(), "--batch".to_owned()],
+    );
+    waiting.stdin(Stdio::piped());
+    let live = SampledChild::spawn_command(waiting);
+    let pgid = live.pgid();
+    let mut kill = SampleKill {
+        launch: SampledLaunch {
+            argv: sampled_command(site, &fixture, &slot).0,
+            after: std::time::Duration::from_millis(3),
+            fired: Some(std::time::Duration::from_millis(5)),
+            kill_error: Some("a kill error handed to the report".to_owned()),
+            end: LaunchEnd::Failed(Some(7)),
+            group_ended: std::time::Duration::from_micros(250),
+        },
+        child: live,
+    };
+    // fsck's words, naming the missing object twice, a present one once, and
+    // a run of hex digits too short to be an id.
+    let refusal = format!(
+        "`git fsck --unreachable` failed (exit code 2): error: worktrees/s0/HEAD: invalid \
+         reflog entry {missing}\nerror: worktrees/s0/HEAD: invalid reflog entry {head}\n\
+         error: worktrees/s0/HEAD: invalid reflog entry {missing}\nerror: invalid reflog \
+         entry abc123"
+    );
+
+    // The file is not compared by name: Git may spell the path it prints
+    // otherwise than the store binds it (a resolved `/private/var` on macOS,
+    // `/` for `\` on Windows). These bytes are this reflog's alone, and the
+    // closing quote right after them is the torn line's end.
+    let report = report_sample(&fixture, &path, &kill, Some(&refusal));
+    assert!(
+        report.contains(&format!("all {} bytes of ", reflog.len()))
+            && report.contains(&format!(": \"{}\"", reflog.as_bytes().escape_ascii())),
+        "the report holds the reflog's bytes, its torn last line exactly as it is: {report}"
+    );
+    assert!(
+        report.contains(&format!("object {missing}: missing")),
+        "the report says the id the refusal names is missing: {report}"
+    );
+    assert!(
+        report.contains(&format!("object {head}: present")),
+        "the report says an id the refusal names that the repository holds is present: {report}"
+    );
+    assert_eq!(
+        (
+            report.matches(&format!("object {missing}")).count(),
+            report.matches("object ").count()
+        ),
+        (1, 2),
+        "each 40-digit id the refusal names is reported once, and nothing shorter is: {report}"
+    );
+    assert!(
+        report.contains("kill error: a kill error handed to the report;"),
+        "the report holds the kill error it was handed: {report}"
+    );
+    assert!(
+        report.contains(&format!("end: {:?};", LaunchEnd::Failed(Some(7)))),
+        "the report holds the LaunchEnd it was handed: {report}"
+    );
+    assert!(
+        report.contains(&format!(
+            "fired {:?}, {:?} past the {:?} rung it was aimed at",
+            std::time::Duration::from_millis(5),
+            std::time::Duration::from_millis(2),
+            std::time::Duration::from_millis(3)
+        )),
+        "the report holds when the kill fired against its rung: {report}"
+    );
+    // On Windows the count is git's to make, so only that it is a "yes" with
+    // a count is asserted while the child lives.
+    let alive_while_live = if cfg!(unix) {
+        format!("alive: yes: process group {pgid} still has a member")
+    } else {
+        format!("alive: yes: the job of pid {pgid} has an active process count of ")
+    };
+    assert!(
+        report.contains(&alive_while_live),
+        "the report answers whether a process of the sample is alive: {report}"
+    );
+
+    drop(kill.child.child.stdin.take());
+    // The sampler's own wait: the reap, then the group (Unix) or the job
+    // (Windows) awaited empty within `fixture::GROUP_END_BOUND`.
+    let status = kill.child.wait().expect("reap the waiting git child");
+    assert!(status.success(), "the waiting child ended {status:?}");
+    let ended = report_sample(&fixture, &path, &kill, None);
+    let alive_once_ended = if cfg!(unix) {
+        format!("alive: no: process group {pgid} has no member")
+    } else {
+        format!("alive: no: the job of pid {pgid} has an active process count of 0")
+    };
+    assert!(
+        ended.contains(&alive_once_ended),
+        "the alive answer is asked when the report is made: {ended}"
+    );
+    assert!(
+        !ended.contains("object "),
+        "without a refusal no object is named: {ended}"
+    );
+
+    // A reflog longer than the bound: its last bytes only.
+    let long = [
+        b"FIRST-BYTES".as_slice(),
+        [b'x'; REPORTED_REFLOG_BYTES].as_slice(),
+    ]
+    .concat();
+    write_file(&reflog_file, &long);
+    let report = report_sample(&fixture, &path, &kill, None);
+    assert!(
+        report.contains(&format!(
+            "the last {REPORTED_REFLOG_BYTES} of {} bytes of ",
+            long.len()
+        )) && report.contains(&format!(
+            ": \"{}\"",
+            long[long.len() - REPORTED_REFLOG_BYTES..].escape_ascii()
+        )) && !report.contains("FIRST-BYTES"),
+        "a longer reflog is reported by its last {REPORTED_REFLOG_BYTES} bytes: {report}"
+    );
+
+    let recovered = recover_sample(&fixture, &slot);
+    assert!(
+        matches!(recovered, Ok(true)),
+        "the slot recovers: {recovered:?}"
+    );
+    let gone = report_sample(&fixture, &path, &kill, None);
+    assert!(
+        gone.contains(&format!(
+            "HEAD reflog: absent: there is no slot at {}",
+            path.display()
+        )),
+        "a slot the recovery removed is reported absent: {gone}"
+    );
 }
 
 /// [`head_reflog`] reads a reflog whose path holds a byte no UTF-8 spells:
@@ -11666,24 +12544,6 @@ fn a_fan_out_this_process_cannot_read_is_an_inspection_error_not_an_absence() {
     );
 }
 
-// =======================================================================
-// A Git lock file a killed engine ref write left (PR8-CRASH-002)
-// =======================================================================
-
-/// A ref under this run's namespace, `refs/upstroke/runs/<run-id>/<name>`.
-fn run_ref(name: &str) -> String {
-    format!("{RUN_REF_ROOT}/{}/{name}", super::fixture::RUN_ID)
-}
-
-/// Where Git's files backend keeps the lock of `refname`, as
-/// `WorkspaceManager::ref_lock_path` spells it.
-fn lock_of(fixture: &Fixture, refname: &str) -> PathBuf {
-    fixture
-        .manager
-        .common_git_dir
-        .join(format!("{refname}.lock"))
-}
-
 // ---------------------------------------------------------------------------
 // #329: the tolerant registry access
 // (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §5 to §8 and its
@@ -11940,6 +12800,52 @@ fn unwritable(path: &Path) -> RestoreMode {
         );
     }
     restore
+}
+
+/// T6 at the Rust level: an add whose own registry phase fails once, naming
+/// the add's own entry, before Git takes its destination over, and then can
+/// pass. Git's prune of an add's entry before its `locked` exists is that
+/// failure ("could not open '.git/worktrees/<name>/locked' for writing"),
+/// executed at the Git level by design rounds 6 and 7 (`prune-own`); it needs a
+/// pause inside Git, so the suite reproduces the class with the store refusing
+/// the add's entry once ("could not create directory of
+/// '.git/worktrees/<name>'"). The destination is untouched, so the add is
+/// attempted again, and the store is made writable again only after the add
+/// has failed once (the handshake). The add waits to the production deadline
+/// (the record's §9.31, B14).
+#[cfg(unix)]
+#[test]
+fn an_add_whose_own_entry_cannot_be_made_once_succeeds_on_a_later_attempt() {
+    let fixture = Fixture::created("registry-own-entry-once");
+    let _deadline = super::RegistryDeadline::hold(
+        fixture.manager.common_git_dir(),
+        PRODUCTION_REGISTRY_DEADLINE,
+    );
+    let _alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let beta = fixture.task("beta", 1);
+    fixture
+        .manager
+        .write_intent(&mut NoHooks, &beta)
+        .expect("the intent");
+    let store = fixture.manager.common_git_dir().join("worktrees");
+    let common = fixture.manager.common_git_dir().to_path_buf();
+    let before = contended_attempts(&common);
+    let restore = unwritable(&store);
+    let restorer = {
+        let common = common.clone();
+        std::thread::spawn(move || {
+            let seen = await_contended(&common, before);
+            drop(restore);
+            seen
+        })
+    };
+    let path = fixture
+        .manager
+        .add_worktree(&mut NoHooks, &beta, &fixture.head)
+        .expect("the add passes once its own entry can be made");
+    let seen = restorer.join().expect("the restorer");
+    assert!(seen > before, "the add failed once before it passed");
+    assert!(path.join(".git").is_file(), "and checked the slot out");
 }
 
 /// T14 (FUB-D4-OWNENTRY) through the production add: a registration of
@@ -12624,6 +13530,53 @@ fn require_smudge_filter(fixture: &Fixture, driver: &str, smudge: &Path) {
     );
 }
 
+/// T23 (§7.8): a failure after Git took the destination over is refused, not
+/// returned and not attempted again. A prune of the add's entry after the
+/// takeover needs a pause inside Git and is executed at the Git level (§6.2,
+/// §7.3); the suite reproduces its end state with a required smudge filter that
+/// fails its first run only. The add refuses after one attempt, carrying the
+/// filter's failure; under option (i) it would be Git state after one attempt,
+/// and under option (ii′) Ok after two.
+#[cfg(unix)]
+#[test]
+fn a_failure_after_the_takeover_is_refused_not_returned_and_not_attempted_again() {
+    let fixture = Fixture::created("registry-after-takeover");
+    let _alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let marker = fixture.root.join("b329-filter-ran");
+    let script = fixture.root.join("b329-fails-once.sh");
+    executable(
+        &script,
+        &format!(
+            "#!/bin/sh\nif [ -e '{}' ]; then exec cat; fi\n: > '{}'\necho 'b329: the smudge \
+             filter refuses its first run' >&2\nexit 1\n",
+            marker.display(),
+            marker.display()
+        ),
+    );
+    require_smudge_filter(&fixture, "b329once", &script);
+    let beta = fixture.task("beta", 1);
+    fixture
+        .manager
+        .write_intent(&mut NoHooks, &beta)
+        .expect("the intent");
+    let common = fixture.manager.common_git_dir().to_path_buf();
+    let before = contended_attempts(&common);
+    let result = fixture
+        .manager
+        .add_worktree(&mut NoHooks, &beta, &fixture.head);
+    let message = registry_refusal(result, "an add whose checkout's filter failed once");
+    assert!(marker.exists(), "the filter ran, inside the add's checkout");
+    assert_eq!(
+        contended_attempts(&common),
+        before,
+        "one attempt, never attempted again"
+    );
+    assert!(
+        message.contains("1 attempt(s)") && message.contains("b329once"),
+        "it carries the filter's failure: {message}"
+    );
+}
+
 /// T9 at the manager (record §3.4): while R-X is held alone by another thread,
 /// as the torn-registration plan holds it, an add refuses within its deadline
 /// plus one backoff, with no Git child run and nothing left at its slot, and a
@@ -12722,6 +13675,24 @@ fn no_removal_prunes_another_processs_registration_and_the_store_goes_only_when_
         !store.exists(),
         "the last registration's removal took the emptied store"
     );
+}
+
+/// T5's census: no production argv of this module names `prune`. A tripwire
+/// over the production region's code lines; the witness above is the
+/// behaviour.
+#[test]
+fn no_production_argv_of_the_manager_names_prune() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
+            .expect("this module's source")
+            .replace("\r\n", "\n");
+    let region = crate::effects::production_region(&source);
+    let named: Vec<&str> = region
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .filter(|line| line.contains("\"prune\""))
+        .collect();
+    assert!(named.is_empty(), "{named:#?}");
 }
 
 // ---------------------------------------------------------------------------
@@ -13865,7 +14836,7 @@ impl EffectHooks for StopAt {
 /// scrubs stopped at the stop-th phase, then both again without injection,
 /// R-O1's assertion after every retry, and a completed run's phases exactly
 /// the frozen test's ten — on the frozen fixture or, with `earlier`, on its
-/// second-incarnation twin. The two tests below run one fixture each and
+/// second-incarnation twin. The two `r_o2_*` tests in `staging_and_scrub` run one fixture each and
 /// hold both to the same ten, so an earlier incarnation's instance costs no
 /// phase of its own.
 fn stop_a_cross_kind_scrub_at_every_phase(earlier: bool) {
@@ -14312,6 +15283,108 @@ fn assert_successor_intact(successor: &WorkspaceManager, checkout: &Path, c2: &s
     assert_eq!(git(checkout, &["rev-parse", "HEAD"]), c2, "HEAD REWRITTEN");
 }
 
+/// The DESC witness's **filter** route through the production funnels
+/// (the record, §3.3.3; at base, #329's `witness-locks-filter-base.log`): a
+/// dead incarnation's add is held in its checkout's smudge filter; the
+/// successor reclaims the slot, adds its own and writes the paid edits; the
+/// filter is released, the dead add's checkout fails, and its junk removal
+/// deletes its own paths by name. Under one name per slot that is the
+/// successor's registration and checkout; under per-incarnation instances it
+/// is the dead incarnation's own, already gone.
+#[cfg(unix)]
+#[test]
+fn desc_filter_route_a_dead_adds_junk_removal_cannot_reach_the_successors_slot() {
+    let fixture = Fixture::created("desc-filter-route");
+    let hold = fixture.root.join("hold");
+    create_dir(&hold);
+    let script = hold.join("filter.sh");
+    write_file(
+        &script,
+        format!(
+            "dir={dir}\n\
+             if mkdir \"$dir/claimed\" 2>/dev/null; then\n\
+             : > \"$dir/held\"\n\
+             n=0\n\
+             while [ ! -e \"$dir/release\" ] && [ \"$n\" -lt 6000 ]; do sleep 0.01; n=$((n+1)); done\n\
+             fi\n\
+             exec cat\n",
+            dir = sh_quoted(&hold)
+        )
+        .as_bytes(),
+    );
+    let (c1, c2) = filtered_commits(&fixture, &script);
+    let slot = fixture.task("alpha", 1);
+    let dead = of_incarnation(&fixture, "inc-0");
+    dead.write_intent(&mut NoHooks, &slot)
+        .expect("the dead incarnation's intent");
+    let dead_add = {
+        let (dead, slot) = (dead.clone(), slot.clone());
+        std::thread::spawn(move || dead.add_worktree(&mut NoHooks, &slot, &c1))
+    };
+    await_marker(
+        &hold.join("held"),
+        "the dead add's checkout reaching its filter",
+    );
+
+    let checkout = successor_takes_the_slot(&fixture.manager, &slot, &c2);
+    write_file(&hold.join("release"), b"");
+    let dead_outcome = dead_add.join().expect("the dead add's thread");
+    assert!(
+        dead_outcome.is_err(),
+        "the dead add's checkout lost its directory and failed: {dead_outcome:?}"
+    );
+    assert_successor_intact(&fixture.manager, &checkout, &c2);
+}
+
+/// The DESC witness's **helper** route (the record, §3.3.3; #329's
+/// `pr329-d3-reg-recreated` result): the dead add completes, but its filter
+/// started a helper that keeps the checkout's path and, once released, runs
+/// `git -C <that path> reset --hard HEAD` after the successor has re-taken
+/// the slot. Under one name per slot it resets the successor's checkout and
+/// the paid edits are lost; under per-incarnation instances the path it kept
+/// is the dead incarnation's own, which the successor's walk removed.
+#[cfg(unix)]
+#[test]
+fn desc_helper_route_a_dead_filters_late_helper_cannot_reach_the_successors_slot() {
+    let fixture = Fixture::created("desc-helper-route");
+    let hold = fixture.root.join("hold");
+    create_dir(&hold);
+    let script = hold.join("filter.sh");
+    write_file(
+        &script,
+        format!(
+            "dir={dir}\n\
+             if mkdir \"$dir/claimed\" 2>/dev/null; then\n\
+             top=\"$(pwd)\"\n\
+             ( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR\n\
+               n=0\n\
+               while [ ! -e \"$dir/release\" ] && [ \"$n\" -lt 6000 ]; do sleep 0.01; n=$((n+1)); done\n\
+               git -C \"$top\" reset -q --hard HEAD > \"$dir/helper.log\" 2>&1\n\
+               : > \"$dir/helper-done\" ) < /dev/null > /dev/null 2>&1 &\n\
+             fi\n\
+             exec cat\n",
+            dir = sh_quoted(&hold)
+        )
+        .as_bytes(),
+    );
+    let (c1, c2) = filtered_commits(&fixture, &script);
+    let slot = fixture.task("alpha", 1);
+    let dead = of_incarnation(&fixture, "inc-0");
+    dead.write_intent(&mut NoHooks, &slot)
+        .expect("the dead incarnation's intent");
+    dead.add_worktree(&mut NoHooks, &slot, &c1)
+        .expect("the dead add completes; its filter's helper lives on");
+    assert!(
+        hold.join("claimed").is_dir(),
+        "the filter started its helper"
+    );
+
+    let checkout = successor_takes_the_slot(&fixture.manager, &slot, &c2);
+    write_file(&hold.join("release"), b"");
+    await_marker(&hold.join("helper-done"), "the helper's late reset");
+    assert_successor_intact(&fixture.manager, &checkout, &c2);
+}
+
 /// P-2's helper: a dead incarnation in a process of its own. It adopts the
 /// parent's fixture, derives its manager under the incarnation the parent
 /// names, writes the slot's intent and dies inside the add at the phase the
@@ -14372,11 +15445,8 @@ fn instance_kill_child() {
 }
 
 const INSTANCE_KILL_ROOT: &str = "UPSTROKE_PR330_INSTANCE_KILL_ROOT";
-
 const INSTANCE_KILL_INCARNATION: &str = "UPSTROKE_PR330_INSTANCE_KILL_INCARNATION";
-
 const INSTANCE_KILL_PHASE: &str = "UPSTROKE_PR330_INSTANCE_KILL_PHASE";
-
 const INSTANCE_KILL_SLOT: &str = "UPSTROKE_PR330_INSTANCE_KILL_SLOT";
 
 /// The real `git` on this process's `PATH`, which P-3's stub hands on to.
@@ -14392,10 +15462,8 @@ fn real_git() -> PathBuf {
 
 #[cfg(unix)]
 const LATE_ADD_ROOT: &str = "UPSTROKE_PR330_LATE_ADD_ROOT";
-
 #[cfg(unix)]
 const LATE_ADD_HOLD: &str = "UPSTROKE_PR330_LATE_ADD_HOLD";
-
 #[cfg(unix)]
 const LATE_ADD_REAL_GIT: &str = "UPSTROKE_PR330_LATE_ADD_REAL_GIT";
 
@@ -15239,7 +16307,7 @@ const F_LINKED_BASE: &str = "UPSTROKE_TEST_F_LINKED_BASE";
 const F_LINKED_SEQUENCE: &str = "UPSTROKE_TEST_F_LINKED_SEQUENCE";
 
 /// The child of
-/// [`a_linked_registry_keeps_the_managers_guarded_reads_under_the_inherited_common_dir`]:
+/// [`staging_and_scrub::a_linked_registry_keeps_the_managers_guarded_reads_under_the_inherited_common_dir`]:
 /// one sequence, under the names its environment inherited, through the
 /// manager's own API. In the sequence with nothing inherited it plants the
 /// registry's link itself, after `derive` and before the slot is added.
@@ -15381,24 +16449,17 @@ fn pinned_target(target: &Path) -> PathBuf {
 /// private root, the case the child runs, and the run's canonical common
 /// directory, which the child's `GIT_COMMON_DIR` names.
 const PIN_ROOT: &str = "UPSTROKE_TEST_PIN_ROOT";
-
 const PIN_BASE: &str = "UPSTROKE_TEST_PIN_BASE";
-
 const PIN_PRIVATE: &str = "UPSTROKE_TEST_PIN_PRIVATE";
-
 const PIN_CASE: &str = "UPSTROKE_TEST_PIN_CASE";
-
 const PIN_COMMON: &str = "UPSTROKE_TEST_PIN_COMMON";
 
 /// The identity of the snapshot T-PIN-1's parent added, handed to its child:
 /// its name, its checkout and the commit its HEAD names, as the handle's own
 /// getters return them, and the handle as `Debug` renders it.
 const PIN_SNAPSHOT_NAME: &str = "UPSTROKE_TEST_PIN_SNAPSHOT_NAME";
-
 const PIN_SNAPSHOT_PATH: &str = "UPSTROKE_TEST_PIN_SNAPSHOT_PATH";
-
 const PIN_SNAPSHOT_HEAD: &str = "UPSTROKE_TEST_PIN_SNAPSHOT_HEAD";
-
 const PIN_SNAPSHOT_DEBUG: &str = "UPSTROKE_TEST_PIN_SNAPSHOT_DEBUG";
 
 /// Run pin child `test` for `case` over `fixture`, whose store
@@ -15646,6 +16707,71 @@ impl EffectHooks for LoseStoreAtBefore {
     }
 }
 
+/// T-PIN-1, the pinned store's removals: a store that was a link when the
+/// manager was derived has the registrations its removals bound deleted below
+/// the pinned target, a snapshot's and a task worktree's, and keeps the link,
+/// the target, and every entry no removal bound: another repository's
+/// registration beside them, and then the emptied target itself. The target is
+/// another repository's store, the adopted layout, and then a directory of no
+/// repository, since the pin is unconditional. The registrations are Git's
+/// own, made in this process over the ordinary store and moved with it
+/// ([`link_store_to`]), and the other repository is made here too, all before
+/// anything is inherited.
+///
+/// **Admission.** With nothing inherited, R5's start check refuses to derive a
+/// manager over either layout (R-C-REGISTRY part 1). Each layout's manager is
+/// therefore derived, and its removals made, in a [`pinned_store_removals_child`]
+/// that inherits the run's canonical common directory as an absolute
+/// `GIT_COMMON_DIR`, which the check admits (part 2). That the removals read no
+/// `GIT_COMMON_DIR` is a claim of their source, which these runs do not
+/// witness. The snapshot this process's `add_snapshot` returned is handed to
+/// the child by its identity, and the child removes it through
+/// `remove_snapshot`, on the handle it rebuilds from that identity.
+#[test]
+fn a_store_linked_before_derive_removes_only_its_bound_registrations_and_keeps_link_and_target() {
+    let mut cases: Vec<(String, Result<(), String>)> = Vec::new();
+    for (tag, repository) in PINNED_REMOVAL_LAYOUTS {
+        let fixture = Fixture::created(tag);
+        fixture.add_task(&mut NoHooks, "alpha", 1);
+        fixture.add_task(&mut NoHooks, "beta", 1);
+        let gate = fixture
+            .manager
+            .add_snapshot(
+                &mut NoHooks,
+                &SnapshotName::gates(0, 1, 1),
+                &SnapshotInput::Commit(oid(&fixture.head)),
+            )
+            .unwrap_or_else(|error| panic!("{tag}: the snapshot's add: {error}"));
+        let Slot::Snapshot { name } = gate.slot() else {
+            panic!("{tag}: a snapshot's slot is a snapshot slot: {gate:?}");
+        };
+        assert!(
+            gate.ephemeral().is_none(),
+            "{tag}: the snapshot of a commit names that existing commit: {gate:?}"
+        );
+        if repository {
+            let other = fixture.root.join("other");
+            create_dir(&other);
+            git(&other, &["init", "-q", "-b", "main"]);
+        }
+        link_store_to(&fixture, &pinned_removal_target(&fixture.root, repository));
+        let rendered = format!("{gate:?}");
+        let outcome = run_pin_child(
+            "pinned_store_removals_child",
+            &fixture,
+            tag,
+            &[
+                (PIN_SNAPSHOT_NAME, OsStr::new(name.as_str())),
+                (PIN_SNAPSHOT_PATH, gate.path().as_os_str()),
+                (PIN_SNAPSHOT_HEAD, OsStr::new(gate.head().as_str())),
+                (PIN_SNAPSHOT_DEBUG, OsStr::new(&rendered)),
+            ],
+        );
+        cases.push((tag.to_owned(), outcome));
+    }
+    report_cases(&cases);
+}
+
 /// T-PIN-1's two layouts, each with whether its target is another
 /// repository's store.
 const PINNED_REMOVAL_LAYOUTS: [(&str, bool); 2] =
@@ -15782,7 +16908,7 @@ const PIN_LOSS_CASES: [(&str, (StoreLoss, bool, &str)); 5] = [
 ];
 
 /// The child of
-/// [`a_pinned_store_lost_before_its_removal_refuses_before_the_checkout_is_touched`]:
+/// [`staging_and_scrub::a_pinned_store_lost_before_its_removal_refuses_before_the_checkout_is_touched`]:
 /// the case its parent names, over the store its parent linked. It derives the
 /// manager under the inherited value, then makes everything T-PIN-2 made after
 /// its derivation, in the same order, the loss and the removal among them, and
@@ -15953,7 +17079,7 @@ fn link_below_pinned_target_child() {
 }
 
 /// The child of
-/// [`a_pinned_target_exchanged_for_a_link_at_the_before_hook_refuses_the_removal`],
+/// [`staging_and_scrub::a_pinned_target_exchanged_for_a_link_at_the_before_hook_refuses_the_removal`],
 /// over the store its parent linked. It derives the manager under the
 /// inherited value, then makes everything T-PIN-4 made after its derivation, in
 /// the same order, and every one of its assertions.
@@ -16069,7 +17195,7 @@ fn a_store_linked_after_derive_refuses_the_removal_at_the_link() {
     }
 }
 
-/// The child of [`a_registration_rebound_under_a_pinned_store_keeps_its_admin_state`],
+/// The child of [`staging_and_scrub::a_registration_rebound_under_a_pinned_store_keeps_its_admin_state`],
 /// over the store its parent linked. It derives the manager under the
 /// inherited value, then makes everything T-PIN-6 made after its derivation, in
 /// the same order, and every one of its assertions.
@@ -16203,10 +17329,8 @@ fn store_link_target_appears_child() {
 /// sequence's `derive` must read.
 #[cfg(unix)]
 const CONTEXT_SEQUENCE: &str = "UPSTROKE_WORK_TREE_CONTEXT_SEQUENCE";
-
 #[cfg(unix)]
 const CONTEXT_ROOT: &str = "UPSTROKE_WORK_TREE_CONTEXT_ROOT";
-
 #[cfg(unix)]
 const CONTEXT_COMMON: &str = "UPSTROKE_WORK_TREE_CONTEXT_COMMON";
 
@@ -16809,7 +17933,7 @@ fn rooted(rest: &str) -> String {
     }
 }
 
-/// How a case of [`the_alternates_list_is_split_and_unquoted_exactly_as_git_does`]
+/// How a case of [`staging_and_scrub::the_alternates_list_is_split_and_unquoted_exactly_as_git_does`]
 /// ends.
 #[derive(Debug)]
 enum Classified {
@@ -16822,7 +17946,7 @@ enum Classified {
 }
 
 /// R-C-REGISTRY part 1's rule at the check itself (this head's function; the
-/// red/green rows are the `derive` witnesses below), over real directories,
+/// red/green rows are the `derive` witnesses in `tests.rs` and `staging_and_scrub`), over real directories,
 /// each layout under a common directory of its own. A link is a symbolic link
 /// on Unix and a junction on Windows ([`plant_directory_link`]), so the
 /// Windows legs execute the junction rows.
@@ -17154,7 +18278,9 @@ fn a_relative_object_directory_is_refused_before_the_store_beside_the_slot_is_wr
     );
 }
 
-/// The child of the three relative-name witnesses above: `derive` over the
+/// The child of `a_relative_object_directory_is_refused_before_the_store_beside_the_slot_is_written`
+/// above and `staging_and_scrub::{derive_refuses_each_relative_repository_wide_name_before_any_slot,
+/// derive_accepts_each_absolute_repository_wide_name}`: `derive` over the
 /// managed checkout the parent made, under the names its environment
 /// inherited, and, when the parent asked for it and nothing refused, the slot
 /// run.
@@ -17185,7 +18311,6 @@ fn relative_name_derive_helper() {
 /// The scope a `core_ignorecase_helper` child measures, and where it records
 /// that it ran.
 const IGNORECASE_SCOPE: &str = "UPSTROKE_D7_IGNORECASE_SCOPE";
-
 const IGNORECASE_MARKER: &str = "UPSTROKE_D7_IGNORECASE_MARKER";
 
 #[test]
@@ -17301,882 +18426,4 @@ fn core_ignorecase_helper() {
         }
         other => panic!("no scope `{other}`"),
     }
-}
-
-/// An integration snapshot **creates no object**, and two snapshot names in
-/// one repository are two live checkouts (`PR5-CONF-007`, `PR5-CONF-008`).
-///
-/// One function, two clauses of `workspace_candidates`, and neither had a
-/// witness — both mutations survived the whole suite:
-///
-/// * make the `SnapshotInput::Commit` arm fabricate an ephemeral commit and
-///   return it as the head, against "integration snapshots check out the
-///   proposal or head commit and **create no object**";
-/// * ignore the supplied `SnapshotName`, derive one slot from the judged
-///   tree and hand back the existing checkout on later calls, against "one
-///   snapshot for the gate set and one fresh snapshot per reviewer, **never
-///   reused across roles or attempts**".
-///
-/// The measured cause was the same for both: `SnapshotInput::Commit` and
-/// `SnapshotName::review` were **constructed nowhere in the crate**, and
-/// `add_snapshot`'s two callers each used a separate fixture, so no fixture
-/// ever held two snapshots alive at once. The recorded carry justification
-/// said a second live request needed orchestration "PR5's scope stops
-/// before"; it is two calls in one fixture, and here they are.
-/// `review-common`'s standing ruling is the general form: *"'No production
-/// caller' has a shelf life of one slice."*
-///
-/// The two axes are the *input variant* and the *name*, and this test is one
-/// test rather than two because the surviving pair is one function: every
-/// other `add_snapshot` call in the tree holds both constant at
-/// `Tree`/`gates(0, 1, 1)`.
-/// PR11's registry lock (the working record's R-X). Threads add and remove
-/// snapshots through their own clones of one manager, as the coordinator's
-/// pipelines do beside its task and staging worktrees: every removal prunes the
-/// repository's registry and every funnel enumerates it, and Git 2.43's registry
-/// is not safe against itself (`git worktree add` raced by `prune` or `list`
-/// fails, measured in the record's §8), so the lock is what keeps every cycle
-/// here from failing.
-///
-/// **Since #329 its accesses wait to the production deadline** (#329's record,
-/// §9.31, B14). Under the tolerant registry access they race each other's
-/// registry writes and are attempted again, and one attempt the platform
-/// makes slow must not spend the test build's 500 ms first.
-#[test]
-fn concurrent_snapshot_adds_and_removals_on_one_repository_never_fail() {
-    const THREADS: u32 = 4;
-    const ROUNDS: u32 = 30;
-
-    let fixture = Fixture::created("registry-lock");
-    let _deadline = super::RegistryDeadline::hold(
-        fixture.manager.common_git_dir(),
-        PRODUCTION_REGISTRY_DEADLINE,
-    );
-    let failures: Vec<String> = std::thread::scope(|scope| {
-        let workers: Vec<_> = (0..THREADS)
-            .map(|thread| {
-                let manager = fixture.manager.clone();
-                let head = fixture.head.clone();
-                scope.spawn(move || {
-                    let mut failures = Vec::new();
-                    for round in 1..=ROUNDS {
-                        let name = SnapshotName::gates(thread, 0, round);
-                        match manager.add_snapshot(
-                            &mut NoHooks,
-                            &name,
-                            &SnapshotInput::Commit(oid(&head)),
-                        ) {
-                            Ok(snapshot) => {
-                                if let Err(error) = manager.remove_snapshot(&mut NoHooks, &snapshot)
-                                {
-                                    failures.push(format!("removing {name}: {error}"));
-                                }
-                            }
-                            Err(error) => failures.push(format!("adding {name}: {error}")),
-                        }
-                    }
-                    failures
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|worker| worker.join().expect("a worker thread"))
-            .collect()
-    });
-    assert!(
-        failures.is_empty(),
-        "{} of {} add/remove cycles failed: {failures:#?}",
-        failures.len(),
-        THREADS * ROUNDS
-    );
-    assert!(
-        fixture.manager.intents().expect("intents").is_empty(),
-        "every snapshot went with its intent"
-    );
-    assert_eq!(
-        fixture
-            .manager
-            .worktree_records()
-            .expect("the registry enumerates")
-            .len(),
-        1,
-        "only the base checkout is still registered"
-    );
-}
-
-/// Review round 4's `R4-REG-1` (the PR11 record, §13): `LinkedChild::spawn`
-/// started the reader of the child's stdout before anything owned the child, so
-/// a reader thread the system could not create unwound past a bare
-/// `std::process::Child`, whose drop neither kills nor reaps, and the child
-/// outlived its failed constructor. The reader is refused for real here -- its
-/// builder asks for a stack no address space can map, so the thread's creation
-/// fails in the OS (`pthread_create` answers `EAGAIN`) -- and the constructor must
-/// unwind through the owner's drop, leaving nothing under the child's pid, not
-/// even a zombie. The child is given a name no test has, so it runs nothing and
-/// leaves nothing of its own. Unix, because what answers for a pid is
-/// `fixture::process_exists`; the construction is the same code on Windows.
-#[cfg(unix)]
-#[test]
-fn a_linked_child_whose_reader_cannot_be_started_is_killed_and_reaped() {
-    const NO_SUCH_TEST: &str = "workspace_manager::tests::no_test_is_named_this";
-    let scratch = scratch("linked-reader-refused");
-    let stderr = scratch.path().join("stderr.log");
-    let asked = std::cell::Cell::new(None);
-    let refusal = panic_message(|| {
-        drop(super::fixture::LinkedChild::spawn_with(
-            NO_SUCH_TEST,
-            &[],
-            &stderr,
-            |pid| {
-                asked.set(Some(pid));
-                crate::agent::proc::test_support::readiness::unstartable_reader()
-            },
-        ));
-    });
-    let pid = asked
-        .get()
-        .expect("the constructor spawned its child and asked for the child's reader");
-    let refusal = refusal.unwrap_or_else(|| {
-        panic!("the linked child {pid} was constructed although its reader could not be started")
-    });
-    let state = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            stat.rsplit_once(") ")
-                .and_then(|(_, rest)| rest.split(' ').next().map(str::to_owned))
-        })
-        .map_or_else(String::new, |state| format!(" (its state: {state})"));
-    assert!(
-        !super::fixture::process_exists(pid),
-        "the linked child {pid} outlived its failed constructor, neither killed nor reaped{state}; \
-         the constructor failed with: {refusal}"
-    );
-}
-
-/// Every name in the enumeration earns its place, and the measurement catches
-/// what no name list reaches (PR #271, rounds 3 and 4).
-///
-/// The neutralisation is only *exercised* when the control it removes is
-/// actually set, and CI sets none of them -- so without this grid a name could
-/// be dropped from [`without_ambient_replacement_controls`] and nothing would
-/// go red until a reviewer exported it, which is exactly how rounds 1 and 2
-/// were found.
-///
-/// **Each row is run three times, and the first run is why the other two mean
-/// anything** (round 4). [`Leg::Controlled`] establishes that the row's own
-/// dimension is replacement-live before the treatment goes in;
-/// [`Leg::Treated`] adds the treatment and nothing else, so a failure there is
-/// the row's; [`Leg::Neutralised`] sets the hostile values as an operator would
-/// and requires the neutralisation to win. A treated leg that ends in anything
-/// but `0` or [`REPLACEMENT_DISABLED_EXIT`] is a **setup failure** and is
-/// reported as one rather than counted as suppression -- a malformed
-/// configuration file makes `git` exit `128`, and a grid that reads that as
-/// evidence is a grid that passes for the wrong reason.
-///
-/// Every row is reported rather than the first failing one, because a grid that
-/// stops at row 3 tells a CI run's reader nothing about rows 4 to 12.
-///
-/// `HOME`, `XDG_CONFIG_HOME` and `GIT_TEMPLATE_DIR` are in the grid and in
-/// **neither** name list: the first two are closed by pinning
-/// `GIT_CONFIG_GLOBAL`, the third by a name of its own in
-/// `REPLACEMENT_CONTROLS_REMOVED`, and their treated legs fail in the
-/// measurement rather than in the name check. That is the half of the closure
-/// that does not depend on the enumeration being complete, and this is where it
-/// is witnessed doing the work.
-#[test]
-fn the_neutraliser_defeats_every_ambient_control_it_enumerates() {
-    let tree = scratch("replacement-controls");
-    let root = tree.path();
-    let rows = hostile_replacement_environments(root);
-    assert_eq!(
-        rows.len(),
-        12,
-        "one row per mechanism, plus the combination"
-    );
-
-    let mut wrong: Vec<String> = Vec::new();
-    let mut inert: Vec<&str> = Vec::new();
-    for row in &rows {
-        let name = row.name;
-        let controlled = run_replacement_control_probe(row, Leg::Controlled);
-        let attributable = controlled.code() == Some(0);
-        if !attributable {
-            wrong.push(format!(
-                "`{name}`: the controlled baseline for this row is not \
-                 replacement-live -- {} -- so nothing the treatment does below \
-                 is attributable to the treatment",
-                probe_outcome(controlled)
-            ));
-        }
-
-        let treated = run_replacement_control_probe(row, Leg::Treated);
-        match treated.code() {
-            Some(0) => {
-                if row.reach == Reach::EveryGit && attributable {
-                    wrong.push(format!(
-                        "`{name}` is not a control at all on this Git: the probe \
-                         passed with it set over a controlled baseline, so the \
-                         neutralised leg above it proves nothing"
-                    ));
-                }
-                inert.push(name);
-            }
-            Some(code) if code == REPLACEMENT_DISABLED_EXIT => {}
-            _ => wrong.push(format!(
-                "`{name}`: the treated leg neither observed a live read nor a \
-                 suppressed one -- {} -- and a setup that never ran is not \
-                 evidence that this row suppresses anything",
-                probe_outcome(treated)
-            )),
-        }
-
-        let neutralised = run_replacement_control_probe(row, Leg::Neutralised);
-        if !neutralised.success() {
-            wrong.push(format!(
-                "`{name}` survived the neutralisation: {}",
-                probe_outcome(neutralised)
-            ));
-        }
-    }
-    assert!(
-        wrong.is_empty(),
-        "the enumeration does not hold on this Git: {wrong:#?}"
-    );
-    assert!(
-        inert.len() < rows.len(),
-        "no row is a control on the Git running this suite, so this grid \
-         measured nothing at all"
-    );
-}
-
-/// A base handed to `derive` in its **8.3 spelling** is refused under the
-/// canonical spelling the manager holds, and the assertion the test above
-/// makes holds for it. On the hosted `windows-latest` lane every fixture under
-/// `TEMP` reaches `derive` through an 8.3 alias, because `TEMP` there is
-/// `C:\Users\RUNNER~1\…`; this builds the case on purpose, so a lane whose
-/// `TEMP` is spelled long runs it too.
-///
-/// The fixture's base and private root are re-spelled through
-/// `GetShortPathNameW`, the call that produces aliases like `RUNNER~1`, and a
-/// second manager is derived from the re-spelled pair, as `Fixture` derives
-/// its own on that lane. Four assertions, in the order a failure reads:
-///
-/// 1. **The 8.3 spelling is not the canonical one.** 8.3 name creation is a
-///    per-volume setting and is often off, and for a path none of whose
-///    components has an 8.3 name `GetShortPathNameW` answers the long
-///    spelling. Without this assertion, where that answer is the canonical
-///    spelling byte for byte, the test still fails, at assertion 3, but later
-///    and with a message that does not point at the volume; and where it
-///    differs from the canonical spelling only in ASCII case, assertion 3
-///    passes, because its `contains` is case-sensitive, and so does every
-///    assertion after it: the test passes with nothing re-spelled but case.
-///    So this fails first, naming the spellings, rather than passing or
-///    skipping: a skip is counted like a pass in the suite's own totals. It
-///    compares ignoring ASCII case, and must: with `!=`, a case-only answer
-///    passes it and the test is green without the case it exists for. The
-///    comparison is with the canonical spelling and not the fixture's,
-///    because where `TEMP` is already an alias, as on the hosted lane, the
-///    fixture's spelling is one too and re-spelling it need not change it.
-/// 2. **`derive` holds the canonical spelling**, not the 8.3 one it was
-///    handed.
-/// 3. **The assertion the test above made at `567c4b7f` fails here.** It is
-///    the control, with the 8.3 spelling standing where the fixture's stood:
-///    the refusal names its reason and does not carry that spelling.
-/// 4. **The assertion it makes now passes here**, through the same helper.
-#[cfg(windows)]
-#[test]
-fn a_base_derived_from_its_8dot3_spelling_is_refused_under_the_spelling_the_manager_holds() {
-    for (site, label) in [
-        (ObjectSite::SnapshotCommitTree, "snapshot"),
-        (ObjectSite::CandidateCommitTree, "candidate"),
-    ] {
-        let fixture = Fixture::created(&format!("commit-tree-8dot3-base-{label}"));
-        let canonical = strip_verbatim(fixture.base.canonicalize().expect("canonical base"));
-        let base = short_spelling(&fixture.base);
-        let private = short_spelling(&fixture.private);
-        assert!(
-            !base.as_os_str().eq_ignore_ascii_case(canonical.as_os_str()),
-            "{label}: GetShortPathNameW answered {} for {}, which is its canonical spelling {} \
-             but for ASCII case, so no component of it has an 8.3 alias and the case this test \
-             exists for cannot be built on this volume; a pass would pin nothing \
-             (`fsutil 8dot3name query <volume>` reports its setting)",
-            base.display(),
-            fixture.base.display(),
-            canonical.display()
-        );
-        let manager = WorkspaceManager::derive(&base, &private, super::fixture::RUN_ID, "inc-1")
-            .expect("derive the manager over the 8.3 spelling");
-        assert_eq!(
-            manager.base(),
-            canonical.as_path(),
-            "{label}: handed {}, derive must hold the canonical spelling",
-            base.display()
-        );
-
-        let victim = victim_clone(&fixture, "victim-repo");
-        let objects_before = all_objects(&victim);
-        let error =
-            exchange_the_base_at_a_commit_tree_funnel(&fixture, &manager, &base, site, &victim);
-        let message = refusal_of(&error);
-        assert!(
-            !(message.contains("the managed base is not a real directory")
-                && message.contains(&base.display().to_string())),
-            "{label}: the fixture-spelling assertion holds for {}, so the refusal carries the \
-             spelling derive was handed and this is not the case the test exists for: {message}",
-            base.display()
-        );
-        assert_the_refusal_names_the_held_base(label, &manager, &error);
-        assert_eq!(
-            all_objects(&victim),
-            objects_before,
-            "{label}: no object was written into the repository the link named"
-        );
-    }
-}
-
-/// The omission the table could not see: a primitive that acts through a Git
-/// working directory the table does not name.
-///
-/// One cell per primitive and candidate directory. At the `Before` hook the
-/// candidate's `.git` is renamed aside and replaced by [`NOT_A_REPOSITORY`],
-/// so a Git child running there exits `128`; the table predicts the outcome
-/// and the cell asserts it. A primitive that grows a Git child in a directory
-/// `Primitive::git_working_dirs` does not name fails its "still succeeds"
-/// cell, and one that stops running a child in a directory the table names
-/// fails its "fails" cell.
-///
-/// **The managed base cannot be probed this way for a primitive that runs a
-/// child in a slot checkout**, and those cells are skipped rather than
-/// guessed: a linked worktree's git dir *is* `<base>/.git/worktrees/<name>`,
-/// so renaming `<base>/.git` aside disables the slot's children too and the
-/// probe cannot tell the two apart. Every other cell is driven.
-#[test]
-fn no_primitive_acts_through_a_git_working_directory_the_table_does_not_name() {
-    let mut driven = 0_usize;
-    let mut skipped = 0_usize;
-    let mut absent = 0_usize;
-    for primitive in every_primitive() {
-        for candidate in Candidate::ALL {
-            let case = SubstitutionCase::new(primitive);
-            let sibling = case.sibling_checkout();
-            let Some(target) = case.candidate_path(*candidate, sibling.as_deref()) else {
-                absent += 1;
-                continue;
-            };
-            let named = candidate.named_by(primitive);
-            if *candidate == Candidate::ManagedBase
-                && primitive
-                    .git_working_dirs()
-                    .contains(&GitWorkingDirectory::SlotCheckout)
-            {
-                skipped += 1;
-                continue;
-            }
-            let mut hooks = PoisonAtBefore {
-                site: case.site,
-                target: target.clone(),
-            };
-
-            let outcome = case.run(&mut hooks);
-            if named {
-                assert!(
-                    outcome.is_err(),
-                    "{primitive:?}: the table names {candidate:?} as a working directory of its \
-                     Git children, and a child cannot have run in {} with no repository there",
-                    target.display()
-                );
-            } else {
-                outcome.unwrap_or_else(|error| {
-                    panic!(
-                        "{primitive:?}: the table does not name {candidate:?}, so nothing this \
-                         primitive does may depend on a repository at {}: {}",
-                        target.display(),
-                        refusal_of(&error)
-                    )
-                });
-            }
-            driven += 1;
-        }
-    }
-    assert_eq!(
-        (driven, skipped, absent),
-        (78, 5, 13),
-        "the matrix is sixteen primitives over {} candidates; a candidate or a working directory \
-         added to or dropped from the table changes these numbers",
-        Candidate::ALL.len()
-    );
-}
-
-/// **The fail-closed half, pinned so that no later simplification turns the
-/// repair fail-open:** a torn registration that no intent of this execution
-/// root names is never removed, skipped, scanned around or read as absent, and
-/// the reclaim refuses on Git's enumeration of it — the same refusal whichever
-/// order the reclaim removes worktrees and intents in.
-///
-/// Two shapes, each torn the way a killed `git worktree add` tears it: the
-/// user's own linked worktree outside the execution root, and a checkout in
-/// one of this root's slot namespaces that no intent names. The forced
-/// removal repairs only an administrative directory it has bound to the slot
-/// being removed, and an intent's removal only one bound to a slot another
-/// intent names (`PR5-RD-002-ENGINE-RECLAIM-LOOPS`), so neither is the
-/// reclaim's: both are left byte for byte, with their checkouts, and the
-/// reclaim's one intent outlives the refusal. The path reaches Git as the
-/// bytes it is, so a scratch root whose name no UTF-8 spells tears the
-/// registration of the checkout the test names and not of another.
-#[test]
-fn a_torn_registration_no_intent_names_still_refuses_the_reclaim() {
-    for shape in ["foreign", "unintended"] {
-        let fixture = Fixture::created(&format!("torn-unproved-{shape}"));
-        let alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
-        let torn = if shape == "foreign" {
-            fixture.root.join("user-worktree")
-        } else {
-            fixture.manager.slot_path(&fixture.task("charlie", 1))
-        };
-        git_os(
-            &fixture.base,
-            &[
-                OsStr::new("worktree"),
-                OsStr::new("add"),
-                OsStr::new("-q"),
-                OsStr::new("--detach"),
-                torn.as_os_str(),
-                OsStr::new(&fixture.head),
-            ],
-        );
-        let admin = tear_registration(&fixture.manager, &torn);
-        assert_enumeration_dies_on(&fixture, &admin);
-        let admin_before = tree_bytes(&admin);
-        let checkout_before = tree_bytes(&torn);
-
-        let message = refusal_of(
-            &fixture
-                .manager
-                .reclaim_intents(&mut NoHooks)
-                .expect_err("a torn registration no intent names refuses the reclaim"),
-        );
-        assert!(
-            message.contains("commondir"),
-            "{shape}: the refusal is Git's enumeration dying on the torn registration: {message}"
-        );
-        assert_eq!(
-            tree_bytes(&admin),
-            admin_before,
-            "{shape}: the torn registration is untouched"
-        );
-        assert_eq!(
-            tree_bytes(&torn),
-            checkout_before,
-            "{shape}: and so is its checkout"
-        );
-        assert!(
-            fixture.manager.intent_path(&alpha).exists(),
-            "{shape}: the refusal comes before the reclaim removes its intent"
-        );
-        assert_enumeration_dies_on(&fixture, &admin);
-    }
-}
-
-/// T6 at the Rust level: an add whose own registry phase fails once, naming
-/// the add's own entry, before Git takes its destination over, and then can
-/// pass. Git's prune of an add's entry before its `locked` exists is that
-/// failure ("could not open '.git/worktrees/<name>/locked' for writing"),
-/// executed at the Git level by design rounds 6 and 7 (`prune-own`); it needs a
-/// pause inside Git, so the suite reproduces the class with the store refusing
-/// the add's entry once ("could not create directory of
-/// '.git/worktrees/<name>'"). The destination is untouched, so the add is
-/// attempted again, and the store is made writable again only after the add
-/// has failed once (the handshake). The add waits to the production deadline
-/// (the record's §9.31, B14).
-#[cfg(unix)]
-#[test]
-fn an_add_whose_own_entry_cannot_be_made_once_succeeds_on_a_later_attempt() {
-    let fixture = Fixture::created("registry-own-entry-once");
-    let _deadline = super::RegistryDeadline::hold(
-        fixture.manager.common_git_dir(),
-        PRODUCTION_REGISTRY_DEADLINE,
-    );
-    let _alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
-    let beta = fixture.task("beta", 1);
-    fixture
-        .manager
-        .write_intent(&mut NoHooks, &beta)
-        .expect("the intent");
-    let store = fixture.manager.common_git_dir().join("worktrees");
-    let common = fixture.manager.common_git_dir().to_path_buf();
-    let before = contended_attempts(&common);
-    let restore = unwritable(&store);
-    let restorer = {
-        let common = common.clone();
-        std::thread::spawn(move || {
-            let seen = await_contended(&common, before);
-            drop(restore);
-            seen
-        })
-    };
-    let path = fixture
-        .manager
-        .add_worktree(&mut NoHooks, &beta, &fixture.head)
-        .expect("the add passes once its own entry can be made");
-    let seen = restorer.join().expect("the restorer");
-    assert!(seen > before, "the add failed once before it passed");
-    assert!(path.join(".git").is_file(), "and checked the slot out");
-}
-
-/// T23 (§7.8): a failure after Git took the destination over is refused, not
-/// returned and not attempted again. A prune of the add's entry after the
-/// takeover needs a pause inside Git and is executed at the Git level (§6.2,
-/// §7.3); the suite reproduces its end state with a required smudge filter that
-/// fails its first run only. The add refuses after one attempt, carrying the
-/// filter's failure; under option (i) it would be Git state after one attempt,
-/// and under option (ii′) Ok after two.
-#[cfg(unix)]
-#[test]
-fn a_failure_after_the_takeover_is_refused_not_returned_and_not_attempted_again() {
-    let fixture = Fixture::created("registry-after-takeover");
-    let _alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
-    let marker = fixture.root.join("b329-filter-ran");
-    let script = fixture.root.join("b329-fails-once.sh");
-    executable(
-        &script,
-        &format!(
-            "#!/bin/sh\nif [ -e '{}' ]; then exec cat; fi\n: > '{}'\necho 'b329: the smudge \
-             filter refuses its first run' >&2\nexit 1\n",
-            marker.display(),
-            marker.display()
-        ),
-    );
-    require_smudge_filter(&fixture, "b329once", &script);
-    let beta = fixture.task("beta", 1);
-    fixture
-        .manager
-        .write_intent(&mut NoHooks, &beta)
-        .expect("the intent");
-    let common = fixture.manager.common_git_dir().to_path_buf();
-    let before = contended_attempts(&common);
-    let result = fixture
-        .manager
-        .add_worktree(&mut NoHooks, &beta, &fixture.head);
-    let message = registry_refusal(result, "an add whose checkout's filter failed once");
-    assert!(marker.exists(), "the filter ran, inside the add's checkout");
-    assert_eq!(
-        contended_attempts(&common),
-        before,
-        "one attempt, never attempted again"
-    );
-    assert!(
-        message.contains("1 attempt(s)") && message.contains("b329once"),
-        "it carries the filter's failure: {message}"
-    );
-}
-
-/// T5's census: no production argv of this module names `prune`. A tripwire
-/// over the production region's code lines; the witness above is the
-/// behaviour.
-#[test]
-fn no_production_argv_of_the_manager_names_prune() {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
-            .expect("this module's source")
-            .replace("\r\n", "\n");
-    let region = crate::effects::production_region(&source);
-    let named: Vec<&str> = region
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .filter(|line| line.contains("\"prune\""))
-        .collect();
-    assert!(named.is_empty(), "{named:#?}");
-}
-
-/// No sampled funnel builds a Git argument from a literal (Fable's
-/// `PR5-CONF-004`).
-///
-/// Sharing the lists makes the *transcription* impossible.
-/// `command_internal_sub_effects` (ii) says the sampled child is "the Git
-/// child of the site", and a child spawned with a different argv is a
-/// different child however faithful the list is. The two axes are the *shared
-/// list* and the *call site that uses it*: sharing covers the first, and only
-/// reading the call sites can see the second.
-///
-/// # This is a tripwire, not a guarantee, and it says so
-///
-/// **Every claim this census used to make has been withdrawn**, over three
-/// frontier passes that each walked around it a different way (PR #136,
-/// findings `PR136-P3-SAMPLED-ARGV-CENSUS-IS-FAIL-OPEN`,
-/// `PR136-PASS2-P1-CENSUS-EXTENT-FORGED-BY-A-LITERAL` and
-/// `PR136-PASS3-P1-CENSUS-EXTENT-FORGED-BY-A-DECOY`). A census over source
-/// text cannot hold a behaviour claim, and this one has now been shown not to
-/// three times:
-///
-/// * a sibling spelling: `argv.push("--ignore-errors".into())` adds a fixed
-///   Git argument and moves neither `OsString::from` count;
-/// * a false boundary: a raw string holding a line of four spaces and a brace
-///   ended the body early, so the declared counts were satisfied by what was
-///   injected before the cut;
-/// * a decoy: the scan takes the **first global** `.find` of the signature and
-///   never proves the match is in `impl WorkspaceManager`, so an earlier
-///   method of that name with an empty body on another type absorbs it while
-///   the real one grows an argument.
-///
-/// The first two are closed — literals are counted, the extent comes from the
-/// blanked text. **The third is not, and no third repair is being attempted**:
-/// two passes produced two forgeries, and a third piece of machinery in the
-/// same place is what this pull request stopped doing.
-///
-/// So what it asserts is exactly this and nothing more: **these four funnel
-/// bodies contain no inline literal Git argument, and hold the declared number
-/// of literals and `OsString::from` arguments, today.** It is a tripwire that
-/// catches a careless edit. It does not establish that the sampled child runs
-/// the funnel's argv, and **§12's domain-boundary requirement is unmet here**,
-/// which the row records rather than this doc pretending otherwise. The
-/// structural version — comparing what the funnel passes against what
-/// `sampled_command` passes, as values at run time — needs a seam in the
-/// parent's argv construction and is a deferred row.
-#[test]
-fn no_sampled_funnel_builds_its_argv_from_a_literal() {
-    // (function, how many `OsString::from(<expression>)` arguments it adds
-    // beyond its shared list, how many string literals its body holds at all,
-    // and what those literals are).
-    const SAMPLED: &[(&str, usize, usize, &str)] = &[
-        (
-            "pub fn add_worktree(",
-            1,
-            1,
-            "the commit is the dynamic argument, the path is a PathBuf; the one literal is \
-             the `operation: \"create\"` field of a Filesystem error, not a Git argument",
-        ),
-        (
-            "pub fn candidate_stage(",
-            2,
-            0,
-            "two dynamic arguments and no literal: `CANDIDATE_STAGE_MANIFEST_EXCLUSION` \
-             completed by the manifest's spelling, appended to the shared list only when an \
-             untracked, unignored regular file holds the manifest's name (`manifest_name`), \
-             which the sampler's populated worktree never does, so its child runs the list \
-             bare as the funnel does there; and `CANDIDATE_STAGE_MANIFEST_CLEAN_PATHSPEC` \
-             completed the same way, the argument of the separate `clean` child that removes \
-             the worker's manifest; the declared-resolution children it runs before the \
-             sampled `add -A` take their argv from `DeclaredResolution::argv`, whose fixed \
-             words are `RESOLUTION_ADD_ARGV` and `RESOLUTION_RM_ARGV`",
-        ),
-        (
-            "pub fn candidate_write_tree(",
-            0,
-            1,
-            "no dynamic argument; the one literal is the name closure 1's check before the \
-             write gives the read in its refusal (`answered_whole`, the external-prune \
-             follow-up), not a Git argument",
-        ),
-        (
-            "pub fn proposal_cherry_pick(",
-            1,
-            2,
-            "the commit to pick is the dynamic argument; the two literals are the argv of a \
-             SECOND, unsampled Git child, `git rev-parse HEAD`, which this funnel runs after \
-             the pick to read the proposal commit",
-        ),
-    ];
-    // CRLF normalized first: the Windows legs check this tree out with it,
-    // and `find("\n    }\n")` does not match `\r\n    }\r\n`. Measured — this
-    // census passed on Linux and panicked "the function ends" on the guest.
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
-            .expect("the funnel module's source")
-            .replace("\r\n", "\n");
-    for (signature, dynamic, literal, what) in SAMPLED {
-        let counts = sampled_argv_counts(&source, signature);
-        assert_eq!(
-            counts.from_literal, 0,
-            "`{signature}` builds {} Git argument(s) from a string literal; every fixed \
-                 argument belongs in the shared list the kill sampler reads, or the sampler \
-                 stops running the command the funnel runs",
-            counts.from_literal
-        );
-        assert_eq!(
-            counts.dynamic, *dynamic,
-            "`{signature}` adds {} dynamic Git argument(s), not {dynamic} ({what}); if that \
-                 is deliberate, `sampled_command` needs the same one",
-            counts.dynamic
-        );
-        // The literal count, which is what the two above do not see (PR #136
-        // pass 1, finding 3): `"--ignore-errors".into()` is a fixed Git
-        // argument beside the shared list and moves neither of them. Every
-        // literal a body holds is declared, so growing one — for an argument
-        // or for anything else — is a number that stops matching rather than
-        // a change nobody reads.
-        assert_eq!(
-            counts.literals, *literal,
-            "`{signature}` holds {} string literal(s), not {literal} ({what}); a literal \
-                 added here may be a Git argument the kill sampler does not run",
-            counts.literals
-        );
-    }
-}
-
-/// The DESC witness's **filter** route through the production funnels
-/// (the record, §3.3.3; at base, #329's `witness-locks-filter-base.log`): a
-/// dead incarnation's add is held in its checkout's smudge filter; the
-/// successor reclaims the slot, adds its own and writes the paid edits; the
-/// filter is released, the dead add's checkout fails, and its junk removal
-/// deletes its own paths by name. Under one name per slot that is the
-/// successor's registration and checkout; under per-incarnation instances it
-/// is the dead incarnation's own, already gone.
-#[cfg(unix)]
-#[test]
-fn desc_filter_route_a_dead_adds_junk_removal_cannot_reach_the_successors_slot() {
-    let fixture = Fixture::created("desc-filter-route");
-    let hold = fixture.root.join("hold");
-    create_dir(&hold);
-    let script = hold.join("filter.sh");
-    write_file(
-        &script,
-        format!(
-            "dir={dir}\n\
-             if mkdir \"$dir/claimed\" 2>/dev/null; then\n\
-             : > \"$dir/held\"\n\
-             n=0\n\
-             while [ ! -e \"$dir/release\" ] && [ \"$n\" -lt 6000 ]; do sleep 0.01; n=$((n+1)); done\n\
-             fi\n\
-             exec cat\n",
-            dir = sh_quoted(&hold)
-        )
-        .as_bytes(),
-    );
-    let (c1, c2) = filtered_commits(&fixture, &script);
-    let slot = fixture.task("alpha", 1);
-    let dead = of_incarnation(&fixture, "inc-0");
-    dead.write_intent(&mut NoHooks, &slot)
-        .expect("the dead incarnation's intent");
-    let dead_add = {
-        let (dead, slot) = (dead.clone(), slot.clone());
-        std::thread::spawn(move || dead.add_worktree(&mut NoHooks, &slot, &c1))
-    };
-    await_marker(
-        &hold.join("held"),
-        "the dead add's checkout reaching its filter",
-    );
-
-    let checkout = successor_takes_the_slot(&fixture.manager, &slot, &c2);
-    write_file(&hold.join("release"), b"");
-    let dead_outcome = dead_add.join().expect("the dead add's thread");
-    assert!(
-        dead_outcome.is_err(),
-        "the dead add's checkout lost its directory and failed: {dead_outcome:?}"
-    );
-    assert_successor_intact(&fixture.manager, &checkout, &c2);
-}
-
-/// The DESC witness's **helper** route (the record, §3.3.3; #329's
-/// `pr329-d3-reg-recreated` result): the dead add completes, but its filter
-/// started a helper that keeps the checkout's path and, once released, runs
-/// `git -C <that path> reset --hard HEAD` after the successor has re-taken
-/// the slot. Under one name per slot it resets the successor's checkout and
-/// the paid edits are lost; under per-incarnation instances the path it kept
-/// is the dead incarnation's own, which the successor's walk removed.
-#[cfg(unix)]
-#[test]
-fn desc_helper_route_a_dead_filters_late_helper_cannot_reach_the_successors_slot() {
-    let fixture = Fixture::created("desc-helper-route");
-    let hold = fixture.root.join("hold");
-    create_dir(&hold);
-    let script = hold.join("filter.sh");
-    write_file(
-        &script,
-        format!(
-            "dir={dir}\n\
-             if mkdir \"$dir/claimed\" 2>/dev/null; then\n\
-             top=\"$(pwd)\"\n\
-             ( unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR\n\
-               n=0\n\
-               while [ ! -e \"$dir/release\" ] && [ \"$n\" -lt 6000 ]; do sleep 0.01; n=$((n+1)); done\n\
-               git -C \"$top\" reset -q --hard HEAD > \"$dir/helper.log\" 2>&1\n\
-               : > \"$dir/helper-done\" ) < /dev/null > /dev/null 2>&1 &\n\
-             fi\n\
-             exec cat\n",
-            dir = sh_quoted(&hold)
-        )
-        .as_bytes(),
-    );
-    let (c1, c2) = filtered_commits(&fixture, &script);
-    let slot = fixture.task("alpha", 1);
-    let dead = of_incarnation(&fixture, "inc-0");
-    dead.write_intent(&mut NoHooks, &slot)
-        .expect("the dead incarnation's intent");
-    dead.add_worktree(&mut NoHooks, &slot, &c1)
-        .expect("the dead add completes; its filter's helper lives on");
-    assert!(
-        hold.join("claimed").is_dir(),
-        "the filter started its helper"
-    );
-
-    let checkout = successor_takes_the_slot(&fixture.manager, &slot, &c2);
-    write_file(&hold.join("release"), b"");
-    await_marker(&hold.join("helper-done"), "the helper's late reset");
-    assert_successor_intact(&fixture.manager, &checkout, &c2);
-}
-
-/// T-PIN-1, the pinned store's removals: a store that was a link when the
-/// manager was derived has the registrations its removals bound deleted below
-/// the pinned target, a snapshot's and a task worktree's, and keeps the link,
-/// the target, and every entry no removal bound: another repository's
-/// registration beside them, and then the emptied target itself. The target is
-/// another repository's store, the adopted layout, and then a directory of no
-/// repository, since the pin is unconditional. The registrations are Git's
-/// own, made in this process over the ordinary store and moved with it
-/// ([`link_store_to`]), and the other repository is made here too, all before
-/// anything is inherited.
-///
-/// **Admission.** With nothing inherited, R5's start check refuses to derive a
-/// manager over either layout (R-C-REGISTRY part 1). Each layout's manager is
-/// therefore derived, and its removals made, in a [`pinned_store_removals_child`]
-/// that inherits the run's canonical common directory as an absolute
-/// `GIT_COMMON_DIR`, which the check admits (part 2). That the removals read no
-/// `GIT_COMMON_DIR` is a claim of their source, which these runs do not
-/// witness. The snapshot this process's `add_snapshot` returned is handed to
-/// the child by its identity, and the child removes it through
-/// `remove_snapshot`, on the handle it rebuilds from that identity.
-#[test]
-fn a_store_linked_before_derive_removes_only_its_bound_registrations_and_keeps_link_and_target() {
-    let mut cases: Vec<(String, Result<(), String>)> = Vec::new();
-    for (tag, repository) in PINNED_REMOVAL_LAYOUTS {
-        let fixture = Fixture::created(tag);
-        fixture.add_task(&mut NoHooks, "alpha", 1);
-        fixture.add_task(&mut NoHooks, "beta", 1);
-        let gate = fixture
-            .manager
-            .add_snapshot(
-                &mut NoHooks,
-                &SnapshotName::gates(0, 1, 1),
-                &SnapshotInput::Commit(oid(&fixture.head)),
-            )
-            .unwrap_or_else(|error| panic!("{tag}: the snapshot's add: {error}"));
-        let Slot::Snapshot { name } = gate.slot() else {
-            panic!("{tag}: a snapshot's slot is a snapshot slot: {gate:?}");
-        };
-        assert!(
-            gate.ephemeral().is_none(),
-            "{tag}: the snapshot of a commit names that existing commit: {gate:?}"
-        );
-        if repository {
-            let other = fixture.root.join("other");
-            create_dir(&other);
-            git(&other, &["init", "-q", "-b", "main"]);
-        }
-        link_store_to(&fixture, &pinned_removal_target(&fixture.root, repository));
-        let rendered = format!("{gate:?}");
-        let outcome = run_pin_child(
-            "pinned_store_removals_child",
-            &fixture,
-            tag,
-            &[
-                (PIN_SNAPSHOT_NAME, OsStr::new(name.as_str())),
-                (PIN_SNAPSHOT_PATH, gate.path().as_os_str()),
-                (PIN_SNAPSHOT_HEAD, OsStr::new(gate.head().as_str())),
-                (PIN_SNAPSHOT_DEBUG, OsStr::new(&rendered)),
-            ],
-        );
-        cases.push((tag.to_owned(), outcome));
-    }
-    report_cases(&cases);
 }

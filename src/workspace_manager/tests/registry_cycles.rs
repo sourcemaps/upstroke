@@ -200,7 +200,9 @@ fn the_final_attempt_follows_an_attempt_the_deadline_passed_during() {
 
 /// T4: `contended_attempts` counts exactly the `Attempt` answers: two of them,
 /// then a `Return`, count two; an `Undecidable` and a `Return` count nothing
-/// (the two tests above). On its repository's test clock (the record's §9.33,
+/// (`a_registry_access_passes_two_failures_and_returns_the_success_after_them` above and
+/// `residue_and_locks::a_registry_access_returns_a_vetoed_failure_unchanged_after_one_attempt`).
+/// On its repository's test clock (the record's §9.33,
 /// B16), so its attempts begin before the deadline however the host schedules
 /// them; wall time is its containment.
 #[test]
@@ -1250,8 +1252,8 @@ fn both_builders_carry_the_engine_switch_set_and_its_bindings() {
 /// `PATH_MAX - 40`, 220, by `strlen`, so the add's budget is counted in UTF-8
 /// bytes of the path as Git for Windows renders it — no verbatim prefix, `/`
 /// separators — and not in characters. Pinned on every platform over the
-/// rendering; the native add is
-/// `staging_scrub::a_git_dir_over_the_byte_budget_is_refused_before_any_registry_access_on_windows`.
+/// rendering; the native add is the Windows test
+/// `staging_and_scrub::a_git_dir_over_the_byte_budget_is_refused_before_any_registry_access_on_windows`.
 #[test]
 fn the_windows_git_dir_budget_counts_utf8_bytes_of_the_path_git_for_windows_is_handed() {
     use crate::runner::host::GitdirRule;

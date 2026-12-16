@@ -226,86 +226,6 @@ fn sampled_git_decision_refuses_launchers_on_a_windows_host() {
     );
 }
 
-/// [`SampledChild::program`] is [`super::fixture::sampled_git`]'s: on
-/// Windows the real `<MinGW prefix>\bin\git.exe` (`mingw64`, or `ucrt64` on
-/// newer images), and `git` by name elsewhere.
-#[test]
-fn sampled_git_child_runs_the_resolved_real_git_on_windows() {
-    let program = SampledChild::program();
-    assert_eq!(program, super::fixture::sampled_git());
-    if cfg!(windows) {
-        // The MinGW prefix varies by Git for Windows build (CI's hosted image used `ucrt64`);
-        // `cmd\git.exe` and the Git root's `bin\git.exe` are launchers and fail this check.
-        assert!(
-            is_mingw_real_git(program),
-            "the census sampler runs {program:?}, not the real git"
-        );
-    } else {
-        assert_eq!(program, Path::new("git"));
-    }
-}
-
-/// A sampled git's own children die with its kill, on every platform: git
-/// runs an alias whose shell writes `started`, then waits on its stdin, then
-/// writes `late`; once `started` exists the child is killed, its stdin is
-/// then closed, and after the wait `late` does not exist. On Unix the
-/// process-group kill passes it and a kill of the direct child alone
-/// (`Child::kill`) fails it, because the surviving shell reads end-of-file
-/// and writes `late` before the group empties, and the wait awaits that; on
-/// Windows it is what shows the job's kill reaches what git started.
-///
-/// The alias holds no quote of its own: bare words, `;` and `>` mean the
-/// same to Git for Windows' `sh` and to a Unix `sh`, and an argument with no
-/// quote in it passes through Windows' command line back to git unchanged.
-#[test]
-fn a_sampled_childs_own_children_die_with_its_kill() {
-    let tree = scratch("sampled-git-own-children");
-    let repository = tree.path();
-    git(repository, &["init", "-q"]);
-    let started = repository.join("started");
-    let late = repository.join("late");
-    let mut command = SampledChild::command(
-        SampledChild::program(),
-        repository,
-        &[
-            "-c".to_owned(),
-            "alias.hold=!echo started > started; read hold; echo late > late".to_owned(),
-            "hold".to_owned(),
-        ],
-    );
-    command.stdin(Stdio::piped());
-    let mut child = SampledChild::spawn_command(command);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let mut seen = started.exists();
-    while !seen && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        seen = started.exists();
-    }
-    // Killed and reaped whether or not the shell got going, so a failure
-    // below leaves nothing running. Its stdin is closed between the two: a
-    // shell the kill missed reads end-of-file there and writes `late`, and
-    // the wait does not end until every process git started is gone.
-    let killed = child.kill();
-    drop(child.child.stdin.take());
-    let status = child.wait().expect("reap the sampled git child");
-    assert!(
-        seen,
-        "the alias's shell never wrote {} within 60 s; git ended {status:?}",
-        started.display()
-    );
-    assert!(
-        !late.exists(),
-        "{} exists: a process the sampled git started outlived its kill (the kill answered \
-         {killed:?})",
-        late.display()
-    );
-    assert_eq!(
-        launch_end(&status),
-        LaunchEnd::Killed,
-        "the sampled git ended {status:?}, not by the kill (the kill answered {killed:?})"
-    );
-}
-
 /// The tripwire's own controls: what it does catch, and one thing it does not.
 ///
 /// The first violation is the one the census was written for — a fixed Git
@@ -469,7 +389,9 @@ fn a_rung_already_passed_returns_without_waiting() {
 /// 101.687310 ms short of the rung, inside the 250 ms margin, and the spin
 /// carries the clock the rest of the way.
 ///
-/// The two tests above that sleep start their clocks at zero, where what is
+/// `a_sleep_that_overshoots_inside_the_margin_does_not_make_the_kill_late` above
+/// and `kill_git_child_waits_out_its_rung_on_the_clock_and_sleeper_it_is_given`
+/// in `tests.rs` both start their clocks at zero, where what is
 /// left is the whole rung, so a sleep planned from the whole rung passed
 /// them both. From 200 ms in, that sleep returns 98.312690 ms past the rung,
 /// and this test fails on it.
@@ -494,187 +416,6 @@ fn a_wait_begun_part_way_into_its_rung_sleeps_only_for_what_is_left() {
         late < RUNG_TEST_TICK,
         "the wait for {rung:?} from a clock at {start:?} returned at {returned:?}, {late:?} \
          after the rung: the kill after it would fire that late"
-    );
-}
-
-/// [`report_sample`] names what a failed sample left, each field of it: a
-/// slot built as `sample_site` builds one for `Object.ProposalCherryPick`,
-/// whose `HEAD` reflog ends in a torn line naming an object no repository
-/// holds, reported with a kill record and a refusal handed to it.
-///
-/// The reflog is written where the store binds the worktree's registration
-/// (`registration_of`), not where the report looks for it, so a report that
-/// read another reflog misses these bytes. The alive answer is asked twice,
-/// of a child spawned as a sampled child is that waits on its stdin, and
-/// then of the same child once it has ended, so neither a constant answer
-/// nor a dropped one passes: on Unix it is the child's process group that
-/// is asked, on Windows its job's active process count.
-#[test]
-fn the_census_sample_report_names_what_a_failed_sample_left() {
-    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
-    let fixture = Fixture::created("sample-report");
-    let slot = sample_slot(site, &fixture, 0);
-    fixture
-        .manager
-        .write_intent(&mut NoHooks, &slot)
-        .expect("intent");
-    let path = fixture.manager.slot_path(&slot);
-    fixture
-        .manager
-        .add_worktree(&mut NoHooks, &slot, &fixture.head)
-        .expect("worktree");
-    populate_for_sampling(site, &path);
-    let reflog_file = super::fixture::registration_of(&fixture.manager, &path)
-        .join("logs")
-        .join("HEAD");
-
-    let zero = "0".repeat(40);
-    let missing = "0123456789abcdef0123456789abcdef01234567";
-    let head = &fixture.head;
-    // The last line is torn mid-entry, without its newline.
-    let reflog = format!(
-        "{zero} {head} upstroke tests <tests@upstroke.local> 1700000000 +0000\treset: moving to \
-         {head}\n{head} {missing} upstroke tests <tests@upstr"
-    );
-    write_file(&reflog_file, reflog.as_bytes());
-
-    // A child that lives until its stdin closes, spawned as a sampled child
-    // is: in a process group of its own on Unix, in a job of its own on
-    // Windows.
-    let mut waiting = SampledChild::command(
-        SampledChild::program(),
-        &path,
-        &["cat-file".to_owned(), "--batch".to_owned()],
-    );
-    waiting.stdin(Stdio::piped());
-    let live = SampledChild::spawn_command(waiting);
-    let pgid = live.pgid();
-    let mut kill = SampleKill {
-        launch: SampledLaunch {
-            argv: sampled_command(site, &fixture, &slot).0,
-            after: std::time::Duration::from_millis(3),
-            fired: Some(std::time::Duration::from_millis(5)),
-            kill_error: Some("a kill error handed to the report".to_owned()),
-            end: LaunchEnd::Failed(Some(7)),
-            group_ended: std::time::Duration::from_micros(250),
-        },
-        child: live,
-    };
-    // fsck's words, naming the missing object twice, a present one once, and
-    // a run of hex digits too short to be an id.
-    let refusal = format!(
-        "`git fsck --unreachable` failed (exit code 2): error: worktrees/s0/HEAD: invalid \
-         reflog entry {missing}\nerror: worktrees/s0/HEAD: invalid reflog entry {head}\n\
-         error: worktrees/s0/HEAD: invalid reflog entry {missing}\nerror: invalid reflog \
-         entry abc123"
-    );
-
-    // The file is not compared by name: Git may spell the path it prints
-    // otherwise than the store binds it (a resolved `/private/var` on macOS,
-    // `/` for `\` on Windows). These bytes are this reflog's alone, and the
-    // closing quote right after them is the torn line's end.
-    let report = report_sample(&fixture, &path, &kill, Some(&refusal));
-    assert!(
-        report.contains(&format!("all {} bytes of ", reflog.len()))
-            && report.contains(&format!(": \"{}\"", reflog.as_bytes().escape_ascii())),
-        "the report holds the reflog's bytes, its torn last line exactly as it is: {report}"
-    );
-    assert!(
-        report.contains(&format!("object {missing}: missing")),
-        "the report says the id the refusal names is missing: {report}"
-    );
-    assert!(
-        report.contains(&format!("object {head}: present")),
-        "the report says an id the refusal names that the repository holds is present: {report}"
-    );
-    assert_eq!(
-        (
-            report.matches(&format!("object {missing}")).count(),
-            report.matches("object ").count()
-        ),
-        (1, 2),
-        "each 40-digit id the refusal names is reported once, and nothing shorter is: {report}"
-    );
-    assert!(
-        report.contains("kill error: a kill error handed to the report;"),
-        "the report holds the kill error it was handed: {report}"
-    );
-    assert!(
-        report.contains(&format!("end: {:?};", LaunchEnd::Failed(Some(7)))),
-        "the report holds the LaunchEnd it was handed: {report}"
-    );
-    assert!(
-        report.contains(&format!(
-            "fired {:?}, {:?} past the {:?} rung it was aimed at",
-            std::time::Duration::from_millis(5),
-            std::time::Duration::from_millis(2),
-            std::time::Duration::from_millis(3)
-        )),
-        "the report holds when the kill fired against its rung: {report}"
-    );
-    // On Windows the count is git's to make, so only that it is a "yes" with
-    // a count is asserted while the child lives.
-    let alive_while_live = if cfg!(unix) {
-        format!("alive: yes: process group {pgid} still has a member")
-    } else {
-        format!("alive: yes: the job of pid {pgid} has an active process count of ")
-    };
-    assert!(
-        report.contains(&alive_while_live),
-        "the report answers whether a process of the sample is alive: {report}"
-    );
-
-    drop(kill.child.child.stdin.take());
-    // The sampler's own wait: the reap, then the group (Unix) or the job
-    // (Windows) awaited empty within `fixture::GROUP_END_BOUND`.
-    let status = kill.child.wait().expect("reap the waiting git child");
-    assert!(status.success(), "the waiting child ended {status:?}");
-    let ended = report_sample(&fixture, &path, &kill, None);
-    let alive_once_ended = if cfg!(unix) {
-        format!("alive: no: process group {pgid} has no member")
-    } else {
-        format!("alive: no: the job of pid {pgid} has an active process count of 0")
-    };
-    assert!(
-        ended.contains(&alive_once_ended),
-        "the alive answer is asked when the report is made: {ended}"
-    );
-    assert!(
-        !ended.contains("object "),
-        "without a refusal no object is named: {ended}"
-    );
-
-    // A reflog longer than the bound: its last bytes only.
-    let long = [
-        b"FIRST-BYTES".as_slice(),
-        [b'x'; REPORTED_REFLOG_BYTES].as_slice(),
-    ]
-    .concat();
-    write_file(&reflog_file, &long);
-    let report = report_sample(&fixture, &path, &kill, None);
-    assert!(
-        report.contains(&format!(
-            "the last {REPORTED_REFLOG_BYTES} of {} bytes of ",
-            long.len()
-        )) && report.contains(&format!(
-            ": \"{}\"",
-            long[long.len() - REPORTED_REFLOG_BYTES..].escape_ascii()
-        )) && !report.contains("FIRST-BYTES"),
-        "a longer reflog is reported by its last {REPORTED_REFLOG_BYTES} bytes: {report}"
-    );
-
-    let recovered = recover_sample(&fixture, &slot);
-    assert!(
-        matches!(recovered, Ok(true)),
-        "the slot recovers: {recovered:?}"
-    );
-    let gone = report_sample(&fixture, &path, &kill, None);
-    assert!(
-        gone.contains(&format!(
-            "HEAD reflog: absent: there is no slot at {}",
-            path.display()
-        )),
-        "a slot the recovery removed is reported absent: {gone}"
     );
 }
 
@@ -837,6 +578,24 @@ fn a_listing_that_fails_part_way_through_is_an_inspection_error_not_the_end_of_i
         ),
         "a name found before the failure is an answer, and the listing stops there"
     );
+}
+
+// =======================================================================
+// A Git lock file a killed engine ref write left (PR8-CRASH-002)
+// =======================================================================
+
+/// A ref under this run's namespace, `refs/upstroke/runs/<run-id>/<name>`.
+fn run_ref(name: &str) -> String {
+    format!("{RUN_REF_ROOT}/{}/{name}", super::fixture::RUN_ID)
+}
+
+/// Where Git's files backend keeps the lock of `refname`, as
+/// `WorkspaceManager::ref_lock_path` spells it.
+fn lock_of(fixture: &Fixture, refname: &str) -> PathBuf {
+    fixture
+        .manager
+        .common_git_dir
+        .join(format!("{refname}.lock"))
 }
 
 /// The three primitives each reclaim the lock a killed write of their own

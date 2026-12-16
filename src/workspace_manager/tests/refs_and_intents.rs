@@ -145,7 +145,8 @@ fn a_foreign_repository_worktree_inside_the_root_refuses() {
 /// The census's own positive control (§12: "every census … carries a positive
 /// control that injects one violation and sees the expected failure").
 ///
-/// The violation is the thing the grid above exists to catch: a slot-taking
+/// The violation is the thing `every_slot_taking_primitive_refuses_a_hostile_slot_name`
+/// in `tests.rs` exists to catch: a slot-taking
 /// fallible `pub fn` that no arm names. The two negative cases are the two
 /// shapes that reach the split needle without being code — a block comment
 /// and a raw string literal, both of which can carry a real newline followed
@@ -257,10 +258,6 @@ fn an_add_without_a_durable_intent_refuses_and_leaves_nothing_registered() {
         assert!(!fixture.manager.slot_path(slot).exists());
     }
 }
-
-// -----------------------------------------------------------------------
-// INV-17: the ref primitives
-// -----------------------------------------------------------------------
 
 #[test]
 fn a_symbolic_ref_is_refused_without_touching_the_victim() {
@@ -909,10 +906,6 @@ fn an_integration_ref_checked_out_in_a_second_worktree_is_refused() {
     );
 }
 
-// -----------------------------------------------------------------------
-// Intents: synced before the add, and reclaimed
-// -----------------------------------------------------------------------
-
 /// **The hook-order assertion this test used to end with is gone,
 /// deliberately.** It read `HookHarness::coverage()` — a *first-observation*
 /// log — for the index of `Worktree.WriteIntent/After` and of
@@ -1138,7 +1131,7 @@ fn reclaim_removes_a_registered_but_unpopulated_worktree() {
 /// `bravo`'s worktree, so the reclaim refused there on every attempt — the
 /// intents stayed `[alpha, bravo]` and `bravo` untouched — and never reached
 /// the removal that would have repaired the store. The torn-registration tests
-/// above build one slot each, which a reclaim reaches first in either order,
+/// in `tests.rs` build one slot each, which a reclaim reaches first in either order,
 /// so none of them could see it. The intent removal's own repair
 /// (`PR5-RD-002-ENGINE-RECLAIM-LOOPS`) is pinned by
 /// `an_intents_removal_repairs_a_torn_registration_another_intent_names`; this

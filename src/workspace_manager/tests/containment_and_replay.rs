@@ -6,10 +6,6 @@
 
 use super::*;
 
-// -----------------------------------------------------------------------
-// R18: repo_key and the execution root
-// -----------------------------------------------------------------------
-
 /// The digest is pinned against values computed **outside this program**,
 /// from the packet's formula, so the function is never its own oracle.
 ///
@@ -565,7 +561,8 @@ fn a_present_but_non_unicode_variable_is_refused_not_treated_as_unset() {
 /// The Unix arm makes exactly one attempt per removal, and the seam reports
 /// each.
 ///
-/// The seam exists for the Windows control above, which is the only place a
+/// The seam exists for `a_worktree_whose_killed_child_is_still_closing_is_removed_not_refused`
+/// in `tests.rs` (the Windows control), which is the only place a
 /// retry can happen — so on every other leg it would be code nothing exercises,
 /// and a mis-wiring of it would show up only on the platform whose suite is
 /// hardest to run. This pins it where CI runs it every time.
