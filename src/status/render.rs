@@ -12,7 +12,7 @@ use crate::events::{
     LadderRetry, QuestionAttribution, ReviewPassOutcome, RunOutcome, TaskDeferred, TaskFailed,
 };
 use crate::ir::Answer;
-use crate::util::terminal::{TerminalLines, one_line};
+use crate::util::terminal::{TerminalLines, non_shell_safe_resume_note, one_line, resume_command};
 
 pub(super) fn render(status: &RunStatus) -> String {
     let report = status.report();
@@ -25,18 +25,31 @@ pub(super) fn render(status: &RunStatus) -> String {
             "state: running now (another process holds this run)"
         ));
     } else if status.interrupted_run() {
-        out.push(format_args!(
-            "state: interrupted — this run stopped without finishing{}. Continue it with:",
-            if status.interrupted > 0 {
-                format!(
-                    ", with {} attempt(s) cut off mid-flight",
-                    status.interrupted
-                )
-            } else {
-                String::new()
+        let cutoff = if status.interrupted > 0 {
+            format!(
+                ", with {} attempt(s) cut off mid-flight",
+                status.interrupted
+            )
+        } else {
+            String::new()
+        };
+        match resume_command(&status.run_id, "") {
+            Some(command) => {
+                out.push(format_args!(
+                    "state: interrupted — this run stopped without finishing{cutoff}. Continue it with:"
+                ));
+                out.push(format_args!("    {command}"));
             }
-        ));
-        out.push(format_args!("    upstroke resume {}", status.run_id));
+            None => {
+                out.push(format_args!(
+                    "state: interrupted — this run stopped without finishing{cutoff}."
+                ));
+                out.push(format_args!(
+                    "{}",
+                    non_shell_safe_resume_note(&status.run_id)
+                ));
+            }
+        }
     } else if status.held {
         out.push(format_args!(
             "state: another process holds this run (a resume, most likely)"

@@ -258,10 +258,23 @@ impl Observed {
                 "state: running now (another process holds this run)"
             ));
         } else if report.outcome.is_none() {
-            out.push(format_args!(
-                "state: interrupted — this run stopped without finishing. Continue it with:"
-            ));
-            out.push(format_args!("    upstroke resume {}", self.run_id));
+            match crate::util::terminal::resume_command(&self.run_id, "") {
+                Some(command) => {
+                    out.push(format_args!(
+                        "state: interrupted — this run stopped without finishing. Continue it with:"
+                    ));
+                    out.push(format_args!("    {command}"));
+                }
+                None => {
+                    out.push(format_args!(
+                        "state: interrupted — this run stopped without finishing."
+                    ));
+                    out.push(format_args!(
+                        "{}",
+                        crate::util::terminal::non_shell_safe_resume_note(&self.run_id)
+                    ));
+                }
+            }
         }
         if self.torn_tail > 0 {
             out.push(format_args!(

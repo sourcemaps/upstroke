@@ -40,7 +40,12 @@ printed as written. For a stop at a task ceiling the answer then adds the run-en
 run ceiling given on an earlier command line and a config given to an earlier resume are not kept,
 and giving them again on the command keeps them. No path is put into the command: a path is not
 shell text, and an edit read from
-a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
+a pipe cannot be read again, so the operator names the file, or supplies the edit again. Likewise,
+every printed `upstroke resume` command (`status`, run-end budget reports, `amend --dry-run`, and
+`answer` on a stopped run) emits a copyable command only when the run id is shell-safe across POSIX
+and Windows shells (ASCII alphanumeric first byte, remaining bytes ASCII alphanumeric or `-`, `_`,
+`.`); otherwise it omits the copyable command and tells the operator to quote the id for their
+shell. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
 

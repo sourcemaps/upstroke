@@ -29,7 +29,7 @@ use upstroke::export::{self, Format as ExportFormat};
 use upstroke::interaction::{InteractionMode, RealSleeper};
 use upstroke::status;
 use upstroke::tracker;
-use upstroke::util::terminal::one_line;
+use upstroke::util::terminal::{answer_resume_advice, one_line};
 use upstroke::validate::{self, ValidateOptions};
 
 const EXIT_PARKED: u8 = 2;
@@ -516,10 +516,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             if recorded.run_is_live {
                 println!("that run is live; it will pick this up and un-park the task");
             } else {
-                println!(
-                    "continue the run with:\n    upstroke resume {}",
-                    recorded.run_id
-                );
+                println!("{}", answer_resume_advice(&recorded.run_id));
             }
             Ok(ExitCode::SUCCESS)
         }

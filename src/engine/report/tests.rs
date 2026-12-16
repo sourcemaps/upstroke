@@ -260,16 +260,54 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Run)),
-        "upstroke resume run-1 --budget <usd>"
+        Some("upstroke resume run-1 --budget <usd>".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Task)),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", None),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
+}
+
+#[test]
+fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
+    for bad_id in ["review copy", "01ABCZT'JR'", "trial*"] {
+        assert_eq!(RunReport::budget_resume_command(bad_id), None, "{bad_id:?}");
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Run)),
+            None,
+            "{bad_id:?}"
+        );
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Task)),
+            None,
+            "{bad_id:?}"
+        );
+        let report = RunReport {
+            run_id: bad_id.to_owned(),
+            budget_stop: Some(events::BudgetExceeded {
+                budget: events::BudgetKind::Run,
+                limit_usd: 0.05,
+                spent_usd: 0.06,
+                task: "t1".to_owned(),
+            }),
+            ..report()
+        };
+        let rendered = report.render();
+        assert!(
+            !rendered.contains(&format!("upstroke resume {bad_id}")),
+            "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(&format!(
+                "no copyable resume command printed: run id {bad_id} is not shell-safe"
+            )),
+            "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+        );
+    }
 }
 
 #[test]

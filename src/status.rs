@@ -944,7 +944,11 @@ mod tests {
             "{rendered:?}"
         );
         assert!(
-            rendered.contains("Continue it with:\n    upstroke resume x \\u{1b}[2Jy\n"),
+            !rendered.contains("Continue it with:\n    upstroke resume "),
+            "hostile run id must not print a copyable resume command: {rendered:?}"
+        );
+        assert!(
+            rendered.contains("no copyable resume command printed: run id x \\u{1b}[2Jy"),
             "{rendered:?}"
         );
         assert!(
@@ -955,6 +959,72 @@ mod tests {
             rendered.contains("transcripts: x \\u{1b}[2Jy\n"),
             "{rendered:?}"
         );
+    }
+
+    #[test]
+    fn non_shell_safe_run_ids_omit_copyable_resume_command_in_legacy_status() {
+        for bad_id in ["review copy", "01ABCZT'JR'", "trial*"] {
+            let state = RunState::new(vec!["t1".to_owned()]);
+            let status = RunStatus {
+                run_id: bad_id.to_owned(),
+                paths: RunPaths::from_parts(PathBuf::from("public"), PathBuf::from("private")),
+                started: RunStarted {
+                    schema: 3,
+                    upstroke_version: "0.1.0".to_owned(),
+                    run_id: bad_id.to_owned(),
+                    branch: "upstroke/run-1".to_owned(),
+                    base_sha: "a".repeat(40),
+                    plan_path: "plan.md".to_owned(),
+                    config_path: None,
+                    plan_hash: "hash".to_owned(),
+                    normalized_plan_digest: None,
+                    private_dir: "private".to_owned(),
+                    gates: Vec::new(),
+                    gates_from_config: false,
+                    interaction_mode: "on_block".to_owned(),
+                    chains: Vec::new(),
+                    effort_policy: None,
+                    gate_cmds: None,
+                    reviews: None,
+                },
+                state,
+                plan: Plan {
+                    source: crate::ir::PlanSource {
+                        adapter: "markdown".to_owned(),
+                        hash: "hash".to_owned(),
+                    },
+                    tasks: vec![crate::ir::Task {
+                        id: TaskId::from("t1"),
+                        kind: crate::ir::TaskKind::Fix,
+                        title: "repair the task".to_owned(),
+                        body: String::new(),
+                        depends_on: Vec::new(),
+                        acceptance: Vec::new(),
+                        path_hints: Vec::new(),
+                        suggested_tier: None,
+                        min_tier: None,
+                        artifacts_in: Vec::new(),
+                        artifacts_out: Vec::new(),
+                    }],
+                    artifacts: Vec::new(),
+                },
+                running: false,
+                held: false,
+                interrupted: 0,
+                warnings: Vec::new(),
+            };
+            let rendered = render(&Status::Legacy(Box::new(status)));
+            assert!(
+                !rendered.contains(&format!("upstroke resume {bad_id}")),
+                "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "no copyable resume command printed: run id {bad_id} is not shell-safe"
+                )),
+                "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+            );
+        }
     }
 
     #[test]

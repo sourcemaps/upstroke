@@ -871,17 +871,17 @@ impl RunReport {
         !self.questions_in_log
     }
 
-    pub(crate) fn budget_resume_command(run_id: &str) -> String {
-        format!("upstroke resume {run_id} --budget <usd>")
+    pub(crate) fn budget_resume_command(run_id: &str) -> Option<String> {
+        util::terminal::resume_command(run_id, " --budget <usd>")
     }
 
     pub(crate) fn budget_stop_resume_command(
         run_id: &str,
         stopped_at: Option<events::BudgetKind>,
-    ) -> String {
+    ) -> Option<String> {
         match stopped_at {
             Some(events::BudgetKind::Run) => Self::budget_resume_command(run_id),
-            Some(events::BudgetKind::Task) | None => format!("upstroke resume {run_id}"),
+            Some(events::BudgetKind::Task) | None => util::terminal::resume_command(run_id, ""),
         }
     }
 
@@ -1072,15 +1072,28 @@ impl RunReport {
                         )
                     },
                 );
-                out.push(format_args!(
-                    "{stopped}. Committed tasks are on {}; raise the ceiling and continue with:",
-                    self.branch
-                ));
                 let kind = self.budget_stop.as_ref().map(|stop| stop.budget);
-                out.push(format_args!(
-                    "    {}",
-                    Self::budget_stop_resume_command(&self.run_id, kind)
-                ));
+                match Self::budget_stop_resume_command(&self.run_id, kind) {
+                    Some(command) => {
+                        out.push(format_args!(
+                            "{stopped}. Committed tasks are on {}; raise the ceiling and continue \
+                             with:",
+                            self.branch
+                        ));
+                        out.push(format_args!("    {command}"));
+                    }
+                    None => {
+                        out.push(format_args!(
+                            "{stopped}. Committed tasks are on {}; raise the ceiling before \
+                             resuming.",
+                            self.branch
+                        ));
+                        out.push(format_args!(
+                            "{}",
+                            util::terminal::non_shell_safe_resume_note(&self.run_id)
+                        ));
+                    }
+                }
                 let note = Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);
                 if let Some(note) = note {
                     out.push(format_args!("{note}"));
