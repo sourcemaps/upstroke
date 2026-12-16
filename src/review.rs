@@ -169,34 +169,53 @@ impl ReviewPlan {
         if self.alternative.is_some() {
             return None;
         }
-        let (primary, at_risk) = self.self_review_risk(plan, chains)?;
-        Some(format!(
-            "task(s) {} can run on {}, which is also the reviewer — a model reviewing its own work \
-             is a weak check. No {tier}-tier model from another family is usable here; independent \
-             review needs the other-family {tier}-tier reviewer this build selects, with its CLI \
-             installed and passing its probe where the run executes (§11.3).",
-            at_risk.join(", "),
-            primary.describe()
-        ))
+        let risk = self.self_review_risk(plan, chains)?;
+        let primary_desc = risk.primary.describe();
+        if risk.self_review_exact_only(&primary_desc) {
+            Some(format!(
+                "task(s) {} can run on {primary_desc}, which is also the reviewer — a model \
+                 reviewing its own work is a weak check. No {tier}-tier model from another family \
+                 is usable here; independent review needs the other-family {tier}-tier reviewer \
+                 this build selects, with its CLI installed and passing its probe where the run \
+                 executes (§11.3).",
+                risk.self_review_task_ids()
+            ))
+        } else {
+            let entries = risk.self_review_entries();
+            Some(format!(
+                "task(s) {entries} can run on the same underlying model as reviewer \
+                 {primary_desc} — a model reviewing its own work is a weak check. No {tier}-tier \
+                 model from another family is usable here; independent review needs the \
+                 other-family {tier}-tier reviewer this build selects, with its CLI installed and \
+                 passing its probe where the run executes (§11.3)."
+            ))
+        }
     }
 
     fn self_review_risk(
         &self,
         plan: &Plan,
         chains: &[ResolvedChain],
-    ) -> Option<(&PassBinding, Vec<String>)> {
+    ) -> Option<SelfReviewRisk<'_>> {
         let primary = self.primary.as_ref()?;
-        let mut at_risk: Vec<String> = plan
+        let mut at_risk: Vec<(String, Vec<String>)> = plan
             .tasks
             .iter()
             .zip(chains)
             .enumerate()
-            .filter(|(index, (_, chain))| {
-                self.second_opinion
-                    .get(*index)
+            .filter_map(|(index, (task, chain))| {
+                if self
+                    .second_opinion
+                    .get(index)
                     .and_then(Option::as_ref)
-                    .is_none()
-                    && chain.rungs.iter().any(|r| {
+                    .is_some()
+                {
+                    return None;
+                }
+                let mut matching_bindings: Vec<String> = chain
+                    .rungs
+                    .iter()
+                    .filter(|r| {
                         catalog::same_underlying_model(
                             &r.binding.agent,
                             &r.binding.model,
@@ -204,18 +223,54 @@ impl ReviewPlan {
                             &primary.model,
                         )
                     })
+                    .map(|r| format!("{}/{}", r.binding.agent, r.binding.model))
+                    .collect();
+                if matching_bindings.is_empty() {
+                    return None;
+                }
+                matching_bindings.sort();
+                matching_bindings.dedup();
+                Some((task.id.to_string(), matching_bindings))
             })
-            .map(|(_, (task, _))| task.id.to_string())
             .collect();
         if at_risk.is_empty() {
             return None;
         }
-        at_risk.sort();
-        Some((primary, at_risk))
+        at_risk.sort_by(|a, b| a.0.cmp(&b.0));
+        Some(SelfReviewRisk { primary, at_risk })
     }
 
     pub fn passes_for(&self, index: usize, implementer: &PassBinding) -> Vec<ReviewPass> {
         passes_for(ReviewBindings::of_plan(self, index), implementer)
+    }
+}
+
+struct SelfReviewRisk<'a> {
+    primary: &'a PassBinding,
+    at_risk: Vec<(String, Vec<String>)>,
+}
+
+impl SelfReviewRisk<'_> {
+    fn self_review_exact_only(&self, primary_desc: &str) -> bool {
+        self.at_risk
+            .iter()
+            .all(|(_, bindings)| bindings.as_slice() == [primary_desc])
+    }
+
+    fn self_review_task_ids(&self) -> String {
+        self.at_risk
+            .iter()
+            .map(|(id, _)| id.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn self_review_entries(&self) -> String {
+        self.at_risk
+            .iter()
+            .map(|(id, bindings)| format!("{id} (via {})", bindings.join(", ")))
+            .collect::<Vec<_>>()
+            .join(", ")
     }
 }
 
@@ -294,8 +349,9 @@ pub fn obliged_lenses(bindings: ReviewBindings<'_>) -> Vec<Lens> {
 /// the review tier outside the primary's family whose agent `has_adapter` accepts. A task gets a
 /// second opinion when one of its path hints matches a `[[routing.overrides]]` entry that sets
 /// `second_opinion`. Advisory warnings, such as an uncatalogued primary or a task in `chains`
-/// that could run on its own reviewer, are pushed onto `warnings`. With review disabled, the
-/// result is `ReviewPlan::default` with an empty second-opinion slot per task.
+/// that could run on the primary reviewer's underlying model (including catalogued cross-adapter
+/// aliases), are pushed onto `warnings`. With review disabled, the result is
+/// `ReviewPlan::default` with an empty second-opinion slot per task.
 ///
 /// # Errors
 ///
@@ -308,7 +364,8 @@ pub fn obliged_lenses(bindings: ReviewBindings<'_>) -> Vec<Lens> {
 /// - a primary or second-opinion reviewer on the Antigravity adapter does not support `cfg`'s
 ///   review effort, as `agent::antigravity::validate_effort` decides;
 /// - an alternative reviewer on the Antigravity adapter does not support that effort, and a task
-///   without a second opinion can run on the primary reviewer.
+///   without a second opinion can run on the primary reviewer's underlying model (including
+///   catalogued cross-adapter aliases).
 pub fn plan_for(
     plan: &Plan,
     chains: &[ResolvedChain],
@@ -409,14 +466,23 @@ pub fn plan_for(
         if let Some(warning) = resolved.self_review_warning(plan, chains, tier) {
             warnings.push(warning);
         }
-    } else if let Some((primary, at_risk)) = resolved.self_review_risk(plan, chains) {
-        warnings.push(format!(
-            "[routing] review sets cross_family = false, so no alternative reviewer is named: \
-             task(s) {} can run on {}, which also reviews them — a model reviewing its own work \
-             is a weaker check (§11.3)",
-            at_risk.join(", "),
-            primary.describe()
-        ));
+    } else if let Some(risk) = resolved.self_review_risk(plan, chains) {
+        let primary_desc = risk.primary.describe();
+        if risk.self_review_exact_only(&primary_desc) {
+            warnings.push(format!(
+                "[routing] review sets cross_family = false, so no alternative reviewer is named: \
+                 task(s) {} can run on {primary_desc}, which also reviews them — a model \
+                 reviewing its own work is a weaker check (§11.3)",
+                risk.self_review_task_ids()
+            ));
+        } else {
+            let entries = risk.self_review_entries();
+            warnings.push(format!(
+                "[routing] review sets cross_family = false, so no alternative reviewer is named: \
+                 task(s) {entries} can run on the same underlying model as reviewer \
+                 {primary_desc} — a model reviewing its own work is a weaker check (§11.3)"
+            ));
+        }
     }
     Ok(resolved)
 }
@@ -3053,7 +3119,15 @@ mod tests {
         };
         assert_names(
             warning,
-            &["cross_family = false", "t1", "antigravity/claude-opus-5-5"],
+            &[
+                "cross_family = false",
+                "t1 (via claude-code/claude-opus-5-5)",
+                "can run on the same underlying model as reviewer antigravity/claude-opus-5-5",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on antigravity/claude-opus-5-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
         );
 
         // 2. Reverse direction: primary claude-code/claude-opus-5-5 vs implementer
@@ -3120,7 +3194,15 @@ mod tests {
         };
         assert_names(
             warning,
-            &["cross_family = false", "t1", "claude-code/claude-opus-5-5"],
+            &[
+                "cross_family = false",
+                "t1 (via antigravity/claude-opus-5-5)",
+                "can run on the same underlying model as reviewer claude-code/claude-opus-5-5",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on claude-code/claude-opus-5-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
         );
 
         let mut warnings = Vec::new();
@@ -3132,7 +3214,15 @@ mod tests {
         };
         assert_names(
             warning,
-            &["t1", "claude-code/claude-opus-5-5", "also the reviewer"],
+            &[
+                "t1 (via antigravity/claude-opus-5-5)",
+                "can run on the same underlying model as reviewer claude-code/claude-opus-5-5",
+                "weak check",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on claude-code/claude-opus-5-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
         );
 
         let max_body = format!("{claude_primary_body}\n[routing.effort]\nreview = \"max\"\n");
@@ -3189,7 +3279,15 @@ mod tests {
         };
         assert_names(
             warning,
-            &["t1", "claude-code/claude-opus-5", "also the reviewer"],
+            &[
+                "t1 (via copilot/claude-opus-5)",
+                "can run on the same underlying model as reviewer claude-code/claude-opus-5",
+                "weak check",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on claude-code/claude-opus-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
         );
 
         let copilot_primary_body = "[routing]\n\
@@ -3226,7 +3324,15 @@ mod tests {
         };
         assert_names(
             warning,
-            &["cross_family = false", "t1", "copilot/claude-opus-5"],
+            &[
+                "cross_family = false",
+                "t1 (via claude-code/claude-opus-5)",
+                "can run on the same underlying model as reviewer copilot/claude-opus-5",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on copilot/claude-opus-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
         );
 
         // 4. Second-opinion family independence preserved.
@@ -3305,6 +3411,106 @@ mod tests {
             "claude-code/* must never satisfy a different-vendor second opinion for antigravity/claude-opus-5-5",
         );
         assert_names(&refused, &["t1", "anthropic"]);
+    }
+
+    #[test]
+    fn mixed_cross_adapter_and_exact_tasks_report_each_tasks_matching_binding() {
+        let shipped = crate::validate::builtin_adapter;
+        let base_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            design = { chain = [\"frontier\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"claude-opus-5-5\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"claude-code\"\nmodel = \"claude-opus-5-5\"\n";
+
+        let mixed_plan = |cfg: &Config| {
+            let mut t1 = task();
+            t1.id = TaskId::from("t1");
+            t1.kind = TaskKind::Implement;
+            let mut t2 = task();
+            t2.id = TaskId::from("t2");
+            t2.kind = TaskKind::Design;
+            let plan = Plan {
+                source: crate::ir::PlanSource {
+                    adapter: "markdown".to_owned(),
+                    hash: "test".to_owned(),
+                },
+                tasks: vec![t1, t2],
+                artifacts: Vec::new(),
+            };
+            let chains: Vec<ResolvedChain> = plan
+                .tasks
+                .iter()
+                .map(|t| crate::route::resolve(t, cfg))
+                .collect();
+            let [c1, c2] = chains.as_slice() else {
+                panic!("expected two task chains: {chains:?}");
+            };
+            let [r1] = c1.rungs.as_slice() else {
+                panic!("expected one rung for t1: {:?}", c1.rungs);
+            };
+            let [r2] = c2.rungs.as_slice() else {
+                panic!("expected one rung for t2: {:?}", c2.rungs);
+            };
+            assert_eq!(
+                (r1.binding.agent.as_str(), r1.binding.model.as_str()),
+                ("antigravity", "claude-opus-5-5")
+            );
+            assert_eq!(
+                (r2.binding.agent.as_str(), r2.binding.model.as_str()),
+                ("claude-code", "claude-opus-5-5")
+            );
+            (plan, chains)
+        };
+
+        let cfg = scratch_config("mixed-self-review-claude-only.toml", base_body);
+        let (plan, chains) = mixed_plan(&cfg);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, claude_only, &mut warnings)
+            .expect("resolves on claude_only");
+        assert_eq!(resolved.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning on claude_only: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &[
+                "t1 (via antigravity/claude-opus-5-5), t2 (via claude-code/claude-opus-5-5)",
+                "can run on the same underlying model as reviewer claude-code/claude-opus-5-5",
+                "weak check",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on claude-code/claude-opus-5-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
+        );
+
+        let off_body = base_body.replace(
+            "review = { tier = \"frontier\" }",
+            "review = { tier = \"frontier\", cross_family = false }",
+        );
+        assert_ne!(off_body, base_body);
+        let cfg_off = scratch_config("mixed-self-review-cross-off.toml", &off_body);
+        let (plan_off, chains_off) = mixed_plan(&cfg_off);
+        let mut warnings = Vec::new();
+        let resolved_off = plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings)
+            .expect("resolves with cross_family = false");
+        assert_eq!(resolved_off.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning with cross_family = false: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &[
+                "cross_family = false",
+                "t1 (via antigravity/claude-opus-5-5), t2 (via claude-code/claude-opus-5-5)",
+                "can run on the same underlying model as reviewer claude-code/claude-opus-5-5",
+            ],
+        );
+        assert!(
+            !warning.contains("can run on claude-code/claude-opus-5-5"),
+            "must not claim t1 runs on the reviewer binding: {warning}"
+        );
     }
 
     #[test]

@@ -88,6 +88,7 @@ pub enum ModelWindows {
     Unreadable,
 }
 
+/// Rolling duration of a model-scoped quota window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowPeriod {
     FiveHour,
@@ -96,6 +97,7 @@ pub enum WindowPeriod {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Window {
+    /// Rolling duration (`"five_hour"` or `"week"`) reported for this model window.
     pub period: WindowPeriod,
     pub model: Model,
     pub state: WindowState,
@@ -117,6 +119,7 @@ pub enum Model {
     Sonnet,
     Haiku,
     Fable,
+    /// Shared quota bucket across multiple hosted third-party models (such as Antigravity's Claude/GPT group), rather than a single model.
     ThirdParty,
     Unknown,
 }
@@ -146,6 +149,7 @@ pub enum Reason {
 }
 
 impl WindowPeriod {
+    /// Wire name for this quota window period (`"five_hour"` or `"week"`).
     pub fn name(self) -> &'static str {
         match self {
             Self::FiveHour => "five_hour",
