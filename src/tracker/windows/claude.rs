@@ -123,6 +123,16 @@ pub(super) fn read_lines(stdout: &str) -> Result<Vec<Map<String, Value>>, Reason
         .collect()
 }
 
+pub(super) fn read_object(stdout: &str) -> Result<Map<String, Value>, Reason> {
+    if stdout.contains(char::REPLACEMENT_CHARACTER) {
+        return Err(Reason::CliAnswerUnrecognised);
+    }
+    match serde_json::from_str::<StrictValue>(stdout) {
+        Ok(StrictValue(Value::Object(members))) => Ok(members),
+        _ => Err(Reason::CliAnswerUnrecognised),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Judged {
     pub(crate) as_of: u64,
@@ -245,7 +255,7 @@ fn model_named(display_name: &str) -> Model {
     }
 }
 
-fn time_in_range(value: &Value) -> Option<u64> {
+pub(super) fn time_in_range(value: &Value) -> Option<u64> {
     let time = crate::capacity::usage::unix_from_rfc3339(value.as_str()?)?;
     (TIMES_FROM..TIMES_BEFORE).contains(&time).then_some(time)
 }
@@ -1059,5 +1069,63 @@ mod tests {
             &listed[0].state,
         ];
         assert_eq!(states.map(printed), ["0", "99", "100"]);
+    }
+
+    #[test]
+    fn read_object_accepts_compact_and_pretty_printed_json_objects() {
+        let compact_with_newline = "{\"status\":\"SUCCESS\",\"nested\":{\"a\":1}}\n";
+        let compact_without_newline = "{\"status\":\"SUCCESS\",\"nested\":{\"a\":1}}";
+        let pretty = "{\n  \"status\": \"SUCCESS\",\n  \"nested\": {\n    \"a\": 1\n  }\n}\n";
+        let expected = read_object(compact_with_newline).expect("compact JSON with newline parses");
+        assert_eq!(
+            expected.get("status").and_then(Value::as_str),
+            Some("SUCCESS")
+        );
+        assert_eq!(
+            expected
+                .get("nested")
+                .and_then(|nested| nested.get("a"))
+                .and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(read_object(compact_without_newline), Ok(expected.clone()));
+        assert_eq!(read_object(pretty), Ok(expected));
+    }
+
+    #[test]
+    fn read_object_rejects_empty_non_object_roots_and_trailing_tokens() {
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for input in [
+            "",
+            "   \n",
+            "not json",
+            "[1]",
+            "\"text\"",
+            "7",
+            "true",
+            "null",
+            "{} {}",
+            "{\"a\":1}x",
+            "{\"a\":1}\n{\"b\":2}\n",
+        ] {
+            assert_eq!(read_object(input), unrecognised, "{input:?}");
+        }
+    }
+
+    #[test]
+    fn read_object_rejects_replacement_character_duplicate_keys_and_unrepresentable_numbers() {
+        let unrecognised = Err(Reason::CliAnswerUnrecognised);
+        for input in [
+            "{\"status\":\"a\u{fffd}b\"}\n",
+            "{\"a\":1,\"a\":2}",
+            "{\"outer\":{\"inner\":1,\"inner\":2}}\n",
+            "{\"items\":[{\"id\":1,\"id\":2}]}",
+            "{\"big\":1e400}",
+            "{\"neg\":-1e400}",
+            "{\"nested\":{\"items\":[1e400]}}\n",
+            "{\"nested\":{\"items\":[-1e400]}}\n",
+        ] {
+            assert_eq!(read_object(input), unrecognised, "{input:?}");
+        }
     }
 }

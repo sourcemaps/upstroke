@@ -244,7 +244,7 @@ impl Notifier for CliNotifier {
     }
 
     fn waiting(&self, line: &str) {
-        eprintln!("{}", waiting_shown(line));
+        let _ = writeln!(std::io::stderr(), "{}", waiting_shown(line));
     }
 
     fn ask(&self, question: &Question) -> Result<(), UpstrokeError> {
@@ -421,12 +421,18 @@ impl AnswerSource for EventLogAnswers<'_> {
         if self.remaining.get().is_zero() {
             return Ok(Answer::Unanswered);
         }
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "\n{}\nNobody is attached to this run, so it is waiting for an answer. From another \
              terminal:\n\n    upstroke answer {}\n",
             render_question(question),
             util::terminal::one_line(question.id.to_string())
-        );
+        )
+        .map_err(|source| UpstrokeError::Filesystem {
+            operation: "write",
+            path: "standard error".into(),
+            source,
+        })?;
         while !self.remaining.get().is_zero() {
             let wait = self.poll.min(self.remaining.get());
             self.sleeper.sleep(wait);
@@ -436,11 +442,17 @@ impl AnswerSource for EventLogAnswers<'_> {
                 return Ok(answer);
             }
         }
-        eprintln!(
+        writeln!(
+            std::io::stderr(),
             "no answer arrived for {}; the task stays parked and `upstroke resume` will pick up \
              an answer written later",
             util::terminal::one_line(question.id.to_string())
-        );
+        )
+        .map_err(|source| UpstrokeError::Filesystem {
+            operation: "write",
+            path: "standard error".into(),
+            source,
+        })?;
         Ok(Answer::Unanswered)
     }
 }
