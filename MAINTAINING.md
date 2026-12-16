@@ -430,7 +430,7 @@ why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits s
 their originating pull request's ledger table and are outside the `findings/` queue, the release
 tech-debt sweep, and release-notes enumeration (amending the earlier
 `PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement). An owner-directed sweep may also retire
-pre-existing unwitnessed `findings/P3_*.md` files that are not `security-trust`, breach no
+already-filed unwitnessed `findings/P3_*.md` files that are not `security-trust`, breach no
 mandatory standard (matching step 5's unfiled P3 bar), carry no failing test, reproduction, or
 mutation witness (preserving the witness rule in step 5), are not CI/build-box recurring-red or
 sighting records, are not owner-held or awaiting an owner decision or ruling, carry no release
@@ -673,9 +673,11 @@ and at the front of a `bulk-fix-P3/` slug, so `bulk-fix-P3/docs-contract-sweep` 
 batch. It ends at a word boundary, so `docs-contractual-review` begins with `docs` and not with a
 category. A name that carries none — or that is not passed at all — is reviewed at max. Fail
 expensive, never cheap. The review of a `findings/` branch asks one question: whether any finding it files
-duplicates one already filed. The exception is a `findings/` pull request that records a red: each
-pass also checks every fact the record gives against the logs and the source (`findings/PROCESS.md`
-§10). **A branch outside the vocabulary has no lane**: `lane_for` refuses it
+duplicates one already filed. There are two exceptions: a `findings/` pull request that records a
+red — where each pass also checks every fact the record gives against the logs and the source
+(`findings/PROCESS.md` §10) — and an owner-directed P3 retirement sweep, where each pass reads
+every deleted `findings/P3_*.md` file against every condition in *Tech debt sweeps* above (and the
+pull request is held for direct owner merge rather than a standing delegation). **A branch outside the vocabulary has no lane**: `lane_for` refuses it
 and prints the table, and the pull request carrying it is reported `branch-prefix-unknown` rather
 than given a default.
 
