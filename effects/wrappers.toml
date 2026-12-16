@@ -2237,6 +2237,12 @@ not_an_effect = [
     "SYS_fcntl",
     "SYS_getdents64",
     "SYS_kill",
+    # The number of `nanosleep`, which Linux seccomp tests pass alongside
+    # `SYS_clock_nanosleep` for musl compatibility; the effect is `syscall`.
+    "SYS_nanosleep",
+    # The number of `open`, which Linux seccomp tests pass alongside
+    # `SYS_openat` for musl compatibility; the effect is `syscall`.
+    "SYS_open",
     # The number of `openat`, which the rundir tests hand a seccomp policy so
     # that every open but a directory's answers `EINTR` (`PR320-R5-MAIN-002`);
     # the effect is `syscall`.

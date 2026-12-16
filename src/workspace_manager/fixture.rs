@@ -2206,18 +2206,21 @@ pub(crate) fn rest_within(tick: std::time::Duration, remaining: std::time::Durat
 }
 
 /// Refuse every rest this thread takes, and every rest of every process it
-/// forks: a seccomp policy answering `EINTR` to `clock_nanosleep`, the call
-/// a sleep makes here, then one real `nanosleep`, which it must refuse, so
-/// that a test built on it enters the refused rest rather than assuming it.
-/// For the suites that cannot reach the rundir suite's own policies
-/// (`Refusal::Rests` is that module's): the recovery trunks' lease-wait
-/// regressions, which run it in a process of their own, a policy being its
-/// thread's for good (`PR320-R6-REG-001`).
+/// forks: a seccomp policy answering `EINTR` to both `clock_nanosleep` and
+/// `nanosleep`, then one `libc::nanosleep` and one direct `SYS_nanosleep`
+/// syscall, both of which it must refuse with `EINTR`, so that a test built on
+/// it enters the refused rest rather than assuming it. For the suites that
+/// cannot reach the rundir suite's own policies (`Refusal::Rests` is that
+/// module's): the recovery trunks' lease-wait regressions, which run it in a
+/// process of their own, a policy being its thread's for good
+/// (`PR320-R6-REG-001`). Alongside those callers,
+/// `rundir::tests::rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes`
+/// directly exercises it on a dedicated thread.
 ///
 /// # Errors
 ///
-/// The refusal is not in force: the `nanosleep` was made, or answered
-/// something other than `EINTR`.
+/// The refusal is not in force: either `libc::nanosleep` or direct
+/// `SYS_nanosleep` was made, or answered something other than `EINTR`.
 ///
 /// # Panics
 ///
@@ -2240,9 +2243,15 @@ pub(crate) fn refuse_rests_on_this_thread() -> Result<(), String> {
         instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
         instruction(
             libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            0,
+            word(libc::SYS_clock_nanosleep),
+        ),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
             0,
             1,
-            word(libc::SYS_clock_nanosleep),
+            word(libc::SYS_nanosleep),
         ),
         instruction(
             libc::BPF_RET | libc::BPF_K,
@@ -2303,10 +2312,31 @@ pub(crate) fn refuse_rests_on_this_thread() -> Result<(), String> {
     let answered = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
     let error = std::io::Error::last_os_error();
     match (answered, error.raw_os_error()) {
+        (-1, Some(libc::EINTR)) => {}
+        (-1, _) => return Err(format!("nanosleep answered {error}, not the refusal")),
+        _ => {
+            return Err(String::from(
+                "nanosleep was made: the refusal is not in force",
+            ));
+        }
+    }
+    // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives for the
+    // call; the remainder pointer is null.
+    let raw = unsafe {
+        libc::syscall(
+            libc::SYS_nanosleep,
+            std::ptr::from_ref(&request),
+            std::ptr::null_mut::<libc::timespec>(),
+        )
+    };
+    let error = std::io::Error::last_os_error();
+    match (raw, error.raw_os_error()) {
         (-1, Some(libc::EINTR)) => Ok(()),
-        (-1, _) => Err(format!("nanosleep answered {error}, not the refusal")),
+        (-1, _) => Err(format!(
+            "syscall(SYS_nanosleep) answered {error}, not the refusal"
+        )),
         _ => Err(String::from(
-            "nanosleep was made: the refusal is not in force",
+            "syscall(SYS_nanosleep) was made: the refusal is not in force",
         )),
     }
 }
