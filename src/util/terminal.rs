@@ -6,23 +6,17 @@
     clippy::disallowed_macros
 )]
 
-/// One assembled line with control characters and Unicode line/paragraph
-/// separators made visible or replaced by spaces. Clean text keeps its
-/// allocation. Persisted values are unchanged.
+/// One assembled line with control characters made visible or replaced by
+/// spaces. Clean text keeps its allocation. Persisted values are unchanged.
 pub fn one_line(text: String) -> String {
-    if !text
-        .chars()
-        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
-    {
+    if !text.chars().any(char::is_control) {
         return text;
     }
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {
             '\n' | '\r' | '\t' => out.push(' '),
-            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') => {
-                out.extend(c.escape_default())
-            }
+            c if c.is_control() => out.extend(c.escape_default()),
             c => out.push(c),
         }
     }
@@ -67,6 +61,18 @@ pub(crate) fn is_shell_safe_run_id(id: &str) -> bool {
 #[must_use]
 pub(crate) fn resume_command(run_id: &str, suffix: &str) -> Option<String> {
     is_shell_safe_run_id(run_id).then(|| format!("upstroke resume {run_id}{suffix}"))
+}
+
+/// Formats a run id for display in headers preceding resume advice so Unicode
+/// line/paragraph separators (`\u{2028}`, `\u{2029}`) cannot split a header row
+/// in Unicode-aware readers before the resume refusal is printed.
+#[must_use]
+pub(crate) fn display_run_id(run_id: &str) -> std::borrow::Cow<'_, str> {
+    if run_id.contains(['\u{2028}', '\u{2029}']) {
+        std::borrow::Cow::Owned(format!("{run_id:?}"))
+    } else {
+        std::borrow::Cow::Borrowed(run_id)
+    }
 }
 
 /// Explanation printed in place of a copyable `upstroke resume` command for a
@@ -118,14 +124,11 @@ mod tests {
     #[test]
     fn only_the_line_builder_introduces_terminal_layout() {
         let mut lines = TerminalLines::default();
-        lines.push(format_args!(
-            "value: {}",
-            "a\nb\r\t\u{1b}\u{85}\u{7f}\u{2028}c\u{2029}d"
-        ));
+        lines.push(format_args!("value: {}", "a\nb\r\t\u{1b}\u{85}\u{7f}"));
         lines.push(format_args!("second line"));
         assert_eq!(
             lines.into_string(),
-            "value: a b  \\u{1b}\\u{85}\\u{7f}\\u{2028}c\\u{2029}d\nsecond line\n"
+            "value: a b  \\u{1b}\\u{85}\\u{7f}\nsecond line\n"
         );
     }
 

@@ -569,9 +569,12 @@ fn prompt_for_answer(repo_root: &std::path::Path, question_id: &str) -> anyhow::
 }
 
 fn format_answer_id(id: &str) -> String {
-    if id
-        .chars()
-        .all(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\\' | '"'))
+    if !id.is_empty()
+        && id.chars().all(|c| {
+            !c.is_control()
+                && !c.is_whitespace()
+                && !matches!(c, '\u{2028}' | '\u{2029}' | '\\' | '"')
+        })
     {
         id.to_owned()
     } else {
@@ -2116,6 +2119,29 @@ mod tests {
         assert!(
             !unicode_sep.contains('\u{2028}') && !literal_escape.contains('\u{2028}'),
             "neither receipt may contain raw U+2028"
+        );
+
+        // PR566-ANSWER-RECEIPT-FIELD-BOUNDARY: spaces must be quoted so field boundaries stay unambiguous.
+        let boundary_a = format_answer_output(&answer::Answered {
+            run_id: "alpha on run beta".to_owned(),
+            question_id: "q".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        let boundary_b = format_answer_output(&answer::Answered {
+            run_id: "beta".to_owned(),
+            question_id: "q on run alpha".to_owned(),
+            answer: upstroke::ir::Answer::Answered {
+                text: "ok".to_owned(),
+            },
+            run_is_live: false,
+        });
+        assert_ne!(
+            boundary_a.lines().next(),
+            boundary_b.lines().next(),
+            "distinct (question, run) pairs must produce distinct receipts"
         );
     }
 }

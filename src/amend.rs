@@ -205,10 +205,11 @@ impl DryRun {
                 note,
             } => {
                 let run = &self.run;
+                let shown_run = crate::util::terminal::display_run_id(run);
                 match resume {
                     Some(command) => {
                         out.push(format_args!(
-                            "not checked: run {run} is stopped ({reason}) and takes no record \
+                            "not checked: run {shown_run} is stopped ({reason}) and takes no record \
                              until it is resumed. The resume that takes an edit file asks the fold \
                              itself, after its recovery and before it dispatches anything: \
                              {command}"
@@ -219,7 +220,7 @@ impl DryRun {
                     }
                     None => {
                         out.push(format_args!(
-                            "not checked: run {run} is stopped ({reason}) and takes no record \
+                            "not checked: run {shown_run} is stopped ({reason}) and takes no record \
                              until it is resumed. The resume that takes an edit file asks the fold \
                              itself, after its recovery and before it dispatches anything."
                         ));

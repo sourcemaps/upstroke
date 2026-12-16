@@ -900,7 +900,10 @@ impl RunReport {
 
     pub fn render(&self) -> String {
         let mut out = util::terminal::TerminalLines::default();
-        out.push(format_args!("run: {}", self.run_id));
+        out.push(format_args!(
+            "run: {}",
+            util::terminal::display_run_id(&self.run_id)
+        ));
         if self.switched_the_checkout() {
             out.push(format_args!(
                 "branch: {} (return with: git switch -)",

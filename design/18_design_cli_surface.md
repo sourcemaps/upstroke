@@ -50,11 +50,13 @@ refuses non-ULID run ids, and for legacy runs directs the operator to the exact 
 `.upstroke/runs/`, checking that it is unique ignoring ASCII case, with options placed before `--`
 and passed as one literal argument without shell expansion (or a shell-safe, unambiguous prefix /
 direct non-`cmd.exe` invocation on Windows), omitting any command-specific follow-up note when the
-command itself is suppressed. `one_line` / `TerminalLines` also escapes Unicode line and paragraph
-separators (`\u{2028}`, `\u{2029}`) alongside control characters, and `upstroke answer` formats
-each identifier in its receipt line injectively (debug-quoting any identifier holding controls,
-Unicode line separators, backslashes, or quotes) so distinct answers never collide and a run or
-question id cannot split the receipt into extra lines or forge a following command. Control
+command itself is suppressed. Report and `amend --dry-run` run-id headers preceding resume advice
+debug-quote run ids containing Unicode line or paragraph separators (`\u{2028}`, `\u{2029}`) so a
+rejected run id cannot split a header row before the refusal, and `upstroke answer` formats each
+identifier in its receipt line injectively (debug-quoting empty identifiers or any identifier
+holding whitespace, controls, Unicode line separators, backslashes, or quotes) so distinct answers
+never collide and a run or question id cannot split the receipt into extra lines or forge a
+following command. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
 
