@@ -1,10 +1,10 @@
 ## 27. The capacity handler's protocol
 
-Decided 2026-12-08. This section is the protocol a run, or any other program, speaks to the capacity handler (§13), `upstroke capacity serve` (§18). Its messages, their writer and their readers are in the library, in `src/capacity/protocol.rs`, and beside them, in `src/capacity/handler.rs`, is the handler's pure decision ledger (see **The handler's first stage**). The rest is not built: the handler command, `upstroke capacity serve`, its connection and Upstroke's own client do not exist yet, and no run asks for capacity. The exchange is one line in, one line back: the caller sends a request and reads one answer (`grant`, `wait` or `deny`); later it sends a close of its grant and reads one answer (`closed` or `deny`). The connection, and who may use it, are not part of version 1; the protocol authenticates nobody.
+Decided 2026-12-08, amended 2026-12-16. This section is the protocol a run, or any other program, speaks to the capacity handler (§13), `upstroke capacity serve` (§18). Its messages, their writer and their readers are in the library, in `src/capacity/protocol.rs`, and beside them, in `src/capacity/handler.rs`, is the handler's pure decision ledger (see **The handler's first stage**). The rest is not built: the handler command, `upstroke capacity serve`, its connection and Upstroke's own client do not exist yet, and no run asks for capacity. The exchange is one line in, one line back: the caller sends a request and reads one answer (`grant`, `wait` or `deny`); later it sends a close of its grant and reads one answer (`closed` or `deny`). The handler decides and finishes each incoming line strictly before deciding the next line (single-line serialized decision order). A daemon persisting records (`upstroke capacity serve`, still not built) must durably write and sync every state-changing record (`grant` or `closed`) strictly **before** sending its answer line. The connection, and who may use it, are not part of version 1; the protocol authenticates nobody.
 
 ### Framing
 
-A message is one JSON object on one line: UTF-8, with no CR and no LF anywhere in it, of at most 1,048,576 bytes. A sender writes the line, then one LF. A receiver reads through the first LF and reads the bytes before it as the line; the LF is not part of the line and is not counted. A CR is never part of a terminator: a writer on Windows writes LF alone. Input that ends with no LF is not a message, and nothing is answered. A receiver that has read more than 1,048,576 bytes with no LF answers `deny` with reason `line-too-long`, once, and reads no further line from that sender.
+A message is one JSON object on one line: UTF-8, with no CR and no LF anywhere in it, of at most 1,048,576 bytes. A sender writes the line, then one LF. A receiver reads through the first LF and reads the bytes before it as the line; the LF is not part of the line and is not counted. A CR is never part of a terminator: a writer on Windows writes LF alone. Input that ends with no LF is not a message, and nothing is answered. A receiver that has read more than 1,048,576 bytes with no LF answers `deny` with reason `line-too-long`, once, and reads no further line from that sender. Lines are handled in single-line serialized decision order: the handler decides and finishes one incoming line strictly before deciding the next.
 
 A writer writes no whitespace outside a string. Inside a string it writes a quotation mark as a backslash and a quotation mark, a backslash as two backslashes, and every character below U+0020 or above U+007E as a backslash, `u` and four lowercase hex digits for each of its UTF-16 code units; it writes no short escape, and every other character as itself. A written line is therefore printable ASCII throughout. A reader takes any spelling JSON allows for a string, and spaces or tabs between the parts of a line; a number or a time it reads only as **Kinds** below says.
 
@@ -24,7 +24,7 @@ The library has four readers: of a request, of an answer to a request, of a clos
 | 6 | `protocol` is not 1 | `unsupported-version`, carrying the version found |
 | 7 | `type` read alone fails: missing, repeated or not a string | `malformed` |
 | 8 | `type` is not one this reader reads | `unknown-type` |
-| 9 | the whole line: an unknown, missing, repeated or ill-typed member | `malformed` |
+| 9 | the whole line (including nested `Candidate` and `TokenUsage` objects): an unknown, missing, repeated or ill-typed member, a positional JSON array where an object is required, or more than 16 candidates | `malformed` |
 | 10 | a value outside its kind, or a rule between members broken | `malformed` |
 
 A refusal holds no text from the line: it is one of these five codes, and the one value it carries is the version found at step 6. Steps 5 and 7 each read one member alone and pass over the others, which must still be JSON.
@@ -35,31 +35,40 @@ Every member of a type is in every line of that type, written in the order below
 
 | Type | Members, in order | Null, and what it means |
 |---|---|---|
-| `request` | `work`, `class`, `agent` (tokens); `model`, `model_sha256` (a name); `expected_usd_micros` (dollars); `session`, `session_sha256` (a name) | `model` and `model_sha256` are never both null; `expected_usd_micros` null: not known; `session` and `session_sha256` both null: a new session |
-| `grant` | `work`, `grant` (tokens); `pool`, `pool_sha256` (a name); `profile` (a profile); `at`, `as_of` (times) | `pool` and `pool_sha256` both null: no pool; `profile` null: no profile; `as_of` null: no reading, or one with no time |
+| `request` | `work`, `class` (tokens); `candidates` (ordered non-empty array of 1 to 16 `Candidate` objects); `expected_usd_micros` (dollars); `session`, `session_sha256` (a name) | `candidates` is never null and never empty, and inside each candidate `model` and `model_sha256` are never both null; `expected_usd_micros` null: not known; `session` and `session_sha256` both null: a new session |
+| `grant` | `work`, `grant`, `agent` (tokens); `pool`, `pool_sha256` (a name); `profile` (a profile); `at`, `as_of` (times) | `agent` is never null, even on an unbound grant; `pool` and `pool_sha256` both null: no pool; `profile` null: no profile; `as_of` null: no reading, or one with no time |
 | `wait` | `work` (token); `until` (time); `reason` (token); `at`, `as_of` (times) | `until` is never null; `as_of` null: no reading, or one with no time |
 | `deny` | `work`, `reason` (tokens); `at`, `as_of` (times) | `work` null: the deny answers a line that could not be read, or a close; `as_of` null: no reading, or one with no time |
-| `close` | `grant` (token); `outcome` (one of `held`, `not-held`, `limited`, `not-started`, `unknown`, exactly); `cost_usd_micros` (dollars); `resets_at` (time) | `cost_usd_micros` null: not known, while `0` is a known zero; `resets_at` null: no reset known |
+| `close` | `grant` (token); `outcome` (one of `held`, `not-held`, `limited`, `not-started`, `unknown`, exactly); `cost_usd_micros` (dollars); `tokens` (`TokenUsage`); `session`, `session_sha256` (a name); `resets_at` (time) | `cost_usd_micros` null: not known, while `0` is a known zero; `tokens` null: no token counts known; `session` and `session_sha256` both null: no resulting session reported (required when `outcome` is `not-started`); `resets_at` null: no reset known |
 | `closed` | `grant` (token); `at` (time) | none |
 
-Two rules join members: a non-null `profile` only with a pool, and a non-null `resets_at` only when `outcome` is `limited`. A line that breaks either is `malformed` (step 10).
+Six cross-member rules join members; a line that breaks any of them is `malformed` (step 10, with structural defects such as arrays over 16 entries, positional arrays, or missing, unknown or repeated keys refused as `malformed` at step 9):
+
+1. **Candidate bounds, uniqueness and name exclusivity (`request.candidates`):** `candidates` holds 1 to 16 map-only `Candidate` objects (`{agent, model, model_sha256}`), every `agent` token in `candidates` is distinct (exact equality), and each candidate's `model` and `model_sha256` are never both null and never both non-null.
+2. **Single candidate on resume (`request.session`):** when either `session` or `session_sha256` is non-null, `candidates` must have length 1 (`candidates.len() == 1`).
+3. **Profile requires a pool (`grant.profile`):** a non-null `profile` is allowed only with a pool (`pool` or `pool_sha256` non-null).
+4. **Token usage coherence (`close.tokens`):** when `tokens` is non-null, it holds at least one non-null count across its five required keys (`input`, `output`, `cache_creation_input`, `cache_read_input`, `reasoning_output`), and when both `reasoning_output` and `output` are non-null, `reasoning_output <= output`.
+5. **No session on `not-started` (`close.outcome` / `close.session`):** when `outcome` is `not-started`, both `session` and `session_sha256` must be null.
+6. **Reset only on `limited` (`close.outcome` / `close.resets_at`):** a non-null `resets_at` is allowed only when `outcome` is `limited`.
 
 | Member | What it is |
 |---|---|
 | `work` | One piece of work on the machine, named the same each time that work asks. The caller makes it unique; the protocol cannot check that. Upstroke's own client will begin it with the run's id. |
 | `class` | The kind of work the capacity is for. It may hold a slash. |
-| `agent` | The agent adapter's id; pools are per agent (§13). |
-| `model`, `model_sha256` | The model the work will run. |
-| `expected_usd_micros` | The caller's estimate of the work's cost. |
-| `session`, `session_sha256` | The agent session the work resumes. |
+| `candidates` | An ordered, non-empty array of 1 to 16 map-only `Candidate` objects (`{agent, model, model_sha256}`) with unique exact `agent` tokens; distinct agents may offer the same model. Order breaks ties only — the handler may choose any offered candidate. A request resuming a session carries exactly one candidate. |
+| `expected_usd_micros` | Nullable common grant-local API-equivalent forecast hint for the work — an estimate, never a spending authorization or guaranteed bound; null when not known. |
+| `session`, `session_sha256` | In `request`, the agent session the work resumes (both null for a new session). In `close`, the nullable resulting-session identity produced or continued under the grant (required null when `outcome` is `not-started`). |
 | `grant` | The grant's id, never given twice; in a close and in `closed`, the grant being closed. |
+| `agent` | The agent adapter's id; pools are per agent (§13). In each `Candidate` of `request.candidates`, an offered agent. In `grant`, the granted candidate's agent — always non-null, even on an unbound grant; the model is not echoed because each `agent` in `request.candidates` is unique and therefore identifies its `(agent, model)` candidate. |
+| `model`, `model_sha256` | Inside each `Candidate` of `request.candidates`, the model that candidate will run. |
 | `pool`, `pool_sha256`, `profile` | The pool the grant binds, and its credential profile's path. A pool with a null profile runs under the caller's own default login for that agent. |
 | `at` | By the answerer's clock, when it first gave the answer: a grant or a `closed` given again keeps the `at` it had (see **Exchanges safe to repeat**), so in `closed` it is when the close was first recorded. |
 | `until` | By the answerer's clock, when to ask again. |
 | `reason` | Why the answer is a wait or a deny, as a reason code (see **Kinds**). |
 | `as_of` | The earliest time carried by the readings the answer rests on, when each of them carried one; otherwise null (no reading, or one with no time). It is never the time the request was received. |
-| `outcome` | How the work under the grant went: `held` (it ran to its end and its own check passed), `not-held` (it did not), `limited` (the pool refused it, with the reset when known), `not-started` or `unknown`. |
-| `cost_usd_micros` | What the work cost: `0` a known zero, null not known. |
+| `outcome` | How the work under the grant went: `held` (it ran to its end and its own check passed), `not-held` (it did not), `limited` (the pool refused it, with the reset when known), `not-started` (work did not start; establishes no session and conveys no positive burn) or `unknown`. |
+| `cost_usd_micros` | Nullable grant-local API-equivalent cost of the work under this grant: `0` is a known zero, null is not known. Callers whose agent reports cumulative session totals must difference them to report only this grant's increment, or send null. |
+| `tokens` | Nullable map-only `TokenUsage` object with all five required keys (`input`, `output`, `cache_creation_input`, `cache_read_input`, `reasoning_output`). The four primary counts (`input`, `output`, `cache_creation_input`, `cache_read_input`) are disjoint grant-local counts; `reasoning_output` is an informational subset of `output` (`reasoning_output <= output` when both are non-null) and is never priced twice. |
 | `resets_at` | The pool's reset, with `limited` only. |
 
 ### Kinds
@@ -71,46 +80,52 @@ Two rules join members: a non-null `profile` only with a pool, and a non-null `r
 | Profile (a credential profile's path) | 1 to 98,301 bytes of any text, exact. |
 | Dollars | A whole number of millionths of an API-equivalent dollar, 0 to 1,000,000,000,000, in digits. |
 | Time | `YYYY-MM-DDTHH:MM:SSZ`, 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in that one spelling only. `SS` is `00` to `59`, so a leap second such as `2016-12-31T23:59:60Z` is malformed. |
+| Candidate | A map-only JSON object with three required members, written in order: `agent` (a non-null Token), `model` and `model_sha256` (a Name, never both null and never both non-null). Positional JSON arrays, unknown, missing or repeated keys are refused as `malformed`. |
+| TokenCount | A whole number of tokens, 0 to 1,000,000,000,000, in digits only (no decimals, exponents, signs or quotes). |
+| TokenUsage | A map-only JSON object with five required members, written in order: `input`, `output`, `cache_creation_input`, `cache_read_input` and `reasoning_output`, each a nullable `TokenCount`. At least one count must be non-null, and when both `reasoning_output` and `output` are non-null, `reasoning_output <= output`. Positional JSON arrays, unknown, missing or repeated keys are refused as `malformed`. |
 
-A reason is a token. The reasons are the reader's five codes above and, for an answerer, `unknown-grant`, `closed-otherwise` and `work-open` (see **Exchanges safe to repeat**). Any token reads as a reason, so a new code needs no new version; a wait's or a deny's other reasons are the handler's to define. Its first stage defines four: `pools-busy`, `session-pool-busy`, `session-pool-gone` and `grants-full` (see **The handler's first stage**).
+A reason is a token. The reasons are the reader's five codes above and, for an answerer, `unknown-grant`, `closed-otherwise` and `work-open` (see **Exchanges safe to repeat**). Any token reads as a reason, so a new code needs no new version; a wait's or a deny's other reasons are the handler's to define. Its first stage defines five: `pools-busy`, `session-pool-busy`, `session-pool-gone`, `session-agent-mismatch` and `grants-full` (see **The handler's first stage**).
 
 ### Exchanges safe to repeat
 
-An answerer holds at most one open grant for a `work`. A request for a `work` whose grant is open is answered with that grant again, member for member, when its other members are the same, and with `deny` and reason `work-open` when they differ. The first close of an open grant is recorded and answered `closed`, whose `at` is when that close was first recorded. A later close with the same `outcome`, `cost_usd_micros` and `resets_at` is answered with that `closed` again; one that differs is answered `deny` with reason `closed-otherwise` and changes nothing. A close of a grant the answerer holds no record of is answered `deny` with reason `unknown-grant`. So a caller that lost an answer sends the same line again.
+An answerer holds at most one open grant for a `work`. A request for a `work` whose grant is open is answered with that grant again, member for member, when its other members are the same — `class`, the exact ordered `candidates` array, `expected_usd_micros`, and `session`/`session_sha256` — and with `deny` and reason `work-open` when any of them differ (including reordered candidates). The first close of an open grant is recorded and answered `closed`, whose `at` is when that close was first recorded. A later close with the same `outcome`, `cost_usd_micros`, `tokens`, `session`/`session_sha256` and `resets_at` is answered with that `closed` again; one that differs is answered `deny` with reason `closed-otherwise` and changes nothing. A close of a grant the answerer holds no record of is answered `deny` with reason `unknown-grant`. So a caller that lost an answer sends the same line again.
 
 ### The handler's first stage
 
-The handler's first stage is a pure decision ledger, `Ledger` in `src/capacity/handler.rs`. It is given one line, the time of the decision, and the pools listed now, each an agent with a pool and that pool's profile or none, in the order listed. It opens no file or connection and reads no clock. It holds no window readings, so `as_of` is null in every grant, wait and deny it gives (`closed` has no `as_of`). A close is decided as **Exchanges safe to repeat** says, and a line no reader takes is refused as **Version and reading order** says. A request is decided by the first of these steps that answers it:
+The handler's first stage is a pure decision ledger, `Ledger` in `src/capacity/handler.rs`. It is given one line at a time in single-line serialized decision order (each line decided and finished strictly before the next), the time of the decision, and the pools listed now, each an agent with a pool and that pool's profile or none, in the order listed. It opens no file or connection and reads no clock. It holds no window readings, so `as_of` is null in every grant, wait and deny it gives (`closed` has no `as_of`). A close is decided as **Exchanges safe to repeat** says, and a line no reader takes is refused as **Version and reading order** says. A request is decided by the first of these steps that answers it:
 
 1. The repeat check: when the request's `work` has an open grant, that grant is given again if the request is the same, and the request is denied `work-open` if it differs (see **Exchanges safe to repeat**).
 2. With 4,096 grants open (`MAX_OPEN_GRANTS`), the request is denied `grants-full`, before any pool is chosen, any wait is given or any session is placed.
-3. A request that names a session is placed by its session (**Session placement**, below) when a kept grant places it.
-4. Otherwise, *ordinary placement*: the request is granted the first listed pool of its agent, in the order listed, that is not held at the time of the decision, a pool with a null profile included. When every listed pool of its agent is held, it waits `until` the earliest of their holds' ends, with reason `pools-busy`. An agent with no listed pool is granted no pool, and its work runs under the caller's default login.
+3. A request that names a session is placed by its session (**Session placement**, below) when a kept grant matches its session or places it, including denying `session-agent-mismatch` if any matching kept grant belongs to another agent.
+4. Otherwise, *ordinary placement*: the handler iterates `request.candidates` in caller order and, for each candidate, iterates the pools listed for that candidate's `agent` in file order, granting the first listed pool that is not held at the time of the decision (a pool with a null profile included) together with that candidate's `agent`. Whenever **any** candidate has at least one listed pool, only listed pools are eligible — any unlisted candidate, including the first, is skipped rather than granted unbound — and if every listed pool across all offered candidates is held, the request waits `until` the earliest of their holds' ends, with reason `pools-busy`. Only when no candidate has any listed pool is an unbound grant issued (`pool`, `pool_sha256` and `profile` all null) on the first candidate's `agent`, and its work runs under the caller's default login.
 
-**Grants kept.** At most 4,096 closed grants are kept (`MAX_CLOSED_GRANTS`); past that, the grant closed longest ago is dropped. A *kept* grant is an open one, or a closed one not yet dropped. A dropped grant is one the answerer holds no record of: its close is answered `unknown-grant`, it places no session and it holds no pool. Grant ids count every grant given, from `g-0001`, in decimal with at least four digits, and that count is kept apart from both collections, so no id is given twice. No decision reads a grant's age.
+**Grants kept.** At most 4,096 closed grants are kept (`MAX_CLOSED_GRANTS`) for close-repeat lookup and session placement; past that, the grant closed longest ago is dropped. A *kept* grant is an open one, or a closed one not yet dropped. A dropped grant is one the answerer holds no grant record of: its close is answered `unknown-grant` and it places no session, while any still-active rate-limit hold it recorded stays in the dedicated active-holds table until expiry (**Holds**, below). Grant ids count every grant given, from `g-0001`, in decimal with at least four digits, and that count is kept apart from all collections, so no id is given twice. No decision reads a grant's age.
 
-**Session placement.** A *place* is what a grant bound: its pool, compared by SHA-256, with its exact profile; or no pool. For a request that names a session, the place is that of the latest kept grant (the one given last), leaving out grants closed `not-started`:
+**Session placement.** A *place* is what a grant bound: its granted `agent`, together with its pool (compared by SHA-256) and exact profile, or no pool. A request that names a session carries exactly one candidate (`req_agent = candidates[0].agent`). Across all kept grants (open grants, plus closed grants whose `outcome` is not `not-started`), the handler resolves session placement as follows:
 
-1. whose request named the same agent and the same session, compared by SHA-256;
-2. else, whose request named the same `work` and the same agent;
-3. else there is no place, and the request gets ordinary placement.
+1. **Global `by_session` lookup:** match every kept non-`not-started` grant across **all** agents whose `request.session` OR `close.session` equals the requested session by SHA-256. If **any** matching grant has `grant.agent != req_agent` (including when two kept grants reported the same session under conflicting agents), deny immediately with reason `session-agent-mismatch` — before consulting any pool list or issuing an unbound grant. Otherwise, if one or more kept grants matched, take the place of the latest such grant (the one given last).
+2. **Same-agent `by_work` fallback:** only when no kept non-`not-started` grant matched the session globally, take the place of the latest kept non-`not-started` grant whose `grant.agent == req_agent` and whose `request.work` equals the request's `work`.
+3. Otherwise there is no place, and the request gets ordinary placement.
 
-A place with no pool is granted no pool, whatever is listed now. For a place with a pool, the first listed entry of the request's agent with that pool name, compared by SHA-256, decides: with no such entry, or one whose profile is not the place's, the request is denied `session-pool-gone`; while that pool is held, it waits `until` the hold's end, with reason `session-pool-busy`; otherwise that entry is granted.
+Global cross-agent session matching assumes session identifiers are adapter-unique (such as UUIDs or ULIDs); callers whose adapter or environment can emit non-unique local session ids must namespace them (for example, by prefixing the adapter id) before sending them, or two agents reusing the same session id will trigger `session-agent-mismatch`.
 
-**Holds.** A pool is held by a kept close whose outcome is `limited` and whose grant bound a pool; the hold is keyed by the agent of the grant's request and the pool's SHA-256. Such a close holds until its `resets_at` when that is after the `at` of its `closed` answer. Otherwise, with no reset or with a reset not after that `at`, it holds until `at` plus 600 seconds, and holds nothing when that is past 9999-12-31T23:59:59Z. A pool's hold ends at the latest end among its kept closes: a later close never shortens it, a later and longer one lengthens it, and it is gone when those closes are dropped. The pool is held while that end is after the time of the decision. No 120-second margin is added to a hold (a run's own wait goes to two minutes past a known reset, §13), and no other outcome holds a pool.
+When a place is found (necessarily for `req_agent`), a place with no pool is granted no pool (`agent = req_agent`), whatever is listed now. For a place with a pool, the first listed entry of `req_agent` with that pool name, compared by SHA-256, decides: with no such entry, or one whose profile is not the place's, the request is denied `session-pool-gone`; while that pool is held for `req_agent`, it waits `until` the hold's end, with reason `session-pool-busy`; otherwise that entry is granted with `req_agent`.
 
-**Records.** Every decision gives a record: a request or a close with its answer, or a refusal with its time. `Ledger::apply` follows only a record the ledger could have written, as far as its own state shows, takes a wait, a deny or a refusal as changing nothing, and reads no pool list. `Ledger::replay` applies records in order from an empty ledger and stops at the first it cannot follow, so a ledger is rebuilt from its records.
+**Holds.** A pool is held by a close whose outcome is `limited` and whose grant bound a pool. Active rate-limit holds are stored in a dedicated table keyed by `(grant.agent, pool_sha256)`, separate from the bounded closed-grant ring, so evicting a closed grant past `MAX_CLOSED_GRANTS` never drops a still-active hold. Such a close computes a hold end of `resets_at` when that is strictly after the `at` of its `closed` answer; otherwise, with no reset or with a reset not after that `at`, it computes `at` plus 600 seconds, and records no hold when that is past 9999-12-31T23:59:59Z. Whenever an open grant closes at `closed.at`, any table entry whose hold end is at or before `closed.at` is pruned first; then, if the closing grant computes a hold, an entry for `(grant.agent, pool_sha256)` is inserted or lengthened only by a strictly later end (a later close never shortens an existing hold). The pool is held at a decision time while its entry's end is strictly after that time. No 120-second margin is added to a hold (a run's own wait goes to two minutes past a known reset, §13), and no other outcome holds a pool.
 
-**Reason codes.** The first stage gives four codes of its own:
+**Records.** Every decision gives a record: a request or a close with its answer, or a refusal with its time. A daemon persisting records (`upstroke capacity serve`, still not built) must durably write and sync every state-changing record (`grant` or `closed`) strictly **before** sending its answer line; waits, denies, refusals and exact repeats do not mutate the ledger and may be omitted, and if the durable write fails, the daemon sends nothing and rebuilds the ledger from persisted history with `Ledger::replay`. `Ledger::apply` follows only a record the ledger could have written, as far as its own state shows, takes a wait, a deny, a refusal or an exact repeat as changing nothing, and reads no pool list. For a new grant, `apply` verifies the next grant id, open-grant capacity, `grant.work == request.work`, null `grant.as_of`, `grant.agent` membership in `request.candidates`, that any unbound grant binds `request.candidates.first().agent`, that `(grant.agent, pool_sha256)` is not actively held at `grant.at`, and that session placement neither mismatches (`session-agent-mismatch`) nor disagrees with the grant's `agent` or `binding`. `Ledger::replay` applies records in order from an empty ledger and stops at the first it cannot follow, validating recorded grants strictly against these recorded ledger invariants and never consulting current pool lists, live readings, or later policy or ranking changes.
+
+**Reason codes.** The first stage gives five codes of its own:
 
 | Code | Answer | When |
 |---|---|---|
-| `pools-busy` | `wait` | every listed pool of the request's agent is held; `until` is the earliest hold's end |
+| `pools-busy` | `wait` | at least one offered candidate has a listed pool, and every listed pool across all offered candidates is held; `until` is the earliest hold's end |
 | `session-pool-busy` | `wait` | the pool the request's session is placed on is held; `until` is its hold's end |
 | `session-pool-gone` | `deny` | the session's pool is not listed for its agent now, or its first listed entry has another profile |
+| `session-agent-mismatch` | `deny` | a kept non-`not-started` grant matching the requested session (by `request.session` or `close.session`) belongs to another agent, or kept grants conflict on which agent owns that session |
 | `grants-full` | `deny` | 4,096 grants are open and the repeat check did not answer |
 
-A wait while every listed pool of the agent is held:
+A wait while every listed pool of the offered candidates is held:
 
 ```json
 {"protocol":1,"type":"wait","work":"run-01m9:test","until":"2026-12-08T09:00:00Z","reason":"pools-busy","at":"2026-12-08T04:30:00Z","as_of":null}
@@ -128,6 +143,12 @@ A deny of a session whose pool is no longer listed as it was granted:
 {"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-pool-gone","at":"2026-12-08T04:30:00Z","as_of":null}
 ```
 
+A deny of a session requested under another agent:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-agent-mismatch","at":"2026-12-08T04:30:00Z","as_of":null}
+```
+
 A deny while 4,096 grants are open:
 
 ```json
@@ -142,21 +163,24 @@ A deny of a close of a grant the ledger holds no record of, such as a dropped on
 
 **Limits of the first stage.**
 
-- A work granted on two places, neither grant closed `not-started` (a grant closed `unknown` counts), that first names a session made on the earlier place is sent to the later one. Only a `session` member on `close` would settle it.
-- A session first named by a work that did not make it is placed by that work's own grants, or by ordinary placement.
-- A session name is taken as one session for its agent: copied credential profiles that share a session id are not told apart.
-- A session never seen, or whose grants were all dropped, gets step 2 of session placement, its work's latest kept grant, when its work has one, and ordinary placement otherwise.
+- A work granted on two places for the same agent, neither grant closed `not-started` (a grant closed `unknown` counts), where neither close reported `close.session`, that first names a session made on the earlier place is sent to the later one by the `by_work` fallback; reporting `close.session` on the creating close pins it to the earlier place directly.
+- A session first named by a work that did not make it, when the creating grant did not report `close.session` (or was evicted past `MAX_CLOSED_GRANTS`), is placed by that work's own same-agent grants, or by ordinary placement.
+- A session name is taken as one session globally across all agents: copied credential profiles that share a session id on the same agent are not told apart, and non-unique local session ids shared across different agents trigger `session-agent-mismatch` unless the caller namespaces them before sending.
+- A session never seen, or whose grants were all dropped, gets step 2 of session placement, its work's latest kept grant for that agent, when its work has one, and ordinary placement otherwise.
 - The sessions of a pool renamed, or re-pointed to another profile, are denied `session-pool-gone` until the entry is restored.
 - A place is the binding's text: a profile's symlink re-pointed on disk, or a change of the caller's default login, is not seen.
-- A close carries no time of its own, so one whose `closed` `at` is not before its reset holds for 600 seconds; and a close holds its pool for as long as its `resets_at` says, however far ahead.
-- Two listed pools that share one credential directory are held apart, by pool name.
-- A caller that opens 4,096 grants and closes none stops all new work, with `grants-full`, until grants are closed. Each lookup is linear in the grants kept.
-- `apply` reads no pool list: it checks neither that a granted pool is listed now, nor that it was the first free one, nor that times only move forward.
+- A close carries no time of its own, so one whose `closed` `at` is not before its reset holds for 600 seconds; and a close holds its pool for as long as its `resets_at` says, however far ahead, surviving closed-grant eviction until its end passes (and pruned from the active-holds table when a later close's `closed.at` reaches or passes that end).
+- Two listed pools that share one credential directory are held apart, by `(grant.agent, pool_sha256)`.
+- A caller that opens 4,096 grants and closes none stops all new work, with `grants-full`, until grants are closed. Grant and session lookups are linear in the grants kept.
+- `apply` and `replay` read no pool list, live readings, or ranking policy: while `apply` checks `grant.agent` membership, the unbound first-candidate rule, active holds and session placement, it checks neither that a granted pool is listed now, nor that it was the first free candidate or pool, nor that times only move forward.
 - `Ledger::replay` starts from an empty ledger and requires every grant id from `g-0001` in order with no checkpoint, so while waits, denies, refusals and exact repeats may be omitted, the stored history of grants and their closes must be kept whole and grows without bound as grants are given.
+- The first stage validates and preserves `expected_usd_micros`, `cost_usd_micros` and `tokens` (including on repeat checks), but does not yet rank candidates or pools by cost or token burn.
 
 ### Changing version 1
 
 From the first release that ships `capacity serve`, version 1 is fixed. Any change after which a line one side may write under version 1 is refused, or read with another meaning, by the other side needs a new version number, in either direction: the changed reader with the earlier writer, or the earlier reader with the changed writer. A bound narrowed or widened is such a change; a new reason code is not. Until that release, version 1 is this section on master, and it may change under the same number with a changelog line.
+
+- **2026-12-16:** replaced single request `agent`/`model` with ordered `candidates` (1 to 16), added non-null `agent` to `grant`, added `tokens` and `session`/`session_sha256` to `close`, added `session-agent-mismatch`, and separated active rate-limit holds from closed-grant eviction.
 
 ### Limits
 
@@ -169,31 +193,39 @@ Every bound of version 1:
 | A token | 1 to 128 bytes |
 | A name's text | at most 1,024 bytes of UTF-8; past that, the name is sent as its SHA-256 |
 | A profile | 1 to 98,301 bytes |
+| Candidates | 1 to 16 |
 | Dollars | 0 to 1,000,000,000,000 millionths, that is $0 to $1,000,000 |
+| Token count | 0 to 1,000,000,000,000 |
 | A time | 1970-01-01T00:00:00Z to 9999-12-31T23:59:59Z, in whole seconds |
 
-A name sent by its digest cannot be shown as text. When a pool is granted with no profile, the answerer's readings are of its own default login, and nothing shows that the caller's is the same. A null `as_of` does not say which of its two cases holds. A cost above $1,000,000 cannot be written, and a reset the caller cannot read as a time is sent as null. An answerer that no longer holds a grant's record answers `unknown-grant`. Not in version 1: how a dead holder's grant ends, renewal, a handshake, effort, pool units, and the reading itself. No command exists, so no help text states any of this.
+A name sent by its digest cannot be shown as text. When a pool is granted with no profile, the answerer's readings are of its own default login, and nothing shows that the caller's is the same. A null `as_of` does not say which of its two cases holds. A cost above $1,000,000 or a token count above 1,000,000,000,000 cannot be written, and a reset the caller cannot read as a time is sent as null. An answerer that no longer holds a grant's record answers `unknown-grant`. Not in version 1: how a dead holder's grant ends, renewal, a handshake, effort, pool units, and the reading itself. No command exists, so no help text states any of this.
 
 ### Upstroke's own client (not built)
 
 1. It is a trait with one method per exchange, over these types only: `ask(&Request) -> Result<Answer, Unreached>` and `close(&Close) -> Result<CloseAnswer, Unreached>`. `Unreached` means no version-1 answer was read: no connection, a lost reply, or a line the reader refused. It is never made into a `deny`: a deny is the handler's decision, and `Unreached` is what §13's fallback, or its wait, acts on. After it, the same request or close may be sent again (see **Exchanges safe to repeat**).
-2. When the client is built, its test installs a client that grants a pool and profile the run's own policy would not choose, under a grant id no other gives, and asserts that the worker started under that profile and that the attempt recorded that pool and that id. That test fails if the run asks, records the id and binds by its own policy.
+2. When the client is built, its test installs a client that grants an offered agent, pool and profile the run's own policy would not choose, under a grant id no other gives, and asserts that the worker started under that granted agent (`grant.agent`) and profile and that the attempt recorded that pool and that id. That test fails if the run picks its agent before asking, or asks, records the id and binds by its own policy.
 3. The engine starts a worker only from a value whose one constructor is private to the client's module.
 
 ### Examples
 
 One line of each type, as the writer writes it.
 
-A request, whose session name holds a character outside printable ASCII:
+A request resuming a session whose name holds a character outside printable ASCII (one candidate):
 
 ```json
-{"protocol":1,"type":"request","work":"run-01m9:build","class":"implement","agent":"claude-code","model":"claude-opus-5-5","model_sha256":null,"expected_usd_micros":2500000,"session":"sess-\u00dcNI-0042","session_sha256":null}
+{"protocol":1,"type":"request","work":"run-01m9:build","class":"implement","candidates":[{"agent":"claude-code","model":"claude-opus-5-5","model_sha256":null}],"expected_usd_micros":2500000,"session":"sess-\u00dcNI-0042","session_sha256":null}
 ```
 
-The grant answering it, which binds a pool and its profile:
+A fresh request offering two candidates:
 
 ```json
-{"protocol":1,"type":"grant","work":"run-01m9:build","grant":"g-0001","pool":"claude-max-b","pool_sha256":null,"profile":"C:\\Users\\ci\\.claude-b","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
+{"protocol":1,"type":"request","work":"run-01m9:implement","class":"implement","candidates":[{"agent":"claude-code","model":"claude-opus-5-5","model_sha256":null},{"agent":"antigravity","model":"claude-opus-5-5","model_sha256":null}],"expected_usd_micros":2500000,"session":null,"session_sha256":null}
+```
+
+The grant answering the first request, naming the granted agent and binding a pool and its profile:
+
+```json
+{"protocol":1,"type":"grant","work":"run-01m9:build","grant":"g-0001","agent":"claude-code","pool":"claude-max-b","pool_sha256":null,"profile":"C:\\Users\\ci\\.claude-b","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
 ```
 
 A wait, with a reason the handler defines:
@@ -208,10 +240,10 @@ A deny of a repeated request for that work whose members differ:
 {"protocol":1,"type":"deny","work":"run-01m9:build","reason":"work-open","at":"2026-12-08T04:31:00Z","as_of":null}
 ```
 
-A close of the grant, limited by its pool, with its cost and the pool's reset:
+A close of the grant, limited by its pool, with its cost, token counts, session and the pool's reset:
 
 ```json
-{"protocol":1,"type":"close","grant":"g-0001","outcome":"limited","cost_usd_micros":2193900,"resets_at":"2026-12-08T09:00:00Z"}
+{"protocol":1,"type":"close","grant":"g-0001","outcome":"limited","cost_usd_micros":2193900,"tokens":{"input":42000,"output":8500,"cache_creation_input":12000,"cache_read_input":310000,"reasoning_output":null},"session":"sess-\u00dcNI-0042","session_sha256":null,"resets_at":"2026-12-08T09:00:00Z"}
 ```
 
 The closed answer to that close:
