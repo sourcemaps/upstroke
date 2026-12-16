@@ -181,24 +181,93 @@ function copyDirectoryRecursive(srcDir, destDir) {
 }
 
 function assertRegularNonEmptyFile(filePath, label) {
-  let stat;
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  let fd;
   try {
-    stat = fs.lstatSync(filePath);
+    fd = fs.openSync(filePath, flags);
   } catch (err) {
+    if (err && err.code === 'ELOOP') {
+      throw new Error(`Required ${label} at "${filePath}" must be a regular file (symlink refused)`);
+    }
+    if (err && err.code === 'EISDIR') {
+      throw new Error(`Required ${label} at "${filePath}" must be a regular file`);
+    }
     const detail = err && err.message ? err.message : String(err);
     throw new Error(`Missing required ${label} at "${filePath}": ${detail}`);
   }
-  if (!stat.isFile()) {
-    throw new Error(`Required ${label} at "${filePath}" must be a regular file`);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile()) {
+      throw new Error(`Required ${label} at "${filePath}" must be a regular file`);
+    }
+    if (stat.size <= 0) {
+      throw new Error(`Required ${label} at "${filePath}" must not be empty`);
+    }
+    const bytes = fs.readFileSync(fd);
+    if (bytes.length === 0) {
+      throw new Error(`Required ${label} at "${filePath}" must not be empty`);
+    }
+    return bytes;
+  } finally {
+    fs.closeSync(fd);
   }
-  if (stat.size <= 0) {
-    throw new Error(`Required ${label} at "${filePath}" must not be empty`);
+}
+
+/**
+ * Fail closed when `--pack` is requested on Windows, where Unix `0o755`
+ * execute bits on platform binaries cannot be preserved inside npm tarballs.
+ */
+export function assertPackSupportedOnPlatform(platform = process.platform) {
+  if (platform === 'win32') {
+    throw new Error(
+      '--pack is unsupported on Windows because Windows cannot preserve Unix 0o755 execute bits on platform binaries inside npm tarballs; run --pack on Linux or macOS'
+    );
   }
-  const bytes = fs.readFileSync(filePath);
-  if (bytes.length === 0) {
-    throw new Error(`Required ${label} at "${filePath}" must not be empty`);
+}
+
+/**
+ * Normalize CRLF (`\r\n`) byte sequences to LF (`\n`), returning `buffer`
+ * unchanged when it contains no CR (`0x0d`) byte and failing closed on any
+ * stray lone CR (`0x0d` not immediately followed by `0x0a`).
+ */
+export function normalizeCrlfToLf(buffer, label = 'input') {
+  const name = typeof label === 'string' && label.length > 0 ? label : 'input';
+  let bytes;
+  if (Buffer.isBuffer(buffer)) {
+    bytes = buffer;
+  } else if (buffer instanceof Uint8Array) {
+    bytes = Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  } else {
+    throw new Error(`normalizeCrlfToLf requires a Buffer or Uint8Array for ${name}`);
   }
-  return bytes;
+
+  if (!bytes.includes(0x0d)) {
+    return buffer;
+  }
+
+  let crlfCount = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    if (bytes[i] === 0x0d) {
+      if (i + 1 >= bytes.length || bytes[i + 1] !== 0x0a) {
+        throw new Error(
+          `${name} contains stray lone CR (0x0d) byte at offset ${i}; only LF or CRLF line endings are allowed`
+        );
+      }
+      crlfCount += 1;
+    }
+  }
+
+  const out = Buffer.allocUnsafe(bytes.length - crlfCount);
+  let writePos = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i];
+    if (b === 0x0d) {
+      continue;
+    }
+    out[writePos] = b;
+    writePos += 1;
+  }
+  return out;
 }
 
 function assertSafeFlatFilename(name, label) {
@@ -1046,6 +1115,11 @@ function loadAndValidateMainTemplate(repoRoot, platforms) {
   if (hasOwn(template, 'exports')) {
     throw new Error(`Main package template "${templatePath}" must not declare "exports"`);
   }
+  if (hasOwn(template, 'private') && typeof template.private !== 'boolean') {
+    throw new Error(
+      `Main package template "${templatePath}" field "private" must be a boolean when present`
+    );
+  }
 
   if (!isPlainObject(template.repository) || template.repository.url !== EXPECTED_REPO_URL) {
     throw new Error(
@@ -1079,12 +1153,12 @@ function loadAndValidateMainTemplate(repoRoot, platforms) {
   return template;
 }
 
-function runPythonZipExtractor(archivePath, extractDir, expectedFiles) {
+function runPythonZipExtractor(snapshotPath, originalArchivePath, extractDir, expectedFiles) {
   const args = [
     '-I',
     '-c',
     PYTHON_ZIP_EXTRACT_SCRIPT,
-    archivePath,
+    snapshotPath,
     extractDir,
     JSON.stringify(expectedFiles),
   ];
@@ -1103,32 +1177,46 @@ function runPythonZipExtractor(archivePath, extractDir, expectedFiles) {
       }
       const stderr = err && typeof err.stderr === 'string' ? err.stderr.trim() : '';
       const detail = stderr || (err && err.message ? err.message : String(err));
-      throw new Error(`Zip archive inspection/extraction failed for "${archivePath}": ${detail}`);
+      throw new Error(
+        `Zip archive inspection/extraction failed for "${originalArchivePath}": ${detail}`
+      );
     }
   }
 }
 
-function extractArchiveSafely(entry, archivePath, archiveBytes, extractDir, expectedMembers) {
+function extractArchiveSafely(
+  entry,
+  snapshotPath,
+  originalArchivePath,
+  archiveBytes,
+  extractDir,
+  expectedMembers
+) {
   if (entry.archiveFormat === 'tar.gz') {
-    inspectTarGzBuffer(archiveBytes, {
-      allowSubpaths: false,
-      expectedMembers,
-    });
     try {
-      execFileSync('tar', ['-xzf', archivePath, '-C', extractDir], {
+      inspectTarGzBuffer(archiveBytes, {
+        allowSubpaths: false,
+        expectedMembers,
+      });
+    } catch (err) {
+      const detail = err && err.message ? err.message : String(err);
+      throw new Error(`Tar archive inspection failed for "${originalArchivePath}": ${detail}`);
+    }
+    try {
+      execFileSync('tar', ['-xzf', snapshotPath, '-C', extractDir], {
         stdio: ['ignore', 'pipe', 'pipe'],
         encoding: 'utf8',
       });
     } catch (err) {
       const stderr = err && typeof err.stderr === 'string' ? err.stderr.trim() : '';
       const detail = stderr || (err && err.message ? err.message : String(err));
-      throw new Error(`tar extraction failed for "${archivePath}": ${detail}`);
+      throw new Error(`tar extraction failed for "${originalArchivePath}": ${detail}`);
     }
     return;
   }
 
   if (entry.archiveFormat === 'zip') {
-    runPythonZipExtractor(archivePath, extractDir, expectedMembers);
+    runPythonZipExtractor(snapshotPath, originalArchivePath, extractDir, expectedMembers);
     return;
   }
 
@@ -1177,6 +1265,7 @@ function buildPlatformReadme(entry) {
 
 function buildMainPackageManifest(template, platforms, version) {
   const manifest = structuredClone(template);
+  delete manifest.private;
   manifest.version = version;
   const optionalDependencies = {};
   for (const entry of platforms) {
@@ -1189,47 +1278,6 @@ function buildMainPackageManifest(template, platforms, version) {
   }
   manifest.optionalDependencies = optionalDependencies;
   return manifest;
-}
-
-function resolveWindowsNpmCli() {
-  const candidates = [];
-
-  if (typeof process.env.npm_execpath === 'string' && process.env.npm_execpath.length > 0) {
-    const envPath = process.env.npm_execpath;
-    if (path.basename(envPath).toLowerCase() === 'npm-cli.js') {
-      candidates.push(envPath);
-    }
-  }
-
-  const nodeDir = path.dirname(process.execPath);
-  candidates.push(
-    path.join(nodeDir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-    path.join(nodeDir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-  );
-
-  const pathEnv = process.env.PATH || process.env.Path || '';
-  for (const dir of pathEnv.split(path.delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    candidates.push(
-      path.join(dir, 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      path.join(dir, '..', 'node_modules', 'npm', 'bin', 'npm-cli.js'),
-      path.join(dir, '..', 'lib', 'node_modules', 'npm', 'bin', 'npm-cli.js')
-    );
-  }
-
-  for (const candidate of candidates) {
-    try {
-      if (fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // Try next candidate.
-    }
-  }
-
-  return null;
 }
 
 function buildCleanNpmEnv(npmCacheDir) {
@@ -1253,25 +1301,12 @@ function buildCleanNpmEnv(npmCacheDir) {
 }
 
 function runNpmPack(pkgDir, tarballsDir, npmEnv, expectedName, expectedVersion) {
+  assertPackSupportedOnPlatform();
   const packArgs = ['pack', '--pack-destination', tarballsDir, '--json'];
-  let executable;
-  let execArgs;
-
-  if (process.platform === 'win32') {
-    const npmCliPath = resolveWindowsNpmCli();
-    if (!npmCliPath) {
-      throw new Error('Could not locate npm-cli.js for shell-free npm pack execution on Windows');
-    }
-    executable = process.execPath;
-    execArgs = [npmCliPath, ...packArgs];
-  } else {
-    executable = 'npm';
-    execArgs = packArgs;
-  }
 
   let stdout;
   try {
-    stdout = execFileSync(executable, execArgs, {
+    stdout = execFileSync('npm', packArgs, {
       cwd: pkgDir,
       env: npmEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1338,6 +1373,10 @@ export function stagePackages(options) {
     throw new Error('stagePackages requires a non-empty repoRoot directory path');
   }
 
+  if (pack) {
+    assertPackSupportedOnPlatform();
+  }
+
   const repoRoot = path.resolve(rawRepoRoot);
   const archivesDir = path.resolve(rawArchives);
   const outDir = path.resolve(rawOut);
@@ -1371,23 +1410,26 @@ export function stagePackages(options) {
   const platforms = loadAndValidatePlatforms(repoRoot);
   const mainTemplate = loadAndValidateMainTemplate(repoRoot, platforms);
 
-  // Verify repository root LICENSE, NOTICE, launcher shim (LF-only), and main README.
-  const rootLicenseBytes = assertRegularNonEmptyFile(
-    path.join(repoRoot, 'LICENSE'),
-    'repository LICENSE'
+  // Verify and LF-normalize repository root LICENSE, NOTICE, launcher shim, and main README.
+  const rootLicensePath = path.join(repoRoot, 'LICENSE');
+  const rootLicenseBytes = normalizeCrlfToLf(
+    assertRegularNonEmptyFile(rootLicensePath, 'repository LICENSE'),
+    `repository LICENSE "${rootLicensePath}"`
   );
-  const rootNoticeBytes = assertRegularNonEmptyFile(
-    path.join(repoRoot, 'NOTICE'),
-    'repository NOTICE'
+  const rootNoticePath = path.join(repoRoot, 'NOTICE');
+  const rootNoticeBytes = normalizeCrlfToLf(
+    assertRegularNonEmptyFile(rootNoticePath, 'repository NOTICE'),
+    `repository NOTICE "${rootNoticePath}"`
   );
   const launcherPath = path.join(repoRoot, 'npm', 'upstroke', 'bin', 'upstroke.js');
-  const launcherBytes = assertRegularNonEmptyFile(launcherPath, 'launcher shim');
-  if (launcherBytes.includes(0x0d)) {
-    throw new Error(`Launcher shim "${launcherPath}" must be LF-only (CR byte detected)`);
-  }
-  const mainReadmeBytes = assertRegularNonEmptyFile(
-    path.join(repoRoot, 'npm', 'upstroke', 'README.md'),
-    'main package README'
+  const launcherBytes = normalizeCrlfToLf(
+    assertRegularNonEmptyFile(launcherPath, 'launcher shim'),
+    `launcher shim "${launcherPath}"`
+  );
+  const mainReadmePath = path.join(repoRoot, 'npm', 'upstroke', 'README.md');
+  const mainReadmeBytes = normalizeCrlfToLf(
+    assertRegularNonEmptyFile(mainReadmePath, 'main package README'),
+    `main package README "${mainReadmePath}"`
   );
 
   // Verify all 5 expected archives exist as regular non-empty files before staging anything.
@@ -1431,7 +1473,21 @@ export function stagePackages(options) {
 
       const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), 'upstroke-stage-extract-'));
       try {
-        extractArchiveSafely(entry, archivePath, archiveBytes, extractDir, expectedMembers);
+        const snapshotDir = fs.mkdtempSync(path.join(os.tmpdir(), 'upstroke-stage-snapshot-'));
+        try {
+          const snapshotPath = path.join(snapshotDir, entry.archiveName);
+          writeFileExactMode(snapshotPath, archiveBytes, 0o600);
+          extractArchiveSafely(
+            entry,
+            snapshotPath,
+            archivePath,
+            archiveBytes,
+            extractDir,
+            expectedMembers
+          );
+        } finally {
+          fs.rmSync(snapshotDir, { recursive: true, force: true });
+        }
 
         const actualNames = fs.readdirSync(extractDir);
         const actualSet = new Set(actualNames);

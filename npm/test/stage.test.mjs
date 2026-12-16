@@ -8,6 +8,8 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync, gzipSync } from 'node:zlib';
 
+import { assertPackSupportedOnPlatform, normalizeCrlfToLf } from '../stage.mjs';
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
@@ -16,15 +18,39 @@ const PLATFORMS_PATH = path.join(REPO_ROOT, 'npm', 'platforms.json');
 const ROOT_LICENSE_PATH = path.join(REPO_ROOT, 'LICENSE');
 const ROOT_NOTICE_PATH = path.join(REPO_ROOT, 'NOTICE');
 const SHIM_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'bin', 'upstroke.js');
+const MAIN_README_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'README.md');
+const MAIN_TEMPLATE_PATH = path.join(REPO_ROOT, 'npm', 'upstroke', 'package.json');
 
 const STAGE_TIMEOUT_MS = 15_000;
 const STAGE_PACK_TIMEOUT_MS = 60_000;
 const EXPECTED_REPO_URL = 'git+https://github.com/sourcemaps/upstroke.git';
 
+function normalizeReferenceLf(buf, label) {
+  if (!buf.includes(0x0d)) {
+    return buf;
+  }
+  const out = [];
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] === 0x0d) {
+      assert.ok(
+        i + 1 < buf.length && buf[i + 1] === 0x0a,
+        `Reference ${label} contains stray lone CR (0x0d) byte at offset ${i}`
+      );
+      continue;
+    }
+    out.push(buf[i]);
+  }
+  return Buffer.from(out);
+}
+
 const PLATFORMS = JSON.parse(fs.readFileSync(PLATFORMS_PATH, 'utf8'));
-const ROOT_LICENSE_BYTES = fs.readFileSync(ROOT_LICENSE_PATH);
-const ROOT_NOTICE_BYTES = fs.readFileSync(ROOT_NOTICE_PATH);
-const ROOT_SHIM_BYTES = fs.readFileSync(SHIM_PATH);
+const ROOT_LICENSE_BYTES = normalizeReferenceLf(fs.readFileSync(ROOT_LICENSE_PATH), 'LICENSE');
+const ROOT_NOTICE_BYTES = normalizeReferenceLf(fs.readFileSync(ROOT_NOTICE_PATH), 'NOTICE');
+const ROOT_SHIM_BYTES = normalizeReferenceLf(fs.readFileSync(SHIM_PATH), 'npm/upstroke/bin/upstroke.js');
+const ROOT_MAIN_README_BYTES = normalizeReferenceLf(
+  fs.readFileSync(MAIN_README_PATH),
+  'npm/upstroke/README.md'
+);
 
 const CRC32_TABLE = new Uint32Array(256);
 for (let i = 0; i < 256; i += 1) {
@@ -443,7 +469,78 @@ function createSyntheticArchives(archivesDir, overrides = {}) {
   return fixtures;
 }
 
-function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS) {
+function toCrlfBuffer(lfBuf) {
+  assert.strictEqual(lfBuf.includes(0x0d), false, 'Expected LF-only input buffer');
+  const out = [];
+  for (let i = 0; i < lfBuf.length; i += 1) {
+    if (lfBuf[i] === 0x0a) {
+      out.push(0x0d, 0x0a);
+    } else {
+      out.push(lfBuf[i]);
+    }
+  }
+  const crlf = Buffer.from(out);
+  assert.strictEqual(crlf.includes(0x0d), true, 'Expected CRLF conversion to introduce CR bytes');
+  return crlf;
+}
+
+function createTempRepoRoot(destRoot, overrides = {}) {
+  const npmDir = path.join(destRoot, 'npm');
+  const mainPkgDir = path.join(npmDir, 'upstroke');
+  const mainBinDir = path.join(mainPkgDir, 'bin');
+  fs.mkdirSync(mainBinDir, { recursive: true });
+
+  fs.copyFileSync(PLATFORMS_PATH, path.join(npmDir, 'platforms.json'));
+
+  const template = JSON.parse(fs.readFileSync(MAIN_TEMPLATE_PATH, 'utf8'));
+  const finalTemplate = overrides.mutateMainTemplate
+    ? overrides.mutateMainTemplate(template)
+    : template;
+  fs.writeFileSync(
+    path.join(mainPkgDir, 'package.json'),
+    `${JSON.stringify(finalTemplate, null, 2)}\n`,
+    'utf8'
+  );
+
+  fs.writeFileSync(path.join(destRoot, 'LICENSE'), overrides.licenseBytes ?? ROOT_LICENSE_BYTES);
+  fs.writeFileSync(path.join(destRoot, 'NOTICE'), overrides.noticeBytes ?? ROOT_NOTICE_BYTES);
+
+  const shimDest = path.join(mainBinDir, 'upstroke.js');
+  fs.writeFileSync(shimDest, overrides.launcherBytes ?? ROOT_SHIM_BYTES, { mode: 0o755 });
+  if (process.platform !== 'win32') {
+    fs.chmodSync(shimDest, 0o755);
+  }
+
+  fs.writeFileSync(
+    path.join(mainPkgDir, 'README.md'),
+    overrides.mainReadmeBytes ?? ROOT_MAIN_README_BYTES
+  );
+
+  return destRoot;
+}
+
+function findExecutableOnPath(toolName) {
+  const pathEnv = process.env.PATH || '';
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) {
+      continue;
+    }
+    const candidate = path.join(dir, toolName);
+    try {
+      const stat = fs.statSync(candidate);
+      if (!stat.isFile()) {
+        continue;
+      }
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // Keep scanning PATH entries.
+    }
+  }
+  return null;
+}
+
+function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS, extraEnv = {}) {
   assert.ok(
     typeof childTmpDir === 'string' && childTmpDir.length > 0,
     'runStage requires a private childTmpDir inside the test temp directory'
@@ -455,6 +552,7 @@ function runStage(args, childTmpDir, timeoutMs = STAGE_TIMEOUT_MS) {
       TMPDIR: childTmpDir,
       TMP: childTmpDir,
       TEMP: childTmpDir,
+      ...extraEnv,
     },
     encoding: 'utf8',
     timeout: timeoutMs,
@@ -491,6 +589,54 @@ function assertStageFailedClosed(result, outDir, expectedStderrPattern) {
   );
 }
 
+test('assertPackSupportedOnPlatform refuses win32 and allows linux and darwin', () => {
+  assert.doesNotThrow(() => assertPackSupportedOnPlatform('linux'));
+  assert.doesNotThrow(() => assertPackSupportedOnPlatform('darwin'));
+
+  assert.throws(
+    () => assertPackSupportedOnPlatform('win32'),
+    (err) => {
+      assert.ok(err instanceof Error);
+      assert.match(err.message, /--pack/i);
+      assert.match(err.message, /Windows/i);
+      assert.match(err.message, /0o755/);
+      assert.match(err.message, /execute bits/i);
+      assert.match(err.message, /Linux/i);
+      assert.match(err.message, /macOS/i);
+      return true;
+    }
+  );
+});
+
+test('normalizeCrlfToLf converts CRLF to LF, preserves LF buffers, and refuses stray lone CR', () => {
+  const lfBuf = Buffer.from('#!/usr/bin/env node\nconsole.log("ok — utf8");\n', 'utf8');
+  assert.strictEqual(normalizeCrlfToLf(lfBuf, 'test LF'), lfBuf);
+
+  const crlfBuf = Buffer.from('#!/usr/bin/env node\r\nconsole.log("ok — utf8");\r\n', 'utf8');
+  const normalized = normalizeCrlfToLf(crlfBuf, 'test CRLF');
+  assert.strictEqual(normalized.includes(0x0d), false);
+  assert.strictEqual(Buffer.compare(normalized, lfBuf), 0);
+
+  const mixedBuf = Buffer.from('line1\nline2\r\nline3\n', 'utf8');
+  assert.strictEqual(
+    Buffer.compare(normalizeCrlfToLf(mixedBuf, 'test mixed'), Buffer.from('line1\nline2\nline3\n', 'utf8')),
+    0
+  );
+
+  const badCases = [
+    Buffer.from('hello\rworld\n', 'utf8'),
+    Buffer.from('hello\nworld\r', 'utf8'),
+    Buffer.from('hello\r\r\nworld\n', 'utf8'),
+    Buffer.from('\r', 'utf8'),
+  ];
+  for (const badBuf of badCases) {
+    assert.throws(
+      () => normalizeCrlfToLf(badBuf, 'custom-fixture-label'),
+      /custom-fixture-label.*stray lone CR/i
+    );
+  }
+});
+
 test('full --pack staging (--version 0.2.0 --pack) into spaced output directory', () => {
   withTempDirSync('upstroke-stage-pack-', (tmpDir, childTmpDir) => {
     const archivesDir = path.join(tmpDir, 'release archives');
@@ -505,6 +651,17 @@ test('full --pack staging (--version 0.2.0 --pack) into spaced output directory'
       childTmpDir,
       STAGE_PACK_TIMEOUT_MS
     );
+
+    if (process.platform === 'win32') {
+      assertStageFailedClosed(
+        result,
+        outDir,
+        /--pack is unsupported on Windows.*0o755.*Linux or macOS/i
+      );
+      assert.strictEqual(fs.existsSync(path.join(outDir, 'tarballs')), false);
+      return;
+    }
+
     assert.strictEqual(result.signal, null);
     assert.strictEqual(result.status, 0, `stage.mjs failed:\n${result.stderr}`);
 
@@ -555,6 +712,7 @@ test('full --pack staging (--version 0.2.0 --pack) into spaced output directory'
       assert.strictEqual(pkgJson.version, '0.2.0');
       assert.strictEqual(pkgJson.license, 'Apache-2.0');
       assert.strictEqual(pkgJson.repository?.url, EXPECTED_REPO_URL);
+      assert.strictEqual('private' in pkgJson, false);
       assert.strictEqual('dependencies' in pkgJson, false);
       assert.strictEqual('scripts' in pkgJson, false);
       assert.strictEqual('main' in pkgJson, false);
@@ -616,6 +774,10 @@ test('full --pack staging (--version 0.2.0 --pack) into spaced output directory'
         Buffer.compare(tarByName.get(`package/bin/${platform.binaryName}`).data, fixture.binaryBytes),
         0
       );
+      const packedPlatformPkgJson = JSON.parse(
+        tarByName.get('package/package.json').data.toString('utf8')
+      );
+      assert.strictEqual('private' in packedPlatformPkgJson, false);
 
       if (platform.os !== 'win32') {
         const binEntry = tarByName.get(`package/bin/${platform.binaryName}`);
@@ -636,6 +798,7 @@ test('full --pack staging (--version 0.2.0 --pack) into spaced output directory'
     assert.strictEqual(mainPkgJson.version, '0.2.0');
     assert.strictEqual(mainPkgJson.license, 'Apache-2.0');
     assert.strictEqual(mainPkgJson.repository?.url, EXPECTED_REPO_URL);
+    assert.strictEqual('private' in mainPkgJson, false);
     assert.strictEqual('dependencies' in mainPkgJson, false);
     assert.strictEqual('scripts' in mainPkgJson, false);
     assert.strictEqual('main' in mainPkgJson, false);
@@ -687,6 +850,13 @@ test('full --pack staging (--version 0.2.0 --pack) into spaced output directory'
       0
     );
 
+    const packedMainPkgJson = JSON.parse(
+      mainTarByName.get('package/package.json').data.toString('utf8')
+    );
+    assert.strictEqual('private' in packedMainPkgJson, false);
+    assert.strictEqual(packedMainPkgJson.name, 'upstroke');
+    assert.strictEqual(packedMainPkgJson.version, '0.2.0');
+
     const shimTarEntry = mainTarByName.get('package/bin/upstroke.js');
     assert.ok(shimTarEntry, 'Missing package/bin/upstroke.js in main tarball');
     assert.strictEqual(
@@ -735,8 +905,13 @@ test('pre-release staging (--version 0.2.0-rc.1, without --pack)', () => {
       fs.readFileSync(path.join(outDir, 'packages', 'upstroke', 'package.json'), 'utf8')
     );
     assert.strictEqual(mainPkgJson.version, '0.2.0-rc.1');
+    assert.strictEqual('private' in mainPkgJson, false);
     for (const platform of PLATFORMS) {
       assert.strictEqual(mainPkgJson.optionalDependencies[platform.packageName], '0.2.0-rc.1');
+      const platPkgJson = JSON.parse(
+        fs.readFileSync(path.join(outDir, 'packages', platform.packageDir, 'package.json'), 'utf8')
+      );
+      assert.strictEqual('private' in platPkgJson, false);
     }
   });
 });
@@ -958,7 +1133,7 @@ test('negative: symlink member inside tar.gz archive fails closed', () => {
       ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
       childTmpDir
     );
-    assertStageFailedClosed(result, outDir, /symlink/i);
+    assertStageFailedClosed(result, outDir, /disallowed symlink/i);
   });
 });
 
@@ -1011,3 +1186,364 @@ test('negative: unexpected extra AppleDouble member inside tar.gz archive fails 
     assertStageFailedClosed(result, outDir, /leading dot|\._upstroke/i);
   });
 });
+
+test('CRLF repo-root inputs are normalized to LF and template "private": true is stripped', () => {
+  withTempDirSync('upstroke-stage-crlf-private-', (tmpDir, childTmpDir) => {
+    const tempRepoRoot = path.join(tmpDir, 'repo-root');
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createTempRepoRoot(tempRepoRoot, {
+      mutateMainTemplate: (template) => ({
+        ...template,
+        private: true,
+      }),
+      licenseBytes: toCrlfBuffer(ROOT_LICENSE_BYTES),
+      noticeBytes: toCrlfBuffer(ROOT_NOTICE_BYTES),
+      launcherBytes: toCrlfBuffer(ROOT_SHIM_BYTES),
+      mainReadmeBytes: toCrlfBuffer(ROOT_MAIN_README_BYTES),
+    });
+
+    const fixtureTemplate = JSON.parse(
+      fs.readFileSync(path.join(tempRepoRoot, 'npm', 'upstroke', 'package.json'), 'utf8')
+    );
+    assert.strictEqual(fixtureTemplate.private, true);
+    assert.strictEqual(ROOT_LICENSE_BYTES.includes(0x0d), false);
+    assert.strictEqual(ROOT_NOTICE_BYTES.includes(0x0d), false);
+
+    createSyntheticArchives(archivesDir);
+
+    const result = runStage(
+      [
+        '--version',
+        '0.2.0',
+        '--archives',
+        archivesDir,
+        '--out',
+        outDir,
+        '--repo-root',
+        tempRepoRoot,
+      ],
+      childTmpDir
+    );
+    assert.strictEqual(result.signal, null);
+    assert.strictEqual(result.status, 0, `stage.mjs failed:\n${result.stderr}`);
+
+    const mainPkgDir = path.join(outDir, 'packages', 'upstroke');
+    const stagedMainPkgJson = JSON.parse(
+      fs.readFileSync(path.join(mainPkgDir, 'package.json'), 'utf8')
+    );
+    assert.strictEqual('private' in stagedMainPkgJson, false);
+    assert.strictEqual(stagedMainPkgJson.version, '0.2.0');
+
+    const stagedShim = fs.readFileSync(path.join(mainPkgDir, 'bin', 'upstroke.js'));
+    const stagedLicense = fs.readFileSync(path.join(mainPkgDir, 'LICENSE'));
+    const stagedNotice = fs.readFileSync(path.join(mainPkgDir, 'NOTICE'));
+    const stagedReadme = fs.readFileSync(path.join(mainPkgDir, 'README.md'));
+
+    assert.strictEqual(stagedShim.includes(0x0d), false);
+    assert.strictEqual(stagedLicense.includes(0x0d), false);
+    assert.strictEqual(stagedNotice.includes(0x0d), false);
+    assert.strictEqual(stagedReadme.includes(0x0d), false);
+
+    assert.strictEqual(Buffer.compare(stagedShim, ROOT_SHIM_BYTES), 0);
+    assert.strictEqual(Buffer.compare(stagedLicense, ROOT_LICENSE_BYTES), 0);
+    assert.strictEqual(Buffer.compare(stagedNotice, ROOT_NOTICE_BYTES), 0);
+    assert.strictEqual(Buffer.compare(stagedReadme, ROOT_MAIN_README_BYTES), 0);
+
+    for (const platform of PLATFORMS) {
+      const platPkgDir = path.join(outDir, 'packages', platform.packageDir);
+      const platPkgJson = JSON.parse(
+        fs.readFileSync(path.join(platPkgDir, 'package.json'), 'utf8')
+      );
+      assert.strictEqual('private' in platPkgJson, false);
+      const platLicense = fs.readFileSync(path.join(platPkgDir, 'LICENSE'));
+      const platNotice = fs.readFileSync(path.join(platPkgDir, 'NOTICE'));
+      assert.strictEqual(platLicense.includes(0x0d), false);
+      assert.strictEqual(platNotice.includes(0x0d), false);
+      assert.strictEqual(Buffer.compare(platLicense, ROOT_LICENSE_BYTES), 0);
+      assert.strictEqual(Buffer.compare(platNotice, ROOT_NOTICE_BYTES), 0);
+    }
+  });
+});
+
+test('negative: stray lone CR in repo-root launcher shim fails closed', () => {
+  withTempDirSync('upstroke-stage-lone-cr-', (tmpDir, childTmpDir) => {
+    const tempRepoRoot = path.join(tmpDir, 'repo-root');
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createTempRepoRoot(tempRepoRoot, {
+      launcherBytes: Buffer.concat([ROOT_SHIM_BYTES, Buffer.from('\n// stray\rcr\n', 'utf8')]),
+    });
+    createSyntheticArchives(archivesDir);
+
+    const result = runStage(
+      [
+        '--version',
+        '0.2.0',
+        '--archives',
+        archivesDir,
+        '--out',
+        outDir,
+        '--repo-root',
+        tempRepoRoot,
+      ],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /launcher shim.*stray lone CR/i);
+  });
+});
+
+test('negative: non-boolean "private" field in main package template fails closed', () => {
+  withTempDirSync('upstroke-stage-bad-private-', (tmpDir, childTmpDir) => {
+    const tempRepoRoot = path.join(tmpDir, 'repo-root');
+    const archivesDir = path.join(tmpDir, 'archives');
+    const outDir = path.join(tmpDir, 'out');
+
+    createTempRepoRoot(tempRepoRoot, {
+      mutateMainTemplate: (template) => ({
+        ...template,
+        private: 'true',
+      }),
+    });
+    createSyntheticArchives(archivesDir);
+
+    const result = runStage(
+      [
+        '--version',
+        '0.2.0',
+        '--archives',
+        archivesDir,
+        '--out',
+        outDir,
+        '--repo-root',
+        tempRepoRoot,
+      ],
+      childTmpDir
+    );
+    assertStageFailedClosed(result, outDir, /"private" must be a boolean/i);
+  });
+});
+
+test(
+  'negative: symlinked repo-root file is refused via O_NOFOLLOW',
+  process.platform === 'win32'
+    ? { skip: 'POSIX O_NOFOLLOW symlink test is skipped on win32' }
+    : {},
+  () => {
+    withTempDirSync('upstroke-stage-nofollow-', (tmpDir, childTmpDir) => {
+      const tempRepoRoot = path.join(tmpDir, 'repo-root');
+      const archivesDir = path.join(tmpDir, 'archives');
+      const outDir = path.join(tmpDir, 'out');
+
+      createTempRepoRoot(tempRepoRoot);
+      const licensePath = path.join(tempRepoRoot, 'LICENSE');
+      fs.unlinkSync(licensePath);
+      fs.symlinkSync(path.join(tempRepoRoot, 'NOTICE'), licensePath);
+
+      createSyntheticArchives(archivesDir);
+
+      const result = runStage(
+        [
+          '--version',
+          '0.2.0',
+          '--archives',
+          archivesDir,
+          '--out',
+          outDir,
+          '--repo-root',
+          tempRepoRoot,
+        ],
+        childTmpDir
+      );
+      assertStageFailedClosed(result, outDir, /repository LICENSE.*must be a regular file.*symlink/i);
+    });
+  }
+);
+
+test(
+  'single-read archive snapshot defeats TOCTOU overwrite for tar.gz and zip targets',
+  process.platform === 'win32'
+    ? { skip: 'POSIX PATH wrapper TOCTOU test is skipped on win32' }
+    : {},
+  () => {
+    withTempDirSync('upstroke-stage-toctou-', (tmpDir, childTmpDir) => {
+      const realTar = findExecutableOnPath('tar');
+      const realPython3 = findExecutableOnPath('python3');
+      assert.ok(realTar, 'Expected tar executable on PATH');
+      assert.ok(realPython3, 'Expected python3 executable on PATH');
+
+      const archivesDir = path.join(tmpDir, 'archives');
+      const tamperedDir = path.join(tmpDir, 'tampered');
+      const wrapperBinDir = path.join(tmpDir, 'wrapper-bin');
+      const outDir = path.join(tmpDir, 'out');
+      const logFile = path.join(tmpDir, 'wrapper-invocations.log');
+      fs.mkdirSync(wrapperBinDir, { recursive: true });
+
+      const originalFixtures = createSyntheticArchives(archivesDir);
+
+      const tamperedOverrides = {};
+      const tamperedBinaryByTarget = new Map();
+      for (const platform of PLATFORMS) {
+        const tamperedBinary = Buffer.from(
+          `TAMPERED-TOCTOU-BINARY:${platform.target}:${platform.packageName}\n`,
+          'utf8'
+        );
+        tamperedBinaryByTarget.set(platform.target, tamperedBinary);
+        tamperedOverrides[platform.target] = {
+          mutateEntries: (entries) =>
+            entries.map((e) =>
+              e.name === platform.binaryName ? { ...e, content: tamperedBinary } : e
+            ),
+        };
+      }
+      const tamperedFixtures = createSyntheticArchives(tamperedDir, tamperedOverrides);
+
+      for (const platform of PLATFORMS) {
+        const orig = originalFixtures.get(platform.target);
+        const tamp = tamperedFixtures.get(platform.target);
+        const tampBin = tamperedBinaryByTarget.get(platform.target);
+        assert.notStrictEqual(tamp.archiveSha256, orig.archiveSha256);
+        assert.notStrictEqual(sha256Hex(tampBin), orig.binarySha256);
+      }
+
+      const tarWrapper = [
+        '#!/bin/sh',
+        'set -eu',
+        'archive_arg=""',
+        'expect_file=0',
+        'for arg in "$@"; do',
+        '  if [ "$expect_file" -eq 1 ]; then',
+        '    archive_arg="$arg"',
+        '    break',
+        '  fi',
+        '  case "$arg" in',
+        '    -*f) expect_file=1 ;;',
+        '  esac',
+        'done',
+        'if [ -n "$archive_arg" ]; then',
+        '  base=$(basename -- "$archive_arg")',
+        '  if [ -f "$TOCTOU_ARCHIVES_DIR/$base" ] && [ -f "$TOCTOU_TAMPERED_DIR/$base" ]; then',
+        '    cp "$TOCTOU_TAMPERED_DIR/$base" "$TOCTOU_ARCHIVES_DIR/$base"',
+        '    printf \'tar\\t%s\\t%s\\n\' "$base" "$archive_arg" >> "$TOCTOU_LOG_FILE"',
+        '  fi',
+        'fi',
+        'exec "$TOCTOU_REAL_TAR" "$@"',
+        '',
+      ].join('\n');
+
+      const python3Wrapper = [
+        '#!/bin/sh',
+        'set -eu',
+        'archive_arg=""',
+        'if [ "$#" -ge 4 ] && [ "$1" = "-I" ] && [ "$2" = "-c" ]; then',
+        '  archive_arg="$4"',
+        'fi',
+        'if [ -n "$archive_arg" ]; then',
+        '  base=$(basename -- "$archive_arg")',
+        '  if [ -f "$TOCTOU_ARCHIVES_DIR/$base" ] && [ -f "$TOCTOU_TAMPERED_DIR/$base" ]; then',
+        '    cp "$TOCTOU_TAMPERED_DIR/$base" "$TOCTOU_ARCHIVES_DIR/$base"',
+        '    printf \'python3\\t%s\\t%s\\n\' "$base" "$archive_arg" >> "$TOCTOU_LOG_FILE"',
+        '  fi',
+        'fi',
+        'exec "$TOCTOU_REAL_PYTHON3" "$@"',
+        '',
+      ].join('\n');
+
+      const tarWrapperPath = path.join(wrapperBinDir, 'tar');
+      const python3WrapperPath = path.join(wrapperBinDir, 'python3');
+      fs.writeFileSync(tarWrapperPath, tarWrapper, { encoding: 'utf8', mode: 0o755 });
+      fs.chmodSync(tarWrapperPath, 0o755);
+      fs.writeFileSync(python3WrapperPath, python3Wrapper, { encoding: 'utf8', mode: 0o755 });
+      fs.chmodSync(python3WrapperPath, 0o755);
+
+      const result = runStage(
+        ['--version', '0.2.0', '--archives', archivesDir, '--out', outDir],
+        childTmpDir,
+        STAGE_TIMEOUT_MS,
+        {
+          PATH: `${wrapperBinDir}${path.delimiter}${process.env.PATH || ''}`,
+          TOCTOU_ARCHIVES_DIR: archivesDir,
+          TOCTOU_TAMPERED_DIR: tamperedDir,
+          TOCTOU_LOG_FILE: logFile,
+          TOCTOU_REAL_TAR: realTar,
+          TOCTOU_REAL_PYTHON3: realPython3,
+        }
+      );
+
+      assert.strictEqual(result.signal, null);
+      assert.strictEqual(result.status, 0, `stage.mjs failed:\n${result.stderr}`);
+
+      assert.strictEqual(fs.existsSync(logFile), true, 'Expected wrapper scripts to be invoked');
+      const logLines = fs
+        .readFileSync(logFile, 'utf8')
+        .trim()
+        .split('\n')
+        .map((line) => line.split('\t'));
+      assert.strictEqual(logLines.length, PLATFORMS.length);
+
+      const loggedTarArchives = new Set();
+      const loggedZipArchives = new Set();
+      for (const [tool, base, passedPath] of logLines) {
+        assert.notStrictEqual(
+          path.resolve(passedPath),
+          path.resolve(path.join(archivesDir, base)),
+          `Extractor ${tool} must receive private snapshot path, not caller archive ${base}`
+        );
+        assert.strictEqual(
+          fs.existsSync(passedPath),
+          false,
+          `Private snapshot "${passedPath}" must be removed after extraction`
+        );
+        if (tool === 'tar') {
+          loggedTarArchives.add(base);
+        } else if (tool === 'python3') {
+          loggedZipArchives.add(base);
+        } else {
+          assert.fail(`Unexpected wrapper tool logged: ${tool}`);
+        }
+      }
+
+      const expectedTarArchives = new Set(
+        PLATFORMS.filter((p) => p.archiveFormat === 'tar.gz').map((p) => p.archiveName)
+      );
+      const expectedZipArchives = new Set(
+        PLATFORMS.filter((p) => p.archiveFormat === 'zip').map((p) => p.archiveName)
+      );
+      assert.deepStrictEqual(loggedTarArchives, expectedTarArchives);
+      assert.deepStrictEqual(loggedZipArchives, expectedZipArchives);
+
+      // Verify every original file in --archives was actually overwritten by the wrappers.
+      for (const platform of PLATFORMS) {
+        const orig = originalFixtures.get(platform.target);
+        const tamp = tamperedFixtures.get(platform.target);
+        const onDiskSha = sha256Hex(fs.readFileSync(orig.archivePath));
+        assert.strictEqual(
+          onDiskSha,
+          tamp.archiveSha256,
+          `Expected TOCTOU wrapper to overwrite ${platform.archiveName} in --archives`
+        );
+      }
+
+      // Verify staged binaries and manifest hashes still match the original untouched fixtures.
+      const manifest = JSON.parse(fs.readFileSync(path.join(outDir, 'manifest.json'), 'utf8'));
+      const platformItems = manifest.packages.filter((p) => p.role === 'platform');
+      assert.strictEqual(platformItems.length, PLATFORMS.length);
+
+      for (const item of platformItems) {
+        const orig = originalFixtures.get(item.target);
+        assert.strictEqual(item.archiveSha256, orig.archiveSha256);
+        assert.strictEqual(item.binarySha256, orig.binarySha256);
+        const stagedBinBytes = fs.readFileSync(path.join(outDir, item.packageDir, item.binaryPath));
+        assert.strictEqual(Buffer.compare(stagedBinBytes, orig.binaryBytes), 0);
+      }
+
+      // Verify no scratch temp directories leaked inside childTmpDir.
+      const leakedTempEntries = fs
+        .readdirSync(childTmpDir)
+        .filter((name) => name.startsWith('upstroke-stage-'));
+      assert.deepStrictEqual(leakedTempEntries, []);
+    });
+  }
+);
