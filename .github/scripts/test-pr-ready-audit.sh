@@ -210,6 +210,11 @@
 #   MUT-BODY-VALIDATOR-MISSING   a body validator that is missing or cannot be read was read as one
 #                                that passed, instead of `body-policy-failed:127`; or a pull-request
 #                                title the audit could not read was not a blocker of its own
+#   MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW  the post-review movement read let rename detection drop the
+#                                outside source of a move into findings/, reviews/findings/, or
+#                                reviews/FINDINGS.md, or failed to close C-quoting, diff.relative,
+#                                clock-skewed base ancestors, missing edited-merge subtrees, or
+#                                unreadable commit trees
 #   MUT-JSON-SPLIT-BY-REGEX    findings read by splitting text on "},{" instead of a parser
 #   MUT-NULL-WITNESS             a null witness field counted as a witness
 #   MUT-MUST-UNSEEN              a MUST deviation was not flagged
@@ -10265,6 +10270,349 @@ policy_present_status=0
 ( audit_dir="$tmp/policy-tree-present/scripts"
   run_body_validator "$policy_title" "$tmp/accept-p3-row.md" ) > /dev/null 2>&1 || policy_present_status=$?
 expect "MUT-BODY-VALIDATOR-MISSING library control" "$policy_present_status" 0
+
+# --- post-review rename into the finding ledger (AUDIT-MOVE-INTO-LEDGER-KEEPS-REVIEW) ---------------
+# A push that moves a file outside the ledger into findings/, reviews/findings/, or
+# reviews/FINDINGS.md must report `moved=repairs` (NEEDS-ATTEST), never `moved=ledger-only` (READY).
+# Every configuration trap surfaced by #451's review rounds is tested in isolated repositories:
+#   - E1's move (`src/lib.rs` -> `findings/lib.md`) under PASS, fixed-row, and rejected-row reviews
+#   - Move into the archived ledger file (`src/lib.rs` -> `reviews/FINDINGS.md`)
+#   - Positive ledger-only controls: addition under `findings/`, ASCII rename inside `findings/`,
+#     and quoted non-ASCII (`é`) rename under both `findings/` and `reviews/findings/` with
+#     `core.quotePath=true` and an inherited `diff.orderFile`
+#   - Move behind a clean merge (`X` moves `src/added.rs` -> `findings/added.md`, merged into base)
+#   - Move audited from a subdirectory (`notes/`) and under `GIT_LITERAL_PATHSPECS=1`
+#   - In-ledger rename `reviews/FINDINGS.md` -> `reviews/findings/retired.md` audited from `reviews/`
+#     with `diff.relative=true` (must remain `ledger-only`, never earn repair credit)
+#   - Clock-skewed ancestor commit `X` (7 target descendants 1s older than `X`, already merged before
+#     review) with a post-review clean merge of a side commit adding only `findings/skew-new.md`
+#     (must remain `ledger-only`, never earn repair credit)
+#   - Edited merge whose unique `notes/` subtree object is removed (must still exit 0 with
+#     `NEEDS-ATTEST` and `moved=merge-edits:...`, never abort)
+#   - Unreadable post-review commit tree object (must exit non-zero and print no PR row)
+move_repo="$tmp/move-repo"
+git init -q "$move_repo"
+git -C "$move_repo" config gc.auto 0
+git -C "$move_repo" config diff.renames true
+git -C "$move_repo" config core.quotePath true
+mkdir -p "$move_repo/src/deep" "$move_repo/notes" "$move_repo/findings" \
+  "$move_repo/reviews/findings"
+printf '%s\n' 'fn main() {}' > "$move_repo/src/lib.rs"
+printf '%s\n' a > "$move_repo/src/deep/a.rs"
+printf '%s\n' backlog > "$move_repo/notes/backlog.md"
+printf '%s\n' --- 'id: OLD' --- > "$move_repo/findings/old.md"
+move_cafe="$(printf 'P3_correctness_202611290100_caf\303\251-note.md')"
+move_cafe_ascii=P3_correctness_202611290100_cafe-note.md
+printf '%s\n' --- 'id: CAFE-NOTE' --- > "$move_repo/findings/$move_cafe"
+printf '%s\n' --- 'id: CAFE-NOTE-EARLIER' --- > "$move_repo/reviews/findings/$move_cafe"
+printf 'Guide line %s, as the base wrote it.\n' {1..40} > "$move_repo/notes/guide.md"
+git -C "$move_repo" add -A
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "base"
+move_base="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" update-ref refs/remotes/origin/master "$move_base"
+
+printf '%s\n' 'fn main() { /* reviewed */ }' > "$move_repo/src/lib.rs"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -a -m "reviewed head"
+move_reviewed="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 1: E1 move src/lib.rs -> findings/lib.md (R100)
+git -C "$move_repo" mv src/lib.rs findings/lib.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "move src/lib.rs into findings"
+move_head_move="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 2: addition under findings/
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+printf '%s\n' --- 'id: NEW' --- > "$move_repo/findings/new.md"
+git -C "$move_repo" add findings/new.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "add finding"
+move_head_addition="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 3: ASCII rename inside findings/
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv findings/old.md findings/renamed.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename inside findings"
+move_head_rename="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 4: non-ASCII quoted rename inside findings/ and reviews/findings/
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv "findings/$move_cafe" "findings/$move_cafe_ascii"
+git -C "$move_repo" mv "reviews/findings/$move_cafe" "reviews/findings/$move_cafe_ascii"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename quoted findings inside ledger"
+move_head_quoted="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 5: move src/lib.rs -> reviews/FINDINGS.md (archived ledger file; absent at base so R100)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv src/lib.rs reviews/FINDINGS.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "move src/lib.rs to reviews/FINDINGS.md"
+move_head_ledger_file="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 6: in-ledger rename reviews/FINDINGS.md -> reviews/findings/retired.md (for diff.relative=true)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+printf '%s\n' archived > "$move_repo/reviews/FINDINGS.md"
+git -C "$move_repo" add reviews/FINDINGS.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "reviewed head carrying archived reviews/FINDINGS.md"
+move_reviewed_rel="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" mv reviews/FINDINGS.md reviews/findings/retired.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename archived ledger file inside ledger"
+move_head_relative_ledger="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 7: rename notes/guide.md -> notes/handbook.md (for unreadable-tree fail-closed test)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" mv notes/guide.md notes/handbook.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "rename guide outside ledger"
+move_head_guide="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 8: move behind a clean merge
+git -C "$move_repo" checkout -q --detach "$move_base"
+printf '%s\n' 'pub fn added() {}' > "$move_repo/src/added.rs"
+git -C "$move_repo" add src/added.rs
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "second reviewed head"
+move_reviewed2="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" mv src/added.rs findings/added.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "move src/added.rs into findings"
+move_x="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" checkout -q --detach "$move_base"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q --allow-empty -m "empty commit on base"
+move_g="$(git -C "$move_repo" rev-parse HEAD)"
+git -C "$move_repo" update-ref refs/remotes/origin/master "$move_g"
+git -C "$move_repo" checkout -q --detach "$move_x"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  merge -q --no-edit "$move_g"
+move_head_behind_merge="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 9: edited merge introducing a unique notes/ subtree (for missing-subtree test)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  merge -q --no-commit --no-ff "$move_g" >/dev/null 2>&1 || true
+printf '%s\n' 'edited in merge' > "$move_repo/notes/merge-extra.md"
+git -C "$move_repo" add notes/merge-extra.md
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "edited merge adding notes/merge-extra.md"
+move_head_edited_merge="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Preflights: verify unforced git log detects the renames as R100 (order-independent, safe under
+# diff.orderFile) so the fixture truly exercises the rename-dropping bug when --no-renames is absent.
+move_r100_check="$(git -C "$move_repo" log --no-merges --name-status --format= "$move_reviewed..$move_head_move" | sort)"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight move R100" \
+  "$move_r100_check" "$(printf 'R100\tsrc/lib.rs\tfindings/lib.md')"
+move_r100_ledger_file="$(git -C "$move_repo" log --no-merges --name-status --format= "$move_reviewed..$move_head_ledger_file" | sort)"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight ledger-file R100" \
+  "$move_r100_ledger_file" "$(printf 'R100\tsrc/lib.rs\treviews/FINDINGS.md')"
+move_r100_quoted="$(git -C "$move_repo" log --no-merges --name-status --format= "$move_reviewed..$move_head_quoted" | sort)"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight quoted findings" "$move_r100_quoted" 'R100'
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight quoted octal" "$move_r100_quoted" '\303\251'
+
+# Reviews and valid bodies for move_repo
+move_write_review() {  # move_write_review FILE REVIEWED BASE VERDICT FINDINGS-JSON
+  { printf 'Reviewed head: %s\n\n```json\n' "$2"
+    printf '{"reviewed_sha":"%s","base_sha":"%s","verdict":"%s","findings":[%s]}' "$2" "$3" "$4" "$5"
+    printf '\n```\n'; } > "$1"
+}
+move_write_review "$tmp/move-rev-pass.md" "$move_reviewed" "$move_base" PASS ''
+move_write_review "$tmp/move-rev-pass2.md" "$move_reviewed2" "$move_base" PASS ''
+move_write_review "$tmp/move-rev-pass-rel.md" "$move_reviewed_rel" "$move_base" PASS ''
+move_write_review "$tmp/move-rev-doc.md" "$move_reviewed" "$move_base" CHANGES_REQUIRED \
+  '{"id":"DOC-ISSUE","severity":"P3","category":"docs-contract"}'
+move_write_review "$tmp/move-rev-doc-rel.md" "$move_reviewed_rel" "$move_base" CHANGES_REQUIRED \
+  '{"id":"DOC-ISSUE","severity":"P3","category":"docs-contract"}'
+ledger_policy_body "$tmp/move-body-empty.md" \
+  "$(printf '## Review finding ledger\n\n| ID | Severity | Reviewed SHA / location | Failure sequence | Provenance | Category | First bad / prior ID | Regression or documented guard | Disposition |\n|---|---|---|---|---|---|---|---|---|\n| None yet | — | — | — | — | — | — | — | — |\n')"
+accept_ledger "$tmp/move-body-fixed.md" DOC-ISSUE P3 fixed docs-contract
+accept_ledger "$tmp/move-body-rejected.md" DOC-ISSUE P3 rejected docs-contract
+
+move_run() {  # move_run DIR REVIEW BODY HEAD [extra env...]
+  local dir="$1" rev="$2" body="$3" hd="$4"; shift 4
+  local out status=0
+  out="$(cd "$dir" && env STUB_BRANCH=feature/a-slug STUB_REVIEW_BODY="$rev" \
+    STUB_LEDGER_BODY="$body" STUB_HEAD="$hd" PATH="$accept_gh:$PATH" "$@" \
+    bash "$root/scripts/pr-ready-audit.sh" 999 2>&1)" || status=$?
+  printf '%s|%s' "$status" "$(tr '\n' ' ' <<< "$out")"
+}
+
+# 1. E1 move under PASS review -> NEEDS-ATTEST, moved=repairs
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_move")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move] detail" "$got" "moved=repairs"
+[[ "$got" == *" READY "* || "$got" == *GH-UNSTUBBED* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move]: unexpected READY or unstubbed call: [$got]"
+
+# 2. E1 move with fixed row -> NEEDS-ATTEST, moved=repairs, no fixed-but-head-unmoved
+got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_move")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row] detail" "$got" "moved=repairs"
+[[ "$got" == *fixed-but-head-unmoved* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, fixed row]: unexpected fixed-but-head-unmoved: [$got]"
+
+# 3. E1 move with rejected row -> NEEDS-ATTEST, moved=repairs, retains manual:disposition-rejected
+got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-rejected.md" "$move_head_move")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, rejected row] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, rejected row] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, rejected row] detail" "$got" "moved=repairs"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move, rejected row] blocker" "$got" "manual:disposition-rejected:DOC-ISSUE"
+
+# 4. Move into archived ledger file reviews/FINDINGS.md -> NEEDS-ATTEST, moved=repairs
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_ledger_file")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move into reviews/FINDINGS.md] detail" "$got" "moved=repairs"
+
+# 5. Positive controls: addition and ASCII rename inside findings/ -> READY, moved=ledger-only
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_addition")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [addition] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [addition] state" "$got" " READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [addition] detail" "$got" "moved=ledger-only"
+
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_rename")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside] state" "$got" " READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside] detail" "$got" "moved=ledger-only"
+
+# 6. Quoted non-ASCII rename inside findings/ and reviews/findings/ (even under diff.orderFile)
+printf '%s\n' 'reviews/findings/*' 'findings/*' > "$tmp/move-orderfile"
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_quoted" \
+  "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=diff.orderFile" "GIT_CONFIG_VALUE_0=$tmp/move-orderfile")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted] state" "$got" " READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted] detail" "$got" "moved=ledger-only"
+
+got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_quoted")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted, fixed row] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted, fixed row] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted, fixed row] detail" "$got" "moved=ledger-only"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [rename inside, quoted, fixed row] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+
+# 7. Move behind a clean merge -> NEEDS-ATTEST, moved=repairs
+got="$(move_run "$move_repo" "$tmp/move-rev-pass2.md" "$tmp/move-body-empty.md" "$move_head_behind_merge")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind merge] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind merge] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move behind merge] detail" "$got" "moved=repairs"
+
+# 8. Move audited from a subdirectory (notes/) and under GIT_LITERAL_PATHSPECS=1
+got="$(move_run "$move_repo/notes" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_move")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move from subdir] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move from subdir] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move from subdir] detail" "$got" "moved=repairs"
+
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_move" \
+  "GIT_LITERAL_PATHSPECS=1")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move literal pathspecs] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move literal pathspecs] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [move literal pathspecs] detail" "$got" "moved=repairs"
+
+# 9. In-ledger rename audited from reviews/ with diff.relative=true -> stays ledger-only (never repair credit)
+got="$(move_run "$move_repo/reviews" "$tmp/move-rev-pass-rel.md" "$tmp/move-body-empty.md" "$move_head_relative_ledger" \
+  "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=diff.relative" "GIT_CONFIG_VALUE_0=true")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger PASS] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger PASS] state" "$got" " READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger PASS] detail" "$got" "moved=ledger-only"
+
+got="$(move_run "$move_repo/reviews" "$tmp/move-rev-doc-rel.md" "$tmp/move-body-fixed.md" "$move_head_relative_ledger" \
+  "GIT_CONFIG_COUNT=1" "GIT_CONFIG_KEY_0=diff.relative" "GIT_CONFIG_VALUE_0=true")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] detail" "$got" "moved=ledger-only"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+
+# 10. Clock-skewed ancestor commit already in reviewed head & origin/master (PR451-BASE-ANCESTOR-EARNS-REPAIR-CREDIT)
+skew_repo="$tmp/move-skew-repo"
+git init -q "$skew_repo"
+git -C "$skew_repo" config gc.auto 0
+mkdir -p "$skew_repo/notes" "$skew_repo/findings" "$skew_repo/src"
+printf '%s\n' 'doc' > "$skew_repo/notes/document.md"
+printf '%s\n' 'fn main() {}' > "$skew_repo/src/lib.rs"
+git -C "$skew_repo" add -A
+GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -m "initial"
+skew_init="$(git -C "$skew_repo" rev-parse HEAD)"
+# Commit X moves notes/document.md -> findings/document.md at T+100s
+git -C "$skew_repo" mv notes/document.md findings/document.md
+GIT_AUTHOR_DATE="2026-01-01T00:01:40Z" GIT_COMMITTER_DATE="2026-01-01T00:01:40Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -m "X moves document into findings"
+skew_x="$(git -C "$skew_repo" rev-parse HEAD)"
+# 7 target commits descending from X with committer dates 1s earlier than X (T+99s down to T+93s)
+for skew_i in 1 2 3 4 5 6 7; do
+  skew_ts=$((100 - skew_i))
+  printf 'tick %s\n' "$skew_i" > "$skew_repo/notes/tick-$skew_i.md"
+  git -C "$skew_repo" add "notes/tick-$skew_i.md"
+  GIT_AUTHOR_DATE="2026-01-01T00:01:$(printf '%02d' "$skew_ts")Z" \
+    GIT_COMMITTER_DATE="2026-01-01T00:01:$(printf '%02d' "$skew_ts")Z" \
+    git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -m "skew target $skew_i"
+done
+skew_target="$(git -C "$skew_repo" rev-parse HEAD)"
+git -C "$skew_repo" update-ref refs/remotes/origin/master "$skew_target"
+# Topic branch starts at skew_init, edits src/lib.rs, and merges skew_target before review
+git -C "$skew_repo" checkout -q --detach "$skew_init"
+printf '%s\n' 'fn main() { /* topic */ }' > "$skew_repo/src/lib.rs"
+GIT_AUTHOR_DATE="2026-01-01T00:01:50Z" GIT_COMMITTER_DATE="2026-01-01T00:01:50Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -a -m "topic commit"
+GIT_AUTHOR_DATE="2026-01-01T00:02:00Z" GIT_COMMITTER_DATE="2026-01-01T00:02:00Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew_target"
+skew_reviewed="$(git -C "$skew_repo" rev-parse HEAD)"
+# Side commit based on X adding only findings/skew-new.md, then cleanly merged into reviewed topic
+git -C "$skew_repo" checkout -q --detach "$skew_x"
+printf '%s\n' --- 'id: SKEW-NEW' --- > "$skew_repo/findings/skew-new.md"
+git -C "$skew_repo" add findings/skew-new.md
+GIT_AUTHOR_DATE="2026-01-01T00:02:10Z" GIT_COMMITTER_DATE="2026-01-01T00:02:10Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -m "side commit adds finding"
+skew_side="$(git -C "$skew_repo" rev-parse HEAD)"
+git -C "$skew_repo" checkout -q --detach "$skew_reviewed"
+GIT_AUTHOR_DATE="2026-01-01T00:02:20Z" GIT_COMMITTER_DATE="2026-01-01T00:02:20Z" \
+  git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew_side"
+skew_head="$(git -C "$skew_repo" rev-parse HEAD)"
+# Preflight: confirm Git's date-ordered rev-list actually leaks ancestor X under this 7-commit skew
+skew_raw_revlist="$(git -C "$skew_repo" rev-list --no-merges "$skew_reviewed..$skew_head" --not origin/master)"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight clock-skew leaks X" "$skew_raw_revlist" "$skew_x"
+move_write_review "$tmp/skew-rev-doc.md" "$skew_reviewed" "$skew_target" CHANGES_REQUIRED \
+  '{"id":"DOC-ISSUE","severity":"P3","category":"docs-contract"}'
+got="$(move_run "$skew_repo" "$tmp/skew-rev-doc.md" "$tmp/move-body-fixed.md" "$skew_head")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] detail" "$got" "moved=ledger-only"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+
+# 11. Edited merge with unique notes/ subtree object removed -> exits 0 with NEEDS-ATTEST, merge-edits
+move_merge_missing="$tmp/move-repo-merge-missing"
+cp -a "$move_repo" "$move_merge_missing"
+move_notes_tree="$(git -C "$move_merge_missing" rev-parse "$move_head_edited_merge:notes")"
+move_notes_obj="$move_merge_missing/.git/objects/${move_notes_tree:0:2}/${move_notes_tree:2}"
+[[ -f "$move_notes_obj" ]] || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [missing merge subtree]: expected loose tree $move_notes_obj"
+chmod u+w "$move_notes_obj" && rm -f "$move_notes_obj"
+got="$(move_run "$move_merge_missing" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_edited_merge")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [missing merge subtree] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [missing merge subtree] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [missing merge subtree] detail" "$got" "moved=merge-edits:${move_head_edited_merge:0:7}"
+
+# 12. Unreadable post-review commit tree object -> fails closed (non-zero status, no PR row); intact copy -> NEEDS-ATTEST
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_guide")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree intact] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree intact] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree intact] detail" "$got" "moved=repairs"
+move_bad_tree_repo="$tmp/move-repo-bad-tree"
+cp -a "$move_repo" "$move_bad_tree_repo"
+move_guide_tree="$(git -C "$move_bad_tree_repo" rev-parse "$move_head_guide^{tree}")"
+move_guide_obj="$move_bad_tree_repo/.git/objects/${move_guide_tree:0:2}/${move_guide_tree:2}"
+[[ -f "$move_guide_obj" ]] || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree]: expected loose tree $move_guide_obj"
+chmod u+w "$move_guide_obj" && rm -f "$move_guide_obj"
+got="$(move_run "$move_bad_tree_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_guide")"
+[[ "${got%%|*}" != "0" ]] \
+  || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree]: expected non-zero exit: [$got]"
+[[ "$got" != *"#999 "* ]] \
+  || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [unreadable tree]: unexpected PR row printed: [$got]"
 
 # --- every body `ledger_policy_body` built, through main ---------------------------------------------
 # THE BLOCKER APPEARS EXACTLY WHEN `body_policy` SAYS `fail`, over every body this file built with

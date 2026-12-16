@@ -1198,7 +1198,7 @@ audit_one() {
       # resolution or a third parent is a new change that `--no-merges` below would hide), the
       # branch's diff against its base is byte-identical before and after the merge, and the pull
       # request edits no gate. Anything wider is reviewed again.
-      local merge_edits="" merges m expected before after touched t rest outside
+      local merge_edits="" merges m expected before after t outside
       merges="$(git rev-list --merges "$reviewed..$head" --not "origin/$base")"
       for m in $merges; do
         local parents
@@ -1228,38 +1228,81 @@ audit_one() {
           blockers+=("review-stale:gate-edit-with-merge-in")   # step 5: no exemption for a gate-editing pull request
         fi
       fi
-      # Commits the base already has arrived through a merge-in; only the branch's own count.
-      touched="$(git log --no-merges --name-only --format= "$reviewed..$head" --not "origin/$base" | sort -u)"
       if [[ -n "$merge_edits" ]]; then
         moved="merge-edits:${merge_edits:0:7}"
-      elif [[ -z "$touched" ]]; then
-        moved="merges-only"
       else
-        # Which side of the ledger each touched path falls on, walked by expansion. Written as
-        # `! grep -vE ... <<< "$touched"` this was the exemption granted by a read that did not
-        # happen: grep's 1 is "every path is in the ledger", which keeps the review across the
-        # push, and a here-string bash could not spill to a temporary file returns that same 1
-        # with grep never run -- so a head moved by repairs, which is NEEDS-ATTEST, would have
-        # audited as ledger-only, which is READY.
+        # Walk non-merge commits in `$reviewed..$head` excluding `origin/$base` and list EVERY
+        # touched path with `--no-renames` so a move from outside the ledger into `findings/`,
+        # `reviews/findings/`, or `reviews/FINDINGS.md` reports BOTH its deleted source and its
+        # added destination.
+        #
+        # `merge_edits` is checked first above so an already-classified edited merge never enters
+        # this walk. Each candidate commit is checked with `git merge-base --is-ancestor` against
+        # `$reviewed` and `origin/$base` so committer-date clock skew in Git's rev-list walk
+        # cannot leak an ancestor already present before review into the post-review set. Paths
+        # are read NUL-delimited through a temp file with `-c core.quotePath=false`,
+        # `-c diff.relative=false`, `-c diff.renames=false`, and `-c diff.ignoreSubmodules=none`
+        # so C-quoting, subdirectory-relative output, rename/copy detection, and pathspec env vars
+        # cannot misclassify a path, and trailing sentinels fail closed on any truncated read.
+        local commits_file paths_file c anc_rc commits_complete=0 any_touched=0 complete=0
+        commits_file="$(mktemp)"
+        paths_file="$(mktemp)"
+        if ! git rev-list --no-merges "$reviewed..$head" --not "origin/$base" > "$commits_file" \
+          || ! printf '/end-of-commits\n' >> "$commits_file"; then
+          rm -f "$commits_file" "$paths_file"
+          return 1
+        fi
+        while IFS= read -r c; do
+          if [[ "$c" == "/end-of-commits" ]]; then
+            commits_complete=1
+            break
+          fi
+          [[ -n "$c" ]] || continue
+          anc_rc=0
+          git merge-base --is-ancestor "$c" "$reviewed" || anc_rc=$?
+          if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
+          anc_rc=0
+          git merge-base --is-ancestor "$c" "origin/$base" || anc_rc=$?
+          if ((anc_rc == 0)); then continue; elif ((anc_rc != 1)); then rm -f "$commits_file" "$paths_file"; return 1; fi
+          if ! git -c core.quotePath=false -c diff.relative=false -c diff.renames=false \
+            -c diff.ignoreSubmodules=none \
+            diff-tree --root --no-commit-id --no-renames --no-ext-diff --no-textconv \
+            --name-only -r -z "$c" >> "$paths_file"; then
+            rm -f "$commits_file" "$paths_file"
+            return 1
+          fi
+        done < "$commits_file"
+        if ((!commits_complete)) || ! printf '/end-of-touched-paths\0' >> "$paths_file"; then
+          rm -f "$commits_file" "$paths_file"
+          return 1
+        fi
+        # Which side of the ledger each touched path falls on, walked NUL-delimited from the file.
+        # Either ledger prefix, for the reason finding_file_count gives: `$reviewed..$head` is
+        # the caller's range and a head cut before 2026-09-12 carries the ledger at
+        # reviews/findings/. reviews/FINDINGS.md is the closed ledger FILE and is a separate name,
+        # differing from the moved directory only in case.
         outside=0
-        rest="$touched"
-        while [[ -n "$rest" ]]; do
-          t="${rest%%$'\n'*}"
-          if [[ "$rest" == *$'\n'* ]]; then rest="${rest#*$'\n'}"; else rest=""; fi
-          # An empty path is not a ledger path. `grep -v` returned a blank line as a line outside
-          # the ledger and this must agree with it: the rewrite is here to stop a failed read
-          # granting the exemption, not to widen who gets it.
-          # Either ledger prefix, for the reason finding_file_count gives: `$reviewed..$head` is
-          # the caller's range and a head cut before 2026-09-12 carries the ledger at
-          # reviews/findings/. Unwidened, a ledger-only push on such a head read as `repairs`,
-          # which is NEEDS-ATTEST -- the conservative direction, unlike the count above, but wrong
-          # about the same tree. reviews/FINDINGS.md is the closed ledger FILE and is a separate
-          # name, differing from the moved directory only in case.
+        while IFS= read -r -d '' t; do
+          if [[ "$t" == "/end-of-touched-paths" ]]; then
+            complete=1
+            break
+          fi
+          any_touched=1
           [[ "$t" == findings/* || "$t" == reviews/findings/* || "$t" == reviews/FINDINGS.md ]] && continue
           outside=1
           break
-        done
-        if ((outside)); then moved="repairs"; else moved="ledger-only"; fi
+        done < "$paths_file"
+        rm -f "$commits_file" "$paths_file"
+        if ((!outside && !complete)); then
+          return 1
+        fi
+        if ((!any_touched)); then
+          moved="merges-only"
+        elif ((outside)); then
+          moved="repairs"
+        else
+          moved="ledger-only"
+        fi
       fi
     fi
   fi
