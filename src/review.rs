@@ -197,7 +197,12 @@ impl ReviewPlan {
                     .and_then(Option::as_ref)
                     .is_none()
                     && chain.rungs.iter().any(|r| {
-                        r.binding.agent == primary.agent && r.binding.model == primary.model
+                        catalog::same_underlying_model(
+                            &r.binding.agent,
+                            &r.binding.model,
+                            &primary.agent,
+                            &primary.model,
+                        )
                     })
             })
             .map(|(_, (task, _))| task.id.to_string())
@@ -251,7 +256,16 @@ pub fn passes_for(bindings: ReviewBindings<'_>, implementer: &PassBinding) -> Ve
             ];
         }
         let binding = match bindings.alternative {
-            Some(alt) if primary == *implementer => alt.clone(),
+            Some(alt)
+                if catalog::same_underlying_model(
+                    &primary.agent,
+                    &primary.model,
+                    &implementer.agent,
+                    &implementer.model,
+                ) =>
+            {
+                alt.clone()
+            }
             _ => primary,
         };
         vec![ReviewPass {
@@ -2928,6 +2942,889 @@ mod tests {
         assert_eq!(planned.primary, None);
     }
 
+    fn antigravity_only(agent: &str) -> bool {
+        agent == "antigravity"
+    }
+
+    fn implement_plan(cfg: &Config) -> (Plan, Vec<ResolvedChain>) {
+        let mut task = task();
+        task.path_hints = vec!["src/auth/login.rs".to_owned()];
+        let plan = Plan {
+            source: crate::ir::PlanSource {
+                adapter: "markdown".to_owned(),
+                hash: "test".to_owned(),
+            },
+            tasks: vec![task],
+            artifacts: Vec::new(),
+        };
+        let chains = plan
+            .tasks
+            .iter()
+            .map(|t| crate::route::resolve(t, cfg))
+            .collect();
+        (plan, chains)
+    }
+
+    fn refused_result<T: std::fmt::Debug>(
+        outcome: Result<T, UpstrokeError>,
+        context: &str,
+    ) -> String {
+        match outcome {
+            Err(UpstrokeError::Refused { message }) => message,
+            other => panic!("{context}: expected Refused, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_adapter_same_model_rebinds_to_alternative_and_warns_when_unprotected() {
+        let shipped = crate::validate::builtin_adapter;
+
+        // 1. Primary antigravity/claude-opus-5-5 vs implementer claude-code/claude-opus-5-5.
+        let agy_primary_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [routing.effort]\nreview = \"high\"\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-opus-5-5\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"claude-opus-5-5\"\n";
+        let cfg = scratch_config("cross-agy-primary.toml", agy_primary_body);
+        let (plan, chains) = implement_plan(&cfg);
+        let [chain] = chains.as_slice() else {
+            panic!("expected one task chain: {chains:?}");
+        };
+        let [rung] = chain.rungs.as_slice() else {
+            panic!("expected one mid rung: {:?}", chain.rungs);
+        };
+        assert_eq!(
+            (
+                rung.tier,
+                rung.binding.agent.as_str(),
+                rung.binding.model.as_str()
+            ),
+            (Tier::Mid, "claude-code", "claude-opus-5-5")
+        );
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings)
+            .expect("resolves on shipped adapters");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.primary,
+            Some(binding("antigravity", "claude-opus-5-5"))
+        );
+        assert_eq!(resolved.alternative, Some(binding("codex", "gpt-6-astra")));
+        assert_eq!(
+            resolved.passes_for(0, &binding("claude-code", "claude-opus-5-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("codex", "gpt-6-astra"),
+            }]
+        );
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, claude_and_antigravity, &mut warnings)
+            .expect("resolves on claude-code + antigravity");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.alternative,
+            Some(binding("antigravity", "gemini-4-neon"))
+        );
+        let passes = resolved.passes_for(0, &binding("claude-code", "claude-opus-5-5"));
+        assert_eq!(
+            passes,
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("antigravity", "gemini-4-neon"),
+            }]
+        );
+
+        let off_body = agy_primary_body.replace(
+            "review = { tier = \"frontier\" }",
+            "review = { tier = \"frontier\", cross_family = false }",
+        );
+        assert_ne!(off_body, agy_primary_body);
+        let cfg_off = scratch_config("cross-agy-primary-off.toml", &off_body);
+        let (plan_off, chains_off) = implement_plan(&cfg_off);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings)
+            .expect("resolves with cross_family = false");
+        assert_eq!(resolved.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one cross-adapter self-review warning: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &["cross_family = false", "t1", "antigravity/claude-opus-5-5"],
+        );
+
+        // 2. Reverse direction: primary claude-code/claude-opus-5-5 vs implementer
+        //    antigravity/claude-opus-5-5 (and effort-suffixed antigravity/claude-opus-5-5-high).
+        let claude_primary_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"claude-opus-5-5\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"claude-code\"\nmodel = \"claude-opus-5-5\"\n";
+        let cfg = scratch_config("cross-claude-primary.toml", claude_primary_body);
+        let (plan, chains) = implement_plan(&cfg);
+        let [chain] = chains.as_slice() else {
+            panic!("expected one task chain: {chains:?}");
+        };
+        let [rung] = chain.rungs.as_slice() else {
+            panic!("expected one mid rung: {:?}", chain.rungs);
+        };
+        assert_eq!(
+            (
+                rung.tier,
+                rung.binding.agent.as_str(),
+                rung.binding.model.as_str()
+            ),
+            (Tier::Mid, "antigravity", "claude-opus-5-5")
+        );
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings)
+            .expect("resolves on shipped adapters");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.primary,
+            Some(binding("claude-code", "claude-opus-5-5"))
+        );
+        assert_eq!(resolved.alternative, Some(binding("codex", "gpt-6-astra")));
+        for implementer in [
+            binding("antigravity", "claude-opus-5-5"),
+            binding("antigravity", "claude-opus-5-5-high"),
+        ] {
+            assert_eq!(
+                resolved.passes_for(0, &implementer),
+                [ReviewPass {
+                    lens: Lens::Acceptance,
+                    binding: binding("codex", "gpt-6-astra"),
+                }],
+                "implementer {} must rebind away from claude-code/claude-opus-5-5",
+                implementer.describe()
+            );
+        }
+
+        let off_body = claude_primary_body.replace(
+            "review = { tier = \"frontier\" }",
+            "review = { tier = \"frontier\", cross_family = false }",
+        );
+        assert_ne!(off_body, claude_primary_body);
+        let cfg_off = scratch_config("cross-claude-primary-off.toml", &off_body);
+        let (plan_off, chains_off) = implement_plan(&cfg_off);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings)
+            .expect("resolves with cross_family = false");
+        assert_eq!(resolved.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &["cross_family = false", "t1", "claude-code/claude-opus-5-5"],
+        );
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, claude_only, &mut warnings)
+            .expect("resolves on claude_only");
+        assert_eq!(resolved.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning without alternative: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &["t1", "claude-code/claude-opus-5-5", "also the reviewer"],
+        );
+
+        let max_body = format!("{claude_primary_body}\n[routing.effort]\nreview = \"max\"\n");
+        let cfg_max = scratch_config("cross-claude-primary-max.toml", &max_body);
+        let (plan_max, chains_max) = implement_plan(&cfg_max);
+        let message = refused_result(
+            plan_for(
+                &plan_max,
+                &chains_max,
+                &cfg_max,
+                claude_and_antigravity,
+                &mut Vec::new(),
+            ),
+            "cross-adapter self-review must refuse unreachable antigravity alternative at max",
+        );
+        assert_names(
+            &message,
+            &[
+                "`cross-family` review role",
+                "`gemini-4-neon`",
+                "effort `max`",
+                "supported levels: low, medium, high, xhigh.",
+            ],
+        );
+
+        // 3. copilot/claude-opus-5 <-> claude-code/claude-opus-5 in both directions.
+        let copilot_impl_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"copilot\"\nmodel = \"claude-opus-5\"\n";
+        let cfg = scratch_config("cross-copilot-impl-opus5.toml", copilot_impl_body);
+        let (plan, chains) = implement_plan(&cfg);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings).expect("resolves");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.primary,
+            Some(binding("claude-code", "claude-opus-5"))
+        );
+        assert_eq!(resolved.alternative, Some(binding("codex", "gpt-6-astra")));
+        assert_eq!(
+            resolved.passes_for(0, &binding("copilot", "claude-opus-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("codex", "gpt-6-astra"),
+            }]
+        );
+        let mut warnings = Vec::new();
+        let lonely = plan_for(&plan, &chains, &cfg, claude_only, &mut warnings)
+            .expect("resolves on claude_only");
+        assert_eq!(lonely.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &["t1", "claude-code/claude-opus-5", "also the reviewer"],
+        );
+
+        let copilot_primary_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-opus-5\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"copilot\"\nmodel = \"claude-opus-5\"\n";
+        let cfg = scratch_config("cross-copilot-primary-opus5.toml", copilot_primary_body);
+        let (plan, chains) = implement_plan(&cfg);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings).expect("resolves");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(resolved.primary, Some(binding("copilot", "claude-opus-5")));
+        assert_eq!(resolved.alternative, Some(binding("codex", "gpt-6-astra")));
+        assert_eq!(
+            resolved.passes_for(0, &binding("claude-code", "claude-opus-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("codex", "gpt-6-astra"),
+            }]
+        );
+        let copilot_primary_off = copilot_primary_body.replace(
+            "review = { tier = \"frontier\" }",
+            "review = { tier = \"frontier\", cross_family = false }",
+        );
+        let cfg_off = scratch_config("cross-copilot-primary-opus5-off.toml", &copilot_primary_off);
+        let (plan_off, chains_off) = implement_plan(&cfg_off);
+        let mut warnings = Vec::new();
+        let resolved_off = plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings)
+            .expect("resolves with cross_family = false");
+        assert_eq!(resolved_off.alternative, None);
+        let [warning] = warnings.as_slice() else {
+            panic!("expected one self-review warning: {warnings:?}");
+        };
+        assert_names(
+            warning,
+            &["cross_family = false", "t1", "copilot/claude-opus-5"],
+        );
+
+        // 4. Second-opinion family independence preserved.
+        let second_opinion_body = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [routing.effort]\nreview = \"high\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"claude-opus-5-5\"\n\n\
+            [[routing.overrides]]\npaths = [\"src/auth/**\"]\n\
+            second_opinion = \"different-vendor\"\n";
+        let cfg = scratch_config("cross-agy-second-opinion.toml", second_opinion_body);
+        let (plan, chains) = implement_plan(&cfg);
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings)
+            .expect("resolves second opinion on shipped build");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.primary,
+            Some(binding("antigravity", "claude-opus-5-5"))
+        );
+        assert_eq!(
+            resolved.second_opinion,
+            [Some(binding("codex", "gpt-6-astra"))]
+        );
+        let passes = resolved.passes_for(0, &binding("claude-code", "claude-opus-5-5"));
+        assert_eq!(
+            passes,
+            [
+                ReviewPass {
+                    lens: Lens::Acceptance,
+                    binding: binding("antigravity", "claude-opus-5-5"),
+                },
+                ReviewPass {
+                    lens: Lens::SecondOpinion,
+                    binding: binding("codex", "gpt-6-astra"),
+                },
+            ]
+        );
+        let [first, second] = passes.as_slice() else {
+            panic!("expected two passes: {passes:?}");
+        };
+        assert_ne!(first.binding, second.binding);
+        assert_ne!(second.binding.agent, "claude-code");
+
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, antigravity_only, &mut warnings)
+            .expect("resolves second opinion on antigravity_only");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.second_opinion,
+            [Some(binding("antigravity", "gemini-4-neon"))]
+        );
+        let passes = resolved.passes_for(0, &binding("antigravity", "claude-opus-5-5"));
+        assert_eq!(
+            passes,
+            [
+                ReviewPass {
+                    lens: Lens::Acceptance,
+                    binding: binding("antigravity", "claude-opus-5-5"),
+                },
+                ReviewPass {
+                    lens: Lens::SecondOpinion,
+                    binding: binding("antigravity", "gemini-4-neon"),
+                },
+            ]
+        );
+        let [first, second] = passes.as_slice() else {
+            panic!("expected two passes: {passes:?}");
+        };
+        assert_ne!(first.binding, second.binding);
+        assert_ne!(second.binding.agent, "claude-code");
+
+        let refused = refused_result(
+            plan_for(&plan, &chains, &cfg, claude_only, &mut Vec::new()),
+            "claude-code/* must never satisfy a different-vendor second opinion for antigravity/claude-opus-5-5",
+        );
+        assert_names(&refused, &["t1", "anthropic"]);
+    }
+
+    #[test]
+    fn cross_adapter_distinct_models_in_same_family_keep_the_primary_reviewer() {
+        let shipped = crate::validate::builtin_adapter;
+
+        // Sonnet 5.5 on Antigravity vs Opus 5.5 on Claude Code: same family, distinct models.
+        let sonnet_vs_opus_off = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\", cross_family = false }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"claude-sonnet-5-5\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"claude-code\"\nmodel = \"claude-opus-5-5\"\n";
+        let cfg_off = scratch_config("cross-distinct-sonnet-opus-off.toml", sonnet_vs_opus_off);
+        let (plan_off, chains_off) = implement_plan(&cfg_off);
+        let [chain] = chains_off.as_slice() else {
+            panic!("expected one chain: {chains_off:?}");
+        };
+        let [rung] = chain.rungs.as_slice() else {
+            panic!("expected one mid rung: {:?}", chain.rungs);
+        };
+        assert_eq!(
+            (rung.binding.agent.as_str(), rung.binding.model.as_str()),
+            ("antigravity", "claude-sonnet-5-5")
+        );
+
+        let mut warnings = Vec::new();
+        let resolved_off =
+            plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings).expect("resolves");
+        assert!(
+            warnings.is_empty(),
+            "distinct models in the same family must not emit a self-review warning: {warnings:?}"
+        );
+        assert_eq!(
+            resolved_off.passes_for(0, &binding("antigravity", "claude-sonnet-5-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("claude-code", "claude-opus-5-5"),
+            }]
+        );
+
+        let sonnet_vs_opus_on = sonnet_vs_opus_off.replace(
+            "review = { tier = \"frontier\", cross_family = false }",
+            "review = { tier = \"frontier\" }",
+        );
+        let cfg_on = scratch_config("cross-distinct-sonnet-opus-on.toml", &sonnet_vs_opus_on);
+        let (plan_on, chains_on) = implement_plan(&cfg_on);
+        let mut warnings = Vec::new();
+        let resolved_on =
+            plan_for(&plan_on, &chains_on, &cfg_on, shipped, &mut warnings).expect("resolves");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved_on.alternative,
+            Some(binding("codex", "gpt-6-astra"))
+        );
+        assert_eq!(
+            resolved_on.passes_for(0, &binding("antigravity", "claude-sonnet-5-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("claude-code", "claude-opus-5-5"),
+            }],
+            "even with an alternative available, distinct models keep the primary reviewer"
+        );
+
+        // Opus 5.5 on Antigravity vs Opus 5 on Claude Code: distinct versions.
+        let opus55_vs_opus5_off = "[routing]\n\
+            implement = { chain = [\"mid\"] }\n\
+            review = { tier = \"frontier\", cross_family = false }\n\n\
+            [[pins]]\ntier = \"mid\"\nagent = \"antigravity\"\nmodel = \"claude-opus-5-5\"\n";
+        let cfg_off = scratch_config("cross-distinct-opus55-opus5-off.toml", opus55_vs_opus5_off);
+        let (plan_off, chains_off) = implement_plan(&cfg_off);
+        let mut warnings = Vec::new();
+        let resolved_off =
+            plan_for(&plan_off, &chains_off, &cfg_off, shipped, &mut warnings).expect("resolves");
+        assert!(
+            warnings.is_empty(),
+            "distinct versions must not emit a self-review warning: {warnings:?}"
+        );
+        assert_eq!(
+            resolved_off.primary,
+            Some(binding("claude-code", "claude-opus-5"))
+        );
+
+        let opus55_vs_opus5_on = opus55_vs_opus5_off.replace(
+            "review = { tier = \"frontier\", cross_family = false }",
+            "review = { tier = \"frontier\" }",
+        );
+        let cfg_on = scratch_config("cross-distinct-opus55-opus5-on.toml", &opus55_vs_opus5_on);
+        let (plan_on, chains_on) = implement_plan(&cfg_on);
+        let mut warnings = Vec::new();
+        let resolved_on =
+            plan_for(&plan_on, &chains_on, &cfg_on, shipped, &mut warnings).expect("resolves");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved_on.alternative,
+            Some(binding("codex", "gpt-6-astra"))
+        );
+        assert_eq!(
+            resolved_on.passes_for(0, &binding("antigravity", "claude-opus-5-5")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("claude-code", "claude-opus-5"),
+            }],
+            "distinct versions keep the primary reviewer even when an alternative exists"
+        );
+
+        // antigravity_only with gemini-4-neon primary crosses cleanly to antigravity/claude-opus-5-5.
+        let neon_primary_body = "[routing]\n\
+            implement = { chain = [\"frontier\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [routing.effort]\nreview = \"high\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n";
+        let cfg = scratch_config("cross-agy-only-neon.toml", neon_primary_body);
+        let (plan, chains) = implement_plan(&cfg);
+        let mut warnings = Vec::new();
+        let resolved = plan_for(&plan, &chains, &cfg, antigravity_only, &mut warnings)
+            .expect("resolves on antigravity_only");
+        assert!(warnings.is_empty(), "warnings: {warnings:?}");
+        assert_eq!(
+            resolved.primary,
+            Some(binding("antigravity", "gemini-4-neon"))
+        );
+        assert_eq!(
+            resolved.alternative,
+            Some(binding("antigravity", "claude-opus-5-5"))
+        );
+        assert_eq!(
+            resolved.passes_for(0, &binding("antigravity", "gemini-4-neon")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("antigravity", "claude-opus-5-5"),
+            }]
+        );
+        assert_eq!(
+            resolved.passes_for(0, &binding("antigravity", "gemini-4-carbon")),
+            [ReviewPass {
+                lens: Lens::Acceptance,
+                binding: binding("antigravity", "gemini-4-neon"),
+            }]
+        );
+    }
+
+    #[test]
+    fn antigravity_hosted_claude_review_and_validate_efforts_enforce_low_medium_high() {
+        let shipped = crate::validate::builtin_adapter;
+        let supported = ["low", "medium", "high"];
+        let unsupported = ["xhigh", "max"];
+        let supported_msg = "supported levels: low, medium, high.";
+
+        for (tier_name, claude_model, gemini_model) in [
+            ("frontier", "claude-opus-5-5", "gemini-4-neon"),
+            ("mid", "claude-sonnet-5-5", "gemini-4-carbon"),
+        ] {
+            // 1. Primary role via plan_for.
+            for level in supported {
+                let body = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{claude_model}\"\n"
+                );
+                let cfg = scratch_config(
+                    &format!("agy-claude-primary-{tier_name}-{level}.toml"),
+                    &body,
+                );
+                let (plan, chains) = implement_plan(&cfg);
+                let mut warnings = Vec::new();
+                let resolved = plan_for(&plan, &chains, &cfg, shipped, &mut warnings)
+                    .unwrap_or_else(|e| panic!("{claude_model} primary at {level}: {e}"));
+                assert!(warnings.is_empty(), "{claude_model} {level}: {warnings:?}");
+                assert_eq!(resolved.primary, Some(binding("antigravity", claude_model)));
+            }
+            for level in unsupported {
+                let body = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{claude_model}\"\n"
+                );
+                let cfg = scratch_config(
+                    &format!("agy-claude-primary-{tier_name}-{level}.toml"),
+                    &body,
+                );
+                let (plan, chains) = implement_plan(&cfg);
+                let message = refused_result(
+                    plan_for(&plan, &chains, &cfg, shipped, &mut Vec::new()),
+                    &format!("{claude_model} primary at {level}"),
+                );
+                assert_names(
+                    &message,
+                    &[
+                        "`primary` review role",
+                        &format!("`{claude_model}`"),
+                        &format!("effort `{level}`"),
+                        supported_msg,
+                    ],
+                );
+            }
+
+            // 2. Cross-family alternative role on antigravity_only when Gemini is primary.
+            for level in supported {
+                let body = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{gemini_model}\"\n"
+                );
+                let cfg =
+                    scratch_config(&format!("agy-claude-cross-{tier_name}-{level}.toml"), &body);
+                let (plan, chains) = implement_plan(&cfg);
+                let mut warnings = Vec::new();
+                let resolved = plan_for(&plan, &chains, &cfg, antigravity_only, &mut warnings)
+                    .unwrap_or_else(|e| panic!("{claude_model} cross-family at {level}: {e}"));
+                assert!(warnings.is_empty(), "{claude_model} {level}: {warnings:?}");
+                assert_eq!(resolved.primary, Some(binding("antigravity", gemini_model)));
+                assert_eq!(
+                    resolved.alternative,
+                    Some(binding("antigravity", claude_model))
+                );
+            }
+
+            // 3. Second-opinion role on antigravity_only when Gemini is primary.
+            for level in supported {
+                let body = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\", cross_family = false }}\n\n\
+                     [routing.effort]\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{gemini_model}\"\n\n\
+                     [[routing.overrides]]\npaths = [\"src/auth/**\"]\n\
+                     second_opinion = \"different-vendor\"\n"
+                );
+                let cfg = scratch_config(
+                    &format!("agy-claude-second-{tier_name}-{level}.toml"),
+                    &body,
+                );
+                let (plan, chains) = implement_plan(&cfg);
+                let mut warnings = Vec::new();
+                let resolved = plan_for(&plan, &chains, &cfg, antigravity_only, &mut warnings)
+                    .unwrap_or_else(|e| panic!("{claude_model} second-opinion at {level}: {e}"));
+                assert!(warnings.is_empty(), "{claude_model} {level}: {warnings:?}");
+                assert_eq!(
+                    resolved.second_opinion,
+                    [Some(binding("antigravity", claude_model))]
+                );
+            }
+        }
+
+        // Cross-family and second-opinion refusals at xhigh via plan_for for claude-opus-5-5
+        // (gemini-4-neon primary supports xhigh so plan_for reaches the hosted Claude role).
+        let neon_cross_xhigh = "[routing]\n\
+            implement = { chain = [\"frontier\"] }\n\
+            review = { tier = \"frontier\" }\n\n\
+            [routing.effort]\nreview = \"xhigh\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n";
+        let cfg = scratch_config("agy-claude-opus-cross-xhigh.toml", neon_cross_xhigh);
+        let (plan, chains) = implement_plan(&cfg);
+        let message = refused_result(
+            plan_for(&plan, &chains, &cfg, antigravity_only, &mut Vec::new()),
+            "claude-opus-5-5 cross-family at xhigh",
+        );
+        assert_names(
+            &message,
+            &[
+                "`cross-family` review role",
+                "`claude-opus-5-5`",
+                "effort `xhigh`",
+                supported_msg,
+            ],
+        );
+
+        let neon_second_xhigh = "[routing]\n\
+            implement = { chain = [\"frontier\"] }\n\
+            review = { tier = \"frontier\", cross_family = false }\n\n\
+            [routing.effort]\nreview = \"xhigh\"\n\n\
+            [[pins]]\ntier = \"frontier\"\nagent = \"antigravity\"\nmodel = \"gemini-4-neon\"\n\n\
+            [[routing.overrides]]\npaths = [\"src/auth/**\"]\n\
+            second_opinion = \"different-vendor\"\n";
+        let cfg = scratch_config("agy-claude-opus-second-xhigh.toml", neon_second_xhigh);
+        let (plan, chains) = implement_plan(&cfg);
+        let message = refused_result(
+            plan_for(&plan, &chains, &cfg, antigravity_only, &mut Vec::new()),
+            "claude-opus-5-5 second-opinion at xhigh",
+        );
+        assert_names(
+            &message,
+            &[
+                "`second-opinion` review role for task `t1`",
+                "`claude-opus-5-5`",
+                "effort `xhigh`",
+                supported_msg,
+            ],
+        );
+
+        // Cross-family and second-opinion refusals at xhigh AND max via plan_for for
+        // claude-sonnet-5-5 (copilot/gemini-3.1-pro is Google-family at mid and accepts any
+        // review effort, so antigravity_only resolves directly to antigravity/claude-sonnet-5-5).
+        for level in unsupported {
+            let cross_body = format!(
+                "[routing]\nimplement = {{ chain = [\"mid\"] }}\n\
+                 review = {{ tier = \"mid\" }}\n\n\
+                 [routing.effort]\nreview = \"{level}\"\n\n\
+                 [[pins]]\ntier = \"mid\"\nagent = \"copilot\"\nmodel = \"gemini-3.1-pro\"\n"
+            );
+            let cfg = scratch_config(
+                &format!("agy-claude-sonnet-cross-{level}.toml"),
+                &cross_body,
+            );
+            let (plan, chains) = implement_plan(&cfg);
+            let message = refused_result(
+                plan_for(&plan, &chains, &cfg, antigravity_only, &mut Vec::new()),
+                &format!("claude-sonnet-5-5 cross-family at {level}"),
+            );
+            assert_names(
+                &message,
+                &[
+                    "`cross-family` review role",
+                    "`claude-sonnet-5-5`",
+                    &format!("effort `{level}`"),
+                    supported_msg,
+                ],
+            );
+
+            let second_body = format!(
+                "[routing]\nimplement = {{ chain = [\"mid\"] }}\n\
+                 review = {{ tier = \"mid\", cross_family = false }}\n\n\
+                 [routing.effort]\nreview = \"{level}\"\n\n\
+                 [[pins]]\ntier = \"mid\"\nagent = \"copilot\"\nmodel = \"gemini-3.1-pro\"\n\n\
+                 [[routing.overrides]]\npaths = [\"src/auth/**\"]\n\
+                 second_opinion = \"different-vendor\"\n"
+            );
+            let cfg = scratch_config(
+                &format!("agy-claude-sonnet-second-{level}.toml"),
+                &second_body,
+            );
+            let (plan, chains) = implement_plan(&cfg);
+            let message = refused_result(
+                plan_for(&plan, &chains, &cfg, antigravity_only, &mut Vec::new()),
+                &format!("claude-sonnet-5-5 second-opinion at {level}"),
+            );
+            assert_names(
+                &message,
+                &[
+                    "`second-opinion` review role for task `t1`",
+                    "`claude-sonnet-5-5`",
+                    &format!("effort `{level}`"),
+                    supported_msg,
+                ],
+            );
+        }
+
+        // Direct check_review_efforts coverage at BOTH xhigh and max for both hosted Claude
+        // models in cross-family and second-opinion roles (covers claude-opus-5-5 at max where
+        // gemini-4-neon primary would fail first in plan_for).
+        for (tier_name, claude_model, primary_agent, primary_model) in [
+            ("frontier", "claude-opus-5-5", "codex", "gpt-6-astra"),
+            ("mid", "claude-sonnet-5-5", "copilot", "gemini-3.1-pro"),
+        ] {
+            let body = format!(
+                "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\n\
+                 [[pins]]\ntier = \"{tier_name}\"\nagent = \"{primary_agent}\"\n\
+                 model = \"{primary_model}\"\n"
+            );
+            let cfg = scratch_config(&format!("agy-claude-direct-{tier_name}.toml"), &body);
+            let (plan, chains) = implement_plan(&cfg);
+            let cross_plan = ReviewPlan {
+                enabled: Some(true),
+                alternative_available: Some(true),
+                primary: Some(binding(primary_agent, primary_model)),
+                alternative: Some(binding("antigravity", claude_model)),
+                second_opinion: vec![None],
+                ..ReviewPlan::default()
+            };
+            let second_plan = ReviewPlan {
+                enabled: Some(true),
+                alternative_available: Some(false),
+                primary: Some(binding(primary_agent, primary_model)),
+                alternative: None,
+                second_opinion: vec![Some(binding("antigravity", claude_model))],
+                ..ReviewPlan::default()
+            };
+            for effort in [Effort::XHigh, Effort::Max] {
+                let cross_msg = refused_result(
+                    check_review_efforts(&plan, &chains, &cross_plan, effort),
+                    &format!("{claude_model} cross-family at {effort}"),
+                );
+                assert_names(
+                    &cross_msg,
+                    &[
+                        "`cross-family` review role",
+                        &format!("`{claude_model}`"),
+                        &format!("effort `{effort}`"),
+                        supported_msg,
+                    ],
+                );
+                let second_msg = refused_result(
+                    check_review_efforts(&plan, &chains, &second_plan, effort),
+                    &format!("{claude_model} second-opinion at {effort}"),
+                );
+                assert_names(
+                    &second_msg,
+                    &[
+                        "`second-opinion` review role for task `t1`",
+                        &format!("`{claude_model}`"),
+                        &format!("effort `{effort}`"),
+                        supported_msg,
+                    ],
+                );
+            }
+        }
+
+        // Validate analyze & run end-to-end for both antigravity/claude-opus-5-5 (frontier) and
+        // antigravity/claude-sonnet-5-5 (mid).
+        let tree = review_tree("agy-claude-validate");
+        let root = tree.path().to_path_buf();
+        let plan_path = root.join("plan.md");
+        std::fs::write(
+            &plan_path,
+            "## Implement a widget\n<!-- upstroke: id=widget kind=implement depends= -->\n",
+        )
+        .expect("write minimal plan");
+        let config_path = root.join("upstroke.toml");
+        let opts = crate::validate::ValidateOptions {
+            plan_path,
+            config_path: None,
+            config_root: root,
+            pools_path: Some(no_pools()),
+            engine_limits: crate::config::EngineLimits::Topology,
+        };
+
+        for (tier_name, claude_model) in [
+            ("frontier", "claude-opus-5-5"),
+            ("mid", "claude-sonnet-5-5"),
+        ] {
+            for level in supported {
+                let config = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nimplementation = \"{level}\"\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{claude_model}\"\n"
+                );
+                std::fs::write(&config_path, &config).expect("write config");
+                let analysis = crate::validate::analyze(&opts)
+                    .unwrap_or_else(|e| panic!("analyze {claude_model} at {level}: {e}"));
+                let [chain] = analysis.chains.as_slice() else {
+                    panic!("expected one chain: {:?}", analysis.chains);
+                };
+                let [rung] = chain.rungs.as_slice() else {
+                    panic!("expected one rung: {:?}", chain.rungs);
+                };
+                assert_eq!(
+                    (rung.binding.agent.as_str(), rung.binding.model.as_str()),
+                    ("antigravity", claude_model)
+                );
+                let report = crate::validate::run(&opts)
+                    .unwrap_or_else(|e| panic!("validate::run {claude_model} at {level}: {e}"));
+                assert_names(&report.review, &[&format!("antigravity/{claude_model}")]);
+            }
+
+            for level in unsupported {
+                let worker_bad = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nimplementation = \"{level}\"\nreview = \"high\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{claude_model}\"\n"
+                );
+                std::fs::write(&config_path, &worker_bad).expect("write worker-bad config");
+                let worker_expected = [
+                    format!("task `widget` cannot run at tier `{tier_name}`"),
+                    format!("`{claude_model}`"),
+                    format!("effort `{level}`"),
+                    supported_msg.to_owned(),
+                ];
+                let worker_refs: Vec<&str> = worker_expected.iter().map(String::as_str).collect();
+                assert_names(
+                    &refused_result(
+                        crate::validate::analyze(&opts),
+                        &format!("analyze worker {claude_model} at {level}"),
+                    ),
+                    &worker_refs,
+                );
+                assert_names(
+                    &refused_result(
+                        crate::validate::run(&opts),
+                        &format!("run worker {claude_model} at {level}"),
+                    ),
+                    &worker_refs,
+                );
+
+                let review_bad = format!(
+                    "[routing]\nimplement = {{ chain = [\"{tier_name}\"] }}\n\
+                     review = {{ tier = \"{tier_name}\" }}\n\n\
+                     [routing.effort]\nimplementation = \"high\"\nreview = \"{level}\"\n\n\
+                     [[pins]]\ntier = \"{tier_name}\"\nagent = \"antigravity\"\n\
+                     model = \"{claude_model}\"\n"
+                );
+                std::fs::write(&config_path, &review_bad).expect("write review-bad config");
+                crate::validate::analyze(&opts).unwrap_or_else(|e| {
+                    panic!("analyze must pass when only review effort {level} is unsupported: {e}")
+                });
+                assert_names(
+                    &refused_result(
+                        crate::validate::run(&opts),
+                        &format!("run reviewer {claude_model} at {level}"),
+                    ),
+                    &[
+                        "`primary` review role",
+                        &format!("`{claude_model}`"),
+                        &format!("effort `{level}`"),
+                        supported_msg,
+                    ],
+                );
+            }
+        }
+    }
+
     #[test]
     fn the_recorded_plan_survives_the_wire() {
         let mut plan = plan_with(Some(binding("copilot", "gpt-5.3-codex")));
@@ -3025,6 +3922,8 @@ mod tests {
         let second = PassBinding::new("codex", "gpt-5.6-codex");
         let implementers = [
             PassBinding::new("claude-code", "claude-sonnet-5"),
+            PassBinding::new("copilot", "claude-opus-5"),
+            PassBinding::new("antigravity", "claude-opus-5-5"),
             primary.clone(),
             alternative.clone(),
             second.clone(),
