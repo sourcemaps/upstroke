@@ -219,7 +219,7 @@ pub(super) fn spend_approval_context(
     ))
 }
 
-pub(super) fn spend_is_a_floor(fold: &TopologyFold, events: &[TopologyEvent]) -> bool {
+fn spend_is_a_floor(fold: &TopologyFold, events: &[TopologyEvent]) -> bool {
     crate::engine::RunReport::from_topology(fold, events, Vec::new()).total_is_floor()
 }
 

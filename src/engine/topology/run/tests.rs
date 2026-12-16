@@ -134,7 +134,7 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
         let calls = transition_calls(run, transition);
         if calls.len() != in_run {
             bypasses.push(format!(
-                "run.rs calls `{transition}` {} time(s), not {in_run}: {calls:?}",
+                "engine/topology/run calls `{transition}` {} time(s), not {in_run}: {calls:?}",
                 calls.len()
             ));
         }
@@ -143,8 +143,8 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
                 || !["&mut self.stepping(seams, hooks)", "operator"].contains(&operator.as_str())
             {
                 bypasses.push(format!(
-                    "run.rs calls `{transition}` with `{operator}`, which is neither the width-1 \
-                     step's own `Stepping` nor the operator it was handed"
+                    "engine/topology/run calls `{transition}` with `{operator}`, which is neither \
+                     the width-1 step's own `Stepping` nor the operator it was handed"
                 ));
             }
         }
@@ -167,23 +167,76 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
     bypasses
 }
 
+fn run_production_sources() -> Vec<(String, String, String)> {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source_root = root.join("src");
+    let mut all = Vec::new();
+    let mut stack = vec![source_root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                all.push(path);
+            }
+        }
+    }
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&source_root, &all, 13);
+    let run_root = source_root.join("engine/topology/run.rs");
+    let run_dir = source_root.join("engine/topology/run");
+    let mut files: Vec<(String, String, String)> = Vec::new();
+    for path in &all {
+        if test_modules.contains(path) {
+            continue;
+        }
+        if path != &run_root && !path.starts_with(&run_dir) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(path)
+            .expect("a run production source file")
+            .replace("\r\n", "\n");
+        let code = crate::effects::production_code(&source);
+        files.push((relative, source, code));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        files
+            .iter()
+            .any(|(path, _, _)| path == "src/engine/topology/run.rs"),
+        "the walk did not find `src/engine/topology/run.rs`"
+    );
+    let children = files
+        .iter()
+        .filter(|(path, _, _)| path.starts_with("src/engine/topology/run/"))
+        .count();
+    assert!(
+        children >= 5,
+        "the walk found only {children} production children under `src/engine/topology/run/`, \
+         so driver censuses would cover only a fraction of the module"
+    );
+    files
+}
+
 fn driver_sources() -> (String, String) {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let read = |file: &str| {
-        crate::effects::production_code(
-            &std::fs::read_to_string(root.join(file))
-                .expect("a source file")
-                .replace("\r\n", "\n"),
-        )
-    };
-    (
-        format!(
-            "{}\n{}",
-            read("src/engine/topology/run.rs"),
-            read("src/engine/topology/run/operator.rs"),
-        ),
-        read("src/engine/topology/coordinator.rs"),
-    )
+    let run = run_production_sources()
+        .into_iter()
+        .map(|(_, _, code)| code)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let coordinator = crate::effects::production_code(
+        &std::fs::read_to_string(root.join("src/engine/topology/coordinator.rs"))
+            .expect("coordinator.rs")
+            .replace("\r\n", "\n"),
+    );
+    (run, coordinator)
 }
 
 fn attempt_started_constructions(code: &str) -> Vec<usize> {
@@ -197,7 +250,7 @@ fn doc_before(source: &str, anchor: &str) -> String {
     let normalized = source.replace("\r\n", "\n");
     let before = normalized
         .split_once(anchor)
-        .unwrap_or_else(|| panic!("run.rs carries no {anchor:?}"))
+        .unwrap_or_else(|| panic!("source carries no {anchor:?}"))
         .0;
     let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
     let mut lines: Vec<&str> = Vec::new();
