@@ -564,8 +564,15 @@ once that attempt's kept pin holds it and a durable copy of the pin that the res
 into a private index that changes nothing else of the repository, puts a missing pin back from a copy, writes the pin
 when there is none or checks that it holds every changed path and everything in the discard's way, writes and syncs a
 new copy, and reverts exactly those changes, writing nothing where anything stands; what it did not capture, a new
-file the pin never held and a submodule stay, named. When it cannot, it refuses and removes nothing else. With no
-attempt in flight it discards as before. When it reaches its lookup — a resume that refuses earlier, at its reclaim,
+file the pin never held and a submodule stay, named. When it cannot, it refuses and removes nothing else. If a resume
+that left guarded-recovery files in place then stops at a budget ceiling (before dispatch or after a rejected retry,
+where the run-end report warns and names the remaining uncommitted paths instead of cleaning the tree), those files stay
+in the checkout untouched. With no attempt in flight it discards as before, except when the replayed state holds a
+budget stop with an unsettled interrupted attempt and uncommitted paths remain in the checkout: then it refuses before
+touching the working tree, appending `run_resumed`, or dispatching a worker, naming the uncommitted paths and directing
+the operator to move, revert, or remove them (not commit them on the run branch, because resume checks that `HEAD`
+matches the recorded commit; pass an external file via `--config` to raise a config ceiling without editing tracked
+files) before resuming again. When it reaches its lookup — a resume that refuses earlier, at its reclaim,
 names none, and one whose later step fails returns that error without its warnings — it looks for a kept pin at every
 attempt the run's log records, and names each one it finds, and the copy of the one it kept, with the `git fetch`
 that restores the pin from it, with the

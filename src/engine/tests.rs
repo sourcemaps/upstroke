@@ -8018,16 +8018,14 @@ fn a_task_budget_also_ends_the_run_and_says_which_ceiling_it_was() {
     let rendered = report.render();
     assert!(rendered.contains("task_usd"), "{rendered}");
     assert!(rendered.contains("upstroke resume"), "{rendered}");
+    let note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task))
+        .expect("a task-ceiling stop is given a note");
     assert!(
         rendered.contains(&format!(
-            "continue with:\n    upstroke resume {}\n",
+            "continue with:\n    upstroke resume {}\n{note}\n",
             report.run_id
         )),
-        "a legacy task stop is continued with the plain command:\n{rendered}"
-    );
-    assert!(
-        !rendered.lines().any(|line| line.starts_with("note:")),
-        "a legacy report prints no note:\n{rendered}"
+        "a legacy task stop is continued with the plain command and flag-repeat note:\n{rendered}"
     );
 }
 
@@ -8098,6 +8096,544 @@ fn a_resume_that_does_not_raise_the_ceiling_stops_again_rather_than_running_past
     .expect("resume");
     assert_eq!(again.outcome(), RunOutcome::BudgetExceeded, "{again:?}");
     assert!(!committed(&again, "t2"));
+}
+
+#[test]
+fn legacy_resume_with_a_higher_budget_flag_continues_past_configured_run_ceiling() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetflag");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some(
+            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\n\
+                 [budgets]\nrun_usd = 0.05\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert!(!committed(&stopped, "t2"));
+
+    let mut resume_opts = resume_options(&repo, &stopped.run_id);
+    resume_opts.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &resume_opts,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume with higher --budget");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+    assert!(
+        resumed.budget_stop.is_none(),
+        "the stop the raised --budget cleared must not still be reported"
+    );
+}
+
+#[test]
+fn legacy_resume_honors_a_budget_flag_when_no_run_ceiling_is_configured() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetenforce");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n"),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    opts.budget_usd = Some(0.05);
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert!(!committed(&stopped, "t2"));
+
+    let mut same_ceiling = resume_options(&repo, &stopped.run_id);
+    same_ceiling.budget_usd = Some(0.05);
+    let source = fake(Effect::EditFile);
+    let again = resume_harness(
+        &same_ceiling,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume at same --budget");
+    assert_eq!(again.outcome(), RunOutcome::BudgetExceeded, "{again:?}");
+    assert!(!committed(&again, "t2"));
+    assert_eq!(
+        again.budget_stop.as_ref().map(|stop| stop.limit_usd),
+        Some(0.05)
+    );
+
+    let mut higher_ceiling = resume_options(&repo, &stopped.run_id);
+    higher_ceiling.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &higher_ceiling,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("resume with higher --budget");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+    assert!(resumed.budget_stop.is_none());
+}
+
+#[test]
+fn legacy_resume_refuses_an_invalid_budget_flag() {
+    let (_tree, repo) = temp_engine_repo("legacybudgetbad");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## Two\n<!-- upstroke: id=t2 kind=implement depends= -->\n",
+        Some(
+            "[routing]\nimplement = { chain = [\"small\"], attempts_per = 1 }\n\n\
+                 [budgets]\nrun_usd = 0.05\n",
+        ),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    let source = fake(Effect::EditFile);
+    let stopped = run_with(&opts, &source).expect("run");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    let log_path = rundir::public_dir(&repo, &stopped.run_id).join(rundir::EVENT_LOG);
+    let log_before = fs::read(&log_path).expect("read event log");
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        let mut resume_opts = resume_options(&repo, &stopped.run_id);
+        resume_opts.budget_usd = Some(bad);
+        let source = fake(Effect::EditFile);
+        let err = resume_harness(
+            &resume_opts,
+            &Harness {
+                adapters: &source,
+                answers: None,
+                sleeper: None,
+            },
+        )
+        .expect_err("invalid --budget must be refused");
+        assert!(
+            matches!(err, UpstrokeError::Refused { ref message } if message.contains("--budget")),
+            "expected Refused naming --budget for {bad:?}, got {err:?}"
+        );
+    }
+    assert_eq!(
+        fs::read(&log_path).expect("read event log after refusals"),
+        log_before,
+        "refused resumes must not mutate the event log"
+    );
+
+    let mut valid = resume_options(&repo, &stopped.run_id);
+    valid.budget_usd = Some(10.0);
+    let source = fake(Effect::EditFile);
+    let resumed = resume_harness(
+        &valid,
+        &Harness {
+            adapters: &source,
+            answers: None,
+            sleeper: None,
+        },
+    )
+    .expect("valid resume succeeds after refused attempts");
+    assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
+    assert!(committed(&resumed, "t2"));
+}
+
+#[test]
+fn pr565_legacy_task_stop_hint() {
+    let follow = |repeat_budget: bool| {
+        let (tree, repo) = temp_engine_repo("hint");
+        seed(
+            &repo,
+            "## A\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## B\n<!-- upstroke: id=t2 kind=implement depends=t1 -->\n",
+            None,
+        );
+        let config = tree.path().join("budget.toml");
+        let settings = |limit| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\", \"mid\"], attempts_per = 1 }}\n\
+                 [budgets]\ntask_usd = {limit}\n"
+            )
+        };
+        fs::write(&config, settings(0.005)).expect("external config");
+        let mut start = options(&repo);
+        start.config_path = Some(config.clone());
+        start.budget_usd = Some(0.005);
+        let stopped = run_with(&start, &fake(Effect::NoEdit)).expect("legacy run");
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+
+        let mut resumed = resume_options(&repo, &stopped.run_id);
+        resumed.budget_usd = Some(0.05);
+        let task_stop = resume_with(&resumed, &fake(Effect::EditFile)).expect("raise run ceiling");
+        assert_eq!(
+            task_stop.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Task)
+        );
+        let advice = task_stop.render();
+        assert!(advice.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            stopped.run_id
+        )));
+        fs::write(&config, settings(1.0)).expect("raise only the external task ceiling");
+        if !repeat_budget {
+            resumed.budget_usd = None;
+        }
+        let end = resume_with(&resumed, &fake(Effect::EditFile)).expect("follow advice");
+        (advice, end)
+    };
+    let (_, kept) = follow(true);
+    assert_eq!(kept.outcome(), RunOutcome::BudgetExceeded);
+    assert!(!committed(&kept, "t2"));
+    let (advice, plain) = follow(false);
+    assert_eq!(plain.outcome(), RunOutcome::Complete);
+    assert!(committed(&plain, "t2"));
+    assert!(
+        advice.contains("earlier command line"),
+        "plain command committed t2 at ${:.2} total; repeating --budget 0.05 stopped before t2 \
+         at ${:.2}\n{advice}",
+        plain.total_cost_usd,
+        kept.total_cost_usd
+    );
+}
+
+#[test]
+fn pr565_invalid_budget_while_worktree_is_held() {
+    let (_tree4, repo4) = temp_engine_repo("budget4lock");
+    seed(&repo4, ONE_ATTEMPT_PLAN, Some(ONE_ATTEMPT_ROUTING));
+    let source4 = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let mut start4 = topology_options(&repo4);
+    start4.budget_usd = Some(0.015);
+    let stopped4 = run_with(&start4, &source4).expect("schema 4 run");
+    until_released(&repo4, &stopped4.run_id);
+    let mut opts4 = resume_options(&repo4, &stopped4.run_id);
+    opts4.private_root = None;
+    opts4.budget_usd = Some(0.0);
+    let _hold4 = WorktreeLock::acquire(&repo4).expect("competing lease");
+    let err4 = resume_with(&opts4, &source4).expect_err("invalid budget");
+    assert!(
+        matches!(&err4, UpstrokeError::Refused { message } if message.contains("--budget")),
+        "{err4}"
+    );
+
+    let (_tree3, repo3, id) = parked_run("budget3lock");
+    let _hold3 = WorktreeLock::acquire(&repo3).expect("competing lease");
+    let mut opts3 = resume_options(&repo3, &id);
+    opts3.budget_usd = Some(0.0);
+    let err3 = resume_with(&opts3, &fake(Effect::EditFile)).expect_err("invalid budget");
+    assert!(
+        matches!(&err3, UpstrokeError::Refused { message } if message.contains("--budget")),
+        "schema 4: {err4}\nlegacy: {err3}"
+    );
+}
+
+#[test]
+fn pr565_run_stop_needs_config_reminder() {
+    let follow = |repeat_config: bool| {
+        let (tree, repo) = temp_engine_repo("runcfg");
+        let initial = "[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 1 }\n\
+                       [budgets]\nrun_usd = 0.005\n";
+        seed(
+            &repo,
+            "## A\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+            Some(initial),
+        );
+        let first = run_with(&options(&repo), &fake(Effect::NoEdit)).expect("legacy run");
+        assert_eq!(
+            first.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+
+        let alternate = tree.path().join("limits.toml");
+        fs::write(&alternate, format!("{initial}task_usd = 0.005\n")).expect("alternate config");
+        let mut opts = resume_options(&repo, &first.run_id);
+        opts.config_path = Some(alternate);
+        let stopped = resume_with(&opts, &fake(Effect::EditFile)).expect("resume with task limit");
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+        let report = stopped.render();
+        let (_, advice) = report
+            .rsplit_once("continue with:\n")
+            .expect("resume advice");
+        assert!(advice.contains("--budget <usd>"));
+
+        opts.budget_usd = Some(1.0);
+        if !repeat_config {
+            opts.config_path = None;
+        }
+        let end = resume_with(&opts, &fake(Effect::EditFile)).expect("raise run limit");
+        (
+            advice.to_owned(),
+            end.budget_stop.as_ref().map(|s| s.budget),
+            committed(&end, "t1"),
+            end.total_cost_usd,
+        )
+    };
+    let (advice, printed_stop, printed_commit, printed_spend) = follow(false);
+    let (_, kept_stop, kept_commit, kept_spend) = follow(true);
+    assert!(!kept_commit, "kept_stop={kept_stop:?} spend={kept_spend}");
+    assert!(
+        !printed_commit || advice.contains("--config"),
+        "task limit dropped (printed_stop={printed_stop:?} spend={printed_spend}):\n{advice}"
+    );
+}
+
+#[test]
+fn pr565_budget_stop_preserves_operator_notes() {
+    let (_tree, repo) = temp_engine_repo("budget-kept");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 1 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+    assert_eq!(kept_pins(&repo).len(), 1);
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    opts.budget_usd = Some(0.005);
+    let report = resume_with(&opts, &fake(Effect::EditFile)).expect("resume");
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded);
+    let warning = warning_with(&report, "remain in this checkout").expect("guarded recovery");
+    assert!(warning.contains("operator-notes.txt"), "{warning}");
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "pre-dispatch budget stop must preserve files left in place by guarded recovery"
+    );
+    // PR565-NEXT-RESUME-DELETES-PRESERVED-FILE & PR565-SKIPPED-DISCARD-LOGGED-AS-DISCARDED:
+    // repeating the budget-limited resume refuses naming the uncommitted file before touching
+    // the tree or event log, starts zero workers, and records zero discards in status.
+    let idle = fake(Effect::EditFile);
+    let again_err = resume_with(&opts, &idle).expect_err("repeat resume must refuse dirty tree");
+    let again_msg = again_err.to_string();
+    assert!(
+        again_msg.contains("operator-notes.txt") && again_msg.contains("nothing was discarded"),
+        "{again_msg}"
+    );
+    assert!(idle.adapter.runs().is_empty());
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "repeating a budget-stopped resume must not discard preserved files before dispatch"
+    );
+    let status_out = crate::status::render(
+        &crate::status::load(&repo, Some(&id)).expect("load status after repeat resume"),
+    );
+    assert!(
+        !status_out.contains("uncommitted path(s) discarded"),
+        "status must not report a discard that never happened:\n{status_out}"
+    );
+
+    // PR565-RAISED-BUDGET-RESUME-DELETES-PRESERVED-FILE &
+    // PR565-BUDGET-STOP-KEEP-COMMITS-OPERATOR-FILES: following the report's advice with a higher
+    // --budget while operator-notes.txt is still in the checkout refuses rather than deleting it
+    // or staging it into the task commit; once the operator moves it out, the resume completes
+    // cleanly without committing it.
+    opts.budget_usd = Some(10.0);
+    let raised_idle = fake(Effect::EditFile);
+    let raised_err =
+        resume_with(&opts, &raised_idle).expect_err("raised-budget resume must refuse dirty tree");
+    let raised_msg = raised_err.to_string();
+    assert!(
+        raised_msg.contains("operator-notes.txt")
+            && raised_msg.contains("nothing was discarded")
+            && raised_msg.contains("--config")
+            && !raised_msg.contains("Move, commit, or remove"),
+        "{raised_msg}"
+    );
+    assert!(raised_idle.adapter.runs().is_empty());
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "raised-budget refusal must preserve operator-notes.txt untouched"
+    );
+
+    fs::remove_file(&notes).expect("operator moves notes out of the checkout");
+    let finished = resume_with(&opts, &fake(Effect::EditFile)).expect("resume after clearing tree");
+    assert_eq!(finished.outcome(), RunOutcome::Complete, "{finished:?}");
+    assert!(committed(&finished, "t1"), "{finished:?}");
+    let committed_files = git_in(&repo, &["show", "--name-only", "--format=", "HEAD"]);
+    assert!(
+        !committed_files
+            .lines()
+            .any(|line| line.trim() == "operator-notes.txt"),
+        "operator-notes.txt must not be committed as agent output:\n{committed_files}"
+    );
+}
+
+#[test]
+fn pr565_multi_retry_budget_stop_hands_back_a_clean_tree() {
+    let (_tree, repo) = temp_engine_repo("budget-multi-retry");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\"], attempts_per = 3 }\n"),
+    );
+    let mut opts = options(&repo);
+    opts.config_path = Some(repo.join("upstroke.toml"));
+    // Each rejected EditFile attempt spends 0.06 (0.05 worker + 0.01 review): attempt 1 dirties
+    // agent-output.txt (0.06 < 0.10), attempt 2 appends to the same path (0.12 >= 0.10).
+    opts.budget_usd = Some(0.10);
+    let rejected = source(
+        vec![Effect::EditFile, Effect::EditFile],
+        vec![ReviewBehavior::Fail, ReviewBehavior::Fail],
+    );
+    let stopped = run_with(&opts, &rejected).expect("run stops at budget after two retries");
+    assert_eq!(stopped.outcome(), RunOutcome::BudgetExceeded, "{stopped:?}");
+    assert_eq!(rejected.adapter.runs().len(), 2);
+
+    let workspace = Workspace::open(&repo).expect("open");
+    let left = workspace.uncommitted_summary().expect("status");
+    assert!(
+        left.is_empty(),
+        "budget stop after repeated resumed retries must clean rejected output: {left:?}"
+    );
+}
+
+#[test]
+fn pr565_retry_budget_stop_preserves_operator_notes() {
+    let (_tree, repo) = temp_engine_repo("budget-kept-retry");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 3 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+    assert_eq!(kept_pins(&repo).len(), 1);
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    opts.budget_usd = Some(0.015);
+    let worker = fake(Effect::Error);
+    let report = resume_with(&opts, &worker).expect("resume");
+    assert_eq!(worker.adapter.runs().len(), 1);
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded);
+    let warning = warning_with(&report, "remain in this checkout").expect("guarded recovery");
+    assert!(warning.contains("operator-notes.txt"), "{warning}");
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "same-session retry budget stop must preserve files left in place by guarded recovery"
+    );
+}
+
+#[test]
+fn pr565_preserved_retry_budget_stop_names_rejected_output() {
+    let (_tree, repo) = temp_engine_repo("budget-kept-retry-edit");
+    seed(
+        &repo,
+        "## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n",
+        Some("[routing]\nimplement = { chain = [\"small\", \"mid\"], attempts_per = 3 }\n"),
+    );
+    let mut start = options(&repo);
+    start.after_candidate_capture = Some(|workspace, _| {
+        if workspace.root().join("agent-output.txt").exists() {
+            return Err(after_capture_failed(
+                "injected failure after the second worker",
+            ));
+        }
+        Ok(())
+    });
+    let workers = source(
+        vec![Effect::NoEdit, Effect::EditFile],
+        vec![ReviewBehavior::Pass],
+    );
+    let failure = run_with(&start, &workers).expect_err("second attempt interrupted");
+    assert!(
+        failure.to_string().contains("injected failure"),
+        "{failure}"
+    );
+
+    let notes = repo.join("operator-notes.txt");
+    fs::write(&notes, "only copy").expect("write notes after the pin");
+    let id = rundir::latest_run(&repo).expect("interrupted run");
+    let mut opts = resume_options(&repo, &id);
+    // Prior NoEdit spent 0.01; one rejected EditFile attempt spends 0.06 (total 0.07 >= 0.05).
+    opts.budget_usd = Some(0.05);
+    let rejected = source(vec![Effect::EditFile], vec![ReviewBehavior::Fail]);
+    let report = resume_with(&opts, &rejected).expect("resume");
+    assert_eq!(rejected.adapter.runs().len(), 1);
+    assert_eq!(report.outcome(), RunOutcome::BudgetExceeded, "{report:?}");
+    let retry_warn = warning_with(&report, "rejected retry").expect("rejected retry warning");
+    assert!(
+        retry_warn.contains("agent-output.txt") && retry_warn.contains("operator-notes.txt"),
+        "rejected retry warning must name both rejected output and operator file: {retry_warn}"
+    );
+    assert_eq!(
+        fs::read_to_string(&notes).ok().as_deref(),
+        Some("only copy"),
+        "operator-notes.txt must remain preserved"
+    );
+
+    opts.budget_usd = Some(10.0);
+    let next_err = resume_with(&opts, &fake(Effect::EditFile))
+        .expect_err("next resume must refuse naming both files");
+    let next_msg = next_err.to_string();
+    assert!(
+        next_msg.contains("agent-output.txt")
+            && next_msg.contains("operator-notes.txt")
+            && next_msg.contains("rejected retry")
+            && next_msg.contains("--config"),
+        "{next_msg}"
+    );
 }
 
 #[test]
@@ -27576,10 +28112,9 @@ fn fails_once_gate(marker: &Path) -> String {
     format!("[[gates]]\nname = \"fails-once\"\ncmd = {cmd}\n")
 }
 
-/// A schema-4 resume takes its run ceiling from its own `--budget`, or else
-/// from `[budgets] run_usd`, and the log does not record a ceiling a command
-/// line gave; a legacy resume does not read its own `--budget`. So on a
-/// schema-4 run the plain command a task-ceiling stop is given drops a run
+/// A resume takes its run ceiling from its own `--budget`, or else from
+/// `[budgets] run_usd`, and the log does not record a ceiling a command line
+/// gave. So on a run stopped at its task ceiling, the plain command drops a run
 /// ceiling an earlier command line gave (A raised the config's 0.005 to 1.0, B
 /// lowered its 1.0 to 0.015). The operator raises `[budgets] task_usd`, the key
 /// the report names, and follows the command the dry run prints: giving
@@ -27624,11 +28159,13 @@ fn a_task_ceiling_stop_notes_how_to_keep_an_earlier_command_lines_run_ceiling() 
                 Some(crate::events::BudgetKind::Run),
                 "{name}: the config's run ceiling stops the run first:\n{rendered}"
             );
-            let budgeted = format!("continue with:\n    upstroke resume {id} --budget <usd>\n");
+            let run_note = RunReport::budget_stop_resume_note(Some(crate::events::BudgetKind::Run))
+                .expect("a run-ceiling stop is given the config reminder note");
+            let budgeted =
+                format!("continue with:\n    upstroke resume {id} --budget <usd>\n{run_note}\n");
             assert!(
-                rendered.contains(&budgeted)
-                    && !rendered.lines().any(|line| line.starts_with("note:")),
-                "{name}: a run-ceiling stop names --budget and has no note:\n{rendered}"
+                rendered.contains(&budgeted),
+                "{name}: a run-ceiling stop names --budget and the config reminder note:\n{rendered}"
             );
             let mut raise = resume_options(&repo, &id);
             raise.private_root = None;
@@ -32434,4 +32971,430 @@ fn pr488_run_survives_lost_notifier() {
             String::from_utf8_lossy(&out.stdout)
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_notifier_waiting_discards_closed_stderr_without_panicking() {
+    use crate::interaction::{CliNotifier, Notifier};
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const DRIVER: &str = "PR488_WAITING_CLOSED_STDERR_DRIVER";
+    const CHILD: &str = "PR488_WAITING_CLOSED_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        CliNotifier.waiting("pool claude-max exhausted; waiting 5m");
+        return;
+    }
+    if std::env::var_os(DRIVER).is_none() {
+        run_in_isolated_driver(
+            "engine::tests::cli_notifier_waiting_discards_closed_stderr_without_panicking",
+            DRIVER,
+        );
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::cli_notifier_waiting_discards_closed_stderr_without_panicking",
+                "--nocapture",
+            ])
+            .env_remove(DRIVER)
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        let mut stdout = child.stdout.take().expect("child stdout");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = if closed {
+            drop(child.stderr.take());
+            None
+        } else {
+            let mut stderr = child.stderr.take().expect("child stderr");
+            Some(std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            }))
+        };
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = wait_child_bounded(&mut child, deadline, "cli_notifier_waiting");
+        let out_stdout = stdout_reader.join().unwrap_or_default();
+        let out_stderr = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        assert!(
+            status.success(),
+            "closed={closed} {status}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_stdout),
+            String::from_utf8_lossy(&out_stderr)
+        );
+        if !closed {
+            assert!(
+                String::from_utf8_lossy(&out_stderr)
+                    .contains("pool claude-max exhausted; waiting 5m"),
+                "open stderr should carry waiting line: {}",
+                String::from_utf8_lossy(&out_stderr)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+    label: &str,
+) -> std::process::ExitStatus {
+    loop {
+        if let Some(status) = child.try_wait().expect("poll child") {
+            return status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("{label}: child did not exit before deadline");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs a closed-stderr pipe test inside a dedicated single-test driver process
+/// so concurrent `libc::fork()` calls in sibling library tests cannot inherit
+/// the pipe's read end and hold it open past `drop(child.stderr.take())`.
+#[cfg(unix)]
+fn run_in_isolated_driver(test_name: &str, driver_env: &str) {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut driver = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", test_name, "--nocapture"])
+        .env(driver_env, "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start isolated driver");
+    let mut stdout = driver.stdout.take().expect("driver stdout");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let mut stderr = driver.stderr.take().expect("driver stderr");
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = wait_child_bounded(&mut driver, deadline, test_name);
+    let out = out_reader.join().unwrap_or_default();
+    let err = err_reader.join().unwrap_or_default();
+    assert!(
+        status.success(),
+        "{test_name} isolated driver failed ({status})\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out),
+        String::from_utf8_lossy(&err)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_wait_returns_error_instead_of_panicking_when_stderr_fails_before_wait() {
+    use crate::interaction::{AnswerSource, EventLogAnswers, Sleeper};
+    use crate::ir::{Answer, Question, QuestionId, QuestionKind, TaskId};
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const DRIVER: &str = "PR488_DETACHED_OPEN_CLOSED_STDERR_DRIVER";
+    const CHILD: &str = "PR488_DETACHED_OPEN_CLOSED_STDERR_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        struct BoundedSleeper(RefCell<Vec<Duration>>);
+        impl Sleeper for BoundedSleeper {
+            fn sleep(&self, duration: Duration) {
+                let mut sleeps = self.0.borrow_mut();
+                assert!(sleeps.len() < 4, "unexpected excess poll {duration:?}");
+                sleeps.push(duration);
+            }
+        }
+
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        let tree = temp_engine_scratch("detached-stderr-open");
+        let sleeper = BoundedSleeper(RefCell::new(Vec::new()));
+        let answers = EventLogAnswers::with_poll(
+            tree.path().to_path_buf(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &sleeper,
+        );
+        let question = Question {
+            id: QuestionId::from("q-pr488-open"),
+            kind: QuestionKind::Unblock,
+            affected_tasks: vec![TaskId::from("t1")],
+            context: "waiting on answer".to_owned(),
+            options: Vec::new(),
+        };
+        let result = answers.resolve(&question);
+        if mode == "closed" {
+            let err = result.expect_err("closed stderr must return Err instead of panicking");
+            assert!(
+                matches!(
+                    err,
+                    UpstrokeError::Filesystem {
+                        operation: "write",
+                        ref path,
+                        ..
+                    } if path == Path::new("standard error")
+                ),
+                "expected Filesystem write error on standard error, got {err:?}"
+            );
+            assert!(
+                sleeper.0.borrow().is_empty(),
+                "failed opening write should return before sleeping"
+            );
+        } else {
+            assert_eq!(result.expect("open stderr resolves"), Answer::Unanswered);
+            assert_eq!(*sleeper.0.borrow(), vec![Duration::from_secs(1)]);
+        }
+        return;
+    }
+
+    if std::env::var_os(DRIVER).is_none() {
+        run_in_isolated_driver(
+            "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_fails_before_wait",
+            DRIVER,
+        );
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_fails_before_wait",
+                "--nocapture",
+            ])
+            .env_remove(DRIVER)
+            .env(CHILD, if closed { "closed" } else { "open" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        let mut stdout = child.stdout.take().expect("child stdout");
+        let stdout_reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let stderr_reader = if closed {
+            drop(child.stderr.take());
+            None
+        } else {
+            let mut stderr = child.stderr.take().expect("child stderr");
+            Some(std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stderr.read_to_end(&mut buf);
+                buf
+            }))
+        };
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = wait_child_bounded(&mut child, deadline, "detached_wait_before");
+        let out_stdout = stdout_reader.join().unwrap_or_default();
+        let out_stderr = stderr_reader
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        assert!(
+            status.success(),
+            "closed={closed} {status}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out_stdout),
+            String::from_utf8_lossy(&out_stderr)
+        );
+        if !closed {
+            let stderr = String::from_utf8_lossy(&out_stderr);
+            assert!(
+                stderr.contains("Nobody is attached to this run"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("no answer arrived for"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wait() {
+    use crate::interaction::{AnswerSource, EventLogAnswers, Sleeper};
+    use crate::ir::{Question, QuestionId, QuestionKind, TaskId};
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    const DRIVER: &str = "PR488_DETACHED_END_CLOSED_STDERR_DRIVER";
+    const CHILD: &str = "PR488_DETACHED_END_CLOSED_STDERR_CHILD";
+    const READY: &str = "PR488_SYNC_BEFORE_SECOND_WRITE";
+    if std::env::var_os(CHILD).is_some() {
+        struct SyncSleeper(Cell<u32>);
+        impl Sleeper for SyncSleeper {
+            fn sleep(&self, _duration: Duration) {
+                let calls = self.0.get() + 1;
+                self.0.set(calls);
+                assert_eq!(calls, 1, "expected a single 1s sleep before budget expiry");
+                let mut stdout = std::io::stdout();
+                // Frame the marker with a leading newline because libtest prints
+                // `test <name> ... ` without a newline under RUST_TEST_THREADS=1.
+                writeln!(stdout, "\n{READY}").expect("signal parent");
+                stdout.flush().expect("flush signal");
+                std::io::stdin()
+                    .read_exact(&mut [0])
+                    .expect("parent closed stderr");
+            }
+        }
+
+        let tree = temp_engine_scratch("detached-stderr-end");
+        let sleeper = SyncSleeper(Cell::new(0));
+        let answers = EventLogAnswers::with_poll(
+            tree.path().to_path_buf(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &sleeper,
+        );
+        let question = Question {
+            id: QuestionId::from("q-pr488-end"),
+            kind: QuestionKind::Unblock,
+            affected_tasks: vec![TaskId::from("t1")],
+            context: "waiting on answer".to_owned(),
+            options: Vec::new(),
+        };
+        let err = answers
+            .resolve(&question)
+            .expect_err("closing stderr during wait must return Err on final notice");
+        assert!(
+            matches!(
+                err,
+                UpstrokeError::Filesystem {
+                    operation: "write",
+                    ref path,
+                    ..
+                } if path == Path::new("standard error")
+            ),
+            "expected Filesystem write error on standard error, got {err:?}"
+        );
+        return;
+    }
+
+    if std::env::var_os(DRIVER).is_none() {
+        run_in_isolated_driver(
+            "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wait",
+            DRIVER,
+        );
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wait",
+            "--nocapture",
+        ])
+        .env_remove(DRIVER)
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start child");
+    let stdout = child.stdout.take().expect("child stdout");
+    let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
+    let reader = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = String::new();
+            match reader.read_line(&mut line) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(None);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(Some(line)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let mut seen_ready = false;
+    let mut captured_stdout = String::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("timed out waiting for child readiness marker:\n{captured_stdout}");
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Some(line)) => {
+                captured_stdout.push_str(&line);
+                let trimmed = line.trim();
+                if trimmed == READY || trimmed.ends_with(READY) {
+                    seen_ready = true;
+                    break;
+                }
+            }
+            Ok(None) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("timed out reading child readiness marker:\n{captured_stdout}");
+            }
+        }
+    }
+    assert!(
+        seen_ready,
+        "child did not reach sleep before exiting:\n{captured_stdout}"
+    );
+    drop(child.stderr.take());
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(b"g")
+        .expect("resume child");
+    // Bound child exit FIRST (killing and reaping on timeout so stdout closes)
+    // before draining remaining lines or joining the reader thread.
+    let status = wait_child_bounded(&mut child, deadline, "detached_wait_during");
+    while let Ok(Some(line)) = rx.try_recv() {
+        captured_stdout.push_str(&line);
+    }
+    let _ = reader.join();
+    while let Ok(Some(line)) = rx.try_recv() {
+        captured_stdout.push_str(&line);
+    }
+    assert!(
+        status.success(),
+        "closing stderr during wait failed ({status}):\n{captured_stdout}"
+    );
 }

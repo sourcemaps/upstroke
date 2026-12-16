@@ -599,6 +599,11 @@ fn every_declared_effect_denial_refuses_for_the_reason_it_declares() {
 }
 
 #[test]
+fn socket_denials_refuse_types_and_constructors() {
+    denylist::socket_denials_refuse_types_and_constructors();
+}
+
+#[test]
 fn the_topology_root_re_denies_every_lint_the_engine_facade_allows() {
     // #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`) put `#![allow(clippy::disallowed_methods)]`
     // on `src/engine/mod.rs` so the v0.1 facade could call two conductor entry

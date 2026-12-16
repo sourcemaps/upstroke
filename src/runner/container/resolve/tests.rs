@@ -2334,6 +2334,9 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         "src/runner/container/fake.rs",
         "src/runner/container/resolve/tests.rs",
         "src/runner/container/tests.rs",
+        "src/runner/container/tests/client.rs",
+        "src/runner/container/tests/fake_runtime.rs",
+        "src/runner/container/tests/reclaim.rs",
     ];
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
