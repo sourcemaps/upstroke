@@ -96,21 +96,24 @@ For unattended runs, use one of these alternatives:
   (`cargo install upstroke --locked`) or
   [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
 
-**Stopping a run cleanly:**
+**Stopping a run:**
 
-- **Linux and macOS (Unix):** Send `SIGTERM` or `SIGINT` — **not** `SIGKILL` — to the launcher PID.
-  The launcher registers signal handlers before spawning and forwards `SIGTERM`, `SIGINT`, `SIGHUP`,
-  and `SIGQUIT` to the native binary; `SIGKILL` cannot be caught or forwarded, so sending `SIGKILL`
-  to the launcher PID alone leaves the native `upstroke` engine running.
-- **Windows:** Node.js on Windows does not forward POSIX `SIGTERM` (or `SIGINT` sent via
-  `process.kill` or `kill -TERM <node_pid>`) to JavaScript signal handlers; sending `SIGTERM` or
-  `SIGINT` to the launcher PID forcibly terminates the launcher without forwarding a clean shutdown
-  request to the native child. For a clean shutdown on Windows, press console `Ctrl-C`
-  (`CTRL_C_EVENT`) in the attached console — Windows delivers `CTRL_C_EVENT` directly to the
-  attached `upstroke.exe` child while the launcher stays alive (without forcibly terminating the
-  child via `child.kill('SIGINT')`) and waits for `upstroke.exe` to finish shutting down and exit —
-  or invoke and signal the native `upstroke.exe` binary directly (any terminated run can be resumed
-  with `upstroke resume <run-id>`).
+- **Linux and macOS (Unix):** For a graceful shutdown, send `SIGTERM` or `SIGINT` — **not**
+  `SIGKILL` — to the launcher PID. The launcher registers signal handlers before spawning and
+  forwards `SIGTERM`, `SIGINT`, `SIGHUP`, and `SIGQUIT` to the native binary; `SIGKILL` cannot be
+  caught or forwarded, so sending `SIGKILL` to the launcher PID alone leaves the native `upstroke`
+  engine running.
+- **Windows:** `upstroke.exe` does not register a Windows console `Ctrl-C` handler, so pressing
+  console `Ctrl-C` (`CTRL_C_EVENT`) — or invoking and signaling `upstroke.exe` directly — stops the
+  engine immediately rather than performing a graceful shutdown. On the host runner, Windows ends
+  supervised child agents with the console/Job Object; on the container runner, Windows has no
+  cleanup reaper, so agent containers can remain running until the next `upstroke run` or
+  `upstroke resume` reclaims them. Through the npm launcher, Node.js on Windows does not forward
+  POSIX `SIGTERM` (or `SIGINT` sent via `process.kill` or `kill -TERM <node_pid>`) to JavaScript
+  signal handlers (sending them to the launcher PID forcibly terminates the launcher), while on
+  console `Ctrl-C` the launcher catches `SIGINT` without calling `child.kill('SIGINT')` (so it does
+  not preempt `upstroke.exe` with `TerminateProcess`) and waits for `upstroke.exe` to exit. In all
+  cases, `upstroke resume <run-id>` continues the interrupted run.
 
 ## Unix Node.js launcher limitations
 
