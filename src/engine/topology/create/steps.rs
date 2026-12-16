@@ -1,9 +1,16 @@
-//! The P0–P8 typestate witnesses.
+//! The P0–P8 witnesses.
 //!
 //! Field privacy is the enforcement: nothing outside this module can name a
 //! field, so nothing outside it can build a witness, and every constructor takes
 //! its predecessor by value so nothing can build one out of order or build two
 //! from one. None derives `Clone`, `Copy` or `Default`.
+//!
+//! Each also has an `abort`, which takes the witness **by value** and moves the
+//! run lock into the [`Aborted`]. Taking it by value is what makes a witness
+//! unusable after the step that failed, and moving the lock is what lets
+//! cleanup release it through `Lock.Release` before it removes the directory
+//! `run.lock` lives in — on Windows an open handle without `FILE_SHARE_DELETE`
+//! refuses that unlink outright.
 
 use super::{
     Aborted, CommitRecord, EventLog, OwnerRecord, PreLockChecked, Prefix, RepoKey, RootClaim,

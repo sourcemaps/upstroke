@@ -118,7 +118,7 @@ pub fn settle_unpublished_root<R: UnpublishedRoot + ?Sized>(
     }
 }
 
-pub(super) enum Holding {
+enum Holding {
     Nothing,
     Scaffolding,
 }

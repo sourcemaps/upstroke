@@ -180,17 +180,17 @@ impl Runner for AgentProbe<'_> {
     }
 }
 
-/// Closes [`Probes`] to implementations outside this module.
+/// Closes [`Probes`] to implementations outside `engine::topology::create`.
 ///
 /// **A seam whose contract cannot be expressed in its signature is closed
 /// instead.** `Probes` exists so a test can observe the *order* the two probes
 /// run in; what it cannot express is that an implementation must execute
 /// through the capability it is handed, and three attempts to phrase that as a
 /// property of the signature were each refuted. Sealing removes the class of
-/// implementor this module cannot check: the only `impl Probes` anywhere is one
-/// written here or in this module's own tests, where P4's grant check
-/// (`ProbePair::accounted`) is the enforcement and the doubles are read
-/// alongside it.
+/// implementor `engine::topology::create` cannot check: the only `impl Probes`
+/// anywhere is one written here or in `engine::topology::create`'s own tests,
+/// where P4's grant check (`ProbePair::accounted`) is the enforcement and the
+/// doubles are read alongside it.
 pub(super) mod sealed {
     pub trait Sealed {}
 }

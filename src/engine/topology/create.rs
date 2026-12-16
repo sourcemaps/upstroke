@@ -153,7 +153,10 @@ pub use steps::Started;
 
 mod root;
 pub use self::root::{RootCreation, UnpublishedRoot};
-#[allow(unused_imports)]
+#[expect(
+    unused_imports,
+    reason = "preserves engine::topology::create::* public re-export paths"
+)]
 pub use self::root::{RootSettled, settle_unpublished_root};
 
 // ---------------------------------------------------------------------------
@@ -161,7 +164,13 @@ pub use self::root::{RootSettled, settle_unpublished_root};
 // ---------------------------------------------------------------------------
 
 mod seams;
-#[allow(unused_imports)]
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "preserves engine::topology::create::* public re-export paths used by create::tests"
+    )
+)]
 pub use self::seams::{AgentProbe, ShellProbe};
 pub use self::seams::{IntegrationRefs, ProbePair, Probes, RunnerProbes};
 
@@ -1138,23 +1147,14 @@ use self::root::SCAFFOLDING;
 #[cfg(test)]
 use self::seams::sealed;
 #[cfg(test)]
-#[allow(unused_imports)]
 use super::identity::InvocationLedger;
 #[cfg(test)]
-#[allow(unused_imports)]
 use crate::{
-    agent::{AdapterSource, Caps},
-    capacity::Pool,
     events::log::BarrierStep,
-    gates::ShellKind,
     rundir::{
         CommitRecordPresence, PrivateHalfOwnership, RetainReason, UnboundShape,
-        commit_record_after_error, prove_private_half_ownership, remove_private_husk,
-        remove_public_husk, remove_unbound_husk,
+        prove_private_half_ownership, remove_private_husk, remove_public_husk,
     },
-    runner::{InvocationId, RunFuture, RunnerCall, RunnerError, RunnerRequest},
-    workspace_manager::{EffectHooks, WorkspaceManager},
+    runner::InvocationId,
+    workspace_manager::WorkspaceManager,
 };
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::sync::Mutex;
