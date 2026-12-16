@@ -1,22 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Prerequisite checks (SPEC-10): fail clearly if jq or python3 is unavailable.
+# Prerequisite checks (SPEC-10): fail clearly if jq or Python 3 is unavailable.
 if ! command -v jq >/dev/null 2>&1; then
   echo "test-release-record: missing required prerequisite 'jq' on PATH" >&2
   exit 1
 fi
-if ! command -v python3 >/dev/null 2>&1; then
-  echo "test-release-record: missing required prerequisite 'python3' on PATH" >&2
+
+script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+repo_root="$(cd -- "$script_dir/../.." && pwd)"
+release_assets_script="$script_dir/release-assets.sh"
+if [[ ! -f "$release_assets_script" ]]; then
+  echo "test-release-record: missing helper script '$release_assets_script'" >&2
+  exit 1
+fi
+# shellcheck source=.github/scripts/release-assets.sh
+source "$release_assets_script"
+
+if ! _release_resolve_python3; then
+  echo "test-release-record: missing required prerequisite Python 3 on PATH (probed: python3, python, py -3)" >&2
   exit 1
 fi
 
 tmp_dir="$(mktemp -d)"
 trap 'rm -rf "$tmp_dir"' EXIT
 
-script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-repo_root="$(cd -- "$script_dir/../.." && pwd)"
-release_assets_script="$script_dir/release-assets.sh"
 validator="$script_dir/validate-release-record.sh"
 draft_selector="$script_dir/release-draft-ids.sh"
 notices_generator="$script_dir/generate-third-party-notices.py"
@@ -133,6 +141,22 @@ fi
     echo "release_binary_for_target accepted unknown target" >&2
     exit 1
   fi
+
+  if ! py_cmd_out="$(release_python3_cmd)"; then
+    echo "release_python3_cmd failed to resolve a working Python 3 interpreter" >&2
+    exit 1
+  fi
+  case "$py_cmd_out" in
+    python3|python|$'py\n-3') ;;
+    *)
+      echo "release_python3_cmd emitted unexpected output: $py_cmd_out" >&2
+      exit 1
+      ;;
+  esac
+  if release_python3_cmd extra >/dev/null 2>&1; then
+    echo "release_python3_cmd accepted unexpected argument" >&2
+    exit 1
+  fi
 )
 
 # Verify validate-release-record.sh CLI usage exit code (2).
@@ -241,7 +265,7 @@ fi
 # Suite 2: Offline fixtures for generate-third-party-notices.py (r316 Q2/SPEC-9)
 # =============================================================================
 
-python3 - "$notices_generator" "$tmp_dir" <<'PY'
+release_run_python3 - "$notices_generator" "$tmp_dir" <<'PY'
 import json
 import os
 from pathlib import Path
@@ -664,6 +688,24 @@ negative_cases = [
         False,
         "refusing symlink",
     ),
+    (
+        "0-byte LICENSE file",
+        "neg_empty_license",
+        "MIT",
+        {"LICENSE": b""},
+        None,
+        False,
+        "empty",
+    ),
+    (
+        "whitespace-only LICENSE-MIT file",
+        "neg_whitespace_license",
+        "MIT",
+        {"LICENSE-MIT": b"  \r\n\t \n"},
+        None,
+        False,
+        "empty",
+    ),
 ]
 
 for desc, dirname, spdx, files, symlinks, omit_license, expected_err in negative_cases:
@@ -699,9 +741,12 @@ PY
 # Suite 3: Offline fixtures for verify-release-archive.sh (r316 Q2 / SPEC-4)
 # =============================================================================
 
-python3 - "$archive_verifier" "$tmp_dir" <<'PY'
+release_run_python3 - "$archive_verifier" "$tmp_dir" <<'PY'
 import io
+import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -978,6 +1023,111 @@ assert_fail(
     musl_target,
     "archive basename",
 )
+
+# 10. Portable Python 3 resolution under fake PATH (PR589-WINDOWS-PYTHON3-MISSING).
+bash_bin = shutil.which("bash")
+if not bash_bin:
+    raise SystemExit("Suite 3: required 'bash' executable not found on PATH")
+
+py_exe_q = shlex.quote(sys.executable)
+valid_archive = valid_dir / musl_name
+
+
+def write_shim(bin_dir, name, content):
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    shim = bin_dir / name
+    shim.write_bytes(content.encode("utf-8"))
+    shim.chmod(0o755)
+
+
+def run_verify_with_path(fake_bin):
+    return subprocess.run(
+        [bash_bin, verifier, str(valid_archive), musl_target, "--repo-root", str(repo_dir)],
+        capture_output=True,
+        check=False,
+        env={**os.environ, "PATH": str(fake_bin)},
+    )
+
+
+def assert_path_pass(desc, fake_bin):
+    proc = run_verify_with_path(fake_bin)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Suite 3 fake-PATH ({desc}) exited {proc.returncode}, expected 0: "
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+
+
+def assert_path_fail(desc, fake_bin, expected_err):
+    proc = run_verify_with_path(fake_bin)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 1:
+        raise SystemExit(
+            f"Suite 3 fake-PATH ({desc}) exited {proc.returncode}, expected 1: "
+            f"{stderr_text}"
+        )
+    if expected_err not in stderr_text:
+        raise SystemExit(
+            f"Suite 3 fake-PATH ({desc}) stderr missing {expected_err!r}: {stderr_text!r}"
+        )
+
+
+failing_py3_shim = "#!/bin/sh\nexit 49\n"
+working_py_shim = f'#!/bin/sh\nexec {py_exe_q} "$@"\n'
+working_py_launcher_shim = (
+    "#!/bin/sh\n"
+    'if [ "${1:-}" = "-3" ]; then\n'
+    "  shift\n"
+    f'  exec {py_exe_q} "$@"\n'
+    "fi\n"
+    "exit 1\n"
+)
+fake_py2_shim = (
+    "#!/bin/sh\n"
+    'if [ "${1:-}" = "-c" ] && [ "$#" -ge 2 ]; then\n'
+    "  shift\n"
+    '  code="$1"\n'
+    "  shift\n"
+    f"  exec {py_exe_q} -c '\n"
+    "import sys, types\n"
+    "real_sys = sys\n"
+    "code = real_sys.argv[1]\n"
+    'fake_sys = types.ModuleType("sys")\n'
+    "fake_sys.__dict__.update(real_sys.__dict__)\n"
+    'fake_sys.version_info = (2, 7, 18, "final", 0)\n'
+    'fake_sys.argv = ["-c"] + real_sys.argv[2:]\n'
+    'real_sys.modules["sys"] = fake_sys\n'
+    "try:\n"
+    '    exec(compile(code, "<fake-py2>", "exec"), {"__name__": "__main__"})\n'
+    "finally:\n"
+    '    real_sys.modules["sys"] = real_sys\n'
+    '\' "$code" "$@"\n'
+    "fi\n"
+    "exit 1\n"
+)
+
+# (a) Failing python3 stub (exit 49, WindowsApps Store alias) + working python -> exit 0.
+fake_bin_a = work_root / "fake_path_a"
+write_shim(fake_bin_a, "python3", failing_py3_shim)
+write_shim(fake_bin_a, "python", working_py_shim)
+assert_path_pass("(a) failing python3 + working python", fake_bin_a)
+
+# (b) Failing python3 stub + fake Python 2 python + working py -3 -> exit 0.
+fake_bin_b = work_root / "fake_path_b"
+write_shim(fake_bin_b, "python3", failing_py3_shim)
+write_shim(fake_bin_b, "python", fake_py2_shim)
+write_shim(fake_bin_b, "py", working_py_launcher_shim)
+assert_path_pass("(b) failing python3 + fake py2 python + working py -3", fake_bin_b)
+
+# (c) Failing python3 stub ONLY -> fail closed with exit 1 and stderr mentioning python3.
+fake_bin_c = work_root / "fake_path_c"
+write_shim(fake_bin_c, "python3", failing_py3_shim)
+assert_path_fail("(c) failing python3 only", fake_bin_c, "python3")
+
+# (d) Fake Python 2 python ONLY -> fail closed with exit 1 and stderr mentioning python3.
+fake_bin_d = work_root / "fake_path_d"
+write_shim(fake_bin_d, "python", fake_py2_shim)
+assert_path_fail("(d) fake Python 2 only", fake_bin_d, "python3")
 PY
 
 # =============================================================================
@@ -985,7 +1135,7 @@ PY
 # Pure Python 3 standard library ONLY — zero PyYAML/yaml import.
 # =============================================================================
 
-python3 - "$release_workflow" "$ci_workflow" "$release_assets_script" <<'PY'
+release_run_python3 - "$release_workflow" "$ci_workflow" "$release_assets_script" <<'PY'
 import json
 from pathlib import Path
 import re
@@ -1446,10 +1596,19 @@ if isinstance(verify_job, dict):
         if isinstance(s.get("run"), str) and "merge-base --is-ancestor" in s["run"]
     ]
     check(len(ancestry_steps) == 1, "verify job must have a tag-ancestry check step")
+    expected_fetch_guard = (
+        "git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null "
+        "|| git fetch --no-tags origin master:refs/remotes/origin/master"
+    )
     for s in ancestry_steps:
         check(
             s.get("if") == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
             "verify job tag-ancestry step must be guarded for tag push so workflow_dispatch runs cleanly",
+        )
+        ancestry_lines = [ln.strip() for ln in s["run"].splitlines()]
+        check(
+            expected_fetch_guard in ancestry_lines,
+            f"verify job tag-ancestry step must guard git fetch with {expected_fetch_guard!r}",
         )
 
     version_steps = [
@@ -1476,6 +1635,10 @@ for job_id, musl_target in build_specs:
     check(isinstance(job, dict), f"release.yml missing {job_id!r} job")
     if not isinstance(job, dict):
         continue
+    check(
+        set(as_list(job.get("needs"))) == {"verify"},
+        f"{job_id}: needs must equal {{'verify'}}, got {as_list(job.get('needs'))!r}",
+    )
     outputs = job.get("outputs")
     check(
         isinstance(outputs, dict) and bool(outputs.get("rust_version")),
@@ -1748,6 +1911,55 @@ if isinstance(bin_job, dict):
     )
 
     bin_steps = [s for s in (bin_job.get("steps") or []) if isinstance(s, dict)]
+    setup_python_steps = [
+        s for s in bin_steps
+        if s.get("uses") == "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1"
+        and isinstance(s.get("with"), dict)
+        and s["with"].get("python-version") == "3.12"
+    ]
+    check(
+        len(setup_python_steps) == 1,
+        "binaries job must pin actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 with python-version '3.12'",
+    )
+
+    bare_python3_re = re.compile(r"(?:^|[\s;|&(])python3(?:\s|$)")
+    for s in bin_steps:
+        run_body = s.get("run")
+        if not isinstance(run_body, str):
+            continue
+        step_name = s.get("name") or "<unnamed>"
+        for ln in run_body.splitlines():
+            code_line = ln.split("#", 1)[0]
+            check(
+                bare_python3_re.search(code_line) is None,
+                f"binaries step {step_name!r} invokes bare 'python3' on line {ln!r}; use release_run_python3",
+            )
+
+    release_run_py3_re = re.compile(r"(?:^|[\s;|&(])release_run_python3(?:\s|$)")
+    for expected_step_prefix in (
+        "Verify static CRT imports",
+        "Stage release files and attribution",
+        "Package (Windows)",
+    ):
+        matched_steps = [
+            s for s in bin_steps
+            if str(s.get("name", "")).startswith(expected_step_prefix)
+        ]
+        check(
+            len(matched_steps) == 1,
+            f"binaries job expected exactly 1 step starting with {expected_step_prefix!r}, found {len(matched_steps)}",
+        )
+        if len(matched_steps) == 1:
+            run_body = matched_steps[0].get("run") or ""
+            has_release_run_py3 = any(
+                release_run_py3_re.search(ln.split("#", 1)[0]) is not None
+                for ln in run_body.splitlines()
+            )
+            check(
+                has_release_run_py3,
+                f"binaries step {matched_steps[0].get('name')!r} must invoke release_run_python3",
+            )
+
     build_cmd_steps = [
         s for s in bin_steps
         if isinstance(s.get("run"), str) and "cargo build" in s["run"]
@@ -1811,10 +2023,34 @@ gh_rel_job = jobs.get("github-release")
 check(isinstance(gh_rel_job, dict), "release.yml missing 'github-release' job")
 if isinstance(gh_rel_job, dict):
     check(
+        set(as_list(gh_rel_job.get("needs"))) == {"verify", "binaries"},
+        f"github-release job needs must equal {{'verify', 'binaries'}}, got {as_list(gh_rel_job.get('needs'))!r}",
+    )
+    check(
         gh_rel_job.get("if") == "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
         f"github-release job missing tag-push gate, got {gh_rel_job.get('if')!r}",
     )
     gh_steps = [s for s in (gh_rel_job.get("steps") or []) if isinstance(s, dict)]
+    dl_steps = [
+        s for s in gh_steps
+        if str(s.get("uses", "")).startswith("actions/download-artifact@")
+    ]
+    check(
+        len(dl_steps) == 1,
+        f"github-release job must have exactly 1 actions/download-artifact step, found {len(dl_steps)}",
+    )
+    if len(dl_steps) == 1:
+        dl_with = dl_steps[0].get("with")
+        if not isinstance(dl_with, dict):
+            dl_with = {}
+        check(
+            dl_with.get("path") == "${{ runner.temp }}/release-assets",
+            f"github-release actions/download-artifact must set with.path to '${{{{ runner.temp }}}}/release-assets', got {dl_with.get('path')!r}",
+        )
+        check(
+            str(dl_with.get("merge-multiple", "")).lower() == "true",
+            f"github-release actions/download-artifact must set merge-multiple: true, got {dl_with.get('merge-multiple')!r}",
+        )
     action_indices = [
         i for i, s in enumerate(gh_steps)
         if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
@@ -1834,36 +2070,114 @@ if isinstance(gh_rel_job, dict):
             f"softprops/action-gh-release files {listed_files} must each start with {asset_prefix!r} with unique basenames matching release-assets.sh {canonical_assets}",
         )
 
-        pre_verify = [
-            i for i, s in enumerate(gh_steps)
-            if i < gh_idx
-            and isinstance(s.get("run"), str)
-            and ".github/scripts/verify-release-archive.sh" in s["run"]
-        ]
-        check(
-            len(pre_verify) >= 1,
-            "github-release must run verify-release-archive.sh BEFORE softprops/action-gh-release",
+        git_head_re = re.compile(r"(?:^|\s)--git-head(?:\s|$)")
+        bare_asset_re = re.compile(r'(?:^|\s)["\']?\$\{?asset\}?["\']?(?:\s|$)')
+        assets_dir_assign_re = re.compile(r"^\s*(?:(?:export|readonly)\s+)?assets_dir=")
+        assets_dir_isolated_re = re.compile(
+            r'^\s*(?:(?:export|readonly)\s+)?assets_dir=["\']?\$\{?RUNNER_TEMP\}?/release-assets["\']?\s*$'
         )
 
-        post_ok = False
+        pre_verify_invocations = []
+        for i, s in enumerate(gh_steps):
+            if i >= gh_idx or not isinstance(s.get("run"), str):
+                continue
+            current_assets_dir_isolated = False
+            for ln in s["run"].splitlines():
+                code_line = ln.split("#", 1)[0]
+                if assets_dir_assign_re.search(code_line):
+                    current_assets_dir_isolated = assets_dir_isolated_re.search(code_line) is not None
+                if ".github/scripts/verify-release-archive.sh" in code_line:
+                    has_git_head = git_head_re.search(code_line) is not None
+                    uses_bare_asset = bare_asset_re.search(code_line) is not None
+                    uses_isolated = (
+                        "$RUNNER_TEMP/release-assets/" in code_line
+                        or "${RUNNER_TEMP}/release-assets/" in code_line
+                        or (
+                            current_assets_dir_isolated
+                            and ("$assets_dir/" in code_line or "${assets_dir}/" in code_line)
+                        )
+                    )
+                    pre_verify_invocations.append((code_line.strip(), has_git_head, uses_bare_asset, uses_isolated))
+
+        check(
+            len(pre_verify_invocations) >= 1,
+            "github-release must run verify-release-archive.sh BEFORE softprops/action-gh-release",
+        )
+        for cmd_line, has_git_head, uses_bare_asset, uses_isolated in pre_verify_invocations:
+            check(
+                has_git_head,
+                f"github-release pre-publication verify-release-archive.sh must pass --git-head: {cmd_line!r}",
+            )
+            check(
+                uses_isolated and not uses_bare_asset,
+                f"github-release pre-publication verify-release-archive.sh must pass isolated $RUNNER_TEMP/release-assets asset path (not bare \"$asset\"): {cmd_line!r}",
+            )
+
+        post_vra_lines = []
         saw_verify_asset_idx = None
+        published_va_checks = []
         for i, s in enumerate(gh_steps):
             if i <= gh_idx or not isinstance(s.get("run"), str):
                 continue
-            rtxt = s["run"]
-            va_pos = rtxt.rfind("gh release verify-asset")
-            vra_pos = rtxt.rfind(".github/scripts/verify-release-archive.sh")
-            if va_pos != -1 and vra_pos > va_pos:
-                post_ok = True
-                break
-            if va_pos != -1 and saw_verify_asset_idx is None:
+            code_lines = [ln.split("#", 1)[0] for ln in s["run"].splitlines()]
+            va_line_idxs = [
+                idx for idx, ln in enumerate(code_lines)
+                if "gh release verify-asset" in ln
+            ]
+            vra_line_idxs = [
+                idx for idx, ln in enumerate(code_lines)
+                if ".github/scripts/verify-release-archive.sh" in ln
+            ]
+            if va_line_idxs and vra_line_idxs:
+                for idx in vra_line_idxs:
+                    if idx > va_line_idxs[-1]:
+                        post_vra_lines.append(code_lines[idx].strip())
+            elif saw_verify_asset_idx is not None and i > saw_verify_asset_idx and vra_line_idxs:
+                for idx in vra_line_idxs:
+                    post_vra_lines.append(code_lines[idx].strip())
+            if va_line_idxs and saw_verify_asset_idx is None:
                 saw_verify_asset_idx = i
-            if saw_verify_asset_idx is not None and i > saw_verify_asset_idx and vra_pos != -1:
-                post_ok = True
-                break
+
+            current_assets_dir_isolated = False
+            in_published_block = False
+            for ln in code_lines:
+                if assets_dir_assign_re.search(ln):
+                    current_assets_dir_isolated = assets_dir_isolated_re.search(ln) is not None
+                if "PUBLISHED_IN_THIS_RUN" in ln and re.search(r"(?:^|\s)if\b", ln):
+                    in_published_block = True
+                if in_published_block or ("PUBLISHED_IN_THIS_RUN" in ln and "gh release verify-asset" in ln):
+                    if "gh release verify-asset" in ln:
+                        uses_bare_asset = bare_asset_re.search(ln) is not None
+                        uses_direct_isolated = (
+                            "$RUNNER_TEMP/release-assets/$asset" in ln
+                            or "${RUNNER_TEMP}/release-assets/$asset" in ln
+                            or "$RUNNER_TEMP/release-assets/${asset}" in ln
+                            or "${RUNNER_TEMP}/release-assets/${asset}" in ln
+                        )
+                        uses_var_isolated = current_assets_dir_isolated and (
+                            "$assets_dir/$asset" in ln
+                            or "${assets_dir}/$asset" in ln
+                            or "$assets_dir/${asset}" in ln
+                            or "${assets_dir}/${asset}" in ln
+                        )
+                        published_va_checks.append(
+                            (ln.strip(), not uses_bare_asset and (uses_direct_isolated or uses_var_isolated))
+                        )
+                if in_published_block and re.search(r"(?:^|[;\s])fi(?:\s|$)", ln):
+                    in_published_block = False
+
         check(
-            post_ok,
+            len(post_vra_lines) >= 1,
             "github-release must run verify-release-archive.sh AFTER gh release verify-asset",
+        )
+        for cmd_line in post_vra_lines:
+            check(
+                git_head_re.search(cmd_line) is not None,
+                f"github-release post-publication verify-release-archive.sh invocation must pass --git-head on that invocation line: {cmd_line!r}",
+            )
+        check(
+            len(published_va_checks) >= 1 and all(ok for _ln, ok in published_va_checks),
+            "github-release PUBLISHED_IN_THIS_RUN gh release verify-asset must reference isolated $RUNNER_TEMP/release-assets directory ($assets_dir/$asset or $RUNNER_TEMP/release-assets/$asset), not bare \"$asset\"",
         )
     all_gh_runs = "\n".join(s.get("run", "") for s in gh_steps if isinstance(s.get("run"), str))
     check(
@@ -1875,14 +2189,17 @@ if isinstance(gh_rel_job, dict):
 crates_job = jobs.get("crates-io")
 check(isinstance(crates_job, dict), "release.yml missing 'crates-io' job")
 if isinstance(crates_job, dict):
-    crates_if = str(crates_job.get("if", ""))
     check(
-        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" in crates_if,
-        f"crates-io job missing tag-push gate, got {crates_if!r}",
+        set(as_list(crates_job.get("needs"))) == {"verify", "github-release"},
+        f"crates-io job needs must equal {{'verify', 'github-release'}}, got {as_list(crates_job.get('needs'))!r}",
+    )
+    expected_crates_if = (
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+        "(!contains(needs.verify.outputs.version, '-') || vars.UPSTROKE_CRATES_ALLOW_PRERELEASE == 'true')"
     )
     check(
-        "UPSTROKE_CRATES_ALLOW_PRERELEASE" in crates_if and "contains(needs.verify.outputs.version, '-')" in crates_if,
-        f"crates-io job missing pre-release guard (UPSTROKE_CRATES_ALLOW_PRERELEASE), got {crates_if!r}",
+        crates_job.get("if") == expected_crates_if,
+        f"crates-io job 'if' gate must equal {expected_crates_if!r}, got {crates_job.get('if')!r}",
     )
     crates_steps = [s for s in (crates_job.get("steps") or []) if isinstance(s, dict)]
     publish_runs = [
