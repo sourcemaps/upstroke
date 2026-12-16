@@ -1540,24 +1540,29 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
          (not just count or filename suffix), so no misclassified test submodule can enter the \
          production scan and no production file can be dropped"
     );
-    let test_only_names = [
-        std::ffi::OsStr::new("tests.rs"),
-        std::ffi::OsStr::new("scaffold.rs"),
-        std::ffi::OsStr::new("premove.rs"),
-        std::ffi::OsStr::new("fake.rs"),
-        std::ffi::OsStr::new("fixture.rs"),
-        std::ffi::OsStr::new("scratch_tree.rs"),
-        std::ffi::OsStr::new("readiness.rs"),
+    let test_only_suffixes: [&[u8]; 7] = [
+        b"tests.rs",
+        b"scaffold.rs",
+        b"premove.rs",
+        b"fake.rs",
+        b"fixture.rs",
+        b"scratch_tree.rs",
+        b"readiness.rs",
     ];
+    let recover_tests_dir = Path::new("engine")
+        .join("topology")
+        .join("recover")
+        .join("tests");
     assert!(
         sources.iter().all(|(rel, _)| {
             !expected_skipped.contains(rel)
-                && !rel
-                    .components()
-                    .any(|c| c == std::path::Component::Normal(std::ffi::OsStr::new("tests")))
-                && rel
-                    .file_name()
-                    .is_none_or(|name| !test_only_names.contains(&name))
+                && !rel.starts_with(&recover_tests_dir)
+                && rel.file_name().is_none_or(|name| {
+                    let bytes = name.as_encoded_bytes();
+                    !test_only_suffixes
+                        .iter()
+                        .any(|suffix| bytes.ends_with(suffix))
+                })
         }),
         "an out-of-line test or fixture module entered the production scan, so a fixture's call \
          could satisfy a clause on production's behalf"
