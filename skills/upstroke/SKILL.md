@@ -6,7 +6,7 @@ license: Apache-2.0
 
 # Orchestrating coding work with upstroke
 
-`upstroke` is a headless conductor for official AI coding-agent CLIs (Claude Code, Codex, GitHub Copilot, and Antigravity `agy`). It runs an annotated markdown plan on its own `upstroke/run-<id>` branch using isolated git worktrees (one per task in schema-4 runs; older schema 1-3 runs resume sequentially), verifies every task through objective gates and model review, escalates failures up an explicit tier chain, and commits only verified work. Agents edit files and never commit; `upstroke` owns git, judges diffs rather than transcripts, and never pushes.
+`upstroke` is a headless conductor for official AI coding-agent CLIs (Claude Code, Codex, GitHub Copilot, and Antigravity `agy`). It runs an annotated markdown plan on its own `upstroke/run-<id>` branch using isolated git worktrees (one per task in schema-4 runs; older schema 1-3 runs resume sequentially), verifies every task through objective gates (configured `[[gates]]`, or derived from standard Rust, Go, or Node project manifests; other repositories have no gates until configured) and model review (enabled by default, configurable), escalates failures up an explicit tier chain, and commits only verified work. Agents edit files and never commit; `upstroke` owns git, judges diffs rather than transcripts, and never pushes.
 
 Use this skill when the user wants to plan, validate, run, monitor, answer, amend, resume, or check capacity for multi-step coding work conducted by `upstroke`.
 
@@ -22,7 +22,7 @@ upstroke capacity --refresh [--config <path>] [--pools <path>] [--scope machine|
 ```
 
 - `upstroke capacity`: checks agent sign-in and reports every pool's estimated remaining capacity, resets, and active strategy effect from runs on disk. `--scope machine` (the default) folds every run on this machine, while `--scope repo` folds this repository's runs alone, overriding `[capacity] scope`. `--config` defaults to `./upstroke.toml` (optional) and `--pools` defaults to `~/.upstroke/pools.toml`.
-- `upstroke connect`: discovers installed official agent CLIs, checks auth state, and writes `~/.upstroke/pools.toml` (or `--pools <path>`). Without `--force`, it prints the difference and refuses to overwrite a differing existing pools file.
+- `upstroke connect`: discovers installed official agent CLIs, checks auth state, and writes `~/.upstroke/pools.toml` (or `--pools <path>`). Without `--force`, it prints the difference and refuses to overwrite a differing existing pools file. `upstroke connect --force` rebuilds the pools file from discovered CLIs, carrying over only the six operator keys per matching pool for the same agent (`profile`, `monthly_allowance`, `endpoint`, `usage_provider`, `usage_token_env`, `usage_account`) and discarding hand-added pools or other tuned settings such as `reserve`; obtain **explicit user approval** before running `upstroke connect --force`.
 - `upstroke capacity --windows`: on the host runner, asks each eligible Claude Code and Codex subscription pool's own CLI for its usage windows and prints one `schema` 1 JSON document in place of the report. It sends no prompt and stores nothing (`upstroke` makes no network request of its own; any request is made by the started CLI). Under a container runner, no pool is asked (`not-asked` / `runner-is-container`). Conflicts with `--refresh` and `--scope`.
 - `upstroke capacity --refresh`: run **only when the user explicitly asks**. Queries each opted-in pool's documented billing endpoint (`usage_provider`) over HTTPS through `curl` using credentials from `usage_token_env`, stores usage reports under `~/.upstroke/capacity/usage/`, and then prints the capacity report. This is the only flag of any command where `upstroke` makes HTTPS requests of its own; `run` and `resume` never call it.
 
@@ -30,7 +30,7 @@ upstroke capacity --refresh [--config <path>] [--pools <path>] [--scope machine|
 
 Write plans to satisfy both the markdown plan parser and strict planner rules with zero warnings:
 
-- **Optional preamble**: above the first task heading, include at most one `# <Title>` line and an `Assumptions:` block: either the single line `Assumptions: none`, or `Assumptions:` followed directly by one or more `- ` list items containing real text.
+- **Preamble (optional title, required assumptions)**: above the first task heading, only the `# <Title>` line is optional (at most one line); under the strict planner rules, an `Assumptions:` block is **required** (either the single line `Assumptions: none`, or `Assumptions:` followed directly by one or more `- ` list items containing real text).
 - **Task count and headings**: include between **1 and 40** tasks. Head each task with `##` or `###` (do not name a task `Acceptance`, `Done when`, or `Success criteria`, which arm acceptance lists).
 - **Forbidden markdown constructs**: never write horizontal rules made only of hyphens (such as `---` or `- - -`) and never write checklist boxes (`[ ]`, `[x]`, `[X]`) in any list anywhere in the plan, including acceptance lists. Numbered lists under a task heading are task steps, not separate tasks. Keep the file clean UTF-8 (LF endings; no disallowed control, line/paragraph separator, or bidi characters; no numeric character references at all, such as `&#10;` or `&#39;`; and none of `&NewLine;`, `&lrm;`, or `&rlm;`).
 - **Task annotations**: place one HTML comment directly under (or inline in) each task heading using the canonical form:
@@ -83,10 +83,10 @@ upstroke run <plan.md> --dry-run [--budget <usd>] [--config <path>]
 ```
 
 - `upstroke validate <plan.md>` parses the plan, checks the dependency graph and artifact wiring, resolves routing chains, gates, and reviewers, and prints any warnings at zero spend. Pass `--emit-json` to write `plan.normalized.json` (the normalized IR) to the current directory, or `--config <path>` to override `./upstroke.toml`.
-- `upstroke run <plan.md> --dry-run` prints the same preview and echoes any `--budget <usd>` ceiling with zero spend and no agent invocations.
+- `upstroke run <plan.md> --dry-run` prints the same preview and echoes a CLI `--budget <usd>` flag with zero spend and no agent invocations. Both `validate` and `run --dry-run` previews omit `[budgets]` from config, and a run with neither `--budget` nor `[budgets]` has unlimited spend.
 - Fix every parser warning, dependency error, and gate or CLI issue before proceeding.
-- Show the validated task graph, planned models and reviewers, gates, and any `--budget` cap to the user and obtain **explicit user approval** before running for real.
-- Verify the git working tree is clean before running (`upstroke run` refuses a dirty working tree).
+- Check both `--budget` and config `[budgets]` (`run_usd` and `task_usd`), then show the validated task graph, planned models and reviewers, gates, and either the effective budget cap(s) or an explicit statement that there is **no budget cap** (unlimited spend) to the user, and obtain **explicit user approval** before running for real.
+- Verify the git working tree is clean before running: `upstroke run` refuses **untracked files** as well as modified files. Keep draft plan files and any `--emit-json` output (`plan.normalized.json` written into the current working directory) outside the repository working tree, or obtain explicit user approval to commit or ignore them (or remove a standalone `--emit-json` preview file) before running.
 
 ## 4. Run, monitor, answer, amend, resume, and export
 
@@ -96,15 +96,16 @@ upstroke run <plan.md> --dry-run [--budget <usd>] [--config <path>]
 upstroke run <plan.md> [--budget <usd>] [--interaction never|on-block|on-milestone] [--config <path>]
 ```
 
-- `--budget <usd>`: API-equivalent dollar ceiling overriding `[budgets] run_usd`. The run starts no new work once the reported spend of finished work reaches it (exit `3`); work already started, and its reviews, can exceed it, and an attempt whose CLI reports no price (Codex, for example) counts as zero.
+- `--budget <usd>`: API-equivalent dollar ceiling replacing only `[budgets] run_usd` (never `[budgets] task_usd`). The run starts no new work once the reported spend of finished work reaches the run ceiling (`--budget` / `[budgets] run_usd`). It also stops if a task needs another attempt after its own reported spend has reached the per-task ceiling (`[budgets] task_usd`); a task that finishes successfully above that ceiling does not stop the run. Both stops exit `3`. Work already started, and its reviews, can exceed a ceiling, and an attempt whose CLI reports no price (Codex, for example) counts as zero.
 - `--interaction never|on-block|on-milestone`: overrides `[interaction] mode` (`never` is the CI / non-interactive setting; questions park their tasks and the run reports them instead of waiting).
 - `--config <path>`: repo config path (default `./upstroke.toml`, optional).
+- **Blocking and timeouts**: both `upstroke run` and `upstroke resume` block until the run ends. When `--interaction` (or `[interaction] mode`, default `on_block`) is not `never`, a non-TTY run waits up to `[interaction] wait_on_block_secs` (default 30 minutes) for answers when blocked, so agents with shorter tool timeouts should start them in the background or pass `--interaction never`.
 
 **Exit codes for `upstroke run` and `upstroke resume`**:
 - `0`: run complete
 - `1`: error or run halted
 - `2`: parked on one or more unanswered human questions (CLI usage errors also exit `2`)
-- `3`: stopped at budget ceiling (raise `--budget` and `resume`)
+- `3`: stopped at a budget ceiling, covering both the run ceiling (`--budget` / `[budgets] run_usd`) and the per-task ceiling (`[budgets] task_usd`). Check which ceiling the run-end report names: pass a higher `--budget <usd>` for a run ceiling, or raise `[budgets] task_usd` in config if a task ceiling tripped, then resume with `upstroke resume <run-id>` (re-passing prior CLI `--budget` and any prior resume `--config` if needed).
 
 ### Monitor progress
 
@@ -114,18 +115,22 @@ upstroke status [<run-id>] [--follow]
 
 - Omit `<run-id>` for the most recent run, or pass a full run ID or unambiguous prefix.
 - Add `--follow` to replay recorded events and stream new events one line per event until the run finishes.
+- `upstroke status` truncates each open question's context to the first line (120 characters) and omits options (schema-4 status omits context too, listing only the question ID, origin, and task key). Run bare `upstroke answer <question-id>` with empty input (for example non-interactively with empty stdin) to print the full question, context, and numbered options without writing an answer (empty input is refused with nothing recorded) before presenting them to the user.
 
 ### Answer parked questions
 
 ```bash
+upstroke answer <question-id>
 upstroke answer <question-id> --option <N>
 upstroke answer <question-id> --text "<answer>"
 upstroke answer <question-id> --decline
 ```
 
 - `<question-id>` accepts a full ID or unambiguous prefix.
-- `--option <N>`, `--text "<answer>"`, and `--decline` are mutually exclusive (`--decline` gives up on the task and blocks its dependents).
-- Always present the parked question, context, and numbered options to the user first, and submit only their explicit decision. If the run is live it picks up the answer automatically; if stopped, continue with `upstroke resume <run-id>`.
+- **Inspect the full question first**: because `upstroke status` truncates open-question context to the first line (120 characters) and omits options (schema-4 status lists only IDs), run bare `upstroke answer <question-id>` with empty input (for example non-interactively with empty stdin, such as `< /dev/null` on Unix) to print the full question, context, and numbered options (to stderr) without writing an answer (empty input is refused with nothing recorded).
+- `--option <N>`, `--text "<answer>"`, and `--decline` are mutually exclusive.
+- **Declining halts the entire run by default**: under the default `[engine] on_task_failure = "halt"`, declining a question halts the entire run (exit `1`), skips unfinished independent tasks, and makes the run **non-resumable** (requiring a new run). This default-halt impact covers every way to decline: `--decline`, `--option <N>` choosing the question's give-up or decline option (the one marked (`skip`), even though that option's own text says its dependents will be blocked), and answer text `skip`, `decline`, `fail`, or `abandon` (case-insensitive) given via `--text` or on stdin. Only when `[engine] on_task_failure = "continue"` is configured does declining fail just that task and block its dependents (matching the option's wording). Always explain this default run-halt impact to the user before submitting any form of decline.
+- Always present the full parked question, context, and numbered options to the user first, and submit only their explicit decision. If the run is live it picks up the answer automatically; if stopped, continue with `upstroke resume <run-id>`.
 
 ### Preview amendments and resume runs
 
@@ -135,12 +140,13 @@ upstroke resume <run-id> [--amend <edit.md> [--basis "<reason>"]] [--budget <usd
 ```
 
 - `upstroke amend <run-id> <edit.md> --dry-run`: `--dry-run` is **mandatory**; without it, `upstroke amend` refuses before reading or writing anything. It validates `<edit.md>` (one `##` or `###` section per task in the plan's markdown grammar, each naming its task with `id=`) and checks whether a non-stopped schema-4 run's fold would admit edits to task **title, body, acceptance criteria, and path hints** without writing or appending anything (changing `kind`, `tier`, `min`, `depends`, `needs`, or `out` is refused). On a stopped run (parked or at budget), it reports the run as stopped and prints the `upstroke resume <run-id> ... --amend <file>` command instead.
-- `upstroke resume <run-id>`: continues an interrupted, parked, or budget-stopped run from its event log (with the same exit codes `0`, `1`, `2`, `3` as `run`).
-  - `--amend <edit.md>` applies the edit file to a schema-4 run after recovery and before dispatching anything; if the edit file has problems or the fold refuses it, nothing is dispatched.
+- **Whole-section replacement**: each edit section in `<edit.md>` replaces the task's title, body, acceptance criteria, and path hints **whole** ("nothing is defaulted": any omitted field is cleared, and dry-run or offer output prints only the names of changed fields). Every edit section must restate everything intended to stay.
+- `upstroke resume <run-id>`: continues an interrupted, parked, or budget-stopped run from its event log (blocks until the run ends, with the same exit codes `0`, `1`, `2`, `3` as `run`; halted runs are non-resumable).
+  - `--amend <edit.md>` applies the edit file to a schema-4 run after recovery and before dispatching anything (using the whole-section replacement semantics above); if the edit file has problems or the fold refuses it, nothing is dispatched.
   - `--basis "<reason>"` records why the plan is amended and requires `--amend`. The same basis and edits apply once; under a different basis, every edit must change its task's text as it then stands.
-  - `--budget <usd>` sets the run ceiling at resume. Budgets are **re-derived at resume** rather than inherited from the stopped run, so re-specify `--budget` whenever a CLI ceiling is needed.
+  - `--budget <usd>` replaces only the run ceiling (`run_usd`, never `[budgets] task_usd`) at resume. Budgets are **re-derived at resume** rather than inherited from the stopped run: check which ceiling the run-end report named, raise `--budget` for a run ceiling or raise `[budgets] task_usd` in config for a task ceiling, and re-pass prior CLI `--budget` and any prior resume `--config` if needed.
   - `--interaction never|on-block|on-milestone` overrides `[interaction] mode` for the resumed run.
-  - `--config <path>` defaults to the config path recorded by the run.
+  - `--config <path>` defaults to the config path recorded at run start (a `--config` passed only to an earlier `resume` is not kept automatically).
 
 ### Export routing decisions
 
@@ -152,7 +158,7 @@ upstroke export-decisions <run-id> [--format jsonl|csv]
 
 ## 5. Hard safety rules
 
-- **Never bypass gates or hand-edit Upstroke run internals.** Never disable or work around verification gates, and never manually create, edit, or delete files under `.upstroke/runs/`, `~/.upstroke/runs/`, `events.jsonl`, `plan.normalized.json`, `questions/`, `answers/`, `run.lock`, or `upstroke` run git refs. Use the `upstroke` CLI exclusively.
-- **Never spend without explicit user approval.** Never execute `upstroke run` without `--dry-run`, and never execute `upstroke resume` (it has no dry run), unless the user has explicitly approved executing the validated plan, scope, and any budget cap. Never run `upstroke capacity --refresh` unless the user explicitly asks for it.
-- **Never answer parked questions autonomously.** Whenever a run parks on a human question, surface the full question and options to the user, wait for their instruction, and submit only their choice through `upstroke answer`.
-- **Never silently modify agent skill or configuration directories.** Never create, edit, symlink, or remove files inside `~/.claude`, `~/.agents`, `~/.codex`, or `~/.gemini` without explicit user opt-in; skill installation is strictly opt-in.
+- **Never bypass gates or hand-edit Upstroke run internals.** Never disable or work around verification gates, and never manually create, edit, or delete files inside `.upstroke/runs/` or `~/.upstroke/runs/` (such as `events.jsonl`, run-directory `plan.normalized.json`, `questions/`, `answers/`, or `run.lock`) or `upstroke` run git refs. Use the `upstroke` CLI exclusively. (Removing a standalone `plan.normalized.json` created outside run directories by `upstroke validate --emit-json` is fine.)
+- **Never spend without explicit user approval.** Never execute `upstroke run` without `--dry-run`, and never execute `upstroke resume` (it has no dry run), unless the user has explicitly approved executing the validated plan, scope, and effective budget cap (or explicit notice that there is no budget cap). Never run `upstroke capacity --refresh` unless the user explicitly asks for it.
+- **Never answer parked questions autonomously.** Whenever a run parks on a human question, inspect and surface the full question, context, and numbered options to the user (using bare `upstroke answer <question-id>` with empty stdin), wait for their instruction, and submit only their choice through `upstroke answer`. Before submitting any form of decline (`--decline`, a decline option marked (`skip`), or text `skip`, `decline`, `fail`, or `abandon`), explain that under the default `[engine] on_task_failure = "halt"` declining halts the entire run (exit `1`), skips unfinished independent tasks, and makes the run non-resumable.
+- **Never silently modify agent skill or configuration files.** Never overwrite `~/.upstroke/pools.toml` (including via `upstroke connect --force`) without explicit user approval, and never create, edit, symlink, or remove files inside `~/.claude`, `~/.agents`, `~/.codex`, or `~/.gemini` without explicit user opt-in; skill installation is strictly opt-in.
