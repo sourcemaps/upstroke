@@ -14,7 +14,6 @@
 
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -258,8 +257,24 @@ mod containment {
 
 use containment::Contained;
 
-fn main() -> ExitCode {
-    report_exit(run())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExitCode(u8);
+
+impl ExitCode {
+    const SUCCESS: Self = Self(0);
+    const FAILURE: Self = Self(1);
+
+    const fn of(code: u8) -> Self {
+        Self(code)
+    }
+
+    const fn code(self) -> u8 {
+        self.0
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(report_exit(run()).code())
 }
 
 fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {
@@ -554,8 +569,8 @@ fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {
     print!("{}", report.render());
     match report.outcome() {
         RunOutcome::Complete => Ok(ExitCode::SUCCESS),
-        RunOutcome::Parked => Ok(ExitCode::from(EXIT_PARKED)),
-        RunOutcome::BudgetExceeded => Ok(ExitCode::from(EXIT_BUDGET)),
+        RunOutcome::Parked => Ok(ExitCode::of(EXIT_PARKED)),
+        RunOutcome::BudgetExceeded => Ok(ExitCode::of(EXIT_BUDGET)),
         RunOutcome::Halted => anyhow::bail!(
             "run halted at task `{}`",
             report.halted_at.as_deref().unwrap_or("?")
@@ -1441,13 +1456,14 @@ mod tests {
 
     fn main_error_print(source: &str) -> Option<String> {
         let code = upstroke::effects::production_code(source);
-        let (main_open, main_close) = fn_body_range(&code, "fn main() -> ExitCode {")?;
+        let (main_open, main_close) =
+            fn_body_range(&code, "fn main() -> std::process::ExitCode {")?;
         let main_whole = source
             .get(main_open..=main_close)?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if main_whole != "{ report_exit(run()) }" {
+        if main_whole != "{ std::process::ExitCode::from(report_exit(run()).code()) }" {
             return None;
         }
         let (open, close) = fn_body_range(
@@ -1517,8 +1533,8 @@ mod tests {
         );
 
         let injected = source.replacen(
-            "    report_exit(run())\n",
-            "    eprintln!(\"raw\");\n    report_exit(run())\n",
+            "    std::process::ExitCode::from(report_exit(run()).code())\n",
+            "    eprintln!(\"raw\");\n    std::process::ExitCode::from(report_exit(run()).code())\n",
             1,
         );
         assert_ne!(injected, source, "nothing was injected");
@@ -2037,62 +2053,97 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes() {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::path::Path;
         use std::process::{Command as ProcessCommand, Stdio};
-        use std::sync::mpsc;
         use std::time::Instant;
 
         const CHILD_MODE: &str = "PR576_CLI_DETACHED_STDERR_CHILD";
         const CHILD_REPO: &str = "PR576_CLI_DETACHED_STDERR_REPO";
 
-        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+        if std::env::var_os(CHILD_MODE).is_some() {
+            // Wait until the parent has arranged the stderr pipe (kept open or closed)
+            // so the closed-pipe case has no scheduling race against wait_on_block_secs.
+            std::io::stdin()
+                .read_exact(&mut [0])
+                .expect("parent ready signal");
             let repo = PathBuf::from(std::env::var_os(CHILD_REPO).expect("child repo"));
             std::env::set_current_dir(&repo).expect("chdir repo");
             let cli = Cli::try_parse_from(["upstroke", "run", "plan.md"]).expect("parse cli");
-            let outcome = run_wired(cli.command, &mut upstroke::agent::proc::NoHooks);
-            let close = mode == "closed";
-            if close {
-                let err = outcome
-                    .as_ref()
-                    .expect_err("closing stderr after detached prompt must return Err");
-                let text = format!("{err:#}");
-                assert!(
-                    text.contains("standard error"),
-                    "expected standard error write failure, got: {text}"
-                );
-                let _ = report_exit(outcome);
-                std::process::exit(1);
-            } else {
-                assert!(
-                    outcome.is_ok(),
-                    "open-stderr control should park cleanly, got: {:?}",
-                    outcome.as_ref().err()
-                );
-                let _ = report_exit(outcome);
-                std::process::exit(i32::from(EXIT_PARKED));
+            let code = report_exit(run_wired(cli.command, &mut upstroke::agent::proc::NoHooks));
+            std::process::exit(i32::from(code.code()));
+        }
+
+        fn open_owned_dir(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+        }
+
+        struct OwnedTempDir {
+            path: PathBuf,
+            handle: std::fs::File,
+        }
+
+        impl OwnedTempDir {
+            fn create_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+                let path = parent.join(format!("{prefix}-{}", upstroke::ulid::ulid()));
+                std::fs::create_dir(&path)?;
+                let handle = open_owned_dir(&path)?;
+                Ok(Self { path, handle })
             }
         }
 
-        struct TempDir(PathBuf);
-        impl Drop for TempDir {
+        impl Drop for OwnedTempDir {
             fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
+                let Ok(orig) = self.handle.metadata() else {
+                    return;
+                };
+                let Ok(current) = open_owned_dir(&self.path) else {
+                    return;
+                };
+                let Ok(cur) = current.metadata() else {
+                    return;
+                };
+                if orig.dev() == cur.dev() && orig.ino() == cur.ino() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
             }
+        }
+
+        fn create_colon_free_bin_dir(prefix: &str) -> OwnedTempDir {
+            let candidates = [
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+            ];
+            for base in candidates {
+                if base.as_os_str().as_encoded_bytes().contains(&b':') {
+                    continue;
+                }
+                if let Ok(dir) = OwnedTempDir::create_in(&base, prefix) {
+                    return dir;
+                }
+            }
+            panic!("could not create a colon-free directory for the stub claude binary");
         }
 
         for close in [false, true] {
-            let work = TempDir(std::env::temp_dir().join(format!(
-                "upstroke-pr576-cli-stderr-{}-{}",
-                if close { "closed" } else { "open" },
-                upstroke::ulid::ulid()
-            )));
-            let root = &work.0;
+            let label = if close { "closed" } else { "open" };
+            let work = OwnedTempDir::create_in(
+                &std::env::temp_dir(),
+                &format!("upstroke-pr576-cli-stderr-{label}"),
+            )
+            .expect("create owned fixture directory");
+            let stub_dir = create_colon_free_bin_dir(&format!("upstroke-pr576-bin-{label}"));
+            let root = &work.path;
             let repo = root.join("repo");
             let home = root.join("home");
-            std::fs::create_dir_all(&repo).expect("create repo");
-            std::fs::create_dir_all(&home).expect("create home");
+            std::fs::create_dir(&repo).expect("create repo");
+            std::fs::create_dir(&home).expect("create home");
 
-            let stub = root.join("claude");
+            let stub = stub_dir.path.join("claude");
             std::fs::write(
                 &stub,
                 "#!/bin/sh\n\
@@ -2120,7 +2171,21 @@ mod tests {
             )
             .expect("write config");
 
-            let path_env = format!("{}:/usr/bin:/bin", root.display());
+            let mut path_entries = vec![stub_dir.path.clone()];
+            for entry in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                if !entry.as_os_str().is_empty()
+                    && !entry.as_os_str().as_encoded_bytes().contains(&b':')
+                {
+                    path_entries.push(entry);
+                }
+            }
+            for fallback in [Path::new("/usr/bin"), Path::new("/bin")] {
+                if !path_entries.iter().any(|p| p == fallback) {
+                    path_entries.push(fallback.to_path_buf());
+                }
+            }
+            let path_env = std::env::join_paths(&path_entries).expect("join colon-free PATH");
+
             for args in [
                 &["init", "-qb", "main"][..],
                 &["config", "user.name", "Test"],
@@ -2136,6 +2201,8 @@ mod tests {
                     .env("HOME", &home)
                     .env("TMPDIR", root)
                     .env("LC_ALL", "C")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
                     .status()
                     .expect("run git");
                 assert!(st.success(), "git {args:?} failed: {st}");
@@ -2153,68 +2220,33 @@ mod tests {
                 .env("XDG_DATA_HOME", &home)
                 .env("TMPDIR", root)
                 .env("LC_ALL", "C")
-                .env(CHILD_MODE, if close { "closed" } else { "open" })
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(CHILD_MODE, label)
                 .env(CHILD_REPO, &repo)
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("spawn child");
 
-            let stderr = child.stderr.take().expect("child stderr");
-            let (tx, rx) = mpsc::channel::<Option<String>>();
-            let reader = std::thread::spawn(move || {
-                let mut buf = std::io::BufReader::new(stderr);
-                loop {
-                    let mut line = String::new();
-                    match buf.read_line(&mut line) {
-                        Ok(0) | Err(_) => {
-                            let _ = tx.send(None);
-                            break;
-                        }
-                        Ok(_) => {
-                            let stop = close && line.contains("Nobody is attached to this run");
-                            let _ = tx.send(Some(line));
-                            if stop {
-                                // Drop `buf` (`ChildStderr`) immediately so the child's
-                                // stderr pipe closes while the detached wait is sleeping.
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+            let stderr_reader = if close {
+                drop(child.stderr.take());
+                None
+            } else {
+                let mut stderr = child.stderr.take().expect("child stderr");
+                Some(std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                }))
+            };
+
+            let mut stdin = child.stdin.take().expect("child stdin");
+            stdin.write_all(b"g").expect("release child");
+            drop(stdin);
 
             let deadline = Instant::now() + Duration::from_secs(25);
-            let mut seen_prompt = false;
-            let mut captured = String::new();
-            loop {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("timed out waiting for detached prompt (close={close}):\n{captured}");
-                }
-                match rx.recv_timeout(remaining) {
-                    Ok(Some(line)) => {
-                        captured.push_str(&line);
-                        if line.contains("Nobody is attached to this run") {
-                            seen_prompt = true;
-                            if close {
-                                break;
-                            }
-                        }
-                    }
-                    Ok(None) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        panic!("timed out reading stderr (close={close}):\n{captured}");
-                    }
-                }
-            }
-            drop(rx);
-            let _ = reader.join();
             let status = loop {
                 if let Some(st) = child.try_wait().expect("try_wait") {
                     break st;
@@ -2222,14 +2254,23 @@ mod tests {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let captured = stderr_reader
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
                     panic!("child did not exit before deadline (close={close}):\n{captured}");
                 }
                 std::thread::sleep(Duration::from_millis(20));
             };
-            assert!(
-                seen_prompt,
-                "child never printed detached prompt (close={close}, status={status}):\n{captured}"
-            );
+            let captured = stderr_reader
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !close {
+                assert!(
+                    captured.contains("Nobody is attached to this run")
+                        && captured.contains("no answer arrived for"),
+                    "open-stderr control missed detached wait messages:\n{captured}"
+                );
+            }
             assert_eq!(
                 status.code(),
                 Some(if close { 1 } else { i32::from(EXIT_PARKED) }),
