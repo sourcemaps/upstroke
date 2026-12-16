@@ -3277,9 +3277,11 @@ pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS
 /// child measures what is left before it trusts it.
 ///
 /// Convenience wrapper over [`run_challenged_replacement_witness_child`] with no
-/// extra challenge variables (used by the three replacement witnesses in
-/// `src/workspace_manager/tests/snapshots_and_diffs.rs` and by `src/gates.rs`,
-/// with child helpers in `src/workspace_manager/tests.rs`).
+/// extra challenge variables (called by replacement witnesses in
+/// `src/workspace_manager/tests/snapshots_and_diffs.rs` — with child helpers in
+/// `src/workspace_manager/tests.rs` — as well as `src/gates.rs`,
+/// `src/workspace.rs`, `src/engine/tests.rs`, and `src/runner/host/tests.rs`,
+/// each keeping its child helper in its own test module).
 pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitStatus {
     run_challenged_replacement_witness_child(test, &[])
 }
@@ -3289,9 +3291,10 @@ pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitSta
 ///
 /// **Every replacement witness in the crate goes through here** (PR #271,
 /// round 4) — either via [`run_replacement_witness_child`]
-/// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`) or
+/// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`,
+/// `src/workspace.rs`, `src/engine/tests.rs`, `src/runner/host/tests.rs`) or
 /// directly (`src/workspace_manager/tests/staging_and_scrub.rs`,
-/// `src/engine/tests.rs`), with child helpers in
+/// `src/engine/tests.rs`), with workspace-manager child helpers retained in
 /// `src/workspace_manager/tests.rs`. Rounds 1, 2 and 3 each shipped one witness
 /// that could pass without its fix, and each repair reached only the witness a
 /// reviewer had named; there is now one door and no witness beside it.

@@ -958,13 +958,18 @@ fn the_intent_is_durable_before_the_add_and_reclaim_removes_it() {
 /// add's first hook (`PR5-WORKSPACE-015`, `PR5-WORKSPACE-016`).
 ///
 /// `invariants_introduced[1]` is "worktree and snapshot intents **synced**
-/// before add", and the test above checks that the intent *exists and
-/// parses* before `Worktree.Add` fires. Those are different claims, and an
-/// unsynced file satisfies the weaker one exactly as well as a synced one:
-/// with both `sync_all` calls deleted from `write_synced`, every assertion
-/// in this file still passed. The observer below crosses the two axes the
-/// lane had separately — the hook order, and the durability ledger — by
-/// reading the ledger *at* the add's `Before` hook rather than afterwards.
+/// before add": `the_intent_is_durable_before_the_add_and_reclaim_removes_it`
+/// above checks only that a written intent exists and is reclaimed without
+/// calling `add_worktree`, whereas `LedgerAtAdd` in this test observes the
+/// durability ledger at `Worktree.Add`'s `Before` hook (and
+/// `super::a_refusal_at_the_adds_before_hook_leaves_the_filesystem_untouched`
+/// exercises a refused `Worktree.Add` `Before` hook). Existence and sync are
+/// different claims, and an unsynced file satisfies an existence-only check as
+/// well as a synced one: with both `sync_all` calls deleted from
+/// `write_synced`, every assertion in this file still passed. The observer
+/// below crosses the two axes the lane had separately — the hook order, and
+/// the durability ledger — by reading the ledger *at* the add's `Before` hook
+/// rather than afterwards.
 #[test]
 fn the_intent_and_its_directory_are_synced_before_the_add_begins() {
     /// Snapshots the durability ledger at the first `Worktree.Add` Before.
