@@ -5,6 +5,7 @@ import importlib.util
 import os
 import pathlib
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ DIGEST_LINUX_X64 = "4" * 64
 
 GOLDEN_FORMULA_0_2_0 = (
     "class Upstroke < Formula\n"
-    '  desc "Headless orchestration engine for AI coding agents \u2014 the conductor, not an instrument"\n'
+    '  desc "Headless orchestration engine for AI coding agents"\n'
     '  homepage "https://github.com/sourcemaps/upstroke"\n'
     '  version "0.2.0"\n'
     '  license "Apache-2.0"\n'
@@ -123,6 +124,30 @@ class TestRenderFormula(unittest.TestCase):
             rendered.encode("utf-8"),
             GOLDEN_FORMULA_0_2_0.encode("utf-8"),
         )
+
+    def test_formula_desc_meets_homebrew_audit_rules(self) -> None:
+        rendered = renderer.render_formula(
+            version="0.2.0",
+            sha256_darwin_arm64=DIGEST_DARWIN_ARM64,
+            sha256_darwin_x64=DIGEST_DARWIN_X64,
+            sha256_linux_arm64=DIGEST_LINUX_ARM64,
+            sha256_linux_x64=DIGEST_LINUX_X64,
+        )
+        desc_lines = [
+            line for line in rendered.splitlines() if line.lstrip().startswith("desc ")
+        ]
+        self.assertEqual(len(desc_lines), 1)
+        desc_line = desc_lines[0]
+        self.assertTrue(desc_line.startswith('  desc "') and desc_line.endswith('"'))
+        desc = desc_line[len('  desc "') : -1]
+
+        self.assertGreater(len(desc), 0)
+        self.assertLessEqual(len(desc), 80)
+        self.assertEqual(desc, desc.strip())
+        self.assertTrue(desc[0].isupper())
+        self.assertFalse(desc.endswith("."))
+        self.assertFalse(desc.lower().startswith(("a ", "an ", "the ")))
+        self.assertNotIn("upstroke", desc.lower())
 
     def test_each_digest_lands_in_its_own_platform_block(self) -> None:
         rendered = renderer.render_formula(
@@ -326,6 +351,45 @@ class TestRenderFormula(unittest.TestCase):
             proc = _run_cli([*_base_cli_args(), "--output", str(missing_parent)])
             self.assertNotEqual(proc.returncode, 0)
             self.assertFalse(missing_parent.exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file mode check")
+    def test_output_file_mode_is_0644_on_posix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+
+            new_path = tmp_root / "new-upstroke.rb"
+            new_proc = _run_cli([*_base_cli_args(), "--output", str(new_path)])
+            self.assertEqual(
+                new_proc.returncode,
+                0,
+                new_proc.stderr.decode("utf-8", "replace"),
+            )
+            self.assertEqual(new_proc.stdout, b"")
+            self.assertEqual(new_proc.stderr, b"")
+            self.assertEqual(
+                new_path.read_bytes(),
+                GOLDEN_FORMULA_0_2_0.encode("utf-8"),
+            )
+            self.assertEqual(stat.S_IMODE(new_path.stat().st_mode), 0o644)
+
+            existing = tmp_root / "existing-upstroke.rb"
+            existing.write_bytes(b"# old\n")
+            os.chmod(existing, 0o644)
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o644)
+
+            overwrite_proc = _run_cli([*_base_cli_args(), "--output", str(existing)])
+            self.assertEqual(
+                overwrite_proc.returncode,
+                0,
+                overwrite_proc.stderr.decode("utf-8", "replace"),
+            )
+            self.assertEqual(overwrite_proc.stdout, b"")
+            self.assertEqual(overwrite_proc.stderr, b"")
+            self.assertEqual(
+                existing.read_bytes(),
+                GOLDEN_FORMULA_0_2_0.encode("utf-8"),
+            )
+            self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o644)
 
     def test_ruby_syntax_check(self) -> None:
         rendered = renderer.render_formula(

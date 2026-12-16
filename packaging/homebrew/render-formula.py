@@ -17,10 +17,7 @@ _SEMVER_RE = re.compile(
 _SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z", re.ASCII)
 
 _REPO_URL = "https://github.com/sourcemaps/upstroke"
-_FORMULA_DESC = (
-    "Headless orchestration engine for AI coding agents \u2014 "
-    "the conductor, not an instrument"
-)
+_FORMULA_DESC = "Headless orchestration engine for AI coding agents"
 
 
 def validate_version(version: str, allow_prerelease: bool = False) -> str:
@@ -186,6 +183,8 @@ def _write_atomic_utf8_lf(output_arg: str, content: str) -> None:
             fd = -1
             handle.write(payload)
             handle.flush()
+            if hasattr(os, "fchmod"):
+                os.fchmod(handle.fileno(), 0o644)
             os.fsync(handle.fileno())
         os.replace(tmp_path, output_path)
     except BaseException:
