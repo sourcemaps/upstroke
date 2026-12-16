@@ -1494,8 +1494,8 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         ),
     ];
 
-    let mut skipped_rel: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let sources: Vec<(String, String)> = {
+    let mut skipped_rel: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let sources: Vec<(PathBuf, String)> = {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut all = Vec::new();
         let mut stack = vec![root.clone()];
@@ -1513,11 +1513,7 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         let mut out = Vec::new();
         {
             for path in all {
-                let relative = path
-                    .strip_prefix(&root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let relative = path.strip_prefix(&root).unwrap_or(&path).to_path_buf();
                 if test_modules.contains(&path) {
                     skipped_rel.insert(relative);
                     continue;
@@ -1533,10 +1529,10 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         "the walk found {} sources, so its zero counts would prove nothing",
         sources.len()
     );
-    let expected_skipped: std::collections::BTreeSet<String> =
+    let expected_skipped: std::collections::BTreeSet<PathBuf> =
         crate::effects::tests::cfg::WHOLE_FILE_TEST_MODULES
             .iter()
-            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .map(|p| p.components().collect::<PathBuf>())
             .collect();
     assert_eq!(
         skipped_rel, expected_skipped,
@@ -1544,11 +1540,27 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
          (not just count or filename suffix), so no misclassified test submodule can enter the \
          production scan and no production file can be dropped"
     );
+    let test_only_names = [
+        std::ffi::OsStr::new("tests.rs"),
+        std::ffi::OsStr::new("scaffold.rs"),
+        std::ffi::OsStr::new("premove.rs"),
+        std::ffi::OsStr::new("fake.rs"),
+        std::ffi::OsStr::new("fixture.rs"),
+        std::ffi::OsStr::new("scratch_tree.rs"),
+        std::ffi::OsStr::new("readiness.rs"),
+    ];
     assert!(
-        sources
-            .iter()
-            .all(|(rel, _)| !expected_skipped.contains(rel)),
-        "no declared whole-file test module may enter the production scan"
+        sources.iter().all(|(rel, _)| {
+            !expected_skipped.contains(rel)
+                && !rel
+                    .components()
+                    .any(|c| c == std::path::Component::Normal(std::ffi::OsStr::new("tests")))
+                && rel
+                    .file_name()
+                    .is_none_or(|name| !test_only_names.contains(&name))
+        }),
+        "an out-of-line test or fixture module entered the production scan, so a fixture's call \
+         could satisfy a clause on production's behalf"
     );
 
     let mut uncalled: Vec<String> = Vec::new();
