@@ -430,10 +430,14 @@ why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits s
 their originating pull request's ledger table and are outside the `findings/` queue, the release
 tech-debt sweep, and release-notes enumeration (amending the earlier
 `PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement). An owner-directed sweep may also retire
-pre-existing `findings/P3_*.md` files that are not `security-trust`, not CI/build-box recurring-red
-or sighting records, not owner-held (`not an accepted risk`), and not cited by any tracked file or
-kept finding, reclassifying them as `accepted-risk` by deleting those files and listing every
-retired ID in the sweep pull request body (preserving the permanent record in git history).
+pre-existing unwitnessed `findings/P3_*.md` files that are not `security-trust`, carry no failing
+test, reproduction, or mutation witness (preserving the witness rule in step 5), are not
+CI/build-box recurring-red or sighting records, are not owner-held or awaiting an owner decision
+or ruling, carry no release deadline, are not cited (including by short form) by any tracked file
+or kept finding, and do not qualify or co-close with a kept finding — reclassifying them as
+`accepted-risk` by deleting those files and listing every retired ID in the sweep pull request
+body (preserving the permanent record in git history; retired rows leave the `findings/` queue,
+the release tech-debt sweep, and release-notes enumeration alongside ledger-only P3 nits).
 
 ### Review finding ledger
 

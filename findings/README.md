@@ -114,7 +114,7 @@ A deleted finding is not lost. Three things outlive it:
   its disposition, including the ones fixed before merge. That table is validated by
   `validate-pr-body.sh` and `validate-pr-ledger-evidence.sh` and is the auditable record.
 - **Git history.** `git log --diff-filter=D -- findings/ reviews/findings/` lists every finding
-  ever closed, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
+  ever closed or retired by an owner-directed P3 sweep, and `git show` recovers the file. **Both prefixes, always.** The ledger lived at
   `reviews/findings/` until 2026-09-12, so a finding closed before then was deleted from the old
   path and `-- findings/` alone cannot see it: on this history the two-prefix query names 75
   closures and the one-prefix query names 1, and the closure of
