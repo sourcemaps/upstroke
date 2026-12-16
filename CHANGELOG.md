@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
+  (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows on the
+  host runner; it calls no model, stores nothing, reads no credential store, and nothing routes on
+  the readings. Only the default login is asked (multiple default-account Antigravity pools
+  deduplicate to one call); an Antigravity pool naming a `profile` reads `not-asked`
+  (`profile-not-supported-for-agent`). Under the container runner, each Antigravity subscription
+  pool reads `not-asked` (`runner-is-container`). On the host runner, setting `GEMINI_API_KEY` or
+  `GOOGLE_API_KEY` (any value, empty included) stops default-account Antigravity pools
+  (`override-variable-set`), and the window reader strips `GEMINI*` and `GOOGLE*` variables
+  alongside `CLAUDE*`, `ANTHROPIC*`, `CODEX*`, and `OPENAI*` from every CLI subprocess it starts.
+  The reader parses stdout as one strict JSON object, selects the unique Gemini group, ignores
+  non-Gemini groups, and reports `model_windows` as `absent`, with `as_of` and `age_seconds` set to
+  `null`. Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
+  hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
+  decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero fraction
+  marks only that window `unreadable`. An absent, `null`, or empty `reset_time` yields
+  `resets_at: null`, while an invalid, out-of-range, or non-future `reset_time` marks only that
+  window `unreadable` without voiding its sibling.
 - `upstroke capacity --refresh` starts `curl` with only the environment variables named here, where
   it inherited the whole environment: `PATH`, `http_proxy`, `https_proxy`, `HTTPS_PROXY`,
   `all_proxy`, `ALL_PROXY`, `no_proxy`, `NO_PROXY`, `CURL_CA_BUNDLE`, `SSL_CERT_FILE`,
