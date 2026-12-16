@@ -273,7 +273,7 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
 }
 
 #[test]
-fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
+fn a_task_ceiling_stop_is_noted_on_both_legacy_and_schema_4_reports() {
     let note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task))
         .expect("a task-ceiling stop is given a note");
     let report = RunReport {
@@ -291,16 +291,8 @@ fn a_task_ceiling_stop_is_noted_only_on_a_schema_4_report() {
         ..report
     }
     .render();
-    assert!(
-        legacy.contains("continue with:\n    upstroke resume run-1\n"),
-        "{legacy:?}"
-    );
-    assert!(
-        !legacy.lines().any(|line| line.starts_with("note:")),
-        "a legacy report gives no note: {legacy:?}"
-    );
-    assert!(!legacy.contains(note), "{legacy:?}");
     let noted = format!("continue with:\n    upstroke resume run-1\n{note}\n");
+    assert!(legacy.contains(&noted), "{legacy:?}");
     assert!(schema_4.contains(&noted), "{schema_4:?}");
 }
 

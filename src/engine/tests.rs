@@ -8018,16 +8018,14 @@ fn a_task_budget_also_ends_the_run_and_says_which_ceiling_it_was() {
     let rendered = report.render();
     assert!(rendered.contains("task_usd"), "{rendered}");
     assert!(rendered.contains("upstroke resume"), "{rendered}");
+    let note = RunReport::budget_stop_resume_note(Some(events::BudgetKind::Task))
+        .expect("a task-ceiling stop is given a note");
     assert!(
         rendered.contains(&format!(
-            "continue with:\n    upstroke resume {}\n",
+            "continue with:\n    upstroke resume {}\n{note}\n",
             report.run_id
         )),
-        "a legacy task stop is continued with the plain command:\n{rendered}"
-    );
-    assert!(
-        !rendered.lines().any(|line| line.starts_with("note:")),
-        "a legacy report prints no note:\n{rendered}"
+        "a legacy task stop is continued with the plain command and flag-repeat note:\n{rendered}"
     );
 }
 
@@ -8250,6 +8248,100 @@ fn legacy_resume_refuses_an_invalid_budget_flag() {
     .expect("valid resume succeeds after refused attempts");
     assert_eq!(resumed.outcome(), RunOutcome::Complete, "{resumed:?}");
     assert!(committed(&resumed, "t2"));
+}
+
+#[test]
+fn pr565_legacy_task_stop_hint() {
+    let follow = |repeat_budget: bool| {
+        let (tree, repo) = temp_engine_repo("hint");
+        seed(
+            &repo,
+            "## A\n<!-- upstroke: id=t1 kind=implement depends= -->\n\n\
+             ## B\n<!-- upstroke: id=t2 kind=implement depends=t1 -->\n",
+            None,
+        );
+        let config = tree.path().join("budget.toml");
+        let settings = |limit| {
+            format!(
+                "[routing]\nimplement = {{ chain = [\"small\", \"mid\"], attempts_per = 1 }}\n\
+                 [budgets]\ntask_usd = {limit}\n"
+            )
+        };
+        fs::write(&config, settings(0.005)).expect("external config");
+        let mut start = options(&repo);
+        start.config_path = Some(config.clone());
+        start.budget_usd = Some(0.005);
+        let stopped = run_with(&start, &fake(Effect::NoEdit)).expect("legacy run");
+        assert_eq!(
+            stopped.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Run)
+        );
+
+        let mut resumed = resume_options(&repo, &stopped.run_id);
+        resumed.budget_usd = Some(0.05);
+        let task_stop = resume_with(&resumed, &fake(Effect::EditFile)).expect("raise run ceiling");
+        assert_eq!(
+            task_stop.budget_stop.as_ref().map(|s| s.budget),
+            Some(events::BudgetKind::Task)
+        );
+        let advice = task_stop.render();
+        assert!(advice.contains(&format!(
+            "continue with:\n    upstroke resume {}\n",
+            stopped.run_id
+        )));
+        fs::write(&config, settings(1.0)).expect("raise only the external task ceiling");
+        if !repeat_budget {
+            resumed.budget_usd = None;
+        }
+        let end = resume_with(&resumed, &fake(Effect::EditFile)).expect("follow advice");
+        (advice, end)
+    };
+    let (_, kept) = follow(true);
+    assert_eq!(kept.outcome(), RunOutcome::BudgetExceeded);
+    assert!(!committed(&kept, "t2"));
+    let (advice, plain) = follow(false);
+    assert_eq!(plain.outcome(), RunOutcome::Complete);
+    assert!(committed(&plain, "t2"));
+    assert!(
+        advice.contains("earlier command line"),
+        "plain command committed t2 at ${:.2} total; repeating --budget 0.05 stopped before t2 \
+         at ${:.2}\n{advice}",
+        plain.total_cost_usd,
+        kept.total_cost_usd
+    );
+}
+
+#[test]
+fn pr565_invalid_budget_while_worktree_is_held() {
+    let (_tree4, repo4) = temp_engine_repo("budget4lock");
+    seed(&repo4, ONE_ATTEMPT_PLAN, Some(ONE_ATTEMPT_ROUTING));
+    let source4 = SharedTopologyStubs(std::sync::Arc::new(TopologyStub::new(
+        TOPOLOGY_STUB_EDIT,
+        0,
+    )));
+    let mut start4 = topology_options(&repo4);
+    start4.budget_usd = Some(0.015);
+    let stopped4 = run_with(&start4, &source4).expect("schema 4 run");
+    until_released(&repo4, &stopped4.run_id);
+    let mut opts4 = resume_options(&repo4, &stopped4.run_id);
+    opts4.private_root = None;
+    opts4.budget_usd = Some(0.0);
+    let _hold4 = WorktreeLock::acquire(&repo4).expect("competing lease");
+    let err4 = resume_with(&opts4, &source4).expect_err("invalid budget");
+    assert!(
+        matches!(&err4, UpstrokeError::Refused { message } if message.contains("--budget")),
+        "{err4}"
+    );
+
+    let (_tree3, repo3, id) = parked_run("budget3lock");
+    let _hold3 = WorktreeLock::acquire(&repo3).expect("competing lease");
+    let mut opts3 = resume_options(&repo3, &id);
+    opts3.budget_usd = Some(0.0);
+    let err3 = resume_with(&opts3, &fake(Effect::EditFile)).expect_err("invalid budget");
+    assert!(
+        matches!(&err3, UpstrokeError::Refused { message } if message.contains("--budget")),
+        "schema 4: {err4}\nlegacy: {err3}"
+    );
 }
 
 #[test]
@@ -27727,10 +27819,9 @@ fn fails_once_gate(marker: &Path) -> String {
     format!("[[gates]]\nname = \"fails-once\"\ncmd = {cmd}\n")
 }
 
-/// A schema-4 resume takes its run ceiling from its own `--budget`, or else
-/// from `[budgets] run_usd`, and the log does not record a ceiling a command
-/// line gave; a legacy resume does not read its own `--budget`. So on a
-/// schema-4 run the plain command a task-ceiling stop is given drops a run
+/// A resume takes its run ceiling from its own `--budget`, or else from
+/// `[budgets] run_usd`, and the log does not record a ceiling a command line
+/// gave. So on a run stopped at its task ceiling, the plain command drops a run
 /// ceiling an earlier command line gave (A raised the config's 0.005 to 1.0, B
 /// lowered its 1.0 to 0.015). The operator raises `[budgets] task_usd`, the key
 /// the report names, and follows the command the dry run prints: giving

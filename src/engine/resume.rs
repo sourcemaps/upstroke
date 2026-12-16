@@ -144,6 +144,10 @@ pub(super) fn resume_harness_inner_on(
         events::recorded_gates(&header_events).is_some(),
     );
     let validated = validate_inputs(&run_opts, limits)?;
+    if let Some(limit) = opts.budget_usd {
+        config::check_budget("--budget", limit)
+            .map_err(|message| UpstrokeError::Refused { message })?;
+    }
 
     let workspace = Workspace::open(&opts.repo_root)?;
     let worktree_git_dir = workspace.worktree_git_dir()?;
@@ -851,7 +855,7 @@ pub(super) fn resume_harness_inner_on(
     })?;
     run.emit_capacity_snapshot(&prior_signals)?;
     let report = run.drain_and_report()?;
-    Ok((report, run.state.clone()))
+    Ok((report, run.state))
 }
 
 fn render_names(names: &[String]) -> String {

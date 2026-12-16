@@ -1081,7 +1081,7 @@ impl RunReport {
                     "    {}",
                     Self::budget_stop_resume_command(&self.run_id, kind)
                 ));
-                let note = Self::budget_stop_resume_note(kind).filter(|_| self.questions_in_log);
+                let note = Self::budget_stop_resume_note(kind);
                 if let Some(note) = note {
                     out.push(format_args!("{note}"));
                 }
