@@ -8668,7 +8668,7 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "src/engine/topology/coordinator.rs",
+        "src/engine/topology/coordinator/tests/reaper.rs",
         &[
             "reaper_finished",
             "reclaimed_by_its_reaper",

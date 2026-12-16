@@ -5,7 +5,7 @@ disposition: deferred
 category: portability
 pr: 332
 reviewed_sha: 62bbbb4335da20fb51d4aad332a8df6f2c889639
-location: src/engine/topology/coordinator.rs:8272
+location: src/engine/topology/coordinator/tests.rs:1613
 provenance: pre_existing
 first_bad:                # undetermined per pair: the history under Provenance is pattern-level
 guard: orch_pr11b routes the separate test handoff repair or sweep and assesses Gate 6 applicability; it is not grouped silently with production persisted-locator changes (G6-PRIVATE-DIR-LOSSY-LOCATOR).

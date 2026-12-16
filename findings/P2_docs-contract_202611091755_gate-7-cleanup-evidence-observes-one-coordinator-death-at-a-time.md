@@ -5,7 +5,7 @@ disposition: deferred
 category: docs-contract
 pr: TBD
 reviewed_sha: 30e0e316acb17ed2117202f1ffe93c88e3e808ee
-location: src/engine/topology/coordinator.rs:17258
+location: src/engine/topology/coordinator/tests/hosted.rs:332
 provenance: undetermined
 first_bad:
 guard: the change that records, on Unix, the cumulative physical outcome across successive coordinator deaths, showing that what earlier deaths left is settled and does not accumulate

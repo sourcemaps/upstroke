@@ -5,10 +5,10 @@ disposition: deferred
 category: correctness
 pr: 421
 reviewed_sha: e1e39e974f631203bd4609926b6738470b54ec46
-location: src/engine/topology/coordinator.rs:21070
+location: src/engine/topology/coordinator/tests/reaper.rs:67
 provenance: undetermined
 first_bad:
-guard: the change that next edits reclaimed_by_its_reaper (src/engine/topology/coordinator.rs:21057) or a_resume_killed_inside_its_pre_flight_probe, keeping the assertion, with no retry, skip or weaker assertion
+guard: the change that next edits reclaimed_by_its_reaper (src/engine/topology/coordinator/tests/reaper.rs:54) or a_resume_killed_inside_its_pre_flight_probe, keeping the assertion, with no retry, skip or weaker assertion
 ---
 
 # The pre-flight probe's reaper killed nothing in three build-box baselines

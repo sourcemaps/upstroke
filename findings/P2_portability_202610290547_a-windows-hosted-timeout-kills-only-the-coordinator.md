@@ -5,7 +5,7 @@ disposition: deferred
 category: portability
 pr: 345
 reviewed_sha: 713dc01f6b8f8249593ed217bb3e76b3e61ff912
-location: src/engine/topology/coordinator.rs:16415
+location: src/engine/topology/coordinator/tests/hosted.rs:271
 provenance: introduced_by_feature
 first_bad: ab2947b755335da8e114d1c82bdce201b336c960
 guard: a follow-up change to the T-ENV-TOPO Windows helper f_hosted_isolated that holds the helper's whole process tree in a job of its own and confirms every descendant has ended before the fixture is reclaimed
