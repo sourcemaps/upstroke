@@ -96,10 +96,27 @@ For unattended runs, use one of these alternatives:
   (`cargo install upstroke --locked`) or
   [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
 
-**Stopping a run cleanly:** Send `SIGTERM` or `SIGINT` — **not** `SIGKILL` — to the launcher
-process. The launcher forwards `SIGTERM` and `SIGINT` to the native binary, whereas `SIGKILL`
-cannot be caught or forwarded, so sending `SIGKILL` to the launcher PID alone leaves the native
-`upstroke` engine running.
+**Stopping a run cleanly:**
+
+- **Linux and macOS (Unix):** Send `SIGTERM` or `SIGINT` — **not** `SIGKILL` — to the launcher PID.
+  The launcher registers signal handlers before spawning and forwards `SIGTERM`, `SIGINT`, `SIGHUP`,
+  and `SIGQUIT` to the native binary; `SIGKILL` cannot be caught or forwarded, so sending `SIGKILL`
+  to the launcher PID alone leaves the native `upstroke` engine running.
+- **Windows:** Node.js on Windows does not forward POSIX `SIGTERM` (or `SIGINT` sent via
+  `process.kill` or `kill -TERM <node_pid>`) to JavaScript signal handlers; sending `SIGTERM` or
+  `SIGINT` to the launcher PID forcibly terminates the launcher without forwarding a clean shutdown
+  request to the native child. For a clean shutdown on Windows, use console `Ctrl-C`
+  (`CTRL_C_EVENT`) in the attached console or invoke and signal the native `upstroke.exe` binary
+  directly (any terminated run can be resumed with `upstroke resume <run-id>`).
+
+## Non-UTF-8 Unix path arguments
+
+Because the npm launcher runs under Node.js, Unix command-line arguments containing invalid UTF-8
+byte sequences are lossily decoded into Unicode replacement characters (`U+FFFD`) by Node.js in
+`process.argv` before JavaScript executes. Callers passing non-UTF-8 Unix paths should invoke the
+platform package's native `upstroke` binary directly, or install natively via Cargo
+(`cargo install upstroke --locked`) or
+[GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
 
 ## Links and license
 

@@ -827,3 +827,639 @@ test('formatMissingBinaryMessage for win32 arm64 names x64 emulation (--cpu=x64)
     }
   );
 });
+
+async function runHookedShim(copiedShimPath, hookDataUrl, { cwd, env, pidFile, probeStdin = false }) {
+  return await new Promise((resolve, reject) => {
+    const launcher = spawn(process.execPath, ['--import', hookDataUrl, copiedShimPath], {
+      cwd,
+      env,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      detached: !IS_WIN32,
+    });
+
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let exitInfo = null;
+    let childPid = null;
+    let childAliveError = null;
+    let childAliveAfterExit = null;
+
+    launcher.stdin.on('error', () => {
+      // Expected EPIPE when probing stdin after launcher and child have exited.
+    });
+
+    const readChildPid = () => {
+      if (!pidFile || !fs.existsSync(pidFile)) {
+        return null;
+      }
+      const parsed = Number.parseInt(fs.readFileSync(pidFile, 'utf8').trim(), 10);
+      return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+    };
+
+    const killAll = () => {
+      const recordedPid = childPid ?? readChildPid();
+      if (recordedPid !== null) {
+        try {
+          process.kill(recordedPid, 'SIGKILL');
+        } catch {
+          // Child already exited.
+        }
+      }
+      if (!IS_WIN32 && typeof launcher.pid === 'number') {
+        try {
+          process.kill(-launcher.pid, 'SIGKILL');
+        } catch {
+          // Process group already exited.
+        }
+      }
+      if (launcher.exitCode === null && launcher.signalCode === null) {
+        try {
+          launcher.kill('SIGKILL');
+        } catch {
+          // Launcher already exited.
+        }
+      }
+      launcher.stdin.destroy();
+      launcher.stdout.destroy();
+      launcher.stderr.destroy();
+    };
+
+    const finishReject = (err) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      killAll();
+      if (launcher.exitCode !== null || launcher.signalCode !== null) {
+        reject(err);
+        return;
+      }
+      const fallback = setTimeout(() => reject(err), 500);
+      fallback.unref();
+      launcher.once('close', () => {
+        clearTimeout(fallback);
+        reject(err);
+      });
+    };
+
+    const timer = setTimeout(() => {
+      finishReject(
+        new Error(
+          `Timed out after ${CHILD_TIMEOUT_MS}ms waiting for hooked shim (exitInfo=${JSON.stringify(exitInfo)}, stdout=${JSON.stringify(stdout)}, stderr=${JSON.stringify(stderr)})`
+        )
+      );
+    }, CHILD_TIMEOUT_MS);
+
+    launcher.stdout.setEncoding('utf8');
+    launcher.stderr.setEncoding('utf8');
+
+    launcher.stdout.on('data', (chunk) => {
+      stdout += chunk;
+    });
+
+    launcher.stderr.on('data', (chunk) => {
+      stderr += chunk;
+    });
+
+    launcher.on('error', (err) => {
+      finishReject(err);
+    });
+
+    launcher.once('exit', (code, signal) => {
+      exitInfo = { code, signal };
+      const recordedPid = readChildPid();
+      if (recordedPid !== null) {
+        childPid = recordedPid;
+        try {
+          process.kill(childPid, 0);
+          childAliveAfterExit = true;
+        } catch (err) {
+          childAliveError = err;
+          childAliveAfterExit = !(err && err.code === 'ESRCH');
+        }
+      }
+      if (probeStdin) {
+        try {
+          if (!launcher.stdin.destroyed) {
+            launcher.stdin.write('ORPHAN_PROBE\n');
+            launcher.stdin.end();
+          }
+        } catch {
+          // Pipe already closed.
+        }
+      } else {
+        try {
+          if (!launcher.stdin.destroyed) {
+            launcher.stdin.end();
+          }
+        } catch {
+          // Pipe already closed.
+        }
+      }
+    });
+
+    launcher.on('close', (code, signal) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      const recordedPid = childPid ?? readChildPid();
+      if (recordedPid !== null) {
+        try {
+          process.kill(recordedPid, 'SIGKILL');
+        } catch {
+          // Child already gone.
+        }
+      }
+      resolve({
+        code: exitInfo ? exitInfo.code : code,
+        signal: exitInfo ? exitInfo.signal : signal,
+        stdout,
+        stderr,
+        childPid: recordedPid,
+        childAliveAfterExit,
+        childAliveError,
+      });
+    });
+  });
+}
+
+test(
+  'Unix startup SIGTERM delivered during spawn terminates child cleanly without orphaning',
+  IS_WIN32 || !hostPlatform
+    ? { skip: 'Unix startup signal race test is skipped on win32 or unsupported platforms' }
+    : {},
+  async () => {
+    await withTempDir('upstroke-shim-startup-sigterm-', async (tmpDir) => {
+      const stubSource = ['#!/bin/sh', 'exec cat', ''].join('\n');
+      const { pkgRoot, copiedShimPath } = createShimFixture(tmpDir, stubSource);
+      const pidFile = path.join(tmpDir, 'child-pid.txt');
+
+      const hookSource = [
+        "import childProcess from 'node:child_process';",
+        "import fs from 'node:fs';",
+        'const pidFile = process.env.UPSTROKE_TEST_CHILD_PID_FILE;',
+        'const origSpawn = childProcess.spawn;',
+        'let intercepted = false;',
+        'childProcess.spawn = function hookedSpawn(...args) {',
+        '  const child = origSpawn.apply(this, args);',
+        '  if (!intercepted) {',
+        '    intercepted = true;',
+        '    if (pidFile && typeof child.pid === "number") {',
+        '      fs.writeFileSync(pidFile, String(child.pid), "utf8");',
+        '    }',
+        '    process.kill(process.pid, "SIGTERM");',
+        '  }',
+        '  return child;',
+        '};',
+      ].join('\n');
+      const hookDataUrl = `data:text/javascript,${encodeURIComponent(hookSource)}`;
+
+      const result = await runHookedShim(copiedShimPath, hookDataUrl, {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_CHILD_PID_FILE: pidFile }),
+        pidFile,
+        probeStdin: true,
+      });
+
+      assert.strictEqual(
+        result.signal,
+        'SIGTERM',
+        `Expected SIGTERM termination, got signal=${result.signal}, code=${result.code}, stderr=${JSON.stringify(result.stderr)}`
+      );
+      assert.strictEqual(result.code, null);
+      assert.ok(
+        Number.isInteger(result.childPid) && result.childPid > 0,
+        `Expected hook to record child PID in ${pidFile}`
+      );
+      assert.strictEqual(
+        result.childAliveAfterExit,
+        false,
+        `Expected child PID ${result.childPid} to be dead after launcher exit`
+      );
+      assert.strictEqual(
+        result.childAliveError && result.childAliveError.code,
+        'ESRCH',
+        `Expected ESRCH probing child PID ${result.childPid}, got ${result.childAliveError}`
+      );
+      assert.strictEqual(
+        result.stdout,
+        '',
+        `Expected empty stdout after probing stdin (orphaned child would echo), got ${JSON.stringify(result.stdout)}`
+      );
+    });
+  }
+);
+
+test(
+  'Unix startup queued SIGTERM flushes to child and exits cleanly when spawn yields no PID',
+  IS_WIN32 || !hostPlatform
+    ? { skip: 'Unix startup signal queue test is skipped on win32 or unsupported platforms' }
+    : {},
+  async () => {
+    await withTempDir('upstroke-shim-startup-queue-', async (tmpDir) => {
+      const stubSource = ['#!/bin/sh', 'exec cat', ''].join('\n');
+      const { pkgRoot, copiedShimPath } = createShimFixture(tmpDir, stubSource);
+      const pidFile = path.join(tmpDir, 'queued-child-pid.txt');
+
+      // Case 1: synchronous process.emit('SIGTERM') inside wrapped spawn before
+      // returning a real child with a numeric PID exercises pendingSignals flush.
+      const queueHookSource = [
+        "import childProcess from 'node:child_process';",
+        "import fs from 'node:fs';",
+        'const pidFile = process.env.UPSTROKE_TEST_CHILD_PID_FILE;',
+        'const origSpawn = childProcess.spawn;',
+        'let intercepted = false;',
+        'childProcess.spawn = function hookedSpawn(...args) {',
+        '  const child = origSpawn.apply(this, args);',
+        '  if (!intercepted) {',
+        '    intercepted = true;',
+        '    if (pidFile && typeof child.pid === "number") {',
+        '      fs.writeFileSync(pidFile, String(child.pid), "utf8");',
+        '    }',
+        '    process.emit("SIGTERM");',
+        '  }',
+        '  return child;',
+        '};',
+      ].join('\n');
+      const queueHookDataUrl = `data:text/javascript,${encodeURIComponent(queueHookSource)}`;
+
+      const queuedResult = await runHookedShim(copiedShimPath, queueHookDataUrl, {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_CHILD_PID_FILE: pidFile }),
+        pidFile,
+        probeStdin: true,
+      });
+
+      assert.strictEqual(
+        queuedResult.signal,
+        'SIGTERM',
+        `Expected SIGTERM termination after queued flush, got signal=${queuedResult.signal}, code=${queuedResult.code}, stderr=${JSON.stringify(queuedResult.stderr)}`
+      );
+      assert.strictEqual(queuedResult.code, null);
+      assert.ok(
+        Number.isInteger(queuedResult.childPid) && queuedResult.childPid > 0,
+        `Expected hook to record child PID in ${pidFile}`
+      );
+      assert.strictEqual(queuedResult.childAliveAfterExit, false);
+      assert.strictEqual(queuedResult.childAliveError && queuedResult.childAliveError.code, 'ESRCH');
+      assert.strictEqual(queuedResult.stdout, '');
+
+      // Case 2: synchronous process.emit('SIGTERM') before returning an
+      // EventEmitter without a numeric pid exits cleanly with SIGTERM without hanging.
+      const noPidSyncHookSource = [
+        "import childProcess from 'node:child_process';",
+        "import { EventEmitter } from 'node:events';",
+        'childProcess.spawn = function hookedSpawn() {',
+        '  const fakeChild = new EventEmitter();',
+        '  fakeChild.exitCode = null;',
+        '  fakeChild.signalCode = null;',
+        '  process.emit("SIGTERM");',
+        '  return fakeChild;',
+        '};',
+      ].join('\n');
+      const noPidSyncHookDataUrl = `data:text/javascript,${encodeURIComponent(noPidSyncHookSource)}`;
+
+      const noPidSyncResult = await runHookedShim(copiedShimPath, noPidSyncHookDataUrl, {
+        cwd: pkgRoot,
+        env: buildCleanEnv(),
+      });
+
+      assert.strictEqual(
+        noPidSyncResult.signal,
+        'SIGTERM',
+        `Expected SIGTERM exit when spawn returns no numeric pid (queued), got signal=${noPidSyncResult.signal}, code=${noPidSyncResult.code}, stderr=${JSON.stringify(noPidSyncResult.stderr)}`
+      );
+      assert.strictEqual(noPidSyncResult.code, null);
+
+      // Case 3: asynchronous SIGTERM delivered while child has no numeric pid
+      // (e.g. pending async spawn error) also exits cleanly with SIGTERM without hanging.
+      const noPidAsyncHookSource = [
+        "import childProcess from 'node:child_process';",
+        "import { EventEmitter } from 'node:events';",
+        'childProcess.spawn = function hookedSpawn() {',
+        '  const fakeChild = new EventEmitter();',
+        '  fakeChild.exitCode = null;',
+        '  fakeChild.signalCode = null;',
+        '  setTimeout(() => process.exit(99), 5000);',
+        '  setImmediate(() => process.kill(process.pid, "SIGTERM"));',
+        '  return fakeChild;',
+        '};',
+      ].join('\n');
+      const noPidAsyncHookDataUrl = `data:text/javascript,${encodeURIComponent(noPidAsyncHookSource)}`;
+
+      const noPidAsyncResult = await runHookedShim(copiedShimPath, noPidAsyncHookDataUrl, {
+        cwd: pkgRoot,
+        env: buildCleanEnv(),
+      });
+
+      assert.strictEqual(
+        noPidAsyncResult.signal,
+        'SIGTERM',
+        `Expected SIGTERM exit when async signal arrives with no numeric pid, got signal=${noPidAsyncResult.signal}, code=${noPidAsyncResult.code}, stderr=${JSON.stringify(noPidAsyncResult.stderr)}`
+      );
+      assert.strictEqual(noPidAsyncResult.code, null);
+    });
+  }
+);
+
+test(
+  'optional platform package version mismatch in ancestor node_modules fails closed without running stale binary',
+  hostPlatform ? {} : { skip: `Unsupported host platform ${process.platform} ${process.arch}` },
+  () => {
+    withTempDirSync('upstroke-shim-version-mismatch-', (tmpDir) => {
+      // Ancestor node_modules holds an older 0.1.0 platform package whose stub
+      // would print OLD_VERSION_EXECUTED and exit 0 if ever spawned.
+      const ancestorPlatDir = path.join(
+        tmpDir,
+        'node_modules',
+        ...hostPlatform.packageName.split('/')
+      );
+      const ancestorPlatBinDir = path.join(ancestorPlatDir, 'bin');
+      fs.mkdirSync(ancestorPlatBinDir, { recursive: true });
+
+      const ancestorPlatPkgPath = path.join(ancestorPlatDir, 'package.json');
+      fs.writeFileSync(
+        ancestorPlatPkgPath,
+        `${JSON.stringify(
+          {
+            name: hostPlatform.packageName,
+            version: '0.1.0',
+            os: [hostPlatform.os],
+            cpu: [hostPlatform.cpu],
+          },
+          null,
+          2
+        )}\n`,
+        'utf8'
+      );
+
+      const ancestorPlatBinPath = path.join(ancestorPlatBinDir, hostPlatform.binaryName);
+      const oldStubSource = [
+        "'use strict';",
+        'process.stdout.write("OLD_VERSION_EXECUTED\\n");',
+        'process.exit(0);',
+        '',
+      ].join('\n');
+
+      let leadingArgs = [];
+      if (IS_WIN32) {
+        fs.copyFileSync(process.execPath, ancestorPlatBinPath);
+        const oldStubScriptPath = path.join(tmpDir, 'old-stub.cjs');
+        fs.writeFileSync(oldStubScriptPath, oldStubSource, 'utf8');
+        leadingArgs = [oldStubScriptPath];
+      } else {
+        fs.writeFileSync(ancestorPlatBinPath, `#!/usr/bin/env node\n${oldStubSource}`, {
+          encoding: 'utf8',
+          mode: 0o755,
+        });
+        fs.chmodSync(ancestorPlatBinPath, 0o755);
+      }
+
+      // Nested app holds upstroke 0.2.0 pinning the platform package to 0.2.0
+      // with NO nested platform package (simulating --omit=optional).
+      const appDir = path.join(tmpDir, 'app');
+      const nestedUpstrokeDir = path.join(appDir, 'node_modules', 'upstroke');
+      const nestedBinDir = path.join(nestedUpstrokeDir, 'bin');
+      fs.mkdirSync(nestedBinDir, { recursive: true });
+
+      const copiedShimPath = path.join(nestedBinDir, 'upstroke.js');
+      fs.copyFileSync(SHIM_PATH, copiedShimPath);
+      if (!IS_WIN32) {
+        fs.chmodSync(copiedShimPath, 0o755);
+      }
+
+      const nestedRootPkgPath = path.join(nestedUpstrokeDir, 'package.json');
+      fs.writeFileSync(
+        nestedRootPkgPath,
+        `${JSON.stringify(
+          {
+            name: 'upstroke',
+            version: '0.2.0',
+            bin: { upstroke: 'bin/upstroke.js' },
+            optionalDependencies: {
+              [hostPlatform.packageName]: '0.2.0',
+            },
+          },
+          null,
+          2
+        )}\n`,
+        'utf8'
+      );
+
+      const result = runShimSync(copiedShimPath, leadingArgs, {
+        cwd: appDir,
+        env: buildCleanEnv(),
+      });
+
+      assert.strictEqual(result.signal, null);
+      assert.strictEqual(
+        result.status,
+        1,
+        `Expected exit code 1 on version mismatch, got ${result.status} (stdout=${JSON.stringify(result.stdout)}, stderr=${JSON.stringify(result.stderr)})`
+      );
+      assert.strictEqual(
+        result.stdout,
+        '',
+        `Stale 0.1.0 binary must never execute, got stdout=${JSON.stringify(result.stdout)}`
+      );
+
+      const stderr = result.stderr;
+      assert.ok(stderr.includes(hostPlatform.packageName), stderr);
+      assert.ok(stderr.includes('0.2.0'), stderr);
+      assert.ok(stderr.includes('0.1.0'), stderr);
+      assert.match(stderr, /version mismatch/i);
+      assert.ok(stderr.includes('--omit=optional'), stderr);
+      assert.ok(stderr.includes('--no-optional'), stderr);
+      assert.ok(stderr.includes('cargo install upstroke --locked'), stderr);
+      assert.ok(stderr.includes('https://github.com/sourcemaps/upstroke/releases'), stderr);
+
+      // Direct unit check against resolveBinaryPath with the same mismatched fixture.
+      assert.throws(
+        () =>
+          shim.resolveBinaryPath({
+            platform: hostPlatform.os,
+            arch: hostPlatform.cpu,
+            resolve: (specifier) => {
+              assert.strictEqual(specifier, `${hostPlatform.packageName}/package.json`);
+              return ancestorPlatPkgPath;
+            },
+            rootPackageJsonPath: nestedRootPkgPath,
+          }),
+        (err) => {
+          assert.strictEqual(err.code, 'UPSTROKE_VERSION_MISMATCH');
+          assert.ok(err.message.includes(hostPlatform.packageName), err.message);
+          assert.ok(err.message.includes('0.2.0'), err.message);
+          assert.ok(err.message.includes('0.1.0'), err.message);
+          assert.ok(err.message.includes(ancestorPlatPkgPath), err.message);
+          return true;
+        }
+      );
+    });
+  }
+);
+
+test('resolveBinaryPath enforces optionalDependencies pin, manifest validity, and binary file check', () => {
+  withTempDirSync('upstroke-shim-resolve-pin-', (tmpDir) => {
+    const entry = shim.lookupPlatform('linux', 'x64');
+    assert.ok(entry);
+
+    const rootPkgPath = path.join(tmpDir, 'root-package.json');
+    const platDir = path.join(tmpDir, 'plat');
+    const platBinDir = path.join(platDir, 'bin');
+    const platPkgPath = path.join(platDir, 'package.json');
+    const platBinPath = path.join(platBinDir, entry.binaryName);
+    fs.mkdirSync(platBinDir, { recursive: true });
+    fs.writeFileSync(platBinPath, 'stub', 'utf8');
+
+    const resolvePlatformManifest = (specifier) => {
+      assert.strictEqual(specifier, `${entry.packageName}/package.json`);
+      return platPkgPath;
+    };
+
+    // 1. Mismatch against root version throws UPSTROKE_VERSION_MISMATCH with formatVersionMismatchMessage.
+    fs.writeFileSync(
+      rootPkgPath,
+      JSON.stringify({ name: 'upstroke', version: '0.2.0' }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      platPkgPath,
+      JSON.stringify({ name: entry.packageName, version: '0.1.0' }),
+      'utf8'
+    );
+
+    const expectedMsg = shim.formatVersionMismatchMessage({
+      entry,
+      expectedVersion: '0.2.0',
+      foundVersion: '0.1.0',
+      resolvedPackagePath: platPkgPath,
+    });
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'UPSTROKE_VERSION_MISMATCH');
+        assert.strictEqual(err.message, expectedMsg);
+        return true;
+      }
+    );
+
+    // 2. Mismatch against optionalDependencies pin even when root.version === platform.version.
+    fs.writeFileSync(
+      rootPkgPath,
+      JSON.stringify({
+        name: 'upstroke',
+        version: '0.2.0',
+        optionalDependencies: { [entry.packageName]: '0.2.1' },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      platPkgPath,
+      JSON.stringify({ name: entry.packageName, version: '0.2.0' }),
+      'utf8'
+    );
+
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'UPSTROKE_VERSION_MISMATCH');
+        assert.ok(err.message.includes('0.2.1'), err.message);
+        assert.ok(err.message.includes('0.2.0'), err.message);
+        return true;
+      }
+    );
+
+    // 3. Invalid platform package name or missing version fails closed with UPSTROKE_INVALID_MANIFEST.
+    fs.writeFileSync(
+      rootPkgPath,
+      JSON.stringify({
+        name: 'upstroke',
+        version: '0.2.0',
+        optionalDependencies: { [entry.packageName]: '0.2.0' },
+      }),
+      'utf8'
+    );
+    fs.writeFileSync(
+      platPkgPath,
+      JSON.stringify({ name: '@upstroke/wrong-pkg', version: '0.2.0' }),
+      'utf8'
+    );
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'UPSTROKE_INVALID_MANIFEST');
+        return true;
+      }
+    );
+
+    fs.writeFileSync(platPkgPath, JSON.stringify({ name: entry.packageName }), 'utf8');
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'UPSTROKE_INVALID_MANIFEST');
+        return true;
+      }
+    );
+
+    // 4. Matching manifest and existing binary file succeeds and returns binPath.
+    fs.writeFileSync(
+      platPkgPath,
+      JSON.stringify({ name: entry.packageName, version: '0.2.0' }),
+      'utf8'
+    );
+    assert.strictEqual(
+      shim.resolveBinaryPath({
+        platform: 'linux',
+        arch: 'x64',
+        resolve: resolvePlatformManifest,
+        rootPackageJsonPath: rootPkgPath,
+      }),
+      platBinPath
+    );
+
+    // 5. Matching manifest but missing binary file fails closed with formatMissingBinaryMessage.
+    fs.unlinkSync(platBinPath);
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'ENOENT');
+        assert.ok(err.message.includes(entry.packageName), err.message);
+        return true;
+      }
+    );
+  });
+});

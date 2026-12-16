@@ -2,7 +2,17 @@
 'use strict';
 
 const childProcess = require('child_process');
+const fs = require('fs');
 const os = require('os');
+const path = require('path');
+
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasOwn(obj, key) {
+  return Object.prototype.hasOwnProperty.call(obj, key);
+}
 
 const PLATFORMS = Object.freeze({
   'linux:x64': Object.freeze({
@@ -137,16 +147,92 @@ function formatMissingBinaryMessage(platformOrOpts, arch, third, fourth) {
   return lines.join('\n');
 }
 
+function formatVersionMismatchMessage({
+  entry,
+  expectedVersion,
+  foundVersion,
+  resolvedPackagePath,
+} = {}) {
+  const packageName =
+    entry && typeof entry.packageName === 'string' ? entry.packageName : 'unknown platform package';
+  const expected =
+    typeof expectedVersion === 'string' && expectedVersion.length > 0
+      ? expectedVersion
+      : String(expectedVersion);
+  const found =
+    typeof foundVersion === 'string' && foundVersion.length > 0
+      ? foundVersion
+      : String(foundVersion);
+  const manifestPath =
+    typeof resolvedPackagePath === 'string' && resolvedPackagePath.length > 0
+      ? resolvedPackagePath
+      : '<unknown>';
+
+  const lines = [
+    `upstroke: version mismatch for platform package "${packageName}": expected ${expected}, found ${found} (resolved at ${manifestPath}).`,
+    '',
+    'Likely causes:',
+    '  - Your package manager was invoked with --omit=optional or --no-optional, leaving an older or different platform package resolved from an ancestor node_modules directory.',
+    `  - The installed "${packageName}" package is out of sync with the "upstroke" launcher package.`,
+    '',
+    'How to fix:',
+    `  - Reinstall with optional dependencies enabled so "upstroke" and "${packageName}" both match version ${expected} (for example: npm install -g upstroke@${expected}).`,
+    '',
+    'Alternative install options:',
+    '  - cargo install upstroke --locked',
+    '  - https://github.com/sourcemaps/upstroke/releases',
+  ];
+
+  return lines.join('\n');
+}
+
+function readJsonManifest(manifestPath, label) {
+  let raw;
+  try {
+    raw = fs.readFileSync(manifestPath, 'utf8');
+  } catch (cause) {
+    const detail = cause && cause.message ? cause.message : String(cause);
+    const err = new Error(`upstroke: failed to read ${label} manifest at "${manifestPath}": ${detail}`);
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    err.cause = cause;
+    throw err;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (cause) {
+    const detail = cause && cause.message ? cause.message : String(cause);
+    const err = new Error(`upstroke: failed to parse ${label} manifest at "${manifestPath}": ${detail}`);
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    err.cause = cause;
+    throw err;
+  }
+
+  if (!isPlainObject(parsed)) {
+    const err = new Error(
+      `upstroke: invalid ${label} manifest at "${manifestPath}": expected a JSON object.`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  return parsed;
+}
+
 function resolveBinaryPath(
   platform = process.platform,
   arch = process.arch,
-  resolveFn = require.resolve
+  resolveFn = require.resolve,
+  rootPackageJsonPath
 ) {
   if (platform && typeof platform === 'object') {
     const opts = platform;
     platform = opts.platform !== undefined ? opts.platform : process.platform;
     arch = opts.arch !== undefined ? opts.arch : process.arch;
     resolveFn = opts.resolve !== undefined ? opts.resolve : require.resolve;
+    rootPackageJsonPath =
+      opts.rootPackageJsonPath !== undefined ? opts.rootPackageJsonPath : undefined;
   }
 
   const entry = lookupPlatform(platform, arch);
@@ -156,15 +242,127 @@ function resolveBinaryPath(
     throw err;
   }
 
-  const specifier = `${entry.packageName}/bin/${entry.binaryName}`;
+  const manifestSpecifier = `${entry.packageName}/package.json`;
+  let platformPkgJsonPath;
   try {
-    return resolveFn(specifier);
+    platformPkgJsonPath = resolveFn(manifestSpecifier);
   } catch (cause) {
     const err = new Error(formatMissingBinaryMessage(platform, arch, entry, cause));
     err.code = cause && typeof cause.code === 'string' ? cause.code : 'MODULE_NOT_FOUND';
     err.cause = cause;
     throw err;
   }
+
+  if (typeof platformPkgJsonPath !== 'string' || platformPkgJsonPath.length === 0) {
+    const err = new Error(
+      `upstroke: invalid resolved manifest path for "${entry.packageName}": expected a non-empty string.`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  let resolvedRootPackageJsonPath;
+  if (rootPackageJsonPath === undefined) {
+    resolvedRootPackageJsonPath = path.resolve(__dirname, '..', 'package.json');
+  } else if (typeof rootPackageJsonPath === 'string' && rootPackageJsonPath.length > 0) {
+    resolvedRootPackageJsonPath = rootPackageJsonPath;
+  } else {
+    const err = new Error('upstroke: rootPackageJsonPath must be a non-empty string.');
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  const platformPkg = readJsonManifest(platformPkgJsonPath, 'platform package');
+  const rootPkg = readJsonManifest(resolvedRootPackageJsonPath, 'root package');
+
+  if (typeof rootPkg.version !== 'string' || rootPkg.version.trim().length === 0) {
+    const err = new Error(
+      `upstroke: invalid root package manifest at "${resolvedRootPackageJsonPath}": missing non-empty string "version".`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  let pinnedOptionalVersion = null;
+  if (
+    isPlainObject(rootPkg.optionalDependencies) &&
+    hasOwn(rootPkg.optionalDependencies, entry.packageName) &&
+    rootPkg.optionalDependencies[entry.packageName] !== undefined
+  ) {
+    const rawPinned = rootPkg.optionalDependencies[entry.packageName];
+    if (typeof rawPinned !== 'string' || rawPinned.trim().length === 0) {
+      const err = new Error(
+        `upstroke: invalid root package manifest at "${resolvedRootPackageJsonPath}": optionalDependencies["${entry.packageName}"] must be a non-empty string.`
+      );
+      err.code = 'UPSTROKE_INVALID_MANIFEST';
+      throw err;
+    }
+    pinnedOptionalVersion = rawPinned;
+  }
+
+  if (platformPkg.name !== undefined && platformPkg.name !== entry.packageName) {
+    const err = new Error(
+      `upstroke: invalid platform package manifest at "${platformPkgJsonPath}": expected name "${entry.packageName}", found ${JSON.stringify(platformPkg.name)}.`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  if (typeof platformPkg.version !== 'string' || platformPkg.version.trim().length === 0) {
+    const err = new Error(
+      `upstroke: invalid platform package manifest at "${platformPkgJsonPath}": missing non-empty string "version".`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+
+  if (platformPkg.version !== rootPkg.version) {
+    const err = new Error(
+      formatVersionMismatchMessage({
+        entry,
+        expectedVersion: rootPkg.version,
+        foundVersion: platformPkg.version,
+        resolvedPackagePath: platformPkgJsonPath,
+      })
+    );
+    err.code = 'UPSTROKE_VERSION_MISMATCH';
+    throw err;
+  }
+
+  if (pinnedOptionalVersion !== null && platformPkg.version !== pinnedOptionalVersion) {
+    const err = new Error(
+      formatVersionMismatchMessage({
+        entry,
+        expectedVersion: pinnedOptionalVersion,
+        foundVersion: platformPkg.version,
+        resolvedPackagePath: platformPkgJsonPath,
+      })
+    );
+    err.code = 'UPSTROKE_VERSION_MISMATCH';
+    throw err;
+  }
+
+  const binPath = path.join(path.dirname(platformPkgJsonPath), 'bin', entry.binaryName);
+  let binStat;
+  try {
+    binStat = fs.statSync(binPath);
+  } catch (cause) {
+    const err = new Error(formatMissingBinaryMessage(platform, arch, entry, cause));
+    err.code = cause && typeof cause.code === 'string' ? cause.code : 'MODULE_NOT_FOUND';
+    err.cause = cause;
+    throw err;
+  }
+
+  if (!binStat.isFile()) {
+    const cause = new Error(`Expected regular file at "${binPath}"`);
+    cause.code = binStat.isDirectory() ? 'EISDIR' : 'ENOENT';
+    const err = new Error(formatMissingBinaryMessage(platform, arch, entry, cause));
+    err.code = cause.code;
+    err.cause = cause;
+    throw err;
+  }
+
+  return binPath;
 }
 
 function main() {
@@ -175,18 +373,12 @@ function main() {
     const message = err && err.message ? err.message : String(err);
     process.stderr.write(`${message}\n`);
     process.exit(1);
+    return;
   }
 
-  let child;
-  try {
-    child = childProcess.spawn(binPath, process.argv.slice(2), { stdio: 'inherit' });
-  } catch (err) {
-    const detail = err && err.message ? err.message : String(err);
-    process.stderr.write(`upstroke: failed to spawn "${binPath}": ${detail}\n`);
-    process.exit(1);
-  }
-
+  let child = null;
   let settled = false;
+  const pendingSignals = [];
   const signalListeners = [];
 
   function removeSignalListeners() {
@@ -196,6 +388,46 @@ function main() {
     signalListeners.length = 0;
   }
 
+  function exitWithSignal(signal) {
+    if (process.platform === 'win32') {
+      process.exit(1);
+      return;
+    }
+    const sigNum =
+      (os.constants && os.constants.signals && os.constants.signals[signal]) || 1;
+    try {
+      process.kill(process.pid, signal);
+    } catch (_err) {
+      // Fall through to POSIX 128 + signum exit fallback.
+    }
+    process.exit(128 + sigNum);
+  }
+
+  function forwardSignalToChild(sig) {
+    if (
+      settled ||
+      !child ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      typeof child.pid !== 'number'
+    ) {
+      return;
+    }
+    try {
+      child.kill(sig);
+    } catch (err) {
+      if (!err || err.code !== 'ESRCH') {
+        const rawDetail = err && err.message ? err.message : String(err);
+        const detail = rawDetail.replace(/[\r\n]+/g, ' ');
+        const code =
+          err && typeof err.code === 'string' && err.code.length > 0 && !detail.includes(err.code)
+            ? ` (${err.code})`
+            : '';
+        process.stderr.write(`upstroke: failed to forward ${sig} to child: ${detail}${code}\n`);
+      }
+    }
+  }
+
   const handledSignals =
     process.platform === 'win32'
       ? ['SIGINT', 'SIGTERM']
@@ -203,30 +435,45 @@ function main() {
 
   for (const sig of handledSignals) {
     const handler = () => {
-      if (
-        settled ||
-        child.exitCode !== null ||
-        child.signalCode !== null ||
-        typeof child.pid !== 'number'
-      ) {
+      if (settled) {
         return;
       }
-      try {
-        child.kill(sig);
-      } catch (err) {
-        if (!err || err.code !== 'ESRCH') {
-          const rawDetail = err && err.message ? err.message : String(err);
-          const detail = rawDetail.replace(/[\r\n]+/g, ' ');
-          const code =
-            err && typeof err.code === 'string' && err.code.length > 0 && !detail.includes(err.code)
-              ? ` (${err.code})`
-              : '';
-          process.stderr.write(`upstroke: failed to forward ${sig} to child: ${detail}${code}\n`);
-        }
+      if (!child) {
+        pendingSignals.push(sig);
+        return;
       }
+      if (typeof child.pid !== 'number') {
+        settled = true;
+        removeSignalListeners();
+        exitWithSignal(sig);
+        return;
+      }
+      forwardSignalToChild(sig);
     };
     signalListeners.push([sig, handler]);
     process.on(sig, handler);
+  }
+
+  if (pendingSignals.length > 0) {
+    settled = true;
+    removeSignalListeners();
+    exitWithSignal(pendingSignals[0]);
+    return;
+  }
+
+  try {
+    child = childProcess.spawn(binPath, process.argv.slice(2), { stdio: 'inherit' });
+  } catch (err) {
+    settled = true;
+    removeSignalListeners();
+    if (pendingSignals.length > 0) {
+      exitWithSignal(pendingSignals[0]);
+      return;
+    }
+    const detail = err && err.message ? err.message : String(err);
+    process.stderr.write(`upstroke: failed to spawn "${binPath}": ${detail}\n`);
+    process.exit(1);
+    return;
   }
 
   child.on('error', (err) => {
@@ -248,21 +495,25 @@ function main() {
     removeSignalListeners();
 
     if (signal) {
-      if (process.platform === 'win32') {
-        process.exit(1);
-      }
-      const sigNum =
-        (os.constants && os.constants.signals && os.constants.signals[signal]) || 1;
-      try {
-        process.kill(process.pid, signal);
-      } catch (_err) {
-        // Fall through to POSIX 128 + signum exit fallback.
-      }
-      process.exit(128 + sigNum);
+      exitWithSignal(signal);
+      return;
     }
 
     process.exit(typeof code === 'number' ? code : 1);
   });
+
+  if (pendingSignals.length > 0) {
+    if (typeof child.pid === 'number') {
+      for (const sig of pendingSignals.splice(0, pendingSignals.length)) {
+        forwardSignalToChild(sig);
+      }
+    } else {
+      settled = true;
+      removeSignalListeners();
+      exitWithSignal(pendingSignals[0]);
+      return;
+    }
+  }
 }
 
 module.exports = {
@@ -270,6 +521,7 @@ module.exports = {
   lookupPlatform,
   resolveBinaryPath,
   formatMissingBinaryMessage,
+  formatVersionMismatchMessage,
 };
 
 if (require.main === module) {
