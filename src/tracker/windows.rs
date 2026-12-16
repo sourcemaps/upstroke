@@ -1590,7 +1590,8 @@ mod tests {
     }
 
     #[test]
-    fn a_pool_that_is_not_a_claude_code_or_codex_subscription_is_listed_and_not_asked() {
+    fn a_pool_that_is_not_a_claude_code_codex_or_antigravity_subscription_is_listed_and_not_asked()
+    {
         let src = directory(&["src"]);
         let credits = Pool {
             kind: PoolKind::Credits,
@@ -2167,7 +2168,7 @@ mod tests {
     }
 
     #[test]
-    fn the_runner_is_built_once_on_the_snapshot_less_the_four_prefixes() {
+    fn the_runner_is_built_once_on_the_snapshot_less_the_six_prefixes() {
         let docs = directory(&["docs"]);
         let snapshot = [
             ("PATH", "/sentinel/bin"),
@@ -2176,6 +2177,8 @@ mod tests {
             ("OPENAI_BASE_URL", "https://sentinel.example"),
             ("CLAUDE_TRACE", "1"),
             ("ANTHROPIC_BASE_URL", "https://sentinel.example"),
+            ("GEMINI_TRACE", "1"),
+            ("GOOGLE_CLOUD_PROJECT", "sentinel"),
         ];
         let pools = [claude_pool("claude", None), codex_pool("codex", None)];
         let mut outcomes = answered(1);

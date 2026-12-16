@@ -158,21 +158,29 @@ mod tests {
     const FIVE_HOUR_RESET_UNIX: u64 = 1_797_397_200;
     const WEEKLY_RESET: &str = "\"2026-12-23T00:00:00Z\"";
     const WEEKLY_RESET_UNIX: u64 = 1_797_984_000;
+    const LIVE_RECEIVED: u64 = 1_797_364_800; // 2026-12-15T20:00:00Z
+    const LIVE_FIVE_HOUR_RESET_UNIX: u64 = 1_797_377_381; // 2026-12-15T23:29:41Z
+    const LIVE_WEEKLY_RESET_UNIX: u64 = 1_797_820_181; // 2026-12-21T02:29:41Z
 
+    // Reconstructed from the 2026-12-15 `agy 1.5.31 usage --json` record. The top-level keys,
+    // status and zero counters, group names and order, bucket IDs and order, `remaining_fraction`
+    // values, and `reset_time` timestamps (including its absence on `3p-5h`) match the recorded
+    // answer verbatim; display strings (`response`, `description`) and `usage` token field names
+    // are sanitized placeholders.
     const LIVE_COMPACT: &str = concat!(
-        r#"{"status":"SUCCESS","usage":{"input_tokens":0,"output_tokens":0},"#,
-        r#""command":{"name":"usage","description":"Quota usage","#,
-        r#""data":{"description":"Model quota usage","groups":["#,
-        r#"{"name":"Gemini models","buckets":["#,
-        r#"{"id":"gemini-5h","window":"5h","description":"5-hour Gemini quota","#,
-        r#""remaining_fraction":0.7,"reset_time":"2026-12-16T05:00:00Z"},"#,
+        r#"{"status":"SUCCESS","conversation_id":"","duration_seconds":0,"num_turns":0,"#,
+        r#""response":"","usage":{"input_tokens":0,"output_tokens":0},"#,
+        r#""command":{"name":"usage","data":{"description":"Account quota usage","groups":["#,
+        r#"{"name":"Gemini Models","buckets":["#,
         r#"{"id":"gemini-weekly","window":"weekly","description":"Weekly Gemini quota","#,
-        r#""remaining_fraction":0.6525,"reset_time":"2026-12-23T00:00:00Z"}"#,
+        r#""remaining_fraction":0.3874211609363556,"reset_time":"2026-12-21T02:29:41Z"},"#,
+        r#"{"id":"gemini-5h","window":"5h","description":"5-hour Gemini quota","#,
+        r#""remaining_fraction":0.7739789485931396,"reset_time":"2026-12-15T23:29:41Z"}"#,
         r#"]},"#,
         r#"{"name":"Claude and GPT models","buckets":["#,
-        r#"{"id":"3p-5h","window":"5h","description":"5-hour third-party quota","#,
-        r#""remaining_fraction":1},"#,
         r#"{"id":"3p-weekly","window":"weekly","description":"Weekly third-party quota","#,
+        r#""remaining_fraction":1,"reset_time":"2026-12-18T17:06:06Z"},"#,
+        r#"{"id":"3p-5h","window":"5h","description":"5-hour third-party quota","#,
         r#""remaining_fraction":1}"#,
         r#"]}]}}}"#,
         "\n",
@@ -268,20 +276,21 @@ mod tests {
             .expect("live fixture ends in a line feed");
 
         let expected = judged_windows(
-            read_int(30, Some(FIVE_HOUR_RESET_UNIX)),
-            read_number("34.75", Some(WEEKLY_RESET_UNIX)),
+            read_number("22.6", Some(LIVE_FIVE_HOUR_RESET_UNIX)),
+            read_number("61.26", Some(LIVE_WEEKLY_RESET_UNIX)),
         );
         for (label, stdout) in [
             ("compact with newline", LIVE_COMPACT),
             ("compact without newline", compact_without_newline),
             ("pretty multi-line", pretty.as_str()),
         ] {
-            let judged = judge(stdout, RECEIVED).expect(label);
+            let judged = judge(stdout, LIVE_RECEIVED).expect(label);
             assert_eq!(judged, expected, "{label}");
             assert_eq!(judged.model_windows, ModelWindows::Absent, "{label}");
-            let five_hour_number = assert_used_percent_json(&judged.windows.five_hour, "30", label);
-            assert_eq!(five_hour_number.as_u64(), Some(30), "{label}");
-            let week_number = assert_used_percent_json(&judged.windows.week, "34.75", label);
+            let five_hour_number =
+                assert_used_percent_json(&judged.windows.five_hour, "22.6", label);
+            assert_eq!(five_hour_number.as_u64(), None, "{label}");
+            let week_number = assert_used_percent_json(&judged.windows.week, "61.26", label);
             assert_eq!(week_number.as_u64(), None, "{label}");
         }
     }
@@ -475,11 +484,11 @@ mod tests {
 
     #[test]
     fn unrepresentable_float_anywhere_in_document_voids_the_whole_read() {
-        assert!(judge(LIVE_COMPACT, RECEIVED).is_ok());
+        assert!(judge(LIVE_COMPACT, LIVE_RECEIVED).is_ok());
         for extreme in ["1e400", "-1e400"] {
             let in_gemini_fraction = swap_once(
                 LIVE_COMPACT,
-                r#""remaining_fraction":0.7"#,
+                r#""remaining_fraction":0.7739789485931396"#,
                 &format!(r#""remaining_fraction":{extreme}"#),
             );
             let in_gemini_extra = swap_once(
@@ -506,7 +515,7 @@ mod tests {
                 ("top-level usage", in_top_level_usage),
             ] {
                 assert_eq!(
-                    judge(&stdout, RECEIVED),
+                    judge(&stdout, LIVE_RECEIVED),
                     Err(Reason::CliAnswerUnrecognised),
                     "{extreme} in {label}"
                 );
@@ -516,7 +525,7 @@ mod tests {
 
     #[test]
     fn replacement_character_anywhere_in_stdout_voids_the_read() {
-        assert!(judge(LIVE_COMPACT, RECEIVED).is_ok());
+        assert!(judge(LIVE_COMPACT, LIVE_RECEIVED).is_ok());
         let cases = [
             (
                 "top-level field",
@@ -530,8 +539,8 @@ mod tests {
                 "command.data.description",
                 swap_once(
                     LIVE_COMPACT,
-                    r#""Model quota usage""#,
-                    "\"Model \u{fffd} usage\"",
+                    r#""Account quota usage""#,
+                    "\"Account \u{fffd} usage\"",
                 ),
             ),
             (
@@ -561,7 +570,7 @@ mod tests {
                 "{label} must contain U+FFFD"
             );
             assert_eq!(
-                judge(&stdout, RECEIVED),
+                judge(&stdout, LIVE_RECEIVED),
                 Err(Reason::CliAnswerUnrecognised),
                 "{label}"
             );
@@ -570,7 +579,7 @@ mod tests {
 
     #[test]
     fn duplicate_keys_at_any_depth_void_the_read() {
-        assert!(judge(LIVE_COMPACT, RECEIVED).is_ok());
+        assert!(judge(LIVE_COMPACT, LIVE_RECEIVED).is_ok());
         let cases = [
             (
                 "root duplicate status (same value)",
@@ -605,27 +614,19 @@ mod tests {
                 ),
             ),
             (
-                "command duplicate description",
-                swap_once(
-                    LIVE_COMPACT,
-                    r#""description":"Quota usage","#,
-                    r#""description":"Quota usage","description":"Other","#,
-                ),
-            ),
-            (
                 "command.data duplicate description",
                 swap_once(
                     LIVE_COMPACT,
-                    r#""description":"Model quota usage","#,
-                    r#""description":"Model quota usage","description":"Again","#,
+                    r#""description":"Account quota usage","#,
+                    r#""description":"Account quota usage","description":"Again","#,
                 ),
             ),
             (
                 "gemini group duplicate name",
                 swap_once(
                     LIVE_COMPACT,
-                    r#""name":"Gemini models","#,
-                    r#""name":"Gemini models","name":"Gemini models","#,
+                    r#""name":"Gemini Models","#,
+                    r#""name":"Gemini Models","name":"Gemini Models","#,
                 ),
             ),
             (
@@ -640,8 +641,8 @@ mod tests {
                 "gemini bucket duplicate remaining_fraction",
                 swap_once(
                     LIVE_COMPACT,
-                    r#""remaining_fraction":0.7,"#,
-                    r#""remaining_fraction":0.7,"remaining_fraction":0.5,"#,
+                    r#""remaining_fraction":0.7739789485931396,"#,
+                    r#""remaining_fraction":0.7739789485931396,"remaining_fraction":0.5,"#,
                 ),
             ),
             (
@@ -655,7 +656,7 @@ mod tests {
         ];
         for (label, stdout) in cases {
             assert_eq!(
-                judge(&stdout, RECEIVED),
+                judge(&stdout, LIVE_RECEIVED),
                 Err(Reason::CliAnswerUnrecognised),
                 "{label}"
             );
@@ -664,7 +665,7 @@ mod tests {
 
     #[test]
     fn non_object_roots_empty_stdout_and_trailing_tokens_void_the_read() {
-        assert!(judge(LIVE_COMPACT, RECEIVED).is_ok());
+        assert!(judge(LIVE_COMPACT, LIVE_RECEIVED).is_ok());
         let trimmed = LIVE_COMPACT
             .strip_suffix('\n')
             .expect("live fixture ends in a line feed");
@@ -690,7 +691,7 @@ mod tests {
         ];
         for stdout in cases {
             assert_eq!(
-                judge(&stdout, RECEIVED),
+                judge(&stdout, LIVE_RECEIVED),
                 Err(Reason::CliAnswerUnrecognised),
                 "{stdout:?}"
             );
@@ -806,7 +807,7 @@ mod tests {
     #[test]
     fn non_success_string_status_reports_windows_unavailable_without_retaining_error_text() {
         const SENTINEL: &str = "QX7-ANTIGRAVITY-SECRET-DIAGNOSTIC";
-        assert!(judge(LIVE_COMPACT, RECEIVED).is_ok());
+        assert!(judge(LIVE_COMPACT, LIVE_RECEIVED).is_ok());
 
         for status in ["ERROR", "FAILED", "UNAVAILABLE", "success", ""] {
             let without_command =
@@ -825,7 +826,7 @@ mod tests {
                 ("with null command", with_null_command),
             ] {
                 assert!(stdout.contains(SENTINEL), "{status} ({shape})");
-                let judged = judge(&stdout, RECEIVED);
+                let judged = judge(&stdout, LIVE_RECEIVED);
                 assert_eq!(
                     judged,
                     Err(Reason::CliReportsWindowsUnavailable),
