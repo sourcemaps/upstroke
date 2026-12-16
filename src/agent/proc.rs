@@ -3579,9 +3579,10 @@ mod termination {
             *word |= 1_u32 << (slot % BITS_PER_WORD);
         }
         // `subsec_micros` is below one million, so the second conversion
-        // cannot fail; a `Duration` past `time_t` is clamped, not refused.
+        // cannot fail; a `Duration` past `tv_sec`'s range is clamped, not
+        // refused.
         let mut remaining = libc::timeval {
-            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: saturating_tv_sec(timeout.as_secs()),
             tv_usec: libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0),
         };
         // SAFETY: `readfds` holds `slot / 32 + 1` words, so every bit below
@@ -3930,9 +3931,21 @@ mod termination {
         }
     }
 
+    /// Clamps `seconds` to the representable range of a Unix `tv_sec` field
+    /// (`i64` on 64-bit Unix and time64 targets, `i32` on legacy 32-bit Unix),
+    /// letting the field's concrete integer type choose the width.
+    fn saturating_tv_sec<T>(seconds: u64) -> T
+    where
+        T: TryFrom<u64> + TryFrom<i64> + From<i32>,
+    {
+        T::try_from(seconds)
+            .or_else(|_| T::try_from(i64::MAX))
+            .unwrap_or_else(|_| T::from(i32::MAX))
+    }
+
     fn rest_once(span: Duration) {
         let request = libc::timespec {
-            tv_sec: libc::time_t::try_from(span.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: saturating_tv_sec(span.as_secs()),
             tv_nsec: libc::c_long::from(span.subsec_nanos()),
         };
         // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
@@ -10570,6 +10583,23 @@ mod termination {
                 "a watchdog whose SIGKILL did not end its child waited for the child to end by \
                  itself instead of failing its test once its collection bound had passed: {ended}"
             );
+        }
+
+        #[test]
+        fn saturating_tv_sec_clamps_64_and_32_bit_widths() {
+            let i64_max = u64::try_from(i64::MAX).expect("i64::MAX fits in u64");
+            assert_eq!(saturating_tv_sec::<i64>(0), 0);
+            assert_eq!(saturating_tv_sec::<i64>(42), 42);
+            assert_eq!(saturating_tv_sec::<i64>(i64_max), i64::MAX);
+            assert_eq!(saturating_tv_sec::<i64>(i64_max + 1), i64::MAX);
+            assert_eq!(saturating_tv_sec::<i64>(u64::MAX), i64::MAX);
+
+            let i32_max = u64::try_from(i32::MAX).expect("i32::MAX fits in u64");
+            assert_eq!(saturating_tv_sec::<i32>(0), 0);
+            assert_eq!(saturating_tv_sec::<i32>(42), 42);
+            assert_eq!(saturating_tv_sec::<i32>(i32_max), i32::MAX);
+            assert_eq!(saturating_tv_sec::<i32>(i32_max + 1), i32::MAX);
+            assert_eq!(saturating_tv_sec::<i32>(u64::MAX), i32::MAX);
         }
     }
 }
