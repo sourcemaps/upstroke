@@ -47,6 +47,7 @@ and keep "max_parallel = 1 for a narrow stop" in the user documentation beside i
 `a9e88039`): this file first said the drained pipelines overshoot "by up to two invocations' spend"
 and stated the bound as "one invocation each". The witness the scope lens ran started four review
 passes after `budget_exceeded` at width three with two reviewers per task;
-`coordinator::tests::a_budget_stop_drains_live_pipelines_to_their_settlements_and_ends_budget_exceeded`
+`coordinator::tests::budget_halt::a_budget_stop_drains_live_pipelines_to_their_settlements_and_ends_budget_exceeded`
+(`src/engine/topology/coordinator/tests/budget_halt.rs:102`)
 asserts the same shape with one reviewer — each drained pipeline starts its review pass after the
 stop.

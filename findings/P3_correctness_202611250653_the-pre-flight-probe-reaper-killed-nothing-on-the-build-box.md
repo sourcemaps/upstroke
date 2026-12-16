@@ -21,7 +21,9 @@ guard: the change that next edits reclaimed_by_its_reaper (src/engine/topology/c
     -> the assertion that the reaper listed, killed and removed the probe container and listed again fails the test
 
 `engine::topology::coordinator::tests::a_resuming_incarnations_pre_flight_probe_container_is_killed_by_its_reaper_when_the_coordinator_dies_inside_it`
-(`src/engine/topology/coordinator.rs:21409` at `e1e39e97`) passes the dead coordinator's probe
+(`src/engine/topology/coordinator.rs:21409` at `e1e39e97`; now
+`engine::topology::coordinator::tests::reaper::a_resuming_incarnations_pre_flight_probe_container_is_killed_by_its_reaper_when_the_coordinator_dies_inside_it`
+at `src/engine/topology/coordinator/tests/reaper.rs:406`) passes the dead coordinator's probe
 container, as `expected`, to `reclaimed_by_its_reaper` (line 21057). Its assertion at line 21070
 compares `(calls.first(), calls.last(), of("kill"), of("rm"), calls.len())` with
 `(Some(&listing), Some(&listing), expected, expected, 2 + 2 * expected.len())`: with one expected

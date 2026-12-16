@@ -24,7 +24,7 @@ process groups.
     -> the accepted evidence observes one such death: one real coordinator death with three
        simple workers, whose processes disappeared. The Unix test
        `a_killed_coordinators_reapers_settle_its_pipelines_processes_under_r28_before_the_next_one_resumes_at_width_three`
-       (src/engine/topology/coordinator.rs:17258) has the same one-death shape
+       (src/engine/topology/coordinator/tests/hosted.rs:332) has the same one-death shape
     -> separate single-crash point fixtures each observe one real death, its R28 settlement and
        its recovery, and are credited case by case
     -> no record accepted for this requirement observes the physical state after a second or

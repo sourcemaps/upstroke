@@ -57,8 +57,10 @@ repairer found none in pre-lock or create by reading; that is not re-established
   engine::topology::coordinator::tests::a_kill_at_the_declines_synced_append_resumes_into_the_interrupted_terminal`,
   at #332's repaired source, head
   `c3e61996ef70050b72989a20e99dca8a1047cd56`: rc 101 (`row.log`). That test is #332's C10, which merged to
-  master on 2026-10-26 (`84992a1b6`) and sits at `src/engine/topology/coordinator.rs:13295` on `300bb20b2`
-  (this run itself was executed on #332's branch before that merge, not re-run on master here).
+  master on 2026-10-26 (`84992a1b6`), sat at `src/engine/topology/coordinator.rs:13295` on `300bb20b2`, and now
+  lives at `engine::topology::coordinator::tests::recovery::a_kill_at_the_declines_synced_append_resumes_into_the_interrupted_terminal`
+  (`src/engine/topology/coordinator/tests/recovery.rs:1656`; this run itself was executed on #332's branch before
+  that merge, not re-run on master here).
 - The run is built by the test scaffold and killed at the decline's synced append. Reaching the refusal below means
   C10's preceding assertions held; babysit's ruling (sha256 `e6792739…`) takes that as the scoped evidence that
   the handoff and the earlier sequence were crossed. Real recovery then refuses: the test panics at

@@ -18,7 +18,7 @@ what remains explicitly as P3 residual liveness, and it is filed deferred at tha
 
 ## Failure sequence
 
-    an F test of `src/engine/topology/coordinator.rs` is edited so that its cases no longer each run under a `BOUND` of their own
+    an F test of `src/engine/topology/coordinator/tests/{staging,boundaries}.rs` is edited so that its cases no longer each run under a `BOUND` of their own
     -> either several cases run under one `bounded` call, or a case that called `bounded` directly runs with no bound at all
     -> no test fails: nothing in the suite checks that each F case runs under a bound of its own
     -> under a shared bound, a slow runner fails the test while every case is still progressing, and a wedged case is
