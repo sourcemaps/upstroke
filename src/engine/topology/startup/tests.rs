@@ -810,6 +810,10 @@ impl rundir::RunDirHooks for ExportedErrorAt {
     }
 }
 
+// ===========================================================================
+// CLAIMS-cited census recovery tests
+// ===========================================================================
+
 /// The husk a creator leaves when it dies after publishing its owner record: the
 /// marker published, `run.lock` taken at P2 and released by the death, the
 /// private half created and the owner record published. The lock file is part
@@ -833,7 +837,9 @@ fn husk_its_creator_left_after_taking_the_run_lock<'a>(
 /// Gate 5's audit, row 87: `RunDir.RemovePrivateHusk`/before, recovered.
 ///
 /// The census that refuses at the private removal's before phase keeps the
-/// whole husk and says so (the test above); what that prefix is owed is the
+/// whole husk and says so (see
+/// `faults_and_order::a_husk_whose_private_half_cannot_be_removed_is_reported_and_the_census_continues`);
+/// what that prefix is owed is the
 /// **next** census, which the committed tests never ran. It reclaims the husk
 /// through the proof-token funnel, private half first, then the public
 /// directory with the marker last. No event log is involved.
