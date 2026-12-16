@@ -2026,9 +2026,10 @@ mod probe_identity_tests {
             let indent = &line[..line.len() - trimmed.len()];
             if trimmed.starts_with("mod probe_ordinal {")
                 || (trimmed == "#[cfg(test)]"
-                    && lines
-                        .get(index + 1)
-                        .is_some_and(|next| next.trim_start().starts_with("mod ")))
+                    && lines.get(index + 1).is_some_and(|next| {
+                        let next_code = next.split("//").next().unwrap_or(next).trim();
+                        next_code.starts_with("mod ") && next_code.ends_with('{')
+                    }))
             {
                 skipping_to = Some(format!("{indent}}}"));
                 index += 1;
@@ -2169,5 +2170,40 @@ mod probe_identity_tests {
             total_sites += calls;
         }
         assert_eq!(total_sites, 14, "the adapters' probe call sites moved");
+    }
+
+    #[test]
+    fn use_sites_counts_trailing_ordinals_after_out_of_line_tests_module() {
+        let source = include_str!("antigravity.rs");
+        let base_hits = use_sites(source);
+        assert_eq!(base_hits.len(), 2, "antigravity has two base probe sites");
+
+        let with_trailing = format!("{source}\nconst _: u32 = probe_ordinal::VERSION;\n");
+        let trailing_hits = use_sites(&with_trailing);
+        assert_eq!(
+            trailing_hits.len(),
+            base_hits.len() + 1,
+            "trailing `probe_ordinal::` reference after `#[cfg(test)] mod tests;` must be counted"
+        );
+        assert!(
+            trailing_hits
+                .iter()
+                .any(|site| site == "const _: u32 = probe_ordinal::VERSION;"),
+            "trailing reference missing from `use_sites`: {trailing_hits:?}"
+        );
+
+        let bare_out_of_line = "#[cfg(test)]\nmod tests;\nconst _: u32 = probe_ordinal::VERSION;\n";
+        assert_eq!(
+            use_sites(bare_out_of_line),
+            vec!["const _: u32 = probe_ordinal::VERSION;".to_owned()],
+            "semicolon-terminated `mod tests;` must not put `use_sites` into skip mode"
+        );
+
+        let inline_module = "#[cfg(test)]\nmod tests {\n    const _: u32 = probe_ordinal::VERSION;\n}\nconst _: u32 = probe_ordinal::HELP;\n";
+        assert_eq!(
+            use_sites(inline_module),
+            vec!["const _: u32 = probe_ordinal::HELP;".to_owned()],
+            "brace-delimited inline `#[cfg(test)] mod tests` must still be skipped while trailing code is scanned"
+        );
     }
 }

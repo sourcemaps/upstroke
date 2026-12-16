@@ -1368,11 +1368,22 @@ mod suite {
 
     #[test]
     fn antigravity_tests_fixtures_stay_outside_the_production_region() {
+        const EXPECTED_HEADER: &str = concat!(
+            "#![forbid(\n",
+            "    clippy::disallowed_methods,\n",
+            "    clippy::disallowed_types,\n",
+            "    clippy::disallowed_macros\n",
+            ")]",
+        );
+
         let source = include_str!("tests.rs");
-        let region = crate::effects::production_region(source);
-        assert!(
-            !region.contains("ScriptedAgy") && !region.contains("mod suite"),
-            "extracted Antigravity test fixtures leaked into `effects::production_region`"
+        let region = crate::effects::production_region(source).replace("\r\n", "\n");
+        assert_eq!(
+            region.trim(),
+            EXPECTED_HEADER,
+            "the entire `effects::production_region` of `antigravity/tests.rs` must consist \
+             solely of the `#![forbid(...)]` fence header with zero fixtures or items above \
+             `#[cfg(test)] mod suite`"
         );
         let code = crate::effects::production_code(source);
         assert!(
@@ -1381,92 +1392,30 @@ mod suite {
              (the `#![forbid(...)]` fence) so `census_returns_the_only_token_that_reaches_a_consumer` \
              still counts it"
         );
+
         let normalized = source.replace("\r\n", "\n");
         let unguarded = normalized.replacen("#[cfg(test)]\nmod suite {", "mod suite {", 1);
         assert_ne!(
             unguarded, normalized,
             "inner `#[cfg(test)]` guard marker must be present"
         );
-        assert!(
-            crate::effects::production_region(&unguarded).contains("ScriptedAgy"),
-            "positive control: removing the inner `#[cfg(test)]` guard exposes fixtures to \
-             production scans"
+        assert_ne!(
+            crate::effects::production_region(&unguarded).trim(),
+            EXPECTED_HEADER,
+            "positive control: removing the inner `#[cfg(test)]` guard leaks test code into \
+             `production_region`"
         );
-    }
 
-    #[test]
-    fn out_of_line_tests_declaration_does_not_put_use_sites_in_skip_mode() {
-        fn scan_probe_ordinals(source: &str) -> Vec<&str> {
-            let lines: Vec<&str> = source.lines().collect();
-            let mut kept = Vec::new();
-            let mut skipping_to: Option<String> = None;
-            for (index, line) in lines.iter().enumerate() {
-                if let Some(closing) = &skipping_to {
-                    if *line == closing.as_str() {
-                        skipping_to = None;
-                    }
-                    continue;
-                }
-                let trimmed = line.trim_start();
-                let indent = line
-                    .strip_suffix(trimmed)
-                    .expect("trimmed is a suffix of line");
-                if trimmed.starts_with("mod probe_ordinal {")
-                    || (trimmed == "#[cfg(test)]"
-                        && lines
-                            .get(index + 1)
-                            .is_some_and(|next| next.trim_start().starts_with("mod ")))
-                {
-                    skipping_to = Some(format!("{indent}}}"));
-                    continue;
-                }
-                if trimmed.contains("probe_ordinal::")
-                    && !trimmed.starts_with("//")
-                    && !trimmed.starts_with('*')
-                {
-                    kept.push(trimmed);
-                }
-            }
-            kept
-        }
-
-        let source = include_str!("../antigravity.rs");
-        let lines: Vec<&str> = source.lines().collect();
-        assert!(
-            !lines.windows(2).any(|pair| {
-                pair.first()
-                    .is_some_and(|line| line.trim_start() == "#[cfg(test)]")
-                    && pair.get(1).is_some_and(|next| {
-                        let next_trimmed = next.trim_start();
-                        next_trimmed.starts_with("mod ") && next_trimmed.ends_with(';')
-                    })
-            }),
-            "separating `#[cfg(test)]` from `mod tests;` keeps \
-             `adapter::probe_identity_tests::use_sites` from entering skip mode on a \
-             semicolon-terminated declaration"
+        let hoisted_fixture = normalized.replacen(
+            "#[cfg(test)]\nmod suite {",
+            "const VERDICT: &str = \"{}\";\n\n#[cfg(test)]\nmod suite {",
+            1,
         );
-        let base_hits = scan_probe_ordinals(source).len();
-        let with_trailing = format!("{source}\nconst _: u32 = probe_ordinal::VERSION;\n");
-        assert_eq!(
-            scan_probe_ordinals(&with_trailing).len(),
-            base_hits + 1,
-            "a trailing `probe_ordinal::` reference after `mod tests;` must still be counted"
-        );
-        let normalized = source.replace("\r\n", "\n");
-        let (before, after_cfg) = normalized
-            .split_once("\n#[cfg(test)]\n")
-            .expect("antigravity.rs declares `#[cfg(test)]`");
-        let (_, after_mod) = after_cfg
-            .split_once("mod tests;")
-            .expect("antigravity.rs declares `mod tests;`");
-        let collapsed = format!(
-            "{before}\n#[cfg(test)]\nmod tests;{after_mod}\nconst _: u32 = probe_ordinal::VERSION;\n"
-        );
-        assert_eq!(
-            scan_probe_ordinals(&collapsed).len(),
-            base_hits,
-            "positive control: removing the separator comments collapses `#[cfg(test)]` onto \
-             `mod tests;` and hides the trailing ordinal reference"
+        assert_ne!(
+            crate::effects::production_region(&hoisted_fixture).trim(),
+            EXPECTED_HEADER,
+            "positive control: hoisting any fixture above `#[cfg(test)] mod suite` leaks it \
+             into `production_region`"
         );
     }
 }

@@ -813,7 +813,4 @@ fn denied_name(denied: &DeniedAction) -> String {
 }
 
 #[cfg(test)]
-// Out-of-line tests live in `src/agent/antigravity/tests.rs`; this comment
-// keeps `agent::adapter::probe_identity_tests::use_sites` from treating the
-// semicolon-terminated `mod tests;` declaration as a brace-delimited block.
 mod tests;
