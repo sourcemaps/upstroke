@@ -44,9 +44,9 @@ guard: the owner's decision on what the engine's own Git, Docker and process-tab
   again at `d431d220` for this record.
 
 **They sit outside the runner on purpose:** the process-start census records the Docker client,
-engine Git and the manager's Git as "deliberately NOT routed" (`src/runner/contract.rs:1723`,
-`:1737`, `:1751-1752`), and the `/bin/ps` query as "a kernel query inside the reaper, not a CLI or a
-gate" (`:1684-1687`).
+engine Git and the manager's Git as "deliberately NOT routed" (`src/runner/contract/tests/censuses.rs:315`,
+`:329`, `:344`), and the `/bin/ps` query as "a kernel query inside the reaper, not a CLI or a
+gate" (`:277-279`).
 
 ## Why P3 security-trust
 
@@ -67,6 +67,6 @@ Graded by ruling r114, at the grade the note proposed.
 
 ## What the change that takes this up should do
 
-- These children stay outside the runner, as the census has them (`src/runner/contract.rs:1723`,
-  `:1737`, `:1752`).
+- These children stay outside the runner, as the census has them (`src/runner/contract/tests/censuses.rs:315`,
+  `:329`, `:344`).
 - The design says what they inherit.

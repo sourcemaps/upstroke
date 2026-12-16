@@ -40,7 +40,7 @@ The gap is still there. `ProcessSite` has only `Spawn` and `Terminate`
 containment point, for every role, is hooked at `SPAWN_SITE`
 (`src/runner/contract.rs:486`, `:521`). The census
 `runner::contract::tests::the_spawn_site_files_every_role_under_one_context_and_the_count_says_which`
-(`src/runner/contract.rs:1295`) still asserts the site's adjacency and fault row and that exactly
+(`src/runner/contract/tests.rs:158`) still asserts the site's adjacency and fault row and that exactly
 `probe(shell)` and `probe(claude-code)` spawn outside the context the site names. That test keeps
 the gap from growing; it does not close it.
 
