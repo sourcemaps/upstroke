@@ -380,12 +380,22 @@ impl<'a> EventLogAnswers<'a> {
         Self::with_poll(dir, budget, Self::DEFAULT_POLL, sleeper)
     }
 
+    /// Builds a detached answer source with an explicit poll interval.
+    ///
+    /// A zero `poll` interval is normalized to [`Self::DEFAULT_POLL`] so a
+    /// positive wait `budget` always advances toward expiry instead of looping
+    /// indefinitely.
     pub fn with_poll(
         dir: PathBuf,
         budget: Duration,
         poll: Duration,
         sleeper: &'a dyn Sleeper,
     ) -> Self {
+        let poll = if poll.is_zero() {
+            Self::DEFAULT_POLL
+        } else {
+            poll
+        };
         Self {
             dir,
             poll,
@@ -928,6 +938,198 @@ mod tests {
             Answer::Answered {
                 text: "opaque cursors".to_owned()
             }
+        );
+    }
+
+    #[derive(Default)]
+    struct RecordingSleeper(std::cell::RefCell<Vec<Duration>>);
+
+    impl RecordingSleeper {
+        fn sleeps(&self) -> Vec<Duration> {
+            self.0.borrow().clone()
+        }
+    }
+
+    impl Sleeper for RecordingSleeper {
+        fn sleep(&self, duration: Duration) {
+            self.0.borrow_mut().push(duration);
+        }
+    }
+
+    #[test]
+    fn positive_budget_expires_with_a_zero_poll_interval() {
+        #[derive(Default)]
+        struct BoundedSleeper(std::cell::Cell<u32>, std::cell::RefCell<Vec<Duration>>);
+
+        impl Sleeper for BoundedSleeper {
+            fn sleep(&self, duration: Duration) {
+                let calls = self.0.get() + 1;
+                self.0.set(calls);
+                assert!(calls <= 4, "poll {calls}, wait {duration:?}, budget 1ns");
+                self.1.borrow_mut().push(duration);
+            }
+        }
+
+        let tree = scratch("zero-poll-budget");
+        let dir = tree.path().to_path_buf();
+        let question = Question {
+            id: QuestionId::from("q-488-budget"),
+            kind: QuestionKind::Clarify,
+            affected_tasks: vec![],
+            context: "Budget check".into(),
+            options: vec![],
+        };
+        for poll in [Duration::from_nanos(1), Duration::ZERO] {
+            let sleeper = BoundedSleeper::default();
+            let source =
+                EventLogAnswers::with_poll(dir.clone(), Duration::from_nanos(1), poll, &sleeper);
+            assert_eq!(
+                source.resolve(&question).expect("read fixture"),
+                Answer::Unanswered
+            );
+            assert_eq!(
+                *sleeper.1.borrow(),
+                vec![Duration::from_nanos(1)],
+                "poll {poll:?} with 1ns budget should sleep 1ns once and expire"
+            );
+        }
+    }
+
+    #[test]
+    fn a_zero_poll_interval_falls_back_to_default_poll_and_spends_the_budget() {
+        let tree = scratch("zero-poll-fallback");
+        let dir = tree.path().to_path_buf();
+
+        let ten_secs = RecordingSleeper::default();
+        let answers = EventLogAnswers::with_poll(
+            dir.clone(),
+            Duration::from_secs(10),
+            Duration::ZERO,
+            &ten_secs,
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 10s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            ten_secs.sleeps(),
+            vec![EventLogAnswers::DEFAULT_POLL, EventLogAnswers::DEFAULT_POLL]
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve after expiry"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            ten_secs.sleeps().len(),
+            2,
+            "spent budget stays exhausted on subsequent calls"
+        );
+
+        let seven_secs = RecordingSleeper::default();
+        let answers = EventLogAnswers::with_poll(
+            dir.clone(),
+            Duration::from_secs(7),
+            Duration::ZERO,
+            &seven_secs,
+        );
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 7s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            seven_secs.sleeps(),
+            vec![EventLogAnswers::DEFAULT_POLL, Duration::from_secs(2)]
+        );
+
+        let zero_budget = RecordingSleeper::default();
+        let answers =
+            EventLogAnswers::with_poll(dir.clone(), Duration::ZERO, Duration::ZERO, &zero_budget);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 0s"),
+            Answer::Unanswered
+        );
+        assert!(zero_budget.sleeps().is_empty());
+
+        struct RecordingArrivingSleeper {
+            dir: std::path::PathBuf,
+            id: QuestionId,
+            record: AnswerRecord,
+            after: std::cell::Cell<usize>,
+            sleeps: std::cell::RefCell<Vec<Duration>>,
+        }
+
+        impl Sleeper for RecordingArrivingSleeper {
+            fn sleep(&self, duration: Duration) {
+                self.sleeps.borrow_mut().push(duration);
+                let remaining = self.after.get();
+                if remaining == 0 {
+                    return;
+                }
+                self.after.set(remaining - 1);
+                if remaining == 1 {
+                    write_answer(&self.dir, &self.id, &self.record)
+                        .expect("publish the arriving answer");
+                }
+            }
+        }
+
+        let arriving = RecordingArrivingSleeper {
+            dir: dir.clone(),
+            id: question().id,
+            record: AnswerRecord::unattributed(Answer::Answered {
+                text: "arrived under fallback poll".to_owned(),
+            }),
+            after: std::cell::Cell::new(2),
+            sleeps: std::cell::RefCell::new(Vec::new()),
+        };
+        let answers =
+            EventLogAnswers::with_poll(dir, Duration::from_secs(20), Duration::ZERO, &arriving);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve arriving"),
+            Answer::Answered {
+                text: "arrived under fallback poll".to_owned()
+            }
+        );
+        assert_eq!(
+            *arriving.sleeps.borrow(),
+            vec![EventLogAnswers::DEFAULT_POLL, EventLogAnswers::DEFAULT_POLL]
+        );
+        let unanswered = Question {
+            id: QuestionId::from("q-488-unanswered"),
+            ..question()
+        };
+        assert_eq!(
+            answers.resolve(&unanswered).expect("resolve remainder"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            *arriving.sleeps.borrow(),
+            vec![
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+                EventLogAnswers::DEFAULT_POLL,
+            ]
+        );
+    }
+
+    #[test]
+    fn event_log_answers_new_polls_at_the_five_second_default_interval() {
+        let tree = scratch("default-poll-interval");
+        let dir = tree.path().to_path_buf();
+        let recording = RecordingSleeper::default();
+        let answers = EventLogAnswers::new(dir, Duration::from_secs(12), &recording);
+        assert_eq!(
+            answers.resolve(&question()).expect("resolve 12s"),
+            Answer::Unanswered
+        );
+        assert_eq!(
+            recording.sleeps(),
+            vec![
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+            ]
         );
     }
 
