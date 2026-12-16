@@ -3,8 +3,21 @@
 
 const childProcess = require('child_process');
 const fs = require('fs');
+const moduleApi = require('module');
 const os = require('os');
 const path = require('path');
+
+function getRealScriptPath() {
+  try {
+    return fs.realpathSync(__filename);
+  } catch (_err) {
+    return __filename;
+  }
+}
+
+function shouldForwardSignalToChild(platform, signal) {
+  return !(platform === 'win32' && signal === 'SIGINT');
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -242,10 +255,16 @@ function resolveBinaryPath(
     throw err;
   }
 
+  const realScriptPath = getRealScriptPath();
+  const realScriptDir = path.dirname(realScriptPath);
+
   const manifestSpecifier = `${entry.packageName}/package.json`;
   let platformPkgJsonPath;
   try {
-    platformPkgJsonPath = resolveFn(manifestSpecifier);
+    platformPkgJsonPath =
+      resolveFn === require.resolve && realScriptPath !== __filename
+        ? moduleApi.createRequire(realScriptPath).resolve(manifestSpecifier)
+        : resolveFn(manifestSpecifier);
   } catch (cause) {
     const err = new Error(formatMissingBinaryMessage(platform, arch, entry, cause));
     err.code = cause && typeof cause.code === 'string' ? cause.code : 'MODULE_NOT_FOUND';
@@ -263,7 +282,7 @@ function resolveBinaryPath(
 
   let resolvedRootPackageJsonPath;
   if (rootPackageJsonPath === undefined) {
-    resolvedRootPackageJsonPath = path.resolve(__dirname, '..', 'package.json');
+    resolvedRootPackageJsonPath = path.resolve(realScriptDir, '..', 'package.json');
   } else if (typeof rootPackageJsonPath === 'string' && rootPackageJsonPath.length > 0) {
     resolvedRootPackageJsonPath = rootPackageJsonPath;
   } else {
@@ -283,22 +302,25 @@ function resolveBinaryPath(
     throw err;
   }
 
-  let pinnedOptionalVersion = null;
-  if (
-    isPlainObject(rootPkg.optionalDependencies) &&
-    hasOwn(rootPkg.optionalDependencies, entry.packageName) &&
-    rootPkg.optionalDependencies[entry.packageName] !== undefined
-  ) {
-    const rawPinned = rootPkg.optionalDependencies[entry.packageName];
-    if (typeof rawPinned !== 'string' || rawPinned.trim().length === 0) {
-      const err = new Error(
-        `upstroke: invalid root package manifest at "${resolvedRootPackageJsonPath}": optionalDependencies["${entry.packageName}"] must be a non-empty string.`
-      );
-      err.code = 'UPSTROKE_INVALID_MANIFEST';
-      throw err;
-    }
-    pinnedOptionalVersion = rawPinned;
+  if (!isPlainObject(rootPkg.optionalDependencies)) {
+    const err = new Error(
+      `upstroke: invalid root package manifest at "${resolvedRootPackageJsonPath}": missing object "optionalDependencies".`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
   }
+
+  const rawPinned = hasOwn(rootPkg.optionalDependencies, entry.packageName)
+    ? rootPkg.optionalDependencies[entry.packageName]
+    : undefined;
+  if (typeof rawPinned !== 'string' || rawPinned.trim().length === 0) {
+    const err = new Error(
+      `upstroke: invalid root package manifest at "${resolvedRootPackageJsonPath}": missing or invalid optionalDependencies["${entry.packageName}"] (expected non-empty string).`
+    );
+    err.code = 'UPSTROKE_INVALID_MANIFEST';
+    throw err;
+  }
+  const pinnedOptionalVersion = rawPinned;
 
   if (platformPkg.name !== undefined && platformPkg.name !== entry.packageName) {
     const err = new Error(
@@ -329,7 +351,7 @@ function resolveBinaryPath(
     throw err;
   }
 
-  if (pinnedOptionalVersion !== null && platformPkg.version !== pinnedOptionalVersion) {
+  if (platformPkg.version !== pinnedOptionalVersion) {
     const err = new Error(
       formatVersionMismatchMessage({
         entry,
@@ -404,6 +426,9 @@ function main() {
   }
 
   function forwardSignalToChild(sig) {
+    if (!shouldForwardSignalToChild(process.platform, sig)) {
+      return;
+    }
     if (
       settled ||
       !child ||
@@ -522,6 +547,7 @@ module.exports = {
   resolveBinaryPath,
   formatMissingBinaryMessage,
   formatVersionMismatchMessage,
+  shouldForwardSignalToChild,
 };
 
 if (require.main === module) {

@@ -105,18 +105,30 @@ For unattended runs, use one of these alternatives:
 - **Windows:** Node.js on Windows does not forward POSIX `SIGTERM` (or `SIGINT` sent via
   `process.kill` or `kill -TERM <node_pid>`) to JavaScript signal handlers; sending `SIGTERM` or
   `SIGINT` to the launcher PID forcibly terminates the launcher without forwarding a clean shutdown
-  request to the native child. For a clean shutdown on Windows, use console `Ctrl-C`
-  (`CTRL_C_EVENT`) in the attached console or invoke and signal the native `upstroke.exe` binary
-  directly (any terminated run can be resumed with `upstroke resume <run-id>`).
+  request to the native child. For a clean shutdown on Windows, press console `Ctrl-C`
+  (`CTRL_C_EVENT`) in the attached console — Windows delivers `CTRL_C_EVENT` directly to the
+  attached `upstroke.exe` child while the launcher stays alive (without forcibly terminating the
+  child via `child.kill('SIGINT')`) and waits for `upstroke.exe` to finish shutting down and exit —
+  or invoke and signal the native `upstroke.exe` binary directly (any terminated run can be resumed
+  with `upstroke resume <run-id>`).
 
-## Non-UTF-8 Unix path arguments
+## Unix Node.js launcher limitations
 
-Because the npm launcher runs under Node.js, Unix command-line arguments containing invalid UTF-8
-byte sequences are lossily decoded into Unicode replacement characters (`U+FFFD`) by Node.js in
-`process.argv` before JavaScript executes. Callers passing non-UTF-8 Unix paths should invoke the
-platform package's native `upstroke` binary directly, or install natively via Cargo
-(`cargo install upstroke --locked`) or
-[GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
+Because the npm launcher runs under Node.js and spawns the native binary as a child process, two
+Unix-specific limitations apply when invoking `upstroke` through the npm shim:
+
+- **Non-UTF-8 Unix arguments and environment variables:** Node.js lossily decodes invalid UTF-8 byte
+  sequences into Unicode replacement characters (`U+FFFD`) in both `process.argv` (command-line
+  arguments) and `process.env` (environment variables, including path-valued variables such as
+  `HOME` and `TMPDIR` that the native engine reads as raw OS strings) before JavaScript executes.
+- **Inherited non-standard file descriptors:** The launcher spawns the native binary with
+  `stdio: 'inherit'`, forwarding only `stdin`, `stdout`, and `stderr` (fds 0–2). Extra inherited
+  file descriptors beyond standard streams (such as fd 3 accessed via `/dev/fd/3` or shell process
+  substitution `<(...)`) are not forwarded to the child process and fail to open (for example with
+  `ENOENT`).
+- **Workaround:** Invoke the platform package's native `upstroke` binary directly, or install
+  natively via Cargo (`cargo install upstroke --locked`) or
+  [GitHub Releases](https://github.com/sourcemaps/upstroke/releases).
 
 ## Links and license
 

@@ -220,6 +220,9 @@ function createShimFixture(tempRoot, stubJsSource) {
         name: 'upstroke',
         version: '0.0.0-test',
         bin: { upstroke: 'bin/upstroke.js' },
+        optionalDependencies: {
+          [hostPlatform.packageName]: '0.0.0-test',
+        },
       },
       null,
       2
@@ -1323,7 +1326,11 @@ test('resolveBinaryPath enforces optionalDependencies pin, manifest validity, an
     // 1. Mismatch against root version throws UPSTROKE_VERSION_MISMATCH with formatVersionMismatchMessage.
     fs.writeFileSync(
       rootPkgPath,
-      JSON.stringify({ name: 'upstroke', version: '0.2.0' }),
+      JSON.stringify({
+        name: 'upstroke',
+        version: '0.2.0',
+        optionalDependencies: { [entry.packageName]: '0.2.0' },
+      }),
       'utf8'
     );
     fs.writeFileSync(
@@ -1384,6 +1391,83 @@ test('resolveBinaryPath enforces optionalDependencies pin, manifest validity, an
         return true;
       }
     );
+
+    // 2b. Missing optionalDependencies object, missing entry.packageName key, or empty/non-string
+    // pin each throw UPSTROKE_INVALID_MANIFEST even when root.version === platform.version.
+    for (const badOptionalDeps of [undefined, null, [], '0.2.0']) {
+      const rootManifest = { name: 'upstroke', version: '0.2.0' };
+      if (badOptionalDeps !== undefined) {
+        rootManifest.optionalDependencies = badOptionalDeps;
+      }
+      fs.writeFileSync(rootPkgPath, JSON.stringify(rootManifest), 'utf8');
+      assert.throws(
+        () =>
+          shim.resolveBinaryPath({
+            platform: 'linux',
+            arch: 'x64',
+            resolve: resolvePlatformManifest,
+            rootPackageJsonPath: rootPkgPath,
+          }),
+        (err) => {
+          assert.strictEqual(err.code, 'UPSTROKE_INVALID_MANIFEST');
+          assert.ok(err.message.includes(rootPkgPath), err.message);
+          assert.ok(err.message.includes('optionalDependencies'), err.message);
+          return true;
+        }
+      );
+    }
+
+    fs.writeFileSync(
+      rootPkgPath,
+      JSON.stringify({
+        name: 'upstroke',
+        version: '0.2.0',
+        optionalDependencies: { '@upstroke/cli-darwin-arm64': '0.2.0' },
+      }),
+      'utf8'
+    );
+    assert.throws(
+      () =>
+        shim.resolveBinaryPath({
+          platform: 'linux',
+          arch: 'x64',
+          resolve: resolvePlatformManifest,
+          rootPackageJsonPath: rootPkgPath,
+        }),
+      (err) => {
+        assert.strictEqual(err.code, 'UPSTROKE_INVALID_MANIFEST');
+        assert.ok(err.message.includes(rootPkgPath), err.message);
+        assert.ok(err.message.includes(entry.packageName), err.message);
+        return true;
+      }
+    );
+
+    for (const badPin of ['', '   ', 123, null, {}]) {
+      fs.writeFileSync(
+        rootPkgPath,
+        JSON.stringify({
+          name: 'upstroke',
+          version: '0.2.0',
+          optionalDependencies: { [entry.packageName]: badPin },
+        }),
+        'utf8'
+      );
+      assert.throws(
+        () =>
+          shim.resolveBinaryPath({
+            platform: 'linux',
+            arch: 'x64',
+            resolve: resolvePlatformManifest,
+            rootPackageJsonPath: rootPkgPath,
+          }),
+        (err) => {
+          assert.strictEqual(err.code, 'UPSTROKE_INVALID_MANIFEST');
+          assert.ok(err.message.includes(rootPkgPath), err.message);
+          assert.ok(err.message.includes(entry.packageName), err.message);
+          return true;
+        }
+      );
+    }
 
     // 3. Invalid platform package name or missing version fails closed with UPSTROKE_INVALID_MANIFEST.
     fs.writeFileSync(
@@ -1461,5 +1545,509 @@ test('resolveBinaryPath enforces optionalDependencies pin, manifest validity, an
         return true;
       }
     );
+  });
+});
+
+test(
+  'missing optionalDependencies pin in root package fails closed without running ancestor binary',
+  hostPlatform ? {} : { skip: `Unsupported host platform ${process.platform} ${process.arch}` },
+  () => {
+    withTempDirSync('upstroke-shim-missing-pin-', (tmpDir) => {
+      // Ancestor node_modules holds a same-version 0.2.0 platform package whose
+      // stub would print UNPINNED_BINARY_EXECUTED and exit 0 if ever spawned.
+      const ancestorPlatDir = path.join(
+        tmpDir,
+        'node_modules',
+        ...hostPlatform.packageName.split('/')
+      );
+      const ancestorPlatBinDir = path.join(ancestorPlatDir, 'bin');
+      fs.mkdirSync(ancestorPlatBinDir, { recursive: true });
+
+      fs.writeFileSync(
+        path.join(ancestorPlatDir, 'package.json'),
+        `${JSON.stringify(
+          {
+            name: hostPlatform.packageName,
+            version: '0.2.0',
+            os: [hostPlatform.os],
+            cpu: [hostPlatform.cpu],
+          },
+          null,
+          2
+        )}\n`,
+        'utf8'
+      );
+
+      const ancestorPlatBinPath = path.join(ancestorPlatBinDir, hostPlatform.binaryName);
+      const stubSource = [
+        "'use strict';",
+        'process.stdout.write("UNPINNED_BINARY_EXECUTED\\n");',
+        'process.exit(0);',
+        '',
+      ].join('\n');
+
+      let leadingArgs = [];
+      if (IS_WIN32) {
+        fs.copyFileSync(process.execPath, ancestorPlatBinPath);
+        const stubScriptPath = path.join(tmpDir, 'unpinned-stub.cjs');
+        fs.writeFileSync(stubScriptPath, stubSource, 'utf8');
+        leadingArgs = [stubScriptPath];
+      } else {
+        fs.writeFileSync(ancestorPlatBinPath, `#!/usr/bin/env node\n${stubSource}`, {
+          encoding: 'utf8',
+          mode: 0o755,
+        });
+        fs.chmodSync(ancestorPlatBinPath, 0o755);
+      }
+
+      // Nested app holds upstroke 0.2.0 with hostPlatform.packageName omitted
+      // from optionalDependencies.
+      const appDir = path.join(tmpDir, 'app');
+      const nestedUpstrokeDir = path.join(appDir, 'node_modules', 'upstroke');
+      const nestedBinDir = path.join(nestedUpstrokeDir, 'bin');
+      fs.mkdirSync(nestedBinDir, { recursive: true });
+
+      const copiedShimPath = path.join(nestedBinDir, 'upstroke.js');
+      fs.copyFileSync(SHIM_PATH, copiedShimPath);
+      if (!IS_WIN32) {
+        fs.chmodSync(copiedShimPath, 0o755);
+      }
+
+      const otherEntry = platformsManifest.find((p) => p.packageName !== hostPlatform.packageName);
+      assert.ok(otherEntry);
+      fs.writeFileSync(
+        path.join(nestedUpstrokeDir, 'package.json'),
+        `${JSON.stringify(
+          {
+            name: 'upstroke',
+            version: '0.2.0',
+            bin: { upstroke: 'bin/upstroke.js' },
+            optionalDependencies: {
+              [otherEntry.packageName]: '0.2.0',
+            },
+          },
+          null,
+          2
+        )}\n`,
+        'utf8'
+      );
+
+      const result = runShimSync(copiedShimPath, leadingArgs, {
+        cwd: appDir,
+        env: buildCleanEnv(),
+      });
+
+      assert.strictEqual(result.signal, null);
+      assert.strictEqual(
+        result.status,
+        1,
+        `Expected exit code 1 when optionalDependencies pin is missing, got ${result.status} (stdout=${JSON.stringify(result.stdout)}, stderr=${JSON.stringify(result.stderr)})`
+      );
+      assert.strictEqual(
+        result.stdout,
+        '',
+        `Unpinned ancestor binary must never execute, got stdout=${JSON.stringify(result.stdout)}`
+      );
+      assert.ok(result.stderr.includes('optionalDependencies'), result.stderr);
+      assert.ok(result.stderr.includes(hostPlatform.packageName), result.stderr);
+      assert.match(result.stderr, /missing or invalid/i);
+    });
+  }
+);
+
+test(
+  'POSIX .bin symlink under node --preserve-symlinks-main resolves both hoisted and nested platform packages',
+  IS_WIN32 || !hostPlatform
+    ? { skip: 'POSIX symlink resolution test is skipped on win32 or unsupported platforms' }
+    : {},
+  () => {
+    for (const layout of ['hoisted', 'nested']) {
+      withTempDirSync(`upstroke-shim-symlink-${layout}-`, (tmpDir) => {
+        const nodeModulesDir = path.join(tmpDir, 'node_modules');
+        const dotBinDir = path.join(nodeModulesDir, '.bin');
+        const upstrokeDir = path.join(nodeModulesDir, 'upstroke');
+        const upstrokeBinDir = path.join(upstrokeDir, 'bin');
+        fs.mkdirSync(dotBinDir, { recursive: true });
+        fs.mkdirSync(upstrokeBinDir, { recursive: true });
+
+        const copiedShimPath = path.join(upstrokeBinDir, 'upstroke.js');
+        fs.copyFileSync(SHIM_PATH, copiedShimPath);
+        fs.chmodSync(copiedShimPath, 0o755);
+
+        fs.writeFileSync(
+          path.join(upstrokeDir, 'package.json'),
+          `${JSON.stringify(
+            {
+              name: 'upstroke',
+              version: '0.2.0',
+              bin: { upstroke: 'bin/upstroke.js' },
+              optionalDependencies: {
+                [hostPlatform.packageName]: '0.2.0',
+              },
+            },
+            null,
+            2
+          )}\n`,
+          'utf8'
+        );
+
+        const platBaseNodeModules =
+          layout === 'hoisted' ? nodeModulesDir : path.join(upstrokeDir, 'node_modules');
+        const platDir = path.join(platBaseNodeModules, ...hostPlatform.packageName.split('/'));
+        const platBinDir = path.join(platDir, 'bin');
+        fs.mkdirSync(platBinDir, { recursive: true });
+
+        fs.writeFileSync(
+          path.join(platDir, 'package.json'),
+          `${JSON.stringify(
+            {
+              name: hostPlatform.packageName,
+              version: '0.2.0',
+              os: [hostPlatform.os],
+              cpu: [hostPlatform.cpu],
+            },
+            null,
+            2
+          )}\n`,
+          'utf8'
+        );
+
+        const platBinPath = path.join(platBinDir, hostPlatform.binaryName);
+        const marker = `SYMLINK_OK_${layout.toUpperCase()}`;
+        const stubSource = [
+          '#!/usr/bin/env node',
+          "'use strict';",
+          `process.stdout.write(${JSON.stringify(`${marker}\n`)});`,
+          'process.exit(0);',
+          '',
+        ].join('\n');
+        fs.writeFileSync(platBinPath, stubSource, { encoding: 'utf8', mode: 0o755 });
+        fs.chmodSync(platBinPath, 0o755);
+
+        const symlinkPath = path.join(dotBinDir, 'upstroke');
+        fs.symlinkSync('../upstroke/bin/upstroke.js', symlinkPath);
+
+        const result = spawnSync(process.execPath, ['--preserve-symlinks-main', symlinkPath], {
+          cwd: tmpDir,
+          env: buildCleanEnv(),
+          encoding: 'utf8',
+          timeout: CHILD_TIMEOUT_MS,
+          killSignal: 'SIGKILL',
+        });
+
+        assert.strictEqual(
+          result.error,
+          undefined,
+          `Symlink (${layout}) child errored: ${result.error ? result.error.message : ''}`
+        );
+        assert.strictEqual(result.signal, null);
+        assert.strictEqual(
+          result.status,
+          0,
+          `Expected exit 0 for ${layout} layout under --preserve-symlinks-main, got ${result.status} (stderr=${JSON.stringify(result.stderr)})`
+        );
+        assert.strictEqual(result.stdout.trim(), marker);
+        assert.strictEqual(result.stderr, '');
+      });
+    }
+  }
+);
+
+test('shouldForwardSignalToChild suppresses only SIGINT on win32', () => {
+  assert.strictEqual(shim.shouldForwardSignalToChild('win32', 'SIGINT'), false);
+  assert.strictEqual(shim.shouldForwardSignalToChild('win32', 'SIGTERM'), true);
+  assert.strictEqual(shim.shouldForwardSignalToChild('linux', 'SIGINT'), true);
+  assert.strictEqual(shim.shouldForwardSignalToChild('darwin', 'SIGINT'), true);
+  assert.strictEqual(shim.shouldForwardSignalToChild('linux', 'SIGTERM'), true);
+  assert.strictEqual(shim.shouldForwardSignalToChild('linux', 'SIGHUP'), true);
+  assert.strictEqual(shim.shouldForwardSignalToChild('linux', 'SIGQUIT'), true);
+});
+
+test('win32 main() waits for child on post-spawn SIGINT, forwards SIGTERM, and exits early on pre-spawn or no-PID SIGINT', async () => {
+  await withTempDir('upstroke-shim-win32-ctrl-c-', async (tmpDir) => {
+    const winEntry = shim.lookupPlatform('win32', 'x64');
+    assert.ok(winEntry);
+
+    const pkgRoot = path.join(tmpDir, 'upstroke win32 fixture');
+    const binDir = path.join(pkgRoot, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+
+    const copiedShimPath = path.join(binDir, 'upstroke.js');
+    fs.copyFileSync(SHIM_PATH, copiedShimPath);
+    if (!IS_WIN32) {
+      fs.chmodSync(copiedShimPath, 0o755);
+    }
+
+    fs.writeFileSync(
+      path.join(pkgRoot, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'upstroke',
+          version: '0.0.0-test',
+          bin: { upstroke: 'bin/upstroke.js' },
+          optionalDependencies: {
+            [winEntry.packageName]: '0.0.0-test',
+          },
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    );
+
+    const platPkgDir = path.join(pkgRoot, 'node_modules', ...winEntry.packageName.split('/'));
+    const platBinDir = path.join(platPkgDir, 'bin');
+    fs.mkdirSync(platBinDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(platPkgDir, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: winEntry.packageName,
+          version: '0.0.0-test',
+          os: [winEntry.os],
+          cpu: [winEntry.cpu],
+        },
+        null,
+        2
+      )}\n`,
+      'utf8'
+    );
+
+    fs.writeFileSync(path.join(platBinDir, winEntry.binaryName), 'fake-win32-exe', 'utf8');
+
+    // Case 1: Post-spawn SIGINT on win32 does not call child.kill('SIGINT'),
+    // keeps the launcher alive until the child exits on its own, then exits 0.
+    const postSigintReport = path.join(tmpDir, 'post-sigint-report.json');
+    const postSigintHook = [
+      "import childProcess from 'node:child_process';",
+      "import { EventEmitter } from 'node:events';",
+      "import fs from 'node:fs';",
+      "Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });",
+      "Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });",
+      'const reportFile = process.env.UPSTROKE_TEST_REPORT_FILE;',
+      'const state = { spawnCalls: 0, killCalls: [], sigintListenerCount: 0, childExitEmitted: false, exitedBeforeChildExit: false, exitCode: null };',
+      "process.on('exit', (code) => {",
+      '  state.exitCode = code;',
+      '  if (!state.childExitEmitted) state.exitedBeforeChildExit = true;',
+      "  fs.writeFileSync(reportFile, JSON.stringify(state), 'utf8');",
+      '});',
+      'childProcess.spawn = function hookedSpawn() {',
+      '  state.spawnCalls += 1;',
+      '  const fakeChild = new EventEmitter();',
+      '  fakeChild.pid = 42424;',
+      '  fakeChild.exitCode = null;',
+      '  fakeChild.signalCode = null;',
+      '  fakeChild.kill = function spyKill(sig) {',
+      '    state.killCalls.push(sig);',
+      '    return true;',
+      '  };',
+      '  setImmediate(() => {',
+      "    state.sigintListenerCount = process.listenerCount('SIGINT');",
+      "    process.emit('SIGINT');",
+      '    setTimeout(() => {',
+      '      state.childExitEmitted = true;',
+      '      fakeChild.exitCode = 0;',
+      "      fakeChild.emit('exit', 0, null);",
+      '    }, 50);',
+      '  });',
+      '  return fakeChild;',
+      '};',
+    ].join('\n');
+
+    const postSigintResult = await runHookedShim(
+      copiedShimPath,
+      `data:text/javascript,${encodeURIComponent(postSigintHook)}`,
+      {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_REPORT_FILE: postSigintReport }),
+      }
+    );
+
+    assert.strictEqual(postSigintResult.signal, null);
+    assert.strictEqual(
+      postSigintResult.code,
+      0,
+      `Expected exit 0 after win32 post-spawn SIGINT and child exit, got ${postSigintResult.code} (stderr=${JSON.stringify(postSigintResult.stderr)})`
+    );
+    assert.strictEqual(postSigintResult.stderr, '');
+    const postSigintState = JSON.parse(fs.readFileSync(postSigintReport, 'utf8'));
+    assert.strictEqual(postSigintState.spawnCalls, 1);
+    assert.strictEqual(postSigintState.sigintListenerCount, 1);
+    assert.deepStrictEqual(postSigintState.killCalls, []);
+    assert.strictEqual(postSigintState.childExitEmitted, true);
+    assert.strictEqual(postSigintState.exitedBeforeChildExit, false);
+    assert.strictEqual(postSigintState.exitCode, 0);
+
+    // Case 2: Post-spawn SIGTERM on win32 still forwards SIGTERM to child.kill,
+    // then exits with the child's exit code (1).
+    const postSigtermReport = path.join(tmpDir, 'post-sigterm-report.json');
+    const postSigtermHook = [
+      "import childProcess from 'node:child_process';",
+      "import { EventEmitter } from 'node:events';",
+      "import fs from 'node:fs';",
+      "Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });",
+      "Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });",
+      'const reportFile = process.env.UPSTROKE_TEST_REPORT_FILE;',
+      'const state = { spawnCalls: 0, killCalls: [], childExitEmitted: false, exitedBeforeChildExit: false, exitCode: null };',
+      "process.on('exit', (code) => {",
+      '  state.exitCode = code;',
+      '  if (!state.childExitEmitted) state.exitedBeforeChildExit = true;',
+      "  fs.writeFileSync(reportFile, JSON.stringify(state), 'utf8');",
+      '});',
+      'childProcess.spawn = function hookedSpawn() {',
+      '  state.spawnCalls += 1;',
+      '  const fakeChild = new EventEmitter();',
+      '  fakeChild.pid = 42425;',
+      '  fakeChild.exitCode = null;',
+      '  fakeChild.signalCode = null;',
+      '  fakeChild.kill = function spyKill(sig) {',
+      '    state.killCalls.push(sig);',
+      '    return true;',
+      '  };',
+      '  setImmediate(() => {',
+      "    process.emit('SIGTERM');",
+      '    setTimeout(() => {',
+      '      state.childExitEmitted = true;',
+      '      fakeChild.exitCode = 1;',
+      "      fakeChild.emit('exit', 1, null);",
+      '    }, 20);',
+      '  });',
+      '  return fakeChild;',
+      '};',
+    ].join('\n');
+
+    const postSigtermResult = await runHookedShim(
+      copiedShimPath,
+      `data:text/javascript,${encodeURIComponent(postSigtermHook)}`,
+      {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_REPORT_FILE: postSigtermReport }),
+      }
+    );
+
+    assert.strictEqual(postSigtermResult.signal, null);
+    assert.strictEqual(
+      postSigtermResult.code,
+      1,
+      `Expected exit 1 after win32 post-spawn SIGTERM and child exit, got ${postSigtermResult.code} (stderr=${JSON.stringify(postSigtermResult.stderr)})`
+    );
+    assert.strictEqual(postSigtermResult.stderr, '');
+    const postSigtermState = JSON.parse(fs.readFileSync(postSigtermReport, 'utf8'));
+    assert.strictEqual(postSigtermState.spawnCalls, 1);
+    assert.deepStrictEqual(postSigtermState.killCalls, ['SIGTERM']);
+    assert.strictEqual(postSigtermState.childExitEmitted, true);
+    assert.strictEqual(postSigtermState.exitedBeforeChildExit, false);
+    assert.strictEqual(postSigtermState.exitCode, 1);
+
+    // Case 3: Pre-spawn SIGINT on win32 exits 1 without calling childProcess.spawn.
+    const preSigintReport = path.join(tmpDir, 'pre-sigint-report.json');
+    const preSigintHook = [
+      "import childProcess from 'node:child_process';",
+      "import { EventEmitter } from 'node:events';",
+      "import fs from 'node:fs';",
+      "Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });",
+      "Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });",
+      'const reportFile = process.env.UPSTROKE_TEST_REPORT_FILE;',
+      'const state = { emittedPreSpawn: false, spawnCalls: 0, killCalls: [], exitCode: null };',
+      "process.on('exit', (code) => {",
+      '  state.exitCode = code;',
+      "  fs.writeFileSync(reportFile, JSON.stringify(state), 'utf8');",
+      '});',
+      'const origProcessOn = process.on;',
+      'process.on = function hookedProcessOn(event, listener) {',
+      '  const ret = origProcessOn.call(this, event, listener);',
+      "  if (!state.emittedPreSpawn && event === 'SIGINT') {",
+      '    state.emittedPreSpawn = true;',
+      "    process.emit('SIGINT');",
+      '  }',
+      '  return ret;',
+      '};',
+      'childProcess.spawn = function hookedSpawn() {',
+      '  state.spawnCalls += 1;',
+      '  const fakeChild = new EventEmitter();',
+      '  fakeChild.pid = 42426;',
+      '  fakeChild.exitCode = null;',
+      '  fakeChild.signalCode = null;',
+      '  fakeChild.kill = function spyKill(sig) {',
+      '    state.killCalls.push(sig);',
+      '    return true;',
+      '  };',
+      "  setImmediate(() => fakeChild.emit('exit', 99, null));",
+      '  return fakeChild;',
+      '};',
+    ].join('\n');
+
+    const preSigintResult = await runHookedShim(
+      copiedShimPath,
+      `data:text/javascript,${encodeURIComponent(preSigintHook)}`,
+      {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_REPORT_FILE: preSigintReport }),
+      }
+    );
+
+    assert.strictEqual(preSigintResult.signal, null);
+    assert.strictEqual(
+      preSigintResult.code,
+      1,
+      `Expected exit 1 on win32 pre-spawn SIGINT, got ${preSigintResult.code} (stderr=${JSON.stringify(preSigintResult.stderr)})`
+    );
+    assert.strictEqual(preSigintResult.stderr, '');
+    const preSigintState = JSON.parse(fs.readFileSync(preSigintReport, 'utf8'));
+    assert.strictEqual(preSigintState.emittedPreSpawn, true);
+    assert.strictEqual(preSigintState.spawnCalls, 0);
+    assert.deepStrictEqual(preSigintState.killCalls, []);
+    assert.strictEqual(preSigintState.exitCode, 1);
+
+    // Case 4: No-PID SIGINT on win32 still exits 1 cleanly without hanging.
+    const noPidSigintReport = path.join(tmpDir, 'nopid-sigint-report.json');
+    const noPidSigintHook = [
+      "import childProcess from 'node:child_process';",
+      "import { EventEmitter } from 'node:events';",
+      "import fs from 'node:fs';",
+      "Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });",
+      "Object.defineProperty(process, 'arch', { value: 'x64', configurable: true });",
+      'const reportFile = process.env.UPSTROKE_TEST_REPORT_FILE;',
+      'const state = { spawnCalls: 0, killCalls: [], exitCode: null };',
+      "process.on('exit', (code) => {",
+      '  state.exitCode = code;',
+      "  fs.writeFileSync(reportFile, JSON.stringify(state), 'utf8');",
+      '});',
+      'childProcess.spawn = function hookedSpawn() {',
+      '  state.spawnCalls += 1;',
+      '  const fakeChild = new EventEmitter();',
+      '  fakeChild.exitCode = null;',
+      '  fakeChild.signalCode = null;',
+      '  fakeChild.kill = function spyKill(sig) {',
+      '    state.killCalls.push(sig);',
+      '    return true;',
+      '  };',
+      '  setTimeout(() => process.exit(99), 5000);',
+      "  setImmediate(() => process.emit('SIGINT'));",
+      '  return fakeChild;',
+      '};',
+    ].join('\n');
+
+    const noPidSigintResult = await runHookedShim(
+      copiedShimPath,
+      `data:text/javascript,${encodeURIComponent(noPidSigintHook)}`,
+      {
+        cwd: pkgRoot,
+        env: buildCleanEnv({ UPSTROKE_TEST_REPORT_FILE: noPidSigintReport }),
+      }
+    );
+
+    assert.strictEqual(noPidSigintResult.signal, null);
+    assert.strictEqual(
+      noPidSigintResult.code,
+      1,
+      `Expected exit 1 on win32 no-PID SIGINT, got ${noPidSigintResult.code} (stderr=${JSON.stringify(noPidSigintResult.stderr)})`
+    );
+    assert.strictEqual(noPidSigintResult.stderr, '');
+    const noPidSigintState = JSON.parse(fs.readFileSync(noPidSigintReport, 'utf8'));
+    assert.strictEqual(noPidSigintState.spawnCalls, 1);
+    assert.deepStrictEqual(noPidSigintState.killCalls, []);
+    assert.strictEqual(noPidSigintState.exitCode, 1);
   });
 });
