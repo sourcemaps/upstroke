@@ -3260,8 +3260,9 @@ pub(crate) const REPLACEMENT_WITNESS: &str = "UPSTROKE_PR271_REPLACEMENT_WITNESS
 /// child measures what is left before it trusts it.
 ///
 /// **Every replacement witness in the crate goes through here** (PR #271,
-/// round 4), in `src/workspace_manager/tests/` (with child helpers in
-/// `src/workspace_manager/tests.rs`), `src/gates.rs` and
+/// round 4), in `src/workspace_manager/tests/snapshots_and_diffs.rs` (with the
+/// `core.ignorecase` caller in `src/workspace_manager/tests/staging_and_scrub.rs`
+/// and child helpers in `src/workspace_manager/tests.rs`), `src/gates.rs` and
 /// `src/engine/tests.rs` alike. Rounds 1, 2 and 3 each shipped one witness that
 /// could pass without its fix, and each repair reached only the witness a
 /// reviewer had named; there is now one door and no witness beside it.
