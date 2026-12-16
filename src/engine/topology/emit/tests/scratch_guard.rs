@@ -6,9 +6,10 @@ use super::*;
 // The emit test fixtures own a run-directory tree for the length of one test.
 // These measure that ownership: that a root is taken rather than found, that a
 // creation which fails part-way still leaves a guard over what it did create,
-// that a reclaim which fails is reported on the normal path, and that an
-// absence claim is proof rather than a stat that declined to answer (reclaim
-// on an unwind and suppression while unwinding stay in `tests.rs`).
+// that a failed reclaim is reported on the normal path and suppressed on the
+// unwinding one, and that an absence claim is proof rather than a stat that
+// declined to answer (reclaim on an unwind and an unwinding failure with no
+// observer on the slot stay in `tests.rs`).
 // ---------------------------------------------------------------------------
 
 /// Two acquisitions under one tag get two roots, and neither touches the other.
