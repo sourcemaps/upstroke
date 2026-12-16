@@ -4,10 +4,12 @@
 import importlib.util
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 RENDERER_PATH = pathlib.Path(__file__).resolve().parent / "render-manifests.py"
 
@@ -579,6 +581,122 @@ class TestRenderManifests(unittest.TestCase):
         )
         self.assertEqual(installer_doc["ManifestType"], "installer")
         self.assertEqual(installer_doc["ManifestVersion"], "1.9.0")
+
+    def test_dotdot_output_dir_refused_without_creating_dirs(self) -> None:
+        manifests = renderer.render_manifests("0.2.0", DIGEST_LOWER)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            empty = root / "empty"
+            empty.mkdir()
+
+            dotdot_back = empty / "leaked_sub" / ".."
+            with self.assertRaises(ValueError):
+                renderer.write_manifests(dotdot_back, manifests)
+            self.assertEqual(list(empty.iterdir()), [])
+
+            proc = _run_cli(_base_cli_args(dotdot_back))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertNotEqual(proc.stderr, b"")
+            self.assertEqual(list(empty.iterdir()), [])
+
+            valid_proc = _run_cli(_base_cli_args(empty))
+            self.assertEqual(
+                valid_proc.returncode,
+                0,
+                valid_proc.stderr.decode("utf-8", "replace"),
+            )
+            self.assertEqual(valid_proc.stdout, b"")
+            self.assertEqual(valid_proc.stderr, b"")
+            self.assertEqual(
+                sorted(p.name for p in empty.iterdir()),
+                sorted(EXPECTED_FILENAMES),
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            for label, bad_dir in [
+                ("interior-dotdot", root / "a" / ".." / "b"),
+                ("bare-dotdot", ".."),
+            ]:
+                with self.subTest(case=label):
+                    with self.assertRaises(ValueError):
+                        renderer.write_manifests(bad_dir, manifests)
+                    proc = _run_cli(_base_cli_args(bad_dir))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, b"")
+                    self.assertNotEqual(proc.stderr, b"")
+                    self.assertFalse((root / "a").exists())
+                    self.assertFalse((root / "b").exists())
+                    self.assertEqual(list(root.iterdir()), [])
+
+    def test_mid_path_mkdir_failure_rolls_back_created_ancestors(self) -> None:
+        manifests = renderer.render_manifests("0.2.0", DIGEST_LOWER)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            overlong_dir = root / "leaked_parent" / ("a" * 260)
+            proc = _run_cli(_base_cli_args(overlong_dir))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertNotEqual(proc.stderr, b"")
+            self.assertEqual(list(root.iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            target = root / "a" / "b" / "c"
+            real_mkdir = pathlib.Path.mkdir
+            mkdir_calls = []
+
+            def flaky_mkdir(path_self, *args, **kwargs):
+                mkdir_calls.append(path_self)
+                if path_self == target:
+                    self.assertTrue((root / "a" / "b").is_dir())
+                    raise OSError("simulated mkdir failure")
+                return real_mkdir(path_self, *args, **kwargs)
+
+            with unittest.mock.patch.object(
+                pathlib.Path, "mkdir", new=flaky_mkdir
+            ):
+                with self.assertRaises(OSError):
+                    renderer.write_manifests(target, manifests)
+
+            self.assertEqual(
+                mkdir_calls,
+                [root / "a", root / "a" / "b", target],
+            )
+            self.assertEqual(list(root.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "posix", "POSIX file mode check")
+    def test_output_manifests_mode_is_0644_on_posix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            fresh_dir = root / "fresh"
+            empty_dir = root / "empty"
+            empty_dir.mkdir()
+
+            for label, out_dir in [
+                ("fresh", fresh_dir),
+                ("empty", empty_dir),
+            ]:
+                with self.subTest(target=label):
+                    proc = _run_cli(_base_cli_args(out_dir))
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        proc.stderr.decode("utf-8", "replace"),
+                    )
+                    self.assertEqual(proc.stdout, b"")
+                    self.assertEqual(proc.stderr, b"")
+                    for name in EXPECTED_FILENAMES:
+                        with self.subTest(filename=name):
+                            mode = stat.S_IMODE((out_dir / name).stat().st_mode)
+                            self.assertEqual(
+                                mode,
+                                0o644,
+                                f"expected 0o644 for {name}, got {oct(mode)}",
+                            )
 
 
 if __name__ == "__main__":

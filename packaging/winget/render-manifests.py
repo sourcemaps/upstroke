@@ -188,12 +188,16 @@ def write_manifests(output_dir, manifests: dict) -> list:
         encoded_manifests.append((name, content.encode("utf-8")))
 
     out_path = pathlib.Path(raw_dir)
+    if ".." in out_path.parts:
+        raise ValueError(
+            f"output directory path must not contain '..' components: {out_path}"
+        )
     if out_path.is_symlink() or (
         hasattr(out_path, "is_junction") and out_path.is_junction()
     ):
         raise ValueError(f"output directory must not be a symlink: {out_path}")
 
-    created_dirs = []
+    missing_ancestors = []
     if out_path.exists():
         if not out_path.is_dir():
             raise ValueError(
@@ -203,7 +207,6 @@ def write_manifests(output_dir, manifests: dict) -> list:
             if any(True for _ in entries):
                 raise ValueError(f"output directory is not empty: {out_path}")
     else:
-        missing_ancestors = []
         probe = out_path
         while not probe.exists() and not probe.is_symlink():
             missing_ancestors.append(probe)
@@ -211,13 +214,16 @@ def write_manifests(output_dir, manifests: dict) -> list:
             if parent == probe:
                 break
             probe = parent
-        out_path.mkdir(parents=True, exist_ok=False)
-        created_dirs = missing_ancestors
 
+    created_dirs = []
     staged = []
     written = []
     current_fd = -1
     try:
+        for ancestor in reversed(missing_ancestors):
+            ancestor.mkdir(exist_ok=False)
+            created_dirs.append(ancestor)
+
         for name, payload in encoded_manifests:
             current_fd, tmp_name = tempfile.mkstemp(
                 prefix=f".{name}.",
@@ -230,6 +236,8 @@ def write_manifests(output_dir, manifests: dict) -> list:
                 current_fd = -1
                 handle.write(payload)
                 handle.flush()
+                if hasattr(os, "fchmod"):
+                    os.fchmod(handle.fileno(), 0o644)
                 os.fsync(handle.fileno())
 
         for tmp_path, target_path in staged:
@@ -251,7 +259,7 @@ def write_manifests(output_dir, manifests: dict) -> list:
                 target_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        for created in created_dirs:
+        for created in reversed(created_dirs):
             try:
                 created.rmdir()
             except OSError:
