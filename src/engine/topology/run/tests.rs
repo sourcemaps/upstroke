@@ -1,5 +1,11 @@
+use super::types::{Disposition, LoopBranch};
 use super::*;
-use crate::topology::events::{AttemptNumber, DerivedOutcome, GenerationId};
+use crate::engine::topology::seams::TimeSource;
+use crate::engine::topology::select::Step;
+use crate::interaction::Sleeper;
+use crate::topology::events::{
+    AttemptNumber, AttemptSettlement, DerivedOutcome, GenerationId, SettlementTransition,
+};
 use crate::topology::registry::TaskKey;
 
 #[test]
@@ -117,7 +123,7 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
     for (transition, in_run, in_coordinator) in DRIVEN_TRANSITIONS {
         let defined = run
             .matches(&format!(
-                "pub(super) fn {transition}<O: Operator + ?Sized>("
+                "pub(in crate::engine::topology) fn {transition}<O: Operator + ?Sized>("
             ))
             .count();
         if defined != 1 {
@@ -171,7 +177,11 @@ fn driver_sources() -> (String, String) {
         )
     };
     (
-        read("src/engine/topology/run.rs"),
+        format!(
+            "{}\n{}",
+            read("src/engine/topology/run.rs"),
+            read("src/engine/topology/run/operator.rs"),
+        ),
         read("src/engine/topology/coordinator.rs"),
     )
 }
@@ -211,7 +221,7 @@ fn doc_before(source: &str, anchor: &str) -> String {
 
 #[test]
 fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
 
     let settled = doc_before(SOURCE, "    Settled {\n        key: TaskKey,");
     let crlf = SOURCE.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -258,7 +268,7 @@ fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
 
 #[test]
 fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
     const ARM: &str = "Self::";
 
     let section = |anchor: &str| -> String { doc_before(SOURCE, anchor) };
@@ -354,7 +364,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
 
 #[test]
 fn the_closure_notes_say_what_closure_does_under_concurrency_and_what_it_still_refuses() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
     let closure = doc_before(SOURCE, "Self::Closure => Disposition::Performed,");
     for (proposition, pin) in [
         (
@@ -393,7 +403,7 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     use crate::engine::topology::integrate::Verified;
     use crate::topology::events::SequenceId;
 
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/verification.rs");
     let arm = doc_before(
         SOURCE,
         "Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {",
