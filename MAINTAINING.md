@@ -429,7 +429,11 @@ converts it to a tracked follow-up; a row re-accepted twice carries the owner's 
 why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay recorded in
 their originating pull request's ledger table and are outside the `findings/` queue, the release
 tech-debt sweep, and release-notes enumeration (amending the earlier
-`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement).
+`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement). An owner-directed sweep may also retire
+pre-existing `findings/P3_*.md` files that are not `security-trust`, not CI/build-box recurring-red
+or sighting records, not owner-held (`not an accepted risk`), and not cited by any tracked file or
+kept finding, reclassifying them as `accepted-risk` by deleting those files and listing every
+retired ID in the sweep pull request body (preserving the permanent record in git history).
 
 ### Review finding ledger
 

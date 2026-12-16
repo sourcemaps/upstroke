@@ -8,7 +8,8 @@ row is its permanent record (below), and it is outside this directory and the re
 sweep. `deferred` findings, `security-trust` findings, P3 `accepted-risk` findings from
 uncategorised reviews, and P2+ `accepted-risk` findings are filed here.
 
-**When a finding is resolved, delete the file.** This directory is the tracked open-finding queue
+**When a finding is resolved — or retired by an owner-directed P3 sweep under `MAINTAINING.md`
+(*Tech debt sweeps*) — delete the file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and
 nothing to filter.
 
