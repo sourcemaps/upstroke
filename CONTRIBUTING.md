@@ -14,7 +14,7 @@ lifecycle.
 
 ## Before a change is sent
 
-CI enforces all nine of these, verbatim, from the repository root:
+Run all nine baseline checks from the repository root before pushing (CI enforces the same nine gates across Linux, macOS, and Windows — running the compiled test targets via build-once `cargo-nextest` archives with one process per test, while the local baseline runs `cargo test --all-targets --all-features` in a single libtest process per target):
 
 ```bash
 cargo fmt --check

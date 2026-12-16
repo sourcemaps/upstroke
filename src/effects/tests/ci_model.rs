@@ -36,11 +36,22 @@ rm -f "$archive"
 pub(super) const INSTALL_NEXTEST_WINDOWS: &str = r#"$dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 $archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
-Invoke-WebRequest -Uri 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip' -OutFile $archive
+curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
 $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
 if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
 Expand-Archive -Path $archive -DestinationPath $dir -Force
 Remove-Item -Force $archive
+"#;
+
+pub(super) const RECORD_RUST_VERSION_STEP_ID: &str = "rust-version";
+pub(super) const RUST_VERSION_OUTPUT_EXPR: &str = "${{ steps.rust-version.outputs.version }}";
+pub(super) const RECORD_RUST_VERSION_SCRIPT: &str = r#"v="$(rustc --version | awk '{print $2}')"
+case "$v" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+esac
+echo "version=$v" >> "$GITHUB_OUTPUT"
 "#;
 
 pub(super) const BUILD_ARCHIVE_LINUX: &str = "\"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest archive --all-targets --all-features --archive-file \"$RUNNER_TEMP/upstroke-tests-linux.tar.zst\"\n";
@@ -206,6 +217,7 @@ pub(super) struct BuildJob {
     pub(super) name: &'static str,
     pub(super) runner: &'static str,
     pub(super) toolchain: &'static str,
+    pub(super) outputs_rust_version: bool,
     pub(super) timeout_minutes: i64,
     pub(super) install_nextest: &'static str,
     pub(super) build_archive: &'static str,
@@ -222,6 +234,7 @@ pub(super) const BUILD_JOBS: [BuildJob; 3] = [
         name: "build-tests (ubuntu-latest)",
         runner: "ubuntu-latest",
         toolchain: STABLE_TOOLCHAIN,
+        outputs_rust_version: true,
         timeout_minutes: 20,
         install_nextest: INSTALL_NEXTEST_LINUX,
         build_archive: BUILD_ARCHIVE_LINUX,
@@ -236,6 +249,7 @@ pub(super) const BUILD_JOBS: [BuildJob; 3] = [
         name: "build-tests (macos-latest)",
         runner: "macos-latest",
         toolchain: STABLE_TOOLCHAIN,
+        outputs_rust_version: true,
         timeout_minutes: 25,
         install_nextest: INSTALL_NEXTEST_MACOS,
         build_archive: BUILD_ARCHIVE_MACOS,
@@ -250,6 +264,7 @@ pub(super) const BUILD_JOBS: [BuildJob; 3] = [
         name: "build-tests (windows-latest)",
         runner: TEST_WINDOWS_PLATFORM,
         toolchain: GOLDEN_IMAGE_TOOLCHAIN,
+        outputs_rust_version: false,
         timeout_minutes: 25,
         install_nextest: INSTALL_NEXTEST_WINDOWS,
         build_archive: BUILD_ARCHIVE_WINDOWS,
@@ -265,6 +280,7 @@ pub(super) struct TestJob {
     pub(super) id: &'static str,
     pub(super) build_job: &'static str,
     pub(super) runner: &'static str,
+    pub(super) toolchain: &'static str,
     pub(super) shards: usize,
     pub(super) install_nextest: &'static str,
     pub(super) artifact_name: &'static str,
@@ -277,6 +293,7 @@ pub(super) const TEST_JOBS: [TestJob; 2] = [
         id: "test-linux",
         build_job: "build-tests-linux",
         runner: "ubuntu-latest",
+        toolchain: "${{ needs.build-tests-linux.outputs.rust_version }}",
         shards: 4,
         install_nextest: INSTALL_NEXTEST_LINUX,
         artifact_name: "upstroke-tests-linux",
@@ -287,6 +304,7 @@ pub(super) const TEST_JOBS: [TestJob; 2] = [
         id: "test-macos",
         build_job: "build-tests-macos",
         runner: "macos-latest",
+        toolchain: "${{ needs.build-tests-macos.outputs.rust_version }}",
         shards: 8,
         install_nextest: INSTALL_NEXTEST_MACOS,
         artifact_name: "upstroke-tests-macos",
@@ -376,7 +394,19 @@ exit "$failed"
 pub(super) const GATE_JOB_FIELDS: [&str; 6] =
     ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
 
+pub(super) const BUILD_TESTS_UNIX_JOB_FIELDS: [&str; 7] = [
+    "if",
+    "name",
+    "needs",
+    "outputs",
+    "runs-on",
+    "steps",
+    "timeout-minutes",
+];
+
 pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];
+
+pub(super) const RECORD_RUST_VERSION_STEP_FIELDS: [&str; 4] = ["id", "name", "run", "shell"];
 
 pub(super) const TEMP_FOLDS_CASE_KEY: &str = "UPSTROKE_TEST_TEMP_FOLDS_CASE";
 

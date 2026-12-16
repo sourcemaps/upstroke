@@ -186,26 +186,57 @@ pub(super) fn no_repository_file_overrides_what_ci_compiles_or_runs() {
     );
     let nextest_cfg = fs::read_to_string(root.join(".config/nextest.toml"))
         .expect(".config/nextest.toml must exist so build-once archives include debug/deps");
-    let nextest: toml::Value = toml::from_str(&nextest_cfg).expect(".config/nextest.toml parses");
-    let includes = nextest
-        .get("profile")
-        .and_then(|p| p.get("default"))
-        .and_then(|d| d.get("archive"))
-        .and_then(|a| a.get("include"))
-        .and_then(toml::Value::as_array)
-        .expect(".config/nextest.toml must declare `[profile.default] archive.include`");
-    let has_layout = |path: &str| {
-        includes.iter().any(|entry| {
-            entry.get("path").and_then(toml::Value::as_str) == Some(path)
-                && entry.get("relative-to").and_then(toml::Value::as_str) == Some("target")
-        })
-    };
+    let nextest_complaints = nextest_config_complaints(&nextest_cfg);
     assert!(
-        has_layout("debug/deps") && has_layout("debug/build"),
-        ".config/nextest.toml must include both `debug/deps` (classic Cargo layout) and \
-         `debug/build` (per-unit Cargo layout) relative to `target` so `crate_under_test()` \
-         resolves `libupstroke-*.rlib` from the archive on every supported Cargo version"
+        nextest_complaints.is_empty(),
+        ".config/nextest.toml drifted from the CI-pinned configuration:\n{}",
+        nextest_complaints.join("\n")
     );
+    // Mutation witnesses for `PR543-NEXTEST-CONFIG-UNPINNED`: any key added to `[profile.ci]`
+    // (such as `retries` or `default-filter`) or any changed key anywhere in `.config/nextest.toml`
+    // must be refused.
+    for (label, extra) in [
+        ("retries", "\nretries = 3\n"),
+        ("default-filter", "\ndefault-filter = 'not test(recover)'\n"),
+    ] {
+        let mutated = format!("{nextest_cfg}{extra}");
+        let refused = nextest_config_complaints(&mutated);
+        assert!(
+            !refused.is_empty(),
+            "adding `{label}` to `.config/nextest.toml` was not refused"
+        );
+    }
+}
+
+fn nextest_config_complaints(raw: &str) -> Vec<String> {
+    const PINNED_NEXTEST_TOML: &str = r#"[profile.default]
+archive.include = [
+    { path = "debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+    { path = "debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+]
+
+[profile.ci]
+fail-fast = false
+status-level = "pass"
+final-status-level = "slow"
+slow-timeout = { period = "60s", terminate-after = 10 }
+leak-timeout = "5s"
+"#;
+    let parsed: toml::Value = match toml::from_str(raw) {
+        Ok(value) => value,
+        Err(error) => return vec![format!(".config/nextest.toml failed to parse: {error}")],
+    };
+    let expected: toml::Value =
+        toml::from_str(PINNED_NEXTEST_TOML).expect("pinned nextest config parses");
+    if parsed != expected {
+        return vec![format!(
+            ".config/nextest.toml parsed as:\n{parsed:#?}\n\nexpected exact pinned config:\n\
+             {expected:#?}\n\nEvery key in `.config/nextest.toml` governs `--profile ci` across \
+             all 28 test shards (retries, filters, archive contents, timeouts), so any addition \
+             or edit must update this contract in the same pull request."
+        )];
+    }
+    Vec::new()
 }
 
 pub(super) fn host_unit_complaints(root: &Path) -> Vec<String> {

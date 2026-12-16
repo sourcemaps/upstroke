@@ -11,24 +11,26 @@ use yaml_rust2::{Yaml, YamlLoader};
 
 use super::ci_model::{
     ACTION_INPUTS, AGGREGATE_EXTRA_ENV, AGGREGATE_JOB, AGGREGATE_JOB_FIELDS, AGGREGATE_SCRIPT,
-    AGGREGATE_SHELL, AGGREGATE_STEP_FIELDS, BUILD_JOBS, BUILD_TESTS_WINDOWS_JOB, BuildJob,
-    CACHE_ACTION, CAPABILITY_STEP_FIELDS, CAPABILITY_STEP_TIMEOUT_MINUTES, CI_TARGETS, CI_WORKFLOW,
-    CLASSIFY_JOB, CLASSIFY_JOB_FIELDS, CLASSIFY_OUTPUT_EXPR, CLASSIFY_RUN_STEP_FIELDS,
-    CLASSIFY_RUNNER, CLASSIFY_SCRIPT, CLASSIFY_STEP_ENV, CLASSIFY_STEP_ID,
-    CLASSIFY_TIMEOUT_MINUTES, CLIPPY_GATE, CiTarget, DEFAULTS_FIELDS, DEFAULTS_RUN_FIELDS,
-    DOWNLOAD_ARTIFACT_ACTION, ENCODED_RUSTFLAGS_KEY, FINDINGS_GATES_CONDITION, FINDINGS_GATES_JOB,
-    FINDINGS_GATES_JOB_FIELDS, FINDINGS_GATES_RUNNER, FINDINGS_GATES_TIMEOUT_MINUTES,
-    GATE_JOB_FIELDS, GATE_SCRIPTS, GIT_IDENTITY_SCRIPT, GOLDEN_IMAGE_TOOLCHAIN,
-    HEAVY_GATE_CONDITION, INSTALL_NEXTEST_WINDOWS, KNOWN_SHELLS, MSRV_COMMAND, MSRV_ENTRY_KEYS,
-    MSRV_JOB, MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON, MSRV_TOOLCHAIN_TARGETS,
-    OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, REQUIRED_CONTEXT, RETIRED_TEST_JOB, RUSTFLAGS_KEY,
-    RUSTFLAGS_VALUE, SHELL_GATES, STABLE_TOOLCHAIN, STEP_FIELDS, TEST_JOB_FIELDS, TEST_JOB_NAME,
-    TEST_JOBS, TEST_STEP_FIELDS, TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB,
-    TEST_WINDOWS_HOSTED_JOB_FIELDS, TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS,
-    TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES, TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV,
-    TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS, TOOLCHAIN_TARGETS, TestJob, UPLOAD_ARTIFACT_ACTION,
-    WINDOWS_BUILD_WITNESS, WINDOWS_SHARD_COUNT, WINDOWS_SHARD_FLOOR, WINDOWS_SHARD_WITNESS,
-    WORKFLOW_ENV, WORKFLOW_FIELDS, WORKFLOW_PERMISSIONS,
+    AGGREGATE_SHELL, AGGREGATE_STEP_FIELDS, BUILD_JOBS, BUILD_TESTS_UNIX_JOB_FIELDS,
+    BUILD_TESTS_WINDOWS_JOB, BuildJob, CACHE_ACTION, CAPABILITY_STEP_FIELDS,
+    CAPABILITY_STEP_TIMEOUT_MINUTES, CI_TARGETS, CI_WORKFLOW, CLASSIFY_JOB, CLASSIFY_JOB_FIELDS,
+    CLASSIFY_OUTPUT_EXPR, CLASSIFY_RUN_STEP_FIELDS, CLASSIFY_RUNNER, CLASSIFY_SCRIPT,
+    CLASSIFY_STEP_ENV, CLASSIFY_STEP_ID, CLASSIFY_TIMEOUT_MINUTES, CLIPPY_GATE, CiTarget,
+    DEFAULTS_FIELDS, DEFAULTS_RUN_FIELDS, DOWNLOAD_ARTIFACT_ACTION, ENCODED_RUSTFLAGS_KEY,
+    FINDINGS_GATES_CONDITION, FINDINGS_GATES_JOB, FINDINGS_GATES_JOB_FIELDS, FINDINGS_GATES_RUNNER,
+    FINDINGS_GATES_TIMEOUT_MINUTES, GATE_JOB_FIELDS, GATE_SCRIPTS, GIT_IDENTITY_SCRIPT,
+    GOLDEN_IMAGE_TOOLCHAIN, HEAVY_GATE_CONDITION, INSTALL_NEXTEST_WINDOWS, KNOWN_SHELLS,
+    MSRV_COMMAND, MSRV_ENTRY_KEYS, MSRV_JOB, MSRV_JOB_FIELDS, MSRV_MATRIX_FIELDS, MSRV_RUNS_ON,
+    MSRV_TOOLCHAIN_TARGETS, OPTIONAL_DEFAULTS_FIELD, PINNED_ACTIONS, RECORD_RUST_VERSION_SCRIPT,
+    RECORD_RUST_VERSION_STEP_FIELDS, RECORD_RUST_VERSION_STEP_ID, REQUIRED_CONTEXT,
+    RETIRED_TEST_JOB, RUST_VERSION_OUTPUT_EXPR, RUSTFLAGS_KEY, RUSTFLAGS_VALUE, SHELL_GATES,
+    STABLE_TOOLCHAIN, STEP_FIELDS, TEST_JOB_FIELDS, TEST_JOB_NAME, TEST_JOBS, TEST_STEP_FIELDS,
+    TEST_TIMEOUT_MINUTES, TEST_WINDOWS_HOSTED_JOB, TEST_WINDOWS_HOSTED_JOB_FIELDS,
+    TEST_WINDOWS_HOSTED_NAME, TEST_WINDOWS_HOSTED_SCRIPTS, TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES,
+    TEST_WINDOWS_PLATFORM, TEST_WINDOWS_STEP_ENV, TOOLCHAIN_ACTION, TOOLCHAIN_COMPONENTS,
+    TOOLCHAIN_TARGETS, TestJob, UPLOAD_ARTIFACT_ACTION, WINDOWS_BUILD_WITNESS, WINDOWS_SHARD_COUNT,
+    WINDOWS_SHARD_FLOOR, WINDOWS_SHARD_WITNESS, WORKFLOW_ENV, WORKFLOW_FIELDS,
+    WORKFLOW_PERMISSIONS,
 };
 use super::repo_root;
 
@@ -663,8 +665,41 @@ pub(super) fn ci_build_tests_job_complaints(doc: &Yaml) -> Vec<String> {
             ));
             continue;
         };
-        for complaint in field_complaints(job, &GATE_JOB_FIELDS, &OPTIONAL_DEFAULTS_FIELD) {
+        let allowed_job_fields: &[&str] = if row.outputs_rust_version {
+            &BUILD_TESTS_UNIX_JOB_FIELDS
+        } else {
+            &GATE_JOB_FIELDS
+        };
+        for complaint in field_complaints(job, allowed_job_fields, &OPTIONAL_DEFAULTS_FIELD) {
             out.push(format!("[unexpected-job-field] `{id}` {complaint}"));
+        }
+        if row.outputs_rust_version {
+            let expected_outputs = BTreeMap::from([(
+                "rust_version".to_owned(),
+                RUST_VERSION_OUTPUT_EXPR.to_owned(),
+            )]);
+            let found_outputs = field(job, "outputs").and_then(scalar_map);
+            if found_outputs.as_ref() != Some(&expected_outputs) {
+                out.push(format!(
+                    "[build-tests-outputs] `{id}` declares outputs {found_outputs:?}, not \
+                     {expected_outputs:?}"
+                ));
+            }
+            let version_steps: Vec<usize> = steps_of(job)
+                .iter()
+                .enumerate()
+                .filter(|(_, step)| {
+                    scalar(step, "id") == Some(RECORD_RUST_VERSION_STEP_ID)
+                        && scalar(step, "run") == Some(RECORD_RUST_VERSION_SCRIPT)
+                })
+                .map(|(index, _)| index)
+                .collect();
+            if version_steps != [2] {
+                out.push(format!(
+                    "[build-tests-outputs] `{id}` records its Rust toolchain version at step \
+                     index(es) {version_steps:?}, not step 2 immediately after `Install Rust`"
+                ));
+            }
         }
         out.extend(heavy_gate_dependency_complaints(
             job,
@@ -702,21 +737,28 @@ pub(super) fn ci_build_tests_job_complaints(doc: &Yaml) -> Vec<String> {
             ));
         }
 
-        let allowed_scripts = [
+        let mut allowed_scripts = vec![
             GIT_IDENTITY_SCRIPT,
             row.install_nextest,
             row.build_archive,
             row.capture,
             row.observation,
         ];
+        if row.outputs_rust_version {
+            allowed_scripts.push(RECORD_RUST_VERSION_SCRIPT);
+        }
         for (index, step) in steps_of(job).iter().enumerate() {
             let named = format!("`{id}` step {index}");
             let runs_capture = scalar(step, "run") == Some(row.capture);
             let runs_observation = scalar(step, "run") == Some(row.observation);
+            let runs_version =
+                row.outputs_rust_version && scalar(step, "run") == Some(RECORD_RUST_VERSION_SCRIPT);
             let allowed: &[&str] = if runs_capture {
                 &TEST_STEP_FIELDS
             } else if runs_observation {
                 &CAPABILITY_STEP_FIELDS
+            } else if runs_version {
+                &RECORD_RUST_VERSION_STEP_FIELDS
             } else {
                 &STEP_FIELDS
             };
@@ -961,7 +1003,7 @@ pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {
             job,
             id,
             "test-job-toolchain",
-            Some(STABLE_TOOLCHAIN),
+            Some(row.toolchain),
         ));
 
         out.extend(test_leg_matrix_complaints(job, row));
@@ -1010,10 +1052,11 @@ pub(super) fn ci_test_job_complaints(doc: &Yaml) -> Vec<String> {
                  profile and `clippy-driver` is not in it."
             ));
         }
-        if with.and_then(|with| scalar(with, "toolchain")) != Some(STABLE_TOOLCHAIN) {
+        if with.and_then(|with| scalar(with, "toolchain")) != Some(row.toolchain) {
             out.push(format!(
-                "[test-job-toolchain] `{id}` selects toolchain {:?}, not `{STABLE_TOOLCHAIN}`",
-                with.and_then(|with| scalar(with, "toolchain"))
+                "[test-job-toolchain] `{id}` selects toolchain {:?}, not `{}`",
+                with.and_then(|with| scalar(with, "toolchain")),
+                row.toolchain
             ));
         }
     }

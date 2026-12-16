@@ -351,11 +351,146 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
     },
     WorkflowEscape {
         name: "MUT-BUILD-CAPTURE-STEP-DELETED",
-        escape: "`build-tests-linux` omits the host acceptance capture",
+        escape: "`build-tests-linux` deletes the entire host acceptance capture step",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Capture the native host acceptance record\n\
+                 \x20       env:\n\
+                 \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                 \x20       run: |\n\
+                 \x20         set -o pipefail\n\
+                 \x20         log=\"$RUNNER_TEMP/host-acceptance-record.log\"\n\
+                 \x20         cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                 \x20         if ! grep -qx 'test engine::tests::host_acceptance_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the capture did not run exactly the one host acceptance test to a pass\" >&2; exit 1; fi\n\
+                 \x20         awk '\n\
+                 \x20           $1 == \"UPSTROKE-HOST-ACCEPTANCE-RECORD\" { f[++m] = $0 }\n\
+                 \x20           END {\n\
+                 \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                 \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                 \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                 \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                 \x20             exit !ok\n\
+                 \x20           }' \"$log\" || { echo \"the host acceptance record is missing or its framing is incomplete\" >&2; exit 1; }\n\n",
+        replacement: "",
+        refused_as: "build-tests-capture-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPTURE-IGNORED-DROPPED",
+        escape: "`build-tests-linux` drops `--ignored` from the host acceptance capture",
         job: Some("build-tests-linux"),
         anchor: "          cargo test --all-features --lib engine::tests::host_acceptance_record -- --ignored --exact --nocapture | tee \"$log\"\n",
         replacement: "          cargo test --all-features --lib engine::tests::host_acceptance_record -- --exact --nocapture | tee \"$log\"\n",
         refused_as: "build-tests-capture-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CAPABILITY-STEP-DELETED",
+        escape: "`build-tests-linux` deletes the entire container capability observation step",
+        job: Some("build-tests-linux"),
+        anchor: "      - name: Capture the container capability observation\n\
+                 \x20       timeout-minutes: 4\n\
+                 \x20       env:\n\
+                 \x20         UPSTROKE_TEST_TEMP_FOLDS_CASE: \"\"\n\
+                 \x20       run: |\n\
+                 \x20         set -eo pipefail\n\
+                 \x20         log=\"$RUNNER_TEMP/container-capability-record.log\"\n\
+                 \x20         cargo test --all-features --lib runner::container::tests::container_capability_record -- --ignored --exact --nocapture | tee \"$log\"\n\
+                 \x20         if ! grep -qx 'test runner::container::tests::container_capability_record \\.\\.\\. ok' \"$log\" || ! grep -q '^test result: ok\\. 1 passed; 0 failed; 0 ignored; ' \"$log\"; then echo \"the observation did not run exactly the one container capability test to a pass\" >&2; exit 1; fi\n\
+                 \x20         awk '\n\
+                 \x20           $1 == \"UPSTROKE-CONTAINER-CAPABILITY-RECORD\" { f[++m] = $0 }\n\
+                 \x20           END {\n\
+                 \x20             nb = split(f[1], b, \" \"); ne = split(f[m], e, \" \")\n\
+                 \x20             ok = m >= 3 && nb == 7 && ne == 7 && b[2] == \"v1\" && b[3] == \"BEGIN\" && e[2] == \"v1\" && e[3] == \"END\"\n\
+                 \x20             ok = ok && b[4] \" \" b[5] \" \" b[6] \" \" b[7] == e[4] \" \" e[5] \" \" e[6] \" \" e[7] && b[5] \"\" == (m - 2) \"\"\n\
+                 \x20             for (k = 2; ok && k < m; k++) ok = split(f[k], c, \" \") == 5 && c[2] == \"v1\" && c[3] \"\" == b[4] \"\" && c[4] \"\" == (k - 1) \"\" && length(c[5]) == (k < m - 1 ? 192 : 2 * (b[6] - (b[5] - 1) * 96))\n\
+                 \x20             exit !ok\n\
+                 \x20           }' \"$log\" || { echo \"the container capability record is missing or its framing is incomplete\" >&2; exit 1; }\n\n",
+        replacement: "",
+        refused_as: "build-tests-capability-command",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CHECKOUT-REF",
+        escape: "`build-tests-macos` checks out `ref: master`, building all 8 macOS shards from master instead of the candidate",
+        job: Some("build-tests-macos"),
+        anchor: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n",
+        replacement: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n\
+                      \x20       with:\n\
+                      \x20         ref: master\n",
+        refused_as: "build-tests-checkout",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-RUN-RETARGETED",
+        escape: "`build-tests-linux` identity step fetches and checks out `master` before building the archive",
+        job: Some("build-tests-linux"),
+        anchor: "          git config --global user.name \"upstroke CI\"\n",
+        replacement: "          git config --global user.name \"upstroke CI\"\n\
+                      \x20         git fetch origin master\n\
+                      \x20         git checkout --detach FETCH_HEAD\n",
+        refused_as: "build-tests-run-script",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-MISSING",
+        escape: "`build-tests-macos` is renamed away so macOS builds nothing",
+        job: None,
+        anchor: "\n  build-tests-macos:\n",
+        replacement: "\n  build-tests-darwin:\n",
+        refused_as: "build-tests-missing",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-NEEDS-DROPPED",
+        escape: "`build-tests-linux` drops `classify` from `needs:`",
+        job: Some("build-tests-linux"),
+        anchor: "    needs: [classify]\n",
+        replacement: "    needs: []\n",
+        refused_as: "build-tests-needs",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-CONDITION-DISABLED",
+        escape: "`build-tests-linux` sets `if: false` so it never builds",
+        job: Some("build-tests-linux"),
+        anchor: "    if: github.event_name != 'pull_request' || needs.classify.outputs.mode != 'findings_only'\n",
+        replacement: "    if: false\n",
+        refused_as: "build-tests-condition",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-NAME-CHANGED",
+        escape: "`build-tests-linux` changes its display name",
+        job: Some("build-tests-linux"),
+        anchor: "    name: build-tests (ubuntu-latest)\n",
+        replacement: "    name: build-linux\n",
+        refused_as: "build-tests-name",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-RUNNER-CHANGED",
+        escape: "`build-tests-macos` runs on `ubuntu-latest` instead of `macos-latest`",
+        job: Some("build-tests-macos"),
+        anchor: "    runs-on: macos-latest\n",
+        replacement: "    runs-on: ubuntu-latest\n",
+        refused_as: "build-tests-runner",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-TIMEOUT-RAISED",
+        escape: "`build-tests-linux` raises `timeout-minutes` above its pinned 20-minute cap",
+        job: Some("build-tests-linux"),
+        anchor: "    timeout-minutes: 20\n",
+        replacement: "    timeout-minutes: 60\n",
+        refused_as: "build-tests-timeout",
+    },
+    WorkflowEscape {
+        name: "MUT-BUILD-OUTPUTS-DROPPED",
+        escape: "`build-tests-linux` drops its `rust_version` output expression",
+        job: Some("build-tests-linux"),
+        anchor: "    outputs:\n\
+                 \x20     rust_version: ${{ steps.rust-version.outputs.version }}\n",
+        replacement: "    outputs:\n\
+                      \x20     rust_version: stable\n",
+        refused_as: "build-tests-outputs",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-TOOLCHAIN-FLOATS-PAST-BUILD",
+        escape: "`test-linux` floats `toolchain: stable` instead of pinning `needs.build-tests-linux.outputs.rust_version`",
+        job: Some("test-linux"),
+        anchor: "          toolchain: ${{ needs.build-tests-linux.outputs.rust_version }}\n",
+        replacement: "          toolchain: stable\n",
+        refused_as: "test-job-toolchain",
     },
     WorkflowEscape {
         name: "MUT-BUILD-CAPTURE-CASEFOLD-DROPPED",
@@ -842,6 +977,120 @@ pub(in crate::effects::tests) const WORKFLOW_ESCAPES: &[WorkflowEscape] = &[
         anchor: "    needs: [classify, findings-gates, lint, lint-windows, lint-macos, msrv, build-tests-linux, build-tests-macos, build-tests-windows, test-linux, test-macos, test-windows-hosted]\n",
         replacement: "    needs: [findings-gates, lint, lint-windows, lint-macos, msrv, build-tests-linux, build-tests-macos, build-tests-windows, test-linux, test-macos, test-windows-hosted]\n",
         refused_as: "aggregate-needs",
+    },
+    WorkflowEscape {
+        name: "MUT-MSRV-JOB-ABSOLVED",
+        escape: "`continue-on-error` on `msrv`: the one escape the aggregate cannot catch, because an absolved job reports `success` after its check failed",
+        job: Some("msrv"),
+        anchor: "    runs-on: ${{ matrix.os }}\n",
+        replacement: "    runs-on: ${{ matrix.os }}\n    continue-on-error: true\n",
+        refused_as: "msrv-job-field",
+    },
+    WorkflowEscape {
+        name: "MUT-MSRV-STEP-ABSOLVED",
+        escape: "`continue-on-error` on `msrv`'s `cargo check` step",
+        job: Some("msrv"),
+        anchor: "      - run: cargo check --locked --target ${{ matrix.target }} --all-targets --all-features\n",
+        replacement: "      - run: cargo check --locked --target ${{ matrix.target }} --all-targets --all-features\n\
+                      \x20       continue-on-error: true\n",
+        refused_as: "msrv-job-step-field",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-LEGS-NAMED-BY-RUNNER",
+        escape: "`test-macos` named by its runner alone instead of `test (${{ matrix.leg }})`",
+        job: Some("test-macos"),
+        anchor: "    name: test (${{ matrix.leg }})\n",
+        replacement: "    name: test (macos-latest)\n",
+        refused_as: "test-job-name",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-TIMEOUT-RAISED-FOR-MACOS",
+        escape: "`test-macos` raises its shard timeout above the pinned 20 minutes",
+        job: Some("test-macos"),
+        anchor: "    timeout-minutes: 20\n",
+        replacement: "    timeout-minutes: 45\n",
+        refused_as: "test-job-timeout",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-TIMEOUT-RAISED",
+        escape: "`test-linux` raises its shard timeout above the pinned 20 minutes",
+        job: Some("test-linux"),
+        anchor: "    timeout-minutes: 20\n",
+        replacement: "    timeout-minutes: 45\n",
+        refused_as: "test-job-timeout",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-CHECKOUT-REF",
+        escape: "`test-windows-hosted` checks out `ref: master` instead of the candidate",
+        job: Some("test-windows-hosted"),
+        anchor: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n",
+        replacement: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n\
+                      \x20       with:\n\
+                      \x20         ref: master\n",
+        refused_as: "test-windows-hosted-checkout",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-CHECKOUT-TWICE",
+        escape: "a second checkout before the Windows shard suite step",
+        job: Some("test-windows-hosted"),
+        anchor: "      - name: Test, and witness that the suite ran\n",
+        replacement: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n\
+                      \x20     - name: Test, and witness that the suite ran\n",
+        refused_as: "test-windows-hosted-checkout",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-CHECKOUT-NOT-FIRST",
+        escape: "`test-windows-hosted` runs a step above checkout so checkout is no longer step 0",
+        job: Some("test-windows-hosted"),
+        anchor: "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n",
+        replacement: "      - name: Configure git identity\n\
+                      \x20       run: |\n\
+                      \x20         git config --global user.email \"ci@upstroke.local\"\n\
+                      \x20         git config --global user.name \"upstroke CI\"\n\
+                      \x20     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0\n",
+        refused_as: "test-windows-hosted-checkout",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-RUN-RETARGETED",
+        escape: "`test-windows-hosted` identity step fetches and checks out `master` before running the shard",
+        job: Some("test-windows-hosted"),
+        anchor: "          git config --global user.name \"upstroke CI\"\n",
+        replacement: "          git config --global user.name \"upstroke CI\"\n\
+                      \x20         git fetch origin master\n\
+                      \x20         git checkout --detach FETCH_HEAD\n",
+        refused_as: "test-windows-hosted-run-script",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-DOWNLOAD-WRONG-ARTIFACT",
+        escape: "`test-windows-hosted` downloads the Linux archive instead of the Windows archive",
+        job: Some("test-windows-hosted"),
+        anchor: "          name: upstroke-tests-windows\n",
+        replacement: "          name: upstroke-tests-linux\n",
+        refused_as: "test-windows-hosted-download",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-WINDOWS-HOSTED-NAME-CHANGED",
+        escape: "`test-windows-hosted` drops the shard number from its check name",
+        job: Some("test-windows-hosted"),
+        anchor: "    name: test (windows-latest, ${{ matrix.shard }})\n",
+        replacement: "    name: test (windows-latest)\n",
+        refused_as: "test-windows-hosted-name",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-JOB-MISSING",
+        escape: "`test-macos` is renamed away so macOS runs no tests",
+        job: None,
+        anchor: "\n  test-macos:\n",
+        replacement: "\n  test-darwin:\n",
+        refused_as: "test-job-missing",
+    },
+    WorkflowEscape {
+        name: "MUT-TEST-JOB-SPLIT-REINTRODUCED",
+        escape: "the retired combined `test:` job is reintroduced beside `test-linux` and `test-macos`",
+        job: None,
+        anchor: "\n  test-linux:\n",
+        replacement: "\n  test:\n    runs-on: ubuntu-latest\n    steps: []\n\n  test-linux:\n",
+        refused_as: "test-job-split",
     },
     WorkflowEscape {
         name: "MUT-AGGREGATE-DROPS-FINDINGS-GATES",
