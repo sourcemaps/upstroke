@@ -1,3 +1,17 @@
+//! Subscription window reader for `upstroke capacity --windows` (DESIGN.md §13).
+//!
+//! Supports three agents on the host runner: Claude Code, Codex, and
+//! Antigravity. Before starting any CLI, the reader snapshots the process
+//! environment for per-agent override and directory checks and strips every
+//! variable whose name starts with one of the six prefixes `CLAUDE`,
+//! `ANTHROPIC`, `CODEX`, `OPENAI`, `GEMINI`, or `GOOGLE` (matched with the
+//! platform's key case).
+//!
+//! Claude Code and Codex report used percentages directly and their numbers
+//! are preserved verbatim; Antigravity is the explicit conversion exception,
+//! inverting `remaining_fraction` in `[0, 1]` to `used_percent` rounded to
+//! hundredths of a percent (with whole percentages emitted as JSON integers).
+
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -19,6 +33,7 @@ use crate::runner::{Runner, RunnerCall, RunnerRequest};
 use crate::topology::events::RunnerKind;
 use crate::util::rfc3339_utc;
 
+mod antigravity;
 mod claude;
 mod codex;
 
@@ -334,18 +349,24 @@ pub(crate) fn read<R: Runner>(
         claude: Ambient::of(
             &environment,
             case,
-            [
+            &[
                 "CLAUDE_CODE_OAUTH_TOKEN",
                 "ANTHROPIC_API_KEY",
                 "CLAUDE_SECURESTORAGE_CONFIG_DIR",
             ],
-            "CLAUDE_CONFIG_DIR",
+            Some("CLAUDE_CONFIG_DIR"),
         ),
         codex: Ambient::of(
             &environment,
             case,
-            ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"],
-            "CODEX_HOME",
+            &["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN"],
+            Some("CODEX_HOME"),
+        ),
+        antigravity: Ambient::of(
+            &environment,
+            case,
+            &["GEMINI_API_KEY", "GOOGLE_API_KEY"],
+            None,
         ),
     };
     let stripped: Vec<(OsString, OsString)> = environment
@@ -397,6 +418,7 @@ pub(crate) fn read<R: Runner>(
 struct Snapshot {
     claude: Ambient,
     codex: Ambient,
+    antigravity: Ambient,
 }
 
 struct Ambient {
@@ -408,18 +430,21 @@ impl Ambient {
     fn of(
         environment: &[(OsString, OsString)],
         case: KeyCase,
-        overrides: [&str; 3],
-        directory: &str,
+        overrides: &[&str],
+        directory: Option<&str>,
     ) -> Self {
         let overridden = environment.iter().any(|(name, _)| {
             overrides
-                .into_iter()
+                .iter()
+                .copied()
                 .any(|key| case.same_key(name, OsStr::new(key)))
         });
-        let inherited = environment
-            .iter()
-            .find(|(name, _)| case.same_key(name, OsStr::new(directory)))
-            .map(|(_, value)| PathBuf::from(value));
+        let inherited = directory.and_then(|directory| {
+            environment
+                .iter()
+                .find(|(name, _)| case.same_key(name, OsStr::new(directory)))
+                .map(|(_, value)| PathBuf::from(value))
+        });
         Ambient {
             overridden,
             inherited,
@@ -435,7 +460,7 @@ impl Ambient {
 
 fn stripped_name(case: KeyCase, name: &OsStr) -> bool {
     let bytes = name.as_encoded_bytes();
-    let prefixes = ["CLAUDE", "ANTHROPIC", "CODEX", "OPENAI"];
+    let prefixes = ["CLAUDE", "ANTHROPIC", "CODEX", "OPENAI", "GEMINI", "GOOGLE"];
     prefixes.into_iter().any(|prefix| {
         let Some(head) = bytes.get(..prefix.len()) else {
             return false;
@@ -455,8 +480,13 @@ fn placed(
     if pool.kind != PoolKind::SubscriptionWindow {
         return (None, Err(Reason::NotASubscriptionPool));
     }
-    let codex = pool.agent == crate::agent::codex::ADAPTER_ID;
-    if !codex && pool.agent != crate::agent::claude::ADAPTER_ID {
+    let supported = matches!(
+        pool.agent.as_str(),
+        crate::agent::claude::ADAPTER_ID
+            | crate::agent::codex::ADAPTER_ID
+            | crate::agent::antigravity::ADAPTER_ID
+    );
+    if !supported {
         return (None, Err(Reason::NoWindowReaderForAgent));
     }
     if runner == RunnerKind::Container {
@@ -466,28 +496,47 @@ fn placed(
         };
         return (Some(account), Err(Reason::RunnerIsContainer));
     }
-    if codex {
-        let ambient = &snapshot.codex;
-        if pool.profile.is_some() {
-            let refused = Err(Reason::ProfileNotSupportedForAgent);
-            return (Some(Account::Profile), refused);
+    match pool.agent.as_str() {
+        crate::agent::codex::ADAPTER_ID => {
+            let ambient = &snapshot.codex;
+            if pool.profile.is_some() {
+                let refused = Err(Reason::ProfileNotSupportedForAgent);
+                return (Some(Account::Profile), refused);
+            }
+            let key = if ambient.overridden {
+                Err(Reason::OverrideVariableSet)
+            } else if ambient.relative() {
+                Err(Reason::ProfileNotAbsolute)
+            } else {
+                Ok(ambient.inherited.clone())
+            };
+            (Some(Account::Default), key)
         }
-        let key = if ambient.overridden {
-            Err(Reason::OverrideVariableSet)
-        } else if ambient.relative() {
-            Err(Reason::ProfileNotAbsolute)
-        } else {
-            Ok(ambient.inherited.clone())
-        };
-        return (Some(Account::Default), key);
-    }
-    let ambient = &snapshot.claude;
-    let overridden = ambient.overridden;
-    match pool.profile.as_deref() {
-        Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
-        None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
-        None if ambient.relative() => (Some(Account::Default), Err(Reason::ProfileNotAbsolute)),
-        None => (Some(Account::Default), Ok(ambient.inherited.clone())),
+        crate::agent::antigravity::ADAPTER_ID => {
+            if pool.profile.is_some() {
+                let refused = Err(Reason::ProfileNotSupportedForAgent);
+                return (Some(Account::Profile), refused);
+            }
+            let key = if snapshot.antigravity.overridden {
+                Err(Reason::OverrideVariableSet)
+            } else {
+                Ok(None)
+            };
+            (Some(Account::Default), key)
+        }
+        crate::agent::claude::ADAPTER_ID => {
+            let ambient = &snapshot.claude;
+            let overridden = ambient.overridden;
+            match pool.profile.as_deref() {
+                Some(profile) => (Some(Account::Profile), profile_key(profile, overridden)),
+                None if overridden => (Some(Account::Default), Err(Reason::OverrideVariableSet)),
+                None if ambient.relative() => {
+                    (Some(Account::Default), Err(Reason::ProfileNotAbsolute))
+                }
+                None => (Some(Account::Default), Ok(ambient.inherited.clone())),
+            }
+        }
+        _ => (None, Err(Reason::NoWindowReaderForAgent)),
     }
 }
 
@@ -565,24 +614,30 @@ fn request_for(
     ordinal: usize,
     directory: Option<&PathBuf>,
 ) -> Option<(RunnerRequest, Option<&'static [u8]>)> {
-    let (adapter, program, given, input, marker): (_, _, &[&str], _, _) =
-        if agent == crate::agent::codex::ADAPTER_ID {
-            (
-                crate::agent::codex::ADAPTER_ID,
-                crate::agent::codex::CLI,
-                &codex::ARGUMENTS,
-                codex::REQUEST,
-                Some(codex::MARKER),
-            )
-        } else {
-            (
-                crate::agent::claude::ADAPTER_ID,
-                crate::agent::claude::CLI,
-                &claude::ARGUMENTS,
-                claude::REQUEST,
-                None,
-            )
-        };
+    let (adapter, program, given, input, marker): (_, _, &[&str], _, _) = match agent {
+        crate::agent::claude::ADAPTER_ID => (
+            crate::agent::claude::ADAPTER_ID,
+            crate::agent::claude::CLI,
+            &claude::ARGUMENTS,
+            claude::REQUEST,
+            None,
+        ),
+        crate::agent::codex::ADAPTER_ID => (
+            crate::agent::codex::ADAPTER_ID,
+            crate::agent::codex::CLI,
+            &codex::ARGUMENTS,
+            codex::REQUEST,
+            Some(codex::MARKER),
+        ),
+        crate::agent::antigravity::ADAPTER_ID => (
+            crate::agent::antigravity::ADAPTER_ID,
+            crate::agent::antigravity::CLI,
+            &antigravity::ARGUMENTS,
+            antigravity::REQUEST,
+            None,
+        ),
+        _ => return None,
+    };
     let arguments: Vec<String> = given.iter().copied().map(String::from).collect();
     let command = crate::agent::bin::Invocation::named(program)
         .spec(&arguments)
@@ -608,20 +663,32 @@ fn state_of(agent: &str, output: &ProcessOutput, received: u64) -> PoolState {
     if output.code != Some(0) {
         return PoolState::Unavailable(Reason::CliFailed);
     }
-    let reading = if agent == crate::agent::codex::ADAPTER_ID {
-        codex::judge(&output.stdout, received).map(|judged| Reading {
-            received_at: received,
-            as_of: None,
-            windows: judged.windows,
-            model_windows: judged.model_windows,
-        })
-    } else {
-        claude::judge(&output.stdout, received).map(|judged| Reading {
-            received_at: received,
-            as_of: Some(judged.as_of),
-            windows: judged.windows,
-            model_windows: judged.model_windows,
-        })
+    let reading = match agent {
+        crate::agent::claude::ADAPTER_ID => {
+            claude::judge(&output.stdout, received).map(|judged| Reading {
+                received_at: received,
+                as_of: Some(judged.as_of),
+                windows: judged.windows,
+                model_windows: judged.model_windows,
+            })
+        }
+        crate::agent::codex::ADAPTER_ID => {
+            codex::judge(&output.stdout, received).map(|judged| Reading {
+                received_at: received,
+                as_of: None,
+                windows: judged.windows,
+                model_windows: judged.model_windows,
+            })
+        }
+        crate::agent::antigravity::ADAPTER_ID => {
+            antigravity::judge(&output.stdout, received).map(|judged| Reading {
+                received_at: received,
+                as_of: None,
+                windows: judged.windows,
+                model_windows: judged.model_windows,
+            })
+        }
+        _ => Err(Reason::NoWindowReaderForAgent),
     };
     match reading {
         Ok(reading) => PoolState::Read(reading),
@@ -630,10 +697,11 @@ fn state_of(agent: &str, output: &ProcessOutput, received: u64) -> PoolState {
 }
 
 fn unresolved(agent: &str, name: &str) -> UpstrokeError {
-    let cli = if agent == crate::agent::codex::ADAPTER_ID {
-        "Codex"
-    } else {
-        "Claude Code"
+    let cli = match agent {
+        crate::agent::claude::ADAPTER_ID => "Claude Code",
+        crate::agent::codex::ADAPTER_ID => "Codex",
+        crate::agent::antigravity::ADAPTER_ID => "Antigravity",
+        _ => "the CLI",
     };
     let name = escape_above_ascii(&serde_json::Value::String(name.to_owned()).to_string());
     UpstrokeError::Refused {
