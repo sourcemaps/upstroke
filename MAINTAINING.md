@@ -13,12 +13,14 @@ source, documentation, workflows, release machinery and this file.
    `.github/scripts/validate-pr-body.sh` rejects anything else. Run it against your body before
    pushing.
 3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
-   the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
-   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
-   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and full-matrix
-   pull request; on a pull request touching exclusively allowlisted non-Rust docs, finding records,
-   or policy/shell-gate scripts, `classify` + `findings-gates` run the five Bash gates while the merge
-   queue still runs the full native matrix, Repository rules) and
+   the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, build-once
+   `cargo-nextest` archives in `build-tests-linux`, `build-tests-macos`, and `build-tests-windows`
+   feeding sharded test matrices `test-linux` [4 shards], `test-macos` [8 shards], and
+   `test-windows-hosted` [16 shards on `windows-latest`], the MSRV matrix, and the five Bash gates
+   on every push, merge-queue entry, and full-matrix pull request; on a pull request touching
+   exclusively allowlisted non-Rust docs, finding records, or policy/shell-gate scripts,
+   `classify` + `findings-gates` run the five Bash gates while the merge queue still runs the
+   full native matrix, Repository rules) and
    `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
    queue (Repository rules): the queue builds the entry on `master`'s head and runs both
@@ -26,69 +28,28 @@ source, documentation, workflows, release machinery and this file.
    Until the ruleset carries the queue, the up-to-date requirement stands: a branch behind
    `master` is updated first and waits again, and the audit reports it as `behind-master`.
 
-   **The Windows suite runs in twenty-two shards**, `test (windows-latest, k of 22)`, the legs of
-   `test-windows-hosted`. Each shard installs and asserts the pinned compiler, `1.97.1`, runs
-   the suite step with its shard's test-name filter, and holds a share of the Windows suite's
-   passing-test floor of 1700; the shares sum to it. A test runs in exactly one shard: each
-   shard runs the tests whose names contain any of its filters and none of the filters of the
-   shards before it, and the last takes what no filter names.
-   `upstroke-ci` requires the job on every full run (every push, merge-queue entry, and
-   full-matrix pull request), and `test-windows-hosted` passes only when all twenty-two
-   shards do. From 2026-09-01
-   to 2026-11-20 the suite ran on an ephemeral self-hosted guest unless the run was sent to
-   `windows-latest`: the merge queue's entries ran there from 2026-09-16 until its October
-   timeouts, and from 2026-11-12 a `pick-windows-home` job could send any run to
-   `test-windows-hosted`, opt-in, through the repository variables `WINGUEST_BUSY`,
-   `WINGUEST_PR_HOSTED` and `WINGUEST_QUEUE_LIMIT`. On 2026-11-20 the guests were deleted, and
-   the picker, the guest's job and the reads of those variables were removed from `ci.yml`,
-   whose comment on `test-windows-hosted` carries that history.
+   **Build-once + `cargo-nextest` sharding (Linux 4, macOS 8, Windows 16).** Each target OS runs
+   one `build-tests-*` job that installs the SHA-256-verified `cargo-nextest` release binary,
+   compiles `--all-targets --all-features` once into a `.tar.zst` archive (including both
+   `target/debug/deps` and `target/debug/build` via `.config/nextest.toml` so `crate_under_test()`
+   fixtures resolve `libupstroke-*.rlib` across both classic and per-unit Cargo layouts without
+   recompiling), captures the platform's host acceptance record and
+   container capability observation once against that exact build, and uploads the archive for the
+   platform's test matrix. Each shard downloads the prebuilt archive and runs
+   `cargo-nextest nextest run --profile ci --archive-file ... --partition count:k/N` with zero
+   compilation on test shards. On Windows, `build-tests-windows` asserts all three compiler
+   identities (`cargo rustc`, PATH `rustc`, PATH `cargo`) match the pinned `1.97.1` toolchain, and
+   each of the sixteen `test-windows-hosted` shards verifies PATH `rustc`/`cargo` match `1.97.1`,
+   runs nextest directly via `Start-Process` (no `Tee-Object` pipe), fails if any `upstroke*`
+   process outlives the shard, and enforces a per-shard floor of 107 passing tests
+   (`16 * 107 = 1,712 >= 1,700`). `upstroke-ci` requires every build and test job on every full
+   run (every push, merge-queue entry, and full-matrix pull request).
 
-   Measured on 2026-11-15 (run 43719719561), the whole suite takes 59 to 76 minutes on
-   `windows-latest` and three of its shards took 14m42s, 17m17s and 22m53s (the fourth shard
-   of that run never ended, and was divided in two, which made five), against the guest's 13
-   for the whole. The five were measured on 2026-11-19 (run
-   44614925593): their test harnesses took 1201, 508, 976, 564 and 860 seconds and the slowest
-   job took 24.3 minutes, about 3.6 minutes of every leg being fixed. A run's slowest leg sets
-   its wall clock, so that day the suite was divided into ten shards by that measured time,
-   their slowest leg predicted at about 13 to 16 minutes. Run 44667503206 measured the ten for
-   the first time, and with them the Linux and macOS legs of the `test` matrix, divided by
-   measured time as well: the slowest Windows leg took 18.6 minutes against the 13 to 16
-   predicted, the slowest of the five macOS legs 15.8 against 14 to 15, and the slower of the
-   two Linux legs 8.2 against 8 to 9. That Linux split stood until 2026-11-25. The Windows and macOS suites
-   were divided again on 2026-11-20, from that run: each test's sequential Linux duration
-   scaled so that the leg it ran in sums to that leg's measured harness, blended half and half
-   with a uniform per-test model, and the filters chosen by a search for the slowest leg. The
-   slowest shard was predicted at about 14.4 minutes and the slowest macOS leg at about 11.8.
-   Run 44736631711 measured both re-splits for the first time: the slowest Windows leg took
-   18.1 minutes and the slowest macOS leg 16.0.
-   Since #405, in a Windows leg's log, the result line of each test the leg runs ends with its
-   time on the hosted runner (`test <name> ... ok <0.123s>`, libtest's `--report-time`); an
-   ignored test is not run, and its line carries no time. libtest writes the time apart
-   from the result, so a child a test starts on the harness's console can write between them
-   and move the time to the next line; the `mklink` that `link_dir` in `src/rundir/tests.rs`
-   starts was one, and `link_dir` now captures its output. On 2026-11-22 the tests were first
-   packed into fourteen Windows shards and five macOS legs by the per-test Windows times of CI
-   run 45045067738, scaled for macOS by each macOS leg's measured ratio to Windows: whole
-   modules, split by name prefix only where a module exceeded a leg's budget, each leg but the
-   last named by several filters, which are in `ci.yml`. Each Windows job was predicted at about
-   521 to 542 seconds and each macOS leg at about 568 to 608, and the two Linux legs were left
-   as they were. Run 45233912312 measured that packing at 358 to 693 seconds on Windows and 248
-   to 699 on macOS. On 2026-11-23 the tests were packed again, whole module by whole module as
-   before, by the mean of each test's Windows times over three timed runs, 45045067738,
-   45161322179 and 45233912312; each Windows job is predicted at about 503 to 519 seconds and
-   each macOS leg at about 578 to 610.
-   Single tests set a floor under every Windows leg: a leg takes no less than its longest test
-   plus the job's fixed minutes. In CI run 45045067738 the longest single Windows tests were
-   `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_after_the_effect`
-   (249.8 s) and
-   `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_before_the_effect`
-   (244.5 s). Under the packing, every Windows leg's prediction, about 9 minutes a job, is above
-   that floor. On 2026-11-25 every suite was divided again, to about seven minutes a leg (Linux
-   5, macOS 12, Windows 22), from the five complete CI runs 45503042270, 45505425187,
-   45506422808, 45508617577 and 45513139892.
-   Each shard runs under a 40-minute limit. In the 2026-11-15 run one whole-suite job failed a
-   kill-timing test, and one shard did not end after its tests had passed; a leftover test
-   process is inferred to have held its output. Neither followed a change.
+   Earlier history: from 2026-09-01 to 2026-11-20 the Windows suite ran on ephemeral self-hosted
+   guests until their retirement on 2026-11-20; from 2026-11-25 to 2026-12-15 each hosted shard
+   compiled independently (5 Linux, 12 macOS, 22 Windows) and partitioned libtest with
+   hand-maintained `--skip` test-name prefix tables (with `RUSTC_BOOTSTRAP=1` `--report-time` on
+   Windows).
 
    A Windows-only failure that does not follow the change is a test whose outcome depends on
    the runner, which is repaired in the test, not dismissed as the machine's.
@@ -98,7 +59,9 @@ source, documentation, workflows, release machinery and this file.
    without a ruling when all of these hold:
 
    1. One test failed, in one job, and any other job that did not pass was cancelled by GitHub
-      without a runner; or no test failed and every job that did not pass was cancelled by GitHub.
+      without a runner or skipped because a `build-tests-*` job it needed did not pass; or no test
+      failed and every job that did not pass was cancelled by GitHub (or skipped because a
+      `build-tests-*` job cancelled by GitHub did not pass).
    2. A job with a failed test ended inside its time limit and, where its leg has a passing-test
       floor, met it.
    3. The diff (`git diff origin/master...HEAD`) changes no line other than comments in the failing
@@ -734,12 +697,14 @@ terms as a gate change is. No check enforces that either — no required check r
 reviews broke two successive lists. `scripts/` was the first: the audit gate sources
 `scripts/pr-ready-audit.sh` and, through it, `scripts/lane.sh`, and runs
 `scripts/pr-review-parse.py`, so a change confined to `scripts/` turns a required context green on a
-defect exactly as a change to the gate file does. `.cargo/` and the CI-contract tests under
-`src/effects/` were the second, and neither sits in any directory the earlier lists named: a root
-`.cargo/config.toml` that binds a target `runner` has Cargo compile every test harness and hand each
-one to a wrapper that exits zero, and the test that refuses such a file is itself in the tree and
-editable by the same pull request. `ci.yml` already names that mechanism, in the Windows test step
-that counts what libtest reported rather than trusting the exit status. **What the property turns on
+defect exactly as a change to the gate file does. `.cargo/` and the CI-contract tests under `src/effects/` were the second, and neither sits in any
+directory the earlier lists named; `.config/nextest.toml` sits on the same side of that boundary. A
+root `.cargo/config.toml` that binds a target `runner` has Cargo compile every test harness and
+hand each one to a wrapper that exits zero, an unpinned `.config/nextest.toml` could add `retries`
+or a `default-filter` under `[profile.ci]`, and the test that refuses `.cargo/config.toml` and pins
+`.config/nextest.toml` whole is itself in the tree and editable by the same pull request. `ci.yml`'s Windows test step
+additionally requires a single `cargo-nextest` `Summary` line meeting the per-shard passing-test
+floor rather than trusting exit code alone. **What the property turns on
 is what a file governs, not what kind of file it is**: the test that refuses a `.cargo/config.toml`
 decides what every other pull request may add, where a test asserting that `src/util/terminal.rs`
 makes control characters visible decides nothing outside that module — so the first is an instrument

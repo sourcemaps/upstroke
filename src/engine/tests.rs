@@ -20256,8 +20256,9 @@ fn host_acceptance_frame(record: &[u8]) -> String {
 /// only with this test's pass line, the command's zero exit, and a complete
 /// reconstruction whose digests all agree.
 #[test]
-#[ignore = "native host acceptance record: run only by CI's capture step, which selects it by \
-            its exact name after the suite, or after a shard's share of it"]
+#[ignore = "native host acceptance record: run only by CI's capture step in build-tests-*, \
+            which selects it by its exact name immediately after building the test archive \
+            (ahead of the test shards)"]
 fn host_acceptance_record() {
     use std::io::Write as _;
 

@@ -16529,9 +16529,10 @@ fn unused_alphabetic_fan_out_pair(objects: &Path) -> (PathBuf, PathBuf) {
 /// *requires* its native casefold branch rather than observing it. Set to
 /// `1`, it says that the temporary directory this suite runs under folds
 /// case: of the steps that run the full suite, `ci.yml` sets it on the
-/// `macos-latest` test step and on the suite step of `test-windows-hosted`,
-/// which runs the Windows suite on `windows-latest`; the capture steps after
-/// each carry the same map. Unset, empty, or anything but `1`, the test
+/// `macos-latest` test shard step and on the suite step of `test-windows-hosted`,
+/// which runs the Windows suite on `windows-latest`; the capture steps in
+/// `build-tests-macos` and `build-tests-windows` (ahead of the shards) carry
+/// the same map. Unset, empty, or anything but `1`, the test
 /// asserts the scan against whatever the filesystem does.
 const TEMP_FOLDS_CASE: &str = "UPSTROKE_TEST_TEMP_FOLDS_CASE";
 

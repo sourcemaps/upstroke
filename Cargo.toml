@@ -31,6 +31,7 @@ categories = ["command-line-utilities", "development-tools"]
 exclude = [
     "reviews/",
     "findings/",
+    ".config/",
     ".github/",
     ".upstroke/",
     ".testagent/",
