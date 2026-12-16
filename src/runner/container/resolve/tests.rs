@@ -2337,7 +2337,17 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
     ];
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let allowed: BTreeSet<&str> = ALLOWED.iter().map(|(path, _)| *path).collect();
+    let allowed: BTreeSet<PathBuf> = ALLOWED
+        .iter()
+        .map(|(path, _)| Path::new(path).components().collect())
+        .collect();
+    let excluded_paths: BTreeSet<PathBuf> = EXCLUDED
+        .iter()
+        .map(|path| Path::new(path).components().collect())
+        .collect();
+    let coordinator_path: PathBuf = Path::new("src/engine/coordinator.rs")
+        .components()
+        .collect();
     for excluded in EXCLUDED {
         assert!(
             root.join(excluded).is_file(),
@@ -2354,16 +2364,12 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         "`EXCLUDED` is read by eye, so it is written sorted"
     );
     let mut offenders = Vec::new();
-    let mut found = BTreeSet::new();
+    let mut found: BTreeSet<PathBuf> = BTreeSet::new();
     let mut matched_needles: BTreeSet<&str> = BTreeSet::new();
     let mut scanned = 0;
     for path in rust_sources(&root.join("src")) {
-        let relative = path
-            .strip_prefix(&root)
-            .expect("under the manifest")
-            .to_string_lossy()
-            .replace('\\', "/");
-        if EXCLUDED.contains(&relative.as_str()) {
+        let relative_path = path.strip_prefix(&root).expect("under the manifest");
+        if excluded_paths.contains(relative_path) {
             continue;
         }
         let source = fs::read_to_string(&path).expect("read source");
@@ -2371,15 +2377,15 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         scanned += 1;
         for writer in WRITERS {
             if scanned_text.contains(writer) {
-                if allowed.contains(relative.as_str()) {
-                    found.insert(relative.clone());
+                if allowed.contains(relative_path) {
+                    found.insert(relative_path.to_path_buf());
                     matched_needles.insert(writer);
                 } else {
-                    offenders.push(format!("{relative} names `{writer}`"));
+                    offenders.push(format!("{} names `{writer}`", relative_path.display()));
                 }
             }
         }
-        if relative == "src/engine/coordinator.rs" {
+        if relative_path == coordinator_path {
             assert!(
                 scanned_text.contains("fn run_harness_inner_on"),
                 "the census does not reach the legacy coordinator's body, so it cannot hold a \

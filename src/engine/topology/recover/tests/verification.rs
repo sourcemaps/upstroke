@@ -1536,9 +1536,9 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
             .collect();
     assert_eq!(
         skipped_rel, expected_skipped,
-        "the skipped out-of-line test modules must match `WHOLE_FILE_TEST_MODULES` by exact path \
-         (not just count or filename suffix), so no misclassified test submodule can enter the \
-         production scan and no production file can be dropped"
+        "the skipped out-of-line test modules must match `WHOLE_FILE_TEST_MODULES` by exact \
+         relative `PathBuf`, so no registered whole-file test module can enter the production \
+         scan and no registered path can be silently substituted"
     );
     let test_only_suffixes: [&[u8]; 7] = [
         b"tests.rs",
@@ -1564,8 +1564,9 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
                         .any(|suffix| bytes.ends_with(suffix))
                 })
         }),
-        "an out-of-line test or fixture module entered the production scan, so a fixture's call \
-         could satisfy a clause on production's behalf"
+        "a registered `WHOLE_FILE_TEST_MODULES` file, an `engine/topology/recover/tests/*` \
+         submodule, or a file matching the seven test-only filename suffixes entered the \
+         production scan"
     );
 
     let mut uncalled: Vec<String> = Vec::new();
