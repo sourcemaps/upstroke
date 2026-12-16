@@ -1,0 +1,667 @@
+use super::*;
+
+#[test]
+fn every_branch_states_what_this_build_does_with_it() {
+    let refused: Vec<&str> = LoopBranch::ALL
+        .iter()
+        .filter(|branch| branch.disposition() == Disposition::RefusedByCheckpoint)
+        .map(|branch| branch.label())
+        .collect();
+    assert!(
+        refused.is_empty(),
+        "no branch of the loop is refused by this build: run-end closure, which PR7 through \
+         PR9 refused at the checkpoint, is performed since PR10, so `checkpoint_refusals` \
+         names no terminal this build does not implement. A branch here is a build refusing \
+         something the packet did not let it refuse: {refused:?}"
+    );
+
+    let owed: Vec<&str> = LoopBranch::ALL
+        .iter()
+        .filter(|branch| branch.disposition() == Disposition::NotYetImplemented)
+        .map(|branch| branch.label())
+        .collect();
+    assert!(
+        owed.is_empty(),
+        "the branches this build has not written. Every one of them is carried \
+         in the type so that no instrument here has to notice its absence. \
+         `defer backoff` left this list when `TopologyRun::step` grew its arm, \
+         which is the shape every entry here is expected to leave by. It is \
+         empty now: {owed:?}"
+    );
+
+    let elsewhere: Vec<&str> = LoopBranch::ALL
+        .iter()
+        .filter(|branch| matches!(branch.disposition(), Disposition::NotThisSlice { .. }))
+        .map(|branch| branch.label())
+        .collect();
+    assert!(
+        elsewhere.is_empty(),
+        "every branch of the loop is this build's: `ingest answers` was PR9's by \
+         `pr_sequence[10]` (`T-ANSWER`, `AwaitingInput -> Pending via validated answer`) and \
+         PR9 performs it before every selection. A branch here left this build's scope \
+         without saying which slice took it: {elsewhere:?}"
+    );
+
+    assert_eq!(
+        LoopBranch::ReadyDispatch.disposition(),
+        Disposition::Performed,
+        "`loop` states this branch as four clauses and this build performs \
+         three; the type says which three"
+    );
+}
+
+#[test]
+fn every_step_belongs_to_one_branch_or_to_none_for_a_reason() {
+    let cases: Vec<(Step, Option<LoopBranch>)> = vec![
+        (Step::Poisoned, None),
+        (
+            Step::Retry {
+                key: TaskKey(0),
+                generation: GenerationId(0),
+                attempt: AttemptNumber(1),
+            },
+            Some(LoopBranch::ReadyRetry),
+        ),
+        (
+            Step::Dispatch {
+                key: TaskKey(0),
+                generation: GenerationId(0),
+                continuing: false,
+            },
+            Some(LoopBranch::ReadyDispatch),
+        ),
+        (
+            Step::RepairDispatch {
+                key: TaskKey(2),
+                generation: GenerationId(0),
+                continuing: true,
+            },
+            Some(LoopBranch::ReadyDispatch),
+        ),
+        (Step::Backoff, Some(LoopBranch::DeferBackoff)),
+        (
+            Step::HardBlock {
+                questions: Vec::new(),
+            },
+            Some(LoopBranch::HardBlock),
+        ),
+        (
+            Step::Closure(DerivedOutcome::NotEnding),
+            Some(LoopBranch::Closure),
+        ),
+    ];
+    for (step, expected) in cases {
+        assert_eq!(
+            LoopBranch::of(&step),
+            expected,
+            "`{step:?}` maps to the wrong branch"
+        );
+    }
+}
+
+#[test]
+fn a_refusal_names_the_branch_and_says_whether_anything_happened() {
+    let untouched = LoopBranch::HardBlock.unimplemented().to_string();
+    assert!(
+        untouched.contains("hard block"),
+        "the refusal names the branch: {untouched}"
+    );
+    assert!(
+        untouched.contains("no effect was performed")
+            && untouched.contains("no event was appended"),
+        "and says the run is untouched: {untouched}"
+    );
+
+    assert!(
+        LoopBranch::ALL
+            .iter()
+            .all(|branch| !matches!(branch.disposition(), Disposition::PartlyImplemented { .. })),
+        "a branch is partly built again — assert its `performed ... does not ...` \
+         message here, because an operator reading `not implemented` would look \
+         for a run that had not started"
+    );
+
+    for branch in LoopBranch::ALL {
+        let refusal = branch.unimplemented().to_string();
+        assert!(
+            refusal.contains(branch.label()),
+            "`{}`'s refusal does not name it: {refusal}",
+            branch.label()
+        );
+    }
+}
+
+#[test]
+fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
+    let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
+        let payload = result.expect_err("expected assert_blanked_region to panic");
+        if let Some(msg) = payload.downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = payload.downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            String::new()
+        }
+    };
+
+    for (label, fixture) in [
+        (
+            "line comment",
+            "// a line comment\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "block comment",
+            "/* a block comment */\nfn go() -> usize { 1 }\n",
+        ),
+        (
+            "string literal",
+            "fn go() -> &'static str { \"a string literal\" }\n",
+        ),
+        (
+            "cfg(test) item",
+            "fn go() -> usize { 1 }\n#[cfg(test)]\nmod fixture { fn one() -> usize { 1 } }\n",
+        ),
+    ] {
+        let region = crate::effects::production_code(fixture);
+        assert_eq!(
+            region.len(),
+            fixture.len(),
+            "{label}: the region function is length-preserving by contract"
+        );
+        assert!(
+            blanked_bytes(fixture, &region) > 0,
+            "{label}: removable text was left standing: {region:?}"
+        );
+    }
+
+    const NOTHING_REMOVABLE: &str = "fn go() -> usize {\n\
+                                     1 + 1\n\
+                                     }\n";
+    let nothing = crate::effects::production_code(NOTHING_REMOVABLE);
+    assert_eq!(
+        blanked_bytes(NOTHING_REMOVABLE, &nothing),
+        0,
+        "a source with nothing removable in it must count zero, or the guard the censuses \
+         open with is true of every input and proves nothing: {nothing:?}"
+    );
+    assert!(
+        nothing.len() * 10 > NOTHING_REMOVABLE.len(),
+        "the old length ratio is satisfied by a region that blanked nothing, which is \
+         why it could not stand in for a blanked-region count"
+    );
+
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("nothing.rs", NOTHING_REMOVABLE, &nothing, 10);
+    }));
+    assert!(
+        msg.contains("nothing was blanked"),
+        "zero-blanked control must trip the blanked > 0 check, got: {msg}"
+    );
+
+    const ALL_COMMENT: &str = "// only a comment\n";
+    let all_comment = crate::effects::production_code(ALL_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("all_comment.rs", ALL_COMMENT, &all_comment, 10);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "all-comment control must trip the retained-floor check, got: {msg}"
+    );
+
+    const MOSTLY_COMMENT: &str = "// a long comment padding out the file\nfn f(){}\n";
+    let mostly_comment = crate::effects::production_code(MOSTLY_COMMENT);
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("mostly_comment.rs", MOSTLY_COMMENT, &mostly_comment, 2);
+    }));
+    assert!(
+        msg.contains("survived blanking"),
+        "partial-retained control must trip the proportional floor check, got: {msg}"
+    );
+
+    const WITH_COMMENT: &str = "// c\nfn go() -> usize { 1 }\n";
+    let mut longer = crate::effects::production_code(WITH_COMMENT);
+    longer.push(' ');
+    let msg = panic_message(std::panic::catch_unwind(|| {
+        assert_blanked_region("longer.rs", WITH_COMMENT, &longer, 10);
+    }));
+    assert!(
+        msg.contains("did not blank in place"),
+        "mismatched-length control must trip the length check, got: {msg}"
+    );
+}
+
+#[test]
+fn every_driver_append_propagates_its_error() {
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
+    let code = crate::effects::production_code(&source);
+
+    assert_blanked_region(FILE, &source, &code, 10);
+
+    let needle = "self.emit(";
+    let mut sites = 0;
+    let mut unpropagated = Vec::new();
+    for (at, _) in code.match_indices(needle) {
+        sites += 1;
+        let mut depth = 0_i32;
+        let mut end = None;
+        for (offset, ch) in code[at + needle.len() - 1..].char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(at + needle.len() - 1 + offset + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(end) = end else {
+            unpropagated.push(format!("unbalanced call at byte {at}"));
+            continue;
+        };
+        if !code[end..].trim_start().starts_with('?') {
+            let line = code[..at].matches('\n').count() + 1;
+            unpropagated.push(format!("line {line} (of the blanked region)"));
+        }
+    }
+
+    assert!(
+        sites >= 4,
+        "only {sites} append sites found, so a green result here would prove nothing"
+    );
+    assert!(
+        unpropagated.is_empty(),
+        "these driver appends do not propagate their error, so the append-error \
+         protocol never runs for them: {unpropagated:?}"
+    );
+}
+
+#[test]
+fn the_loop_selects_through_one_function() {
+    const FILE: &str = "src/engine/topology/run.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("the driver's own source");
+    let code = crate::effects::production_code(&source);
+
+    assert_blanked_region(FILE, &source, &code, 10);
+
+    let calls = |needle: &str| {
+        code.match_indices(needle)
+            .filter(|(at, _)| !code[..*at].trim_end().ends_with("fn"))
+            .count()
+    };
+
+    assert_eq!(
+        calls("select("),
+        1,
+        "the driver reaches its branch order through {} calls to `select`. Zero \
+         means a second selector was written and this one bypassed — the branch \
+         order the packet specifies is then not the order the run takes, and \
+         `select`'s own tests still pass",
+        calls("select(")
+    );
+    assert_eq!(
+        calls("checkpoint("),
+        1,
+        "`checkpoint` refuses the terminals this build does not implement. One \
+         selector guarded by one checkpoint is the pair; a selected step that \
+         reached the loop unguarded is `INV-07`'s failure"
+    );
+}
+
+#[test]
+fn both_drivers_run_each_transition_through_the_one_generic_function() {
+    let (run, coordinator) = driver_sources();
+    for (file, code, anchors) in [
+        (
+            "run.rs",
+            &run,
+            &["pub fn step(", "fn emit_undischarged("][..],
+        ),
+        (
+            "coordinator.rs",
+            &coordinator,
+            &[
+                "fn idle(&mut self)",
+                "fn finish(&mut self)",
+                "fn registry_pause(",
+            ][..],
+        ),
+    ] {
+        for anchor in anchors {
+            assert!(
+                code.contains(anchor),
+                "the census reads {file} without `{anchor}`, so its domain is not the drivers' \
+                 production code"
+            );
+        }
+    }
+    let bypasses = transition_bypasses(&run, &coordinator);
+    assert!(
+        bypasses.is_empty(),
+        "every call of every transition runs through the one generic function, by the width-1 \
+         step's own `Stepping` or by the coordinator as itself:\n{}",
+        bypasses.join("\n")
+    );
+}
+
+#[test]
+fn the_r_t_census_reports_one_call_that_bypasses_its_driver() {
+    let (run, coordinator) = driver_sources();
+    assert!(transition_bypasses(&run, &coordinator).is_empty());
+    let retry_arm = "settle_judged(&mut self.stepping(seams, hooks), manager, &job, &judged)";
+    assert_eq!(
+        run.matches(retry_arm).count(),
+        2,
+        "the two width-1 settlements"
+    );
+    for foreign in [
+        "settle_judged(&mut Stepping { run: self, seams, hooks: &mut super::seams::NoTopologyHooks::new() }, manager, &job, &judged)",
+        "settle_judged(&mut self.stepping(seams, &mut super::seams::NoTopologyHooks::new()), manager, &job, &judged)",
+    ] {
+        let one = run.replacen(retry_arm, foreign, 1);
+        let bypasses = transition_bypasses(&one, &coordinator);
+        assert_eq!(
+            bypasses.len(),
+            1,
+            "the census reports the one settlement run through a foreign operator: {bypasses:?}"
+        );
+    }
+    let mut coordinator_bypass = coordinator.replacen(
+        "super::run::settle_judged(self, manager, &job, &judged)",
+        "super::run::settle_judged(&mut super::run::Stepping { run: self.run, seams: self.seams, hooks: self.hooks }, manager, &job, &judged)",
+        1,
+    );
+    assert_ne!(
+        coordinator_bypass, coordinator,
+        "the coordinator's settlement is spelled as expected"
+    );
+    assert_eq!(transition_bypasses(&run, &coordinator_bypass).len(), 1);
+    coordinator_bypass = coordinator.replacen(
+        "super::run::close_run(self, seams, ",
+        "self.run.close_run(",
+        1,
+    );
+    assert_ne!(
+        coordinator_bypass, coordinator,
+        "the coordinator's closure is spelled as expected"
+    );
+    assert!(
+        !transition_bypasses(&run, &coordinator_bypass).is_empty(),
+        "a closure called as the run's own method is reported"
+    );
+}
+
+#[test]
+fn the_frozen_pool_table_is_read_through_one_seam() {
+    const FILE: &str = "src/engine/assembly.rs";
+
+    let source =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
+            .expect("a source file");
+    let code = crate::effects::production_code(&source);
+    assert_blanked_region(FILE, &source, &code, 2);
+
+    use crate::effects::census_domain::{Call, production_calls};
+
+    let calls = production_calls(&code, "pool_for", Call::Free);
+    assert_eq!(
+        calls, 1,
+        "{FILE} resolves an agent's pool from the frozen table in {calls} places. One is \
+         `AttemptPlans::pool_for`, which is the seam every caller is supposed to ask; a second is \
+         a rule with two implementations, and `wrong_internal_assumption` is how this project \
+         pays for those"
+    );
+
+    assert_eq!(
+        production_calls(
+            "use crate::capacity::pool_for;\nfn second() { pool_for(agent, pools); }\n",
+            "pool_for",
+            Call::Free,
+        ),
+        1,
+        "the needle this census reads {FILE} with does not see a bare `pool_for(` behind a \
+         `use`, which is how a second implementation is ordinarily written"
+    );
+    assert_eq!(
+        production_calls(
+            "fn asks() { self.pool_for(agent); }\n",
+            "pool_for",
+            Call::Free
+        ),
+        0,
+        "the needle counts the seam's own callers, so every caller asking correctly would be \
+         reported as a second implementation"
+    );
+}
+
+#[test]
+fn both_attempt_started_arms_take_their_pool_from_an_authority() {
+    const SITES: &[(&str, &str)] = &[
+        (
+            "src/engine/topology/attempt.rs",
+            "the dispatch arm: `plan.pool`, resolved by the assembler that owns the pool table",
+        ),
+        (
+            "src/engine/topology/settle.rs",
+            "the retry arm: `request.pool`, which the driver fills from the record of the retained \
+             attempt whose session the retry resumes",
+        ),
+    ];
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source_root = root.join("src");
+    let mut all = Vec::new();
+    let mut stack = vec![source_root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                all.push(path);
+            }
+        }
+    }
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&source_root, &all, 13);
+    let mut arms: Vec<(String, usize)> = Vec::new();
+    for path in &all {
+        if test_modules.contains(path) {
+            continue;
+        }
+        let source = std::fs::read_to_string(path).expect("a source file");
+        let found = attempt_started_constructions(&crate::effects::production_code(&source)).len();
+        if found > 0 {
+            let relative = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            arms.push((relative, found));
+        }
+    }
+    arms.sort();
+    assert_eq!(
+        arms,
+        SITES
+            .iter()
+            .map(|(file, _)| ((*file).to_owned(), 1))
+            .collect::<Vec<_>>(),
+        "production appends `attempt_started` from exactly these two arms, once each; an arm this \
+         list does not name is an arm whose pool nothing checks"
+    );
+
+    let mut invented: Vec<String> = Vec::new();
+    let mut checked = 0_usize;
+    for (file, why) in SITES {
+        let source = std::fs::read_to_string(root.join(file)).expect("a source file");
+        let code = crate::effects::production_code(&source);
+        for at in attempt_started_constructions(&code) {
+            let rest = &code[at..];
+            let body = &rest[..rest.find("})").unwrap_or(rest.len())];
+            let pool = body
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("pool:"))
+                .unwrap_or_else(|| panic!("{file}'s `AttemptStarted4` has no `pool` field"));
+            checked += 1;
+            if pool.trim().starts_with("None") {
+                invented.push(format!("{file} — {why}"));
+            }
+        }
+    }
+
+    assert_eq!(checked, SITES.len(), "a site stopped being found");
+    assert!(
+        invented.is_empty(),
+        "these append `attempt_started` with a hard-coded `pool: None`, so the ledger and the \
+         plan disagree about which pool the attempt drained: {invented:?}"
+    );
+    assert_eq!(
+        attempt_started_constructions(
+            "pub struct AttemptStarted4 {}\nfn a() { x(AttemptStarted4 { pool: None }) }\n\
+             fn b() { y(AttemptStarted4 {\n pool: None }) }\n"
+        )
+        .len(),
+        2,
+        "every construction is counted, the second as well as the first, and the definition is not"
+    );
+}
+
+#[test]
+fn a_cancelled_verification_is_never_classified_as_an_outage() {
+    use crate::engine::topology::attempt::JudgeError;
+    use crate::engine::topology::integrate::Verified;
+    use crate::error::ProcessFate;
+    use crate::runner::RunnerError;
+    use crate::topology::events::SequenceId;
+
+    let invocation =
+        crate::engine::topology::identity::SequenceIdentities::new(SequenceId(3)).gate(0, 0);
+    let cancelled = RunnerError::cancelled(&invocation, ProcessFate::Gone);
+    let error = super::verified(
+        Err(JudgeError::Runner(cancelled)),
+        Vec::new(),
+        SequenceId(3),
+    )
+    .err()
+    .expect("a cancelled verification is an error, not a verdict");
+    assert!(
+        matches!(
+            error,
+            crate::error::UpstrokeError::Runner {
+                fate: ProcessFate::Gone,
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+
+    let gone = RunnerError::gone(
+        &invocation,
+        crate::error::UpstrokeError::Refused {
+            message: "the runtime lost the process".to_owned(),
+        },
+    );
+    assert!(
+        matches!(
+            super::verified(Err(JudgeError::Runner(gone)), Vec::new(), SequenceId(3)),
+            Ok(Verified::Unavailable { .. })
+        ),
+        "the control: a process the Runner lost, uncancelled, is still an outage"
+    );
+}
+
+/// J2, `PR249-ANSWER-TEXT-NOT-CARRIED`: the brief takes a person's words from
+/// `question_answered`, live and on replay alike. Words that name none of the question's options
+/// become an instruction from a person, which is also the review's decision. A chosen option, a
+/// spend approval, a decline, and an older record with no words add nothing.
+#[test]
+fn the_brief_takes_an_answers_words_from_the_log_live_and_on_replay() {
+    use crate::topology::events::{QuestionAnswered4, QuestionRaised4};
+
+    let words = "Use UNIQUE_ZEBRA_FORMAT_739 for the widget.";
+    let ask = |id: &str, kind: QuestionKind| FrozenQuestion {
+        id: QuestionId(id.to_owned()),
+        key: TaskKey(0),
+        kind,
+        context: "a person is asked".to_owned(),
+        options: crate::engine::coordinator::topology_question_options(kind),
+    };
+    let answered = |id: &str, answer: Answer4, text: Option<&str>| QuestionAnswered4 {
+        key: TaskKey(0),
+        question: QuestionId(id.to_owned()),
+        answer,
+        via: "event-log".to_owned(),
+        text: text.map(str::to_owned),
+    };
+    let chosen = Answer4::Answered {
+        option_index: 0,
+        binding_override: None,
+    };
+    let declined = Answer4::Declined {
+        decline_halts_run: false,
+    };
+    let options = crate::engine::coordinator::topology_question_options(QuestionKind::Clarify);
+    let retry = &options[0];
+    let cases = [
+        (
+            ask("q-words", QuestionKind::Clarify),
+            answered("q-words", chosen.clone(), Some(words)),
+        ),
+        (
+            ask("q-option", QuestionKind::Clarify),
+            answered("q-option", chosen.clone(), Some(retry)),
+        ),
+        (
+            ask("q-spend", QuestionKind::ApproveSpend),
+            answered("q-spend", chosen.clone(), Some("spend it")),
+        ),
+        (
+            ask("q-older", QuestionKind::Unblock),
+            answered("q-older", chosen, None),
+        ),
+        (
+            ask("q-declined", QuestionKind::Continue),
+            answered("q-declined", declined, None),
+        ),
+    ];
+
+    let mut live = Brief::new();
+    let mut events = Vec::new();
+    for (question, answer) in &cases {
+        live.record_answer(question.kind, &question.options, answer);
+        for body in [
+            TopologyEventBody::QuestionRaised {
+                data: QuestionRaised4 {
+                    question: question.clone(),
+                },
+            },
+            TopologyEventBody::QuestionAnswered {
+                data: answer.clone(),
+            },
+        ] {
+            events.push(TopologyEvent {
+                ts: "2026-11-03T00:00:00.000Z".to_owned(),
+                body,
+            });
+        }
+    }
+    let replayed = Brief::replay(&events);
+    assert_eq!(replayed, live, "the replay reaches the live brief");
+    let lines = replayed.lines(TaskKey(0));
+    let [line] = lines.as_slice() else {
+        panic!("one instruction from a person: {lines:?}");
+    };
+    assert!(line.human, "{line:?}");
+    assert_eq!(line.detail.as_deref(), Some(words));
+    assert_eq!(replayed.decisions(TaskKey(0)), [words]);
+}
