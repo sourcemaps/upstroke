@@ -135,6 +135,14 @@
   give them again on that command; a stop at the run ceiling prints a note reminding operators to
   give `--config` again if an earlier resume used an alternate config
   (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`, `PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
+- Legacy (schema 1–3) `upstroke resume <id> --budget <usd>` now honours `--budget` instead of
+  silently ignoring it, and validates the value before taking the worktree lock (refusing `0`,
+  negative, `NaN`, and `inf`). A budget stop on a legacy resume whose guarded recovery left files
+  in place preserves them instead of discarding them (emitting a warning naming remaining uncommitted
+  paths if a rejected retry also ran), and a subsequent legacy resume on a dirty checkout after a
+  post-interruption budget stop refuses before discarding or dispatching, naming the uncommitted
+  paths and advising the operator to move, revert, or remove them (or use `--config` for a ceiling
+  edit) before resuming again (`PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
 - `upstroke resume <run> --amend <file> [--basis <text>]` is new: before it dispatches anything, the
   resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
   ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
