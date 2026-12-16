@@ -52,8 +52,16 @@
   header `connect` writes in the pools file now says when it carries a `profile` and the usage keys.
 - The capacity handler's protocol is written down (`DESIGN.md` §27) and its messages are in the
   library: a request, its answer (grant, wait or deny) and a close, each one line of JSON marked
-  `"protocol": 1`. Nothing speaks it yet: there is no handler and no command, and no run asks for
-  capacity.
+  `"protocol": 1`. Beside the protocol, the library now holds the handler's pure, deterministic
+  first-stage decision ledger. It handles requests and closes. A request sent again unchanged while
+  its work's grant is open gets that grant again. A close sent again unchanged gets the same
+  `closed` answer. Neither repeat changes the ledger.
+  It tracks up to 4,096 open grants and 4,096 closed grants. A `limited` close holds
+  the pool until reset, or for 600 seconds if the reset time is unknown. A session stays with its
+  pool. The ledger can `apply` and `replay` decision records. Its own reason codes are `pools-busy`,
+  `session-pool-busy`, `session-pool-gone` and `grants-full`. It reports `as_of: null` because
+  it holds no window readings. `upstroke capacity serve`, its connection transport and Upstroke's
+  own client do not exist yet, and no run asks for capacity.
 - When the machine-level settings file and the repository's are read together, a warning the
   machine-level file raises whose own text holds that file's path, in a key or a value, is given
   once, against the machine-level file, where the settings laid together raise it in the same
