@@ -605,6 +605,13 @@ pub(super) mod oracles {
             if !is_topology || !path.starts_with("src/topology/") {
                 continue;
             }
+            if path.strip_prefix("src/").is_some_and(|rel| {
+                WHOLE_FILE_TEST_MODULES
+                    .iter()
+                    .any(|module| module.as_path() == std::path::Path::new(rel))
+            }) {
+                continue;
+            }
             topology += 1;
             let production = blank_comments_and_strings(&production_region(&source));
             for funnel in FUNNELS {
