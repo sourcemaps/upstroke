@@ -32434,3 +32434,265 @@ fn pr488_run_survives_lost_notifier() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn cli_notifier_waiting_discards_closed_stderr_without_panicking() {
+    use crate::interaction::{CliNotifier, Notifier};
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const CHILD: &str = "PR488_WAITING_CLOSED_STDERR_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        CliNotifier.waiting("pool claude-max exhausted; waiting 5m");
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::cli_notifier_waiting_discards_closed_stderr_without_panicking",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        if closed {
+            drop(child.stderr.take());
+        }
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let out = child.wait_with_output().expect("wait for child");
+        assert!(
+            out.status.success(),
+            "closed={closed} {}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !closed {
+            assert!(
+                String::from_utf8_lossy(&out.stderr)
+                    .contains("pool claude-max exhausted; waiting 5m"),
+                "open stderr should carry waiting line: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_wait_returns_error_instead_of_panicking_when_stderr_fails_before_wait() {
+    use crate::interaction::{AnswerSource, EventLogAnswers, Sleeper};
+    use crate::ir::{Answer, Question, QuestionId, QuestionKind, TaskId};
+    use std::cell::RefCell;
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
+    const CHILD: &str = "PR488_DETACHED_OPEN_CLOSED_STDERR_CHILD";
+    if let Some(mode) = std::env::var_os(CHILD) {
+        struct BoundedSleeper(RefCell<Vec<Duration>>);
+        impl Sleeper for BoundedSleeper {
+            fn sleep(&self, duration: Duration) {
+                let mut sleeps = self.0.borrow_mut();
+                assert!(sleeps.len() < 4, "unexpected excess poll {duration:?}");
+                sleeps.push(duration);
+            }
+        }
+
+        std::io::stdin().read_exact(&mut [0]).expect("parent ready");
+        let tree = temp_engine_scratch("detached-stderr-open");
+        let sleeper = BoundedSleeper(RefCell::new(Vec::new()));
+        let answers = EventLogAnswers::with_poll(
+            tree.path().to_path_buf(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &sleeper,
+        );
+        let question = Question {
+            id: QuestionId::from("q-pr488-open"),
+            kind: QuestionKind::Unblock,
+            affected_tasks: vec![TaskId::from("t1")],
+            context: "waiting on answer".to_owned(),
+            options: Vec::new(),
+        };
+        let result = answers.resolve(&question);
+        if mode == "closed" {
+            let err = result.expect_err("closed stderr must return Err instead of panicking");
+            assert!(
+                matches!(
+                    err,
+                    UpstrokeError::Filesystem {
+                        operation: "write",
+                        ref path,
+                        ..
+                    } if path == Path::new("standard error")
+                ),
+                "expected Filesystem write error on standard error, got {err:?}"
+            );
+            assert!(
+                sleeper.0.borrow().is_empty(),
+                "failed opening write should return before sleeping"
+            );
+        } else {
+            assert_eq!(result.expect("open stderr resolves"), Answer::Unanswered);
+            assert_eq!(*sleeper.0.borrow(), vec![Duration::from_secs(1)]);
+        }
+        return;
+    }
+
+    for closed in [false, true] {
+        let mut child = Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_fails_before_wait",
+                "--nocapture",
+            ])
+            .env(CHILD, if closed { "closed" } else { "open" })
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start child");
+        if closed {
+            drop(child.stderr.take());
+        }
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(b"x")
+            .expect("release child");
+        let out = child.wait_with_output().expect("wait for child");
+        assert!(
+            out.status.success(),
+            "closed={closed} {}\nstdout:\n{}\nstderr:\n{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !closed {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("Nobody is attached to this run"),
+                "{stderr}"
+            );
+            assert!(stderr.contains("no answer arrived for"), "{stderr}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wait() {
+    use crate::interaction::{AnswerSource, EventLogAnswers, Sleeper};
+    use crate::ir::{Question, QuestionId, QuestionKind, TaskId};
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::Stdio;
+
+    const CHILD: &str = "PR488_DETACHED_END_CLOSED_STDERR_CHILD";
+    const READY: &str = "PR488_SYNC_BEFORE_SECOND_WRITE";
+    if std::env::var_os(CHILD).is_some() {
+        struct SyncSleeper(Cell<u32>);
+        impl Sleeper for SyncSleeper {
+            fn sleep(&self, _duration: Duration) {
+                let calls = self.0.get() + 1;
+                self.0.set(calls);
+                assert_eq!(calls, 1, "expected a single 1s sleep before budget expiry");
+                let mut stdout = std::io::stdout();
+                writeln!(stdout, "{READY}").expect("signal parent");
+                stdout.flush().expect("flush signal");
+                std::io::stdin()
+                    .read_exact(&mut [0])
+                    .expect("parent closed stderr");
+            }
+        }
+
+        let tree = temp_engine_scratch("detached-stderr-end");
+        let sleeper = SyncSleeper(Cell::new(0));
+        let answers = EventLogAnswers::with_poll(
+            tree.path().to_path_buf(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            &sleeper,
+        );
+        let question = Question {
+            id: QuestionId::from("q-pr488-end"),
+            kind: QuestionKind::Unblock,
+            affected_tasks: vec![TaskId::from("t1")],
+            context: "waiting on answer".to_owned(),
+            options: Vec::new(),
+        };
+        let err = answers
+            .resolve(&question)
+            .expect_err("closing stderr during wait must return Err on final notice");
+        assert!(
+            matches!(
+                err,
+                UpstrokeError::Filesystem {
+                    operation: "write",
+                    ref path,
+                    ..
+                } if path == Path::new("standard error")
+            ),
+            "expected Filesystem write error on standard error, got {err:?}"
+        );
+        return;
+    }
+
+    let mut child = Command::new(std::env::current_exe().expect("test binary"))
+        .args([
+            "--exact",
+            "engine::tests::detached_wait_returns_error_instead_of_panicking_when_stderr_closes_during_wait",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start child");
+    let mut stdout = BufReader::new(child.stdout.take().expect("child stdout"));
+    let mut seen_ready = false;
+    let mut captured_stdout = String::new();
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).expect("read child stdout");
+        if n == 0 {
+            break;
+        }
+        captured_stdout.push_str(&line);
+        if line.trim() == READY {
+            seen_ready = true;
+            break;
+        }
+    }
+    assert!(
+        seen_ready,
+        "child did not reach sleep before exiting:\n{captured_stdout}"
+    );
+    drop(child.stderr.take());
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(b"g")
+        .expect("resume child");
+    let _ = stdout.read_to_string(&mut captured_stdout);
+    let status = child.wait().expect("wait for child");
+    assert!(
+        status.success(),
+        "closing stderr during wait failed ({status}):\n{captured_stdout}"
+    );
+}
