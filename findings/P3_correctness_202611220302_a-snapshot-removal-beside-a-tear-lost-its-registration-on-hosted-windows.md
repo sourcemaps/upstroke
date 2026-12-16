@@ -166,7 +166,7 @@ the failed assertion, so this run never reached it.
 ## Related, not the same
 
 - **`PR329-LEGACY-RUNS-IN-LINKED-CHECKOUTS-RACE-THE-SHARED-WORKTREE-REGISTRY`**
-  (`findings/P1_correctness_202610020230_legacy-runs-in-linked-checkouts-race-the-shared-worktree-registry.md`)
+  (`874f54284:findings/P1_correctness_202610020230_legacy-runs-in-linked-checkouts-race-the-shared-worktree-registry.md`)
   is the finding this test guards. It names it among follow-up D's regression tests for (e1) and
   (e2), a write in flight (`:169-174`), and names `cleanup_gate_workspace` among the accesses that
   died on a half-written entry (`:25`). This sighting is the regression test failing once on a
