@@ -4,7 +4,7 @@
 #![forbid(clippy::disallowed_macros)]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1832,8 +1832,21 @@ pub(crate) struct CrateUnderTest {
 
 impl CrateUnderTest {
     pub(crate) fn rustc_args(&self) -> Vec<OsString> {
-        let mut args = Vec::with_capacity(2 * self.dependency_dirs.len() + 2);
-        for dir in &self.dependency_dirs {
+        let explicit = explicit_target_context(&self.rlib);
+        let host_dirs = explicit
+            .as_ref()
+            .and_then(|context| context.host_profile.as_deref())
+            .map_or_else(Vec::new, |host_profile| {
+                self.host_dependency_dirs(host_profile)
+            });
+        let target_slots = usize::from(explicit.is_some()) * 2;
+        let search_slots = 2 * (self.dependency_dirs.len() + host_dirs.len());
+        let mut args = Vec::with_capacity(target_slots + search_slots + 2);
+        if let Some(context) = explicit {
+            args.push(OsString::from("--target"));
+            args.push(context.triple.to_os_string());
+        }
+        for dir in self.dependency_dirs.iter().chain(&host_dirs) {
             let mut search = OsString::from("dependency=");
             search.push(dir);
             args.push(OsString::from("-L"));
@@ -1845,6 +1858,164 @@ impl CrateUnderTest {
         args.push(upstroke);
         args
     }
+
+    fn host_dependency_dirs(&self, host_profile: &Path) -> Vec<PathBuf> {
+        let existing: BTreeSet<&Path> = self.dependency_dirs.iter().map(PathBuf::as_path).collect();
+        let mut dirs = Vec::new();
+        let host_deps = host_profile.join("deps");
+        if host_deps.is_dir() && !existing.contains(host_deps.as_path()) {
+            dirs.push(host_deps);
+        }
+        let host_build = host_profile.join("build");
+        if host_build.is_dir() {
+            for out in unit_out_dirs(&host_build) {
+                if !existing.contains(out.as_path()) {
+                    dirs.push(out);
+                }
+            }
+        }
+        dirs
+    }
+}
+
+struct ExplicitTargetContext<'a> {
+    triple: &'a OsStr,
+    host_profile: Option<PathBuf>,
+}
+
+fn explicit_target_context(rlib: &Path) -> Option<ExplicitTargetContext<'_>> {
+    let profile_dir = profile_dir_of(rlib)?;
+    let profile_name = profile_dir.file_name()?;
+    let candidate_dir = profile_dir
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())?;
+    let target_root = candidate_dir
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty());
+    let parent_is_cargo_root = target_root.is_some_and(is_cargo_target_root);
+    let candidate_is_host_root =
+        has_rustc_info(candidate_dir) || (has_cachedir_tag(candidate_dir) && !parent_is_cargo_root);
+    if candidate_is_host_root {
+        return None;
+    }
+    let triple = candidate_dir.file_name()?;
+    let is_explicit = parent_is_cargo_root || triple.to_str().is_some_and(looks_like_target_triple);
+    if !is_explicit {
+        return None;
+    }
+    Some(ExplicitTargetContext {
+        triple,
+        host_profile: target_root.map(|root| root.join(profile_name)),
+    })
+}
+
+fn profile_dir_of(rlib: &Path) -> Option<&Path> {
+    let dir = rlib.parent()?;
+    let dir_name = dir.file_name()?;
+    if dir_name == "deps" {
+        return dir.parent();
+    }
+    if dir_name == "out" {
+        let unit = dir.parent()?;
+        unit.file_name()?;
+        let package = unit.parent()?;
+        package.file_name()?;
+        let build = package.parent()?;
+        if build.file_name()? == "build" {
+            return build.parent();
+        }
+    }
+    None
+}
+
+fn has_rustc_info(dir: &Path) -> bool {
+    dir.join(".rustc_info.json").is_file()
+}
+
+fn has_cachedir_tag(dir: &Path) -> bool {
+    dir.join("CACHEDIR.TAG").is_file()
+}
+
+fn is_cargo_target_root(dir: &Path) -> bool {
+    has_rustc_info(dir) || has_cachedir_tag(dir)
+}
+
+fn looks_like_target_triple(name: &str) -> bool {
+    let mut segments = name.split('-');
+    let (Some(arch), Some(vendor), Some(os), env, None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    let valid_segment = |segment: &str| {
+        !segment.is_empty()
+            && segment
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    if !valid_segment(arch)
+        || !valid_segment(vendor)
+        || !valid_segment(os)
+        || env.is_some_and(|env| !valid_segment(env))
+    {
+        return false;
+    }
+    is_recognized_arch(arch) && is_recognized_os(os)
+}
+
+fn is_recognized_arch(arch: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "arm", "i386", "i486", "i586", "i686", "s390x", "wasm32", "wasm64",
+    ];
+    const PREFIXES: &[&str] = &[
+        "x86_64",
+        "aarch64",
+        "arm64",
+        "armeb",
+        "armv",
+        "loongarch",
+        "mips",
+        "powerpc",
+        "riscv32",
+        "riscv64",
+        "sparc",
+        "thumbv",
+    ];
+    EXACT.contains(&arch) || PREFIXES.iter().any(|prefix| arch.starts_with(prefix))
+}
+
+fn is_recognized_os(os: &str) -> bool {
+    const KNOWN_OS: &[&str] = &[
+        "aix",
+        "android",
+        "darwin",
+        "dragonfly",
+        "emscripten",
+        "freebsd",
+        "fuchsia",
+        "haiku",
+        "hermit",
+        "hurd",
+        "illumos",
+        "ios",
+        "linux",
+        "netbsd",
+        "none",
+        "openbsd",
+        "redox",
+        "solaris",
+        "tvos",
+        "uefi",
+        "visionos",
+        "wasi",
+        "watchos",
+        "windows",
+    ];
+    KNOWN_OS.contains(&os)
 }
 
 pub(crate) fn crate_under_test() -> CrateUnderTest {
@@ -2446,4 +2617,429 @@ fn every_production_region_that_stops_early_stops_at_a_module() {
 #[test]
 fn every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner() {
     mappings::every_promised_mapping_names_a_test_or_an_owner();
+}
+
+fn has_arg_pair(args: &[OsString], flag: &str, value: impl AsRef<OsStr>) -> bool {
+    let flag = OsStr::new(flag);
+    let value = value.as_ref();
+    args.windows(2)
+        .any(|pair| matches!(pair, [a, b] if a.as_os_str() == flag && b.as_os_str() == value))
+}
+
+fn dependency_arg(dir: &Path) -> OsString {
+    let mut value = OsString::from("dependency=");
+    value.push(dir);
+    value
+}
+
+fn extern_upstroke_arg(rlib: &Path) -> OsString {
+    let mut value = OsString::from("upstroke=");
+    value.push(rlib);
+    value
+}
+
+#[test]
+fn crate_under_test_rustc_args_omits_target_for_host_and_hyphenated_target_roots() {
+    let host_deps = PathBuf::from("root").join("debug").join("deps");
+    let host_rlib = host_deps.join("libupstroke-abc.rlib");
+    let host_args = CrateUnderTest {
+        rlib: host_rlib.clone(),
+        dependency_dirs: vec![host_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        !host_args.iter().any(|arg| arg == "--target"),
+        "host classic layout must omit --target: {host_args:?}"
+    );
+    assert!(has_arg_pair(&host_args, "-L", dependency_arg(&host_deps)));
+    assert!(has_arg_pair(
+        &host_args,
+        "--extern",
+        extern_upstroke_arg(&host_rlib)
+    ));
+
+    let custom_deps = PathBuf::from("iso-release-d0-20261216")
+        .join("debug")
+        .join("deps");
+    let custom_rlib = custom_deps.join("libupstroke-abc.rlib");
+    let custom_args = CrateUnderTest {
+        rlib: custom_rlib.clone(),
+        dependency_dirs: vec![custom_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        !custom_args.iter().any(|arg| arg == "--target"),
+        "hyphenated custom target root must omit --target: {custom_args:?}"
+    );
+    assert!(has_arg_pair(
+        &custom_args,
+        "-L",
+        dependency_arg(&custom_deps)
+    ));
+    assert!(has_arg_pair(
+        &custom_args,
+        "--extern",
+        extern_upstroke_arg(&custom_rlib)
+    ));
+}
+
+#[test]
+fn crate_under_test_rustc_args_emits_target_for_explicit_classic_layouts() {
+    let musl_deps = PathBuf::from("root")
+        .join("x86_64-unknown-linux-musl")
+        .join("debug")
+        .join("deps");
+    let musl_rlib = musl_deps.join("libupstroke-abc.rlib");
+    let musl_args = CrateUnderTest {
+        rlib: musl_rlib.clone(),
+        dependency_dirs: vec![musl_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&musl_args, "--target", "x86_64-unknown-linux-musl"),
+        "explicit 4-segment target layout must emit --target: {musl_args:?}"
+    );
+    assert!(has_arg_pair(&musl_args, "-L", dependency_arg(&musl_deps)));
+    assert!(has_arg_pair(
+        &musl_args,
+        "--extern",
+        extern_upstroke_arg(&musl_rlib)
+    ));
+
+    let darwin_deps = PathBuf::from("root")
+        .join("aarch64-apple-darwin")
+        .join("debug")
+        .join("deps");
+    let darwin_rlib = darwin_deps.join("libupstroke-abc.rlib");
+    let darwin_args = CrateUnderTest {
+        rlib: darwin_rlib.clone(),
+        dependency_dirs: vec![darwin_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&darwin_args, "--target", "aarch64-apple-darwin"),
+        "explicit 3-segment target layout must emit --target: {darwin_args:?}"
+    );
+    assert!(has_arg_pair(
+        &darwin_args,
+        "-L",
+        dependency_arg(&darwin_deps)
+    ));
+    assert!(has_arg_pair(
+        &darwin_args,
+        "--extern",
+        extern_upstroke_arg(&darwin_rlib)
+    ));
+}
+
+#[test]
+fn crate_under_test_rustc_args_handles_host_and_explicit_per_unit_layouts() {
+    let host_out = PathBuf::from("root")
+        .join("debug")
+        .join("build")
+        .join("upstroke")
+        .join("u1")
+        .join("out");
+    let host_rlib = host_out.join("libupstroke-abc.rlib");
+    let host_args = CrateUnderTest {
+        rlib: host_rlib.clone(),
+        dependency_dirs: vec![host_out.clone()],
+    }
+    .rustc_args();
+    assert!(
+        !host_args.iter().any(|arg| arg == "--target"),
+        "host per-unit layout must omit --target: {host_args:?}"
+    );
+    assert!(has_arg_pair(&host_args, "-L", dependency_arg(&host_out)));
+    assert!(has_arg_pair(
+        &host_args,
+        "--extern",
+        extern_upstroke_arg(&host_rlib)
+    ));
+
+    let target_out = PathBuf::from("root")
+        .join("aarch64-unknown-linux-musl")
+        .join("debug")
+        .join("build")
+        .join("upstroke")
+        .join("u1")
+        .join("out");
+    let target_rlib = target_out.join("libupstroke-abc.rlib");
+    let target_args = CrateUnderTest {
+        rlib: target_rlib.clone(),
+        dependency_dirs: vec![target_out.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&target_args, "--target", "aarch64-unknown-linux-musl"),
+        "explicit per-unit layout must emit --target: {target_args:?}"
+    );
+    assert!(has_arg_pair(
+        &target_args,
+        "-L",
+        dependency_arg(&target_out)
+    ));
+    assert!(has_arg_pair(
+        &target_args,
+        "--extern",
+        extern_upstroke_arg(&target_rlib)
+    ));
+}
+
+#[test]
+fn crate_under_test_rustc_args_propagates_host_dirs_and_respects_cargo_root_markers() {
+    let tree = scratch_dir("rustc-args");
+    let scratch = tree.path();
+
+    // Real classic explicit-target layout with `.rustc_info.json` and sibling host `debug/deps`.
+    let classic_root = scratch.join("classic-root");
+    let classic_host_deps = classic_root.join("debug").join("deps");
+    let classic_target_deps = classic_root
+        .join("x86_64-unknown-linux-musl")
+        .join("debug")
+        .join("deps");
+    fs::create_dir_all(&classic_host_deps).expect("host deps dir");
+    fs::create_dir_all(&classic_target_deps).expect("target deps dir");
+    fs::write(classic_root.join(".rustc_info.json"), "{}").expect("cargo marker");
+    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
+    let classic_args = CrateUnderTest {
+        rlib: classic_rlib.clone(),
+        dependency_dirs: vec![classic_target_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
+        "classic explicit target must emit --target: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
+        "classic explicit target must keep target deps: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_host_deps)),
+        "classic explicit target must emit host deps for proc-macros: {classic_args:?}"
+    );
+    assert!(has_arg_pair(
+        &classic_args,
+        "--extern",
+        extern_upstroke_arg(&classic_rlib)
+    ));
+
+    // A host dir already listed in `dependency_dirs` is not emitted twice.
+    let dedup_args = CrateUnderTest {
+        rlib: classic_rlib,
+        dependency_dirs: vec![classic_target_deps, classic_host_deps.clone()],
+    }
+    .rustc_args();
+    let host_dep_value = dependency_arg(&classic_host_deps);
+    assert_eq!(
+        dedup_args
+            .iter()
+            .filter(|arg| arg.as_os_str() == host_dep_value.as_os_str())
+            .count(),
+        1,
+        "host deps already in dependency_dirs must not be duplicated: {dedup_args:?}"
+    );
+
+    // Real per-unit explicit-target layout with `.rustc_info.json` and host proc-macro unit `out`.
+    let per_unit_root = scratch.join("per-unit-root");
+    let host_unit_out = per_unit_root
+        .join("debug")
+        .join("build")
+        .join("serde_derive")
+        .join("u0")
+        .join("out");
+    let target_unit_out = per_unit_root
+        .join("aarch64-unknown-linux-musl")
+        .join("debug")
+        .join("build")
+        .join("upstroke")
+        .join("u1")
+        .join("out");
+    fs::create_dir_all(&host_unit_out).expect("host unit out dir");
+    fs::create_dir_all(&target_unit_out).expect("target unit out dir");
+    fs::write(per_unit_root.join(".rustc_info.json"), "{}").expect("cargo marker");
+    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
+    let per_unit_args = CrateUnderTest {
+        rlib: per_unit_rlib.clone(),
+        dependency_dirs: vec![target_unit_out.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
+        "per-unit explicit target must emit --target: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(&target_unit_out)),
+        "per-unit explicit target must keep target unit out: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(&host_unit_out)),
+        "per-unit explicit target must emit host unit out for proc-macros: {per_unit_args:?}"
+    );
+    assert!(has_arg_pair(
+        &per_unit_args,
+        "--extern",
+        extern_upstroke_arg(&per_unit_rlib)
+    ));
+
+    // A target root directory named like a triple that contains `.rustc_info.json` is a host root.
+    let triple_named_root = scratch.join("x86_64-unknown-linux-gnu");
+    let triple_root_deps = triple_named_root.join("debug").join("deps");
+    fs::create_dir_all(&triple_root_deps).expect("triple-named root deps dir");
+    fs::write(triple_named_root.join(".rustc_info.json"), "{}").expect("cargo marker");
+    let triple_root_rlib = triple_root_deps.join("libupstroke-abc.rlib");
+    let triple_root_args = CrateUnderTest {
+        rlib: triple_root_rlib.clone(),
+        dependency_dirs: vec![triple_root_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        !triple_root_args.iter().any(|arg| arg == "--target"),
+        "host root named like a target triple with Cargo marker must omit --target: \
+         {triple_root_args:?}"
+    );
+    assert!(has_arg_pair(
+        &triple_root_args,
+        "-L",
+        dependency_arg(&triple_root_deps)
+    ));
+    assert!(has_arg_pair(
+        &triple_root_args,
+        "--extern",
+        extern_upstroke_arg(&triple_root_rlib)
+    ));
+
+    // `CACHEDIR.TAG` acts identically as a Cargo target-root marker (both for custom target
+    // directories beneath a root and for host roots named like a target triple).
+    let cachedir_root = scratch.join("cachedir-root");
+    let cachedir_custom_deps = cachedir_root
+        .join("my-custom-target")
+        .join("debug")
+        .join("deps");
+    fs::create_dir_all(&cachedir_custom_deps).expect("custom target deps dir");
+    fs::write(
+        cachedir_root.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .expect("cachedir tag");
+    let cachedir_custom_args = CrateUnderTest {
+        rlib: cachedir_custom_deps.join("libupstroke-abc.rlib"),
+        dependency_dirs: vec![cachedir_custom_deps],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&cachedir_custom_args, "--target", "my-custom-target"),
+        "target subdir under CACHEDIR.TAG root must emit --target: {cachedir_custom_args:?}"
+    );
+
+    let cachedir_triple_root = scratch.join("aarch64-apple-darwin");
+    let cachedir_triple_deps = cachedir_triple_root.join("debug").join("deps");
+    fs::create_dir_all(&cachedir_triple_deps).expect("cachedir host root deps dir");
+    fs::write(
+        cachedir_triple_root.join("CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n",
+    )
+    .expect("cachedir tag");
+    let cachedir_triple_args = CrateUnderTest {
+        rlib: cachedir_triple_deps.join("libupstroke-abc.rlib"),
+        dependency_dirs: vec![cachedir_triple_deps],
+    }
+    .rustc_args();
+    assert!(
+        !cachedir_triple_args.iter().any(|arg| arg == "--target"),
+        "host root named like a target triple with CACHEDIR.TAG must omit --target: \
+         {cachedir_triple_args:?}"
+    );
+}
+
+#[test]
+fn crate_under_test_rustc_args_handles_cachedir_tag_inside_cross_triple_dir() {
+    const CACHEDIR_TAG_BODY: &str = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+    let tree = scratch_dir("rustc-args-cross-cachedir");
+    let scratch = tree.path();
+
+    // Cargo writes `.rustc_info.json` and `CACHEDIR.TAG` at the target root, and also writes
+    // `CACHEDIR.TAG` inside `<target-root>/<triple>/` on `--target` builds (classic layout).
+    let classic_root = scratch.join("classic-cross");
+    let classic_host_deps = classic_root.join("debug").join("deps");
+    let classic_triple_dir = classic_root.join("x86_64-unknown-linux-musl");
+    let classic_target_deps = classic_triple_dir.join("debug").join("deps");
+    fs::create_dir_all(&classic_host_deps).expect("host deps dir");
+    fs::create_dir_all(&classic_target_deps).expect("target deps dir");
+    fs::write(classic_root.join(".rustc_info.json"), "{}").expect("root rustc_info");
+    fs::write(classic_root.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY).expect("root cachedir tag");
+    fs::write(classic_triple_dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY)
+        .expect("triple cachedir tag");
+    let classic_rlib = classic_target_deps.join("libupstroke-abc.rlib");
+    let classic_args = CrateUnderTest {
+        rlib: classic_rlib.clone(),
+        dependency_dirs: vec![classic_target_deps.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&classic_args, "--target", "x86_64-unknown-linux-musl"),
+        "classic cross layout with CACHEDIR.TAG in triple dir must emit --target: \
+         {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_target_deps)),
+        "classic cross layout must keep target deps: {classic_args:?}"
+    );
+    assert!(
+        has_arg_pair(&classic_args, "-L", dependency_arg(&classic_host_deps)),
+        "classic cross layout must emit host deps for proc-macros: {classic_args:?}"
+    );
+    assert!(has_arg_pair(
+        &classic_args,
+        "--extern",
+        extern_upstroke_arg(&classic_rlib)
+    ));
+
+    // Same Cargo marker layout for Cargo 1.100+ per-unit cross builds.
+    let per_unit_root = scratch.join("per-unit-cross");
+    let host_unit_out = per_unit_root
+        .join("debug")
+        .join("build")
+        .join("serde_derive")
+        .join("u0")
+        .join("out");
+    let per_unit_triple_dir = per_unit_root.join("aarch64-unknown-linux-musl");
+    let target_unit_out = per_unit_triple_dir
+        .join("debug")
+        .join("build")
+        .join("upstroke")
+        .join("u1")
+        .join("out");
+    fs::create_dir_all(&host_unit_out).expect("host unit out dir");
+    fs::create_dir_all(&target_unit_out).expect("target unit out dir");
+    fs::write(per_unit_root.join(".rustc_info.json"), "{}").expect("root rustc_info");
+    fs::write(per_unit_root.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY).expect("root cachedir tag");
+    fs::write(per_unit_triple_dir.join("CACHEDIR.TAG"), CACHEDIR_TAG_BODY)
+        .expect("triple cachedir tag");
+    let per_unit_rlib = target_unit_out.join("libupstroke-abc.rlib");
+    let per_unit_args = CrateUnderTest {
+        rlib: per_unit_rlib.clone(),
+        dependency_dirs: vec![target_unit_out.clone()],
+    }
+    .rustc_args();
+    assert!(
+        has_arg_pair(&per_unit_args, "--target", "aarch64-unknown-linux-musl"),
+        "per-unit cross layout with CACHEDIR.TAG in triple dir must emit --target: \
+         {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(&target_unit_out)),
+        "per-unit cross layout must keep target unit out: {per_unit_args:?}"
+    );
+    assert!(
+        has_arg_pair(&per_unit_args, "-L", dependency_arg(&host_unit_out)),
+        "per-unit cross layout must emit host unit out for proc-macros: {per_unit_args:?}"
+    );
+    assert!(has_arg_pair(
+        &per_unit_args,
+        "--extern",
+        extern_upstroke_arg(&per_unit_rlib)
+    ));
 }
