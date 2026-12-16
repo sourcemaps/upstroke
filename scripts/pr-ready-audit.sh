@@ -79,8 +79,10 @@
 #     with its fenced JSON verdict, or the `<!-- upstroke-frontier-review -->` prose form) reviewed
 #     the head itself, or a commit the head differs from only by clean merge commits (git's own
 #     merge of the two parents, the branch diff byte-identical before and after, and no gate
-#     edited by the pull request) and pushes confined to findings/ or reviews/FINDINGS.md
-#     (MAINTAINING step 5 keeps the review across both)
+#     edited by the pull request) and pushes confined to findings/ or reviews/FINDINGS.md whose
+#     touched paths are all unquoted printable ASCII without `"` or `\` (MAINTAINING step 5 keeps
+#     the review across both; a ledger push touching non-ASCII, control, `"` or `\` bytes reads
+#     NEEDS-ATTEST as `moved=ledger-non-ascii` and earns no repair credit for `fixed` rows)
 #   - the review is against the pull request's own base: the workflow form must record its base
 #     commit, which must lie on the current base branch (and, for a base other than master, not
 #     on master); no base change may be recorded on the pull request after the review was
@@ -191,8 +193,10 @@
 # `printf`, and a read that needs a file gets a real one whose write is checked.
 #
 # Other states: NEEDS-ATTEST (the head moved past the reviewed commit by more than clean merges
-# and ledger pushes: a repair-only push the owner reads and attests under step 5, a merge commit
-# that is not git's own merge of its parents, or a new change that needs another pass), MANUAL
+# and printable-ASCII ledger pushes: a repair-only push the owner reads and attests under step 5,
+# a merge commit that is not git's own merge of its parents, a ledger-only push whose path holds
+# non-ASCII, control, `"` or `\` bytes (`moved=ledger-non-ascii`, which earns no repair credit for
+# `fixed` rows), or a new change that needs another pass), MANUAL
 # (the review is prose the audit cannot judge: findings without ids, or a severity token outside
 # the numbered findings, so a person reads it), and NOT-READY with the blockers listed. MANUAL is
 # decided from the blocker array itself, by expansion, with no command in the condition: written

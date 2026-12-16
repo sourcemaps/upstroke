@@ -10286,9 +10286,10 @@ expect "MUT-BODY-VALIDATOR-MISSING library control" "$policy_present_status" 0
 #   - Move audited from a subdirectory (`notes/`) and under `GIT_LITERAL_PATHSPECS=1`
 #   - In-ledger rename `reviews/FINDINGS.md` -> `reviews/findings/retired.md` audited from `reviews/`
 #     with `diff.relative=true` (must remain `ledger-only`, never earn repair credit)
-#   - Clock-skewed ancestor commit `X` (7 target descendants 1s-7s earlier than `X`, already merged
-#     before review) with a post-review clean merge of a side commit adding only `findings/skew-new.md`
-#     (must remain `ledger-only`, never earn repair credit)
+#   - Two independent clock-skewed ancestor commits (7 descendants 1s-7s earlier than `X`):
+#     (10a) `X` is an ancestor of `origin/master` only (not `$reviewed`), testing the `origin/$base`
+#     ancestor guard independently; (10b) `X` is an ancestor of `$reviewed` only (not `origin/master`),
+#     testing the `$reviewed` ancestor guard independently (both must remain `ledger-only`)
 #   - Edited merge whose unique `notes/` subtree object is removed (must still exit 0 with
 #     `NEEDS-ATTEST` and `moved=merge-edits:...`, never abort)
 #   - Unreadable post-review commit tree object, alone and beneath a clean merge (must exit
@@ -10365,6 +10366,14 @@ git -C "$move_repo" add "findings/P3_correctness_202611290201_quoted\"note.md"
 git -C "$move_repo" -c user.email=t@example -c user.name=t \
   commit -q -m "add quote-named finding under findings"
 move_head_dquote="$(git -C "$move_repo" rev-parse HEAD)"
+
+# Head 4e: add a finding file carrying a backslash in its name (PR547-GATE-LACKS-ITS-BACKSLASH-CASE)
+git -C "$move_repo" checkout -q --detach "$move_reviewed"
+printf '%s\n' --- 'id: BSLASH-NOTE' --- > "$move_repo/findings/P3_correctness_202611290202_back\\slash.md"
+git -C "$move_repo" add "findings/P3_correctness_202611290202_back\\slash.md"
+git -C "$move_repo" -c user.email=t@example -c user.name=t \
+  commit -q -m "add backslash-named finding under findings"
+move_head_bslash="$(git -C "$move_repo" rev-parse HEAD)"
 
 # Head 4d: add non-ASCII finding AND edit src/lib.rs (`outside` must outrank `non_ascii_ledger`)
 git -C "$move_repo" checkout -q --detach "$move_reviewed"
@@ -10557,6 +10566,20 @@ expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add quote-named PASS] status" "${got%
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add quote-named PASS] state" "$got" " NEEDS-ATTEST "
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add quote-named PASS] detail" "$got" "moved=ledger-non-ascii"
 
+# 6e. Backslash in ledger filename stays NEEDS-ATTEST under PASS and earns no repair credit on fixed rows
+got="$(move_run "$move_repo" "$tmp/move-rev-pass.md" "$tmp/move-body-empty.md" "$move_head_bslash")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named PASS] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named PASS] state" "$got" " NEEDS-ATTEST "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named PASS] detail" "$got" "moved=ledger-non-ascii"
+[[ "$got" == *" READY "* ]] \
+  && error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named PASS]: must not loosen to READY: [$got]"
+
+got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_bslash")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named fixed] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named fixed] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named fixed] detail" "$got" "moved=ledger-non-ascii"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [add backslash-named fixed] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+
 # 6d. Mixed non-ASCII ledger file + source edit still classifies `moved=repairs` (outside wins)
 got="$(move_run "$move_repo" "$tmp/move-rev-doc.md" "$tmp/move-body-fixed.md" "$move_head_naive_mixed")"
 expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [mixed non-ASCII + source] status" "${got%%|*}" 0
@@ -10597,7 +10620,7 @@ contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] state" "$got
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] detail" "$got" "moved=ledger-only"
 contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [relative ledger fixed] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
 
-# 10. Clock-skewed ancestor commit already in reviewed head & origin/master (PR451-BASE-ANCESTOR-EARNS-REPAIR-CREDIT)
+# 10a. Clock-skewed ancestor in origin/master ONLY (not $reviewed): kills deletion of the origin/$base guard
 skew_repo="$tmp/move-skew-repo"
 git init -q "$skew_repo"
 git -C "$skew_repo" config gc.auto 0
@@ -10613,7 +10636,7 @@ git -C "$skew_repo" mv notes/document.md findings/document.md
 GIT_AUTHOR_DATE="2026-01-01T00:01:40Z" GIT_COMMITTER_DATE="2026-01-01T00:01:40Z" \
   git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -m "X moves document into findings"
 skew_x="$(git -C "$skew_repo" rev-parse HEAD)"
-# 7 target commits descending from X with valid committer dates 1s-7s earlier than X (T+39s down to T+33s)
+# 7 target commits descending from X with valid committer dates 1s-7s earlier than X (T+99s down to T+93s)
 for skew_i in 1 2 3 4 5 6 7; do
   skew_ts=$((40 - skew_i))
   printf 'tick %s\n' "$skew_i" > "$skew_repo/notes/tick-$skew_i.md"
@@ -10624,13 +10647,11 @@ for skew_i in 1 2 3 4 5 6 7; do
 done
 skew_target="$(git -C "$skew_repo" rev-parse HEAD)"
 git -C "$skew_repo" update-ref refs/remotes/origin/master "$skew_target"
-# Topic branch starts at skew_init, edits src/lib.rs, and merges skew_target before review
+# Topic branch starts at skew_init and does NOT merge skew_target before review (X is NOT an ancestor of reviewed)
 git -C "$skew_repo" checkout -q --detach "$skew_init"
 printf '%s\n' 'fn main() { /* topic */ }' > "$skew_repo/src/lib.rs"
 GIT_AUTHOR_DATE="2026-01-01T00:01:50Z" GIT_COMMITTER_DATE="2026-01-01T00:01:50Z" \
   git -C "$skew_repo" -c user.email=t@example -c user.name=t commit -q -a -m "topic commit"
-GIT_AUTHOR_DATE="2026-01-01T00:02:00Z" GIT_COMMITTER_DATE="2026-01-01T00:02:00Z" \
-  git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew_target"
 skew_reviewed="$(git -C "$skew_repo" rev-parse HEAD)"
 # Side commit based on X adding only findings/skew-new.md, then cleanly merged into reviewed topic
 git -C "$skew_repo" checkout -q --detach "$skew_x"
@@ -10643,16 +10664,75 @@ git -C "$skew_repo" checkout -q --detach "$skew_reviewed"
 GIT_AUTHOR_DATE="2026-01-01T00:02:20Z" GIT_COMMITTER_DATE="2026-01-01T00:02:20Z" \
   git -C "$skew_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew_side"
 skew_head="$(git -C "$skew_repo" rev-parse HEAD)"
-# Preflight: confirm Git's date-ordered rev-list actually leaks ancestor X under this 7-commit skew
+# Preflight: raw rev-list leaks X; X is an ancestor of origin/master ONLY (not skew_reviewed)
 skew_raw_revlist="$(git -C "$skew_repo" rev-list --no-merges "$skew_reviewed..$skew_head" --not origin/master)"
-contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight clock-skew leaks X" "$skew_raw_revlist" "$skew_x"
-move_write_review "$tmp/skew-rev-doc.md" "$skew_reviewed" "$skew_target" CHANGES_REQUIRED \
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight clock-skew base-only leaks X" "$skew_raw_revlist" "$skew_x"
+git -C "$skew_repo" merge-base --is-ancestor "$skew_x" origin/master \
+  || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight: expected X ancestor of origin/master"
+if git -C "$skew_repo" merge-base --is-ancestor "$skew_x" "$skew_reviewed"; then
+  error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight: expected X NOT ancestor of skew_reviewed"
+fi
+move_write_review "$tmp/skew-rev-doc.md" "$skew_reviewed" "$skew_init" CHANGES_REQUIRED \
   '{"id":"DOC-ISSUE","severity":"P3","category":"docs-contract"}'
 got="$(move_run "$skew_repo" "$tmp/skew-rev-doc.md" "$tmp/move-body-fixed.md" "$skew_head")"
-expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] status" "${got%%|*}" 0
-contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] state" "$got" " NOT-READY "
-contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] detail" "$got" "moved=ledger-only"
-contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew ancestor] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew base-only] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew base-only] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew base-only] detail" "$got" "moved=ledger-only"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew base-only] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
+
+# 10b. Clock-skewed ancestor in $reviewed ONLY (not origin/master): kills deletion of the $reviewed guard
+skew2_repo="$tmp/move-skew-reviewed-repo"
+git init -q "$skew2_repo"
+git -C "$skew2_repo" config gc.auto 0
+mkdir -p "$skew2_repo/notes" "$skew2_repo/findings" "$skew2_repo/src"
+printf '%s\n' 'doc' > "$skew2_repo/notes/document.md"
+printf '%s\n' 'fn main() {}' > "$skew2_repo/src/lib.rs"
+git -C "$skew2_repo" add -A
+GIT_AUTHOR_DATE="2026-01-01T00:00:00Z" GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+  git -C "$skew2_repo" -c user.email=t@example -c user.name=t commit -q -m "initial"
+skew2_base="$(git -C "$skew2_repo" rev-parse HEAD)"
+git -C "$skew2_repo" update-ref refs/remotes/origin/master "$skew2_base"
+# Commit X on the PR branch (NOT on origin/master) moves notes/document.md -> findings/document.md at T+100s
+git -C "$skew2_repo" mv notes/document.md findings/document.md
+GIT_AUTHOR_DATE="2026-01-01T00:01:40Z" GIT_COMMITTER_DATE="2026-01-01T00:01:40Z" \
+  git -C "$skew2_repo" -c user.email=t@example -c user.name=t commit -q -m "X moves document on PR branch"
+skew2_x="$(git -C "$skew2_repo" rev-parse HEAD)"
+# 7 PR commits descending from X with valid committer dates 1s-7s earlier than X (T+99s down to T+93s)
+for skew_i in 1 2 3 4 5 6 7; do
+  skew_ts=$((40 - skew_i))
+  printf 'tick %s\n' "$skew_i" > "$skew2_repo/src/tick-$skew_i.rs"
+  git -C "$skew2_repo" add "src/tick-$skew_i.rs"
+  GIT_AUTHOR_DATE="2026-01-01T00:01:$(printf '%02d' "$skew_ts")Z" \
+    GIT_COMMITTER_DATE="2026-01-01T00:01:$(printf '%02d' "$skew_ts")Z" \
+    git -C "$skew2_repo" -c user.email=t@example -c user.name=t commit -q -m "skew reviewed $skew_i"
+done
+skew2_reviewed="$(git -C "$skew2_repo" rev-parse HEAD)"
+# Side commit based on X adding only findings/skew2-new.md, then cleanly merged into reviewed PR head
+git -C "$skew2_repo" checkout -q --detach "$skew2_x"
+printf '%s\n' --- 'id: SKEW2-NEW' --- > "$skew2_repo/findings/skew2-new.md"
+git -C "$skew2_repo" add findings/skew2-new.md
+GIT_AUTHOR_DATE="2026-01-01T00:02:10Z" GIT_COMMITTER_DATE="2026-01-01T00:02:10Z" \
+  git -C "$skew2_repo" -c user.email=t@example -c user.name=t commit -q -m "side commit adds finding"
+skew2_side="$(git -C "$skew2_repo" rev-parse HEAD)"
+git -C "$skew2_repo" checkout -q --detach "$skew2_reviewed"
+GIT_AUTHOR_DATE="2026-01-01T00:02:20Z" GIT_COMMITTER_DATE="2026-01-01T00:02:20Z" \
+  git -C "$skew2_repo" -c user.email=t@example -c user.name=t merge -q --no-edit "$skew2_side"
+skew2_head="$(git -C "$skew2_repo" rev-parse HEAD)"
+# Preflight: raw rev-list leaks X; X is an ancestor of skew2_reviewed ONLY (not origin/master)
+skew2_raw_revlist="$(git -C "$skew2_repo" rev-list --no-merges "$skew2_reviewed..$skew2_head" --not origin/master)"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight clock-skew reviewed-only leaks X" "$skew2_raw_revlist" "$skew2_x"
+git -C "$skew2_repo" merge-base --is-ancestor "$skew2_x" "$skew2_reviewed" \
+  || error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight: expected X ancestor of skew2_reviewed"
+if git -C "$skew2_repo" merge-base --is-ancestor "$skew2_x" origin/master; then
+  error "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW preflight: expected X NOT ancestor of origin/master"
+fi
+move_write_review "$tmp/skew2-rev-doc.md" "$skew2_reviewed" "$skew2_base" CHANGES_REQUIRED \
+  '{"id":"DOC-ISSUE","severity":"P3","category":"docs-contract"}'
+got="$(move_run "$skew2_repo" "$tmp/skew2-rev-doc.md" "$tmp/move-body-fixed.md" "$skew2_head")"
+expect "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew reviewed-only] status" "${got%%|*}" 0
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew reviewed-only] state" "$got" " NOT-READY "
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew reviewed-only] detail" "$got" "moved=ledger-only"
+contains "MUT-MOVE-INTO-LEDGER-KEEPS-REVIEW [clock-skew reviewed-only] blocker" "$got" "fixed-but-head-unmoved:DOC-ISSUE"
 
 # 11. Edited merge with unique notes/ subtree object removed -> exits 0 with NEEDS-ATTEST, merge-edits
 move_merge_missing="$tmp/move-repo-merge-missing"
