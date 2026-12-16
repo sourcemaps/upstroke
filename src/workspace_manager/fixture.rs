@@ -318,6 +318,137 @@ pub(crate) fn refuse_syscall_on_this_thread(number: libc::c_long, errno: libc::c
     );
 }
 
+/// Refuse thread creation for this thread and every process it forks,
+/// answering `errno` instead: five seccomp instructions refusing both
+/// `SYS_clone3` (glibc) and `SYS_clone` (musl), installed through
+/// `PR_SET_NO_NEW_PRIVS` and `PR_SET_SECCOMP` like
+/// [`refuse_syscall_on_this_thread`], then immediately probing both raw
+/// syscalls to prove both paths are refused with `errno`. A policy cannot be
+/// removed, so it is for an isolated child's thread, or a thread a test starts
+/// for it, alone.
+#[cfg(target_os = "linux")]
+pub(crate) fn refuse_thread_creation_on_this_thread(errno: libc::c_int) {
+    const NONE: libc::c_long = 0;
+    const NO_NEW_PRIVS: libc::c_long = 1;
+    // Linux UAPI `CLONE_SIGHAND` without `CLONE_VM`: arch-independently
+    // rejected by the kernel with `EINVAL` before touching memory or spawning
+    // a child or thread.
+    const CLONE_SIGHAND_WITHOUT_VM: libc::c_long = 0x0800;
+
+    assert_ne!(
+        errno,
+        libc::EINVAL,
+        "the post-install probes distinguish seccomp refusal from kernel EINVAL"
+    );
+
+    let instruction = |code: u32, jt: u8, jf: u8, k: u32| libc::sock_filter {
+        code: u16::try_from(code).expect("a BPF instruction class fits the kernel's field"),
+        jt,
+        jf,
+        k,
+    };
+    let word = |value: libc::c_long| {
+        u32::try_from(value).expect("a syscall number or errno fits the kernel's field")
+    };
+    let mut program = [
+        instruction(libc::BPF_LD | libc::BPF_W | libc::BPF_ABS, 0, 0, 0),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            1,
+            0,
+            word(libc::SYS_clone3),
+        ),
+        instruction(
+            libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K,
+            0,
+            1,
+            word(libc::SYS_clone),
+        ),
+        instruction(
+            libc::BPF_RET | libc::BPF_K,
+            0,
+            0,
+            libc::SECCOMP_RET_ERRNO | word(libc::c_long::from(errno)),
+        ),
+        instruction(libc::BPF_RET | libc::BPF_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+    ];
+    let filter = libc::sock_fprog {
+        len: u16::try_from(program.len()).expect("the program fits the count"),
+        filter: program.as_mut_ptr(),
+    };
+    // SAFETY: `prctl` takes its five arguments by value and reads through no
+    // pointer for `PR_SET_NO_NEW_PRIVS`, which the kernel refuses unless the
+    // remaining four are 1, 0, 0 and 0.
+    let allowed = unsafe {
+        libc::syscall(
+            libc::SYS_prctl,
+            libc::c_long::from(libc::PR_SET_NO_NEW_PRIVS),
+            NO_NEW_PRIVS,
+            NONE,
+            NONE,
+            NONE,
+        )
+    };
+    assert_eq!(
+        allowed,
+        0,
+        "PR_SET_NO_NEW_PRIVS: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `PR_SET_SECCOMP` reads the `sock_fprog` behind the third
+    // argument and the instructions behind that program's own pointer; both
+    // live for the call and the kernel copies them.
+    let installed = unsafe {
+        libc::syscall(
+            libc::SYS_prctl,
+            libc::c_long::from(libc::PR_SET_SECCOMP),
+            libc::c_long::from(libc::SECCOMP_MODE_FILTER),
+            std::ptr::from_ref(&filter),
+            NONE,
+            NONE,
+        )
+    };
+    assert_eq!(
+        installed,
+        0,
+        "PR_SET_SECCOMP: {}",
+        std::io::Error::last_os_error()
+    );
+
+    // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+    // dereferences memory and never spawns anything (without seccomp the
+    // kernel rejects it with `EINVAL`); under the filter above, seccomp
+    // intercepts `SYS_clone3` and answers `errno`.
+    let clone3_answered =
+        unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+    let clone3_error = std::io::Error::last_os_error();
+    assert_eq!(
+        (clone3_answered, clone3_error.raw_os_error()),
+        (-1, Some(errno)),
+        "SYS_clone3 probe was not refused by seccomp with errno {errno}: answered {clone3_answered} ({clone3_error})"
+    );
+    // SAFETY: `CLONE_SIGHAND` without `CLONE_VM` (with all pointer arguments
+    // zero) is rejected by the kernel with `EINVAL` without spawning anything;
+    // under the filter above, seccomp intercepts `SYS_clone` and answers
+    // `errno`.
+    let clone_answered = unsafe {
+        libc::syscall(
+            libc::SYS_clone,
+            CLONE_SIGHAND_WITHOUT_VM,
+            0_usize,
+            0_usize,
+            0_usize,
+            0_usize,
+        )
+    };
+    let clone_error = std::io::Error::last_os_error();
+    assert_eq!(
+        (clone_answered, clone_error.raw_os_error()),
+        (-1, Some(errno)),
+        "SYS_clone probe was not refused by seccomp with errno {errno}: answered {clone_answered} ({clone_error})"
+    );
+}
+
 /// One more wait of a registry access slept on this thread (`super::sleep_for`).
 /// Called from `super::note_slept_pause`.
 pub(crate) fn note_slept_pause() {
@@ -2165,6 +2296,19 @@ pub(crate) fn write_release(writer: &mut impl std::io::Write) -> std::io::Result
     }
 }
 
+/// Clamps `seconds` to the representable range of a Unix `tv_sec` field
+/// (`i64` on 64-bit Unix and time64 targets, `i32` on legacy 32-bit Unix),
+/// letting the field's concrete integer type choose the width.
+#[cfg(unix)]
+fn saturating_tv_sec<T>(seconds: u64) -> T
+where
+    T: TryFrom<u64> + TryFrom<i64> + From<i32>,
+{
+    T::try_from(seconds)
+        .or_else(|_| T::try_from(i64::MAX))
+        .unwrap_or_else(|_| T::from(i32::MAX))
+}
+
 /// Rest for `span`, once: one `nanosleep`, whatever it answers. A signal that
 /// interrupts it, or a policy that refuses it, ends the rest early, and the
 /// rest is not made again: the caller's loop, and the bound it keeps, decide
@@ -2175,7 +2319,7 @@ pub(crate) fn write_release(writer: &mut impl std::io::Write) -> std::io::Result
 #[cfg(unix)]
 pub(crate) fn rest(span: std::time::Duration) {
     let request = libc::timespec {
-        tv_sec: libc::time_t::try_from(span.as_secs()).unwrap_or(libc::time_t::MAX),
+        tv_sec: saturating_tv_sec(span.as_secs()),
         tv_nsec: libc::c_long::from(span.subsec_nanos()),
     };
     // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
@@ -2682,6 +2826,50 @@ struct CloseFailed {
     errno: libc::c_int,
 }
 
+/// Close one descriptor for [`close_above_stdio_except`], returning the
+/// errno when the close answers `-1` and `0` otherwise.
+///
+/// On Linux this invokes raw `SYS_close` via `libc::syscall` rather than
+/// `libc::close`: musl's `close(2)` wrapper normalises `-EINTR` to `0`, which
+/// would drop the errno when a seccomp policy refuses a close with `EINTR`
+/// while leaving the descriptor open. Calling the raw syscall remains
+/// async-signal-safe in the forked child.
+///
+/// # Safety
+///
+/// For the forked child's descriptor sweep before it does anything else, and
+/// nowhere else: closes a numeric descriptor the caller does not own.
+#[cfg(target_os = "linux")]
+pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
+    // SAFETY: raw `SYS_close` takes one numeric descriptor by value and
+    // touches no memory; async-signal-safe in the forked child under this
+    // function's contract.
+    if unsafe { libc::syscall(libc::SYS_close, libc::c_long::from(descriptor)) } == -1 {
+        errno()
+    } else {
+        0
+    }
+}
+
+/// Close one descriptor for [`close_above_stdio_except`], returning the
+/// errno when the close answers `-1` and `0` otherwise.
+///
+/// # Safety
+///
+/// For the forked child's descriptor sweep before it does anything else, and
+/// nowhere else: closes a numeric descriptor the caller does not own.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
+    // SAFETY: `close` takes one numeric descriptor by value and touches no
+    // memory; async-signal-safe in the forked child under this function's
+    // contract.
+    if unsafe { libc::close(descriptor) } == -1 {
+        errno()
+    } else {
+        0
+    }
+}
+
 /// Close every descriptor of the calling process from 3 up to `ceiling`,
 /// exclusive, except the two in `keep`, and say so or say which descriptor
 /// is still open. Whether a descriptor is closed is read from the kernel's
@@ -2697,9 +2885,10 @@ struct CloseFailed {
 /// `EPERM` under a seccomp policy; or anything else -- and on every other
 /// Unix, one pass by number: a number that reads `EBADF` before any close is
 /// not open and is skipped, so a closed number costs what it cost before;
-/// one that reads open is closed and asked again, `EBADF` then being the
-/// close, and any other reading a descriptor still open, reported with the
-/// close's answer -- `EIO`, `EINTR`, `EBADF` or 0 alike
+/// one that reads open is closed through [`close_descriptor_for_sweep`] (raw
+/// `SYS_close` on Linux, `libc::close` elsewhere) and asked again, `EBADF`
+/// then being the close, and any other reading a descriptor still open,
+/// reported with the close's answer -- `EIO`, `EINTR`, `EBADF` or 0 alike
 /// (`rundir::tests::a_parked_fork_whose_sweep_is_denied_a_close_with_eintr_fails_before_announcing_the_child`,
 /// `rundir::tests::a_parked_fork_whose_sweep_is_denied_a_close_with_ebadf_fails_before_announcing_the_child`).
 /// Nothing is retried: a close that did not close is a failed sweep, and the
@@ -2763,11 +2952,7 @@ unsafe fn close_above_stdio_except(
             });
         }
         // SAFETY: a numeric close in the forked child; the fn's own contract.
-        let answered = if unsafe { libc::close(descriptor) } == -1 {
-            errno()
-        } else {
-            0
-        };
+        let answered = unsafe { close_descriptor_for_sweep(descriptor) };
         // SAFETY: as above, on the number the close was just asked about,
         // which nothing in this child can have reused.
         if unsafe { libc::fcntl(descriptor, libc::F_GETFD) } == -1 && errno() == libc::EBADF {

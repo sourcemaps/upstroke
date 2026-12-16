@@ -1543,10 +1543,7 @@ fn a_wait_answers_a_queued_shutdown_when_no_thread_can_be_started() {
             .outbox
             .send(ToCoordinator::Shutdown)
             .expect("shutdown is queued");
-        crate::workspace_manager::fixture::refuse_syscall_on_this_thread(
-            libc::SYS_clone3,
-            libc::EAGAIN,
-        );
+        crate::workspace_manager::fixture::refuse_thread_creation_on_this_thread(libc::EAGAIN);
         let refused = std::thread::Builder::new()
             .spawn(|| ())
             .map(|thread| thread.join().is_ok())
@@ -1601,10 +1598,7 @@ fn a_coordinator_whose_timer_cannot_start_refuses_before_it_appends_anything() {
         let pipelines = wide.env.pipelines();
         let before = wide.run.events().len();
         let slept = crate::workspace_manager::fixture::slept_pauses();
-        crate::workspace_manager::fixture::refuse_syscall_on_this_thread(
-            libc::SYS_clone3,
-            libc::EAGAIN,
-        );
+        crate::workspace_manager::fixture::refuse_thread_creation_on_this_thread(libc::EAGAIN);
         let error = wide
             .run
             .run_concurrently(&wide.env.seams(), &pipelines, &mut hooks, None)
