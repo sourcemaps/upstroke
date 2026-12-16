@@ -5,10 +5,10 @@ disposition: deferred
 category: correctness
 pr: TBD
 reviewed_sha: ee5dc81fa2b24ecb6db0856f359d76ec66a9d038
-location: src/topology/census.rs:1131
+location: src/topology/census/tests.rs:1714
 provenance: pre_existing
 first_bad:
-guard: the sweep of `src/topology/census.rs`, which owns the mirror; the census family is not on the `standards/SWEEP.md` queue yet, so this is owed to whichever change next touches that oracle
+guard: the sweep of `src/topology/census/tests.rs`, which owns the mirror; the census family is not on the `standards/SWEEP.md` queue yet, so this is owed to whichever change next touches that oracle
 ---
 
 ## Failure sequence
@@ -20,7 +20,7 @@ from it once the question is answered. This implements DESIGN §26 in as many wo
 backoff remains pending beneath a question. An elapsed wait or resume consumes it once, including
 hidden waits, without closing questions."
 
-The census's mirror of the same predicate (`src/topology/census.rs:1131`) reads
+The census's mirror of the same predicate (`src/topology/census/tests.rs:1714`) reads
 `fold.task_state(*key) == Some(TaskState::Deferred)` instead. For a task that was deferred and is
 now parked the two disagree: the code says backing off, the mirror says not.
 
