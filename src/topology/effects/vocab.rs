@@ -254,7 +254,7 @@ pub enum EnforcementDomain {
 /// A mirror of [`crate::topology::events::TOPOLOGY_EVENT_KINDS`], typed so that
 /// a site's adjacency is a value the compiler checks rather than a string a
 /// typo can invent. The two lists are asserted equal element-for-element by
-/// `topology::effects::tests::the_adjacency_vocabulary_is_the_logs_vocabulary`,
+/// `topology::effects::tests::inventory::the_adjacency_vocabulary_is_the_logs_vocabulary`,
 /// so a change to the vocabulary breaks **that assertion** rather than silently
 /// leaving a site pointing at an append that no longer exists.
 ///
