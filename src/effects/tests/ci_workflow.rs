@@ -194,15 +194,17 @@ pub(super) fn no_repository_file_overrides_what_ci_compiles_or_runs() {
         .and_then(|a| a.get("include"))
         .and_then(toml::Value::as_array)
         .expect(".config/nextest.toml must declare `[profile.default] archive.include`");
-    let has_deps = includes.iter().any(|entry| {
-        entry.get("path").and_then(toml::Value::as_str) == Some("debug/deps")
-            && entry.get("relative-to").and_then(toml::Value::as_str) == Some("target")
-            && entry.get("on-missing").and_then(toml::Value::as_str) == Some("error")
-    });
+    let has_layout = |path: &str| {
+        includes.iter().any(|entry| {
+            entry.get("path").and_then(toml::Value::as_str) == Some(path)
+                && entry.get("relative-to").and_then(toml::Value::as_str) == Some("target")
+        })
+    };
     assert!(
-        has_deps,
-        ".config/nextest.toml must include `debug/deps` relative to `target` with `on-missing = \
-         \"error\"` so `crate_under_test()` resolves `libupstroke-*.rlib` from the archive"
+        has_layout("debug/deps") && has_layout("debug/build"),
+        ".config/nextest.toml must include both `debug/deps` (classic Cargo layout) and \
+         `debug/build` (per-unit Cargo layout) relative to `target` so `crate_under_test()` \
+         resolves `libupstroke-*.rlib` from the archive on every supported Cargo version"
     );
 }
 
