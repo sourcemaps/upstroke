@@ -154,7 +154,7 @@ fn a_fault_at_a_staging_leftovers_own_removal_stops_finalization_and_the_next_re
 pub(super) struct BarrierSeen {
     pub(super) site: EffectSiteId,
     pub(super) phase: HookPhase,
-    pub(super) barriers: crate::util::BarrierCounts,
+    barriers: crate::util::BarrierCounts,
     pub(super) synced_dirs: Vec<PathBuf>,
 }
 

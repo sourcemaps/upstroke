@@ -1494,7 +1494,7 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         ),
     ];
 
-    let mut test_files_skipped = 0_usize;
+    let mut skipped_rel: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let sources: Vec<(String, String)> = {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut all = Vec::new();
@@ -1513,15 +1513,15 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         let mut out = Vec::new();
         {
             for path in all {
-                if test_modules.contains(&path) {
-                    test_files_skipped += 1;
-                    continue;
-                }
                 let relative = path
                     .strip_prefix(&root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .replace('\\', "/");
+                if test_modules.contains(&path) {
+                    skipped_rel.insert(relative);
+                    continue;
+                }
                 let source = std::fs::read_to_string(&path).expect("a source file");
                 out.push((relative, crate::effects::production_code(&source)));
             }
@@ -1533,22 +1533,22 @@ fn every_packet_named_recovery_action_has_a_production_caller() {
         "the walk found {} sources, so its zero counts would prove nothing",
         sources.len()
     );
+    let expected_skipped: std::collections::BTreeSet<String> =
+        crate::effects::tests::cfg::WHOLE_FILE_TEST_MODULES
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+    assert_eq!(
+        skipped_rel, expected_skipped,
+        "the skipped out-of-line test modules must match `WHOLE_FILE_TEST_MODULES` by exact path \
+         (not just count or filename suffix), so no misclassified test submodule can enter the \
+         production scan and no production file can be dropped"
+    );
     assert!(
-        test_files_skipped >= crate::effects::tests::cfg::WHOLE_FILE_TEST_MODULES.len()
-            && sources.iter().all(|(rel, _)| !rel.ends_with("tests.rs")
-                && !rel.ends_with("scaffold.rs")
-                && !rel.ends_with("premove.rs")
-                && !rel.ends_with("fake.rs")
-                && !rel.ends_with("fixture.rs")
-                && !rel.ends_with("scratch_tree.rs")
-                && !rel.ends_with("readiness.rs")),
-        "the out-of-line test modules are not being skipped ({test_files_skipped} skipped of all \
-         the crate declares), so a fixture's call can satisfy a clause on production's behalf. \
-         The six named here are the ones a file-name rule misses, and they are named rather \
-         than counted because the count above cannot see a substitution: a skip set of the \
-         right size that dropped one of these and gained an unrelated production file \
-         satisfies it, and one of these carrying a needle then answers a census on \
-         production's behalf"
+        sources
+            .iter()
+            .all(|(rel, _)| !expected_skipped.contains(rel)),
+        "no declared whole-file test module may enter the production scan"
     );
 
     let mut uncalled: Vec<String> = Vec::new();
