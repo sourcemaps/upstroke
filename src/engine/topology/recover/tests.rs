@@ -9256,7 +9256,7 @@ fn child_outran_the_kill(status: &std::process::ExitStatus) -> bool {
 }
 
 // ===========================================================================
-// Retained pinned tests (CLAIMS, sequential-registry, and findings)
+// Retained tests cited by findings/ records (and kill_inside_closure_recovers)
 // ===========================================================================
 
 #[test]
