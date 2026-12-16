@@ -778,7 +778,8 @@ fn a_role_process_in_a_snapshot_reads_the_judged_tree_not_a_replacement() {
 /// **The work is in a child process, and the child is why this test exists in
 /// this shape** (PR #271, round 1's blocking finding). `quiescence` reaches Git
 /// through the free [`read_only_git`], whose child inherits this process's
-/// environment; run in-process, the body below passes with the `.env` call
+/// environment; run in-process, `quiescence_replacement_helper` in `tests.rs`
+/// passes with the `.env` call
 /// removed from [`read_only_git`] whenever the suite itself was started under
 /// `GIT_NO_REPLACE_OBJECTS=1` -- measured, exit `0` and all six
 /// replacement-focused tests green against unrepaired code. That is the

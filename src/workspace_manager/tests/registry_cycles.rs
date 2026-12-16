@@ -204,10 +204,8 @@ fn the_final_attempt_follows_an_attempt_the_deadline_passed_during() {
 }
 
 /// T4: `contended_attempts` counts exactly the `Attempt` answers: two of them,
-/// then a `Return`, count two
-/// (`a_registry_access_passes_two_failures_and_returns_the_success_after_them` above);
-/// an `Undecidable` and a `Return` count nothing
-/// (`an_undecidable_veto_refuses_at_once_naming_why` above and
+/// then a `Return`, count two (this test); an `Undecidable` and a `Return`
+/// count nothing (`an_undecidable_veto_refuses_at_once_naming_why` above and
 /// `residue_and_locks::a_registry_access_returns_a_vetoed_failure_unchanged_after_one_attempt`).
 /// On its repository's test clock (the record's §9.33,
 /// B16), so its attempts begin before the deadline however the host schedules
