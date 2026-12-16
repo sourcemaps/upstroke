@@ -26,7 +26,7 @@ use crate::util;
 /// matches it.
 pub const ADAPTER_ID: &str = "antigravity";
 
-const CLI: &str = "agy";
+pub(crate) const CLI: &str = "agy";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
 
