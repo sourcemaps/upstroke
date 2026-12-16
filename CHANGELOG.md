@@ -159,10 +159,20 @@
 - The report `run` and `resume` print when a run stops at a task ceiling, and `upstroke status` of a
   legacy run so stopped, now give `upstroke resume <id>` rather than `upstroke resume <id> --budget
   <usd>`, which replaced the run ceiling and left the task ceiling that stopped the run; raise
-  `[budgets] task_usd` and resume. For a schema-4 run, a note line under the command, there and in
-  `upstroke amend --dry-run`'s answer, says a run ceiling given on an earlier command line and a
-  config given to an earlier resume are not kept by that resume, and to give them again on that
-  command; a legacy run gets no note (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`).
+  `[budgets] task_usd` and resume. For both legacy and schema-4 runs (and, for schema-4 runs, in
+  `upstroke amend --dry-run`'s answer), a note line under the command says a run ceiling given on an
+  earlier command line and a config given to an earlier resume are not kept by that resume, and to
+  give them again on that command; a stop at the run ceiling prints a note reminding operators to
+  give `--config` again if an earlier resume used an alternate config
+  (`PR465-TASK-STOP-HINT-OVERRIDES-RUN-CEILING`, `PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
+- Legacy (schema 1–3) `upstroke resume <id> --budget <usd>` now honours `--budget` instead of
+  silently ignoring it, and validates the value before taking the worktree lock (refusing `0`,
+  negative, `NaN`, and `inf`). A budget stop on a legacy resume whose guarded recovery left files
+  in place preserves them instead of discarding them (emitting a warning naming remaining uncommitted
+  paths if a rejected retry also ran), and a subsequent legacy resume on a dirty checkout after a
+  post-interruption budget stop refuses before discarding or dispatching, naming the uncommitted
+  paths and advising the operator to move, revert, or remove them (or use `--config` for a ceiling
+  edit) before resuming again (`PR472-LEGACY-RESUME-IGNORES-BUDGET-FLAG`).
 - `upstroke resume <run> --amend <file> [--basis <text>]` is new: before it dispatches anything, the
   resume offers the run's fold one `plan_amended` record holding the file's edits, and a refusal
   ends it with nothing dispatched. `upstroke amend --dry-run` now names that command for a stopped
