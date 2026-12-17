@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 313
 reviewed_sha: 604d8139749c907e9d0071e4a78438d3cc178eb4
-location: src/workspace_manager/tests.rs:3230
+location: src/workspace_manager/tests/discovery_and_substitution.rs:673
 provenance: introduced_by_feature
 first_bad: 604d8139749c907e9d0071e4a78438d3cc178eb4
 guard: the same sweep as `PR313-GIT-DISCOVERY-REDIRECT-INSIDE-THE-STATED-BOUNDARY`

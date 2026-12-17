@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 443
 reviewed_sha: 4a12f13759e3b848be0515c8ee4b95d5900210ea
-location: src/workspace_manager/tests.rs:14327
+location: src/workspace_manager/tests/sampling_commands_and_budgets.rs:490
 provenance: pre_existing
 first_bad:
 guard: the pull request that next changes this sampler's probe (measure_budget), the second branch of ruling r92 step 7; it times the probe from the origin the kill is timed from

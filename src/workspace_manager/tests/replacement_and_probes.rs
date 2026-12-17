@@ -49,8 +49,8 @@ pub(super) fn base_without_replacement_isolation() -> HostEnvironment {
 /// which is the one setting that makes `compose` leave the pair off -- run over
 /// a throwaway repository carrying a replacement. It must read the
 /// **replacing** object. If it reads the recorded one, replacements are dead in
-/// the composed environment and the witness below would read the judged tree
-/// whatever production did.
+/// the composed environment and the role-process replacement witness in `super`
+/// would read the judged tree whatever production did.
 ///
 /// This is the half that depends on no list of names: an eighteenth mechanism
 /// costs this panic rather than a silent pass.
@@ -91,10 +91,11 @@ pub(super) fn assert_a_role_process_sees_replacements(tag: &str) {
         shown.stdout,
         "replacing\n",
         "`{tag}`: a role process composed from this base does not honour \
-         `refs/replace/*` at all, so the witness below would read the judged \
-         tree whatever production installed. The enumerated controls this \
-         process carries are {:?}; if none of them explains this, the \
-         enumeration is missing a mechanism and closing it is the fix",
+         `refs/replace/*` at all, so the role-process replacement witness in \
+         `super` would read the judged tree whatever production installed. The \
+         enumerated controls this process carries are {:?}; if none of them \
+         explains this, the enumeration is missing a mechanism and closing it \
+         is the fix",
         ambient_replacement_controls()
     );
 }

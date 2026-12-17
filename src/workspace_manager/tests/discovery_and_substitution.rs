@@ -774,7 +774,8 @@ impl Candidate {
 ///
 /// Kept as a table with its mechanism named so that hostility is a
 /// distinct-value count rather than a claim in prose: two entries that
-/// escape the same way are one test, and the count below is asserted.
+/// escape the same way are one test, and the table's count is asserted in
+/// `super`.
 pub(super) const HOSTILE_SLOT_NAMES: &[(&str, &str)] = &[
     ("..", "the parent directory itself"),
     ("../escape", "traversal through a separator"),

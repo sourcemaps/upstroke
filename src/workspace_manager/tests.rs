@@ -2556,7 +2556,8 @@ fn nothing_outside_the_execution_root_is_ever_deleted() {
 }
 
 // `a_slot_name_that_could_escape_the_root_refuses` stood here and is gone: its
-// six hostile names are a strict subset of `HOSTILE_SLOT_NAMES` below and it
+// six hostile names are a strict subset of
+// `discovery_and_substitution::HOSTILE_SLOT_NAMES` and it
 // drove one primitive of the eleven, which is the `bounded_grid` shape the
 // grid test was written to replace. What it carried that the grid did not is
 // the *legal* name — and that half is not redundant at all, so it has moved
@@ -4109,7 +4110,8 @@ fn register_unpopulated(fixture: &Fixture, path: &Path) {
 
 /// R7 (#329's record, §9.14): a sibling snapshot whose checkout cannot be read,
 /// as a Windows checkout whose deletion is pending cannot. On `test (winguest)`
-/// the test above failed once, "adding k3-g0-a16-gates: failed to read
+/// `hooks_and_worktree_helpers::concurrent_snapshot_adds_and_removals_on_one_repository_never_fail`
+/// failed once, "adding k3-g0-a16-gates: failed to read
 /// …\snapshots\k1-g0-a16-gates: Access is denied. (os error 5)": the add's
 /// gate resolved every path the worktree list named after the list's access
 /// had returned, and Windows answers `ERROR_ACCESS_DENIED` to an open of a
@@ -4542,7 +4544,8 @@ fn a_redirected_git_config_cannot_capture_a_fixtures_own_pin() {
     );
 }
 
-/// Spawned by [`the_neutraliser_defeats_every_ambient_control_it_enumerates`].
+/// Spawned by
+/// [`replacement_and_probes::the_neutraliser_defeats_every_ambient_control_it_enumerates`].
 ///
 /// The `live` arm exits [`REPLACEMENT_DISABLED_EXIT`] rather than panicking,
 /// because *observing* that a treatment disabled replacements is the answer
@@ -11128,7 +11131,7 @@ fn copy_entry(from: &Path, into: &Path) {
 }
 
 /// The child of
-/// [`a_store_linked_before_derive_removes_only_its_bound_registrations_and_keeps_link_and_target`]:
+/// [`pinned_store_and_context::a_store_linked_before_derive_removes_only_its_bound_registrations_and_keeps_link_and_target`]:
 /// the layout its parent names, over the store its parent linked. It derives
 /// the manager under the inherited value, then makes everything T-PIN-1 made
 /// after its derivation, in the same order, and every one of its assertions.
@@ -11286,7 +11289,7 @@ fn pinned_store_lost_child() {
 }
 
 /// The child of
-/// [`a_link_planted_below_a_pinned_target_at_the_before_hook_refuses_the_removal`]:
+/// [`pinned_store_and_context::a_link_planted_below_a_pinned_target_at_the_before_hook_refuses_the_removal`]:
 /// the case its parent names, over the store its parent linked. It derives the
 /// manager under the inherited value, then makes everything T-PIN-3 made after
 /// its derivation, in the same order, and every one of its assertions.

@@ -718,7 +718,7 @@ pub(super) enum LaunchEnd {
 /// suite instead of being miscounted.
 pub(super) fn launch_end(status: &std::process::ExitStatus) -> LaunchEnd {
     // The fingerprint is `fixture::died_by_kill`, not a second copy of it.
-    // This file carried its own per-platform arms, byte-for-byte the ones in
+    // `tests.rs` carried its own per-platform arms, byte-for-byte the ones in
     // `fixture.rs`, and `src/engine/topology/attempt/tests.rs` reads the
     // shared one: two spellings of one platform fact drift apart at whichever
     // of them a new platform is taught first, and the half that is not taught
@@ -745,8 +745,8 @@ pub(super) fn launch_end(status: &std::process::ExitStatus) -> LaunchEnd {
 /// before the kill does.
 ///
 /// `Clone` because [`kill_git_child`] hands the sample that launched the
-/// child the same record it logs ([`SampleKill`]): the report of a failed
-/// sample reads that, not the shared log by position.
+/// child the same record it logs ([`sampling_rungs_and_reports::SampleKill`]):
+/// the report of a failed sample reads that, not the shared log by position.
 #[derive(Clone)]
 pub(super) struct SampledLaunch {
     pub(super) argv: Vec<String>,
@@ -764,7 +764,7 @@ pub(super) struct SampledLaunch {
     /// be best-effort with a defined failure path, and **the path is
     /// observability, not an assertion**: the value is recorded here and
     /// printed beside the per-shape counts. Pass 3 showed why it cannot be
-    /// asserted on — see the note at that printing.
+    /// asserted on — see the note at that printing in `tests.rs`.
     pub(super) kill_error: Option<String>,
     pub(super) end: LaunchEnd,
     /// How long after the child's reap every process it started was gone
