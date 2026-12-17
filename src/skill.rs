@@ -2897,4 +2897,110 @@ mod tests {
             );
         }
     }
+
+    /// Production source files under `src/`, by repository-relative path.
+    fn crate_sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("{} lists: {error}", dir.display()))
+                .map(|entry| entry.expect("a directory entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("a file under the root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let source = fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
+                    out.push((relative, source));
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut out = Vec::new();
+        walk(&root.join("src"), root, &mut out);
+        out
+    }
+
+    /// Files outside `src/skill.rs` whose code, with comments and literals blanked,
+    /// names the `skill` module identifier.
+    fn reaches_the_skill_installer(sources: &[(String, String)]) -> Vec<&str> {
+        sources
+            .iter()
+            .filter(|(path, _)| path != "src/skill.rs")
+            .filter(|(_, source)| {
+                let code = crate::effects::blank_comments_and_strings(source);
+                code.match_indices("skill").any(|(at, _)| {
+                    let before = code.get(..at).and_then(|prefix| prefix.chars().next_back());
+                    let after = code
+                        .get(at + "skill".len()..)
+                        .and_then(|suffix| suffix.chars().next());
+                    let bounded =
+                        |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    bounded(before) && bounded(after)
+                })
+            })
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn only_the_cli_reaches_the_skill_installer() {
+        let sources = crate_sources();
+        assert!(
+            sources.len() > 150,
+            "only {} source files were read; the census is measuring nothing",
+            sources.len()
+        );
+        for required in [
+            "src/engine/coordinator.rs",
+            "src/engine/topology/run.rs",
+            "src/connect.rs",
+            "src/capacity.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(path, _)| path == required),
+                "`{required}` is not in the census's domain"
+            );
+        }
+        assert_eq!(
+            reaches_the_skill_installer(&sources),
+            vec!["src/lib.rs", "src/main.rs"],
+            "agent skill installation is strictly opt-in (DESIGN.md §18): the library root \
+             declares the module, the CLI calls it only under `upstroke skill`, and nothing \
+             else in the crate may name it"
+        );
+    }
+
+    #[test]
+    fn the_skill_census_sees_a_call_from_the_engine_and_ignores_prose() {
+        let planted = vec![
+            (
+                "src/engine/planted.rs".to_owned(),
+                "fn f() { let _ = crate::skill::install; }".to_owned(),
+            ),
+            (
+                "src/engine/aliased.rs".to_owned(),
+                "use crate::{skill as s};".to_owned(),
+            ),
+            (
+                "src/engine/prose.rs".to_owned(),
+                "// the skill installer is opt-in\nconst S: &str = \"skill\";\nfn skills() {}\n"
+                    .to_owned(),
+            ),
+            (
+                "src/skill.rs".to_owned(),
+                "use crate::skill::install;".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            reaches_the_skill_installer(&planted),
+            vec!["src/engine/planted.rs", "src/engine/aliased.rs"]
+        );
+    }
 }
