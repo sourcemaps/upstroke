@@ -813,7 +813,7 @@ digests for all four Unix archives (`aarch64-apple-darwin`, `x86_64-apple-darwin
 `aarch64-unknown-linux-musl`, and `x86_64-unknown-linux-musl`), renders `Formula/upstroke.rb` via
 `packaging/homebrew/render-formula.py` (including `bin.install "upstroke"` and
 `doc.install "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"`), and validates Ruby syntax via
-`ruby -c`. The job keeps `permissions: { contents: read }` and runs inside the protected `homebrew`
+`ruby -c`. The job keeps `permissions: { attestations: read, contents: read }` and runs inside the protected `homebrew`
 environment (`v*` tags + owner required reviewer), using only an environment-scoped fine-grained PAT
 (`HOMEBREW_TAP_TOKEN`) restricted to `sourcemaps/homebrew-tap` to open an idempotent
 `release/v<version>` PR (updating an existing open PR or no-oping when `Formula/upstroke.rb` is
@@ -821,7 +821,7 @@ already current).
 
 The `winget-manifests` job runs in parallel after `github-release` only on stable (non-prerelease)
 `v*` tag pushes when `UPSTROKE_WINGET_PUBLISH == 'true'`. As an explicit security boundary,
-`winget-manifests` is **100% secretless** (`permissions: { contents: read }`, no deployment
+`winget-manifests` is **100% secretless** (`permissions: { attestations: read, contents: read }`, no deployment
 environment, and never storing a classic `public_repo` PAT in GitHub Actions): it verifies the
 immutable release record and the attested `upstroke-x86_64-pc-windows-msvc.zip` digest, renders and
 YAML-validates the three `sourcemaps.upstroke` portable-zip manifests via
