@@ -1860,8 +1860,11 @@ effect_free = [
 path = "src/capacity_serve.rs"
 crate_path = "upstroke::capacity_serve"
 funnel = []
-# Capacity handler startup storage and listener entry point; denied by path so
-# only `upstroke capacity serve` (or allowlisted tests) may invoke it.
+# Capacity handler startup storage and listener entry point; denied by path in
+# `clippy.toml` for modules without an allowance, and fenced for frozen legacy
+# modules that allow `clippy::disallowed_methods` by
+# `capacity_serve::tests::only_the_cli_reaches_capacity_serve`, so only
+# `upstroke capacity serve` (or allowlisted tests) may invoke it.
 effectful = [
     "serve",
 ]

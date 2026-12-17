@@ -90,6 +90,9 @@ const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IDLE_POLL_SLICE: Duration = Duration::from_millis(200);
 
 #[cfg(unix)]
+const ACCEPT_ERROR_BACKOFF_MS: libc::c_int = 50;
+
+#[cfg(unix)]
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(unix)]
@@ -131,9 +134,10 @@ pub fn default_socket_path() -> Result<PathBuf, UpstrokeError> {
     Ok(default_serve_dir()?.join(SOCKET_FILE_NAME))
 }
 
-/// Runs the local capacity handler using `options`, streaming each startup
-/// warning to `on_warning` as soon as it is produced (before binding the
-/// socket or entering the serve loop).
+/// Runs the local capacity handler using `options`, streaming startup and
+/// runtime warnings (such as pool config notices, torn-tail log recovery, and
+/// throttled transient `accept` errors) to `on_warning` as soon as they are
+/// produced.
 ///
 /// # Errors
 ///
@@ -338,6 +342,7 @@ fn serve_unix_with_hooks(
 
     let mut poll_error: Option<UpstrokeError> = None;
     let mut worker_panicked = false;
+    let mut accept_error_warned = false;
     loop {
         if shutting_down.load(Ordering::Acquire) {
             break;
@@ -382,13 +387,24 @@ fn serve_unix_with_hooks(
         }
         if listener_pfd.revents & libc::POLLIN != 0 {
             if let CleanupGuard::WorkerPool { workers, .. } = &mut worker_pool {
-                accept_pending_connections(
+                match accept_pending_connections(
                     &listener,
                     &shared,
                     &active_connections,
                     workers,
                     &mut worker_panicked,
-                );
+                    &mut accept_error_warned,
+                    on_warning,
+                ) {
+                    AcceptOutcome::Drained => {}
+                    AcceptOutcome::TransientError => {
+                        if wait_accept_backoff(wake_read_raw, ACCEPT_ERROR_BACKOFF_MS) {
+                            drain_wake_pipe(wake_read_raw);
+                            shutting_down.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
@@ -478,12 +494,17 @@ fn verify_sun_path(socket_path: &Path) -> Result<(), UpstrokeError> {
 }
 
 /// Checks whether the immediate parent directory of `<serve_dir>` has safe
-/// permissions against symlink/rename substitution by other users.
+/// ownership and permissions against symlink/rename substitution by other users.
 ///
-/// Unconditionally refuses world-writable non-sticky parents. Refuses
-/// group-writable non-sticky parents only when owned by a different user or
-/// group than the effective process credentials (permitting Linux UPG
-/// `umask 0002` `0775` directories owned by the operator).
+/// The immediate parent must be owned by either the effective user or `root`
+/// (`parent_uid == euid || parent_uid == 0`), refusing foreign-owned parents
+/// even at `0755` or sticky `1777` (because POSIX allows a directory's own
+/// owner to rename entries regardless of the sticky bit). Unconditionally
+/// refuses world-writable non-sticky parents, and refuses group-writable
+/// non-sticky parents when owned by a different user or group than the
+/// effective process credentials (permitting Linux UPG `umask 0002` `0775`
+/// directories owned by the operator). Stage 1 checks only the immediate parent
+/// directory (not higher ancestors).
 #[cfg(unix)]
 fn parent_mode_is_safe(
     parent_mode: u32,
@@ -492,6 +513,9 @@ fn parent_mode_is_safe(
     euid: u32,
     egid: u32,
 ) -> bool {
+    if parent_uid != euid && parent_uid != 0 {
+        return false;
+    }
     let sticky = parent_mode & 0o1000 != 0;
     let world_writable = parent_mode & 0o002 != 0;
     if world_writable && !sticky {
@@ -601,12 +625,14 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
     ) {
         return Err(UpstrokeError::Refused {
             message: format!(
-                "parent directory `{}` of capacity serve directory `{}` has unsafe permissions \
-                 {:04o} (writable by other users without the sticky bit); tighten its permissions \
-                 or choose another --dir. Nothing was started",
+                "parent directory `{}` of capacity serve directory `{}` has unsafe permissions or \
+                 owner (mode {:04o}, uid {}, expected uid {} or 0); tighten its permissions or \
+                 ownership, or choose another --dir. Nothing was started",
                 one_line(parent.display().to_string()),
                 one_line(serve_dir.display().to_string()),
                 parent_mode,
+                parent_meta.uid(),
+                euid,
             ),
         });
     }
@@ -749,10 +775,12 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
         return Err(UpstrokeError::Refused {
             message: format!(
                 "kernel parent directory of capacity serve directory `{}` has unsafe permissions \
-                 {:04o} (writable by other users without the sticky bit); tighten its permissions \
-                 or choose another --dir. Nothing was started",
+                 or owner (mode {:04o}, uid {}, expected uid {} or 0); tighten its permissions or \
+                 ownership, or choose another --dir. Nothing was started",
                 one_line(serve_dir.display().to_string()),
                 real_parent_mode,
+                real_parent_meta.uid(),
+                euid,
             ),
         });
     }
@@ -817,6 +845,7 @@ enum CleanupGuard {
     },
     SocketFile {
         path: Option<PathBuf>,
+        dev_ino: Option<(u64, u64)>,
     },
     SignalHandlers(Box<SignalHandlerState>),
     ConnectionSlot {
@@ -842,11 +871,12 @@ impl Drop for CleanupGuard {
                 drop(file.take());
                 claims.remove(key);
             }
-            Self::SocketFile { path } => {
-                if let Some(sock_path) = path.take() {
-                    let is_socket = std::fs::symlink_metadata(&sock_path)
-                        .is_ok_and(|meta| meta.file_type().is_socket());
-                    if is_socket {
+            Self::SocketFile { path, dev_ino } => {
+                if let (Some(sock_path), Some(expected)) = (path.take(), dev_ino.take()) {
+                    let matches_bound = std::fs::symlink_metadata(&sock_path).is_ok_and(|meta| {
+                        meta.file_type().is_socket() && (meta.dev(), meta.ino()) == expected
+                    });
+                    if matches_bound {
                         let _ = std::fs::remove_file(&sock_path);
                     }
                 }
@@ -1147,8 +1177,24 @@ fn bind_serve_socket(socket_path: &Path) -> Result<(UnixListener, CleanupGuard),
         path: socket_path.to_path_buf(),
         source,
     })?;
+    let bound_meta =
+        std::fs::symlink_metadata(socket_path).map_err(|source| UpstrokeError::Filesystem {
+            operation: "stat bound capacity serve Unix socket",
+            path: socket_path.to_path_buf(),
+            source,
+        })?;
+    if !bound_meta.file_type().is_socket() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "bound capacity serve socket path `{}` is not a Unix domain socket. Nothing was \
+                 started",
+                one_line(socket_path.display().to_string()),
+            ),
+        });
+    }
     let socket_guard = CleanupGuard::SocketFile {
         path: Some(socket_path.to_path_buf()),
+        dev_ino: Some((bound_meta.dev(), bound_meta.ino())),
     };
 
     std::fs::set_permissions(socket_path, Permissions::from_mode(0o600)).map_err(|source| {
@@ -1234,19 +1280,55 @@ fn try_reserve_connection_slot(active: &Arc<AtomicUsize>) -> Option<CleanupGuard
 }
 
 #[cfg(unix)]
+enum AcceptOutcome {
+    Drained,
+    TransientError,
+}
+
+#[cfg(unix)]
+fn record_accept_error(err: &std::io::Error, warned: &mut bool, on_warning: &mut dyn FnMut(&str)) {
+    if !*warned {
+        *warned = true;
+        on_warning(&one_line(format!(
+            "capacity serve accept failed ({err}); backing off {ACCEPT_ERROR_BACKOFF_MS}ms before \
+             retrying"
+        )));
+    }
+}
+
+#[cfg(unix)]
+fn wait_accept_backoff(wake_read_raw: libc::c_int, backoff_ms: libc::c_int) -> bool {
+    let mut wake_only = [libc::pollfd {
+        fd: wake_read_raw,
+        events: libc::POLLIN,
+        revents: 0,
+    }];
+    // SAFETY: `wake_only` points to 1 initialized `libc::pollfd` entry
+    // referencing the live `wake_read_raw` self-pipe descriptor owned by the
+    // caller's frame.
+    let ready = unsafe { libc::poll(wake_only.as_mut_ptr(), 1, backoff_ms) };
+    let [wake_pfd] = wake_only;
+    ready > 0
+        && wake_pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+}
+
+#[cfg(unix)]
 fn accept_pending_connections(
     listener: &UnixListener,
     shared: &Arc<ServeShared>,
     active_connections: &Arc<AtomicUsize>,
     workers: &mut Vec<thread::JoinHandle<()>>,
     worker_panicked: &mut bool,
-) {
+    accept_error_warned: &mut bool,
+    on_warning: &mut dyn FnMut(&str),
+) -> AcceptOutcome {
     loop {
         if shared.shutting_down.load(Ordering::Acquire) {
-            break;
+            return AcceptOutcome::Drained;
         }
         match listener.accept() {
             Ok((stream, _addr)) => {
+                *accept_error_warned = false;
                 *worker_panicked |= reap_finished_workers(workers);
                 if let Some(slot_guard) = try_reserve_connection_slot(active_connections) {
                     let conn_shared = Arc::clone(shared);
@@ -1263,9 +1345,14 @@ fn accept_pending_connections(
                     drop(stream);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                return AcceptOutcome::Drained;
+            }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err) => {
+                record_accept_error(&err, accept_error_warned, on_warning);
+                return AcceptOutcome::TransientError;
+            }
         }
     }
 }
@@ -1898,6 +1985,8 @@ fn open_and_replay_log(
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[cfg(unix)]
@@ -1941,13 +2030,18 @@ mod tests {
     #[test]
     fn parent_mode_predicate_allows_own_upg_0775_and_sticky_1777_and_refuses_0777_or_foreign_0775()
     {
-        // Own-user/own-group 0775 non-sticky (Linux UPG umask 0002) passes.
-        assert!(parent_mode_is_safe(0o775, 1000, 1000, 1000, 1000));
-        // Standard private / read-only parents pass.
+        // Own-user/own-group 0700, 0755, and 0775 non-sticky (Linux UPG umask 0002) pass.
         assert!(parent_mode_is_safe(0o700, 1000, 1000, 1000, 1000));
+        assert!(parent_mode_is_safe(0o755, 1000, 1000, 1000, 1000));
+        assert!(parent_mode_is_safe(0o775, 1000, 1000, 1000, 1000));
+        // Root-owned 0755 and sticky 1777 (e.g. /tmp) pass.
         assert!(parent_mode_is_safe(0o755, 0, 0, 1000, 1000));
-        // Sticky 1777 (e.g. /tmp owned by root) passes.
         assert!(parent_mode_is_safe(0o1777, 0, 0, 1000, 1000));
+        // Foreign-owned parents are refused even at 0755, sticky 1777, or 0700.
+        assert!(!parent_mode_is_safe(0o755, 2000, 2000, 1000, 1000));
+        assert!(!parent_mode_is_safe(0o755, 2000, 1000, 1000, 1000));
+        assert!(!parent_mode_is_safe(0o1777, 2000, 2000, 1000, 1000));
+        assert!(!parent_mode_is_safe(0o700, 2000, 2000, 1000, 1000));
         // World-writable non-sticky 0777 is refused unconditionally (even if own uid/gid).
         assert!(!parent_mode_is_safe(0o777, 1000, 1000, 1000, 1000));
         assert!(!parent_mode_is_safe(0o777, 0, 0, 1000, 1000));
@@ -3902,5 +3996,242 @@ mod tests {
                 "signal wake helper must preserve thread errno when pipe write fails with EAGAIN"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_guard_unlinks_own_socket_and_leaves_replaced_inode_untouched() {
+        let tree = scratch("cs-ino");
+
+        // Part 1: dropping the listener and guard for our own bound socket unlinks it.
+        let sock_path = tree.path().join(SOCKET_FILE_NAME);
+        assert_short_socket_path(&sock_path);
+        let (listener, guard) = bind_serve_socket(&sock_path).expect("bind serve socket");
+        assert!(sock_path.exists(), "bound socket path must exist");
+        drop((listener, guard));
+        assert!(
+            !sock_path.exists(),
+            "dropping socket guard must unlink its own bound socket"
+        );
+
+        // Part 2: when the original socket inode is moved aside and replaced at the
+        // same path by a different socket inode, dropping the original guard leaves
+        // the replacement socket intact and connectable.
+        let dir_a = tree.path().join("d");
+        let dir_old = tree.path().join("o");
+        std::fs::create_dir(&dir_a).expect("create dir_a");
+        let sock_a = dir_a.join(SOCKET_FILE_NAME);
+        assert_short_socket_path(&sock_a);
+
+        let (listener_a, guard_a) = bind_serve_socket(&sock_a).expect("bind initial socket");
+        let meta_a = std::fs::symlink_metadata(&sock_a).expect("stat initial socket");
+        let id_a = (meta_a.dev(), meta_a.ino());
+
+        // Move `dir_a` aside so the original socket inode stays occupied and cannot be recycled.
+        std::fs::rename(&dir_a, &dir_old).expect("rename dir_a to dir_old");
+        std::fs::create_dir(&dir_a).expect("recreate dir_a");
+        let listener_b = UnixListener::bind(&sock_a).expect("bind replacement socket");
+        let meta_b = std::fs::symlink_metadata(&sock_a).expect("stat replacement socket");
+        let id_b = (meta_b.dev(), meta_b.ino());
+        assert_ne!(
+            id_b, id_a,
+            "replacement socket must occupy a distinct (dev, ino)"
+        );
+
+        drop(listener_a);
+        drop(guard_a);
+
+        assert!(
+            sock_a.exists(),
+            "dropping stale socket guard must not unlink replacement socket"
+        );
+        let meta_after =
+            std::fs::symlink_metadata(&sock_a).expect("stat surviving replacement socket");
+        assert!(meta_after.file_type().is_socket());
+        assert_eq!((meta_after.dev(), meta_after.ino()), id_b);
+
+        let _client = UnixStream::connect(&sock_a).expect("connect to replacement socket");
+        let _accepted = listener_b
+            .accept()
+            .expect("replacement listener accepts connection");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_error_helper_throttles_warnings_resets_after_success_and_backs_off_interruptibly() {
+        let mut warned = false;
+        let mut warnings = Vec::new();
+
+        let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
+        record_accept_error(&emfile, &mut warned, &mut |msg| {
+            warnings.push(msg.to_owned());
+        });
+        assert!(warned, "first accept error must latch warned = true");
+        record_accept_error(&emfile, &mut warned, &mut |msg| {
+            warnings.push(msg.to_owned());
+        });
+        assert!(warned, "consecutive accept error must keep warned = true");
+        assert_eq!(
+            warnings.len(),
+            1,
+            "consecutive accept errors must emit only one warning: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("capacity serve accept failed")
+                && warnings[0].contains(&format!("{ACCEPT_ERROR_BACKOFF_MS}ms")),
+            "unexpected accept error warning: {:?}",
+            warnings[0]
+        );
+
+        // Resetting `warned` (as on a subsequent successful accept) re-arms warnings.
+        warned = false;
+        record_accept_error(&emfile, &mut warned, &mut |msg| {
+            warnings.push(msg.to_owned());
+        });
+        assert!(warned);
+        assert_eq!(
+            warnings.len(),
+            2,
+            "a new error episode after reset must emit a second warning: {warnings:?}"
+        );
+
+        // Idle self-pipe backs off for the configured timeout and returns false.
+        let tree = scratch("cs-bkf");
+        let (wake_read, wake_write) = create_self_pipe(tree.path()).expect("create self-pipe");
+        let wake_pipe = WakePipe {
+            write_fd: wake_write,
+        };
+        let idle_start = Instant::now();
+        let woken_idle = wait_accept_backoff(wake_read.as_raw_fd(), ACCEPT_ERROR_BACKOFF_MS);
+        let idle_elapsed = idle_start.elapsed();
+        assert!(
+            !woken_idle,
+            "idle self-pipe must not report a shutdown wakeup"
+        );
+        assert!(
+            idle_elapsed >= Duration::from_millis(30),
+            "50ms backoff returned too early: {idle_elapsed:?}"
+        );
+
+        // Signalling the self-pipe interrupts a long backoff immediately.
+        wake_pipe.wake();
+        let wake_start = Instant::now();
+        let woken = wait_accept_backoff(wake_read.as_raw_fd(), 5_000);
+        let wake_elapsed = wake_start.elapsed();
+        assert!(woken, "woken self-pipe must report shutdown wakeup");
+        assert!(
+            wake_elapsed < Duration::from_millis(500),
+            "woken backoff took too long to return: {wake_elapsed:?}"
+        );
+        drain_wake_pipe(wake_read.as_raw_fd());
+    }
+
+    /// Production source files, by repository-relative path.
+    fn production_sources() -> Vec<(String, String)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
+            let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+                .unwrap_or_else(|error| panic!("{} lists: {error}", dir.display()))
+                .map(|entry| entry.expect("a directory entry").path())
+                .collect();
+            entries.sort();
+            for path in entries {
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    let relative = path
+                        .strip_prefix(root)
+                        .expect("a file under the root")
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let source = std::fs::read_to_string(&path)
+                        .unwrap_or_else(|error| panic!("{} reads: {error}", path.display()));
+                    out.push((relative, source));
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut out = Vec::new();
+        walk(&root.join("src"), root, &mut out);
+        out
+    }
+
+    /// The files whose code, with comments and literals blanked, names the
+    /// `capacity_serve` module from outside it.
+    fn reaches_capacity_serve(sources: &[(String, String)]) -> Vec<&str> {
+        sources
+            .iter()
+            .filter(|(path, _)| {
+                path != "src/capacity_serve.rs" && !path.starts_with("src/capacity_serve/")
+            })
+            .filter(|(_, source)| {
+                let code = crate::effects::blank_comments_and_strings(source);
+                code.match_indices("capacity_serve").any(|(at, _)| {
+                    let before = code.get(..at).and_then(|s| s.chars().next_back());
+                    let after = code
+                        .get(at + "capacity_serve".len()..)
+                        .and_then(|s| s.chars().next());
+                    let bounded =
+                        |c: Option<char>| c.is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
+                    bounded(before) && bounded(after)
+                })
+            })
+            .map(|(path, _)| path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn only_the_cli_reaches_capacity_serve() {
+        let sources = production_sources();
+        assert!(
+            sources.len() > 150,
+            "only {} source files were read; the census is measuring nothing",
+            sources.len()
+        );
+        for required in [
+            "src/engine/coordinator.rs",
+            "src/engine/resume.rs",
+            "src/engine/topology/run.rs",
+            "src/capacity.rs",
+        ] {
+            assert!(
+                sources.iter().any(|(path, _)| path == required),
+                "`{required}` is not in the census's domain"
+            );
+        }
+        assert_eq!(
+            reaches_capacity_serve(&sources),
+            vec!["src/lib.rs", "src/main.rs"],
+            "`capacity_serve` is a CLI-only handler (`upstroke capacity serve`), not an engine \
+             path: the library root declares the module, the CLI calls it, and nothing else \
+             (including frozen legacy engine modules such as `src/engine/coordinator.rs` and \
+             `src/engine/resume.rs`, which allow `clippy::disallowed_methods`) may name it"
+        );
+    }
+
+    #[test]
+    fn the_census_sees_a_call_from_the_engine_and_ignores_prose_about_capacity_serve() {
+        let planted = vec![
+            (
+                "src/engine/coordinator.rs".to_owned(),
+                "fn f() { let _ = crate::capacity_serve::serve; }".to_owned(),
+            ),
+            (
+                "src/engine/resume.rs".to_owned(),
+                "use crate::{capacity_serve as cs};".to_owned(),
+            ),
+            (
+                "src/engine/prose.rs".to_owned(),
+                "// capacity_serve runs as a standalone handler\nconst S: &str = \"src/capacity_serve.rs\";\nfn capacity_serve_helper() {}\n"
+                    .to_owned(),
+            ),
+            (
+                "src/capacity_serve/log_codec.rs".to_owned(),
+                "use crate::capacity_serve::SOCKET_FILE_NAME;".to_owned(),
+            ),
+        ];
+        assert_eq!(
+            reaches_capacity_serve(&planted),
+            vec!["src/engine/coordinator.rs", "src/engine/resume.rs"]
+        );
     }
 }
