@@ -6,28 +6,32 @@ use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
-
 use crate::error::UpstrokeError;
 use crate::interaction::QuestionRecord;
-use crate::ir::{Answer, Effort, Question, QuestionId, ResolvedEffortPolicy, Tier};
+use crate::ir::{Answer, QuestionId, ResolvedEffortPolicy};
 use crate::ladder::{FailureKind, FailureOrigin};
 use crate::util;
 
 pub mod log;
+mod records;
+mod replay;
+mod schema;
 
 pub use log::{EventLog, LogTail, read_all};
 pub(crate) use log::{ParsedLines, parse_bytes, read_bytes};
+pub use records::{
+    AttemptParking, AttemptRecord, AttemptStarted, AttemptTransition, BindingSummary,
+    BudgetExceeded, BudgetKind, CapacitySnapshot, ChainSummary, DeferWaitElapsed, DesignDefect,
+    EffectiveAttribution, Event, EventBody, FailureRecord, GateSummary, LadderEscalated,
+    LadderRetry, PoolExhausted, PoolSnapshot, PreparedCommit, QuestionAnswered,
+    QuestionAttribution, QuestionRaised, ReviewPassOutcome, ReviewRecord, RunFinished, RunOutcome,
+    RunResumed, RunSchemaUpgraded, RunStarted, SelectionOrigin, TaskCommitted, TaskDeferred,
+    TaskFailed, TaskParked, UncitedConviction,
+};
+pub use replay::{Feedback, InFlight, InterruptedAttempt, Progress, Replay, RunState, TaskState};
+pub(crate) use schema::{LegacyUnsettledFailure, LegacyUnsettledFailureKind};
 
 pub const SCHEMA_VERSION: u32 = 3;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Event {
-    pub ts: String,
-    #[serde(flatten)]
-    pub body: EventBody,
-}
 
 impl Event {
     pub fn now(body: EventBody) -> Self {
@@ -40,101 +44,6 @@ impl Event {
     pub fn task(&self) -> Option<&str> {
         self.body.task()
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
-pub enum EventBody {
-    RunStarted {
-        data: Box<RunStarted>,
-    },
-    RunResumed {
-        data: RunResumed,
-    },
-    RunSchemaUpgraded {
-        data: RunSchemaUpgraded,
-    },
-    AttemptStarted {
-        task: String,
-        attempt: u32,
-        rung: u32,
-        profile: String,
-        data: AttemptStarted,
-    },
-    AttemptFinished {
-        task: String,
-        attempt: u32,
-        rung: u32,
-        profile: String,
-        data: Box<AttemptRecord>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parking: Option<Box<AttemptParking>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        transition: Option<Box<AttemptTransition>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        prepared_commit: Option<Box<PreparedCommit>>,
-    },
-    AttemptInterrupted {
-        task: String,
-        attempt: u32,
-        rung: u32,
-        profile: String,
-        data: Box<AttemptRecord>,
-    },
-    LadderRetry {
-        task: String,
-        attempt: u32,
-        rung: u32,
-        data: LadderRetry,
-    },
-    LadderEscalated {
-        task: String,
-        attempt: u32,
-        rung: u32,
-        data: LadderEscalated,
-    },
-    TaskDeferred {
-        task: String,
-        data: TaskDeferred,
-    },
-    DeferWaitElapsed {
-        data: DeferWaitElapsed,
-    },
-    TaskParked {
-        task: String,
-        data: TaskParked,
-    },
-    TaskCommitted {
-        task: String,
-        data: TaskCommitted,
-    },
-    TaskFailed {
-        task: String,
-        data: TaskFailed,
-    },
-    QuestionRaised {
-        task: String,
-        data: Box<QuestionRaised>,
-    },
-    QuestionAnswered {
-        data: QuestionAnswered,
-    },
-    DesignDefect {
-        data: DesignDefect,
-    },
-    CapacitySnapshot {
-        data: CapacitySnapshot,
-    },
-    PoolExhausted {
-        task: String,
-        data: PoolExhausted,
-    },
-    BudgetExceeded {
-        data: BudgetExceeded,
-    },
-    RunFinished {
-        data: RunFinished,
-    },
 }
 
 impl EventBody {
@@ -189,143 +98,6 @@ impl EventBody {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct RunStarted {
-    pub schema: u32,
-    pub upstroke_version: String,
-    pub run_id: String,
-    pub branch: String,
-    pub base_sha: String,
-    pub plan_path: String,
-    pub config_path: Option<String>,
-    pub plan_hash: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normalized_plan_digest: Option<String>,
-    pub private_dir: String,
-    pub gates: Vec<String>,
-    pub gates_from_config: bool,
-    pub interaction_mode: String,
-    pub chains: Vec<ChainSummary>,
-    #[serde(default)]
-    pub effort_policy: Option<ResolvedEffortPolicy>,
-    #[serde(default)]
-    pub gate_cmds: Option<Vec<GateSummary>>,
-    #[serde(default)]
-    pub reviews: Option<crate::review::ReviewPlan>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChainSummary {
-    pub task: String,
-    pub tiers: Vec<Tier>,
-    pub attempts_per: u32,
-    #[serde(default)]
-    pub bindings: Option<Vec<BindingSummary>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BindingSummary {
-    pub tier: Tier,
-    pub agent: String,
-    pub model: String,
-    pub pinned: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GateSummary {
-    pub name: String,
-    pub cmd: String,
-    #[serde(rename = "timeout_ms", with = "crate::util::duration_millis")]
-    pub timeout: Duration,
-    pub shell: crate::gates::ShellKind,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunResumed {
-    pub head_sha: String,
-    pub interrupted_attempts: u32,
-    #[serde(default)]
-    pub discarded: Vec<String>,
-    #[serde(default)]
-    pub gates: Option<Vec<GateSummary>>,
-    #[serde(default)]
-    pub effort_policy: Option<ResolvedEffortPolicy>,
-    #[serde(default)]
-    pub reviews: Option<crate::review::ReviewPlan>,
-    #[serde(default)]
-    pub chains: Option<Vec<ChainSummary>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub normalized_plan_digest: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunSchemaUpgraded {
-    pub from: u32,
-    pub to: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttemptStarted {
-    pub tier: String,
-    pub agent: String,
-    pub model: String,
-    #[serde(default)]
-    pub adapter: Option<String>,
-    #[serde(default)]
-    pub preflight_cli_version: Option<String>,
-    #[serde(default)]
-    pub effort: Option<Effort>,
-    #[serde(default)]
-    pub selection_origin: Option<SelectionOrigin>,
-    #[serde(default)]
-    pub pool: Option<String>,
-    pub resume_session: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AttemptRecord {
-    pub attempt: u32,
-    pub tier: String,
-    pub model: String,
-    #[serde(default)]
-    pub pool: Option<String>,
-    pub resumed: bool,
-    #[serde(rename = "duration_ms", with = "crate::util::duration_millis")]
-    pub duration: Duration,
-    pub cost_usd: Option<f64>,
-    #[serde(default)]
-    pub reviews: Vec<ReviewRecord>,
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub usage: Option<crate::ir::Usage>,
-    pub failure: Option<FailureRecord>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PreparedCommit {
-    pub branch_ref: String,
-    pub parent_sha: String,
-    pub tree_sha: String,
-    pub commit_sha: String,
-    pub message: String,
-    pub pin_ref: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AttemptParking {
-    pub question: Question,
-    pub refund_attempt: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", content = "data", rename_all = "snake_case")]
-pub enum AttemptTransition {
-    Retry(LadderRetry),
-    Escalate(LadderEscalated),
-    Defer(TaskDeferred),
-    Fail(TaskFailed),
-}
-
 impl AttemptRecord {
     #[must_use]
     pub fn is_successful(&self) -> bool {
@@ -346,53 +118,10 @@ impl AttemptRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ReviewRecord {
-    pub pass: String,
-    pub agent: String,
-    pub model: String,
-    #[serde(default)]
-    pub adapter: Option<String>,
-    #[serde(default)]
-    pub preflight_cli_version: Option<String>,
-    #[serde(default)]
-    pub effort: Option<Effort>,
-    #[serde(default)]
-    pub pool: Option<String>,
-    pub cost_usd: Option<f64>,
-    pub outcome: ReviewPassOutcome,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SelectionOrigin {
-    Auto,
-    Pin,
-    UserOverride,
-    Exploration,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReviewPassOutcome {
-    Passed,
-    Failed,
-    Unavailable,
-}
-
 impl ReviewPassOutcome {
     pub fn passed(self) -> bool {
         self == Self::Passed
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FailureRecord {
-    pub kind: FailureKind,
-    pub origin: FailureOrigin,
-    pub reason: String,
-    #[serde(default)]
-    pub detail: Option<String>,
 }
 
 impl FailureRecord {
@@ -405,75 +134,6 @@ impl FailureRecord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LadderRetry {
-    pub resume: bool,
-    pub tier: String,
-    pub summary: String,
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LadderEscalated {
-    pub to_rung: u32,
-    pub tier: String,
-    pub summary: String,
-    pub detail: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskDeferred {
-    pub reason: String,
-    pub defers: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeferWaitElapsed {
-    #[serde(rename = "waited_ms", with = "crate::util::duration_millis")]
-    pub waited: Duration,
-    pub round: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskParked {
-    pub question: String,
-    pub refund_attempt: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskCommitted {
-    pub sha: String,
-    pub message: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TaskFailed {
-    pub kind: FailureKind,
-    pub reason: String,
-    pub halts_run: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionRaised {
-    pub question: Question,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct QuestionAnswered {
-    pub question: QuestionId,
-    pub answer: Answer,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decline_halts_run: Option<bool>,
-    pub via: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuestionAttribution {
-    DiscoveredHole,
-    DesignDefect,
-}
-
 impl fmt::Display for QuestionAttribution {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -481,13 +141,6 @@ impl fmt::Display for QuestionAttribution {
             Self::DesignDefect => "design_defect",
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EffectiveAttribution<'a> {
-    Unclassified,
-    Discovered,
-    Convicted { citation: &'a str },
 }
 
 impl<'a> EffectiveAttribution<'a> {
@@ -515,24 +168,6 @@ impl<'a> EffectiveAttribution<'a> {
 #[must_use]
 pub fn cited(citation: &str) -> bool {
     !citation.trim().is_empty()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "a design_defect conviction cites the design-phase checklist item or precedent that was \
-     available and unapplied; no citation, no conviction"
-)]
-pub struct UncitedConviction;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DesignDefect {
-    pub question: QuestionId,
-    pub context: String,
-    pub answer: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attribution: Option<QuestionAttribution>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub citation: Option<String>,
 }
 
 impl DesignDefect {
@@ -571,37 +206,6 @@ impl DesignDefect {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CapacitySnapshot {
-    pub strategy: String,
-    pub pools: Vec<PoolSnapshot>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolSnapshot {
-    pub pool: String,
-    pub agent: String,
-    pub kind: String,
-    pub remaining: String,
-    pub confidence: String,
-    pub reset_at: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PoolExhausted {
-    pub pool: String,
-    pub agent: String,
-    pub reset_at: Option<String>,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BudgetKind {
-    Run,
-    Task,
-}
-
 impl fmt::Display for BudgetKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -609,58 +213,6 @@ impl fmt::Display for BudgetKind {
             Self::Task => "task_usd",
         })
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BudgetExceeded {
-    pub budget: BudgetKind,
-    pub limit_usd: f64,
-    pub spent_usd: f64,
-    pub task: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RunOutcome {
-    Complete,
-    Parked,
-    Halted,
-    BudgetExceeded,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunFinished {
-    pub outcome: RunOutcome,
-    pub halted_at: Option<String>,
-    pub committed: u32,
-    pub parked: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TaskState {
-    Pending,
-    Deferred,
-    AwaitingInput(QuestionId),
-    Done(String),
-    Failed { kind: FailureKind, reason: String },
-    Blocked(String),
-    Skipped,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InFlight {
-    pub attempt: u32,
-    pub rung: u32,
-    pub tier: String,
-    pub model: String,
-    pub profile: String,
-    pub pool: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InterruptedAttempt {
-    pub task: String,
-    pub flight: InFlight,
 }
 
 impl InterruptedAttempt {
@@ -692,40 +244,6 @@ impl InterruptedAttempt {
             }),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Feedback {
-    pub attempt: u32,
-    pub tier: String,
-    pub summary: String,
-    pub detail: Option<String>,
-    pub human: bool,
-}
-
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Progress {
-    pub rung: usize,
-    pub attempts_on_rung: u32,
-    pub attempts: u32,
-    pub session: Option<String>,
-    pub resume_next: bool,
-    pub feedback: Vec<Feedback>,
-    pub defers: u32,
-    pub records: Vec<AttemptRecord>,
-    pub in_flight: Option<InFlight>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct RunState {
-    pub task_ids: Vec<String>,
-    pub states: Vec<TaskState>,
-    pub progress: Vec<Progress>,
-    pub questions: Vec<QuestionRecord>,
-    pub order: Vec<usize>,
-    pub halted_at: Option<String>,
-    pub budget_stop: Option<BudgetExceeded>,
-    pub finished: Option<RunFinished>,
 }
 
 impl RunState {
@@ -1056,119 +574,36 @@ impl RunState {
     }
 }
 
-#[derive(Debug)]
-pub struct Replay {
-    pub state: RunState,
-    pub started: RunStarted,
-    pub resumes: u32,
-    pub events: Vec<Event>,
-}
-
 pub(crate) fn normalized_plan_digest(bytes: &[u8]) -> String {
-    format!("sha256:{:x}", Sha256::digest(bytes))
+    replay::normalized_plan_digest(bytes)
 }
 
 pub(crate) fn recorded_normalized_plan_digest(events: &[Event]) -> Option<&str> {
-    let mut schema = 0;
-    for event in events {
-        match &event.body {
-            EventBody::RunStarted { data } => {
-                schema = data.schema;
-                if schema >= 3 {
-                    if let Some(digest) = data.normalized_plan_digest.as_deref() {
-                        return Some(digest);
-                    }
-                }
-            }
-            EventBody::RunSchemaUpgraded { data } => schema = data.to,
-            EventBody::RunResumed { data } if schema >= 3 => {
-                if let Some(digest) = data.normalized_plan_digest.as_deref() {
-                    return Some(digest);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
+    replay::recorded_normalized_plan_digest(events)
 }
 
 pub fn recorded_gates(events: &[Event]) -> Option<&Vec<GateSummary>> {
-    events.iter().find_map(|event| match &event.body {
-        EventBody::RunStarted { data } => data.gate_cmds.as_ref(),
-        EventBody::RunResumed { data } => data.gates.as_ref(),
-        _ => None,
-    })
+    replay::recorded_gates(events)
 }
 
 pub fn recorded_effort_policy(events: &[Event]) -> Option<ResolvedEffortPolicy> {
-    events.iter().find_map(|event| match &event.body {
-        EventBody::RunStarted { data } => data.effort_policy,
-        EventBody::RunResumed { data } => data.effort_policy,
-        _ => None,
-    })
+    replay::recorded_effort_policy(events)
 }
 
 pub fn recorded_reviews(events: &[Event]) -> Option<&crate::review::ReviewPlan> {
-    recorded_complete_reviews(events).or_else(|| {
-        events.iter().find_map(|event| match &event.body {
-            EventBody::RunStarted { data } => data.reviews.as_ref(),
-            EventBody::RunResumed { data } => data.reviews.as_ref(),
-            _ => None,
-        })
-    })
+    replay::recorded_reviews(events)
 }
 
 pub fn recorded_complete_reviews(events: &[Event]) -> Option<&crate::review::ReviewPlan> {
-    let started = events.iter().find_map(|event| match &event.body {
-        EventBody::RunStarted { data } => Some(&**data),
-        _ => None,
-    })?;
-    if started.schema >= 3 {
-        return started
-            .reviews
-            .as_ref()
-            .filter(|plan| plan.pass_timeout_secs.is_some());
-    }
-
-    let mut schema = started.schema;
-    events.iter().find_map(|event| match &event.body {
-        EventBody::RunSchemaUpgraded { data } if data.from == schema && data.to > schema => {
-            schema = data.to;
-            None
-        }
-        EventBody::RunResumed { data } if schema >= 3 => data
-            .reviews
-            .as_ref()
-            .filter(|plan| plan.pass_timeout_secs.is_some()),
-        _ => None,
-    })
+    replay::recorded_complete_reviews(events)
 }
 
 pub fn recorded_chains(events: &[Event]) -> Option<&Vec<ChainSummary>> {
-    events.iter().find_map(|event| match &event.body {
-        EventBody::RunStarted { data }
-            if data.chains.iter().all(|chain| chain.bindings.is_some()) =>
-        {
-            Some(&data.chains)
-        }
-        EventBody::RunResumed { data } => data.chains.as_ref(),
-        _ => None,
-    })
+    replay::recorded_chains(events)
 }
 
 pub fn started_of<'a>(events: &'a [Event], path: &Path) -> Result<&'a RunStarted, UpstrokeError> {
-    events
-        .iter()
-        .find_map(|event| match &event.body {
-            EventBody::RunStarted { data } => Some(&**data),
-            _ => None,
-        })
-        .ok_or_else(|| UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: "no run_started event — this log never recorded how the run began, so \
-                      there is nothing to verify a resume against"
-                .to_owned(),
-        })
+    replay::started_of(events, path)
 }
 
 pub fn replay(
@@ -1176,23 +611,7 @@ pub fn replay(
     task_ids: Vec<String>,
     path: &Path,
 ) -> Result<Replay, UpstrokeError> {
-    let started = started_of(&events, path)?.clone();
-    ensure_supported_schema(&started, &events, path)?;
-
-    let mut state = RunState::new(task_ids);
-    let mut resumes = 0;
-    for event in &events {
-        if matches!(event.body, EventBody::RunResumed { .. }) {
-            resumes += 1;
-        }
-        state.apply(event);
-    }
-    Ok(Replay {
-        state,
-        started,
-        resumes,
-        events,
-    })
+    replay::replay(events, task_ids, path)
 }
 
 pub(crate) fn ensure_supported_schema(
@@ -1200,396 +619,14 @@ pub(crate) fn ensure_supported_schema(
     events: &[Event],
     path: &Path,
 ) -> Result<u32, UpstrokeError> {
-    let mut effective = started.schema;
-    for event in events {
-        let EventBody::RunSchemaUpgraded { data } = &event.body else {
-            continue;
-        };
-        if data.from != effective || data.to <= data.from {
-            return Err(UpstrokeError::EventLog {
-                path: path.to_path_buf(),
-                message: format!(
-                    "invalid schema transition {} -> {} while the log was at schema {}",
-                    data.from, data.to, effective
-                ),
-            });
-        }
-        effective = data.to;
-    }
-    if effective > SCHEMA_VERSION {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: format!(
-                "written by a newer upstroke (event schema {}, this binary understands {}). \
-                 Upgrade rather than interpret it — reading a log we only half understand would \
-                 derive the wrong state silently.",
-                effective, SCHEMA_VERSION
-            ),
-        });
-    }
-    let mut event_schema = started.schema;
-    let mut pending_prepared: Option<(&str, &PreparedCommit)> = None;
-    for event in events {
-        if let EventBody::RunSchemaUpgraded { data } = &event.body {
-            event_schema = data.to;
-            continue;
-        }
-        if event_schema < 3 {
-            continue;
-        }
-        if let Some((task, prepared)) = pending_prepared {
-            match &event.body {
-                EventBody::TaskCommitted {
-                    task: committed_task,
-                    data,
-                } if committed_task.as_str() == task
-                    && data.sha == prepared.commit_sha
-                    && data.message == prepared.message =>
-                {
-                    pending_prepared = None;
-                    continue;
-                }
-                _ => {
-                    return Err(UpstrokeError::EventLog {
-                        path: path.to_path_buf(),
-                        message: format!(
-                            "event schema 3 requires the successful settlement for `{task}` to \
-                             be followed by task_committed for its exact prepared commit"
-                        ),
-                    });
-                }
-            }
-        }
-        match &event.body {
-            EventBody::AttemptFinished {
-                task,
-                attempt,
-                data,
-                parking,
-                transition,
-                prepared_commit,
-                ..
-            } => {
-                if let (None, Some(review)) = (
-                    &data.failure,
-                    data.reviews.iter().find(|review| !review.outcome.passed()),
-                ) {
-                    return Err(UpstrokeError::EventLog {
-                        path: path.to_path_buf(),
-                        message: crate::util::terminal::one_line(format!(
-                            "event schema 3 attempt_finished for `{task}` has non-passing review \
-                             `{}` without a failure record",
-                            review.pass
-                        )),
-                    });
-                }
-                let failed = !data.is_successful();
-                if data.attempt != *attempt {
-                    return Err(UpstrokeError::EventLog {
-                        path: path.to_path_buf(),
-                        message: "event schema 3 attempt_finished envelope and record disagree on the attempt number".to_owned(),
-                    });
-                }
-                let decided = parking.is_some() || transition.is_some();
-                if failed != decided {
-                    return Err(UpstrokeError::EventLog {
-                        path: path.to_path_buf(),
-                        message: "event schema 3 requires every failed attempt_finished to carry its ladder/parking decision, and forbids one on a successful attempt".to_owned(),
-                    });
-                }
-                match (failed, prepared_commit.as_deref()) {
-                    (true, Some(_)) => {
-                        return Err(UpstrokeError::EventLog {
-                            path: path.to_path_buf(),
-                            message: "event schema 3 forbids a failed attempt_finished from carrying a prepared commit".to_owned(),
-                        });
-                    }
-                    (false, None) => {
-                        return Err(UpstrokeError::EventLog {
-                            path: path.to_path_buf(),
-                            message: "event schema 3 requires every successful attempt_finished to bind the exact prepared commit".to_owned(),
-                        });
-                    }
-                    (false, Some(prepared)) if !valid_prepared_commit_shape(prepared) => {
-                        return Err(UpstrokeError::EventLog {
-                            path: path.to_path_buf(),
-                            message: "event schema 3 successful attempt_finished carries an invalid prepared commit identity".to_owned(),
-                        });
-                    }
-                    (false, Some(prepared)) => {
-                        let Some(task_index) =
-                            started.chains.iter().position(|chain| chain.task == *task)
-                        else {
-                            return Err(UpstrokeError::EventLog {
-                                path: path.to_path_buf(),
-                                message: format!(
-                                    "event schema 3 successful settlement names unknown task `{task}`"
-                                ),
-                            });
-                        };
-                        let expected_pin = format!(
-                            "refs/upstroke/prepared/{}/{task_index}-{}",
-                            started.run_id, attempt
-                        );
-                        let expected_branch = format!("refs/heads/{}", started.branch);
-                        let expected_prefix = format!("[upstroke] {task}: ");
-                        if prepared.branch_ref != expected_branch
-                            || prepared.pin_ref != expected_pin
-                            || !prepared.message.starts_with(&expected_prefix)
-                        {
-                            return Err(UpstrokeError::EventLog {
-                                path: path.to_path_buf(),
-                                message: format!(
-                                    "event schema 3 successful settlement for `{task}` carries a \
-                                     branch, prepared ref, or message that is not deterministic for this run"
-                                ),
-                            });
-                        }
-                        pending_prepared = Some((task.as_str(), prepared));
-                    }
-                    _ => {}
-                }
-                if let Some(failure) = data.failure.as_ref() {
-                    if !valid_attempt_decision(
-                        task,
-                        failure,
-                        transition.as_deref(),
-                        parking.as_deref(),
-                    ) {
-                        return Err(UpstrokeError::EventLog {
-                            path: path.to_path_buf(),
-                            message: "event schema 3 attempt_finished carries a ladder/parking decision inconsistent with its failure".to_owned(),
-                        });
-                    }
-                }
-            }
-            EventBody::QuestionAnswered { data }
-                if data.answer == Answer::Declined && data.decline_halts_run.is_none() =>
-            {
-                return Err(UpstrokeError::EventLog {
-                    path: path.to_path_buf(),
-                    message: "event schema 3 requires a declined question_answered to record its contemporaneous halt policy".to_owned(),
-                });
-            }
-            EventBody::TaskCommitted { task, .. } => {
-                return Err(UpstrokeError::EventLog {
-                    path: path.to_path_buf(),
-                    message: format!(
-                        "event schema 3 task_committed for `{task}` has no immediately preceding \
-                         successful settlement with an exact prepared commit"
-                    ),
-                });
-            }
-            _ => {}
-        }
-    }
-    if started.schema >= 3 {
-        if !started
-            .normalized_plan_digest
-            .as_deref()
-            .is_some_and(valid_normalized_plan_digest)
-        {
-            return Err(UpstrokeError::EventLog {
-                path: path.to_path_buf(),
-                message: "event schema 3 requires run_started.normalized_plan_digest to bind the exact frozen plan bytes".to_owned(),
-            });
-        }
-        let plan = started.reviews.as_ref().ok_or_else(|| UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: "event schema 3 requires run_started.reviews; refusing to re-derive a missing verification identity".to_owned(),
-        })?;
-        match plan.pass_timeout_secs {
-            Some(seconds) if seconds > 0 => {}
-            Some(_) => {
-                return Err(UpstrokeError::EventLog {
-                    path: path.to_path_buf(),
-                    message: "event schema 3 requires run_started.reviews.pass_timeout_secs to be positive".to_owned(),
-                });
-            }
-            None => {
-                return Err(UpstrokeError::EventLog {
-                    path: path.to_path_buf(),
-                    message: "event schema 3 requires run_started.reviews.pass_timeout_secs to be present; refusing to inherit a binary default".to_owned(),
-                });
-            }
-        }
-        validate_review_identity(plan, started.chains.len(), path)?;
-    } else if effective >= 3 {
-        let mut schema = started.schema;
-        let mut complete = false;
-        for event in events {
-            match &event.body {
-                EventBody::RunSchemaUpgraded { data } => schema = data.to,
-                EventBody::RunResumed { data } if schema >= 3 => {
-                    if !data
-                        .normalized_plan_digest
-                        .as_deref()
-                        .is_some_and(valid_normalized_plan_digest)
-                    {
-                        return Err(UpstrokeError::EventLog {
-                            path: path.to_path_buf(),
-                            message: "the first schema-3 run_resumed must record the exact normalized-plan byte digest".to_owned(),
-                        });
-                    }
-                    let plan = data.reviews.as_ref().ok_or_else(|| UpstrokeError::EventLog {
-                        path: path.to_path_buf(),
-                        message: "the first schema-3 run_resumed must record the complete review identity".to_owned(),
-                    })?;
-                    match plan.pass_timeout_secs {
-                        Some(seconds) if seconds > 0 => {}
-                        _ => {
-                            return Err(UpstrokeError::EventLog {
-                                path: path.to_path_buf(),
-                                message: "the first schema-3 run_resumed requires a positive recorded review timeout".to_owned(),
-                            });
-                        }
-                    }
-                    validate_review_identity(plan, started.chains.len(), path)?;
-                    complete = true;
-                }
-                _ => {}
-            }
-            if complete {
-                break;
-            }
-        }
-    }
-    Ok(effective)
-}
-
-fn valid_normalized_plan_digest(digest: &str) -> bool {
-    digest
-        .strip_prefix("sha256:")
-        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-}
-
-fn valid_prepared_commit_shape(prepared: &PreparedCommit) -> bool {
-    let valid_oid = |oid: &str| {
-        matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
-    };
-    prepared.branch_ref.starts_with("refs/heads/")
-        && !prepared.branch_ref.contains("..")
-        && valid_oid(&prepared.parent_sha)
-        && valid_oid(&prepared.tree_sha)
-        && valid_oid(&prepared.commit_sha)
-        && prepared.parent_sha.len() == prepared.tree_sha.len()
-        && prepared.parent_sha.len() == prepared.commit_sha.len()
-        && prepared.parent_sha != prepared.commit_sha
-        && !prepared.message.trim().is_empty()
-        && !prepared.message.contains('\r')
-        && !prepared.message.contains('\n')
-        && prepared.pin_ref.starts_with("refs/upstroke/prepared/")
-        && !prepared.pin_ref.contains("..")
-        && prepared
-            .pin_ref
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'-' | b'_'))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct LegacyUnsettledFailure {
-    pub task: String,
-    pub attempt: u32,
-    pub rung: u32,
-    pub kind: LegacyUnsettledFailureKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum LegacyUnsettledFailureKind {
-    MissingDecision,
-    MissingSpendParking,
+    schema::ensure_supported_schema(started, events, path)
 }
 
 pub(crate) fn legacy_unsettled_failure(
     started_schema: u32,
     events: &[Event],
 ) -> Option<LegacyUnsettledFailure> {
-    let mut schema = started_schema;
-    let mut pending = Vec::<LegacyUnsettledFailure>::new();
-    let mut latest_escalations = Vec::<LegacyUnsettledFailure>::new();
-    let mut pending_spend_parks = Vec::<LegacyUnsettledFailure>::new();
-
-    for event in events {
-        match &event.body {
-            EventBody::RunSchemaUpgraded { data } => schema = data.to,
-            EventBody::AttemptFinished {
-                task,
-                attempt,
-                rung,
-                data,
-                parking,
-                transition,
-                ..
-            } if schema < 3
-                && data.failure.is_some()
-                && parking.is_none()
-                && transition.is_none() =>
-            {
-                pending.push(LegacyUnsettledFailure {
-                    task: task.clone(),
-                    attempt: *attempt,
-                    rung: *rung,
-                    kind: LegacyUnsettledFailureKind::MissingDecision,
-                });
-            }
-            EventBody::LadderRetry {
-                task,
-                attempt,
-                rung,
-                ..
-            } => pending.retain(|failure| {
-                failure.task != *task || failure.attempt != *attempt || failure.rung != *rung
-            }),
-            EventBody::LadderEscalated {
-                task,
-                attempt,
-                rung,
-                ..
-            } => {
-                pending.retain(|failure| {
-                    failure.task != *task || failure.attempt != *attempt || failure.rung != *rung
-                });
-                latest_escalations.retain(|failure| failure.task != *task);
-                latest_escalations.push(LegacyUnsettledFailure {
-                    task: task.clone(),
-                    attempt: *attempt,
-                    rung: *rung,
-                    kind: LegacyUnsettledFailureKind::MissingSpendParking,
-                });
-            }
-            EventBody::QuestionRaised { task, data }
-                if data.question.kind == crate::ir::QuestionKind::ApproveSpend =>
-            {
-                if let Some(escalation) = latest_escalations
-                    .iter()
-                    .rev()
-                    .find(|failure| failure.task == *task)
-                    .cloned()
-                {
-                    pending_spend_parks.retain(|failure| failure.task != *task);
-                    pending_spend_parks.push(escalation);
-                }
-            }
-            EventBody::TaskDeferred { task, .. } | EventBody::TaskFailed { task, .. } => {
-                pending.retain(|failure| failure.task != *task);
-                latest_escalations.retain(|failure| failure.task != *task);
-            }
-            EventBody::TaskParked { task, .. } => {
-                pending.retain(|failure| failure.task != *task);
-                latest_escalations.retain(|failure| failure.task != *task);
-                pending_spend_parks.retain(|failure| failure.task != *task);
-            }
-            EventBody::AttemptStarted { task, .. } => {
-                latest_escalations.retain(|failure| failure.task != *task);
-            }
-            _ => {}
-        }
-    }
-
-    pending_spend_parks
-        .into_iter()
-        .next()
-        .or_else(|| pending.into_iter().next())
+    schema::legacy_unsettled_failure(started_schema, events)
 }
 
 pub(crate) fn validate_review_identity(
@@ -1597,122 +634,13 @@ pub(crate) fn validate_review_identity(
     task_count: usize,
     path: &Path,
 ) -> Result<(), UpstrokeError> {
-    let enabled = plan.enabled.ok_or_else(|| UpstrokeError::EventLog {
-        path: path.to_path_buf(),
-        message: "event schema 3 requires reviews.enabled; refusing to infer whether verification was intentionally disabled".to_owned(),
-    })?;
-    if enabled != plan.primary.is_some() {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: "event schema 3 reviews.enabled does not match the recorded primary reviewer"
-                .to_owned(),
-        });
-    }
-    let alternative_available =
-        plan.alternative_available
-            .ok_or_else(|| UpstrokeError::EventLog {
-                path: path.to_path_buf(),
-                message: "event schema 3 requires reviews.alternative_available; refusing to infer a missing reviewer binding".to_owned(),
-            })?;
-    if alternative_available != plan.alternative.is_some() {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: "event schema 3 reviews.alternative_available does not match the recorded alternative reviewer".to_owned(),
-        });
-    }
-    if enabled && plan.second_opinion.len() != task_count {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: format!(
-                "event schema 3 records {task_count} task chains but {} second-opinion slots; refusing a misaligned review identity",
-                plan.second_opinion.len()
-            ),
-        });
-    }
-    if !enabled && (plan.alternative.is_some() || plan.second_opinion.iter().any(Option::is_some)) {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_path_buf(),
-            message: "event schema 3 disables review but still records review-pass bindings"
-                .to_owned(),
-        });
-    }
-    Ok(())
-}
-
-fn valid_attempt_decision(
-    task: &str,
-    failure: &FailureRecord,
-    transition: Option<&AttemptTransition>,
-    parking: Option<&AttemptParking>,
-) -> bool {
-    let associated = |parking: &AttemptParking| {
-        parking.question.affected_tasks.len() == 1
-            && parking.question.affected_tasks[0].as_str() == task
-    };
-    let outage = matches!(
-        (failure.kind, failure.origin),
-        (FailureKind::RateLimited | FailureKind::ReviewUnavailable, _)
-            | (FailureKind::Timeout, FailureOrigin::Reviewer)
-    );
-
-    if failure.kind == FailureKind::NeedsHuman {
-        return transition.is_none()
-            && parking.is_some_and(|parking| {
-                associated(parking)
-                    && parking.question.kind == crate::ir::QuestionKind::Clarify
-                    && parking.refund_attempt
-            });
-    }
-    if matches!(
-        failure.kind,
-        FailureKind::ReviewInputTooLarge | FailureKind::ReviewInputOpaque
-    ) {
-        return failure.origin == FailureOrigin::Reviewer
-            && transition.is_none()
-            && parking.is_some_and(|parking| {
-                associated(parking)
-                    && parking.question.kind == crate::ir::QuestionKind::Unblock
-                    && !parking.refund_attempt
-            });
-    }
-    if outage {
-        return matches!(
-            (transition, parking),
-            (Some(AttemptTransition::Defer(_)), None)
-        ) || matches!((transition, parking), (None, Some(parking))
-                if associated(parking)
-                    && parking.question.kind == crate::ir::QuestionKind::Unblock
-                    && parking.refund_attempt);
-    }
-    if matches!(
-        failure.kind,
-        FailureKind::Declined | FailureKind::Interrupted
-    ) {
-        return false;
-    }
-
-    match (transition, parking) {
-        (Some(AttemptTransition::Retry(_)), None)
-        | (Some(AttemptTransition::Escalate(_)), None) => true,
-        (Some(AttemptTransition::Escalate(_)), Some(parking)) => {
-            associated(parking)
-                && parking.question.kind == crate::ir::QuestionKind::ApproveSpend
-                && !parking.refund_attempt
-        }
-        (Some(AttemptTransition::Fail(data)), None) => data.kind == failure.kind,
-        (None, Some(parking)) => {
-            associated(parking)
-                && parking.question.kind == crate::ir::QuestionKind::Unblock
-                && !parking.refund_attempt
-        }
-        _ => false,
-    }
+    schema::validate_review_identity(plan, task_count, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ir::{QuestionKind, TaskId};
+    use crate::ir::{Effort, Question, QuestionKind, TaskId, Tier};
     use crate::topology::effects::EventSite;
     use std::fs::OpenOptions;
     use std::io::Write;
