@@ -464,7 +464,9 @@ class TestRenderManifests(unittest.TestCase):
                 self.fail(
                     "CI=true requires PyYAML (yaml) to validate rendered winget manifests"
                 )
-            self.skipTest("PyYAML not installed locally; CI enforces YAML parsing")
+            self.skipTest(
+                "PyYAML not installed locally; set CI=true (or run under CI once wired in D3b) to require YAML parsing"
+            )
 
         with tempfile.TemporaryDirectory() as tmpdir:
             out_dir = pathlib.Path(tmpdir) / "yaml-check"
@@ -645,13 +647,14 @@ class TestRenderManifests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             root = pathlib.Path(tmpdir)
-            target = root / "a" / "b" / "c"
+            target = root / "a" / "b" / "c" / "d"
+            failing_parent = root / "a" / "b" / "c"
             real_mkdir = pathlib.Path.mkdir
             mkdir_calls = []
 
             def flaky_mkdir(path_self, *args, **kwargs):
                 mkdir_calls.append(path_self)
-                if path_self == target:
+                if path_self == failing_parent:
                     self.assertTrue((root / "a" / "b").is_dir())
                     raise OSError("simulated mkdir failure")
                 return real_mkdir(path_self, *args, **kwargs)
@@ -664,9 +667,132 @@ class TestRenderManifests(unittest.TestCase):
 
             self.assertEqual(
                 mkdir_calls,
-                [root / "a", root / "a" / "b", target],
+                [root / "a", root / "a" / "b", root / "a" / "b" / "c"],
             )
             self.assertEqual(list(root.iterdir()), [])
+
+    def test_write_or_replace_failure_rolls_back_and_allows_retry(self) -> None:
+        manifests = renderer.render_manifests("0.2.0", DIGEST_LOWER)
+
+        # Fresh nested out_path: atomic os.replace failure rolls back and allows retry.
+        with self.subTest(case="fresh-replace-failure"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = pathlib.Path(tmpdir)
+                target = root / "a" / "b" / "manifests"
+                with unittest.mock.patch.object(
+                    renderer.os,
+                    "replace",
+                    side_effect=OSError("simulated atomic dir replace failure"),
+                ):
+                    with self.assertRaises(OSError):
+                        renderer.write_manifests(target, manifests)
+
+                self.assertFalse(target.exists())
+                self.assertEqual(list(root.iterdir()), [])
+
+                written = renderer.write_manifests(target, manifests)
+                self.assertEqual(
+                    written,
+                    [target / name for name in EXPECTED_FILENAMES],
+                )
+                self.assertEqual(
+                    [p.name for p in target.parent.iterdir()],
+                    ["manifests"],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in target.iterdir()),
+                    sorted(EXPECTED_FILENAMES),
+                )
+                for name, expected in GOLDEN_MANIFESTS_0_2_0.items():
+                    self.assertEqual(
+                        (target / name).read_bytes(),
+                        expected.encode("utf-8"),
+                    )
+
+        # Fresh out_path: mid-staging fsync failure rolls back and allows retry.
+        with self.subTest(case="fresh-fsync-failure"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = pathlib.Path(tmpdir)
+                target = root / "manifests"
+                real_fsync = os.fsync
+                fsync_calls = 0
+
+                def flaky_fsync(fd):
+                    nonlocal fsync_calls
+                    fsync_calls += 1
+                    if fsync_calls == 2:
+                        raise OSError("simulated fsync failure")
+                    return real_fsync(fd)
+
+                with unittest.mock.patch.object(
+                    renderer.os, "fsync", side_effect=flaky_fsync
+                ):
+                    with self.assertRaises(OSError):
+                        renderer.write_manifests(target, manifests)
+
+                self.assertEqual(fsync_calls, 2)
+                self.assertFalse(target.exists())
+                self.assertEqual(list(root.iterdir()), [])
+
+                written = renderer.write_manifests(target, manifests)
+                self.assertEqual(
+                    written,
+                    [target / name for name in EXPECTED_FILENAMES],
+                )
+                self.assertEqual(
+                    [p.name for p in target.parent.iterdir()],
+                    ["manifests"],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in target.iterdir()),
+                    sorted(EXPECTED_FILENAMES),
+                )
+                for name, expected in GOLDEN_MANIFESTS_0_2_0.items():
+                    self.assertEqual(
+                        (target / name).read_bytes(),
+                        expected.encode("utf-8"),
+                    )
+
+        # Pre-existing empty out_path: mid-rename os.replace failure rolls back and allows retry.
+        with self.subTest(case="empty-mid-replace-failure"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = pathlib.Path(tmpdir)
+                empty = root / "empty"
+                empty.mkdir()
+                real_replace = os.replace
+                replace_calls = 0
+
+                def flaky_replace(src, dst):
+                    nonlocal replace_calls
+                    replace_calls += 1
+                    if replace_calls == 2:
+                        raise OSError("simulated second replace failure")
+                    return real_replace(src, dst)
+
+                with unittest.mock.patch.object(
+                    renderer.os, "replace", side_effect=flaky_replace
+                ):
+                    with self.assertRaises(OSError):
+                        renderer.write_manifests(empty, manifests)
+
+                self.assertEqual(replace_calls, 2)
+                self.assertTrue(empty.is_dir())
+                self.assertEqual(list(empty.iterdir()), [])
+
+                written = renderer.write_manifests(empty, manifests)
+                self.assertEqual(
+                    written,
+                    [empty / name for name in EXPECTED_FILENAMES],
+                )
+                self.assertEqual(
+                    sorted(p.name for p in empty.iterdir()),
+                    sorted(EXPECTED_FILENAMES),
+                )
+                for name, expected in GOLDEN_MANIFESTS_0_2_0.items():
+                    self.assertEqual(
+                        (empty / name).read_bytes(),
+                        expected.encode("utf-8"),
+                    )
 
     @unittest.skipUnless(os.name == "posix", "POSIX file mode check")
     def test_output_manifests_mode_is_0644_on_posix(self) -> None:
@@ -697,6 +823,57 @@ class TestRenderManifests(unittest.TestCase):
                                 0o644,
                                 f"expected 0o644 for {name}, got {oct(mode)}",
                             )
+
+            self.assertEqual(
+                sorted(p.name for p in fresh_dir.parent.iterdir()),
+                ["empty", "fresh"],
+            )
+
+        with self.subTest(target="fresh-umask-0022"):
+            with tempfile.TemporaryDirectory() as tmpdir:
+                root = pathlib.Path(tmpdir)
+                umask_dir = root / "fresh-umask"
+                child_code = (
+                    "import os, sys; "
+                    "os.umask(0o022); "
+                    "os.execv(sys.executable, [sys.executable, *sys.argv[1:]])"
+                )
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        child_code,
+                        str(RENDERER_PATH),
+                        *_base_cli_args(umask_dir),
+                    ],
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(
+                    proc.returncode,
+                    0,
+                    proc.stderr.decode("utf-8", "replace"),
+                )
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.stderr, b"")
+                self.assertEqual(
+                    [p.name for p in umask_dir.parent.iterdir()],
+                    ["fresh-umask"],
+                )
+                dir_mode = stat.S_IMODE(umask_dir.stat().st_mode) & 0o777
+                self.assertEqual(
+                    dir_mode,
+                    0o755,
+                    f"expected 0o755 for published directory under umask 0o022, got {oct(dir_mode)}",
+                )
+                for name in EXPECTED_FILENAMES:
+                    with self.subTest(filename=name):
+                        mode = stat.S_IMODE((umask_dir / name).stat().st_mode)
+                        self.assertEqual(
+                            mode,
+                            0o644,
+                            f"expected 0o644 for {name}, got {oct(mode)}",
+                        )
 
 
 if __name__ == "__main__":

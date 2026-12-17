@@ -197,7 +197,6 @@ def write_manifests(output_dir, manifests: dict) -> list:
     ):
         raise ValueError(f"output directory must not be a symlink: {out_path}")
 
-    missing_ancestors = []
     if out_path.exists():
         if not out_path.is_dir():
             raise ValueError(
@@ -206,32 +205,84 @@ def write_manifests(output_dir, manifests: dict) -> list:
         with os.scandir(out_path) as entries:
             if any(True for _ in entries):
                 raise ValueError(f"output directory is not empty: {out_path}")
-    else:
-        probe = out_path
-        while not probe.exists() and not probe.is_symlink():
-            missing_ancestors.append(probe)
-            parent = probe.parent
-            if parent == probe:
-                break
-            probe = parent
+
+        staged = []
+        written = []
+        current_fd = -1
+        try:
+            for name, payload in encoded_manifests:
+                current_fd, tmp_name = tempfile.mkstemp(
+                    prefix=f".{name}.",
+                    suffix=".tmp",
+                    dir=str(out_path),
+                )
+                tmp_path = pathlib.Path(tmp_name)
+                staged.append((tmp_path, out_path / name))
+                with os.fdopen(current_fd, "wb") as handle:
+                    current_fd = -1
+                    handle.write(payload)
+                    handle.flush()
+                    if hasattr(os, "fchmod"):
+                        os.fchmod(handle.fileno(), 0o644)
+                    os.fsync(handle.fileno())
+
+            for tmp_path, target_path in staged:
+                os.replace(tmp_path, target_path)
+                written.append(target_path)
+        except BaseException:
+            if current_fd >= 0:
+                try:
+                    os.close(current_fd)
+                except OSError:
+                    pass
+            for tmp_path, _ in staged:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            for target_path in written:
+                try:
+                    target_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        return written
+
+    missing_parents = []
+    probe = out_path.parent
+    while not probe.exists() and not probe.is_symlink():
+        missing_parents.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
 
     created_dirs = []
-    staged = []
-    written = []
+    wrapper_dir = None
+    stage_dir = None
+    staged_files = []
     current_fd = -1
+    committed = False
+    open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     try:
-        for ancestor in reversed(missing_ancestors):
+        for ancestor in reversed(missing_parents):
             ancestor.mkdir(exist_ok=False)
             created_dirs.append(ancestor)
 
-        for name, payload in encoded_manifests:
-            current_fd, tmp_name = tempfile.mkstemp(
-                prefix=f".{name}.",
-                suffix=".tmp",
-                dir=str(out_path),
+        wrapper_dir = pathlib.Path(
+            tempfile.mkdtemp(
+                prefix=".upstroke-winget-stage-",
+                dir=str(out_path.parent),
             )
-            tmp_path = pathlib.Path(tmp_name)
-            staged.append((tmp_path, out_path / name))
+        )
+        stage_dir = wrapper_dir / "out"
+        os.mkdir(stage_dir)
+
+        for name, payload in encoded_manifests:
+            staged_path = stage_dir / name
+            current_fd = os.open(staged_path, open_flags, 0o600)
+            staged_files.append(staged_path)
             with os.fdopen(current_fd, "wb") as handle:
                 current_fd = -1
                 handle.write(payload)
@@ -240,33 +291,44 @@ def write_manifests(output_dir, manifests: dict) -> list:
                     os.fchmod(handle.fileno(), 0o644)
                 os.fsync(handle.fileno())
 
-        for tmp_path, target_path in staged:
-            os.replace(tmp_path, target_path)
-            written.append(target_path)
+        os.replace(stage_dir, out_path)
+        committed = True
     except BaseException:
         if current_fd >= 0:
             try:
                 os.close(current_fd)
             except OSError:
                 pass
-        for tmp_path, _ in staged:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        for target_path in written:
-            try:
-                target_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-        for created in reversed(created_dirs):
-            try:
-                created.rmdir()
-            except OSError:
-                pass
+        if not committed:
+            for staged_path in staged_files:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            if stage_dir is not None:
+                try:
+                    stage_dir.rmdir()
+                except OSError:
+                    pass
+            if wrapper_dir is not None:
+                try:
+                    wrapper_dir.rmdir()
+                except OSError:
+                    pass
+            for created in reversed(created_dirs):
+                try:
+                    created.rmdir()
+                except OSError:
+                    pass
         raise
+    finally:
+        if committed and wrapper_dir is not None:
+            try:
+                wrapper_dir.rmdir()
+            except OSError:
+                pass
 
-    return written
+    return [out_path / name for name, _ in encoded_manifests]
 
 
 def _build_parser() -> argparse.ArgumentParser:
