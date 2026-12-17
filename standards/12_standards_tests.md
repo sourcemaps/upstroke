@@ -67,5 +67,6 @@ each field independently. Name each test as the sentence it proves.
 Test code may trade abstraction for clarity but does not weaken production invariants by reaching
 through private state when the public behaviour can be exercised.
 
-Enforced by: `cargo test --all-targets --all-features` on three platforms; each instrument's own
-positive control; review for sufficiency, readiness and flake records.
+Enforced by: `cargo test --all-targets --all-features` locally and the `cargo-nextest` build-once
+archives across three platforms in CI; each instrument's own positive control; review for
+sufficiency, readiness and flake records.

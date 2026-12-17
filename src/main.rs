@@ -12,9 +12,8 @@
     reason = "the CLI binary is the §13 output surface: stdout carries results, stderr carries diagnostics"
 )]
 
-use std::io::{BufRead, IsTerminal, Read};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
-use std::process::ExitCode;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,6 +21,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use upstroke::amend;
 use upstroke::answer::{self, Reply};
 use upstroke::capacity;
+use upstroke::capacity_serve::{self, ServeOptions};
 use upstroke::connect;
 use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
@@ -57,7 +57,8 @@ enum Command {
         pools: Option<PathBuf>,
     },
     #[command(
-        about = "Show every pool: remaining estimate, resets, and what each strategy would do"
+        about = "Show every pool: remaining estimate, resets, and what each strategy would do",
+        args_conflicts_with_subcommands = true
     )]
     Capacity {
         #[arg(help = "Repo config path (default: ./upstroke.toml, optional)")]
@@ -67,12 +68,12 @@ enum Command {
         #[arg(long)]
         pools: Option<PathBuf>,
         #[arg(
-            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code or Codex it starts, as an agent's requests in a run are the agent's"
+            help = "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code, Codex, or Antigravity it starts, as an agent's requests in a run are the agent's"
         )]
         #[arg(long)]
         refresh: bool,
         #[arg(
-            help = "Ask each Claude Code and Codex subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's carries none, and its as_of is null"
+            help = "Ask each Claude Code, Codex, and Antigravity subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's and Antigravity's carry none, and their as_of is null"
         )]
         #[arg(long, conflicts_with_all = ["refresh", "scope"])]
         windows: bool,
@@ -81,6 +82,8 @@ enum Command {
         )]
         #[arg(long, value_enum)]
         scope: Option<Scope>,
+        #[command(subcommand)]
+        action: Option<CapacityCommand>,
     },
     #[command(about = "Parse a plan, resolve routing, and print the task table (no execution)")]
     Validate {
@@ -187,6 +190,20 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum CapacityCommand {
+    #[command(about = "Run the local capacity handler over a Unix socket until stopped")]
+    Serve {
+        #[arg(long, help = "Pools file path (default: ~/.upstroke/pools.toml)")]
+        pools: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Private handler state directory (default: ~/.upstroke/capacity/serve)"
+        )]
+        dir: Option<PathBuf>,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Interaction {
     Never,
@@ -227,9 +244,14 @@ enum CommandClass {
 
 const fn command_class(command: &Command) -> CommandClass {
     match command {
-        Command::Run { .. } | Command::Resume { .. } => CommandClass::Write,
+        Command::Run { .. }
+        | Command::Resume { .. }
+        | Command::Capacity {
+            action: Some(CapacityCommand::Serve { .. }),
+            ..
+        } => CommandClass::Write,
         Command::Connect { .. }
-        | Command::Capacity { .. }
+        | Command::Capacity { action: None, .. }
         | Command::Validate { .. }
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
@@ -258,11 +280,31 @@ mod containment {
 
 use containment::Contained;
 
-fn main() -> ExitCode {
-    match run() {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExitCode(u8);
+
+impl ExitCode {
+    const SUCCESS: Self = Self(0);
+    const FAILURE: Self = Self(1);
+
+    const fn of(code: u8) -> Self {
+        Self(code)
+    }
+
+    const fn code(self) -> u8 {
+        self.0
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    std::process::ExitCode::from(report_exit(run()).code())
+}
+
+fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {
+    match outcome {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("{}", error_text(&error));
+            let _ = writeln!(std::io::stderr(), "{}", error_text(&error));
             ExitCode::FAILURE
         }
     }
@@ -305,6 +347,11 @@ fn print_windows(
     out.write_all(text.as_bytes())
         .context("printing the window document")?;
     out.flush().context("printing the window document")
+}
+
+fn write_serve_warning(err: &mut dyn std::io::Write, warning: &str) {
+    let _ = writeln!(err, "{}", one_line(format!("warning: {warning}")));
+    let _ = err.flush();
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -352,11 +399,27 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             Ok(ExitCode::SUCCESS)
         }
         Command::Capacity {
+            action: Some(action),
+            ..
+        } => match action {
+            CapacityCommand::Serve { pools, dir } => {
+                capacity_serve::serve(
+                    &ServeOptions {
+                        pools_path: pools,
+                        dir,
+                    },
+                    |warning| write_serve_warning(&mut std::io::stderr(), warning),
+                )?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Capacity {
             config,
             pools,
             refresh,
             windows,
             scope,
+            action: None,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             if windows {
@@ -550,8 +613,8 @@ fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {
     print!("{}", report.render());
     match report.outcome() {
         RunOutcome::Complete => Ok(ExitCode::SUCCESS),
-        RunOutcome::Parked => Ok(ExitCode::from(EXIT_PARKED)),
-        RunOutcome::BudgetExceeded => Ok(ExitCode::from(EXIT_BUDGET)),
+        RunOutcome::Parked => Ok(ExitCode::of(EXIT_PARKED)),
+        RunOutcome::BudgetExceeded => Ok(ExitCode::of(EXIT_BUDGET)),
         RunOutcome::Halted => anyhow::bail!(
             "run halted at task `{}`",
             report.halted_at.as_deref().unwrap_or("?")
@@ -655,8 +718,8 @@ mod tests {
                 &[
                     "Repo config path (default: ./upstroke.toml, optional)",
                     "Pools file path (default: ~/.upstroke/pools.toml)",
-                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code or Codex it starts, as an agent's requests in a run are the agent's",
-                    "Ask each Claude Code and Codex subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's carries none, and its as_of is null",
+                    "First ask each pool's usage_provider over HTTPS (through curl) and store what it reports. Its requests are the only network requests upstroke makes of its own; a request made under --windows is made by the Claude Code, Codex, or Antigravity it starts, as an agent's requests in a run are the agent's",
+                    "Ask each Claude Code, Codex, and Antigravity subscription pool's own CLI for its usage windows and print them as JSON in place of the report. No prompt is sent and upstroke stores nothing. A pool that is not asked carries the reason, and under a container runner none is asked. A pool's reading is of the login its credential directory held when the answer was made. Claude Code's answer carries one time for all its figures (as_of); Codex's and Antigravity's carry none, and their as_of is null",
                     "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
                 ],
             ),
@@ -977,7 +1040,12 @@ mod tests {
             vec!["upstroke", "run", "plan.md", "--dry-run"],
             CommandClass::Write,
         ));
-        assert_eq!(argvs.len(), 10, "nine subcommands and the dry-run preview");
+        argvs.push((vec!["upstroke", "capacity", "serve"], CommandClass::Write));
+        assert_eq!(
+            argvs.len(),
+            11,
+            "nine subcommands, the dry-run preview, and `capacity serve`"
+        );
 
         let mut joined = 0_usize;
         let mut skipped = 0_usize;
@@ -1016,7 +1084,10 @@ mod tests {
                 "{argv:?}: a failed join must stop exactly the write commands"
             );
         }
-        assert_eq!(joined, 3, "`run`, `resume`, and the dry-run preview");
+        assert_eq!(
+            joined, 4,
+            "`run`, `resume`, the dry-run preview, and `capacity serve`"
+        );
         assert_eq!(skipped, 7, "the seven read-only subcommands");
     }
 
@@ -1419,33 +1490,48 @@ mod tests {
         assert_eq!(error_text(&refused), "error: left\n  right");
     }
 
-    fn main_error_print(source: &str) -> Option<String> {
-        let code = upstroke::effects::production_code(source);
-        let signature = "fn main() -> ExitCode {";
+    fn fn_body_range(code: &str, signature: &str) -> Option<(usize, usize)> {
         let open = code.find(signature)? + signature.len() - 1;
         let mut depth = 0_usize;
-        let mut close = None;
         for (at, byte) in code.bytes().enumerate().skip(open) {
             if byte == b'{' {
                 depth += 1;
             } else if byte == b'}' {
                 depth -= 1;
                 if depth == 0 {
-                    close = Some(at);
-                    break;
+                    return Some((open, at));
                 }
             }
         }
-        let body = code.get(open..=close?)?;
-        if !body.contains("run()") || body.matches("!(").count() != 1 {
-            return None;
-        }
-        let whole_body = source
-            .get(open..=close?)?
+        None
+    }
+
+    fn main_error_print(source: &str) -> Option<String> {
+        let code = upstroke::effects::production_code(source);
+        let (main_open, main_close) =
+            fn_body_range(&code, "fn main() -> std::process::ExitCode {")?;
+        let main_whole = source
+            .get(main_open..=main_close)?
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        let expected = "{ match run() { Ok(code) => code, Err(error) => { eprintln!(\"{}\", error_text(&error)); ExitCode::FAILURE } } }";
+        if main_whole != "{ std::process::ExitCode::from(report_exit(run()).code()) }" {
+            return None;
+        }
+        let (open, close) = fn_body_range(
+            &code,
+            "fn report_exit(outcome: anyhow::Result<ExitCode>) -> ExitCode {",
+        )?;
+        let body = code.get(open..=close)?;
+        if body.matches("!(").count() != 1 {
+            return None;
+        }
+        let whole_body = source
+            .get(open..=close)?
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let expected = "{ match outcome { Ok(code) => code, Err(error) => { let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error)); ExitCode::FAILURE } } }";
         if whole_body != expected {
             return None;
         }
@@ -1462,10 +1548,8 @@ mod tests {
         )
         .expect("read this file");
         let source = source.replace("\r\n", "\n");
-        assert_eq!(
-            main_error_print(&source).as_deref(),
-            Some("eprintln!(\"{}\", error_text(&error));")
-        );
+        let expected_line = "let _ = writeln!(std::io::stderr(), \"{}\", error_text(&error));";
+        assert_eq!(main_error_print(&source).as_deref(), Some(expected_line));
 
         let injected = source.replacen(
             "        Err(error) => {\n",
@@ -1475,29 +1559,40 @@ mod tests {
         assert_ne!(injected, source, "nothing was injected");
         assert!(
             main_error_print(&injected).is_none(),
+            "a raw print in `report_exit` went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {{\n                return ExitCode::FAILURE;\n            }}\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a second write to stderr in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            &format!("            {expected_line}\n"),
+            &format!("            {expected_line}\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n"),
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
+            "a write through std::io::Write in report_exit went unseen"
+        );
+
+        let injected = source.replacen(
+            "    std::process::ExitCode::from(report_exit(run()).code())\n",
+            "    eprintln!(\"raw\");\n    std::process::ExitCode::from(report_exit(run()).code())\n",
+            1,
+        );
+        assert_ne!(injected, source, "nothing was injected");
+        assert!(
+            main_error_print(&injected).is_none(),
             "a raw print in `main` went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            if std::io::Write::write_all(&mut std::io::stderr(), error.to_string().as_bytes()).is_err() {\n                return ExitCode::FAILURE;\n            }\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a second write to stderr in main went unseen"
-        );
-
-        let injected = source.replacen(
-            "            eprintln!(\"{}\", error_text(&error));\n",
-            "            eprintln!(\"{}\", error_text(&error));\n            use std::io::Write;\n            let _ = std::io::stderr().write_all(error.to_string().as_bytes());\n",
-            1,
-        );
-        assert_ne!(injected, source, "nothing was injected");
-        assert!(
-            main_error_print(&injected).is_none(),
-            "a write through std::io::Write in main went unseen"
         );
     }
 
@@ -1631,6 +1726,7 @@ mod tests {
             refresh: false,
             windows: true,
             scope: None,
+            action: None,
         } = asked
         else {
             panic!("`capacity --windows` did not parse as that");
@@ -1676,6 +1772,259 @@ mod tests {
                 "{flagged:?} was refused, but not for the flag"
             );
         }
+    }
+
+    #[test]
+    fn capacity_serve_parses_flags_conflicts_with_parent_flags_and_is_write_class() {
+        let plain = Cli::try_parse_from(["upstroke", "capacity", "serve"])
+            .expect("parse `capacity serve`")
+            .command;
+        assert_eq!(command_class(&plain), CommandClass::Write);
+        assert!(
+            matches!(
+                plain,
+                Command::Capacity {
+                    config: None,
+                    pools: None,
+                    refresh: false,
+                    windows: false,
+                    scope: None,
+                    action: Some(CapacityCommand::Serve {
+                        pools: None,
+                        dir: None,
+                    }),
+                }
+            ),
+            "`capacity serve` did not parse with default options"
+        );
+
+        let with_pools =
+            Cli::try_parse_from(["upstroke", "capacity", "serve", "--pools", "p.toml"])
+                .expect("parse `capacity serve --pools`")
+                .command;
+        assert_eq!(command_class(&with_pools), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_pools
+        else {
+            panic!("`capacity serve --pools` did not parse as Serve");
+        };
+        assert_eq!(pools, Some(PathBuf::from("p.toml")));
+        assert_eq!(dir, None);
+
+        let with_dir = Cli::try_parse_from(["upstroke", "capacity", "serve", "--dir", "/tmp/d"])
+            .expect("parse `capacity serve --dir`")
+            .command;
+        assert_eq!(command_class(&with_dir), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_dir
+        else {
+            panic!("`capacity serve --dir` did not parse as Serve");
+        };
+        assert_eq!(pools, None);
+        assert_eq!(dir, Some(PathBuf::from("/tmp/d")));
+
+        let with_both = Cli::try_parse_from([
+            "upstroke", "capacity", "serve", "--pools", "p.toml", "--dir", "/tmp/d",
+        ])
+        .expect("parse `capacity serve --pools --dir`")
+        .command;
+        assert_eq!(command_class(&with_both), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_both
+        else {
+            panic!("`capacity serve --pools --dir` did not parse as Serve");
+        };
+        assert_eq!(pools, Some(PathBuf::from("p.toml")));
+        assert_eq!(dir, Some(PathBuf::from("/tmp/d")));
+
+        for argv in [
+            vec!["upstroke", "capacity", "--refresh", "serve"],
+            vec!["upstroke", "capacity", "--windows", "serve"],
+            vec!["upstroke", "capacity", "--config", "c.toml", "serve"],
+            vec!["upstroke", "capacity", "--scope", "repo", "serve"],
+            vec!["upstroke", "capacity", "--pools", "p", "serve"],
+            vec!["upstroke", "capacity", "serve", "--refresh"],
+            vec!["upstroke", "capacity", "serve", "--windows"],
+            vec!["upstroke", "capacity", "serve", "--config", "c.toml"],
+            vec!["upstroke", "capacity", "serve", "--scope", "repo"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{argv:?} parsed: parent capacity flags must conflict with `serve`"
+            );
+        }
+
+        for flag in ["-h", "--help"] {
+            let serve_help = rendered_cli_help(&["upstroke", "capacity", "serve", flag]);
+            for expected in [
+                "Run the local capacity handler over a Unix socket until stopped",
+                "Pools file path (default: ~/.upstroke/pools.toml)",
+                "Private handler state directory (default: ~/.upstroke/capacity/serve)",
+            ] {
+                assert!(
+                    serve_help.contains(expected),
+                    "`capacity serve {flag}` must contain {expected:?}: {serve_help}"
+                );
+            }
+        }
+
+        let capacity_help = rendered_cli_help(&["upstroke", "capacity", "--help"]);
+        for expected in [
+            "Show every pool: remaining estimate, resets, and what each strategy would do",
+            "serve Run the local capacity handler over a Unix socket until stopped",
+            "Repo config path (default: ./upstroke.toml, optional)",
+            "Pools file path (default: ~/.upstroke/pools.toml)",
+            "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
+        ] {
+            assert!(
+                capacity_help.contains(expected),
+                "`capacity --help` must preserve {expected:?}: {capacity_help}"
+            );
+        }
+    }
+
+    fn write_serve_warnings(err: &mut dyn std::io::Write, warnings: &[String]) {
+        for warning in warnings {
+            write_serve_warning(err, warning);
+        }
+    }
+
+    #[test]
+    fn write_serve_warnings_sanitizes_control_characters_and_newlines() {
+        struct RecordingWriter {
+            bytes: Vec<u8>,
+            flush_offsets: Vec<usize>,
+        }
+
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flush_offsets.push(self.bytes.len());
+                Ok(())
+            }
+        }
+
+        struct BrokenPipe {
+            fail_write: bool,
+            fail_flush: bool,
+        }
+
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed stderr on write",
+                    ))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed stderr on flush",
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let warnings = vec![
+            "unknown key `profiel` in [pools.a]".to_owned(),
+            "line one\nwarning: forged\r\t\u{1b}[31m".to_owned(),
+        ];
+        let mut out = RecordingWriter {
+            bytes: Vec::new(),
+            flush_offsets: Vec::new(),
+        };
+        write_serve_warnings(&mut out, &warnings);
+        let first_line = "warning: unknown key `profiel` in [pools.a]\n";
+        let second_line = "warning: line one warning: forged  \\u{1b}[31m\n";
+        let expected = format!("{first_line}{second_line}");
+        assert_eq!(String::from_utf8(out.bytes).expect("utf8"), expected);
+        assert_eq!(
+            out.flush_offsets,
+            vec![first_line.len(), expected.len()],
+            "each emitted warning must flush immediately"
+        );
+        // Writing or flushing warnings to a closed stderr pipe must not panic.
+        for (fail_write, fail_flush) in [(true, true), (true, false), (false, true)] {
+            write_serve_warnings(
+                &mut BrokenPipe {
+                    fail_write,
+                    fail_flush,
+                },
+                &warnings,
+            );
+        }
+    }
+
+    #[test]
+    fn capacity_serve_refuses_before_serve_when_containment_fails_and_propagates_errors() {
+        let missing_pools = "/upstroke-capacity-serve-no-such-pools-8e4c2a/pools.toml";
+        let missing_dir = "/upstroke-capacity-serve-no-such-dir-8e4c2a/serve";
+        let argv = [
+            "upstroke",
+            "capacity",
+            "serve",
+            "--pools",
+            missing_pools,
+            "--dir",
+            missing_dir,
+        ];
+
+        let refused = dispatch(Cli::try_parse_from(argv).expect("parse").command, || {
+            Err(UpstrokeError::Refused {
+                message: "the ambient Job Object could not be established (simulated failure)"
+                    .to_owned(),
+            })
+        })
+        .expect_err("`capacity serve` must refuse when containment fails");
+        let refused_text = format!("{refused:#}");
+        assert!(
+            refused_text.contains("ambient Job Object"),
+            "the refusal must diagnose containment: {refused_text}"
+        );
+        assert!(
+            !refused_text.contains(missing_pools),
+            "`capacity serve` reached serve before containment: {refused_text}"
+        );
+
+        let error = dispatch(Cli::try_parse_from(argv).expect("parse").command, || Ok(()))
+            .expect_err("`capacity serve` must propagate errors from capacity_serve::serve");
+        let rendered = error_text(&error);
+        assert!(
+            rendered.starts_with("error: "),
+            "error must render with `error: ` prefix: {rendered}"
+        );
+        assert!(
+            !rendered.contains('\n'),
+            "serve refusal/missing-pools error must render as a single line: {rendered}"
+        );
+        #[cfg(unix)]
+        assert!(
+            rendered.contains(missing_pools),
+            "on Unix, serve must fail on the missing explicit pools path: {rendered}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            rendered.contains("Unix"),
+            "on non-Unix, serve must refuse as Unix-only: {rendered}"
+        );
     }
 
     #[test]
@@ -1822,7 +2171,7 @@ mod tests {
         let read = "tracker::read_windows(";
         let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
         let flag = "if windows {";
-        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
+        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\naction: None,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
         let refresh = "tracker::refresh(";
         capacity_arm(source).is_some_and(|arm| {
             let block = windows_block(&arm).unwrap_or_default();
@@ -1865,7 +2214,8 @@ mod tests {
 
         let block = "            if windows {\n";
         let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
-        let arm_start = "            windows,\n            scope,\n        } => {\n";
+        let arm_start =
+            "            windows,\n            scope,\n            action: None,\n        } => {\n";
         let lifted = source.replacen(
             "            if windows {\n                let read = tracker::read_windows(",
             "            let read = tracker::read_windows(",
@@ -2005,5 +2355,919 @@ mod tests {
                 "{what} went unseen"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes() {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::path::Path;
+        use std::process::{Command as ProcessCommand, Stdio};
+        use std::time::Instant;
+
+        const CHILD_MODE: &str = "PR576_CLI_DETACHED_STDERR_CHILD";
+        const CHILD_REPO: &str = "PR576_CLI_DETACHED_STDERR_REPO";
+
+        if std::env::var_os(CHILD_MODE).is_some() {
+            // Wait until the parent has arranged the stderr pipe (kept open or closed)
+            // so the closed-pipe case has no scheduling race against wait_on_block_secs.
+            std::io::stdin()
+                .read_exact(&mut [0])
+                .expect("parent ready signal");
+            let repo = PathBuf::from(std::env::var_os(CHILD_REPO).expect("child repo"));
+            std::env::set_current_dir(&repo).expect("chdir repo");
+            let cli = Cli::try_parse_from(["upstroke", "run", "plan.md"]).expect("parse cli");
+            let code = report_exit(run_wired(cli.command, &mut upstroke::agent::proc::NoHooks));
+            std::process::exit(i32::from(code.code()));
+        }
+
+        fn open_owned_dir(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(path)
+        }
+
+        struct OwnedTempDir {
+            path: PathBuf,
+            handle: std::fs::File,
+        }
+
+        impl OwnedTempDir {
+            fn create_in(parent: &Path, prefix: &str) -> std::io::Result<Self> {
+                let path = parent.join(format!("{prefix}-{}", upstroke::ulid::ulid()));
+                std::fs::create_dir(&path)?;
+                let handle = open_owned_dir(&path)?;
+                Ok(Self { path, handle })
+            }
+        }
+
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let Ok(orig) = self.handle.metadata() else {
+                    return;
+                };
+                let Ok(current) = open_owned_dir(&self.path) else {
+                    return;
+                };
+                let Ok(cur) = current.metadata() else {
+                    return;
+                };
+                if orig.dev() == cur.dev() && orig.ino() == cur.ino() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        fn create_colon_free_bin_dir(prefix: &str) -> OwnedTempDir {
+            let candidates = [
+                std::env::temp_dir(),
+                PathBuf::from("/tmp"),
+                PathBuf::from("/var/tmp"),
+            ];
+            for base in candidates {
+                if base.as_os_str().as_encoded_bytes().contains(&b':') {
+                    continue;
+                }
+                if let Ok(dir) = OwnedTempDir::create_in(&base, prefix) {
+                    return dir;
+                }
+            }
+            panic!("could not create a colon-free directory for the stub claude binary");
+        }
+
+        for close in [false, true] {
+            let label = if close { "closed" } else { "open" };
+            let work = OwnedTempDir::create_in(
+                &std::env::temp_dir(),
+                &format!("upstroke-pr576-cli-stderr-{label}"),
+            )
+            .expect("create owned fixture directory");
+            let stub_dir = create_colon_free_bin_dir(&format!("upstroke-pr576-bin-{label}"));
+            let root = &work.path;
+            let repo = root.join("repo");
+            let home = root.join("home");
+            std::fs::create_dir(&repo).expect("create repo");
+            std::fs::create_dir(&home).expect("create home");
+
+            let stub = stub_dir.path.join("claude");
+            std::fs::write(
+                &stub,
+                "#!/bin/sh\n\
+                 case \"$*\" in\n\
+                   --version) echo '2.1.0' ;;\n\
+                   --help) echo '-p --output-format --model --settings --setting-sources --permission-mode --effort low medium high xhigh max' ;;\n\
+                   *'auth status'*) echo '{\"loggedIn\":true}' ;;\n\
+                   *) echo '{\"result\":\"UPSTROKE-QUESTION: Which widget?\"}' ;;\n\
+                 esac\n",
+            )
+            .expect("write stub claude");
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod stub");
+
+            std::fs::write(
+                repo.join("plan.md"),
+                "## Implement widget\n<!-- upstroke: id=t1 kind=implement depends= -->\nImplement it.\n",
+            )
+            .expect("write plan");
+            std::fs::write(
+                repo.join("upstroke.toml"),
+                "[routing]\nimplement = { chain = [\"mid\"] }\nreview = { enabled = false }\n\
+                 [[pins]]\ntier = \"mid\"\nagent = \"claude-code\"\nmodel = \"claude-sonnet-5\"\n\
+                 [interaction]\nwait_on_block_secs = 1\n",
+            )
+            .expect("write config");
+
+            let mut path_entries = vec![stub_dir.path.clone()];
+            for entry in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+                if !entry.as_os_str().is_empty()
+                    && !entry.as_os_str().as_encoded_bytes().contains(&b':')
+                {
+                    path_entries.push(entry);
+                }
+            }
+            for fallback in [Path::new("/usr/bin"), Path::new("/bin")] {
+                if !path_entries.iter().any(|p| p == fallback) {
+                    path_entries.push(fallback.to_path_buf());
+                }
+            }
+            let path_env = std::env::join_paths(&path_entries).expect("join colon-free PATH");
+
+            for args in [
+                &["init", "-qb", "main"][..],
+                &["config", "user.name", "Test"],
+                &["config", "user.email", "test@example.test"],
+                &["add", "."],
+                &["commit", "-qm", "seed"],
+            ] {
+                let st = ProcessCommand::new("git")
+                    .args(args)
+                    .current_dir(&repo)
+                    .env_clear()
+                    .env("PATH", &path_env)
+                    .env("HOME", &home)
+                    .env("TMPDIR", root)
+                    .env("LC_ALL", "C")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .expect("run git");
+                assert!(st.success(), "git {args:?} failed: {st}");
+            }
+
+            let mut child = ProcessCommand::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "tests::cli_detached_wait_exits_failure_instead_of_panicking_when_stderr_closes",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("PATH", &path_env)
+                .env("HOME", &home)
+                .env("XDG_DATA_HOME", &home)
+                .env("TMPDIR", root)
+                .env("LC_ALL", "C")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env(CHILD_MODE, label)
+                .env(CHILD_REPO, &repo)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn child");
+
+            let stderr_reader = if close {
+                drop(child.stderr.take());
+                None
+            } else {
+                let mut stderr = child.stderr.take().expect("child stderr");
+                Some(std::thread::spawn(move || {
+                    let mut buf = String::new();
+                    let _ = stderr.read_to_string(&mut buf);
+                    buf
+                }))
+            };
+
+            let mut stdin = child.stdin.take().expect("child stdin");
+            stdin.write_all(b"g").expect("release child");
+            drop(stdin);
+
+            let deadline = Instant::now() + Duration::from_secs(25);
+            let status = loop {
+                if let Some(st) = child.try_wait().expect("try_wait") {
+                    break st;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let captured = stderr_reader
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    panic!("child did not exit before deadline (close={close}):\n{captured}");
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            let captured = stderr_reader
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !close {
+                assert!(
+                    captured.contains("Nobody is attached to this run")
+                        && captured.contains("no answer arrived for"),
+                    "open-stderr control missed detached wait messages:\n{captured}"
+                );
+            }
+            assert_eq!(
+                status.code(),
+                Some(if close { 1 } else { i32::from(EXIT_PARKED) }),
+                "unexpected exit code (close={close}):\n{captured}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn capacity_serve_unix_subprocess_streams_warnings_enforces_cross_process_lock_and_handles_signals()
+     {
+        use std::ffi::OsString;
+        use std::io::BufReader;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Instant;
+
+        use upstroke::capacity::protocol;
+
+        const CHILD_MODE: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_MODE";
+        const CHILD_POOLS: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_POOLS";
+        const CHILD_DIR: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_DIR";
+        const MODE_SERVE: &str = "serve";
+        const MODE_DOT_DIR: &str = "dot-dir";
+        const TEST_EXACT_NAME: &str = "tests::capacity_serve_unix_subprocess_streams_warnings_enforces_cross_process_lock_and_handles_signals";
+        const TORN_LOG_TAIL: &[u8] = br#"{"log_version":1,"kind":"asked","torn""#;
+
+        fn query_sigaction(sig: libc::c_int) -> libc::sigaction {
+            // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization is valid
+            // before passing it as the output buffer to `libc::sigaction`.
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: passing a null new-action pointer queries the current disposition
+            // without modifying it, writing into the aligned stack `current` struct.
+            let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut current) };
+            assert_eq!(
+                rc,
+                0,
+                "querying sigaction for signal {sig} failed: {}",
+                std::io::Error::last_os_error()
+            );
+            current
+        }
+
+        fn install_sig_ign(sig: libc::c_int) {
+            // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization is valid
+            // before initializing `sa_sigaction` and `sa_mask`.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: `action.sa_mask` is a valid aligned stack-owned `libc::sigset_t`.
+            let empty_rc = unsafe { libc::sigemptyset(std::ptr::from_mut(&mut action.sa_mask)) };
+            assert_eq!(
+                empty_rc,
+                0,
+                "sigemptyset failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `action` carries `SIG_IGN` with an initialized empty signal mask.
+            let rc = unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) };
+            assert_eq!(
+                rc,
+                0,
+                "installing SIG_IGN on signal {sig} failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            if mode == MODE_SERVE {
+                install_sig_ign(libc::SIGINT);
+                install_sig_ign(libc::SIGTERM);
+                let before_int = query_sigaction(libc::SIGINT);
+                let before_term = query_sigaction(libc::SIGTERM);
+                assert_eq!(before_int.sa_sigaction, libc::SIG_IGN);
+                assert_eq!(before_term.sa_sigaction, libc::SIG_IGN);
+
+                let pools = std::env::var_os(CHILD_POOLS).expect("child pools env");
+                let serve_dir = std::env::var_os(CHILD_DIR).expect("child dir env");
+                let cli = Cli::try_parse_from([
+                    OsString::from("upstroke"),
+                    OsString::from("capacity"),
+                    OsString::from("serve"),
+                    OsString::from("--pools"),
+                    pools,
+                    OsString::from("--dir"),
+                    serve_dir,
+                ])
+                .expect("parse capacity serve cli");
+                let code = dispatch(cli.command, || Ok(()))
+                    .expect("production capacity serve dispatch must exit cleanly on signal");
+                assert_eq!(code, ExitCode::SUCCESS);
+
+                let after_int = query_sigaction(libc::SIGINT);
+                let after_term = query_sigaction(libc::SIGTERM);
+                assert_eq!(
+                    after_int.sa_sigaction, before_int.sa_sigaction,
+                    "capacity serve must restore prior SIGINT handler on exit"
+                );
+                assert_eq!(
+                    after_term.sa_sigaction, before_term.sa_sigaction,
+                    "capacity serve must restore prior SIGTERM handler on exit"
+                );
+                std::process::exit(0);
+            }
+            if mode == MODE_DOT_DIR {
+                let pools = std::env::var_os(CHILD_POOLS).expect("child pools env");
+                let cli = Cli::try_parse_from([
+                    OsString::from("upstroke"),
+                    OsString::from("capacity"),
+                    OsString::from("serve"),
+                    OsString::from("--pools"),
+                    pools,
+                    OsString::from("--dir"),
+                    OsString::from("."),
+                ])
+                .expect("parse capacity serve dot-dir cli");
+                let code = report_exit(dispatch(cli.command, || Ok(())));
+                std::process::exit(i32::from(code.code()));
+            }
+            panic!("unexpected {CHILD_MODE} value: {mode:?}");
+        }
+
+        fn lock_type(kind: impl Into<libc::c_int>) -> libc::c_short {
+            kind.into() as libc::c_short
+        }
+
+        fn open_owned_dir(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+        }
+
+        struct OwnedTempDir {
+            path: PathBuf,
+            handle: std::fs::File,
+        }
+
+        impl OwnedTempDir {
+            fn create_short_private() -> Self {
+                let pid = std::process::id();
+                let candidates = [PathBuf::from("/tmp"), std::env::temp_dir()];
+                let mut last_error: Option<std::io::Error> = None;
+                for base in candidates {
+                    for _ in 0..8 {
+                        let id = upstroke::ulid::ulid();
+                        let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id.as_str());
+                        let path = base.join(format!("cs-{pid}-{suffix}"));
+                        let mut builder = std::fs::DirBuilder::new();
+                        builder.mode(0o700);
+                        match builder.create(&path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                last_error = Some(err);
+                                continue;
+                            }
+                            Err(err) => {
+                                last_error = Some(err);
+                                break;
+                            }
+                        }
+                        let handle = match open_owned_dir(&path) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                let _ = std::fs::remove_dir(&path);
+                                last_error = Some(err);
+                                break;
+                            }
+                        };
+                        if let Err(err) =
+                            handle.set_permissions(std::fs::Permissions::from_mode(0o700))
+                        {
+                            drop(handle);
+                            let _ = std::fs::remove_dir(&path);
+                            last_error = Some(err);
+                            break;
+                        }
+                        let mode = handle
+                            .metadata()
+                            .expect("stat newly created scratch root")
+                            .mode()
+                            & 0o7777;
+                        assert_eq!(
+                            mode,
+                            0o700,
+                            "scratch root {} must have exact mode 0700 after chmod",
+                            path.display()
+                        );
+                        return Self { path, handle };
+                    }
+                }
+                panic!("failed to create short private scratch directory: {last_error:?}");
+            }
+        }
+
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let Ok(orig) = self.handle.metadata() else {
+                    return;
+                };
+                let Ok(current) = open_owned_dir(&self.path) else {
+                    return;
+                };
+                let Ok(cur) = current.metadata() else {
+                    return;
+                };
+                if orig.dev() == cur.dev() && orig.ino() == cur.ino() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        struct ChildGuard(Option<Child>);
+
+        impl ChildGuard {
+            fn new(child: Child) -> Self {
+                Self(Some(child))
+            }
+
+            fn id(&self) -> u32 {
+                self.0.as_ref().expect("live child guard").id()
+            }
+
+            fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+                self.0.as_mut().expect("live child guard").try_wait()
+            }
+
+            fn kill_and_wait(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+
+            fn mark_exited(&mut self) {
+                let _ = self.0.take();
+            }
+        }
+
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                self.kill_and_wait();
+            }
+        }
+
+        fn drain_lines(rx: &mpsc::Receiver<String>, into: &mut Vec<String>) {
+            while let Ok(line) = rx.try_recv() {
+                into.push(line);
+            }
+        }
+
+        fn wait_for_exit(
+            child: &mut ChildGuard,
+            timeout: Duration,
+            label: &str,
+            rx: &mpsc::Receiver<String>,
+            observed: &mut Vec<String>,
+        ) -> ExitStatus {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    child.mark_exited();
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    child.kill_and_wait();
+                    drain_lines(rx, observed);
+                    panic!(
+                        "child timed out waiting to exit ({label}); stderr:\n{}",
+                        observed.concat()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn write_torn_log(log_path: &Path) {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(log_path)
+                .expect("open torn serve.log");
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 on serve.log");
+            file.write_all(TORN_LOG_TAIL)
+                .expect("write torn trailing line");
+            file.flush().expect("flush torn serve.log");
+        }
+
+        let scratch = OwnedTempDir::create_short_private();
+        let pools_path = scratch.path.join("p.toml");
+        std::fs::write(
+            &pools_path,
+            "[pools.main]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        )
+        .expect("write pools.toml");
+
+        let serve_dir = scratch.path.join("s");
+        let mut serve_dir_builder = std::fs::DirBuilder::new();
+        serve_dir_builder.mode(0o700);
+        serve_dir_builder
+            .create(&serve_dir)
+            .expect("create serve_dir");
+        std::fs::set_permissions(&serve_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 on serve_dir");
+        assert_eq!(
+            std::fs::metadata(&serve_dir)
+                .expect("stat serve_dir")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        let socket_path = serve_dir.join(capacity_serve::SOCKET_FILE_NAME);
+        assert!(
+            socket_path.as_os_str().as_encoded_bytes().len() <= 103,
+            "socket path `{}` ({} bytes) must fit macOS sun_path <= 103 bytes",
+            socket_path.display(),
+            socket_path.as_os_str().as_encoded_bytes().len()
+        );
+        let log_path = serve_dir.join("serve.log");
+        let test_exe = std::env::current_exe().expect("test binary path");
+
+        for (label, sig, work_id) in [
+            ("SIGTERM", libc::SIGTERM, "probe-term"),
+            ("SIGINT", libc::SIGINT, "probe-int"),
+        ] {
+            write_torn_log(&log_path);
+
+            let mut spawned = ProcessCommand::new(&test_exe)
+                .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+                .env(CHILD_MODE, MODE_SERVE)
+                .env(CHILD_POOLS, &pools_path)
+                .env(CHILD_DIR, &serve_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn capacity serve child");
+            let stderr = spawned.stderr.take().expect("piped child stderr");
+            let mut child = ChildGuard::new(spawned);
+            let child_pid_u32 = child.id();
+            assert_ne!(
+                child_pid_u32,
+                std::process::id(),
+                "child must run in a distinct OS process"
+            );
+
+            let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+            let stderr_reader = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stderr_tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut observed_stderr = Vec::new();
+            let connect_deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    child.mark_exited();
+                    let _ = stderr_reader.join();
+                    drain_lines(&stderr_rx, &mut observed_stderr);
+                    panic!(
+                        "capacity serve child exited early before socket became ready ({label}, \
+                         status={status}):\n{}",
+                        observed_stderr.concat()
+                    );
+                }
+                match UnixStream::connect(&socket_path) {
+                    Ok(stream) => break stream,
+                    Err(_) if Instant::now() < connect_deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => {
+                        child.kill_and_wait();
+                        let _ = stderr_reader.join();
+                        drain_lines(&stderr_rx, &mut observed_stderr);
+                        panic!(
+                            "timed out waiting for capacity serve socket {} ({label}): {err}\n{}",
+                            socket_path.display(),
+                            observed_stderr.concat()
+                        );
+                    }
+                }
+            };
+
+            // Completing one protocol round-trip proves `serve.sock` is live and
+            // actively serving inside the poll loop, strictly after
+            // `install_signal_handlers` has armed SIGINT and SIGTERM.
+            let probe_req = protocol::Request::new(
+                protocol::Token::new(work_id).expect("valid work token"),
+                protocol::Token::new("implement").expect("valid class token"),
+                protocol::Candidates::new(vec![protocol::Candidate {
+                    agent: protocol::Token::new("claude-code").expect("valid agent token"),
+                    model: protocol::Name::of("claude-sonnet-5"),
+                }])
+                .expect("valid candidates"),
+                None,
+                None,
+            )
+            .expect("valid probe request");
+            let mut wire = probe_req.render();
+            wire.push('\n');
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("set probe write timeout");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set probe read timeout");
+            if let Err(err) = stream
+                .write_all(wire.as_bytes())
+                .and_then(|()| stream.flush())
+            {
+                child.kill_and_wait();
+                let _ = stderr_reader.join();
+                drain_lines(&stderr_rx, &mut observed_stderr);
+                panic!(
+                    "failed writing probe request on {label}: {err}\n{}",
+                    observed_stderr.concat()
+                );
+            }
+            let mut reply = String::new();
+            let read_res = BufReader::new(&stream).read_line(&mut reply);
+            drop(stream);
+            let bytes_read = match read_res {
+                Ok(n) => n,
+                Err(err) => {
+                    child.kill_and_wait();
+                    let _ = stderr_reader.join();
+                    drain_lines(&stderr_rx, &mut observed_stderr);
+                    panic!(
+                        "failed reading probe reply on {label}: {err}\n{}",
+                        observed_stderr.concat()
+                    );
+                }
+            };
+            assert!(
+                bytes_read > 0 && reply.ends_with('\n'),
+                "expected newline-terminated reply from live server ({label}), got {reply:?}"
+            );
+            let answer = protocol::parse_answer(reply.trim_end_matches('\n').as_bytes())
+                .expect("parse probe answer");
+            assert!(
+                matches!(answer, protocol::Answer::Grant(_)),
+                "expected Grant reply from live server ({label}), got {answer:?}"
+            );
+
+            // End-to-end Finding #3 witness: live stderr warning arrives BEFORE any signal.
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "child must still be running before warning check ({label})"
+            );
+            let warning_deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_torn_warning = false;
+            while !saw_torn_warning {
+                let remaining = warning_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match stderr_rx.recv_timeout(remaining) {
+                    Ok(line) => {
+                        if line.contains("warning:")
+                            && line.contains("truncated torn trailing line")
+                        {
+                            saw_torn_warning = true;
+                        }
+                        observed_stderr.push(line);
+                    }
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "child must still be running when torn-tail warning is observed ({label}); stderr:\n{}",
+                observed_stderr.concat()
+            );
+            assert!(
+                saw_torn_warning,
+                "expected live stderr warning for truncated torn trailing line before sending \
+                 {label}; captured:\n{}",
+                observed_stderr.concat()
+            );
+
+            // Cross-process fcntl(F_SETLK) + query_lock_holder_pid (F_GETLK) witness.
+            let contention = capacity_serve::serve(
+                &ServeOptions {
+                    pools_path: Some(pools_path.clone()),
+                    dir: Some(serve_dir.clone()),
+                },
+                |_| {},
+            )
+            .expect_err("second OS process must be refused while child holds serve.lock");
+            let expected_holder = format!("(held by pid {child_pid_u32})");
+            match contention {
+                UpstrokeError::Refused { message } => {
+                    assert!(
+                        message.contains(&expected_holder),
+                        "expected cross-process lock refusal naming `{expected_holder}` ({label}), \
+                         got: {message}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected UpstrokeError::Refused naming `{expected_holder}` ({label}), \
+                         got: {other:?}"
+                    );
+                }
+            }
+
+            // Deliver real OS signal and verify clean exit + socket removal.
+            let child_pid = libc::pid_t::try_from(child_pid_u32).expect("child pid fits pid_t");
+            // SAFETY: `child_pid` is the live PID of our unreaped child process and `sig`
+            // is a valid POSIX termination signal (`SIGTERM` or `SIGINT`).
+            let rc = unsafe { libc::kill(child_pid, sig) };
+            assert_eq!(
+                rc,
+                0,
+                "libc::kill({child_pid}, {label}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let status = wait_for_exit(
+                &mut child,
+                Duration::from_secs(10),
+                label,
+                &stderr_rx,
+                &mut observed_stderr,
+            );
+            let _ = stderr_reader.join();
+            drain_lines(&stderr_rx, &mut observed_stderr);
+            assert!(
+                status.success(),
+                "capacity serve child must exit 0 on {label} (got {status}); stderr:\n{}",
+                observed_stderr.concat()
+            );
+            assert!(
+                !socket_path.exists(),
+                "serve.sock must be removed on clean {label} shutdown"
+            );
+        }
+
+        // After Pass 2 (SIGINT), verify serve.lock is released in the kernel.
+        let lock_path = serve_dir.join("serve.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .expect("open serve.lock after SIGINT shutdown");
+        let mut getlk = libc::flock {
+            l_type: lock_type(libc::F_WRLCK),
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: `lock_file` owns a live file descriptor and `getlk` is an initialized
+        // `libc::flock` passed by mutable pointer to query lock state via `F_GETLK`.
+        let get_rc = unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_GETLK, &mut getlk) };
+        assert_eq!(
+            get_rc,
+            0,
+            "fcntl(F_GETLK) on serve.lock failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            getlk.l_type,
+            lock_type(libc::F_UNLCK),
+            "serve.lock must report F_UNLCK after SIGINT shutdown"
+        );
+        let setlk = libc::flock {
+            l_type: lock_type(libc::F_WRLCK),
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: `lock_file` owns a live file descriptor and `setlk` is an initialized
+        // `libc::flock` passed by pointer for non-blocking `F_SETLK`.
+        let set_rc = unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_SETLK, &setlk) };
+        assert_eq!(
+            set_rc,
+            0,
+            "non-blocking F_SETLK write lock on serve.lock must succeed after SIGINT shutdown: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(lock_file);
+
+        // Subprocess child mode 2: end-to-end `--dir .` inside 0777 non-sticky parent.
+        let world_dir = scratch.path.join("w");
+        std::fs::create_dir(&world_dir).expect("create world_dir");
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 0777 on world_dir");
+        assert_eq!(
+            std::fs::metadata(&world_dir)
+                .expect("stat world_dir")
+                .mode()
+                & 0o7777,
+            0o777,
+            "world_dir must be 0777 non-sticky"
+        );
+        let world_serve_dir = world_dir.join("s");
+        let mut world_serve_builder = std::fs::DirBuilder::new();
+        world_serve_builder.mode(0o700);
+        world_serve_builder
+            .create(&world_serve_dir)
+            .expect("create world_dir/s");
+        std::fs::set_permissions(&world_serve_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 on world_dir/s");
+        assert_eq!(
+            std::fs::metadata(&world_serve_dir)
+                .expect("stat world_dir/s")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        let mut dot_spawned = ProcessCommand::new(&test_exe)
+            .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+            .current_dir(&world_serve_dir)
+            .env(CHILD_MODE, MODE_DOT_DIR)
+            .env(CHILD_POOLS, &pools_path)
+            .env_remove(CHILD_DIR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dot-dir refusal child");
+        let dot_stderr = dot_spawned.stderr.take().expect("piped dot-dir stderr");
+        let mut dot_child = ChildGuard::new(dot_spawned);
+        let (dot_tx, dot_rx) = mpsc::channel::<String>();
+        let dot_reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(dot_stderr);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if dot_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut dot_observed = Vec::new();
+        let dot_status = wait_for_exit(
+            &mut dot_child,
+            Duration::from_secs(10),
+            "dot-dir refusal",
+            &dot_rx,
+            &mut dot_observed,
+        );
+        let _ = dot_reader.join();
+        drain_lines(&dot_rx, &mut dot_observed);
+        let dot_stderr_text = dot_observed.concat();
+        assert!(
+            !dot_status.success(),
+            "`capacity serve --dir .` inside 0777 non-sticky parent must exit non-zero; stderr:\n{dot_stderr_text}"
+        );
+        assert!(
+            dot_stderr_text.contains("error:") && dot_stderr_text.contains("Nothing was started"),
+            "expected refusal diagnostic on stderr for `--dir .`, got:\n{dot_stderr_text}"
+        );
+        assert!(
+            dot_stderr_text.contains("`.` or `..`")
+                || dot_stderr_text.contains("unsafe permissions"),
+            "expected dot-component or unsafe-parent refusal reason on stderr, got:\n{dot_stderr_text}"
+        );
+        assert!(
+            !world_serve_dir
+                .join(capacity_serve::SOCKET_FILE_NAME)
+                .exists(),
+            "refused `--dir .` invocation must not create serve.sock"
+        );
     }
 }

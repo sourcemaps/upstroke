@@ -30,10 +30,13 @@ tier = "frontier"
 agent = "codex"
 model = "gpt-6.2-astra"
 
-# The gates CI runs, spelled the same way, so a task that passes here passes
-# there. Local green is not CI green when the two lists disagree — and these are
-# what `run_started` records and a resume runs, so they are also the definition
-# of what "verified" meant for every commit this repo's own runs produce.
+# Local verification gates matching the fmt, clippy, and test checks CI runs
+# (CI executes the test suite through a `cargo-nextest` archive with one
+# process per test and a 600-second per-test timeout, while local runs keep
+# `cargo test --all-targets` so `cargo-nextest` stays optional on developer
+# machines). These are what `run_started` records and a resume runs, so they
+# are also the definition of what "verified" meant for every commit this repo's
+# own runs produce.
 [[gates]]
 name = "fmt"
 cmd = "cargo fmt --check"

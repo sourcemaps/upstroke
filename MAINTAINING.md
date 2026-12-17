@@ -13,12 +13,14 @@ source, documentation, workflows, release machinery and this file.
    `.github/scripts/validate-pr-body.sh` rejects anything else. Run it against your body before
    pushing.
 3. **Run the nine-command baseline** (`CODING_STANDARDS.md` §2) before every push, then wait for
-   the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, the Linux and macOS
-   test jobs, the Windows suite in `test-windows-hosted` -- twenty-two shards on `windows-latest` --
-   the MSRV matrix, and the five Bash gates on every push, merge-queue entry, and full-matrix
-   pull request; on a pull request touching exclusively allowlisted non-Rust docs, finding records,
-   or policy/shell-gate scripts, `classify` + `findings-gates` run the five Bash gates while the merge
-   queue still runs the full native matrix, Repository rules) and
+   the two required contexts: `upstroke-ci` (formatting, Clippy on three platforms, build-once
+   `cargo-nextest` archives in `build-tests-linux`, `build-tests-macos`, and `build-tests-windows`
+   feeding sharded test matrices `test-linux` [4 shards], `test-macos` [8 shards], and
+   `test-windows-hosted` [16 shards on `windows-latest`], the MSRV matrix, and the five Bash gates
+   on every push, merge-queue entry, and full-matrix pull request; on a pull request touching
+   exclusively allowlisted non-Rust docs, finding records, or policy/shell-gate scripts,
+   `classify` + `findings-gates` run the five Bash gates while the merge queue still runs the
+   full native matrix, Repository rules) and
    `upstroke-pr-policy` (title, body sections, ledger). A
    branch behind `master` is not updated by hand to merge once the ruleset carries the merge
    queue (Repository rules): the queue builds the entry on `master`'s head and runs both
@@ -26,69 +28,28 @@ source, documentation, workflows, release machinery and this file.
    Until the ruleset carries the queue, the up-to-date requirement stands: a branch behind
    `master` is updated first and waits again, and the audit reports it as `behind-master`.
 
-   **The Windows suite runs in twenty-two shards**, `test (windows-latest, k of 22)`, the legs of
-   `test-windows-hosted`. Each shard installs and asserts the pinned compiler, `1.97.1`, runs
-   the suite step with its shard's test-name filter, and holds a share of the Windows suite's
-   passing-test floor of 1700; the shares sum to it. A test runs in exactly one shard: each
-   shard runs the tests whose names contain any of its filters and none of the filters of the
-   shards before it, and the last takes what no filter names.
-   `upstroke-ci` requires the job on every full run (every push, merge-queue entry, and
-   full-matrix pull request), and `test-windows-hosted` passes only when all twenty-two
-   shards do. From 2026-09-01
-   to 2026-11-20 the suite ran on an ephemeral self-hosted guest unless the run was sent to
-   `windows-latest`: the merge queue's entries ran there from 2026-09-16 until its October
-   timeouts, and from 2026-11-12 a `pick-windows-home` job could send any run to
-   `test-windows-hosted`, opt-in, through the repository variables `WINGUEST_BUSY`,
-   `WINGUEST_PR_HOSTED` and `WINGUEST_QUEUE_LIMIT`. On 2026-11-20 the guests were deleted, and
-   the picker, the guest's job and the reads of those variables were removed from `ci.yml`,
-   whose comment on `test-windows-hosted` carries that history.
+   **Build-once + `cargo-nextest` sharding (Linux 4, macOS 8, Windows 16).** Each target OS runs
+   one `build-tests-*` job that installs the SHA-256-verified `cargo-nextest` release binary,
+   compiles `--all-targets --all-features` once into a `.tar.zst` archive (including both
+   `target/debug/deps` and `target/debug/build` via `.config/nextest.toml` so `crate_under_test()`
+   fixtures resolve `libupstroke-*.rlib` across both classic and per-unit Cargo layouts without
+   recompiling), captures the platform's host acceptance record and
+   container capability observation once against that exact build, and uploads the archive for the
+   platform's test matrix. Each shard downloads the prebuilt archive and runs
+   `cargo-nextest nextest run --profile ci --archive-file ... --partition count:k/N` with zero
+   compilation on test shards. On Windows, `build-tests-windows` asserts all three compiler
+   identities (`cargo rustc`, PATH `rustc`, PATH `cargo`) match the pinned `1.97.1` toolchain, and
+   each of the sixteen `test-windows-hosted` shards verifies PATH `rustc`/`cargo` match `1.97.1`,
+   runs nextest directly via `Start-Process` (no `Tee-Object` pipe), fails if any `upstroke*`
+   process outlives the shard, and enforces a per-shard floor of 107 passing tests
+   (`16 * 107 = 1,712 >= 1,700`). `upstroke-ci` requires every build and test job on every full
+   run (every push, merge-queue entry, and full-matrix pull request).
 
-   Measured on 2026-11-15 (run 43719719561), the whole suite takes 59 to 76 minutes on
-   `windows-latest` and three of its shards took 14m42s, 17m17s and 22m53s (the fourth shard
-   of that run never ended, and was divided in two, which made five), against the guest's 13
-   for the whole. The five were measured on 2026-11-19 (run
-   44614925593): their test harnesses took 1201, 508, 976, 564 and 860 seconds and the slowest
-   job took 24.3 minutes, about 3.6 minutes of every leg being fixed. A run's slowest leg sets
-   its wall clock, so that day the suite was divided into ten shards by that measured time,
-   their slowest leg predicted at about 13 to 16 minutes. Run 44667503206 measured the ten for
-   the first time, and with them the Linux and macOS legs of the `test` matrix, divided by
-   measured time as well: the slowest Windows leg took 18.6 minutes against the 13 to 16
-   predicted, the slowest of the five macOS legs 15.8 against 14 to 15, and the slower of the
-   two Linux legs 8.2 against 8 to 9. That Linux split stood until 2026-11-25. The Windows and macOS suites
-   were divided again on 2026-11-20, from that run: each test's sequential Linux duration
-   scaled so that the leg it ran in sums to that leg's measured harness, blended half and half
-   with a uniform per-test model, and the filters chosen by a search for the slowest leg. The
-   slowest shard was predicted at about 14.4 minutes and the slowest macOS leg at about 11.8.
-   Run 44736631711 measured both re-splits for the first time: the slowest Windows leg took
-   18.1 minutes and the slowest macOS leg 16.0.
-   Since #405, in a Windows leg's log, the result line of each test the leg runs ends with its
-   time on the hosted runner (`test <name> ... ok <0.123s>`, libtest's `--report-time`); an
-   ignored test is not run, and its line carries no time. libtest writes the time apart
-   from the result, so a child a test starts on the harness's console can write between them
-   and move the time to the next line; the `mklink` that `link_dir` in `src/rundir/tests.rs`
-   starts was one, and `link_dir` now captures its output. On 2026-11-22 the tests were first
-   packed into fourteen Windows shards and five macOS legs by the per-test Windows times of CI
-   run 45045067738, scaled for macOS by each macOS leg's measured ratio to Windows: whole
-   modules, split by name prefix only where a module exceeded a leg's budget, each leg but the
-   last named by several filters, which are in `ci.yml`. Each Windows job was predicted at about
-   521 to 542 seconds and each macOS leg at about 568 to 608, and the two Linux legs were left
-   as they were. Run 45233912312 measured that packing at 358 to 693 seconds on Windows and 248
-   to 699 on macOS. On 2026-11-23 the tests were packed again, whole module by whole module as
-   before, by the mean of each test's Windows times over three timed runs, 45045067738,
-   45161322179 and 45233912312; each Windows job is predicted at about 503 to 519 seconds and
-   each macOS leg at about 578 to 610.
-   Single tests set a floor under every Windows leg: a leg takes no less than its longest test
-   plus the job's fixed minutes. In CI run 45045067738 the longest single Windows tests were
-   `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_after_the_effect`
-   (249.8 s) and
-   `engine::topology::recover::tests::kill_after_report_before_each_cleanup_step_before_the_effect`
-   (244.5 s). Under the packing, every Windows leg's prediction, about 9 minutes a job, is above
-   that floor. On 2026-11-25 every suite was divided again, to about seven minutes a leg (Linux
-   5, macOS 12, Windows 22), from the five complete CI runs 45503042270, 45505425187,
-   45506422808, 45508617577 and 45513139892.
-   Each shard runs under a 40-minute limit. In the 2026-11-15 run one whole-suite job failed a
-   kill-timing test, and one shard did not end after its tests had passed; a leftover test
-   process is inferred to have held its output. Neither followed a change.
+   Earlier history: from 2026-09-01 to 2026-11-20 the Windows suite ran on ephemeral self-hosted
+   guests until their retirement on 2026-11-20; from 2026-11-25 to 2026-12-15 each hosted shard
+   compiled independently (5 Linux, 12 macOS, 22 Windows) and partitioned libtest with
+   hand-maintained `--skip` test-name prefix tables (with `RUSTC_BOOTSTRAP=1` `--report-time` on
+   Windows).
 
    A Windows-only failure that does not follow the change is a test whose outcome depends on
    the runner, which is repaired in the test, not dismissed as the machine's.
@@ -98,7 +59,9 @@ source, documentation, workflows, release machinery and this file.
    without a ruling when all of these hold:
 
    1. One test failed, in one job, and any other job that did not pass was cancelled by GitHub
-      without a runner; or no test failed and every job that did not pass was cancelled by GitHub.
+      without a runner or skipped because a `build-tests-*` job it needed did not pass; or no test
+      failed and every job that did not pass was cancelled by GitHub (or skipped because a
+      `build-tests-*` job cancelled by GitHub did not pass).
    2. A job with a failed test ended inside its time limit and, where its leg has a passing-test
       floor, met it.
    3. The diff (`git diff origin/master...HEAD`) changes no line other than comments in the failing
@@ -429,7 +392,16 @@ converts it to a tracked follow-up; a row re-accepted twice carries the owner's 
 why it stays. Unfiled ledger-only non-`security-trust` P3 `accepted-risk` nits stay recorded in
 their originating pull request's ledger table and are outside the `findings/` queue, the release
 tech-debt sweep, and release-notes enumeration (amending the earlier
-`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement).
+`PR382-ACCEPTED-P3-DROPS-FROM-QUEUE` requirement). An owner-directed sweep may also retire
+already-filed unwitnessed `findings/P3_*.md` files that are not `security-trust`, breach no
+mandatory standard (matching step 5's unfiled P3 bar), carry no failing test, reproduction, or
+mutation witness (preserving the witness rule in step 5), are not CI/build-box recurring-red or
+sighting records, are not owner-held or awaiting an owner decision or ruling, carry no release
+deadline, are not cited (including by short form) by any tracked file or kept finding, and do not
+qualify or co-close with a kept finding — reclassifying them as `accepted-risk` by deleting those
+files and listing every retired ID in the sweep pull request body (preserving the permanent record
+in git history; retired rows leave the `findings/` queue, the release tech-debt sweep, and
+release-notes enumeration alongside ledger-only P3 nits).
 
 ### Review finding ledger
 
@@ -664,9 +636,11 @@ and at the front of a `bulk-fix-P3/` slug, so `bulk-fix-P3/docs-contract-sweep` 
 batch. It ends at a word boundary, so `docs-contractual-review` begins with `docs` and not with a
 category. A name that carries none — or that is not passed at all — is reviewed at max. Fail
 expensive, never cheap. The review of a `findings/` branch asks one question: whether any finding it files
-duplicates one already filed. The exception is a `findings/` pull request that records a red: each
-pass also checks every fact the record gives against the logs and the source (`findings/PROCESS.md`
-§10). **A branch outside the vocabulary has no lane**: `lane_for` refuses it
+duplicates one already filed. There are two exceptions: a `findings/` pull request that records a
+red — where each pass also checks every fact the record gives against the logs and the source
+(`findings/PROCESS.md` §10) — and an owner-directed P3 retirement sweep, where each pass reads
+every deleted `findings/P3_*.md` file against every condition in *Tech debt sweeps* above (and the
+pull request is held for direct owner merge rather than a standing delegation). **A branch outside the vocabulary has no lane**: `lane_for` refuses it
 and prints the table, and the pull request carrying it is reported `branch-prefix-unknown` rather
 than given a default.
 
@@ -734,12 +708,14 @@ terms as a gate change is. No check enforces that either — no required check r
 reviews broke two successive lists. `scripts/` was the first: the audit gate sources
 `scripts/pr-ready-audit.sh` and, through it, `scripts/lane.sh`, and runs
 `scripts/pr-review-parse.py`, so a change confined to `scripts/` turns a required context green on a
-defect exactly as a change to the gate file does. `.cargo/` and the CI-contract tests under
-`src/effects/` were the second, and neither sits in any directory the earlier lists named: a root
-`.cargo/config.toml` that binds a target `runner` has Cargo compile every test harness and hand each
-one to a wrapper that exits zero, and the test that refuses such a file is itself in the tree and
-editable by the same pull request. `ci.yml` already names that mechanism, in the Windows test step
-that counts what libtest reported rather than trusting the exit status. **What the property turns on
+defect exactly as a change to the gate file does. `.cargo/` and the CI-contract tests under `src/effects/` were the second, and neither sits in any
+directory the earlier lists named; `.config/nextest.toml` sits on the same side of that boundary. A
+root `.cargo/config.toml` that binds a target `runner` has Cargo compile every test harness and
+hand each one to a wrapper that exits zero, an unpinned `.config/nextest.toml` could add `retries`
+or a `default-filter` under `[profile.ci]`, and the test that refuses `.cargo/config.toml` and pins
+`.config/nextest.toml` whole is itself in the tree and editable by the same pull request. `ci.yml`'s Windows test step
+additionally requires a single `cargo-nextest` `Summary` line meeting the per-shard passing-test
+floor rather than trusting exit code alone. **What the property turns on
 is what a file governs, not what kind of file it is**: the test that refuses a `.cargo/config.toml`
 decides what every other pull request may add, where a test asserting that `src/util/terminal.rs`
 makes control characters visible decides nothing outside that module — so the first is an instrument
@@ -800,19 +776,118 @@ read it back before creating another tag. The release job's token cannot read th
 `UPSTROKE_IMMUTABLE_RELEASES_REQUIRED=true` records the owner's readback and makes an incomplete
 bootstrap fail closed. Re-read the live setting before every release.
 
-The release workflow verifies that the tagged commit is reachable from `origin/master`, that the
-tag matches `Cargo.toml`, and that the release gates and platform builds pass before publishing. It
-refuses an existing mutable or incomplete release, discards only an unpublished same-tag draft
-created by `github-actions[bot]` after a failed attempt, and skips rather than overwrites a complete
-immutable release. Uploads must contain exactly the three expected assets; the workflow verifies
-GitHub's signed release attestation and each local archive against its attested digest. The GitHub
-release is created before the irreversible crates.io publish. Create releases from an already
-merged mainline commit.
+The release workflow (`.github/workflows/release.yml`) supports both tag releases and a
+publish-disabled `workflow_dispatch` dry-run mode. On `workflow_dispatch`, it runs `verify`, the
+four build-once `cargo-nextest` sharded release test matrices (Linux musl x86_64 4 shards, Linux
+musl aarch64 4 shards, macOS 8 shards, and Windows 16 shards with the 107-test floor), the 5-target
+`binaries` builds (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
+`aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` from
+`.github/scripts/release-assets.sh`), and archive verification without touching GitHub Releases,
+crates.io, Homebrew, or winget. On a tag `push` to `refs/tags/v*`, `verify` also requires that the
+tagged commit is reachable from `origin/master` and that the tag matches `Cargo.toml` before those
+test matrices and builds run. The publishing jobs (`github-release`, `crates-io`, `homebrew`, and
+`winget-manifests`) are strictly gated on `push` to `refs/tags/v*` and never fire on
+`workflow_dispatch` dry runs. `github-release` refuses an existing mutable or incomplete release,
+discards only an unpublished same-tag draft created by `github-actions[bot]` after a failed attempt,
+and skips rather than overwrites a complete immutable release. Uploads must contain all five
+expected digested assets, and no others; the workflow verifies GitHub's signed release attestation
+and each downloaded archive (and each local archive on first publication) against its attested
+digest. The GitHub release is created before the irreversible crates.io publish; `crates-io`
+additionally refuses pre-release versions (`-`) unless `UPSTROKE_CRATES_ALLOW_PRERELEASE=true` and
+runs `cargo publish --locked`. Create releases from an already merged mainline commit. Complete a
+green publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*`
+tag.
 
-The next release is also gated by the 2026-09-01 relicensing: each archive must carry `LICENSE`,
-`NOTICE` and generated third-party attributions before any new `v*` tag is created. The workflow
-does not yet inspect archive contents, so until it does, verify this at tag time by reading the
-archives back.
+The 2026-09-01 relicensing requires each archive to carry `LICENSE`, `NOTICE`, and generated
+third-party attributions. The automated archive-attribution gate is now enforced in `release.yml`:
+`.github/scripts/generate-third-party-notices.py` generates per-target `THIRD-PARTY-NOTICES.txt`,
+LF `LICENSE` and `NOTICE` are staged from `git show HEAD:*`, and
+`.github/scripts/verify-release-archive.sh` inspects every archive in `binaries` and in
+`github-release` both before creating the immutable GitHub release and after
+`gh release verify-asset`.
+
+The `homebrew` job runs in parallel after `github-release` (alongside `crates-io` and
+`winget-manifests`) only on stable (non-prerelease) `v*` tag pushes when
+`UPSTROKE_HOMEBREW_PUBLISH == 'true'`. It verifies the immutable release record and attested archive
+digests for all four Unix archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`aarch64-unknown-linux-musl`, and `x86_64-unknown-linux-musl`), renders `Formula/upstroke.rb` via
+`packaging/homebrew/render-formula.py` (including `bin.install "upstroke"` and
+`doc.install "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"`), and validates Ruby syntax via
+`ruby -c`. The job keeps read-only `permissions: { attestations: read, contents: read }` (using the
+read-only minted `github.token` for `gh release verify` and `gh release verify-asset`) alongside the
+environment-scoped fine-grained PAT (`HOMEBREW_TAP_TOKEN`, restricted solely to
+`sourcemaps/homebrew-tap`) inside the protected `homebrew` environment (which must be bootstrapped
+and verified in the mandatory order below — never assumed to exist) to open an idempotent
+`release/v<version>` PR (updating an existing open PR or no-oping when `Formula/upstroke.rb` is
+already current).
+
+Do not assume the `homebrew` environment is already protected: GitHub auto-creates an unprotected
+`homebrew` environment on first workflow reference if it does not yet exist. Before enabling
+`UPSTROKE_HOMEBREW_PUBLISH=true`, complete this mandatory 4-step bootstrap in order (mirroring the
+API bootstrap and readback pattern for release immutability above, and re-reading the live
+protection rules before releases):
+
+1. Create and protect the `homebrew` deployment environment (`v*` tag deployment policy + owner
+   required reviewer) through the API:
+
+   ```bash
+   owner_id="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' user --jq '.id')"
+
+   gh api --method PUT \
+     repos/sourcemaps/upstroke/environments/homebrew \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     --input - <<JSON
+   {
+     "reviewers": [{"type": "User", "id": ${owner_id}}],
+     "deployment_branch_policy": {
+       "protected_branches": false,
+       "custom_branch_policies": true
+     }
+   }
+   JSON
+
+   gh api --method POST \
+     repos/sourcemaps/upstroke/environments/homebrew/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     -f name='v*' -f type='tag'
+   ```
+
+2. Read back and verify the live environment protection rules (owner in `protection_rules` as
+   required reviewer, `custom_branch_policies: true`, `protected_branches: false`) and the `v*` tag
+   deployment policy:
+
+   ```bash
+   gh api repos/sourcemaps/upstroke/environments/homebrew \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   gh api repos/sourcemaps/upstroke/environments/homebrew/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   ```
+
+3. Create a fine-grained PAT restricted solely to `sourcemaps/homebrew-tap` with
+   `Contents: Read and write` and `Pull requests: Read and write` (no other repositories or write
+   scopes), and store it as environment secret `HOMEBREW_TAP_TOKEN` in the verified protected
+   `homebrew` environment:
+
+   ```bash
+   gh secret set HOMEBREW_TAP_TOKEN --repo sourcemaps/upstroke --env homebrew
+   ```
+
+4. Only after steps 1–3 verify clean, set repository variable `UPSTROKE_HOMEBREW_PUBLISH=true`:
+
+   ```bash
+   gh variable set UPSTROKE_HOMEBREW_PUBLISH --repo sourcemaps/upstroke --body true
+   ```
+
+The `winget-manifests` job runs in parallel after `github-release` only on stable (non-prerelease)
+`v*` tag pushes when `UPSTROKE_WINGET_PUBLISH == 'true'`. As an explicit security boundary,
+`winget-manifests` holds **zero repository or environment secrets** (no deployment environment,
+never storing a classic `public_repo` PAT in GitHub Actions; using only the read-only minted
+`github.token` with `permissions: { attestations: read, contents: read }` for `gh release verify`
+and `gh release verify-asset`): it verifies the immutable release record and the attested
+`upstroke-x86_64-pc-windows-msvc.zip` digest, renders and YAML-validates the three
+`sourcemaps.upstroke` portable-zip manifests via `packaging/winget/render-manifests.py`, uploads the
+`winget-manifests-v<version>` artifact, and prints ready-to-adapt local `winget validate` and
+`microsoft/winget-pkgs` fork PR submission steps to `$GITHUB_STEP_SUMMARY`.
 
 Release `v0.1.0` predates release immutability and is the sole legacy exception. Do not rerun,
 replace or delete its assets. Its preserved GitHub asset digests are:

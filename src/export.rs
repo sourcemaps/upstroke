@@ -2,7 +2,7 @@
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods)]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::Path;
 
@@ -10,14 +10,10 @@ use serde::Serialize;
 
 use crate::engine::topology::observe;
 use crate::error::UpstrokeError;
-use crate::events::{self, AttemptRecord, Event, EventBody, ReviewPassOutcome, SelectionOrigin};
-use crate::ir::{Effort, Plan, Task, TaskKind, Tier, Usage};
+use crate::events::{self, EventBody, ReviewPassOutcome};
+use crate::ir::Plan;
 use crate::ladder::{FailureKind, FailureOrigin};
 use crate::rundir;
-use crate::topology::events::{
-    Answer4, AttemptStarted4, BindingOverride, TopologyEvent, TopologyEventBody,
-};
-use crate::topology::registry::FrozenLadder;
 
 const EXPORT_SCHEMA_VERSION: u32 = 2;
 
@@ -108,28 +104,15 @@ struct ExportUsage {
 
 type AttemptKey = (String, u32, u32);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SettlementKind {
-    Finished,
-    Interrupted,
-}
+mod format;
+mod schema_3;
+mod schema_4;
 
-struct Settlement<'a> {
-    index: usize,
-    kind: SettlementKind,
-    ts: &'a str,
-    profile: &'a str,
-    record: &'a AttemptRecord,
-    parking: Option<&'a events::AttemptParking>,
-    transition: Option<&'a events::AttemptTransition>,
-}
-
-struct RunContext<'a> {
-    events_path: &'a Path,
-    run_id: &'a str,
-    upstroke_version: &'a str,
-    started_at: &'a str,
-}
+use format::{bad_join, invalid, key_text, tier, validate_timestamp};
+use schema_3::{
+    RunContext, Settlement, SettlementKind, build_row, settlements, unique_chains, unique_tasks,
+};
+use schema_4::schema_4_rows;
 
 pub fn load(repo_root: &Path, wanted: &str) -> Result<Loaded, UpstrokeError> {
     let run_id = rundir::resolve_run_id(repo_root, wanted)?;
@@ -302,889 +285,12 @@ pub fn load(repo_root: &Path, wanted: &str) -> Result<Loaded, UpstrokeError> {
     projected
 }
 
-type Attempt4 = (u32, u32, u32);
-
-fn amendment_offsets(bytes: &[u8], events: &[TopologyEvent]) -> Vec<usize> {
-    let lines = bytes.split_inclusive(|byte| *byte == b'\n');
-    let mut offsets = Vec::new();
-    let mut offset = 0;
-    for (event, line) in events.iter().zip(lines) {
-        if matches!(event.body, TopologyEventBody::PlanAmended { .. }) {
-            offsets.push(offset);
-        }
-        offset += line.len();
-    }
-    offsets
-}
-
-fn schema_4_rows(
-    run_id: &str,
-    public: &Path,
-    events_path: &Path,
-    bytes: &[u8],
-) -> Result<Loaded, UpstrokeError> {
-    let observed = observe::observe_bytes(run_id, public, bytes, false)?;
-    let mut warnings = Vec::new();
-    if observed.torn_tail() > 0 {
-        warnings.push(format!(
-            "{}: {} byte(s) after the last commit marker are not an event, so nothing from them \
-             is exported",
-            events_path.display(),
-            observed.torn_tail()
-        ));
-    }
-    let started = observed.started().ok_or_else(|| UpstrokeError::EventLog {
-        path: events_path.to_path_buf(),
-        message: "no run_started event".to_owned(),
-    })?;
-    let registry = observed.registry().ok_or_else(|| UpstrokeError::EventLog {
-        path: events_path.to_path_buf(),
-        message: "the run records no task registry".to_owned(),
-    })?;
-    let offsets = amendment_offsets(bytes, observed.events());
-    let started_at = observed
-        .events()
-        .first()
-        .map_or("", |event| event.ts.as_str());
-    validate_timestamp(
-        events_path,
-        &format!("run `{run_id}` run_started"),
-        started_at,
-    )?;
-    let context = RunContext {
-        events_path,
-        run_id,
-        upstroke_version: &started.upstroke_version,
-        started_at,
-    };
-
-    let mut settled: BTreeMap<Attempt4, &TopologyEvent> = BTreeMap::new();
-    for event in observed.events() {
-        let id = match &event.body {
-            TopologyEventBody::AttemptFinished { data } => {
-                (data.key.0, data.generation.0, data.attempt.0)
-            }
-            TopologyEventBody::AttemptInterrupted { data } => {
-                (data.key.0, data.generation.0, data.attempt.0)
-            }
-            TopologyEventBody::CandidatePrepared { data } => {
-                (data.key.0, data.generation.0, data.attempt.attempt)
-            }
-            _ => continue,
-        };
-        if settled.insert(id, event).is_some() {
-            return invalid(
-                events_path,
-                format!("duplicate settlement for {}", key_4(id)),
-            );
-        }
-    }
-
-    let mut overrides: BTreeMap<u32, &BindingOverride> = BTreeMap::new();
-    let mut seen = BTreeSet::new();
-    let mut amendments = 0;
-    let mut held: Option<(usize, observe::Observed)> = None;
-    let mut rows = Vec::new();
-    for event in observed.events() {
-        match &event.body {
-            TopologyEventBody::QuestionAnswered { data } => {
-                if let Answer4::Answered {
-                    binding_override: Some(binding),
-                    ..
-                } = &data.answer
-                {
-                    overrides.insert(data.key.0, binding);
-                }
-            }
-            TopologyEventBody::PlanAmended { .. } => amendments += 1,
-            TopologyEventBody::AttemptStarted { data } => {
-                let id = (data.key.0, data.generation.0, data.attempt.0);
-                if !seen.insert(id) {
-                    return invalid(
-                        events_path,
-                        format!("duplicate attempt start {}", key_4(id)),
-                    );
-                }
-                validate_timestamp(
-                    events_path,
-                    &format!("run `{run_id}`, {} start", key_4(id)),
-                    &event.ts,
-                )?;
-                let as_it_stood = match offsets.get(amendments) {
-                    Some(&end) => {
-                        if !matches!(&held, Some((index, _)) if *index == amendments) {
-                            drop(held.take());
-                            let Some(head) = bytes.get(..end) else {
-                                return invalid(
-                                    events_path,
-                                    "an amendment begins past the log's end".to_owned(),
-                                );
-                            };
-                            let fresh = observe::observe_bytes(run_id, public, head, false)?;
-                            held = Some((amendments, fresh));
-                        }
-                        held.as_ref().and_then(|(_, prefix)| prefix.registry())
-                    }
-                    None => Some(registry),
-                };
-                let Some(registry) = as_it_stood else {
-                    return invalid(events_path, "the run records no task registry".to_owned());
-                };
-                let entry = registry
-                    .get(data.key)
-                    .ok_or_else(|| UpstrokeError::EventLog {
-                        path: events_path.to_path_buf(),
-                        message: format!(
-                            "attempt {} names task key {}, which the frozen registry does not hold",
-                            key_4(id),
-                            data.key.0
-                        ),
-                    })?;
-                let origin = match overrides.get(&data.key.0) {
-                    Some(binding)
-                        if binding.agent == data.binding.agent
-                            && binding.model == data.binding.model =>
-                    {
-                        "user_override"
-                    }
-                    _ if data.binding.pinned => "pin",
-                    _ => "auto",
-                };
-                let settlement = settled.get(&id).copied();
-                if let Some(done) = settlement {
-                    validate_timestamp(
-                        events_path,
-                        &format!("run `{run_id}`, {} settlement", key_4(id)),
-                        &done.ts,
-                    )?;
-                }
-                rows.push(build_row_4(
-                    &context,
-                    event,
-                    data,
-                    &entry.legacy_task(),
-                    &entry.ladder,
-                    origin,
-                    settlement,
-                )?);
-            }
-            _ => {}
-        }
-    }
-    for id in settled.keys() {
-        if !seen.contains(id) {
-            return invalid(
-                events_path,
-                format!("settlement without a start for {}", key_4(*id)),
-            );
-        }
-    }
-    Ok(Loaded { rows, warnings })
-}
-
-fn key_4((key, generation, attempt): Attempt4) -> String {
-    format!("task key {key}, generation {generation}, attempt {attempt}")
-}
-
-fn build_row_4(
-    context: &RunContext<'_>,
-    begun: &TopologyEvent,
-    data: &AttemptStarted4,
-    task: &Task,
-    ladder: &FrozenLadder,
-    origin: &'static str,
-    settlement: Option<&TopologyEvent>,
-) -> Result<Row, UpstrokeError> {
-    let (finished_at, record, interrupted) = match settlement.map(|done| (&done.ts, &done.body)) {
-        Some((ts, TopologyEventBody::AttemptFinished { data })) => {
-            (Some(ts.clone()), Some(&*data.record), false)
-        }
-        Some((ts, TopologyEventBody::CandidatePrepared { data })) => {
-            (Some(ts.clone()), Some(&*data.attempt), false)
-        }
-        Some((ts, _)) => (Some(ts.clone()), None, true),
-        None => (None, None, true),
-    };
-    let failure = record.and_then(|record| record.failure.as_ref());
-    let kind = failure
-        .map(|f| f.kind)
-        .or_else(|| interrupted.then_some(FailureKind::Interrupted));
-    let origin_of_failure = failure
-        .map(|f| f.origin)
-        .or_else(|| interrupted.then_some(FailureOrigin::Worker));
-    let (category, evidence) = kind.map(failure_projection).unzip();
-    let identity = format!(
-        "run `{}`, {}",
-        context.run_id,
-        key_4((data.key.0, data.generation.0, data.attempt.0))
-    );
-    let duration_ms = record
-        .map(|record| duration_ms(context.events_path, &identity, record.duration))
-        .transpose()?;
-    validate_cost(
-        context.events_path,
-        &format!("{identity}, worker"),
-        record.and_then(|record| record.cost_usd),
-    )?;
-    if let Some(record) = record {
-        for (index, review) in record.reviews.iter().enumerate() {
-            validate_cost(
-                context.events_path,
-                &format!("{identity}, review pass {index}"),
-                review.cost_usd,
-            )?;
-        }
-    }
-    Ok(Row {
-        schema_version: EXPORT_SCHEMA_VERSION,
-        run_id: context.run_id.to_owned(),
-        upstroke_version: context.upstroke_version.to_owned(),
-        run_started_at: context.started_at.to_owned(),
-        attempt_started_at: begun.ts.clone(),
-        attempt_finished_at: finished_at,
-        task_id: task.id.to_string(),
-        task_title: task.title.clone(),
-        attempt: data.attempt.0,
-        rung: data.rung,
-        task_features: TaskFeatures {
-            kind: task_kind(task.kind).to_owned(),
-            suggested_tier: task.suggested_tier.map(|value| tier(value).to_owned()),
-            minimum_tier: task.min_tier.map(|value| tier(value).to_owned()),
-            dependency_count: task.depends_on.len(),
-            acceptance_count: task.acceptance.len(),
-            path_hints: task.path_hints.clone(),
-            artifact_input_count: task.artifacts_in.len(),
-            artifact_output_count: task.artifacts_out.len(),
-        },
-        chain: Chain {
-            tiers: ladder
-                .tiers
-                .iter()
-                .map(|value| tier(*value).to_owned())
-                .collect(),
-            attempts_per: ladder.attempts_per,
-        },
-        selected_tier: tier(data.binding.tier).to_owned(),
-        selection_origin: origin,
-        adapter_id: data.binding.agent.clone(),
-        adapter_cli_version: None,
-        model: data.binding.model.clone(),
-        effort: Some(effort(data.binding.effort)),
-        pool: data.pool.clone(),
-        session_resumed: data.resume_session.is_some(),
-        duration_ms,
-        cost_usd: record.and_then(|record| record.cost_usd),
-        usage: record
-            .and_then(|record| record.usage.as_ref())
-            .map(export_usage),
-        outcome: if interrupted {
-            "interrupted"
-        } else if kind.is_some() {
-            "failed"
-        } else {
-            "passed"
-        },
-        failure_kind: kind.map(failure_kind),
-        failure_origin: origin_of_failure.map(failure_origin),
-        failure_category: category,
-        work_evidence: evidence,
-        failure_reason: failure.map(|f| f.reason.clone()),
-        reviews: record
-            .map(|record| record.reviews.iter().map(review).collect())
-            .unwrap_or_default(),
-    })
-}
-
-fn unique_tasks<'a>(
-    plan: &'a Plan,
-    path: &Path,
-) -> Result<BTreeMap<String, &'a Task>, UpstrokeError> {
-    let mut out = BTreeMap::new();
-    for task in &plan.tasks {
-        if out.insert(task.id.to_string(), task).is_some() {
-            return invalid(path, format!("duplicate task `{}` in frozen plan", task.id));
-        }
-    }
-    Ok(out)
-}
-
-fn unique_chains<'a>(
-    chains: &'a [events::ChainSummary],
-    tasks: &BTreeMap<String, &'_ Task>,
-    path: &Path,
-) -> Result<BTreeMap<String, &'a events::ChainSummary>, UpstrokeError> {
-    let mut out = BTreeMap::new();
-    for chain in chains {
-        if !tasks.contains_key(&chain.task) {
-            return invalid(
-                path,
-                format!(
-                    "run-start chain task `{}` is absent from the frozen plan",
-                    chain.task
-                ),
-            );
-        }
-        if chain.tiers.is_empty() {
-            return invalid(
-                path,
-                format!("recorded chain for task `{}` has no tiers", chain.task),
-            );
-        }
-        if chain.attempts_per == 0 {
-            return invalid(
-                path,
-                format!(
-                    "recorded chain for task `{}` has attempts_per 0",
-                    chain.task
-                ),
-            );
-        }
-        if out.insert(chain.task.clone(), chain).is_some() {
-            return invalid(
-                path,
-                format!("duplicate recorded chain for task `{}`", chain.task),
-            );
-        }
-    }
-    for task in tasks.keys() {
-        if !out.contains_key(task) {
-            return invalid(
-                path,
-                format!("frozen-plan task `{task}` has no run-start chain"),
-            );
-        }
-    }
-    Ok(out)
-}
-
-fn settlements<'a>(
-    log: &'a [Event],
-    path: &Path,
-) -> Result<BTreeMap<AttemptKey, Settlement<'a>>, UpstrokeError> {
-    let mut out = BTreeMap::new();
-    for (index, event) in log.iter().enumerate() {
-        let (kind, task, attempt, rung, profile, record, parking, transition) = match &event.body {
-            EventBody::AttemptFinished {
-                task,
-                attempt,
-                rung,
-                profile,
-                data,
-                parking,
-                transition,
-                ..
-            } => (
-                SettlementKind::Finished,
-                task,
-                attempt,
-                rung,
-                profile,
-                &**data,
-                parking.as_deref(),
-                transition.as_deref(),
-            ),
-            EventBody::AttemptInterrupted {
-                task,
-                attempt,
-                rung,
-                profile,
-                data,
-            } => (
-                SettlementKind::Interrupted,
-                task,
-                attempt,
-                rung,
-                profile,
-                &**data,
-                None,
-                None,
-            ),
-            _ => continue,
-        };
-        let key = (task.clone(), *attempt, *rung);
-        if out
-            .insert(
-                key.clone(),
-                Settlement {
-                    index,
-                    kind,
-                    ts: &event.ts,
-                    profile,
-                    record,
-                    parking,
-                    transition,
-                },
-            )
-            .is_some()
-        {
-            return invalid(path, format!("duplicate settlement for {}", key_text(&key)));
-        }
-    }
-    Ok(out)
-}
-
-fn validate_settlement(
-    path: &Path,
-    key: &AttemptKey,
-    start_index: usize,
-    start_profile: &str,
-    start: &events::AttemptStarted,
-    settlement: &Settlement<'_>,
-) -> Result<(), UpstrokeError> {
-    if settlement.index <= start_index {
-        return invalid(
-            path,
-            format!("settlement appears before its start for {}", key_text(key)),
-        );
-    }
-    if settlement.profile != start_profile
-        || settlement.record.attempt != key.1
-        || settlement.record.tier != start.tier
-        || settlement.record.model != start.model
-        || settlement.record.pool != start.pool
-    {
-        return invalid(
-            path,
-            format!("mismatched settlement identity for {}", key_text(key)),
-        );
-    }
-
-    let failure_kind = settlement
-        .record
-        .failure
-        .as_ref()
-        .map(|failure| failure.kind);
-    let failure_origin = settlement
-        .record
-        .failure
-        .as_ref()
-        .map(|failure| failure.origin);
-    let outage = matches!(
-        (failure_kind, failure_origin),
-        (
-            Some(FailureKind::RateLimited | FailureKind::ReviewUnavailable),
-            _
-        ) | (Some(FailureKind::Timeout), Some(FailureOrigin::Reviewer))
-    );
-    if let Some(transition) = settlement.transition {
-        let valid = match transition {
-            events::AttemptTransition::Retry(_) | events::AttemptTransition::Escalate(_) => {
-                failure_kind.is_some()
-            }
-            events::AttemptTransition::Defer(_) => outage,
-            events::AttemptTransition::Fail(data) => failure_kind == Some(data.kind),
-        };
-        if !valid {
-            return invalid(
-                path,
-                format!("invalid atomic attempt transition for {}", key_text(key)),
-            );
-        }
-    }
-    if let Some(parking) = settlement.parking {
-        let associated = parking.question.affected_tasks.len() == 1
-            && parking.question.affected_tasks[0].as_str() == key.0;
-        let semantics = match parking.question.kind {
-            crate::ir::QuestionKind::Clarify => {
-                failure_kind == Some(FailureKind::NeedsHuman)
-                    && settlement.transition.is_none()
-                    && parking.refund_attempt
-            }
-            crate::ir::QuestionKind::ApproveSpend => {
-                matches!(
-                    settlement.transition,
-                    Some(events::AttemptTransition::Escalate(_))
-                ) && !parking.refund_attempt
-            }
-            crate::ir::QuestionKind::Unblock
-                if matches!(
-                    failure_kind,
-                    Some(FailureKind::ReviewInputTooLarge | FailureKind::ReviewInputOpaque)
-                ) =>
-            {
-                failure_origin == Some(FailureOrigin::Reviewer)
-                    && settlement.transition.is_none()
-                    && !parking.refund_attempt
-            }
-            crate::ir::QuestionKind::Unblock if outage => {
-                settlement.transition.is_none() && parking.refund_attempt
-            }
-            crate::ir::QuestionKind::Unblock => {
-                failure_kind.is_some() && settlement.transition.is_none() && !parking.refund_attempt
-            }
-            crate::ir::QuestionKind::Continue => false,
-        };
-        if !associated || !semantics {
-            return invalid(
-                path,
-                format!("invalid atomic policy parking for {}", key_text(key)),
-            );
-        }
-    }
-    match settlement.kind {
-        SettlementKind::Finished if failure_kind == Some(FailureKind::Interrupted) => invalid(
-            path,
-            format!(
-                "attempt_finished carries interruption semantics for {}",
-                key_text(key)
-            ),
-        ),
-        SettlementKind::Interrupted if failure_kind != Some(FailureKind::Interrupted) => invalid(
-            path,
-            format!(
-                "attempt_interrupted lacks an interrupted failure for {}",
-                key_text(key)
-            ),
-        ),
-        SettlementKind::Interrupted
-            if settlement
-                .record
-                .failure
-                .as_ref()
-                .map(|failure| failure.origin)
-                != Some(FailureOrigin::Worker) =>
-        {
-            invalid(
-                path,
-                format!(
-                    "attempt_interrupted is not attributed to the worker for {}",
-                    key_text(key)
-                ),
-            )
-        }
-        SettlementKind::Finished | SettlementKind::Interrupted => Ok(()),
-    }
-}
-
-fn build_row(
-    context: &RunContext<'_>,
-    start_event: &Event,
-    task: &Task,
-    chain: &events::ChainSummary,
-    settlement: Option<&Settlement<'_>>,
-) -> Result<Row, UpstrokeError> {
-    let EventBody::AttemptStarted {
-        attempt,
-        rung,
-        data,
-        ..
-    } = &start_event.body
-    else {
-        unreachable!()
-    };
-    let failure = settlement.and_then(|done| done.record.failure.as_ref());
-    let kind = failure
-        .map(|f| f.kind)
-        .or_else(|| settlement.is_none().then_some(FailureKind::Interrupted));
-    let origin = failure
-        .map(|f| f.origin)
-        .or_else(|| settlement.is_none().then_some(FailureOrigin::Worker));
-    let (category, evidence) = kind.map(failure_projection).unzip();
-    let interrupted = settlement
-        .map(|done| done.kind == SettlementKind::Interrupted)
-        .unwrap_or(true);
-    let record = settlement.map(|done| done.record);
-    let identity = format!(
-        "run `{}`, {}",
-        context.run_id,
-        key_text(&(task.id.to_string(), *attempt, *rung))
-    );
-    let duration_ms = record
-        .map(|record| duration_ms(context.events_path, &identity, record.duration))
-        .transpose()?;
-    validate_cost(
-        context.events_path,
-        &format!("{identity}, worker"),
-        record.and_then(|record| record.cost_usd),
-    )?;
-    if let Some(record) = record {
-        for (index, review) in record.reviews.iter().enumerate() {
-            validate_cost(
-                context.events_path,
-                &format!("{identity}, review pass {index}"),
-                review.cost_usd,
-            )?;
-        }
-    }
-    Ok(Row {
-        schema_version: EXPORT_SCHEMA_VERSION,
-        run_id: context.run_id.to_owned(),
-        upstroke_version: context.upstroke_version.to_owned(),
-        run_started_at: context.started_at.to_owned(),
-        attempt_started_at: start_event.ts.clone(),
-        attempt_finished_at: settlement.map(|done| done.ts.to_owned()),
-        task_id: task.id.to_string(),
-        task_title: task.title.clone(),
-        attempt: *attempt,
-        rung: *rung,
-        task_features: TaskFeatures {
-            kind: task_kind(task.kind).to_owned(),
-            suggested_tier: task.suggested_tier.map(|value| tier(value).to_owned()),
-            minimum_tier: task.min_tier.map(|value| tier(value).to_owned()),
-            dependency_count: task.depends_on.len(),
-            acceptance_count: task.acceptance.len(),
-            path_hints: task.path_hints.clone(),
-            artifact_input_count: task.artifacts_in.len(),
-            artifact_output_count: task.artifacts_out.len(),
-        },
-        chain: Chain {
-            tiers: chain
-                .tiers
-                .iter()
-                .map(|value| tier(*value).to_owned())
-                .collect(),
-            attempts_per: chain.attempts_per,
-        },
-        selected_tier: data.tier.clone(),
-        selection_origin: selection_origin(data.selection_origin),
-        adapter_id: data.adapter.clone().unwrap_or_else(|| data.agent.clone()),
-        adapter_cli_version: data.preflight_cli_version.clone(),
-        model: data.model.clone(),
-        effort: data.effort.map(effort),
-        pool: data.pool.clone(),
-        session_resumed: data.resume_session.is_some(),
-        duration_ms,
-        cost_usd: record.and_then(|r| r.cost_usd),
-        usage: record
-            .and_then(|record| record.usage.as_ref())
-            .map(export_usage),
-        outcome: if interrupted {
-            "interrupted"
-        } else if kind.is_some() {
-            "failed"
-        } else {
-            "passed"
-        },
-        failure_kind: kind.map(failure_kind),
-        failure_origin: origin.map(failure_origin),
-        failure_category: category,
-        work_evidence: evidence,
-        failure_reason: failure.map(|f| f.reason.clone()),
-        reviews: record
-            .map(|r| r.reviews.iter().map(review).collect())
-            .unwrap_or_default(),
-    })
-}
-
-fn review(value: &events::ReviewRecord) -> Review {
-    Review {
-        pass: value.pass.clone(),
-        adapter_id: value.adapter.clone().unwrap_or_else(|| value.agent.clone()),
-        adapter_cli_version: value.preflight_cli_version.clone(),
-        model: value.model.clone(),
-        effort: value.effort.map(effort),
-        pool: value.pool.clone(),
-        cost_usd: value.cost_usd,
-        outcome: review_outcome(value.outcome),
-    }
-}
-
-fn selection_origin(value: Option<SelectionOrigin>) -> &'static str {
-    match value {
-        None => "unknown",
-        Some(SelectionOrigin::Auto) => "auto",
-        Some(SelectionOrigin::Pin) => "pin",
-        Some(SelectionOrigin::UserOverride) => "user_override",
-        Some(SelectionOrigin::Exploration) => "exploration",
-    }
-}
-
-fn effort(value: Effort) -> &'static str {
-    match value {
-        Effort::Low => "low",
-        Effort::Medium => "medium",
-        Effort::High => "high",
-        Effort::XHigh => "xhigh",
-        Effort::Max => "max",
-    }
-}
-
-fn task_kind(value: TaskKind) -> &'static str {
-    match value {
-        TaskKind::Design => "design",
-        TaskKind::Implement => "implement",
-        TaskKind::Fix => "fix",
-        TaskKind::Refactor => "refactor",
-        TaskKind::Test => "test",
-        TaskKind::Docs => "docs",
-        TaskKind::Chore => "chore",
-    }
-}
-
-fn tier(value: Tier) -> &'static str {
-    match value {
-        Tier::Small => "small",
-        Tier::Mid => "mid",
-        Tier::Frontier => "frontier",
-    }
-}
-
 fn review_outcome(value: ReviewPassOutcome) -> &'static str {
     match value {
         ReviewPassOutcome::Passed => "passed",
         ReviewPassOutcome::Failed => "failed",
         ReviewPassOutcome::Unavailable => "unavailable",
     }
-}
-
-fn failure_kind(value: FailureKind) -> &'static str {
-    match value {
-        FailureKind::NoChain => "no_chain",
-        FailureKind::EmptyDiff => "empty_diff",
-        FailureKind::AgentError => "agent_error",
-        FailureKind::Timeout => "timeout",
-        FailureKind::RateLimited => "rate_limited",
-        FailureKind::GateFailed => "gate_failed",
-        FailureKind::TestProvenance => "test_provenance",
-        FailureKind::ReviewInputTooLarge => "review_input_too_large",
-        FailureKind::ReviewInputOpaque => "review_input_opaque",
-        FailureKind::ReviewFailed => "review_failed",
-        FailureKind::ReviewUnavailable => "review_unavailable",
-        FailureKind::NeedsHuman => "needs_human",
-        FailureKind::Declined => "declined",
-        FailureKind::Interrupted => "interrupted",
-    }
-}
-
-fn failure_origin(value: FailureOrigin) -> &'static str {
-    match value {
-        FailureOrigin::Worker => "worker",
-        FailureOrigin::Reviewer => "reviewer",
-    }
-}
-
-fn export_usage(value: &Usage) -> ExportUsage {
-    ExportUsage {
-        input_tokens: value.input_tokens,
-        output_tokens: value.output_tokens,
-        cache_creation_input_tokens: value.cache_creation_input_tokens,
-        cache_read_input_tokens: value.cache_read_input_tokens,
-        num_turns: value.num_turns,
-        reasoning_output_tokens: value.reasoning_output_tokens,
-    }
-}
-
-fn failure_projection(kind: FailureKind) -> (&'static str, &'static str) {
-    match kind {
-        FailureKind::GateFailed => ("capability", "gate"),
-        FailureKind::ReviewFailed => ("capability", "review"),
-        FailureKind::AgentError | FailureKind::RateLimited | FailureKind::ReviewUnavailable => {
-            ("provider", "none")
-        }
-        FailureKind::Timeout | FailureKind::Interrupted => ("infrastructure", "none"),
-        FailureKind::NoChain | FailureKind::NeedsHuman | FailureKind::Declined => {
-            ("policy", "none")
-        }
-        FailureKind::EmptyDiff | FailureKind::TestProvenance => ("policy", "engine"),
-        FailureKind::ReviewInputTooLarge | FailureKind::ReviewInputOpaque => ("policy", "review"),
-    }
-}
-
-fn duration_ms(
-    path: &Path,
-    identity: &str,
-    value: std::time::Duration,
-) -> Result<u64, UpstrokeError> {
-    u64::try_from(value.as_millis()).map_err(|_| UpstrokeError::EventLog {
-        path: path.to_owned(),
-        message: format!("attempt duration exceeds export schema range for {identity}"),
-    })
-}
-
-fn validate_cost(path: &Path, label: &str, cost: Option<f64>) -> Result<(), UpstrokeError> {
-    if let Some(cost) = cost {
-        if !cost.is_finite() || cost < 0.0 {
-            return Err(UpstrokeError::EventLog {
-                path: path.to_owned(),
-                message: format!("{label} cost must be finite and non-negative, got {cost}"),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_timestamp(path: &Path, label: &str, value: &str) -> Result<(), UpstrokeError> {
-    if !is_supported_rfc3339(value) {
-        return Err(UpstrokeError::EventLog {
-            path: path.to_owned(),
-            message: format!(
-                "{label} timestamp `{value}` is not RFC 3339 in upstroke's supported \
-                 no-leap-second profile"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn is_supported_rfc3339(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.len() < 20
-        || bytes.get(4) != Some(&b'-')
-        || bytes.get(7) != Some(&b'-')
-        || !matches!(bytes.get(10), Some(b'T' | b't'))
-        || bytes.get(13) != Some(&b':')
-        || bytes.get(16) != Some(&b':')
-    {
-        return false;
-    }
-    let Some(year) = decimal(bytes, 0, 4) else {
-        return false;
-    };
-    let Some(month) = decimal(bytes, 5, 2) else {
-        return false;
-    };
-    let Some(day) = decimal(bytes, 8, 2) else {
-        return false;
-    };
-    let Some(hour) = decimal(bytes, 11, 2) else {
-        return false;
-    };
-    let Some(minute) = decimal(bytes, 14, 2) else {
-        return false;
-    };
-    let Some(second) = decimal(bytes, 17, 2) else {
-        return false;
-    };
-    let leap_year = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let days = match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if leap_year => 29,
-        2 => 28,
-        _ => return false,
-    };
-    if day == 0 || day > days || hour > 23 || minute > 59 || second > 59 {
-        return false;
-    }
-
-    let mut zone = 19;
-    if bytes.get(zone) == Some(&b'.') {
-        zone += 1;
-        let fraction_start = zone;
-        while bytes.get(zone).is_some_and(u8::is_ascii_digit) {
-            zone += 1;
-        }
-        if zone == fraction_start {
-            return false;
-        }
-    }
-    match bytes.get(zone..) {
-        Some([b'Z' | b'z']) => true,
-        Some([b'+' | b'-', _, _, b':', _, _]) => {
-            decimal(bytes, zone + 1, 2).is_some_and(|value| value <= 23)
-                && decimal(bytes, zone + 4, 2).is_some_and(|value| value <= 59)
-        }
-        _ => false,
-    }
-}
-
-fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
-    let digits = bytes.get(start..start.checked_add(len)?)?;
-    digits.iter().try_fold(0_u32, |value, digit| {
-        digit
-            .is_ascii_digit()
-            .then(|| value * 10 + u32::from(*digit - b'0'))
-    })
 }
 
 fn begin_snapshot(public: &Path, run_id: &str, path: &Path) -> Result<Vec<u8>, UpstrokeError> {
@@ -1343,25 +449,155 @@ fn opt(value: &Option<String>) -> String {
 fn scalar<T: ToString>(value: Option<T>) -> String {
     value.map(|v| v.to_string()).unwrap_or_default()
 }
-fn key_text(key: &AttemptKey) -> String {
-    format!("task `{}`, attempt {}, rung {}", key.0, key.1, key.2)
-}
-fn bad_join(path: &Path, task: &str, source: &str) -> UpstrokeError {
-    UpstrokeError::EventLog {
-        path: path.to_owned(),
-        message: format!("attempt task `{task}` is absent from {source}"),
+fn validate_settlement(
+    path: &Path,
+    key: &AttemptKey,
+    start_index: usize,
+    start_profile: &str,
+    start: &events::AttemptStarted,
+    settlement: &Settlement<'_>,
+) -> Result<(), UpstrokeError> {
+    if settlement.index <= start_index {
+        return invalid(
+            path,
+            format!("settlement appears before its start for {}", key_text(key)),
+        );
+    }
+    if settlement.profile != start_profile
+        || settlement.record.attempt != key.1
+        || settlement.record.tier != start.tier
+        || settlement.record.model != start.model
+        || settlement.record.pool != start.pool
+    {
+        return invalid(
+            path,
+            format!("mismatched settlement identity for {}", key_text(key)),
+        );
+    }
+
+    let failure_kind = settlement
+        .record
+        .failure
+        .as_ref()
+        .map(|failure| failure.kind);
+    let failure_origin = settlement
+        .record
+        .failure
+        .as_ref()
+        .map(|failure| failure.origin);
+    let outage = matches!(
+        (failure_kind, failure_origin),
+        (
+            Some(FailureKind::RateLimited | FailureKind::ReviewUnavailable),
+            _
+        ) | (Some(FailureKind::Timeout), Some(FailureOrigin::Reviewer))
+    );
+    if let Some(transition) = settlement.transition {
+        let valid = match transition {
+            events::AttemptTransition::Retry(_) | events::AttemptTransition::Escalate(_) => {
+                failure_kind.is_some()
+            }
+            events::AttemptTransition::Defer(_) => outage,
+            events::AttemptTransition::Fail(data) => failure_kind == Some(data.kind),
+        };
+        if !valid {
+            return invalid(
+                path,
+                format!("invalid atomic attempt transition for {}", key_text(key)),
+            );
+        }
+    }
+    if let Some(parking) = settlement.parking {
+        let associated = parking.question.affected_tasks.len() == 1
+            && parking.question.affected_tasks[0].as_str() == key.0;
+        let semantics = match parking.question.kind {
+            crate::ir::QuestionKind::Clarify => {
+                failure_kind == Some(FailureKind::NeedsHuman)
+                    && settlement.transition.is_none()
+                    && parking.refund_attempt
+            }
+            crate::ir::QuestionKind::ApproveSpend => {
+                matches!(
+                    settlement.transition,
+                    Some(events::AttemptTransition::Escalate(_))
+                ) && !parking.refund_attempt
+            }
+            crate::ir::QuestionKind::Unblock
+                if matches!(
+                    failure_kind,
+                    Some(FailureKind::ReviewInputTooLarge | FailureKind::ReviewInputOpaque)
+                ) =>
+            {
+                failure_origin == Some(FailureOrigin::Reviewer)
+                    && settlement.transition.is_none()
+                    && !parking.refund_attempt
+            }
+            crate::ir::QuestionKind::Unblock if outage => {
+                settlement.transition.is_none() && parking.refund_attempt
+            }
+            crate::ir::QuestionKind::Unblock => {
+                failure_kind.is_some() && settlement.transition.is_none() && !parking.refund_attempt
+            }
+            crate::ir::QuestionKind::Continue => false,
+        };
+        if !associated || !semantics {
+            return invalid(
+                path,
+                format!("invalid atomic policy parking for {}", key_text(key)),
+            );
+        }
+    }
+    match settlement.kind {
+        SettlementKind::Finished if failure_kind == Some(FailureKind::Interrupted) => invalid(
+            path,
+            format!(
+                "attempt_finished carries interruption semantics for {}",
+                key_text(key)
+            ),
+        ),
+        SettlementKind::Interrupted if failure_kind != Some(FailureKind::Interrupted) => invalid(
+            path,
+            format!(
+                "attempt_interrupted lacks an interrupted failure for {}",
+                key_text(key)
+            ),
+        ),
+        SettlementKind::Interrupted
+            if settlement
+                .record
+                .failure
+                .as_ref()
+                .map(|failure| failure.origin)
+                != Some(FailureOrigin::Worker) =>
+        {
+            invalid(
+                path,
+                format!(
+                    "attempt_interrupted is not attributed to the worker for {}",
+                    key_text(key)
+                ),
+            )
+        }
+        SettlementKind::Finished | SettlementKind::Interrupted => Ok(()),
     }
 }
-fn invalid<T>(path: &Path, message: String) -> Result<T, UpstrokeError> {
-    Err(UpstrokeError::EventLog {
-        path: path.to_owned(),
-        message,
+
+fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
+    let digits = bytes.get(start..start.checked_add(len)?)?;
+    digits.iter().try_fold(0_u32, |value, digit| {
+        digit
+            .is_ascii_digit()
+            .then(|| value * 10 + u32::from(*digit - b'0'))
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use super::format::{failure_kind, failure_projection, is_supported_rfc3339};
     use super::*;
+    use crate::events::AttemptRecord;
+    use crate::ir::{Effort, Task, TaskKind, Tier};
+    use crate::topology::events::{AttemptStarted4, TopologyEvent, TopologyEventBody};
     use crate::topology::registry::TaskKey;
     use serde_json::{Value, json};
     use std::collections::BTreeMap;

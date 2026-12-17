@@ -11,44 +11,79 @@ pub(super) const CLIPPY_GATE: &str = "cargo clippy --all-targets --all-features 
 pub(super) const CLIPPY_GATE_MACOS_CROSS: &str =
     "cargo clippy --target aarch64-apple-darwin --all-targets --all-features -- -D warnings";
 
-pub(super) const TEST_COMMAND: &str = "cargo test --all-targets --all-features";
-
-pub(super) const TEST_SHARD_COMMAND: &str =
-    "cargo test --all-targets --all-features -- ${{ matrix.tests }}";
-
 pub(super) const WINDOWS_BUILD_WITNESS: &str = "cargo build --all-targets --all-features";
 
 pub(super) const GIT_IDENTITY_SCRIPT: &str = "git config --global user.email \"ci@upstroke.local\"\ngit config --global user.name \"upstroke CI\"\n";
 
-pub(super) const TEST_SCRIPTS: [&str; 4] = [
-    GIT_IDENTITY_SCRIPT,
-    TEST_SHARD_COMMAND,
-    HOST_ACCEPTANCE_CAPTURE,
-    CAPABILITY_OBSERVATION,
-];
+pub(super) const INSTALL_NEXTEST_LINUX: &str = r#"set -euo pipefail
+mkdir -p "$RUNNER_TEMP/nextest-bin"
+archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum -c -
+tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+rm -f "$archive"
+"#;
 
-pub(super) const TEST_WINDOWS_HOSTED_SCRIPTS: [&str; 4] = [
-    GIT_IDENTITY_SCRIPT,
-    WINDOWS_SHARD_WITNESS,
-    HOST_ACCEPTANCE_WINDOWS_CAPTURE,
-    CAPABILITY_WINDOWS_OBSERVATION,
-];
+pub(super) const INSTALL_NEXTEST_MACOS: &str = r#"set -euo pipefail
+mkdir -p "$RUNNER_TEMP/nextest-bin"
+archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+echo "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8  $archive" | shasum -a 256 -c -
+tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+rm -f "$archive"
+"#;
+
+pub(super) const INSTALL_NEXTEST_WINDOWS: &str = r#"$dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+$archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
+curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
+$hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
+Expand-Archive -Path $archive -DestinationPath $dir -Force
+Remove-Item -Force $archive
+"#;
+
+pub(super) const RECORD_RUST_VERSION_STEP_ID: &str = "rust-version";
+pub(super) const RUST_VERSION_OUTPUT_EXPR: &str = "${{ steps.rust-version.outputs.version }}";
+pub(super) const RECORD_RUST_VERSION_SCRIPT: &str = r#"v="$(rustc --version | awk '{print $2}')"
+case "$v" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+esac
+echo "version=$v" >> "$GITHUB_OUTPUT"
+"#;
+
+pub(super) const BUILD_ARCHIVE_LINUX: &str = "\"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest archive --all-targets --all-features --archive-file \"$RUNNER_TEMP/upstroke-tests-linux.tar.zst\"\n";
+
+pub(super) const BUILD_ARCHIVE_MACOS: &str = "\"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest archive --all-targets --all-features --archive-file \"$RUNNER_TEMP/upstroke-tests-macos.tar.zst\"\n";
+
+pub(super) const BUILD_ARCHIVE_WINDOWS: &str = r#"$rustc = ((cargo rustc -q --lib -- --version) | Out-String).Trim(); $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
+if ($rustc -notmatch '^rustc 1\.97\.1 ' -or $path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the suite would build on '$rustc' (Cargo's compiler), '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
+& (Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe') nextest archive --all-targets --all-features --archive-file (Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst')
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+"#;
+
+pub(super) const RUN_SHARD_LINUX: &str = "\"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest run --profile ci --archive-file \"$RUNNER_TEMP/upstroke-tests-linux.tar.zst\" --workspace-remap \"$GITHUB_WORKSPACE\" --partition \"count:${{ matrix.partition }}\"\n";
+
+pub(super) const RUN_SHARD_MACOS: &str = "\"$RUNNER_TEMP/nextest-bin/cargo-nextest\" nextest run --profile ci --archive-file \"$RUNNER_TEMP/upstroke-tests-macos.tar.zst\" --workspace-remap \"$GITHUB_WORKSPACE\" --partition \"count:${{ matrix.partition }}\"\n";
 
 pub(super) const WINDOWS_TEST_FLOOR: u32 = 1700;
+pub(super) const WINDOWS_SHARD_COUNT: usize = 16;
+pub(super) const WINDOWS_SHARD_FLOOR: u32 = 107;
 
-pub(super) const WINDOWS_SHARD_WITNESS: &str = r#"$rustc = ((cargo rustc -q --lib -- --version) | Out-String).Trim(); $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
-if ($rustc -notmatch '^rustc 1\.97\.1 ' -or $path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the suite would run on '$rustc' (Cargo's compiler), '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
-$out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $built = Join-Path $env:RUNNER_TEMP 'suite-build.json'
-$build = Start-Process -FilePath cargo -ArgumentList 'test --all-targets --all-features --no-run --message-format=json-render-diagnostics' -NoNewWindow -PassThru -RedirectStandardOutput $built -RedirectStandardError $err; $null = $build.Handle; $build.WaitForExit(); $code = $build.ExitCode
-if ($code -ne 0) { try { Get-Content $err } catch { "reading the build's errors failed: $_" }; exit $code }
-$harnesses = @(Get-Content $built | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -ceq 'compiler-artifact' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable }); if ($harnesses.Count -eq 0) { throw "Cargo built no test harness, so this shard would run nothing" }
-$env:RUSTC_BOOTSTRAP = '1'; foreach ($h in $harnesses) { $suite = Start-Process -FilePath $h -ArgumentList '${{ matrix.tests }} -Z unstable-options --report-time' -NoNewWindow -PassThru -RedirectStandardOutput "$out.part" -RedirectStandardError "$err.part"; $null = $suite.Handle; $suite.WaitForExit(); $code = $suite.ExitCode; try { Get-Content "$out.part" | Add-Content $out } catch { "copying the output of $h failed: $_"; if ($code -eq 0) { throw } }; try { Get-Content "$err.part" | Add-Content $err } catch { "copying the errors of $h failed: $_"; if ($code -eq 0) { throw } }; if ($code -ne 0) { break } }
-try { Get-Content $err; $log = Get-Content $out; $log; $left = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'upstroke%'"); foreach ($p in $left) { "left running after the suite: pid $($p.ProcessId): $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
+pub(super) const WINDOWS_SHARD_WITNESS: &str = r#"$path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
+if ($path_rustc -notmatch '^rustc 1\.97\.1 ' -or $cargo -notmatch '^cargo 1\.97\.1 ') { throw "the shard would run on '$path_rustc' (PATH's rustc) and '$cargo', not the image's 1.97.1: a compiler was chosen by something other than this workflow" }
+$out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $nextest = Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe'; $archive = Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst'
+$suite = Start-Process -FilePath $nextest -ArgumentList "nextest run --profile ci --color never --archive-file `"$archive`" --workspace-remap `"$env:GITHUB_WORKSPACE`" --partition count:${{ matrix.partition }}" -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; $null = $suite.Handle; $suite.WaitForExit(); $code = $suite.ExitCode
+try { $out_log = @(Get-Content $out); $err_log = @(Get-Content $err); $out_log; $err_log; $left = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'upstroke%'"); foreach ($p in $left) { "left running after the suite: pid $($p.ProcessId): $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
 catch { if ($code -ne 0) { "reading the suite's output or listing the processes it left failed: $_" } else { throw } }
 if ($code -ne 0) { exit $code }
 if ($left.Count -gt 0) { throw "$($left.Count) test process(es) outlived the suite, listed above: a test leaves a process running, which would hold this step open" }
-$passed = [int](($log | Select-String -Pattern '^test result: ok\. (\d+) passed' | ForEach-Object { [int]$_.Matches[0].Groups[1].Value } | Measure-Object -Sum).Sum)
-if ($passed -lt ${{ matrix.floor }}) { throw "shard ${{ matrix.shard }} reported $passed passing tests, below its floor of ${{ matrix.floor }}: Cargo compiled the harnesses and executed almost none of this shard's tests" }
+$summary = @($err_log | Select-String -Pattern 'Summary \[[^\]]+\]\s+\d+ tests? run:\s+(\d+) passed')
+if ($summary.Count -ne 1) { throw "shard ${{ matrix.shard }} produced $($summary.Count) nextest summary lines, expected 1" }
+$passed = [int]$summary[0].Matches[0].Groups[1].Value
+if ($passed -lt ${{ matrix.floor }}) { throw "shard ${{ matrix.shard }} reported $passed passing tests, below its floor of ${{ matrix.floor }}: nextest executed too few of this shard's tests" }
 "shard ${{ matrix.shard }} reported $passed passing tests; its floor is ${{ matrix.floor }}"
 "#;
 
@@ -125,6 +160,11 @@ pub(super) const GATE_SCRIPTS: [&str; 9] = [
     SHELL_GATES[4],
 ];
 
+pub(super) const UPLOAD_ARTIFACT_ACTION: &str =
+    "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02";
+pub(super) const DOWNLOAD_ARTIFACT_ACTION: &str =
+    "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093";
+
 pub(super) const PINNED_ACTIONS: [&str; 4] = [
     "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
     "dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c",
@@ -132,7 +172,7 @@ pub(super) const PINNED_ACTIONS: [&str; 4] = [
     "actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1",
 ];
 
-pub(super) const ACTION_INPUTS: [(&str, &[&str]); 4] = [
+pub(super) const ACTION_INPUTS: [(&str, &[&str]); 6] = [
     ("actions/checkout@", &[]),
     (
         "dtolnay/rust-toolchain@",
@@ -140,6 +180,11 @@ pub(super) const ACTION_INPUTS: [(&str, &[&str]); 4] = [
     ),
     ("Swatinem/rust-cache@", &[]),
     ("actions/setup-python@", &["python-version"]),
+    (
+        "actions/upload-artifact@",
+        &["compression-level", "name", "path", "retention-days"],
+    ),
+    ("actions/download-artifact@", &["name", "path"]),
 ];
 
 pub(super) const TOOLCHAIN_COMPONENTS: [&str; 2] = ["clippy", "rustfmt, clippy"];
@@ -150,309 +195,118 @@ pub(super) const GOLDEN_IMAGE_TOOLCHAIN: &str = "1.97.1";
 
 pub(super) const TEST_WINDOWS_PLATFORM: &str = "windows-latest";
 
+pub(super) const BUILD_TESTS_WINDOWS_JOB: &str = "build-tests-windows";
 pub(super) const TEST_WINDOWS_HOSTED_JOB: &str = "test-windows-hosted";
 pub(super) const TEST_WINDOWS_HOSTED_NAME: &str = "test (windows-latest, ${{ matrix.shard }})";
-pub(super) const TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES: i64 = 40;
+pub(super) const TEST_WINDOWS_HOSTED_TIMEOUT_MINUTES: i64 = 25;
 pub(super) const CACHE_ACTION: &str = "Swatinem/rust-cache@";
 
-pub(super) const WINDOWS_SHARD_FILTERS: [&[&str]; 21] = [
-    &[
-        "engine::topology::coordinator::tests::a_review_v",
-        "engine::topology::coordinator::tests::a_reg",
-        "engine::topology::recover::tests::a_t",
-        "engine::topology::dispatch::",
-        "engine::tests::a_n",
-        "engine::tests::r",
-    ],
-    &[
-        "engine::topology::coordinator::tests::d",
-        "engine::topology::recover::tests::f",
-        "engine::topology::integrate::",
-        "workspace_manager::tests::e",
-        "workspace_manager::tests::n",
-        "engine::tests::a_t",
-    ],
-    &[
-        "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner",
-        "workspace_manager::tests::c",
-        "engine::tests::a_r",
-        "runner::host::",
-        "agent::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_f",
-        "engine::topology::recover::tests::a_kill_af",
-        "engine::topology::coordinator::tests::a_pu",
-        "engine::topology::coordinator::tests::a_v",
-        "engine::topology::coordinator::tests::t",
-        "workspace::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_ref",
-        "engine::topology::recover::tests::a_kill_b",
-        "engine::topology::recover::tests::a_c",
-        "engine::topology::run::",
-        "runner::container::",
-        "runner::contract::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_review_i",
-        "engine::topology::coordinator::tests::h",
-        "engine::topology::recover::tests::a_f",
-        "engine::topology::recover::tests::a_g",
-        "engine::tests::a_b",
-        "engine::tests::a_p",
-    ],
-    &[
-        "effects::tests::the_production_code_region_contains_the_truncated_one",
-        "engine::topology::coordinator::tests::interleaving::e",
-        "engine::topology::recover::tests::a_kill_at",
-        "engine::topology::recover::tests::r",
-        "engine::topology::coverage::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::o",
-        "engine::topology::coordinator::tests::r",
-        "engine::topology::recover::tests::a_r",
-        "engine::tests::a_d",
-        "engine::tests::a_g",
-        "engine::tests::at",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_sy",
-        "engine::topology::recover::tests::an",
-        "workspace_manager::tests::a",
-        "engine::tests::e",
-        "engine::tests::f",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_r",
-        "engine::topology::coordinator::tests::a_sh",
-        "engine::topology::coordinator::tests::a_l",
-        "engine::topology::candidate::",
-        "engine::tests::a_f",
-    ],
-    &[
-        "effects::tests::every_fence_of_a_governed_lint_forbids_wherever_forbid_would_compile",
-        "engine::topology::coordinator::tests::a_ge",
-        "engine::topology::coordinator::tests::a_st",
-        "engine::topology::coordinator::tests::an",
-        "engine::tests::a_s",
-    ],
-    &[
-        "engine::topology::coordinator::tests::independent_tasks_dispatch_together_and_keep_per_key_projections_under_every_seed",
-        "engine::topology::coordinator::tests::a_h",
-        "engine::topology::coordinator::tests::ap",
-        "engine::topology::recover::tests::k",
-        "engine::tests::s",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_ret",
-        "engine::topology::coordinator::tests::l",
-        "engine::topology::finalize::",
-        "workspace_manager::tests::t",
-        "engine::tests::l",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_v",
-        "engine::topology::coordinator::tests::interleaving::s",
-        "engine::topology::coordinator::tests::p",
-        "engine::tests::a_k",
-        "engine::tests::an",
-    ],
-    &[
-        "engine::topology::coordinator::tests::interleaving::r",
-        "engine::topology::coordinator::tests::ad",
-        "engine::topology::recover::tests::s",
-        "workspace_manager::tests::s",
-        "engine::tests::a_l",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_an",
-        "engine::topology::coordinator::tests::a_d",
-        "engine::topology::coordinator::tests::c",
-        "engine::topology::recover::tests::p",
-        "topology::census::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_g",
-        "engine::topology::coordinator::tests::interleaving::i",
-        "engine::topology::coordinator::tests::a_pa",
-        "engine::topology::attempt::",
-        "engine::tests::o",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_c",
-        "engine::topology::coordinator::tests::a_c",
-        "engine::topology::coordinator::tests::s",
-        "engine::topology::recover::tests::t",
-        "workspace_manager::tests::r",
-    ],
-    &[
-        "effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree",
-        "engine::topology::coordinator::tests::interleaving::a",
-        "engine::topology::coordinator::tests::a_f",
-        "engine::topology::coordinator::tests::a_k",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_res",
-        "engine::topology::coordinator::tests::a_ga",
-        "engine::topology::recover::tests::a_kill_i",
-        "engine::topology::ledger::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_p",
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_s",
-        "engine::topology::coordinator::tests::e",
-        "engine::tests::a_c",
-        "engine::tests::t",
-    ],
-];
-
-pub(super) const WINDOWS_SHARD_FLOORS: [u32; 22] = [
-    29, 20, 163, 40, 165, 19, 26, 29, 85, 29, 23, 13, 27, 24, 13, 26, 31, 28, 10, 14, 25, 861,
-];
-
-pub(super) const MACOS_SHARD_FILTERS: [&[&str]; 11] = [
-    &[
-        "engine::topology::coordinator::tests::interleaving::r",
-        "engine::topology::coordinator::tests::a_pa",
-        "engine::topology::coordinator::tests::r",
-        "workspace_manager::tests::r",
-        "workspace_manager::tests::t",
-        "engine::tests::s",
-    ],
-    &[
-        "engine::topology::coordinator::tests::interleaving::e",
-        "engine::topology::coordinator::tests::a_r",
-        "engine::topology::integrate::",
-        "workspace_manager::tests::s",
-        "engine::tests::a_s",
-        "engine::tests::f",
-    ],
-    &[
-        "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner",
-        "engine::topology::coordinator::tests::a_s",
-        "engine::topology::coordinator::tests::ap",
-        "engine::topology::candidate::",
-        "engine::topology::coverage::",
-        "engine::tests::a_k",
-    ],
-    &[
-        "effects::tests::every_test_the_container_fault_row_names_is_a_test_in_this_tree",
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_a_",
-        "engine::topology::coordinator::tests::a_c",
-        "engine::topology::coordinator::tests::c",
-        "engine::topology::coordinator::tests::t",
-        "workspace::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_k",
-        "engine::topology::coordinator::tests::a_v",
-        "engine::topology::coordinator::tests::o",
-        "engine::topology::recover::tests::a_",
-        "engine::tests::l",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_d",
-        "engine::topology::coordinator::tests::a_h",
-        "workspace_manager::tests::e",
-        "engine::topology::ledger::",
-        "topology::census::",
-        "engine::tests::r",
-    ],
-    &[
-        "engine::topology::coordinator::tests::interleaving::a",
-        "engine::topology::recover::tests::an",
-        "engine::topology::recover::tests::k",
-        "engine::topology::dispatch::",
-        "engine::tests::a_t",
-        "engine::tests::t",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_g",
-        "engine::topology::run::",
-        "runner::container::",
-        "engine::tests::a_l",
-        "engine::tests::a_p",
-        "engine::tests::an",
-    ],
-    &[
-        "engine::topology::coordinator::tests::interleaving::s",
-        "engine::topology::coordinator::tests::an",
-        "engine::topology::recover::tests::t",
-        "workspace_manager::tests::c",
-        "workspace_manager::tests::n",
-        "engine::tests::a_r",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_pipeline_is_served_while_an",
-        "engine::topology::attempt::",
-        "workspace_manager::tests::a",
-        "engine::tests::a_c",
-        "engine::tests::a_d",
-        "engine::tests::a_f",
-    ],
-    &[
-        "engine::topology::coordinator::tests::interleaving::i",
-        "engine::topology::coordinator::tests::a_f",
-        "engine::topology::coordinator::tests::a_g",
-        "engine::tests::a_b",
-        "runner::contract::",
-    ],
-];
-
-pub(super) const LINUX_SHARD_FILTERS: [&[&str]; 4] = [
-    &[
-        "effects::tests::every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner",
-        "engine::topology::coordinator::tests::interleaving::",
-        "engine::topology::recover::",
-        "workspace_manager::tests::s",
-        "workspace::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_g",
-        "engine::topology::coordinator::tests::a_r",
-        "workspace_manager::tests::t",
-        "runner::contract::",
-        "topology::census::",
-    ],
-    &[
-        "engine::topology::attempt::",
-        "workspace_manager::tests::r",
-        "runner::container::",
-        "engine::tests::",
-    ],
-    &[
-        "engine::topology::coordinator::tests::a_p",
-        "engine::topology::coordinator::tests::a_s",
-        "workspace_manager::tests::a",
-        "workspace_manager::tests::e",
-        "workspace_manager::tests::n",
-    ],
+pub(super) const TEST_WINDOWS_HOSTED_SCRIPTS: [&str; 3] = [
+    GIT_IDENTITY_SCRIPT,
+    INSTALL_NEXTEST_WINDOWS,
+    WINDOWS_SHARD_WITNESS,
 ];
 
 pub(super) const TEST_JOB_NAME: &str = "test (${{ matrix.leg }})";
-pub(super) const TEST_TIMEOUT_MINUTES: i64 = 30;
+pub(super) const TEST_TIMEOUT_MINUTES: i64 = 20;
+
+pub(super) struct BuildJob {
+    pub(super) id: &'static str,
+    pub(super) name: &'static str,
+    pub(super) runner: &'static str,
+    pub(super) toolchain: &'static str,
+    pub(super) outputs_rust_version: bool,
+    pub(super) timeout_minutes: i64,
+    pub(super) install_nextest: &'static str,
+    pub(super) build_archive: &'static str,
+    pub(super) capture: &'static str,
+    pub(super) observation: &'static str,
+    pub(super) artifact_name: &'static str,
+    pub(super) artifact_path: &'static str,
+    pub(super) step_env: [(&'static str, &'static str); 1],
+}
+
+pub(super) const BUILD_JOBS: [BuildJob; 3] = [
+    BuildJob {
+        id: "build-tests-linux",
+        name: "build-tests (ubuntu-latest)",
+        runner: "ubuntu-latest",
+        toolchain: STABLE_TOOLCHAIN,
+        outputs_rust_version: true,
+        timeout_minutes: 20,
+        install_nextest: INSTALL_NEXTEST_LINUX,
+        build_archive: BUILD_ARCHIVE_LINUX,
+        capture: HOST_ACCEPTANCE_CAPTURE,
+        observation: CAPABILITY_OBSERVATION,
+        artifact_name: "upstroke-tests-linux",
+        artifact_path: "${{ runner.temp }}/upstroke-tests-linux.tar.zst",
+        step_env: [(TEMP_FOLDS_CASE_KEY, "")],
+    },
+    BuildJob {
+        id: "build-tests-macos",
+        name: "build-tests (macos-latest)",
+        runner: "macos-latest",
+        toolchain: STABLE_TOOLCHAIN,
+        outputs_rust_version: true,
+        timeout_minutes: 25,
+        install_nextest: INSTALL_NEXTEST_MACOS,
+        build_archive: BUILD_ARCHIVE_MACOS,
+        capture: HOST_ACCEPTANCE_CAPTURE,
+        observation: CAPABILITY_OBSERVATION,
+        artifact_name: "upstroke-tests-macos",
+        artifact_path: "${{ runner.temp }}/upstroke-tests-macos.tar.zst",
+        step_env: [(TEMP_FOLDS_CASE_KEY, "1")],
+    },
+    BuildJob {
+        id: BUILD_TESTS_WINDOWS_JOB,
+        name: "build-tests (windows-latest)",
+        runner: TEST_WINDOWS_PLATFORM,
+        toolchain: GOLDEN_IMAGE_TOOLCHAIN,
+        outputs_rust_version: false,
+        timeout_minutes: 25,
+        install_nextest: INSTALL_NEXTEST_WINDOWS,
+        build_archive: BUILD_ARCHIVE_WINDOWS,
+        capture: HOST_ACCEPTANCE_WINDOWS_CAPTURE,
+        observation: CAPABILITY_WINDOWS_OBSERVATION,
+        artifact_name: "upstroke-tests-windows",
+        artifact_path: "${{ runner.temp }}/upstroke-tests-windows.tar.zst",
+        step_env: [(TEMP_FOLDS_CASE_KEY, "1")],
+    },
+];
 
 pub(super) struct TestJob {
     pub(super) id: &'static str,
+    pub(super) build_job: &'static str,
     pub(super) runner: &'static str,
-    pub(super) filters: &'static [&'static [&'static str]],
+    pub(super) toolchain: &'static str,
+    pub(super) shards: usize,
+    pub(super) install_nextest: &'static str,
+    pub(super) artifact_name: &'static str,
+    pub(super) run_shard: &'static str,
     pub(super) step_env: [(&'static str, &'static str); 1],
 }
 
 pub(super) const TEST_JOBS: [TestJob; 2] = [
     TestJob {
         id: "test-linux",
+        build_job: "build-tests-linux",
         runner: "ubuntu-latest",
-        filters: &LINUX_SHARD_FILTERS,
+        toolchain: "${{ needs.build-tests-linux.outputs.rust_version }}",
+        shards: 4,
+        install_nextest: INSTALL_NEXTEST_LINUX,
+        artifact_name: "upstroke-tests-linux",
+        run_shard: RUN_SHARD_LINUX,
         step_env: [(TEMP_FOLDS_CASE_KEY, "")],
     },
     TestJob {
         id: "test-macos",
+        build_job: "build-tests-macos",
         runner: "macos-latest",
-        filters: &MACOS_SHARD_FILTERS,
+        toolchain: "${{ needs.build-tests-macos.outputs.rust_version }}",
+        shards: 8,
+        install_nextest: INSTALL_NEXTEST_MACOS,
+        artifact_name: "upstroke-tests-macos",
+        run_shard: RUN_SHARD_MACOS,
         step_env: [(TEMP_FOLDS_CASE_KEY, "1")],
     },
 ];
@@ -514,7 +368,7 @@ if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "findings_only" ]];
     echo "FINDINGS_GATES did not succeed: $FINDINGS_GATES_RESULT" >&2
     failed=1
   fi
-  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV BUILD_TESTS_LINUX BUILD_TESTS_MACOS BUILD_TESTS_WINDOWS TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
     result_var="${gate}_RESULT"
     result="${!result_var}"
     if [[ "$result" != "skipped" && "$result" != "success" ]]; then
@@ -523,7 +377,7 @@ if [[ "$EVENT_NAME" == "pull_request" && "$CLASSIFY_MODE" == "findings_only" ]];
     fi
   done
 else
-  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
+  for gate in LINT LINT_WINDOWS LINT_MACOS MSRV BUILD_TESTS_LINUX BUILD_TESTS_MACOS BUILD_TESTS_WINDOWS TEST_LINUX TEST_MACOS TEST_WINDOWS_HOSTED; do
     result_var="${gate}_RESULT"
     result="${!result_var}"
     if [[ "$result" != "success" ]]; then
@@ -538,7 +392,19 @@ exit "$failed"
 pub(super) const GATE_JOB_FIELDS: [&str; 6] =
     ["if", "name", "needs", "runs-on", "steps", "timeout-minutes"];
 
+pub(super) const BUILD_TESTS_UNIX_JOB_FIELDS: [&str; 7] = [
+    "if",
+    "name",
+    "needs",
+    "outputs",
+    "runs-on",
+    "steps",
+    "timeout-minutes",
+];
+
 pub(super) const STEP_FIELDS: [&str; 5] = ["name", "run", "shell", "uses", "with"];
+
+pub(super) const RECORD_RUST_VERSION_STEP_FIELDS: [&str; 4] = ["id", "name", "run", "shell"];
 
 pub(super) const TEMP_FOLDS_CASE_KEY: &str = "UPSTROKE_TEST_TEMP_FOLDS_CASE";
 

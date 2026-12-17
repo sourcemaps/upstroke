@@ -1,10 +1,13 @@
 name: Release
 
 # Tag-driven, like a NuGet release: `git tag v0.1.0 && git push origin v0.1.0`.
-# Nothing publishes on an ordinary push.
+# Manual `workflow_dispatch` runs the full verify, test, and binary packaging
+# pipeline in publish-disabled dry-run mode without publishing to GitHub
+# Releases, crates.io, Homebrew, or winget.
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch: {}
 
 permissions:
   contents: read
@@ -15,10 +18,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
 
 jobs:
-  # Refuse early if the tag and Cargo.toml disagree — a crates.io version
-  # number can never be reused, so publishing the wrong one is unrecoverable.
+  # Refuse early if a release tag is not reachable from master or disagrees with
+  # Cargo.toml — a crates.io version number can never be reused, so publishing
+  # the wrong one is unrecoverable. On `workflow_dispatch`, verify runs in
+  # publish-disabled dry-run mode and skips tag-specific checks.
   verify:
     name: Release / verify
     runs-on: ubuntu-latest
@@ -29,27 +35,39 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Require a commit from protected mainline
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         shell: bash
         run: |
-          git fetch --no-tags origin master:refs/remotes/origin/master
+          set -euo pipefail
+          git rev-parse --verify --quiet refs/remotes/origin/master >/dev/null || git fetch --no-tags origin master:refs/remotes/origin/master
           if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/master; then
             echo "release tag must point to a commit reachable from master" >&2
             exit 1
           fi
 
       - id: check
-        name: Match tag to manifest version
+        name: Verify manifest version
         shell: bash
         run: |
-          tag="${GITHUB_REF_NAME#v}"
-          manifest=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
-          if [ "$tag" != "$manifest" ]; then
-            echo "tag v$tag does not match Cargo.toml version $manifest" >&2
+          set -euo pipefail
+          manifest="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])')"
+          if [[ -z "$manifest" || "$manifest" =~ [[:space:]] ]]; then
+            echo "Cargo.toml [package].version must be a non-empty version string" >&2
             exit 1
           fi
-          echo "version=$tag" >> "$GITHUB_OUTPUT"
+          if [[ "$GITHUB_EVENT_NAME" == "push" && "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [[ "$tag" != "$manifest" ]]; then
+              echo "tag v$tag does not match Cargo.toml version $manifest" >&2
+              exit 1
+            fi
+          else
+            echo "workflow_dispatch dry-run mode (event=${GITHUB_EVENT_NAME}, ref=${GITHUB_REF}): skipping tag-equality check; manifest version is $manifest"
+          fi
+          echo "version=$manifest" >> "$GITHUB_OUTPUT"
 
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
@@ -57,62 +75,900 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - run: bash .github/scripts/test-release-record.sh
 
-  # Never ship a tag that does not pass its own gates.
-  test:
-    name: Release / test (${{ matrix.os }})
+  # Build-once + zero-compile cargo-nextest sharding across all four native test
+  # platforms (Linux musl x64, Linux musl arm64, macOS, Windows). Never ship a
+  # tag that does not pass its own gates.
+  build-tests-linux-musl-x64:
+    name: Release / build-tests (x86_64-unknown-linux-musl)
     needs: verify
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    strategy:
-      matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: |
+          components: clippy
+          targets: x86_64-unknown-linux-musl
+
+      - name: Record Rust version
+        id: rust-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(rustc --version | awk '{print $2}')"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Configure git identity
+        shell: bash
+        run: |
           git config --global user.email "ci@upstroke.local"
           git config --global user.name "upstroke CI"
-      - run: cargo test --all-targets
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Build test archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/nextest-musl.toml" <<'TOML'
+          [profile.default]
+          archive.include = [
+              { path = "x86_64-unknown-linux-musl/debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+              { path = "x86_64-unknown-linux-musl/debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+              { path = "debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+              { path = "debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+          ]
+
+          [profile.ci]
+          fail-fast = false
+          status-level = "pass"
+          final-status-level = "slow"
+          slow-timeout = { period = "60s", terminate-after = 10 }
+          leak-timeout = "5s"
+          TOML
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest archive --locked --target x86_64-unknown-linux-musl --all-targets --all-features --config-file "$RUNNER_TEMP/nextest-musl.toml" --archive-file "$RUNNER_TEMP/upstroke-tests-linux-musl-x64.tar.zst"
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-linux-musl-x64
+          path: ${{ runner.temp }}/upstroke-tests-linux-musl-x64.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-linux-musl-x64:
+    name: Release / test (${{ matrix.leg }})
+    needs: [verify, build-tests-linux-musl-x64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: "x86_64-unknown-linux-musl, 1 of 4"
+            partition: "1/4"
+          - leg: "x86_64-unknown-linux-musl, 2 of 4"
+            partition: "2/4"
+          - leg: "x86_64-unknown-linux-musl, 3 of 4"
+            partition: "3/4"
+          - leg: "x86_64-unknown-linux-musl, 4 of 4"
+            partition: "4/4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-linux-musl-x64.outputs.rust_version }}
+          components: clippy
+          targets: x86_64-unknown-linux-musl
+
+      - name: Configure git identity
+        shell: bash
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-unknown-linux-gnu.tar.gz"
+          echo "4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-linux-musl-x64
+          path: ${{ runner.temp }}
+
+      - name: Run test shard
+        shell: bash
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: ""
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest run --profile ci --archive-file "$RUNNER_TEMP/upstroke-tests-linux-musl-x64.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "count:${{ matrix.partition }}"
+
+  build-tests-linux-musl-arm64:
+    name: Release / build-tests (aarch64-unknown-linux-musl)
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: aarch64-unknown-linux-musl
+
+      - name: Record Rust version
+        id: rust-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(rustc --version | awk '{print $2}')"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Configure git identity
+        shell: bash
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-aarch64-unknown-linux-gnu.tar.gz"
+          echo "991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Build test archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/nextest-musl.toml" <<'TOML'
+          [profile.default]
+          archive.include = [
+              { path = "aarch64-unknown-linux-musl/debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+              { path = "aarch64-unknown-linux-musl/debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+              { path = "debug/deps", relative-to = "target", depth = 1, on-missing = "ignore" },
+              { path = "debug/build", relative-to = "target", depth = "infinite", on-missing = "ignore" },
+          ]
+
+          [profile.ci]
+          fail-fast = false
+          status-level = "pass"
+          final-status-level = "slow"
+          slow-timeout = { period = "60s", terminate-after = 10 }
+          leak-timeout = "5s"
+          TOML
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest archive --locked --target aarch64-unknown-linux-musl --all-targets --all-features --config-file "$RUNNER_TEMP/nextest-musl.toml" --archive-file "$RUNNER_TEMP/upstroke-tests-linux-musl-arm64.tar.zst"
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-linux-musl-arm64
+          path: ${{ runner.temp }}/upstroke-tests-linux-musl-arm64.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-linux-musl-arm64:
+    name: Release / test (${{ matrix.leg }})
+    needs: [verify, build-tests-linux-musl-arm64]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: "aarch64-unknown-linux-musl, 1 of 4"
+            partition: "1/4"
+          - leg: "aarch64-unknown-linux-musl, 2 of 4"
+            partition: "2/4"
+          - leg: "aarch64-unknown-linux-musl, 3 of 4"
+            partition: "3/4"
+          - leg: "aarch64-unknown-linux-musl, 4 of 4"
+            partition: "4/4"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-linux-musl-arm64.outputs.rust_version }}
+          components: clippy
+          targets: aarch64-unknown-linux-musl
+
+      - name: Configure git identity
+        shell: bash
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-aarch64-unknown-linux-gnu.tar.gz"
+          echo "991bd6d0abb41769429936b95e3ae3f925e61a6098cc205d73aca3b1bffabe80  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-linux-musl-arm64
+          path: ${{ runner.temp }}
+
+      - name: Run test shard
+        shell: bash
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: ""
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest run --profile ci --archive-file "$RUNNER_TEMP/upstroke-tests-linux-musl-arm64.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "count:${{ matrix.partition }}"
+
+  build-tests-macos:
+    name: Release / build-tests (macos-latest)
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 25
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Record Rust version
+        id: rust-version
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(rustc --version | awk '{print $2}')"
+          case "$v" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "unexpected rustc version: $v" >&2; exit 1 ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Configure git identity
+        shell: bash
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+          echo "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Build test archive
+        shell: bash
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest archive --locked --all-targets --all-features --archive-file "$RUNNER_TEMP/upstroke-tests-macos.tar.zst"
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-macos
+          path: ${{ runner.temp }}/upstroke-tests-macos.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-macos:
+    name: Release / test (${{ matrix.leg }})
+    needs: [verify, build-tests-macos]
+    runs-on: macos-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: "macos-latest, 1 of 8"
+            partition: "1/8"
+          - leg: "macos-latest, 2 of 8"
+            partition: "2/8"
+          - leg: "macos-latest, 3 of 8"
+            partition: "3/8"
+          - leg: "macos-latest, 4 of 8"
+            partition: "4/8"
+          - leg: "macos-latest, 5 of 8"
+            partition: "5/8"
+          - leg: "macos-latest, 6 of 8"
+            partition: "6/8"
+          - leg: "macos-latest, 7 of 8"
+            partition: "7/8"
+          - leg: "macos-latest, 8 of 8"
+            partition: "8/8"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-macos.outputs.rust_version }}
+          components: clippy
+
+      - name: Configure git identity
+        shell: bash
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/nextest-bin"
+          archive="$RUNNER_TEMP/cargo-nextest.tar.gz"
+          curl -fsSL --retry 3 --retry-delay 2 -o "$archive" "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-universal-apple-darwin.tar.gz"
+          echo "0418664e66de28e13d9e2cf8c3e0db947b2f59c6d5133c593538aef4e23f4ca8  $archive" | shasum -a 256 -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP/nextest-bin" cargo-nextest
+          rm -f "$archive"
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-macos
+          path: ${{ runner.temp }}
+
+      - name: Run test shard
+        shell: bash
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+        run: |
+          "$RUNNER_TEMP/nextest-bin/cargo-nextest" nextest run --profile ci --archive-file "$RUNNER_TEMP/upstroke-tests-macos.tar.zst" --workspace-remap "$GITHUB_WORKSPACE" --partition "count:${{ matrix.partition }}"
+
+  build-tests-windows:
+    name: Release / build-tests (windows-latest)
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 25
+    outputs:
+      rust_version: ${{ steps.rust-version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+
+      - name: Configure git identity
+        shell: pwsh
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
+          Expand-Archive -Path $archive -DestinationPath $dir -Force
+          Remove-Item -Force $archive
+
+      - name: Verify compiler, record Rust version, and build test archive
+        id: rust-version
+        shell: pwsh
+        run: |
+          $rustc = ((cargo rustc -q --lib -- --version) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "cargo rustc --version failed (exit $LASTEXITCODE)" }
+          $path_rustc = ((rustc --version) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "rustc --version failed (exit $LASTEXITCODE)" }
+          $cargo = ((cargo --version) | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0) { throw "cargo --version failed (exit $LASTEXITCODE)" }
+          if (-not ($rustc -cmatch '^rustc ([0-9]+\.[0-9]+\.[0-9]+) ')) { throw "unexpected Cargo rustc version: '$rustc'" }
+          $ver = $Matches[1]
+          if (-not ($path_rustc -cmatch '^rustc ([0-9]+\.[0-9]+\.[0-9]+) ')) { throw "unexpected PATH rustc version: '$path_rustc'" }
+          $path_ver = $Matches[1]
+          if (-not ($cargo -cmatch '^cargo ([0-9]+\.[0-9]+\.[0-9]+) ')) { throw "unexpected PATH cargo version: '$cargo'" }
+          $cargo_ver = $Matches[1]
+          if ($ver -cne $path_ver -or $ver -cne $cargo_ver) { throw "compiler version mismatch: '$rustc' (Cargo's compiler), '$path_rustc' (PATH's rustc), and '$cargo' do not all match $ver" }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$ver"
+          & (Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe') nextest archive --locked --all-targets --all-features --archive-file (Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst')
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload test archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: upstroke-tests-windows
+          path: ${{ runner.temp }}/upstroke-tests-windows.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  test-windows:
+    name: Release / test (windows-latest, ${{ matrix.shard }})
+    needs: [verify, build-tests-windows]
+    runs-on: windows-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: "1 of 16"
+            partition: "1/16"
+            floor: 107
+          - shard: "2 of 16"
+            partition: "2/16"
+            floor: 107
+          - shard: "3 of 16"
+            partition: "3/16"
+            floor: 107
+          - shard: "4 of 16"
+            partition: "4/16"
+            floor: 107
+          - shard: "5 of 16"
+            partition: "5/16"
+            floor: 107
+          - shard: "6 of 16"
+            partition: "6/16"
+            floor: 107
+          - shard: "7 of 16"
+            partition: "7/16"
+            floor: 107
+          - shard: "8 of 16"
+            partition: "8/16"
+            floor: 107
+          - shard: "9 of 16"
+            partition: "9/16"
+            floor: 107
+          - shard: "10 of 16"
+            partition: "10/16"
+            floor: 107
+          - shard: "11 of 16"
+            partition: "11/16"
+            floor: 107
+          - shard: "12 of 16"
+            partition: "12/16"
+            floor: 107
+          - shard: "13 of 16"
+            partition: "13/16"
+            floor: 107
+          - shard: "14 of 16"
+            partition: "14/16"
+            floor: 107
+          - shard: "15 of 16"
+            partition: "15/16"
+            floor: 107
+          - shard: "16 of 16"
+            partition: "16/16"
+            floor: 107
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.build-tests-windows.outputs.rust_version }}
+          components: clippy
+
+      - name: Configure git identity
+        shell: pwsh
+        run: |
+          git config --global user.email "ci@upstroke.local"
+          git config --global user.name "upstroke CI"
+
+      - name: Install cargo-nextest
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'nextest-bin'
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          $archive = Join-Path $env:RUNNER_TEMP 'cargo-nextest.zip'
+          curl.exe -fsSL --retry 3 --retry-delay 2 -o $archive 'https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-x86_64-pc-windows-msvc.zip'
+          if ($LASTEXITCODE -ne 0) { throw "curl.exe failed to download cargo-nextest (exit $LASTEXITCODE)" }
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash.ToLowerInvariant()
+          if ($hash -cne '5e12f72b603894c6e0a2b2b8c4421e1a3009633ff6ef49be8c85be61f43a9e83') { throw "cargo-nextest archive sha256 mismatch: got $hash" }
+          Expand-Archive -Path $archive -DestinationPath $dir -Force
+          Remove-Item -Force $archive
+
+      - name: Download test archive
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: upstroke-tests-windows
+          path: ${{ runner.temp }}
+
+      - name: Test, and witness that the suite ran
+        shell: pwsh
+        env:
+          UPSTROKE_TEST_TEMP_FOLDS_CASE: "1"
+          EXPECTED_RUST_VERSION: ${{ needs.build-tests-windows.outputs.rust_version }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:EXPECTED_RUST_VERSION) -or $env:EXPECTED_RUST_VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw "EXPECTED_RUST_VERSION is missing or malformed: '$($env:EXPECTED_RUST_VERSION)'" }
+          $escaped = [regex]::Escape($env:EXPECTED_RUST_VERSION)
+          $path_rustc = ((rustc --version) | Out-String).Trim(); $cargo = ((cargo --version) | Out-String).Trim()
+          if ($path_rustc -cnotmatch "^rustc $escaped " -or $cargo -cnotmatch "^cargo $escaped ") { throw "the shard would run on '$path_rustc' (PATH's rustc) and '$cargo', not the archive's $($env:EXPECTED_RUST_VERSION): a compiler was chosen by something other than this workflow" }
+          $out = Join-Path $env:RUNNER_TEMP 'suite-stdout.log'; $err = Join-Path $env:RUNNER_TEMP 'suite-stderr.log'; $nextest = Join-Path $env:RUNNER_TEMP 'nextest-bin\cargo-nextest.exe'; $archive = Join-Path $env:RUNNER_TEMP 'upstroke-tests-windows.tar.zst'
+          $suite = Start-Process -FilePath $nextest -ArgumentList "nextest run --profile ci --color never --archive-file `"$archive`" --workspace-remap `"$env:GITHUB_WORKSPACE`" --partition count:${{ matrix.partition }}" -NoNewWindow -PassThru -RedirectStandardOutput $out -RedirectStandardError $err; $null = $suite.Handle; $suite.WaitForExit(); $code = $suite.ExitCode
+          try { $out_log = @(Get-Content $out); $err_log = @(Get-Content $err); $out_log; $err_log; $left = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'upstroke%'"); foreach ($p in $left) { "left running after the suite: pid $($p.ProcessId): $($p.CommandLine)"; Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }
+          catch { if ($code -ne 0) { "reading the suite's output or listing the processes it left failed: $_" } else { throw } }
+          if ($code -ne 0) { exit $code }
+          if ($left.Count -gt 0) { throw "$($left.Count) test process(es) outlived the suite, listed above: a test leaves a process running, which would hold this step open" }
+          $summary = @($err_log | Select-String -Pattern 'Summary \[[^\]]+\]\s+\d+ tests? run:\s+(\d+) passed')
+          if ($summary.Count -ne 1) { throw "shard ${{ matrix.shard }} produced $($summary.Count) nextest summary lines, expected 1" }
+          $passed = [int]$summary[0].Matches[0].Groups[1].Value
+          if ($passed -lt ${{ matrix.floor }}) { throw "shard ${{ matrix.shard }} reported $passed passing tests, below its floor of ${{ matrix.floor }}: nextest executed too few of this shard's tests" }
+          "shard ${{ matrix.shard }} reported $passed passing tests; its floor is ${{ matrix.floor }}"
 
   binaries:
     name: Release / binary (${{ matrix.target }})
-    needs: test
+    needs: [test-linux-musl-x64, test-linux-musl-arm64, test-macos, test-windows]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: upstroke-x86_64-pc-windows-msvc.zip
           - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: upstroke-x86_64-unknown-linux-gnu.tar.gz
+            target: x86_64-unknown-linux-musl
+            archive: upstroke-x86_64-unknown-linux-musl.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: upstroke-aarch64-unknown-linux-musl.tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: upstroke-aarch64-apple-darwin.tar.gz
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: upstroke-x86_64-apple-darwin.tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: upstroke-x86_64-pc-windows-msvc.zip
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: cargo build --release --target ${{ matrix.target }}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
 
-      - name: Package (unix)
+      - name: Record toolchain version
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Toolchain (${{ matrix.target }})"
+            echo '```'
+            rustc -Vv
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build release binary (unix)
         if: runner.os != 'Windows'
-        run: |
-          tar -czf "${{ matrix.archive }}" -C "target/${{ matrix.target }}/release" upstroke
-      - name: Package (windows)
+        shell: bash
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Build release binary (windows)
         if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUSTFLAGS: -D warnings -C target-feature=+crt-static
+        run: cargo build --locked --release --target ${{ matrix.target }}
+
+      - name: Verify static linkage and smoke test (Linux musl)
+        if: runner.os == 'Linux'
+        shell: bash
         run: |
-          Compress-Archive -Path "target/${{ matrix.target }}/release/upstroke.exe" -DestinationPath "${{ matrix.archive }}"
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/upstroke"
+          file_out="$(file "$bin")"
+          echo "$file_out"
+          if grep -Fqi "dynamically linked" <<< "$file_out"; then
+            echo "release binary must not be dynamically linked: $file_out" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'statically linked|static-pie linked' <<< "$file_out"; then
+            echo "release binary must be statically linked or static-pie linked: $file_out" >&2
+            exit 1
+          fi
+          ldd_status=0
+          ldd_out="$(ldd "$bin" 2>&1)" || ldd_status=$?
+          echo "$ldd_out"
+          if grep -Eq '\.so(\.[0-9]+)*([^[:alnum:]_.-]|$)' <<< "$ldd_out"; then
+            echo "release binary links shared library (.so): $ldd_out" >&2
+            exit 1
+          fi
+          if ! grep -Eq 'not a dynamic executable|statically linked' <<< "$ldd_out"; then
+            echo "ldd did not report 'not a dynamic executable' or 'statically linked' (exit $ldd_status): $ldd_out" >&2
+            exit 1
+          fi
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Smoke test binary (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/upstroke"
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Verify static CRT imports and smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          bin="target/${{ matrix.target }}/release/upstroke.exe"
+          release_run_python3 - "$bin" <<'PY'
+          import pathlib
+          import struct
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_bytes()
+          if len(data) < 0x40 or data[:2] != b"MZ":
+              raise SystemExit(f"{path}: missing MZ DOS header")
+
+          pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+          if pe_off + 24 > len(data) or data[pe_off : pe_off + 4] != b"PE\x00\x00":
+              raise SystemExit(f"{path}: missing PE signature at 0x{pe_off:x}")
+
+          coff_off = pe_off + 4
+          _machine, num_sections, _ts, _sym_ptr, _num_syms, opt_size, _chars = struct.unpack_from(
+              "<HHIIIHH", data, coff_off
+          )
+          if num_sections == 0:
+              raise SystemExit(f"{path}: PE has zero sections")
+
+          opt_off = coff_off + 20
+          if opt_size < 128 or opt_off + opt_size > len(data):
+              raise SystemExit(f"{path}: truncated PE optional header ({opt_size} bytes)")
+
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          if magic != 0x20B:
+              raise SystemExit(f"{path}: expected PE32+ magic 0x20b, got 0x{magic:x}")
+
+          num_rva_sizes = struct.unpack_from("<I", data, opt_off + 108)[0]
+          if num_rva_sizes < 2:
+              raise SystemExit(f"{path}: PE has fewer than 2 data directories ({num_rva_sizes})")
+
+          dir_off = opt_off + 112
+          import_rva, _import_size = struct.unpack_from("<II", data, dir_off + 1 * 8)
+          if import_rva == 0:
+              raise SystemExit(f"{path}: PE import directory RVA is zero")
+
+          sec_off = opt_off + opt_size
+          if sec_off + num_sections * 40 > len(data):
+              raise SystemExit(f"{path}: truncated section table")
+
+          sections = []
+          for idx in range(num_sections):
+              s_off = sec_off + idx * 40
+              virt_size, virt_addr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, s_off + 8)
+              sections.append((virt_size, virt_addr, raw_size, raw_ptr))
+
+          def rva_to_offset(rva):
+              for virt_size, virt_addr, raw_size, raw_ptr in sections:
+                  span = max(virt_size, raw_size)
+                  if virt_addr <= rva < virt_addr + span:
+                      delta = rva - virt_addr
+                      if delta >= raw_size:
+                          raise SystemExit(f"{path}: RVA 0x{rva:x} lies in uninitialized section tail")
+                      off = raw_ptr + delta
+                      if off >= len(data):
+                          raise SystemExit(f"{path}: file offset 0x{off:x} out of bounds")
+                      return off
+              raise SystemExit(f"{path}: RVA 0x{rva:x} not mapped by any PE section")
+
+          def read_cstr(rva):
+              off = rva_to_offset(rva)
+              end = data.find(b"\x00", off)
+              if end == -1 or end == off:
+                  raise SystemExit(f"{path}: malformed NUL-terminated DLL name at RVA 0x{rva:x}")
+              return data[off:end].decode("ascii")
+
+          imports = []
+          imp_off = rva_to_offset(import_rva)
+          while True:
+              if imp_off + 20 > len(data):
+                  raise SystemExit(f"{path}: unterminated import descriptor table")
+              desc = struct.unpack_from("<IIIII", data, imp_off)
+              if desc == (0, 0, 0, 0, 0):
+                  break
+              name_rva = desc[3]
+              if name_rva == 0:
+                  raise SystemExit(f"{path}: import descriptor has zero Name RVA")
+              imports.append(read_cstr(name_rva))
+              imp_off += 20
+
+          delay_imports = []
+          if num_rva_sizes > 13 and opt_size >= 112 + 14 * 8:
+              delay_rva, _delay_size = struct.unpack_from("<II", data, dir_off + 13 * 8)
+              if delay_rva != 0:
+                  d_off = rva_to_offset(delay_rva)
+                  while True:
+                      if d_off + 32 > len(data):
+                          raise SystemExit(f"{path}: unterminated delay-import descriptor table")
+                      dd = struct.unpack_from("<IIIIIIII", data, d_off)
+                      if dd == (0, 0, 0, 0, 0, 0, 0, 0):
+                          break
+                      attrs, name_field = dd[0], dd[1]
+                      if name_field == 0:
+                          break
+                      if not (attrs & 1):
+                          raise SystemExit(
+                              f"{path}: unsupported non-RVA delay-import descriptor (grAttrs=0x{attrs:x})"
+                          )
+                      delay_imports.append(read_cstr(name_field))
+                      d_off += 32
+
+          all_imports = imports + delay_imports
+          print(f"PE32+ imports ({len(imports)}): {', '.join(imports)}")
+          if delay_imports:
+              print(f"PE32+ delay imports ({len(delay_imports)}): {', '.join(delay_imports)}")
+
+          upper_imports = {name.upper() for name in imports}
+          if "KERNEL32.DLL" not in upper_imports:
+              raise SystemExit(f"{path}: expected KERNEL32.dll in parsed PE32+ imports, got: {imports}")
+
+          forbidden = {"VCRUNTIME140.DLL", "VCRUNTIME140_1.DLL", "MSVCP140.DLL"}
+          found_forbidden = sorted({name for name in all_imports if name.upper() in forbidden})
+          if found_forbidden:
+              raise SystemExit(
+                  f"{path}: forbidden dynamic MSVC runtime imports found (static CRT required): {found_forbidden}"
+              )
+          PY
+          "$bin" --version
+          "$bin" validate fixtures/sample-plan.md
+
+      - name: Stage release files and attribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          stage_dir="$RUNNER_TEMP/release-stage"
+          rm -rf "$stage_dir"
+          mkdir -p "$stage_dir"
+          git show HEAD:LICENSE > "$stage_dir/LICENSE"
+          git show HEAD:NOTICE > "$stage_dir/NOTICE"
+          release_run_python3 .github/scripts/generate-third-party-notices.py \
+            --target "${{ matrix.target }}" \
+            --output "$stage_dir/THIRD-PARTY-NOTICES.txt"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            cp "target/${{ matrix.target }}/release/upstroke.exe" "$stage_dir/upstroke.exe"
+          else
+            cp "target/${{ matrix.target }}/release/upstroke" "$stage_dir/upstroke"
+            chmod 0755 "$stage_dir/upstroke"
+            chmod 0644 "$stage_dir/LICENSE" "$stage_dir/NOTICE" "$stage_dir/THIRD-PARTY-NOTICES.txt"
+          fi
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "${{ matrix.archive }}" -C "$RUNNER_TEMP/release-stage" upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Package (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          COPYFILE_DISABLE=1 tar -czf "${{ matrix.archive }}" -C "$RUNNER_TEMP/release-stage" upstroke LICENSE NOTICE THIRD-PARTY-NOTICES.txt
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          release_run_python3 - "${{ matrix.archive }}" "$RUNNER_TEMP/release-stage" <<'PY'
+          import os
+          import sys
+          import zipfile
+
+          archive_path, stage_dir = sys.argv[1], sys.argv[2]
+          members = ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "upstroke.exe")
+          with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for name in members:
+                  src = os.path.join(stage_dir, name)
+                  with open(src, "rb") as fh:
+                      payload = fh.read()
+                  info = zipfile.ZipInfo(filename=name, date_time=(1980, 1, 1, 0, 0, 0))
+                  info.compress_type = zipfile.ZIP_DEFLATED
+                  info.create_system = 3
+                  mode = 0o100755 if name == "upstroke.exe" else 0o100644
+                  info.external_attr = mode << 16
+                  zf.writestr(info, payload)
+          PY
+
+      - name: Verify release archive before upload
+        shell: bash
+        run: bash .github/scripts/verify-release-archive.sh "${{ matrix.archive }}" "${{ matrix.target }}" --git-head
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -121,7 +977,8 @@ jobs:
 
   github-release:
     name: Release / GitHub
-    needs: binaries
+    needs: [verify, binaries]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -188,14 +1045,37 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: steps.existing-release.outputs.publish == 'true'
         with:
+          pattern: 'upstroke-*.{tar.gz,zip}'
+          path: ${{ runner.temp }}/release-assets
           merge-multiple: true
+
+      - name: Verify all release archives before publication
+        if: steps.existing-release.outputs.publish == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          assets_dir="$RUNNER_TEMP/release-assets"
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          if (( ${#RELEASE_TARGETS[@]} == 0 || ${#RELEASE_TARGETS[@]} != ${#RELEASE_ASSETS[@]} )); then
+            echo "release-assets.sh metadata is empty or mismatched" >&2
+            exit 1
+          fi
+          for (( i = 0; i < ${#RELEASE_TARGETS[@]}; i++ )); do
+            target="${RELEASE_TARGETS[i]}"
+            asset="${RELEASE_ASSETS[i]}"
+            bash .github/scripts/verify-release-archive.sh "$assets_dir/$asset" "$target" --git-head
+          done
+
       - if: steps.existing-release.outputs.publish == 'true'
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           files: |
-            upstroke-aarch64-apple-darwin.tar.gz
-            upstroke-x86_64-pc-windows-msvc.zip
-            upstroke-x86_64-unknown-linux-gnu.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-unknown-linux-musl.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-aarch64-unknown-linux-musl.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-aarch64-apple-darwin.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-apple-darwin.tar.gz
+            ${{ runner.temp }}/release-assets/upstroke-x86_64-pc-windows-msvc.zip
           overwrite_files: false
           fail_on_unmatched_files: true
           generate_release_notes: true
@@ -204,6 +1084,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          PUBLISHED_IN_THIS_RUN: ${{ steps.existing-release.outputs.publish }}
         run: |
           set -euo pipefail
 
@@ -230,24 +1111,36 @@ jobs:
 
           # Verify GitHub's signed release record on both first publication and
           # reruns. Downloading the frozen assets and hashing them against that
-          # record proves the bytes consumers receive match the attestation.
+          # record proves the bytes consumers receive match the attestation, and
+          # re-verifying every downloaded archive proves its packaging and
+          # attribution match the release contract.
           gh release verify "$GITHUB_REF_NAME"
+          assets_dir="$RUNNER_TEMP/release-assets"
           verified_dir="$RUNNER_TEMP/verified-release-assets"
+          rm -rf "$verified_dir"
           mkdir -p "$verified_dir"
           gh release download "$GITHUB_REF_NAME" --dir "$verified_dir"
-          for asset in \
-            upstroke-aarch64-apple-darwin.tar.gz \
-            upstroke-x86_64-pc-windows-msvc.zip \
-            upstroke-x86_64-unknown-linux-gnu.tar.gz; do
+
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          if (( ${#RELEASE_TARGETS[@]} == 0 || ${#RELEASE_TARGETS[@]} != ${#RELEASE_ASSETS[@]} )); then
+            echo "release-assets.sh metadata is empty or mismatched" >&2
+            exit 1
+          fi
+          for (( i = 0; i < ${#RELEASE_TARGETS[@]}; i++ )); do
+            target="${RELEASE_TARGETS[i]}"
+            asset="${RELEASE_ASSETS[i]}"
             gh release verify-asset "$GITHUB_REF_NAME" "$verified_dir/$asset"
-            if [[ "${{ steps.existing-release.outputs.publish }}" == "true" ]]; then
-              gh release verify-asset "$GITHUB_REF_NAME" "$asset"
+            if [[ "$PUBLISHED_IN_THIS_RUN" == "true" ]]; then
+              gh release verify-asset "$GITHUB_REF_NAME" "$assets_dir/$asset"
             fi
+            bash .github/scripts/verify-release-archive.sh "$verified_dir/$asset" "$target" --git-head
           done
 
   crates-io:
     name: Release / crates.io
-    needs: github-release
+    needs: [verify, github-release]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && (!contains(needs.verify.outputs.version, '-') || vars.UPSTROKE_CRATES_ALLOW_PRERELEASE == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # Required by crates.io Trusted Publishing: the job mints a short-lived
@@ -259,6 +1152,8 @@ jobs:
     environment: crates-io
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: stable
@@ -268,9 +1163,434 @@ jobs:
         uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18 # v1.0.5
         id: auth
 
-      - run: cargo publish
+      - run: cargo publish --locked
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
           # Fallback if you use a classic API token instead of Trusted
           # Publishing: drop the auth step above and set this from a secret —
           # CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  homebrew:
+    name: Release / Homebrew tap PR
+    needs: [verify, github-release]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' &&
+      !contains(needs.verify.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      attestations: read
+      contents: read
+    environment: homebrew
+    steps:
+      - name: Checkout sourcemaps/upstroke
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify Homebrew tap token presence
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "missing required secret HOMEBREW_TAP_TOKEN in homebrew environment" >&2
+            exit 1
+          fi
+
+      - id: verify-digests
+        name: Verify immutable release and Unix archive digests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF_NAME" != "v${RELEASE_VERSION}" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match verified version v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+
+          gh release verify "$GITHUB_REF_NAME"
+          release_json="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"
+          printf '%s' "$release_json" | \
+            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"
+
+          rm -rf "$RUNNER_TEMP/hb-assets"
+          mkdir -p "$RUNNER_TEMP/hb-assets"
+          gh release download "$GITHUB_REF_NAME" \
+            --dir "$RUNNER_TEMP/hb-assets" \
+            --pattern 'upstroke-aarch64-apple-darwin.tar.gz' \
+            --pattern 'upstroke-x86_64-apple-darwin.tar.gz' \
+            --pattern 'upstroke-aarch64-unknown-linux-musl.tar.gz' \
+            --pattern 'upstroke-x86_64-unknown-linux-musl.tar.gz'
+
+          for entry in \
+            "darwin_arm64:upstroke-aarch64-apple-darwin.tar.gz" \
+            "darwin_x64:upstroke-x86_64-apple-darwin.tar.gz" \
+            "linux_arm64:upstroke-aarch64-unknown-linux-musl.tar.gz" \
+            "linux_x64:upstroke-x86_64-unknown-linux-musl.tar.gz"; do
+            key="${entry%%:*}"
+            asset="${entry#*:}"
+            if [[ ! -f "$RUNNER_TEMP/hb-assets/$asset" ]]; then
+              echo "missing downloaded release asset: $RUNNER_TEMP/hb-assets/$asset" >&2
+              exit 1
+            fi
+            gh release verify-asset "$GITHUB_REF_NAME" "$RUNNER_TEMP/hb-assets/$asset"
+            local_sha="$(sha256sum "$RUNNER_TEMP/hb-assets/$asset" | awk '{print $1}')"
+            matches="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
+            if [[ "$matches" != "1" ]]; then
+              echo "expected exactly 1 release asset named $asset, found $matches" >&2
+              exit 1
+            fi
+            rest_digest="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // ""')"
+            if [[ "$rest_digest" != sha256:* ]]; then
+              echo "release asset $asset REST digest missing sha256: prefix: $rest_digest" >&2
+              exit 1
+            fi
+            expected_sha="${rest_digest#sha256:}"
+            if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset REST digest is not 64 lowercase hex characters: $expected_sha" >&2
+              exit 1
+            fi
+            if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset local sha256sum is not 64 lowercase hex characters: $local_sha" >&2
+              exit 1
+            fi
+            if [[ "$local_sha" != "$expected_sha" ]]; then
+              echo "release asset $asset SHA-256 mismatch: local=$local_sha rest=$expected_sha" >&2
+              exit 1
+            fi
+            echo "${key}=${local_sha}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Render and syntax-check Formula/upstroke.rb
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          SHA256_DARWIN_ARM64: ${{ steps.verify-digests.outputs.darwin_arm64 }}
+          SHA256_DARWIN_X64: ${{ steps.verify-digests.outputs.darwin_x64 }}
+          SHA256_LINUX_ARM64: ${{ steps.verify-digests.outputs.linux_arm64 }}
+          SHA256_LINUX_X64: ${{ steps.verify-digests.outputs.linux_x64 }}
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/upstroke.rb"
+          python3 packaging/homebrew/render-formula.py \
+            --version "$RELEASE_VERSION" \
+            --sha256-darwin-arm64 "$SHA256_DARWIN_ARM64" \
+            --sha256-darwin-x64 "$SHA256_DARWIN_X64" \
+            --sha256-linux-arm64 "$SHA256_LINUX_ARM64" \
+            --sha256-linux-x64 "$SHA256_LINUX_X64" \
+            --output "$RUNNER_TEMP/upstroke.rb"
+          ruby -c "$RUNNER_TEMP/upstroke.rb"
+
+      - name: Checkout sourcemaps/homebrew-tap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: sourcemaps/homebrew-tap
+          path: .homebrew-tap-work
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
+
+      - name: Open or update Homebrew tap release PR
+        working-directory: .homebrew-tap-work
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p Formula
+          if [[ -L Formula/upstroke.rb ]]; then
+            echo "refusing to overwrite symlink Formula/upstroke.rb" >&2
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/upstroke.rb" Formula/upstroke.rb
+          chmod 0644 Formula/upstroke.rb
+
+          if git ls-files --error-unmatch Formula/upstroke.rb >/dev/null 2>&1 \
+            && git diff --quiet -- Formula/upstroke.rb; then
+            {
+              echo "### Homebrew tap update (no-op)"
+              echo ""
+              echo "\`Formula/upstroke.rb\` on \`sourcemaps/homebrew-tap\` is already up to date for \`v${RELEASE_VERSION}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "release/v${RELEASE_VERSION}"
+          git add Formula/upstroke.rb
+          git commit -m "upstroke v${RELEASE_VERSION}"
+
+          auth_header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_header}" \
+            git push --force origin "HEAD:refs/heads/release/v${RELEASE_VERSION}"
+          unset auth_header
+
+          default_branch="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            repos/sourcemaps/homebrew-tap --jq '.default_branch // ""')"
+          if [[ -z "$default_branch" || "$default_branch" == "null" ]]; then
+            echo "homebrew: empty default_branch" >&2
+            exit 1
+          fi
+
+          existing_pr="$(gh api --paginate --slurp \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/sourcemaps/homebrew-tap/pulls?state=open&head=sourcemaps:release/v${RELEASE_VERSION}&base=${default_branch}&per_page=100" | \
+            jq -r --arg ref "release/v${RELEASE_VERSION}" --arg base "$default_branch" \
+              '[(add // [])[] | select(.head.repo.full_name == "sourcemaps/homebrew-tap" and .head.ref == $ref and .base.ref == $base)] | .[0].html_url // ""')"
+          if [[ -n "$existing_pr" ]]; then
+            pr_url="$existing_pr"
+            pr_action="Updated existing PR"
+          else
+            pr_url="$(gh pr create \
+              --repo sourcemaps/homebrew-tap \
+              --base "$default_branch" \
+              --head "release/v${RELEASE_VERSION}" \
+              --title "upstroke v${RELEASE_VERSION}" \
+              --body "Automated Homebrew formula update for upstroke v${RELEASE_VERSION} (verified against immutable GitHub Release \`v${RELEASE_VERSION}\`).")"
+            pr_action="Opened PR"
+          fi
+
+          {
+            echo "### Homebrew tap update"
+            echo ""
+            echo "${pr_action}: ${pr_url}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  winget-manifests:
+    name: Release / winget manifests
+    needs: [verify, github-release]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.UPSTROKE_WINGET_PUBLISH == 'true' &&
+      !contains(needs.verify.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      attestations: read
+      contents: read
+    steps:
+      - name: Checkout sourcemaps/upstroke
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - id: verify-digest
+        name: Verify immutable release and Windows archive digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF_NAME" != "v${RELEASE_VERSION}" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match verified version v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+
+          gh release verify "$GITHUB_REF_NAME"
+          release_json="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"
+          printf '%s' "$release_json" | \
+            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"
+
+          rm -rf "$RUNNER_TEMP/wg-assets"
+          mkdir -p "$RUNNER_TEMP/wg-assets"
+          asset="upstroke-x86_64-pc-windows-msvc.zip"
+          gh release download "$GITHUB_REF_NAME" \
+            --dir "$RUNNER_TEMP/wg-assets" \
+            --pattern "$asset"
+
+          if [[ ! -f "$RUNNER_TEMP/wg-assets/$asset" ]]; then
+            echo "missing downloaded release asset: $RUNNER_TEMP/wg-assets/$asset" >&2
+            exit 1
+          fi
+          gh release verify-asset "$GITHUB_REF_NAME" "$RUNNER_TEMP/wg-assets/$asset"
+          local_sha="$(sha256sum "$RUNNER_TEMP/wg-assets/$asset" | awk '{print $1}')"
+          matches="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
+          if [[ "$matches" != "1" ]]; then
+            echo "expected exactly 1 release asset named $asset, found $matches" >&2
+            exit 1
+          fi
+          rest_digest="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // ""')"
+          if [[ "$rest_digest" != sha256:* ]]; then
+            echo "release asset $asset REST digest missing sha256: prefix: $rest_digest" >&2
+            exit 1
+          fi
+          expected_sha="${rest_digest#sha256:}"
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "release asset $asset REST digest is not 64 lowercase hex characters: $expected_sha" >&2
+            exit 1
+          fi
+          if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "release asset $asset local sha256sum is not 64 lowercase hex characters: $local_sha" >&2
+            exit 1
+          fi
+          if [[ "$local_sha" != "$expected_sha" ]]; then
+            echo "release asset $asset SHA-256 mismatch: local=$local_sha rest=$expected_sha" >&2
+            exit 1
+          fi
+          echo "windows_x64=${local_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Render winget manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          WIN_SHA: ${{ steps.verify-digest.outputs.windows_x64 }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/winget-out"
+          python3 packaging/winget/render-manifests.py \
+            --version "$RELEASE_VERSION" \
+            --sha256-windows-x64 "$WIN_SHA" \
+            --output-dir "$RUNNER_TEMP/winget-out/manifests/s/sourcemaps/upstroke/$RELEASE_VERSION"
+
+      - name: Validate rendered winget manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          WIN_SHA: ${{ steps.verify-digest.outputs.windows_x64 }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/winget-out/manifests/s/sourcemaps/upstroke/$RELEASE_VERSION" "$RELEASE_VERSION" "$WIN_SHA" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import yaml
+
+          manifest_dir = pathlib.Path(sys.argv[1])
+          release_version = sys.argv[2]
+          expected_sha_upper = sys.argv[3].upper()
+
+          expected_files = (
+              "sourcemaps.upstroke.yaml",
+              "sourcemaps.upstroke.locale.en-US.yaml",
+              "sourcemaps.upstroke.installer.yaml",
+          )
+          actual_files = sorted(p.name for p in manifest_dir.iterdir())
+          if actual_files != sorted(expected_files):
+              raise SystemExit(f"unexpected manifest files: {actual_files!r}")
+
+          docs = {}
+          for name in expected_files:
+              raw = (manifest_dir / name).read_bytes()
+              if b"\r" in raw:
+                  raise SystemExit(f"{name}: contains CR byte")
+              doc = yaml.safe_load(raw.decode("utf-8"))
+              if not isinstance(doc, dict):
+                  raise SystemExit(f"{name}: expected YAML mapping, got {type(doc).__name__}")
+              if doc.get("PackageIdentifier") != "sourcemaps.upstroke":
+                  raise SystemExit(f"{name}: bad PackageIdentifier {doc.get('PackageIdentifier')!r}")
+              if doc.get("PackageVersion") != release_version:
+                  raise SystemExit(f"{name}: bad PackageVersion {doc.get('PackageVersion')!r}")
+              if doc.get("ManifestVersion") != "1.9.0":
+                  raise SystemExit(f"{name}: bad ManifestVersion {doc.get('ManifestVersion')!r}")
+              docs[name] = doc
+
+          version_doc = docs["sourcemaps.upstroke.yaml"]
+          if version_doc.get("DefaultLocale") != "en-US" or version_doc.get("ManifestType") != "version":
+              raise SystemExit(f"sourcemaps.upstroke.yaml: unexpected metadata {version_doc!r}")
+
+          locale_doc = docs["sourcemaps.upstroke.locale.en-US.yaml"]
+          if (
+              locale_doc.get("PackageLocale") != "en-US"
+              or locale_doc.get("ManifestType") != "defaultLocale"
+              or locale_doc.get("License") != "Apache-2.0"
+          ):
+              raise SystemExit(f"sourcemaps.upstroke.locale.en-US.yaml: unexpected metadata {locale_doc!r}")
+
+          installer_doc = docs["sourcemaps.upstroke.installer.yaml"]
+          if installer_doc.get("ManifestType") != "installer":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad ManifestType {installer_doc.get('ManifestType')!r}"
+              )
+          if installer_doc.get("InstallerType") != "zip":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad InstallerType {installer_doc.get('InstallerType')!r}"
+              )
+          if installer_doc.get("NestedInstallerType") != "portable":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad NestedInstallerType {installer_doc.get('NestedInstallerType')!r}"
+              )
+          nested = installer_doc.get("NestedInstallerFiles")
+          if nested != [{"RelativeFilePath": "upstroke.exe", "PortableCommandAlias": "upstroke"}]:
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad NestedInstallerFiles {nested!r}")
+          installers = installer_doc.get("Installers")
+          if not isinstance(installers, list) or len(installers) != 1 or not isinstance(installers[0], dict):
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad Installers {installers!r}")
+          entry = installers[0]
+          sha_val = entry.get("InstallerSha256")
+          if not isinstance(sha_val, str) or not re.fullmatch(r"[0-9A-F]{64}", sha_val):
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: InstallerSha256 must be 64 uppercase hex, got {sha_val!r}"
+              )
+          if sha_val != expected_sha_upper:
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: InstallerSha256 {sha_val!r} != {expected_sha_upper!r}"
+              )
+          expected_url = (
+              f"https://github.com/sourcemaps/upstroke/releases/download/"
+              f"v{release_version}/upstroke-x86_64-pc-windows-msvc.zip"
+          )
+          if entry.get("Architecture") != "x64" or entry.get("InstallerUrl") != expected_url:
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad installer entry {entry!r}")
+          PY
+
+      - name: Upload winget manifests artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winget-manifests-v${{ needs.verify.outputs.version }}
+          path: ${{ runner.temp }}/winget-out
+          if-no-files-found: error
+
+      - name: Write local winget submission instructions
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### winget manifests for v${RELEASE_VERSION}"
+            echo ""
+            echo "Artifact: \`winget-manifests-v${RELEASE_VERSION}\`"
+            echo ""
+            echo "This job is 100% secretless. Submit the verified manifests to \`microsoft/winget-pkgs\` from your local Windows machine:"
+            echo ""
+            echo '```powershell'
+            echo "# 1. Download the workflow artifact"
+            echo "gh run download ${RUN_ID} --repo sourcemaps/upstroke --name winget-manifests-v${RELEASE_VERSION} --dir winget-manifests"
+            echo ""
+            echo "# 2. Validate locally on Windows with winget"
+            echo "winget validate --manifest winget-manifests/manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo ""
+            echo "# 3. Copy manifests into your local microsoft/winget-pkgs fork"
+            echo "cd path\\to\\winget-pkgs"
+            echo "git checkout master"
+            echo "git pull upstream master"
+            echo "git checkout -b sourcemaps-upstroke-${RELEASE_VERSION}"
+            echo "New-Item -ItemType Directory -Force -Path manifests/s/sourcemaps/upstroke/${RELEASE_VERSION} | Out-Null"
+            echo "Copy-Item -Path path\\to\\winget-manifests/manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}/* -Destination manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}/"
+            echo "winget validate --manifest manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo "git add manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo "git commit -m \"New version: sourcemaps.upstroke version ${RELEASE_VERSION}\""
+            echo "git push -u origin sourcemaps-upstroke-${RELEASE_VERSION}"
+            echo ""
+            echo "# 4. Open PR against microsoft/winget-pkgs"
+            echo "gh pr create --repo microsoft/winget-pkgs --title \"New version: sourcemaps.upstroke version ${RELEASE_VERSION}\" --body \"Manifests generated and SHA-256 verified from immutable GitHub Release v${RELEASE_VERSION}.\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

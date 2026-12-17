@@ -131,6 +131,7 @@ pub(super) fn resume_harness_inner_on(
     run_opts.max_defers = opts.max_defers;
     run_opts.private_root = opts.private_root.clone();
     run_opts.wait_on_block = opts.wait_on_block;
+    run_opts.budget_usd = opts.budget_usd;
     let wait_on_block = opts.wait_on_block;
 
     // This run's ceilings were fixed when it started. Today's `[engine]` keys
@@ -143,6 +144,10 @@ pub(super) fn resume_harness_inner_on(
         events::recorded_gates(&header_events).is_some(),
     );
     let validated = validate_inputs(&run_opts, limits)?;
+    if let Some(limit) = opts.budget_usd {
+        config::check_budget("--budget", limit)
+            .map_err(|message| UpstrokeError::Refused { message })?;
+    }
 
     let workspace = Workspace::open(&opts.repo_root)?;
     let worktree_git_dir = workspace.worktree_git_dir()?;
@@ -658,6 +663,23 @@ pub(super) fn resume_harness_inner_on(
         }
     }
 
+    if guarded.is_none()
+        && replayed.state.budget_stop.is_some()
+        && !discarded.is_empty()
+        && has_unsettled_interruption(&replayed.events)
+    {
+        return Err(refuse(format!(
+            "the prior resume stopped at a budget ceiling after an interrupted attempt with {} \
+             uncommitted path(s) in this checkout; nothing was discarded so preserved operator \
+             files are neither deleted nor committed as task output (if a rejected retry also ran \
+             before the budget stop, its edits are listed here too): {}. Move, revert, or remove \
+             them (do not commit them on the run branch, because resume requires HEAD to match \
+             the recorded commit; to raise a config ceiling without editing tracked files, pass \
+             an external file via `--config`), then resume again.",
+            discarded.len(),
+            discarded.join(", ")
+        )));
+    }
     let discarded: Vec<String> = match &guarded {
         Some((.., held)) => discarded
             .into_iter()
@@ -770,6 +792,9 @@ pub(super) fn resume_harness_inner_on(
         warnings,
         unanswerable: Vec::new(),
         exhausted_pools: prior_signals.clone(),
+        preserved_leftovers: guarded
+            .as_ref()
+            .is_some_and(|(.., held)| !held.left_in_place.is_empty()),
         #[cfg(test)]
         after_candidate_capture: None,
     };
@@ -850,7 +875,7 @@ pub(super) fn resume_harness_inner_on(
     })?;
     run.emit_capacity_snapshot(&prior_signals)?;
     let report = run.drain_and_report()?;
-    Ok((report, run.state.clone()))
+    Ok((report, run.state))
 }
 
 fn render_names(names: &[String]) -> String {
@@ -862,6 +887,32 @@ fn render_effort_policy(policy: ResolvedEffortPolicy) -> String {
         "implementation small={}, mid={}, frontier={}; review={}",
         policy.small, policy.mid, policy.frontier, policy.review
     )
+}
+
+fn has_unsettled_interruption(events: &[events::Event]) -> bool {
+    for event in events.iter().rev() {
+        match &event.body {
+            EventBody::TaskCommitted { .. }
+            | EventBody::LadderEscalated { .. }
+            | EventBody::TaskDeferred { .. }
+            | EventBody::TaskFailed { .. }
+            | EventBody::TaskParked { .. } => return false,
+            EventBody::LadderRetry { data, .. } if !data.resume => return false,
+            EventBody::AttemptFinished {
+                transition: Some(transition),
+                ..
+            } if !matches!(
+                transition.as_ref(),
+                events::AttemptTransition::Retry(retry) if retry.resume
+            ) =>
+            {
+                return false;
+            }
+            EventBody::AttemptInterrupted { .. } => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 fn last_committed_sha(events: &[events::Event]) -> Option<String> {

@@ -605,6 +605,13 @@ pub(super) mod oracles {
             if !is_topology || !path.starts_with("src/topology/") {
                 continue;
             }
+            if path.strip_prefix("src/").is_some_and(|rel| {
+                WHOLE_FILE_TEST_MODULES
+                    .iter()
+                    .any(|module| module.as_path() == std::path::Path::new(rel))
+            }) {
+                continue;
+            }
             topology += 1;
             let production = blank_comments_and_strings(&production_region(&source));
             for funnel in FUNNELS {
@@ -1291,7 +1298,7 @@ pub(super) mod oracles {
              about a module that exists on only some platforms is the question this failure \
              asks. The declarations were read in {declaring:?}"
         );
-        let inherited: Vec<(&std::path::Path, String, Vec<String>, String)> = declarations
+        let mut inherited: Vec<(&std::path::Path, String, Vec<String>, String)> = declarations
             .iter()
             .filter(|declaration| !declaration.inline_path.is_empty())
             .map(|declaration| {
@@ -1303,14 +1310,41 @@ pub(super) mod oracles {
                 )
             })
             .collect();
+        inherited.sort();
         assert_eq!(
             inherited,
-            vec![(
-                std::path::Path::new("agent/proc.rs"),
-                "readiness".to_owned(),
-                vec!["test_support".to_owned()],
-                "test".to_owned(),
-            )],
+            vec![
+                (
+                    std::path::Path::new("agent/proc.rs"),
+                    "readiness".to_owned(),
+                    vec!["test_support".to_owned()],
+                    "test".to_owned(),
+                ),
+                (
+                    std::path::Path::new("config.rs"),
+                    "engine_and_runner".to_owned(),
+                    vec!["tests".to_owned()],
+                    "test".to_owned(),
+                ),
+                (
+                    std::path::Path::new("config.rs"),
+                    "layers".to_owned(),
+                    vec!["tests".to_owned()],
+                    "test".to_owned(),
+                ),
+                (
+                    std::path::Path::new("config.rs"),
+                    "pools_and_gates".to_owned(),
+                    vec!["tests".to_owned()],
+                    "test".to_owned(),
+                ),
+                (
+                    std::path::Path::new("config.rs"),
+                    "routing".to_owned(),
+                    vec!["tests".to_owned()],
+                    "test".to_owned(),
+                ),
+            ],
             "the declarations reached only through an inline `cfg(test)` ancestor are not what \
              this tree contains"
         );

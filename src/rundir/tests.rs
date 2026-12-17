@@ -7376,8 +7376,8 @@ fn a_group_observation_that_found_a_process_running_says_so_when_a_later_pass_me
     );
 }
 
-/// A parked fork's drop whose every rest a policy refuses --
-/// `clock_nanosleep` answering `EINTR` on the dropping thread, the refusal
+/// A parked fork's drop whose every rest a policy refuses -- `clock_nanosleep`
+/// and `nanosleep` both answering `EINTR` on the dropping thread, the refusal
 /// seen in force first -- still comes back to its bound between
 /// observations: it spends the reap bound, kills the stopped child and
 /// collects it, and returns. `std::thread::sleep` made the refused rest
@@ -7420,12 +7420,12 @@ fn a_scenario_wrapper_whose_every_rest_is_refused_still_ends_its_scenario_at_its
 
 /// A wait for a run's cleanup lease whose every rest a policy refuses still
 /// comes back to its bound between observations: a parked fork holds the
-/// lease, and `lease_released_within`, its rests `clock_nanosleep` answering
-/// `EINTR` on the waiting thread and the refusal seen in force first, reports
-/// the lease held past its 100 ms bound and returns, the holder alive.
-/// `std::thread::sleep` made the refused rest again inside itself, and the
-/// wait never returned (`PR320-R6-REG-001`; the recovery trunks' twin of this
-/// wait holds the same in
+/// lease, and `lease_released_within`, its rests `clock_nanosleep` and
+/// `nanosleep` both answering `EINTR` on the waiting thread and the refusal
+/// seen in force first, reports the lease held past its 100 ms bound and
+/// returns, the holder alive. `std::thread::sleep` made the refused rest
+/// again inside itself, and the wait never returned (`PR320-R6-REG-001`; the
+/// recovery trunks' twin of this wait holds the same in
 /// `engine::topology::recover::tests::a_later_resume_through_resume_with_whose_every_rest_is_refused_reaches_production_at_its_bound`
 /// and its two siblings). In a process of its own
 /// (`a-lease-wait-whose-every-rest-is-refused`), a wait that never came back
@@ -7934,23 +7934,49 @@ fn refuse_stderr_writes_on_this_thread(errno: libc::c_int) {
 }
 
 /// Refuse this thread's opens of anything but a directory with `errno`, and
-/// every process it forks the same: an `openat` whose flags lack
-/// `O_DIRECTORY`. A listing's `opendir` is made, so a pass over `/proc`
-/// meets the refusal at the opens of what it lists, which is where a retry
-/// hid (`PR320-R5-MAIN-002`). Six instructions, the flags read from the low
-/// word of the third argument.
+/// every process it forks the same: an `openat` whose flags (`args[2]`, low
+/// word at byte offset 32 on little-endian or 36 on big-endian) lack
+/// `O_DIRECTORY`, and on `x86_64` also an `open` (`SYS_open`) whose flags
+/// (`args[1]`, low word at byte offset 24) lack `O_DIRECTORY`. A listing's
+/// `opendir` sets `O_DIRECTORY` and is allowed, so a pass over `/proc` meets
+/// the refusal at the opens of what it lists, which is where a retry hid
+/// (`PR320-R5-MAIN-002`). Eleven instructions on `x86_64`, six on other Linux
+/// architectures.
 #[cfg(target_os = "linux")]
 fn refuse_nondirectory_opens_on_this_thread(errno: libc::c_int) {
     // `seccomp_data`: the number at 0, the architecture and the instruction
-    // pointer, then the six 64-bit arguments from 16, so the third at 32; its
-    // low word is at 32 on a little-endian machine and at 36 otherwise.
+    // pointer, then the six 64-bit arguments from 16, so `args[1]` starts at
+    // 24 and `args[2]` starts at 32; `args[2]`'s low word is at 32 on a
+    // little-endian machine and at 36 otherwise.
     let third_argument_low = if cfg!(target_endian = "little") {
         32
     } else {
         36
     };
-    let mut program = [
-        seccomp_load(0),
+    let mut program = vec![seccomp_load(0)];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // On `x86_64` (little-endian), `SYS_open(path, flags, mode)` passes
+        // `flags` in `args[1]`, whose low 32-bit word sits at offset 24.
+        // Placed before `SYS_openat` with its own `SECCOMP_RET_ALLOW` and
+        // `jf = 4` so a non-`SYS_open` call falls through to `SYS_openat`
+        // with `nr` still in the accumulator, keeping every jump offset exact
+        // on both `x86_64` and non-`x86_64` Linux.
+        const SECOND_ARGUMENT_LOW: u32 = 24;
+        program.extend([
+            seccomp_jump_if_equal(seccomp_word(libc::SYS_open), 0, 4),
+            seccomp_load(SECOND_ARGUMENT_LOW),
+            seccomp_instruction(
+                libc::BPF_JMP | libc::BPF_JSET | libc::BPF_K,
+                1,
+                0,
+                seccomp_word(libc::c_long::from(libc::O_DIRECTORY)),
+            ),
+            seccomp_return(libc::SECCOMP_RET_ERRNO | seccomp_word(libc::c_long::from(errno))),
+            seccomp_return(libc::SECCOMP_RET_ALLOW),
+        ]);
+    }
+    program.extend([
         seccomp_jump_if_equal(seccomp_word(libc::SYS_openat), 0, 3),
         seccomp_load(third_argument_low),
         seccomp_instruction(
@@ -7961,15 +7987,32 @@ fn refuse_nondirectory_opens_on_this_thread(errno: libc::c_int) {
         ),
         seccomp_return(libc::SECCOMP_RET_ERRNO | seccomp_word(libc::c_long::from(errno))),
         seccomp_return(libc::SECCOMP_RET_ALLOW),
+    ]);
+    install_seccomp_policy(&mut program);
+}
+
+/// Refuse both `clock_nanosleep` and `nanosleep` for this thread and every
+/// process it forks, answering `errno` instead: five instructions. glibc's
+/// `nanosleep` dispatches through `clock_nanosleep`, whereas musl uses
+/// `nanosleep` directly, so matching both covers either libc.
+#[cfg(target_os = "linux")]
+fn refuse_sleep_syscalls_on_this_thread(errno: libc::c_int) {
+    let mut program = [
+        seccomp_load(0),
+        seccomp_jump_if_equal(seccomp_word(libc::SYS_clock_nanosleep), 1, 0),
+        seccomp_jump_if_equal(seccomp_word(libc::SYS_nanosleep), 0, 1),
+        seccomp_return(libc::SECCOMP_RET_ERRNO | seccomp_word(libc::c_long::from(errno))),
+        seccomp_return(libc::SECCOMP_RET_ALLOW),
     ];
     install_seccomp_policy(&mut program);
 }
 
-/// A call an owner's thread is refused before the owner meets it, installed
-/// on that thread alone and asked one call it must now refuse
-/// ([`Refusal::in_force`]): a regression built on these enters the denial it
-/// is about, and one not in force fails the regression rather than passing
-/// it. Each is a seccomp policy of the thread and of every process it forks.
+/// A refusal installed on an owner's thread before the owner meets it: each
+/// refusal binds that thread alone and is asked the calls it must now refuse
+/// (alongside any allowed controls) via [`Refusal::in_force`], so a
+/// regression built on these enters the denial it is about, and one not in
+/// force fails the regression rather than passing it. Each is a seccomp
+/// policy of the thread and of every process it forks.
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Debug)]
 enum Refusal {
@@ -7977,10 +8020,11 @@ enum Refusal {
     Kill,
     /// A write to descriptor 2 answers this errno; other writes are made.
     StderrWrites(libc::c_int),
-    /// An `openat` without `O_DIRECTORY` answers `EINTR`; directories open.
+    /// An `openat` (and on `x86_64`, `open`) without `O_DIRECTORY` answers
+    /// `EINTR`; directories open.
     NondirectoryOpens,
-    /// `clock_nanosleep` answers `EINTR`: every rest the thread takes is
-    /// refused, before it has rested at all.
+    /// `clock_nanosleep` and `nanosleep` both answer `EINTR`: every rest the
+    /// thread takes is refused, before it has rested at all.
     Rests,
     /// `sendto` answers `EINTR`: a write to a Unix socket is refused.
     Sends,
@@ -7994,15 +8038,15 @@ impl Refusal {
             Self::Kill => refuse_syscall_on_this_thread(libc::SYS_kill, libc::EPERM),
             Self::StderrWrites(errno) => refuse_stderr_writes_on_this_thread(errno),
             Self::NondirectoryOpens => refuse_nondirectory_opens_on_this_thread(libc::EINTR),
-            Self::Rests => refuse_syscall_on_this_thread(libc::SYS_clock_nanosleep, libc::EINTR),
+            Self::Rests => refuse_sleep_syscalls_on_this_thread(libc::EINTR),
             Self::Sends => refuse_syscall_on_this_thread(libc::SYS_sendto, libc::EINTR),
         }
     }
 
-    /// One call this refusal must now answer, made on this thread: `Ok` when
-    /// it answered the refusal, and what it answered otherwise. Nothing here
-    /// panics or prints: a thread whose stderr is refused has no channel for
-    /// either.
+    /// The calls this refusal must now answer, made on this thread: `Ok` when
+    /// every refused call answered the refusal and any allowed control
+    /// succeeded, and what it answered otherwise. Nothing here panics or
+    /// prints: a thread whose stderr is refused has no channel for either.
     fn in_force(self) -> Result<(), String> {
         use std::io::Write as _;
         use std::os::fd::FromRawFd as _;
@@ -8045,7 +8089,73 @@ impl Refusal {
                 }
                 fs::read_dir("/proc")
                     .map(drop)
-                    .map_err(|error| format!("the listing's own open was refused too: {error}"))
+                    .map_err(|error| format!("the listing's own open was refused too: {error}"))?;
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                {
+                    // SAFETY: `SYS_open` reads the NUL-terminated literal name
+                    // and takes the flags and mode by value; nothing is created
+                    // without `O_CREAT`.
+                    let raw = unsafe {
+                        libc::syscall(
+                            libc::SYS_open,
+                            c"/proc/self/stat".as_ptr(),
+                            libc::c_long::from(libc::O_RDONLY | libc::O_CLOEXEC),
+                            0_u32,
+                        )
+                    };
+                    let error = std::io::Error::last_os_error();
+                    if raw >= 0 {
+                        if let Ok(fd) = libc::c_int::try_from(raw) {
+                            // SAFETY: `fd` was opened just now by this call and
+                            // is owned by nothing else.
+                            let _ = unsafe { libc::close(fd) };
+                        }
+                        return Err(String::from(
+                            "syscall(SYS_open, /proc/self/stat) was made: the refusal is not in \
+                             force",
+                        ));
+                    }
+                    if raw != -1 || error.raw_os_error() != Some(libc::EINTR) {
+                        return Err(format!(
+                            "syscall(SYS_open, /proc/self/stat) answered {raw} / {error}, not the \
+                             refusal"
+                        ));
+                    }
+
+                    // SAFETY: `SYS_open` reads the NUL-terminated literal
+                    // directory path and takes the flags and mode by value;
+                    // nothing is created without `O_CREAT`.
+                    let dir = unsafe {
+                        libc::syscall(
+                            libc::SYS_open,
+                            c"/proc".as_ptr(),
+                            libc::c_long::from(
+                                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                            ),
+                            0_u32,
+                        )
+                    };
+                    let error = std::io::Error::last_os_error();
+                    if dir < 0 {
+                        return Err(format!(
+                            "syscall(SYS_open, /proc, O_DIRECTORY) was refused too: {error}"
+                        ));
+                    }
+                    let fd = libc::c_int::try_from(dir).map_err(|error| {
+                        format!(
+                            "syscall(SYS_open, /proc, O_DIRECTORY) returned non-fd {dir}: {error}"
+                        )
+                    })?;
+                    // SAFETY: `fd` was opened just now by this call and is
+                    // owned by nothing else.
+                    if unsafe { libc::close(fd) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!(
+                            "closing directory fd from syscall(SYS_open, /proc): {error}"
+                        ));
+                    }
+                }
+                Ok(())
             }
             Self::Rests => {
                 let request = libc::timespec {
@@ -8055,7 +8165,17 @@ impl Refusal {
                 // SAFETY: `nanosleep` reads the one `timespec`, which lives
                 // for the call; the remainder pointer is null.
                 let answered = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
-                refused_with(answered == -1, libc::EINTR, "nanosleep")
+                refused_with(answered == -1, libc::EINTR, "nanosleep")?;
+                // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives
+                // for the call; the remainder pointer is null.
+                let raw = unsafe {
+                    libc::syscall(
+                        libc::SYS_nanosleep,
+                        std::ptr::from_ref(&request),
+                        std::ptr::null_mut::<libc::timespec>(),
+                    )
+                };
+                refused_with(raw == -1, libc::EINTR, "syscall(SYS_nanosleep)")
             }
             Self::Sends => {
                 let (mut sender, _receiver) = std::os::unix::net::UnixStream::pair()
@@ -8069,6 +8189,297 @@ impl Refusal {
             }
         }
     }
+}
+
+/// `Refusal::NondirectoryOpens` refuses both `openat` and (on `x86_64`) direct
+/// `SYS_open` without `O_DIRECTORY`, while allowing directory opens through
+/// both paths. Runs on a dedicated thread so the seccomp filter dies with that
+/// thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn nondirectory_open_refusal_enforces_openat_and_direct_open_controls() {
+    let outcome = std::thread::spawn(|| -> Result<(), String> {
+        // Pre-policy controls: non-directory opens succeed before the filter
+        // is installed, proving the post-policy `EINTR` comes from seccomp.
+        // SAFETY: `open` reads the NUL-terminated literal name and takes the
+        // flags by value; nothing is created.
+        let pre_open = unsafe {
+            libc::open(
+                c"/proc/self/stat".as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC,
+            )
+        };
+        if pre_open < 0 {
+            return Err(format!(
+                "pre-policy open(/proc/self/stat) failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `pre_open` was opened just now by this call and is owned by
+        // nothing else.
+        if unsafe { libc::close(pre_open) } != 0 {
+            return Err(format!(
+                "closing pre-policy open(/proc/self/stat): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            // SAFETY: `SYS_open` reads the NUL-terminated literal name and
+            // takes the flags and mode by value; nothing is created.
+            let pre_raw = unsafe {
+                libc::syscall(
+                    libc::SYS_open,
+                    c"/proc/self/stat".as_ptr(),
+                    libc::c_long::from(libc::O_RDONLY | libc::O_CLOEXEC),
+                    0_u32,
+                )
+            };
+            if pre_raw < 0 {
+                return Err(format!(
+                    "pre-policy syscall(SYS_open, /proc/self/stat) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            let fd = libc::c_int::try_from(pre_raw).map_err(|error| {
+                format!("pre-policy SYS_open returned non-fd {pre_raw}: {error}")
+            })?;
+            // SAFETY: `fd` was opened just now by this call and is owned by
+            // nothing else.
+            if unsafe { libc::close(fd) } != 0 {
+                return Err(format!(
+                    "closing pre-policy SYS_open fd: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+
+        // Install the policy and run `Refusal::NondirectoryOpens::in_force`,
+        // which exercises `libc::open`, `fs::read_dir`, and on `x86_64` both
+        // direct `SYS_open` negative and positive controls.
+        refuse_on_this_thread(&[Refusal::NondirectoryOpens])?;
+
+        // Verify `open_once` sees `EINTR`, directory `open` still succeeds,
+        // and unrelated syscalls remain allowed.
+        match open_once(Path::new("/proc/self/stat")) {
+            Err(error) if error.raw_os_error() == Some(libc::EINTR) => {}
+            other => {
+                return Err(format!(
+                    "open_once(/proc/self/stat) under refusal answered {other:?}, not EINTR"
+                ));
+            }
+        }
+        // SAFETY: `open` reads the NUL-terminated literal directory name and
+        // takes the flags by value; nothing is created.
+        let dir_fd = unsafe {
+            libc::open(
+                c"/proc".as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if dir_fd < 0 {
+            return Err(format!(
+                "directory open(/proc, O_DIRECTORY) was refused: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `dir_fd` was opened just now by this call and is owned by
+        // nothing else.
+        if unsafe { libc::close(dir_fd) } != 0 {
+            return Err(format!(
+                "closing directory open(/proc): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: `getpid` takes no arguments and touches no memory.
+        if unsafe { libc::getpid() } <= 0 {
+            return Err(String::from("unrelated syscall getpid failed under filter"));
+        }
+        Ok(())
+    })
+    .join()
+    .expect("the seccomp open-refusal probe thread ends");
+    assert_eq!(outcome, Ok(()));
+}
+
+/// Both `Refusal::Rests` and
+/// `workspace_manager::fixture::refuse_rests_on_this_thread` refuse
+/// `libc::nanosleep` (via `clock_nanosleep` on glibc or `nanosleep` on musl)
+/// and direct `SYS_nanosleep` with `EINTR`, while leaving unrelated syscalls
+/// allowed. Each policy runs on a dedicated thread so the filter dies with
+/// that thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes() {
+    type RestRefusalInstaller = fn() -> Result<(), String>;
+
+    let installers: [(&str, RestRefusalInstaller); 2] = [
+        ("rundir Refusal::Rests", || {
+            refuse_on_this_thread(&[Refusal::Rests])
+        }),
+        (
+            "workspace_manager::fixture::refuse_rests_on_this_thread",
+            crate::workspace_manager::fixture::refuse_rests_on_this_thread,
+        ),
+    ];
+    for (label, install) in installers {
+        let outcome = std::thread::spawn(move || -> Result<(), String> {
+            let request = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 1,
+            };
+            // Pre-policy controls: both libc `nanosleep` and direct
+            // `SYS_nanosleep` succeed before the filter is installed.
+            let mut pre_libc_ok = false;
+            for _ in 0..3 {
+                // SAFETY: `nanosleep` reads `request`, which lives for the
+                // call; the remainder pointer is null.
+                if unsafe { libc::nanosleep(&request, std::ptr::null_mut()) } == 0 {
+                    pre_libc_ok = true;
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(format!("pre-policy libc::nanosleep failed: {error}"));
+                }
+            }
+            if !pre_libc_ok {
+                return Err(String::from(
+                    "pre-policy libc::nanosleep was interrupted three times",
+                ));
+            }
+            let mut pre_raw_ok = false;
+            for _ in 0..3 {
+                // SAFETY: `SYS_nanosleep` reads `request`, which lives for
+                // the call; the remainder pointer is null.
+                if unsafe {
+                    libc::syscall(
+                        libc::SYS_nanosleep,
+                        std::ptr::from_ref(&request),
+                        std::ptr::null_mut::<libc::timespec>(),
+                    )
+                } == 0
+                {
+                    pre_raw_ok = true;
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() != Some(libc::EINTR) {
+                    return Err(format!("pre-policy SYS_nanosleep failed: {error}"));
+                }
+            }
+            if !pre_raw_ok {
+                return Err(String::from(
+                    "pre-policy SYS_nanosleep was interrupted three times",
+                ));
+            }
+
+            install()?;
+
+            // SAFETY: `nanosleep` reads `request`, which lives for the call;
+            // the remainder pointer is null.
+            let answered = unsafe { libc::nanosleep(&request, std::ptr::null_mut()) };
+            refused_with(answered == -1, libc::EINTR, "post-policy nanosleep")?;
+            // SAFETY: `SYS_nanosleep` reads `request`, which lives for the
+            // call; the remainder pointer is null.
+            let raw = unsafe {
+                libc::syscall(
+                    libc::SYS_nanosleep,
+                    std::ptr::from_ref(&request),
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+            refused_with(raw == -1, libc::EINTR, "post-policy syscall(SYS_nanosleep)")?;
+            // SAFETY: `getpid` takes no arguments and touches no memory.
+            if unsafe { libc::getpid() } <= 0 {
+                return Err(String::from("unrelated syscall getpid failed under filter"));
+            }
+            Ok(())
+        })
+        .join()
+        .unwrap_or_else(|_| panic!("{label}: the seccomp rest-refusal probe thread panicked"));
+        assert_eq!(outcome, Ok(()), "{label}");
+    }
+}
+
+/// `workspace_manager::fixture::refuse_thread_creation_on_this_thread` refuses
+/// both `SYS_clone3` (glibc) and `SYS_clone` (musl) probes as well as
+/// `std::thread::Builder::spawn` with `EAGAIN`, while rejecting both raw
+/// probes with kernel `EINVAL` (not `EAGAIN`) and allowing thread creation
+/// before installation, and leaving unrelated syscalls allowed afterwards.
+/// Runs on a dedicated thread so the seccomp filter dies with that thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn thread_creation_refusal_enforces_both_clone3_and_clone_probes() {
+    let outcome = std::thread::spawn(|| -> Result<(), String> {
+        // Pre-policy negative controls: without the filter, the kernel rejects
+        // both invalid probes with `EINVAL` (not `EAGAIN`), and spawning a real
+        // thread succeeds.
+        // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+        // dereferences memory and never spawns anything; without seccomp the
+        // kernel rejects it with `EINVAL`.
+        let pre_clone3 =
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+        let pre_clone3_error = std::io::Error::last_os_error();
+        if pre_clone3 != -1 || pre_clone3_error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!(
+                "pre-policy SYS_clone3 probe answered {pre_clone3} ({pre_clone3_error}), not EINVAL"
+            ));
+        }
+        let pre_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
+        let pre_clone_error = std::io::Error::last_os_error();
+        if pre_clone != -1 || pre_clone_error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!(
+                "pre-policy SYS_clone probe answered {pre_clone} ({pre_clone_error}), not EINVAL"
+            ));
+        }
+        let pre_handle = std::thread::Builder::new()
+            .spawn(|| 42_u8)
+            .map_err(|error| format!("pre-policy thread spawn failed: {error}"))?;
+        let pre_joined = pre_handle
+            .join()
+            .map_err(|_| String::from("pre-policy spawned thread panicked"))?;
+        if pre_joined != 42_u8 {
+            return Err(format!(
+                "pre-policy spawned thread returned {pre_joined}, expected 42"
+            ));
+        }
+
+        crate::workspace_manager::fixture::refuse_thread_creation_on_this_thread(libc::EAGAIN);
+
+        // Post-policy controls: both direct probes and `std::thread::Builder`
+        // fail with `EAGAIN`, while unrelated syscalls stay allowed.
+        // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+        // dereferences memory and never spawns anything; under the filter,
+        // seccomp intercepts `SYS_clone3` and answers `EAGAIN`.
+        let post_clone3 =
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+        refused_with(post_clone3 == -1, libc::EAGAIN, "post-policy SYS_clone3")?;
+        let post_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
+        refused_with(post_clone == -1, libc::EAGAIN, "post-policy SYS_clone")?;
+        match std::thread::Builder::new().spawn(|| ()) {
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {}
+            Err(error) => {
+                return Err(format!(
+                    "post-policy thread spawn answered {error}, not EAGAIN"
+                ));
+            }
+            Ok(handle) => {
+                let joined = handle.join();
+                return Err(format!(
+                    "post-policy thread spawn succeeded ({joined:?}): the refusal is not in force"
+                ));
+            }
+        }
+        // SAFETY: `getpid` takes no arguments and touches no memory.
+        if unsafe { libc::getpid() } <= 0 {
+            return Err(String::from("unrelated syscall getpid failed under filter"));
+        }
+        Ok(())
+    })
+    .join()
+    .expect("the seccomp thread-creation-refusal probe thread ends");
+    assert_eq!(outcome, Ok(()));
 }
 
 /// Whether a call that answered `failed` answered `errno`, read at once: `Ok`
@@ -8085,7 +8496,7 @@ fn refused_with(failed: bool, errno: libc::c_int, call: &str) -> Result<(), Stri
 
 /// Install every refusal of `refusals` on this thread -- a refused stderr
 /// last, so that nothing installed after it can panic into a channel it has
-/// closed -- and ask each one call it must now refuse: the denial under test
+/// closed -- and ask each the calls it must now refuse: the denial under test
 /// is entered, not assumed.
 #[cfg(target_os = "linux")]
 fn refuse_on_this_thread(refusals: &[Refusal]) -> Result<(), String> {
@@ -8106,10 +8517,10 @@ fn refuse_on_this_thread(refusals: &[Refusal]) -> Result<(), String> {
 
 /// Drop `owner` on a thread of its own under `refusals`, waiting for the drop
 /// within `bound`: how long it took. The refusals bind the dropping thread
-/// alone, the calling thread keeping every call, and each is asked one call
-/// it must refuse before the drop, so the drop meets the denial under test.
-/// Nothing on the dropping thread panics or prints -- a refused stderr would
-/// make either a hang or a silence -- and the caller asserts instead.
+/// alone, the calling thread keeping every call, and each is asked the calls
+/// it must now refuse before the drop, so the drop meets the denial under
+/// test. Nothing on the dropping thread panics or prints -- a refused stderr
+/// would make either a hang or a silence -- and the caller asserts instead.
 ///
 /// # Panics
 ///
@@ -11636,9 +12047,9 @@ fn drop_a_scenario_owner_whose_group_observation_opens_are_interrupted() {
 
 /// In a process of its own: a parked fork, stopped and acknowledged, dropped
 /// with a reap bound of 100 ms on a thread whose every rest a policy refuses
-/// (`clock_nanosleep` answering `EINTR`), the refusal seen in force first.
-/// The drop spends its bound, kills the child and collects it. The pid is
-/// written first, `descendant=`.
+/// (`clock_nanosleep` and `nanosleep` both answering `EINTR`), the refusal
+/// seen in force first. The drop spends its bound, kills the child and
+/// collects it. The pid is written first, `descendant=`.
 #[cfg(target_os = "linux")]
 fn drop_a_stopped_parked_fork_whose_every_rest_is_refused() {
     use crate::workspace_manager::fixture::ParkedFork;
@@ -12286,6 +12697,104 @@ fn a_parked_fork_whose_sweep_is_denied_a_close_with_eintr_fails_before_announcin
         status.is_some_and(|status| status.success()),
         "the scenario held in its own process: {status:?}\n{stderr}"
     );
+}
+
+/// `workspace_manager::fixture::close_descriptor_for_sweep` preserves a
+/// seccomp-injected `EINTR` on the refused descriptor (leaving it open),
+/// closes an unrelated descriptor cleanly (proved race-free via peer EOF),
+/// and reports `EBADF` for an invalid descriptor (`-1`). Runs the seccomp
+/// policy on a dedicated thread so the main thread closes the sentinel
+/// cleanly afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn close_descriptor_for_sweep_preserves_eintr_and_closes_unrelated_descriptors() {
+    use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+
+    let (sentinel, _observer) =
+        std::os::unix::net::UnixStream::pair().expect("sentinel socket pair");
+    let sentinel_fd = sentinel.as_raw_fd();
+
+    let outcome = std::thread::spawn(move || -> Result<(), String> {
+        refuse_closing_on_this_thread(sentinel_fd, libc::EINTR);
+
+        // Refused-descriptor control: raw `SYS_close` preserves `EINTR` and
+        // leaves the sentinel open.
+        // SAFETY: this dedicated thread's seccomp filter intercepts
+        // `SYS_close` for `sentinel_fd` and answers `EINTR` before the kernel
+        // closes it; `sentinel` stays live and owned on the main thread until
+        // after this thread is joined.
+        let refused =
+            unsafe { crate::workspace_manager::fixture::close_descriptor_for_sweep(sentinel_fd) };
+        if refused != libc::EINTR {
+            return Err(format!(
+                "close_descriptor_for_sweep({sentinel_fd}) answered {refused}, expected EINTR ({})",
+                libc::EINTR
+            ));
+        }
+        // SAFETY: `fcntl(F_GETFD)` reads flags of an open descriptor without
+        // mutating state or touching memory; `sentinel_fd` stays open on the
+        // main thread until after this thread is joined.
+        if unsafe { libc::fcntl(sentinel_fd, libc::F_GETFD) } == -1 {
+            return Err(format!(
+                "refused descriptor {sentinel_fd} did not remain open: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        // Unrelated-descriptor positive control (race-free): closing `other`
+        // returns 0 and the kernel delivers EOF to `peer` regardless of any
+        // concurrent fd-number reuse on other threads.
+        let (other, mut peer) = std::os::unix::net::UnixStream::pair()
+            .map_err(|error| format!("unrelated socket pair: {error}"))?;
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| format!("bound peer EOF read: {error}"))?;
+        // SAFETY: `into_raw_fd` transfers sole ownership of the fresh socket
+        // descriptor out of `UnixStream`, so this call closes it once with no
+        // double-close and no race with other holders.
+        let closed = unsafe {
+            crate::workspace_manager::fixture::close_descriptor_for_sweep(other.into_raw_fd())
+        };
+        if closed != 0 {
+            return Err(format!(
+                "close_descriptor_for_sweep on unrelated descriptor answered {closed}, expected 0"
+            ));
+        }
+        match peer.read(&mut [0_u8; 1]) {
+            Ok(0) => {}
+            other => {
+                return Err(format!(
+                    "peer.read after closing unrelated descriptor answered {other:?}, expected \
+                     Ok(0)"
+                ));
+            }
+        }
+
+        // Invalid-descriptor negative control (race-free): `-1` is never open.
+        // SAFETY: `-1` is never a valid open descriptor in any process, so raw
+        // `SYS_close` cannot close an owned descriptor and answers `EBADF`.
+        let invalid = unsafe { crate::workspace_manager::fixture::close_descriptor_for_sweep(-1) };
+        if invalid != libc::EBADF {
+            return Err(format!(
+                "close_descriptor_for_sweep(-1) answered {invalid}, expected EBADF ({})",
+                libc::EBADF
+            ));
+        }
+
+        Ok(())
+    })
+    .join()
+    .expect("the seccomp close-refusal probe thread ends");
+    assert_eq!(outcome, Ok(()));
+    // SAFETY: `fcntl(F_GETFD)` reads flags of an open descriptor without
+    // mutating state or touching memory; `sentinel` is still live and owned
+    // here until `drop(sentinel)` below.
+    assert_ne!(
+        unsafe { libc::fcntl(sentinel_fd, libc::F_GETFD) },
+        -1,
+        "sentinel descriptor {sentinel_fd} remained open after the dedicated thread exited: {}",
+        std::io::Error::last_os_error()
+    );
+    drop(sentinel);
 }
 
 /// A close the policy answers `EBADF` to, without making it, is read from

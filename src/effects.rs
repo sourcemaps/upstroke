@@ -1381,10 +1381,14 @@ pub fn topology_modules_among<'a>(paths: &[&'a str]) -> Vec<&'a str> {
 pub const CLASSIFIED_MODULES: &[&str] = &[
     "src/workspace_manager.rs",
     "src/workspace_manager/containment.rs",
+    "src/workspace_manager/env.rs",
     "src/workspace_manager/hooks.rs",
+    "src/workspace_manager/manifest.rs",
     "src/workspace_manager/naming.rs",
     "src/workspace_manager/object.rs",
     "src/workspace_manager/parsers.rs",
+    "src/workspace_manager/primitives.rs",
+    "src/workspace_manager/refusal.rs",
     "src/workspace_manager/residue.rs",
     "src/workspace_manager/snapshot_ref.rs",
     "src/workspace_manager/worktree.rs",
@@ -1434,6 +1438,7 @@ pub const CLASSIFIED_MODULES: &[&str] = &[
     "src/events/mod.rs",
     "src/events/log/premove.rs",
     "src/tracker.rs",
+    "src/capacity_serve.rs",
 ];
 
 #[must_use]
