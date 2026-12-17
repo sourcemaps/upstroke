@@ -1,13 +1,17 @@
 use std::path::{Path, PathBuf};
 
 use super::*;
+use crate::agent::proc::ProcessOutput;
 use crate::engine::topology::dispatch::DispatchKind;
-use crate::engine::topology::identity::{ReservationKind, Reservations};
+use crate::engine::topology::identity::{
+    ReservationKind, Reservations, SequenceIdentities, SlotPair, is_slotted,
+};
 use crate::engine::topology::scaffold::{
     AGENT, ALPHA, RETAINED_SESSION, Run, kill_child_and_adopt,
     kill_child_and_adopt_in_a_scratch_tree, kill_child_environment, kill_dir,
 };
 use crate::engine::topology::settle::{self, ManagedWorktrees, RetryOutcome, RetryRequest};
+use crate::runner::{AgentId, CommandSpec};
 use crate::topology::effects::{
     EffectSiteId, EventSite, HookPhase, Injection, InjectionMode, ObjectResidue, ObjectSite,
     ResidueElement, SnapshotSite, SubEffectPoint, WorktreeSite,
@@ -20,8 +24,8 @@ use crate::workspace_manager::fixture::{
     write_file,
 };
 use crate::workspace_manager::{
-    NoHooks, ResidueTarget, VerifyFailure, classify_object_residue, object_directory,
-    observed_residue_elements, temporary_object_files, unreachable_objects,
+    NoHooks, ResidueTarget, SnapshotInput, SnapshotName, VerifyFailure, classify_object_residue,
+    object_directory, observed_residue_elements, temporary_object_files, unreachable_objects,
 };
 
 const APPEND: EffectSiteId = EffectSiteId::Event(EventSite::Append);
@@ -1813,12 +1817,12 @@ fn a_case_alias_is_read_per_character_so_a_final_sigma_hides_no_contradiction() 
 
 #[test]
 fn the_registration_notes_keep_an_invocation_whose_process_is_unresolved() {
-    const SOURCE: &str = include_str!("../attempt.rs");
+    const SOURCE: &str = include_str!("judge.rs");
     const ANCHOR: &str = "pub fn execute(";
 
     let before = SOURCE
         .split_once(ANCHOR)
-        .unwrap_or_else(|| panic!("attempt.rs carries no {ANCHOR:?}"))
+        .unwrap_or_else(|| panic!("attempt/judge.rs carries no {ANCHOR:?}"))
         .0;
     let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
     let execute = before

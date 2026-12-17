@@ -1,5 +1,11 @@
+use super::types::{Disposition, LoopBranch};
 use super::*;
-use crate::topology::events::{AttemptNumber, DerivedOutcome, GenerationId};
+use crate::engine::topology::seams::TimeSource;
+use crate::engine::topology::select::Step;
+use crate::interaction::Sleeper;
+use crate::topology::events::{
+    AttemptNumber, AttemptSettlement, DerivedOutcome, GenerationId, SettlementTransition,
+};
 use crate::topology::registry::TaskKey;
 
 #[test]
@@ -117,7 +123,7 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
     for (transition, in_run, in_coordinator) in DRIVEN_TRANSITIONS {
         let defined = run
             .matches(&format!(
-                "pub(super) fn {transition}<O: Operator + ?Sized>("
+                "pub(in crate::engine::topology) fn {transition}<O: Operator + ?Sized>("
             ))
             .count();
         if defined != 1 {
@@ -128,7 +134,7 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
         let calls = transition_calls(run, transition);
         if calls.len() != in_run {
             bypasses.push(format!(
-                "run.rs calls `{transition}` {} time(s), not {in_run}: {calls:?}",
+                "engine/topology/run calls `{transition}` {} time(s), not {in_run}: {calls:?}",
                 calls.len()
             ));
         }
@@ -137,8 +143,8 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
                 || !["&mut self.stepping(seams, hooks)", "operator"].contains(&operator.as_str())
             {
                 bypasses.push(format!(
-                    "run.rs calls `{transition}` with `{operator}`, which is neither the width-1 \
-                     step's own `Stepping` nor the operator it was handed"
+                    "engine/topology/run calls `{transition}` with `{operator}`, which is neither \
+                     the width-1 step's own `Stepping` nor the operator it was handed"
                 ));
             }
         }
@@ -161,19 +167,91 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
     bypasses
 }
 
-fn driver_sources() -> (String, String) {
+fn module_production_sources(
+    rel_file: &str,
+    rel_dir: &str,
+    min_children: usize,
+) -> Vec<(String, String, String)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    let read = |file: &str| {
-        crate::effects::production_code(
-            &std::fs::read_to_string(root.join(file))
-                .expect("a source file")
-                .replace("\r\n", "\n"),
-        )
-    };
-    (
-        read("src/engine/topology/run.rs"),
-        read("src/engine/topology/coordinator.rs"),
+    let source_root = root.join("src");
+    let mut all = Vec::new();
+    let mut stack = vec![source_root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                all.push(path);
+            }
+        }
+    }
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&source_root, &all, 13);
+    let mod_root = source_root.join(rel_file);
+    let mod_dir = source_root.join(rel_dir);
+    let expected_root = format!("src/{rel_file}");
+    let expected_prefix = format!("src/{rel_dir}/");
+    let mut files: Vec<(String, String, String)> = Vec::new();
+    for path in &all {
+        if test_modules.contains(path) {
+            continue;
+        }
+        if path != &mod_root && !path.starts_with(&mod_dir) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(path)
+            .expect("a driver production source file")
+            .replace("\r\n", "\n");
+        let code = crate::effects::production_code(&source);
+        files.push((relative, source, code));
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    assert!(
+        files.iter().any(|(path, _, _)| path == &expected_root),
+        "the walk did not find `{expected_root}`"
+    );
+    let children = files
+        .iter()
+        .filter(|(path, _, _)| path.starts_with(&expected_prefix))
+        .count();
+    assert!(
+        children >= min_children,
+        "the walk found only {children} production children under `{expected_prefix}`, \
+         so driver censuses would cover only a fraction of the module"
+    );
+    files
+}
+
+fn run_production_sources() -> Vec<(String, String, String)> {
+    module_production_sources("engine/topology/run.rs", "engine/topology/run", 5)
+}
+
+fn coordinator_production_sources() -> Vec<(String, String, String)> {
+    module_production_sources(
+        "engine/topology/coordinator.rs",
+        "engine/topology/coordinator",
+        3,
     )
+}
+
+fn driver_sources() -> (String, String) {
+    let run = run_production_sources()
+        .into_iter()
+        .map(|(_, _, code)| code)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let coordinator = coordinator_production_sources()
+        .into_iter()
+        .map(|(_, _, code)| code)
+        .collect::<Vec<_>>()
+        .join("\n");
+    (run, coordinator)
 }
 
 fn attempt_started_constructions(code: &str) -> Vec<usize> {
@@ -187,7 +265,7 @@ fn doc_before(source: &str, anchor: &str) -> String {
     let normalized = source.replace("\r\n", "\n");
     let before = normalized
         .split_once(anchor)
-        .unwrap_or_else(|| panic!("run.rs carries no {anchor:?}"))
+        .unwrap_or_else(|| panic!("source carries no {anchor:?}"))
         .0;
     let before = before.rsplit_once('\n').map_or("", |(head, _)| head);
     let mut lines: Vec<&str> = Vec::new();
@@ -211,7 +289,7 @@ fn doc_before(source: &str, anchor: &str) -> String {
 
 #[test]
 fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
 
     let settled = doc_before(SOURCE, "    Settled {\n        key: TaskKey,");
     let crlf = SOURCE.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -258,7 +336,7 @@ fn the_settled_notes_separate_the_successful_and_the_failed_settlement() {
 
 #[test]
 fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
     const ARM: &str = "Self::";
 
     let section = |anchor: &str| -> String { doc_before(SOURCE, anchor) };
@@ -354,7 +432,7 @@ fn the_ready_branch_notes_do_not_owe_the_attempt_the_branch_runs() {
 
 #[test]
 fn the_closure_notes_say_what_closure_does_under_concurrency_and_what_it_still_refuses() {
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/types.rs");
     let closure = doc_before(SOURCE, "Self::Closure => Disposition::Performed,");
     for (proposition, pin) in [
         (
@@ -393,7 +471,7 @@ fn the_verification_notes_say_a_registry_another_process_is_writing_never_reache
     use crate::engine::topology::integrate::Verified;
     use crate::topology::events::SequenceId;
 
-    const SOURCE: &str = include_str!("../run.rs");
+    const SOURCE: &str = include_str!("../run/verification.rs");
     let arm = doc_before(
         SOURCE,
         "Err(JudgeError::Other(UpstrokeError::Git { message })) => Ok(Verified::Unavailable {",

@@ -1,4 +1,5 @@
-//! Adapter for the Antigravity CLI (`agy`), which runs Google's Gemini models as upstroke agents.
+//! Adapter for the Antigravity CLI (`agy`), which runs Google's Gemini 4 and hosted Claude 5.5
+//! models as upstroke agents.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,
@@ -351,16 +352,17 @@ fn owned_flag(arg: &str) -> Option<&str> {
 /// Checks that `model` can run at `effort` on the Antigravity CLI: the check `build_args` makes
 /// first, available without a `TaskRun`.
 ///
-/// Only the Gemini bases `gemini-4-neon`, `gemini-4-hydrogen` and `gemini-4-carbon` are checked.
-/// Their names may fix an effort with a suffix such as `-high`; every other model accepts any
-/// effort, and `None` asks for none.
+/// Only the five catalogued bases `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbon`,
+/// `claude-opus-5-5`, and `claude-sonnet-5-5` are checked. Their names may fix an effort with a
+/// suffix such as `-high`; every other model accepts any effort, and `None` asks for none.
 ///
 /// # Errors
 ///
 /// Returns `UpstrokeError::Refused` when:
 /// - the effort the name fixes or, without a suffix, the requested `effort` is one the base does
-///   not support: `gemini-4-carbon` supports `low`, `medium` and `high`, and the other two also
-///   `xhigh`;
+///   not support: `gemini-4-neon` and `gemini-4-hydrogen` support `low`, `medium`, `high`, and
+///   `xhigh`, while `gemini-4-carbon`, `claude-opus-5-5`, and `claude-sonnet-5-5` support `low`,
+///   `medium`, and `high`;
 /// - the name fixes one effort and `effort` requests a different one.
 pub(crate) fn validate_effort(model: &str, effort: Option<Effort>) -> Result<(), UpstrokeError> {
     resolve_effort(model, effort).map(|_| ())
@@ -413,7 +415,9 @@ fn supported_efforts(base: &str) -> Option<&'static [Effort]> {
         "gemini-4-neon" | "gemini-4-hydrogen" => {
             Some(&[Effort::Low, Effort::Medium, Effort::High, Effort::XHigh])
         }
-        "gemini-4-carbon" => Some(&[Effort::Low, Effort::Medium, Effort::High]),
+        "gemini-4-carbon" | "claude-opus-5-5" | "claude-sonnet-5-5" => {
+            Some(&[Effort::Low, Effort::Medium, Effort::High])
+        }
         _ => None,
     }
 }

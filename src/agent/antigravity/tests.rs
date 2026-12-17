@@ -585,6 +585,8 @@ mod suite {
             ("gemini-4-neon", 4),
             ("gemini-4-hydrogen", 4),
             ("gemini-4-carbon", 3),
+            ("claude-opus-5-5", 3),
+            ("claude-sonnet-5-5", 3),
             ("a-model", 5),
         ] {
             validate_effort(model, None).expect("no effort is asked for");
@@ -596,10 +598,16 @@ mod suite {
                 assert_eq!(flags, format!("--model {model} --effort {level}"));
             }
         }
-        for effort in [None, Some(Effort::High)] {
-            validate_effort("gemini-4-neon-high", effort).expect("the pinned effort");
-            let flags = model_flags("gemini-4-neon-high", effort).expect("the pinned effort");
-            assert_eq!(flags, "--model gemini-4-neon-high");
+        for pinned in [
+            "gemini-4-neon-high",
+            "claude-opus-5-5-high",
+            "claude-sonnet-5-5-high",
+        ] {
+            for effort in [None, Some(Effort::High)] {
+                validate_effort(pinned, effort).expect("the pinned effort");
+                let flags = model_flags(pinned, effort).expect("the pinned effort");
+                assert_eq!(flags, format!("--model {pinned}"));
+            }
         }
     }
 
@@ -610,6 +618,10 @@ mod suite {
             ("gemini-4-hydrogen", Effort::Max, "low, medium, high, xhigh"),
             ("gemini-4-carbon", Effort::XHigh, "low, medium, high"),
             ("gemini-4-carbon", Effort::Max, "low, medium, high"),
+            ("claude-opus-5-5", Effort::XHigh, "low, medium, high"),
+            ("claude-opus-5-5", Effort::Max, "low, medium, high"),
+            ("claude-sonnet-5-5", Effort::XHigh, "low, medium, high"),
+            ("claude-sonnet-5-5", Effort::Max, "low, medium, high"),
         ] {
             let pin = format!("{base}-{effort}");
             for (model, asked) in [(base, Some(effort)), (pin.as_str(), None)] {
@@ -625,13 +637,19 @@ mod suite {
 
     #[test]
     fn a_request_that_contradicts_a_pinned_effort_is_refused() {
-        let message = effort_refusal("gemini-4-neon-high", Some(Effort::Low));
-        for said in [
-            "model `gemini-4-neon-high` fixes effort `high`",
-            "requested effort `low`",
-            "Pin the unsuffixed base model `gemini-4-neon` instead",
+        for (pinned, base) in [
+            ("gemini-4-neon-high", "gemini-4-neon"),
+            ("claude-opus-5-5-high", "claude-opus-5-5"),
+            ("claude-sonnet-5-5-high", "claude-sonnet-5-5"),
         ] {
-            assert!(message.contains(said), "{message}");
+            let message = effort_refusal(pinned, Some(Effort::Low));
+            for said in [
+                format!("model `{pinned}` fixes effort `high`"),
+                "requested effort `low`".to_owned(),
+                format!("Pin the unsuffixed base model `{base}` instead"),
+            ] {
+                assert!(message.contains(&said), "{message}");
+            }
         }
     }
 

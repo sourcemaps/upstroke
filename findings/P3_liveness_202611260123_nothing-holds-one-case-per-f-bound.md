@@ -5,7 +5,7 @@ disposition: deferred
 category: liveness
 pr: 434
 reviewed_sha: 008c3541be4a2c52bc13650e576e9c9900ddc03b
-location: src/engine/topology/coordinator.rs:25883
+location: src/engine/topology/coordinator/tests/staging.rs:1124
 provenance: pre_existing
 first_bad:
 guard: the next change that restructures the F tests' bounds, on branch fix-P3/liveness_nothing-holds-one-case-per-f-bound
@@ -18,7 +18,7 @@ what remains explicitly as P3 residual liveness, and it is filed deferred at tha
 
 ## Failure sequence
 
-    an F test of `src/engine/topology/coordinator.rs` is edited so that its cases no longer each run under a `BOUND` of their own
+    an F test of `src/engine/topology/coordinator/tests/{staging,boundaries}.rs` is edited so that its cases no longer each run under a `BOUND` of their own
     -> either several cases run under one `bounded` call, or a case that called `bounded` directly runs with no bound at all
     -> no test fails: nothing in the suite checks that each F case runs under a bound of its own
     -> under a shared bound, a slow runner fails the test while every case is still progressing, and a wedged case is

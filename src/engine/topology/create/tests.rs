@@ -1024,6 +1024,7 @@ fn a_commit_record_stat_that_cannot_answer_retains_both_halves_and_releases_the_
 #[test]
 fn the_p8_report_promises_exactly_the_resume_action_the_resume_performs() {
     let resume = crate::effects::production_code(include_str!("../recover.rs"));
+    let residue = crate::effects::production_code(include_str!("../recover/residue.rs"));
     assert!(
         resume.contains("run_recovery_order"),
         "the production region of the resume module is empty, so this test \
@@ -1043,7 +1044,7 @@ fn the_p8_report_promises_exactly_the_resume_action_the_resume_performs() {
     let performs_it = driver.contains("ensure_recorded_integration_ref");
     assert_eq!(
         performs_it,
-        resume.contains("ensure_integration_ref"),
+        residue.contains("ensure_integration_ref"),
         "the resume calls the P7/P8 step but not P8's shared body, or the other \
          way round: {performs_it}"
     );

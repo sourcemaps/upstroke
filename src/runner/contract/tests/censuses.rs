@@ -760,8 +760,14 @@ fn the_rungs_allowance_is_counted_in_one_production_place() {
         (
             "src/engine/topology/run.rs",
             0,
-            2,
-            "TWO consults, both the same question about the one attempt the fold has not seen. The accepted-work arm returns `spends_allowance(None)` rather than a literal `true`; the failure arm adds this attempt to the rung before `next_step` runs, because `next_step` decides the transition the settlement will carry and the append has not happened yet. Consults, not a second rule, and no write",
+            1,
+            "the failure arm adds this attempt to the rung before `next_step` runs, because `next_step` decides the transition the settlement will carry and the append has not happened yet. Consult, not a second rule, and no write",
+        ),
+        (
+            "src/engine/topology/run/operator.rs",
+            0,
+            1,
+            "the accepted-work arm returns `spends_allowance(None)` rather than a literal `true`. Consult, not a second rule, and no write",
         ),
         (
             "src/engine/topology/settle.rs",

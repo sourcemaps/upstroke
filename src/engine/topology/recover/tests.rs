@@ -55,14 +55,47 @@ use crate::engine::topology::run::Progress;
 use crate::engine::topology::seams::{HarnessTopologyHooks, TimeSource, TopologyHooks};
 use crate::engine::topology::startup::{FailedStep, RunDirOutcome};
 
+#[cfg(test)]
+mod fault_matrix;
+#[cfg(test)]
+mod finalization;
+#[cfg(test)]
+mod handoff;
+#[cfg(test)]
+mod kills_and_closure;
+#[cfg(test)]
+mod publication;
+#[cfg(test)]
+mod repairs;
+#[cfg(test)]
+mod report_barriers;
+#[cfg(test)]
+mod resume_core;
+#[cfg(test)]
+mod verification;
+
+use finalization::tear;
+use kills_and_closure::STAGING_PATH_KILL_CHILD;
+use report_barriers::BarrierHooks;
+#[cfg(target_os = "linux")]
+use verification::assert_a_later_resume_whose_every_rest_is_refused_reaches_production;
+
 const RUN_ID: &str = "01KZTPR7E00000000000000001";
+
 const CREATOR: &str = "01KZTAAAAAAAAAAAAAAAAAAAAA";
+
 const RESUMER: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
+
 const TS: &str = "2026-08-23T09:41:02Z";
+
 const IMAGE_REF: &str = "ghcr.io/example/upstroke-runner:1.4";
+
 const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+
 const VOLUME: &str = "upstroke-creds-claude";
+
 const AGENT: &str = "claude-code";
+
 const CREATOR_PID: u32 = 4242;
 
 #[derive(Debug, Clone, Copy)]
@@ -370,69 +403,6 @@ impl Drop for Predecessor {
             self.root.display()
         );
     }
-}
-
-#[test]
-fn a_fixture_never_builds_on_a_root_a_crashed_process_under_this_pid_left() {
-    let tag = format!("recycled-{}", crate::ulid::ulid());
-    let predecessor = Predecessor {
-        root: the_root_the_pid_keyed_helper_gave_a_first_fixture(&tag),
-    };
-    let left = predecessor.root.join("a-crashed-fixtures-bytes");
-    crate::workspace_manager::fixture::write_file(&left, b"a predecessor's fixture");
-
-    let fixture = Fixture::healthy(&tag);
-
-    assert_ne!(
-        fixture.root, predecessor.root,
-        "the fixture was built on the root a crashed process under this pid left"
-    );
-    assert!(
-        !fixture.root.join("a-crashed-fixtures-bytes").exists(),
-        "a fresh fixture holds a predecessor's bytes"
-    );
-    drop(fixture);
-    assert_eq!(
-        crate::util::read_file_bounded(&left).expect("the predecessor's bytes survive the fixture"),
-        b"a predecessor's fixture",
-        "the fixture's teardown removed a root it never owned"
-    );
-}
-
-thread_local! {
-    static ABANDONED_AT: std::cell::RefCell<Option<PathBuf>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-fn abandon_the_build(owner: &mut OwnerRecord) {
-    ABANDONED_AT.set(Some(PathBuf::from(&owner.public_dir)));
-    panic!("the build is abandoned half-way");
-}
-
-#[test]
-fn a_build_that_panics_half_way_leaves_no_tree_behind() {
-    let outcome = std::panic::catch_unwind(|| {
-        Fixture::build(
-            "abandoned-build",
-            Damage {
-                owner: Some(abandon_the_build),
-                ..Damage::default()
-            },
-        )
-    });
-    assert!(outcome.is_err(), "the build has to actually panic");
-    let public = ABANDONED_AT
-        .take()
-        .expect("the build reached the owner record before it was abandoned");
-    let root = public
-        .ancestors()
-        .nth(4)
-        .expect("the public directory is four levels below the fixture root");
-    assert!(
-        crate::rundir::scratch_tree::proves_absent(root),
-        "the half-built fixture survived the panic: {}",
-        root.display()
-    );
 }
 
 struct PlantedHusk {
@@ -907,57 +877,6 @@ impl crate::runner::contract::tests::InlineRunner for RecordingRunner {
     }
 }
 
-#[derive(Debug)]
-struct StubAdapter;
-
-impl AgentAdapter for StubAdapter {
-    fn id(&self) -> &'static str {
-        AGENT
-    }
-
-    fn probe(&self, runner: &dyn Runner) -> Result<Caps, UpstrokeError> {
-        let request = crate::agent::probe_request(
-            AGENT,
-            CommandSpec::new("claude").arg("--version"),
-            0,
-            Duration::from_secs(30),
-        )?;
-        let output = runner.run_blocking(&request)?;
-        if output.code != Some(0) {
-            return Err(UpstrokeError::Agent {
-                message: format!("`claude --version` exited {:?}", output.code),
-            });
-        }
-        Ok(Caps {
-            version: output.stdout.trim().to_owned(),
-            json_output: true,
-            session_resume: true,
-            cost_reporting: true,
-            read_only_mode: true,
-            acp: false,
-            model_list: true,
-        })
-    }
-
-    fn build(&self, _run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
-        Ok(CommandSpec::new("claude"))
-    }
-
-    fn parse(&self, _out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
-        Err(UpstrokeError::Agent {
-            message: "the fixture adapter runs no attempt".to_owned(),
-        })
-    }
-}
-
-struct StubAdapters;
-
-impl AdapterSource for StubAdapters {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == AGENT).then_some(&StubAdapter as &dyn AgentAdapter)
-    }
-}
-
 struct AlwaysCertifies;
 
 impl RunnerPreflight for AlwaysCertifies {
@@ -1108,30 +1027,6 @@ impl IntegrationRefs for RecordingRefs {
     }
 }
 
-#[test]
-fn the_recording_refs_refuse_a_null_new_value_as_the_real_primitive_does() {
-    let refs = RecordingRefs::with_log(Path::new("no-log"), RefShape::Direct, None);
-    let null = "0".repeat(40);
-    let error = refs
-        .create_zero_old(
-            &mut crate::workspace_manager::NoHooks,
-            "refs/heads/upstroke/run-1",
-            &null,
-        )
-        .expect_err("the double refuses a null new value");
-    assert!(
-        error.to_string().contains("null object id"),
-        "the refusal must name its reason: {error}"
-    );
-    assert_eq!(refs.created(), Vec::<(String, String)>::new());
-    assert_eq!(refs.target(), None);
-    assert_eq!(
-        refs.log_bytes_at_entries(),
-        Vec::<Vec<u8>>::new(),
-        "the funnel was not entered"
-    );
-}
-
 fn injected(
     injection: Injection,
     site: EffectSiteId,
@@ -1155,77 +1050,6 @@ fn container_selection() -> RunnerSelection {
             .collect(),
         mounts: Vec::new(),
         from_config: true,
-    }
-}
-
-struct ArmedHooks {
-    inner: HarnessTopologyHooks,
-    rundir: ArmedRunDir,
-}
-
-struct ArmedRunDir {
-    harness: Arc<Mutex<HookHarness>>,
-    site: RunDirSite,
-    phase: HookPhase,
-    nth: usize,
-    seen: usize,
-}
-
-impl ArmedHooks {
-    fn new(
-        harness: &Arc<Mutex<HookHarness>>,
-        (site, phase, nth): (RunDirSite, HookPhase, usize),
-    ) -> Self {
-        Self {
-            inner: HarnessTopologyHooks::new(Arc::clone(harness)),
-            rundir: ArmedRunDir {
-                harness: Arc::clone(harness),
-                site,
-                phase,
-                nth,
-                seen: 0,
-            },
-        }
-    }
-}
-
-impl rundir::RunDirHooks for ArmedRunDir {
-    fn hook(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-        self.harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .hook(site, phase);
-        if site != EffectSiteId::RunDir(self.site) || phase != self.phase {
-            return Injection::Proceed;
-        }
-        self.seen += 1;
-        if self.seen == self.nth {
-            Injection::Error
-        } else {
-            Injection::Proceed
-        }
-    }
-}
-
-impl TopologyHooks for ArmedHooks {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self.inner.effects()
-    }
-
-    fn rundir(&mut self) -> &mut dyn rundir::RunDirHooks {
-        &mut self.rundir
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
     }
 }
 
@@ -1316,16 +1140,6 @@ fn harness() -> Arc<Mutex<HookHarness>> {
     Arc::new(Mutex::new(HookHarness::new()))
 }
 
-fn any_lock_site_ran(harness: &Arc<Mutex<HookHarness>>) -> Vec<&'static str> {
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    LockSite::ALL
-        .iter()
-        .copied()
-        .filter(|site| seen.touched(EffectSiteId::Lock(*site)))
-        .map(LockSite::name)
-        .collect()
-}
-
 fn first_observation(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId) -> Option<usize> {
     let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
     seen.coverage()
@@ -1337,429 +1151,8 @@ fn message(error: &UpstrokeError) -> String {
     error.to_string()
 }
 
-#[test]
-fn resume_with_explicit_private_root_mismatch_refused_before_any_lock() {
-    let fixture = Fixture::healthy("explicit-root");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let mut given = Given::healthy(&fixture, &runtime, &certifies);
-    given.explicit_root = Some(fixture.root.join("somewhere-else"));
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let error = outcome.expect_err("a root the run did not record is refused");
-    let text = message(&error);
-    assert!(
-        text.contains(&fixture.private_root.display().to_string()),
-        "the refusal must name the recorded root: {text}"
-    );
-    assert!(
-        text.contains("somewhere-else"),
-        "the refusal must name the root that was asked for: {text}"
-    );
-    assert!(
-        any_lock_site_ran(&harness).is_empty(),
-        "a refusal at (a0) precedes Lock.AcquireWorktree, so no R17 hold is taken: {:?}",
-        any_lock_site_ran(&harness)
-    );
-    assert!(
-        !fixture.worktree_lock_file().exists(),
-        "no R25 lock file is created by a refusal that precedes the acquisition"
-    );
-}
-
-#[test]
-fn malformed_recorded_locator_refused_before_any_lock() {
-    for (tag, locator) in [
-        ("no-runs", format!("/tmp/upstroke-pr7e-root/{RUN_ID}")),
-        (
-            "wrong-tail",
-            "/tmp/upstroke-pr7e-root/runs/another".to_owned(),
-        ),
-        (
-            "escapes",
-            format!("/tmp/upstroke-pr7e-root/runs/other/../runs/{RUN_ID}"),
-        ),
-    ] {
-        let fixture = Fixture::build(
-            &format!("locator-{tag}"),
-            Damage {
-                locator: Some(locator.clone()),
-                ..Damage::default()
-            },
-        );
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-
-        let (outcome, _) = resume(&fixture, &harness, &given);
-
-        let error = outcome.expect_err("a locator of another shape is refused");
-        let text = message(&error);
-        assert!(
-            text.contains(&locator) && text.contains("is not of the shape"),
-            "the refusal must quote the locator it refused ({tag}): {text}"
-        );
-        assert!(
-            any_lock_site_ran(&harness).is_empty(),
-            "no R17 hold is taken for a locator refusal ({tag}): {:?}",
-            any_lock_site_ran(&harness)
-        );
-        assert!(
-            !fixture.worktree_lock_file().exists(),
-            "no R25 lock file is created for a locator refusal ({tag})"
-        );
-    }
-}
-
-#[test]
-fn resume_derives_private_root_from_record_when_default_changed() {
-    let fixture = Fixture::healthy("nondefault-root");
-    let root = fixture.derive(None).expect("(a0) derives");
-
-    let canonical =
-        |path: &std::path::Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    assert_eq!(
-        canonical(root.private_root()),
-        canonical(&fixture.private_root),
-        "the authorized root is the one `run_started.private_dir` names"
-    );
-    assert_ne!(
-        root.private_root(),
-        rundir::default_private_root(),
-        "the fixture must not accidentally be the default root, or this test proves nothing"
-    );
-    assert_eq!(root.run_id(), RUN_ID);
-    assert_eq!(root.first_line(), fixture.first_line.as_slice());
-}
-
-#[test]
-fn resume_refuses_missing_private_half() {
-    let fixture = Fixture::build(
-        "no-private-half",
-        Damage {
-            no_private_half: true,
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a missing private half refuses"));
-    assert!(
-        text.contains("is not recreated"),
-        "the refusal says the half is not recreated: {text}"
-    );
-    assert!(
-        !fixture.private_root.join("runs").join(RUN_ID).exists(),
-        "the private half must still be absent: nothing recreates it"
-    );
-}
-
-#[test]
-fn resume_refuses_missing_or_disagreeing_owner_record() {
-    let cases: Vec<(&str, Damage, &str)> = vec![
-        (
-            "absent",
-            Damage {
-                no_owner_record: true,
-                ..Damage::default()
-            },
-            "owner.json",
-        ),
-        (
-            "run-id",
-            Damage {
-                owner: Some(|owner| owner.run_id = "01KZTPR7E00000000000000009".to_owned()),
-                ..Damage::default()
-            },
-            "run id",
-        ),
-        (
-            "repo-key",
-            Damage {
-                owner: Some(|owner| owner.repo_key = "0123456789abcdef".to_owned()),
-                ..Damage::default()
-            },
-            "repo key",
-        ),
-        (
-            "public-dir",
-            Damage {
-                owner: Some(|owner| owner.public_dir = "/elsewhere/runs/x".to_owned()),
-                ..Damage::default()
-            },
-            "public directory",
-        ),
-        (
-            "incarnation",
-            Damage {
-                owner: Some(|owner| owner.incarnation = RESUMER.to_owned()),
-                ..Damage::default()
-            },
-            "incarnation",
-        ),
-    ];
-    for (tag, damage, expected) in cases {
-        let fixture = Fixture::build(&format!("owner-{tag}"), damage);
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-
-        let (outcome, _) = resume(&fixture, &harness, &given);
-
-        let text = message(&outcome.expect_err("a disagreeing owner record refuses"));
-        assert!(
-            text.contains(expected),
-            "the refusal for `{tag}` must name `{expected}`: {text}"
-        );
-        let private = fixture.private_root.join("runs").join(RUN_ID);
-        assert!(
-            !private.join("questions").exists() && !private.join("report.json").exists(),
-            "a record refusal precedes every private write ({tag})"
-        );
-    }
-}
-
-#[test]
-fn resume_refuses_commit_record_digest_mismatch() {
-    let fixture = Fixture::build(
-        "commit-digest",
-        Damage {
-            commit: Some(|commit| {
-                commit.run_started_sha256 = format!("sha256:{}", "0".repeat(64));
-            }),
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a commit record that names another line refuses"));
-    let actual = rundir::run_started_sha256(&fixture.first_line);
-    assert!(
-        text.contains(&format!("sha256:{}", "0".repeat(64))) && text.contains(&actual),
-        "the refusal quotes what the record says and what the line digests: {text}"
-    );
-    assert!(
-        !harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .touched(EffectSiteId::Event(EventSite::OpenLog)),
-        "a commit-record refusal is at (a) and precedes the barrier's Event.OpenLog"
-    );
-}
-
-#[test]
-fn resume_refuses_commit_record_digest_that_is_not_a_digest_as_malformed() {
-    let fixture = Fixture::build(
-        "commit-digest-malformed",
-        Damage {
-            commit: Some(|commit| {
-                commit.run_started_sha256 = "refs/heads/master".to_owned();
-            }),
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a commit record whose digest is a ref name refuses"));
-    assert!(
-        text.contains("malformed") && text.contains("is not a `sha256:` digest"),
-        "the refusal calls the record malformed, naming the field's shape: {text}"
-    );
-    assert!(
-        text.contains("refs/heads/master"),
-        "the refusal quotes the value the record holds: {text}"
-    );
-    let actual = rundir::run_started_sha256(&fixture.first_line);
-    assert!(
-        !text.contains("moved") && !text.contains(&actual),
-        "a value that is not a digest is not reported as a digest that moved: {text}"
-    );
-    assert!(
-        !harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .touched(EffectSiteId::Event(EventSite::OpenLog)),
-        "a malformed commit record is refused at (a), before the barrier's Event.OpenLog"
-    );
-}
-
-#[test]
-fn resume_refuses_owner_record_runner_mismatch() {
-    let fixture = Fixture::build(
-        "owner-runner",
-        Damage {
-            owner: Some(|owner| {
-                if let Some(image) = owner.runner.image.as_mut() {
-                    image.reference = "ghcr.io/example/another:9.9".to_owned();
-                }
-            }),
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a runner the two records disagree on refuses"));
-    assert!(
-        text.contains("image reference"),
-        "the refusal names which field moved: {text}"
-    );
-    assert!(
-        !harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .touched(EffectSiteId::Event(EventSite::OpenLog)),
-        "the runner comparison is at (a), before the barrier"
-    );
-}
-
-#[test]
-fn resume_refuses_digest_mismatch() {
-    let fixture = Fixture::healthy("digest-mismatch");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let mut given = Given::healthy(&fixture, &runtime, &certifies);
-    given.inputs.normalized_plan_digest = "sha256:not-the-recorded-one".to_owned();
-
-    let before = fixture.log_bytes();
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a moved plan digest refuses"));
-    assert!(
-        text.contains(BarrierStep::CheckedReplay.name()),
-        "the refusal names the barrier step: {text}"
-    );
-    assert!(
-        text.contains("normalized plan"),
-        "and the digest that disagreed: {text}"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "a barrier refusal appends nothing"
-    );
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(
-        !seen.touched(EffectSiteId::RunDir(RunDirSite::RemoveMarker)),
-        "no census effect follows a refused replay"
-    );
-}
-
-#[test]
-fn resume_establishes_stable_prefix_barrier_before_any_fold_derived_effect() {
-    let fixture = Fixture::healthy("barrier-order");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    assert_eq!(
-        rundir::run_dir_names(&fixture.repo_root),
-        vec![RUN_ID.to_owned()],
-        "the anchor is the census's first effect only while this run's \
-         directory is the only one in the tree"
-    );
-
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_, handle) = outcome.expect("the healthy resume completes");
-
-    let marker = first_observation(&harness, EffectSiteId::RunDir(RunDirSite::RemoveMarker))
-        .expect("the census removes this run's stale marker");
-    let open = first_observation(&harness, EffectSiteId::Event(EventSite::OpenLog))
-        .expect("Event.OpenLog ran");
-    let proven = first_observation(&harness, EffectSiteId::Event(EventSite::ProvePrefixStable))
-        .expect("Event.ProvePrefixStable ran");
-    let append = first_observation(&harness, EffectSiteId::Event(EventSite::Append))
-        .or_else(|| first_observation(&harness, EffectSiteId::Event(EventSite::AppendFirst)));
-
-    assert!(
-        open < marker,
-        "Event.OpenLog ({open}) before the census ({marker})"
-    );
-    assert!(
-        proven < marker,
-        "Event.ProvePrefixStable ({proven}) before the census ({marker})"
-    );
-    if let Some(append) = append {
-        assert!(
-            proven < append,
-            "the barrier ({proven}) before every recovery event ({append}) — O33 and O18"
-        );
-    }
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(
-        seen.reached_point(
-            EffectSiteId::Event(EventSite::OpenLog),
-            SubEffectPoint::SyncPrefix,
-            InjectionMode::ErrorReturn
-        ),
-        "the SyncPrefix point is consulted, which is what makes it armable"
-    );
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the resume");
-}
-
-#[test]
-fn resume_refuses_before_any_fold_derived_effect_when_prefix_sync_fails() {
-    let fixture = Fixture::healthy("sync-fails");
-    let harness = harness();
-    harness
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .arm(
-            EffectSiteId::Event(EventSite::OpenLog),
-            SubEffectPoint::SyncPrefix,
-            InjectionMode::ErrorReturn,
-        )
-        .expect("SyncPrefix supports an error return");
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let before = fixture.log_bytes();
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&outcome.expect_err("a failed SyncPrefix refuses"));
-    assert!(
-        text.contains(BarrierStep::SyncPrefix.name()),
-        "the refusal names the failed step: {text}"
-    );
-    assert_eq!(fixture.log_bytes(), before, "no append handle was used");
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(
-        !seen.touched(EffectSiteId::RunDir(RunDirSite::RemoveMarker)),
-        "no census reclaim follows a failed sync"
-    );
-    assert!(
-        !seen.touched(EffectSiteId::Event(EventSite::Append)),
-        "and no recovery event"
-    );
-}
-
 const ALPHA: TaskKey = TaskKey(0);
+
 const GEN: GenerationId = GenerationId(0);
 
 fn dispatched_at(base: &CommitSha) -> TopologyEventBody {
@@ -2210,365 +1603,6 @@ fn report_of(fixture: &Fixture) -> crate::engine::topology::report::TopologyRepo
     serde_json::from_slice(&bytes).expect("report.json parses as the schema-4 report")
 }
 
-#[test]
-fn resume_finalizes_halted_then_refuses() {
-    for (tag, outcome) in [
-        ("halted", RunOutcome::Halted),
-        ("complete", RunOutcome::Complete),
-    ] {
-        let planted = with_a_candidate_pin_no_crash_leaves(plant_finished_run(
-            &format!("finished-{tag}"),
-            outcome.clone(),
-        ));
-        let fixture = &planted.fixture;
-        let manager = fixture.manager();
-        assert!(
-            planted.beta_worktree.exists()
-                && manager
-                    .intents()
-                    .expect("intents")
-                    .contains(&planted.beta_slot),
-            "the closed generation's worktree and intent are what step (i) prunes ({tag})"
-        );
-        assert_eq!(
-            ref_target(fixture, planted.candidate.candidate_ref.as_str()).as_deref(),
-            Some(planted.candidate.commit_sha.as_str()),
-            "the candidates ref is there before finalization ({tag})"
-        );
-        assert!(
-            ref_target(fixture, planted.prepared_pin.as_str()).is_some(),
-            "and so is the candidate-prepared pin ({tag})"
-        );
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-
-        let orphan = manager
-            .execution_root()
-            .join("intents")
-            .join(format!(".stage-task-{}.tmp", crate::ulid::ulid()));
-        crate::workspace_manager::fixture::write_file(&orphan, b"{\"half\":");
-        let torn_slot = crate::engine::topology::dispatch::task_slot(
-            crate::topology::registry::TaskKey(9),
-            GEN,
-        );
-        manager
-            .write_intent(&mut crate::workspace_manager::NoHooks, &torn_slot)
-            .expect("the torn add's intent, durable before the add");
-        let torn_path = manager.slot_path(&torn_slot);
-        let torn_admin = manager.common_git_dir().join("worktrees").join(
-            torn_path
-                .file_name()
-                .expect("a slot path has a final component"),
-        );
-        crate::workspace_manager::fixture::write_file(
-            &torn_admin.join("locked"),
-            b"initializing\n",
-        );
-        crate::workspace_manager::fixture::write_file(&torn_admin.join("gitdir"), b"");
-        crate::workspace_manager::fixture::create_dir(&torn_path);
-        let torn_before = (
-            std::fs::read(torn_admin.join("locked")).expect("the torn lock"),
-            std::fs::read(torn_admin.join("gitdir")).expect("the torn gitdir"),
-        );
-        let before = fixture.log_bytes();
-        let (result, _) = resume(fixture, &harness, &given);
-
-        let text = message(&result.expect_err("a finished run does not continue"));
-        assert!(
-            text.contains("already finished as"),
-            "the refusal says the run is over ({tag}): {text}"
-        );
-        assert!(
-            text.contains("finalized"),
-            "and that step (b) finalized it before refusing ({tag}): {text}"
-        );
-        assert!(
-            text.contains(match outcome {
-                RunOutcome::Halted => "halted",
-                _ => "complete",
-            }),
-            "and names the outcome ({tag}): {text}"
-        );
-        assert!(
-            !orphan.exists(),
-            "the staging orphan is reclaimed by finalization, which holds the ownership proof \
-             reclaim lacks ({tag})"
-        );
-        assert!(
-            text.contains("passed over and left as found")
-                && text.contains(&torn_admin.display().to_string()),
-            "the refusal names the registration finalization could not bind ({tag}): {text}"
-        );
-        assert!(
-            !torn_path.exists(),
-            "the torn add's contained checkout is reclaimed under the finalizer's proof ({tag})"
-        );
-        assert_eq!(
-            (
-                std::fs::read(torn_admin.join("locked")).expect("the torn lock stands"),
-                std::fs::read(torn_admin.join("gitdir")).expect("the torn gitdir stands"),
-            ),
-            torn_before,
-            "the registration nothing binds is left byte-identical ({tag})"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            before,
-            "finalization appends nothing: the log is byte-identical ({tag})"
-        );
-
-        let report = report_of(fixture);
-        assert_eq!(report.outcome, Some(outcome.clone()), "{tag}");
-        assert_eq!(
-            report.runner, fixture.started.runner,
-            "the report names the run's runner: kind, policy, image reference, id and digest \
-             from `run_started` ({tag})"
-        );
-        assert_eq!(report.run_id, RUN_ID);
-        {
-            let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                seen.count(
-                    EffectSiteId::RunDir(RunDirSite::WriteReport),
-                    HookPhase::After
-                ),
-                1,
-                "`RunDir.WriteReport` ran once ({tag})"
-            );
-            assert!(
-                seen.touched(EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot)),
-                "step (vi) ran ({tag})"
-            );
-        }
-
-        assert!(
-            !planted.beta_worktree.exists(),
-            "step (i) prunes the closed generation's worktree ({tag})"
-        );
-        assert!(
-            !manager
-                .intents()
-                .expect("intents")
-                .contains(&planted.beta_slot),
-            "and its intent ({tag})"
-        );
-        assert!(
-            ref_target(fixture, planted.prepared_pin.as_str()).is_none(),
-            "step (iv) prunes the candidate-prepared pin ({tag})"
-        );
-        match outcome {
-            RunOutcome::Halted => {
-                assert_eq!(
-                    ref_target(fixture, planted.candidate.candidate_ref.as_str()).as_deref(),
-                    Some(planted.candidate.commit_sha.as_str()),
-                    "Halted retains the candidates ref as forensic output (R11)"
-                );
-                assert_eq!(
-                    report
-                        .retained_candidates
-                        .iter()
-                        .map(|retained| (
-                            retained.key,
-                            retained.generation,
-                            retained.candidates_ref.as_str(),
-                            retained.commit_sha.as_str(),
-                        ))
-                        .collect::<Vec<_>>(),
-                    vec![(
-                        ALPHA.0,
-                        GEN.0,
-                        planted.candidate.candidate_ref.as_str(),
-                        planted.candidate.commit_sha.as_str(),
-                    )],
-                    "and the report lists it with its SHA"
-                );
-            }
-            _ => {
-                assert_eq!(
-                    ref_target(fixture, planted.candidate.candidate_ref.as_str()),
-                    None,
-                    "Complete prunes the candidates ref (step (v))"
-                );
-                assert!(
-                    report.retained_candidates.is_empty(),
-                    "and the report, written before the pruning, already describes the pruned \
-                     state: {:?}",
-                    report.retained_candidates
-                );
-            }
-        }
-        assert!(
-            !manager.execution_root().exists(),
-            "step (vi) removes the emptied execution root (R18) ({tag})"
-        );
-        assert!(
-            manager
-                .refs_under(&crate::engine::topology::candidate::run_namespace(RUN_ID))
-                .expect("refs")
-                .iter()
-                .all(|(refname, _)| !refname.contains("/candidate-prepared/")),
-            "no candidate-prepared pin survives finalization ({tag})"
-        );
-
-        let report_bytes = std::fs::read(fixture.public().join("report.json")).expect("report");
-        let (again, _) = resume(fixture, &harness, &given);
-        let text = message(&again.expect_err("a finalized run refuses again"));
-        assert!(
-            text.contains("already finished as") && text.contains("already current"),
-            "the second resume finds the report current and refuses ({tag}): {text}"
-        );
-        assert_eq!(
-            std::fs::read(fixture.public().join("report.json")).expect("report"),
-            report_bytes,
-            "the report is regenerated only when missing or stale ({tag})"
-        );
-        assert_eq!(
-            harness
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .count(
-                    EffectSiteId::RunDir(RunDirSite::WriteReport),
-                    HookPhase::After
-                ),
-            2,
-            "and the second resume consulted the report's sites again — the fresh branch's \
-             directory barrier runs through them since round 5 — and wrote nothing: the bytes \
-             above are byte-identical ({tag})"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            before,
-            "still nothing appended ({tag})"
-        );
-    }
-}
-
-#[test]
-fn resume_rebuilds_runner_from_record_and_warns_on_config_drift() {
-    let fixture = Fixture::healthy("config-drift");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let mut given = Given::healthy(&fixture, &runtime, &certifies);
-    given.today.credential_volumes = [(AGENT.to_owned(), "somebody-elses-volume".to_owned())]
-        .into_iter()
-        .collect();
-    runtime.add_volume("somebody-elses-volume");
-
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a config that differs is a warning, not a refusal");
-
-    assert!(
-        recovered
-            .warnings
-            .iter()
-            .any(|warning| warning.contains("credential volume set")),
-        "the warning names which field differs: {:?}",
-        recovered.warnings
-    );
-    let log = String::from_utf8(fixture.log_bytes()).expect("the log is utf-8");
-    let resumed = log.lines().last().expect("run_resumed is last");
-    assert!(
-        resumed.contains(VOLUME) && !resumed.contains("somebody-elses-volume"),
-        "run_resumed records the recorded runner, not today's config: {resumed}"
-    );
-}
-
-#[test]
-fn resume_warns_when_reference_moved_and_uses_recorded_image_id() {
-    let fixture = Fixture::healthy("moved-reference");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let other = format!("sha256:{}", "3".repeat(64));
-    runtime.add_image(&other, None);
-    runtime.move_tag(IMAGE_REF, &other);
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a moved reference is a warning, not a refusal");
-
-    assert!(
-        recovered
-            .warnings
-            .iter()
-            .any(|warning| warning.contains(IMAGE_REF) && warning.contains(&other)),
-        "the warning names the reference and where it now points: {:?}",
-        recovered.warnings
-    );
-    let log = String::from_utf8(fixture.log_bytes()).expect("the log is utf-8");
-    let resumed = log.lines().last().expect("run_resumed is last");
-    assert!(
-        resumed.contains(IMAGE_ID) && !resumed.contains(&other),
-        "the run continues from its recorded image id: {resumed}"
-    );
-}
-
-#[test]
-fn resume_refuses_by_inspection_before_any_spawn_when_runtime_image_id_or_volume_absent() {
-    struct NeverRuns;
-
-    impl RunnerPreflight for NeverRuns {
-        fn certify(&self, _policy: &RunnerPolicy) -> Result<(), UpstrokeError> {
-            unreachable!("an inspection refusal precedes every spawn");
-        }
-    }
-
-    type Damage = fn(&FakeRuntime);
-    let cases: [(&str, Damage, &str); 3] = [
-        (
-            "runtime",
-            |runtime| runtime.set_all_unreachable(),
-            "cannot be reached",
-        ),
-        (
-            "image-id",
-            |runtime| runtime.move_tag(IMAGE_REF, "sha256:absent"),
-            "no longer holds the recorded image id",
-        ),
-        (
-            "volume",
-            |runtime| runtime.remove_volume(VOLUME),
-            "credential volume",
-        ),
-    ];
-    for (tag, damage, expected) in cases {
-        let fixture = Fixture::healthy(&format!("inspection-{tag}"));
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        if tag == "image-id" {
-            runtime.add_image("sha256:absent", None);
-        }
-        damage(&runtime);
-        if tag == "image-id" {
-            let fresh = FakeRuntime::new(ContainerTrace::default());
-            fresh.add_image("sha256:absent", None);
-            fresh.tag(IMAGE_REF, "sha256:absent");
-            fresh.add_volume(VOLUME);
-            let never = NeverRuns;
-            let mut given = Given::healthy(&fixture, &runtime, &never);
-            given.runtime = &fresh;
-            let (result, _) = resume(&fixture, &harness, &given);
-            let text = message(&result.expect_err("an absent recorded id refuses"));
-            assert!(
-                text.contains(expected) && text.contains(IMAGE_ID),
-                "the refusal names the recorded id ({tag}): {text}"
-            );
-            continue;
-        }
-        let never = NeverRuns;
-        let given = Given::healthy(&fixture, &runtime, &never);
-        let (result, _) = resume(&fixture, &harness, &given);
-        let text = message(&result.expect_err("an inspection refusal"));
-        assert!(
-            text.contains(expected),
-            "the refusal names what could not be re-established ({tag}): {text}"
-        );
-    }
-}
-
 fn chain_to_census(
     fixture: &Fixture,
     harness: &Arc<Mutex<HookHarness>>,
@@ -2615,335 +1649,6 @@ fn chain_to_census_with(
     )
 }
 
-#[test]
-fn resume_of_nondefault_root_run_reclaims_earlier_incarnation_intents_in_recorded_root() {
-    let fixture = Fixture::healthy("earlier-incarnation");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-
-    let invocation = crate::runner::InvocationId::probe(
-        crate::runner::ProbeTarget::Agent(crate::runner::AgentId::new(AGENT)),
-        0,
-    )
-    .expect("the agent probe identity");
-    let name = crate::runner::container::intent::ContainerName::new(
-        fixture.repo_key.as_str(),
-        RUN_ID,
-        CREATOR,
-        &invocation,
-    )
-    .expect("a container name for the creator incarnation");
-    let record = crate::runner::container::intent::ContainerIntent::new(
-        RUN_ID.to_owned(),
-        &fixture.public(),
-        CREATOR.to_owned(),
-        fixture.repo_key.as_str().to_owned(),
-        invocation.render(),
-        crate::runner::policy::runner_policy_sha256(&fixture.started.runner),
-    );
-    let mut container_hooks = crate::runner::container::NoHooks;
-    crate::runner::container::write_intent(
-        &mut container_hooks,
-        crate::topology::effects::ContainerSite::WriteIntent,
-        &fixture.private_root,
-        &name,
-        &record,
-    )
-    .expect("the container funnel writes the intent");
-    runtime.seed_container(
-        name.as_str(),
-        record.labels(&fixture.private_root),
-        IMAGE_ID,
-        IMAGE_ID,
-        crate::runner::container::runtime::Liveness::Running,
-    );
-
-    let censused = chain_to_census(
-        &fixture,
-        &harness,
-        &runtime,
-        &IncarnationId(RESUMER.to_owned()),
-    )
-    .expect("the census completes");
-    let report = censused.containers();
-
-    assert_eq!(
-        report.private_root, fixture.private_root,
-        "the census scanned the recorded root, not today's default"
-    );
-    assert!(
-        report
-            .reclaimed
-            .iter()
-            .any(|entry| entry.name == name && entry.incarnation == CREATOR),
-        "the creator incarnation's container is dead by construction and is reclaimed: {:?}",
-        report.reclaimed
-    );
-    assert!(
-        !runtime
-            .container_names()
-            .contains(&name.as_str().to_owned()),
-        "and it is gone from the runtime"
-    );
-}
-
-#[test]
-fn resume_reclaims_a_provable_husk_beside_the_run_and_retains_a_possibly_committed_one() {
-    const RECLAIMED: &str = "01KZTHUSK00000000000000002";
-    const RETAINED: &str = "01KZTKEEP00000000000000003";
-
-    let fixture = Fixture::healthy("husk-beside");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-
-    let reclaimed = plant_husk(&fixture, RECLAIMED, false);
-    let retained = plant_husk(&fixture, RETAINED, true);
-    let retained_before = tree_bytes(&retained.private);
-    assert!(
-        !retained_before.is_empty(),
-        "the retained husk must have a private half, or its comparison proves nothing"
-    );
-
-    let censused = chain_to_census(
-        &fixture,
-        &harness,
-        &runtime,
-        &IncarnationId(RESUMER.to_owned()),
-    )
-    .expect("the census completes");
-    let report = censused.run_dirs();
-
-    assert_eq!(
-        report
-            .of(RECLAIMED)
-            .expect("the provable husk is censused")
-            .outcome,
-        RunDirOutcome::ReclaimedBothHalves,
-        "a resume reclaims under the ownership proof; it does not merely report"
-    );
-    assert!(!reclaimed.private.exists(), "the private half is gone");
-    assert!(!reclaimed.public.exists(), "and so is the public directory");
-
-    let private_at = first_observation(
-        &harness,
-        EffectSiteId::RunDir(RunDirSite::RemovePrivateHusk),
-    )
-    .expect("the private half went through the proof-token funnel");
-    let public_at = first_observation(&harness, EffectSiteId::RunDir(RunDirSite::RemovePublicHusk))
-        .expect("and the public directory through its own");
-    assert!(
-        private_at < public_at,
-        "the private half first ({private_at}), the public directory with the marker last \
-         ({public_at})"
-    );
-
-    assert_eq!(
-        report
-            .of(RETAINED)
-            .expect("the retained husk is censused")
-            .outcome,
-        RunDirOutcome::Retained(RetainReason::PossiblyCommitted),
-    );
-    assert_eq!(
-        tree_bytes(&retained.private),
-        retained_before,
-        "nothing private that carries a commit record is deleted by any census"
-    );
-    assert!(retained.public.exists(), "nor is its public half");
-
-    assert_eq!(
-        report
-            .of(RUN_ID)
-            .expect("the resuming run is censused too")
-            .outcome,
-        RunDirOutcome::RepairedStaleMarker,
-    );
-    assert!(!fixture.public().join(rundir::MARKER).exists());
-    assert!(fixture.log().exists(), "and the run itself is untouched");
-}
-
-#[test]
-fn resume_completes_past_a_husk_whose_private_half_cannot_be_removed() {
-    const STUCK: &str = "01AAAASTUCK000000000000000";
-    assert!(STUCK < RUN_ID, "the husk must sort before this run's id");
-
-    let fixture = Fixture::healthy("husk-unreclaimable");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let stuck = plant_husk(&fixture, STUCK, false);
-    let before = tree_bytes(&stuck.private);
-    assert!(
-        !before.is_empty(),
-        "the husk must have a private half, or its comparison proves nothing"
-    );
-    assert!(
-        fixture.public().join(rundir::MARKER).exists(),
-        "this run's own stale marker must be there, or the second claim is vacuous"
-    );
-
-    let mut hooks = ArmedHooks::new(
-        &harness,
-        (RunDirSite::RemovePrivateHusk, HookPhase::Before, 1),
-    );
-    let (outcome, _) = resume_with(&fixture, &mut hooks, &given);
-
-    let (_, handle) = outcome.expect("a husk beside the run cannot end the resume");
-
-    assert!(stuck.public.exists(), "the public half was removed anyway");
-    assert!(
-        stuck.public.join(rundir::MARKER).exists(),
-        "`.creating` is the private half's only locator and it is gone"
-    );
-    assert_eq!(
-        tree_bytes(&stuck.private),
-        before,
-        "the arming is `Before`, so the removal never ran"
-    );
-
-    assert!(
-        !fixture.public().join(rundir::MARKER).exists(),
-        "the own-run stale-marker repair was skipped because a husk sorting \
-         earlier could not be reclaimed"
-    );
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(
-        seen.touched(EffectSiteId::RunDir(RunDirSite::RemoveMarker)),
-        "recovery step (a1)'s own repair never reached its funnel"
-    );
-    assert!(
-        !seen.touched(EffectSiteId::RunDir(RunDirSite::RemovePublicHusk)),
-        "the public half was removed after the private removal refused, which \
-         orphans the private half permanently"
-    );
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the resume");
-}
-
-#[test]
-fn the_resume_census_reports_the_husk_it_could_not_reclaim() {
-    const STUCK: &str = "01AAAASTUCK000000000000000";
-
-    let fixture = Fixture::healthy("husk-unreclaimable-report");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let stuck = plant_husk(&fixture, STUCK, false);
-
-    let mut hooks = ArmedHooks::new(
-        &harness,
-        (RunDirSite::RemovePrivateHusk, HookPhase::Before, 1),
-    );
-    let censused = chain_to_census_with(
-        &fixture,
-        &mut hooks,
-        &runtime,
-        &IncarnationId(RESUMER.to_owned()),
-    )
-    .expect("the census completes over a husk it could not reclaim");
-    let report = censused.run_dirs();
-
-    let entry = report.of(STUCK).expect("the husk is still an entry");
-    let RunDirOutcome::Unreclaimable { step, detail } = &entry.outcome else {
-        panic!("the failure is not an outcome: {:?}", entry.outcome);
-    };
-    assert_eq!(*step, FailedStep::PrivateHalf);
-    assert!(!detail.is_empty(), "the error was dropped");
-    assert!(
-        !entry.outcome.deleted_a_private_half(),
-        "a removal that returned an error claims the half is gone"
-    );
-    assert!(
-        entry.outcome.may_have_deleted_a_private_half(),
-        "a removal that may have emptied the tree reports it untouched"
-    );
-    assert_eq!(
-        entry.locator.as_deref(),
-        Some(stuck.private.as_path()),
-        "retained and reported **with its locator**"
-    );
-    assert_eq!(report.unreclaimable().len(), 1);
-
-    assert_eq!(
-        report
-            .of(RUN_ID)
-            .expect("the resuming run is censused too")
-            .outcome,
-        RunDirOutcome::RepairedStaleMarker,
-    );
-}
-
-#[test]
-fn resume_refused_while_reaper_hold_observed_then_succeeds() {
-    let fixture = Fixture::healthy("reaper-hold");
-
-    #[cfg(unix)]
-    {
-        let cleanup = fixture.public().join("cleanup.lock");
-        mkdir(&cleanup);
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-        let started = std::time::Instant::now();
-        let (result, _) = resume(&fixture, &harness, &given);
-        let refused_after = started.elapsed();
-        let text = message(&result.expect_err("a surviving reaper hold refuses"));
-        assert!(
-            text.contains("still has a process of its own alive"),
-            "the refusal names the hold it observed: {text}"
-        );
-        assert!(
-            refused_after < Duration::from_secs(5),
-            "a first resume never waits for a hold it observes: refused after {refused_after:?}"
-        );
-        assert!(
-            harness
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(
-                    EffectSiteId::Lock(LockSite::ObserveCleanupHold),
-                    HookPhase::Before
-                ),
-            "R28 is observed, never owned — and the site says so"
-        );
-        rundir::remove_public_husk(&cleanup, &mut NoHooks).expect("the reaper released its hold");
-    }
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume_holding(&fixture, &harness, &given);
-    let (_, handle) = result.expect("with no hold observed, the resume proceeds");
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    assert!(
-        seen.observed(
-            EffectSiteId::Lock(LockSite::ObserveCleanupHold),
-            HookPhase::Before
-        ),
-        "the hold is observed on every resume, not only when one is held"
-    );
-    assert!(
-        seen.observed(
-            EffectSiteId::Lock(LockSite::AcquireWorktree),
-            HookPhase::Before
-        ) && seen.observed(EffectSiteId::Lock(LockSite::AcquireRun), HookPhase::Before),
-        "and both R17 holds were taken"
-    );
-    assert!(
-        seen.observed(
-            EffectSiteId::Lock(LockSite::ProbeCleanupExclusive),
-            HookPhase::Before
-        ) && seen.observed(
-            EffectSiteId::Lock(LockSite::ProbeCleanupExclusive),
-            HookPhase::After
-        ),
-        "and the run lock's exclusive cleanup probe was taken and given back"
-    );
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the resume");
-}
-
 fn replayed(fixture: &Fixture) -> TopologyFold {
     replayed_with_events(fixture).0
 }
@@ -2973,1158 +1678,6 @@ fn assert_log_replays_twice_equal(fixture: &Fixture, live: Option<&TopologyFold>
     }
 }
 
-#[test]
-fn resume_clears_budget_stop_and_wakes_deferred() {
-    let fixture = Fixture::build(
-        "budget-stop",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Deferred {
-                            defers: 1,
-                            reason: "the pool was exhausted".to_owned(),
-                        },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-                budget_exceeded(0),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let before = replayed(&fixture);
-    assert!(
-        before.budget_stop().is_some(),
-        "the fixture must carry a stop, or this test proves nothing"
-    );
-    assert_eq!(
-        before.task_state(ALPHA),
-        Some(TaskState::Deferred),
-        "and a deferred task"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a budget-stopped run resumes");
-
-    assert!(recovered.resumed.budget_stop_cleared);
-    assert_eq!(
-        recovered.resumed.epoch, 1,
-        "the resume opens the next epoch"
-    );
-    let after = replayed(&fixture);
-    assert!(
-        after.budget_stop().is_none(),
-        "the stop belongs to the epoch that hit the old ceiling"
-    );
-    assert_eq!(
-        after.task_state(ALPHA),
-        Some(TaskState::Pending),
-        "and every Deferred task is woken by the resume"
-    );
-}
-
-#[test]
-fn steps_d_and_e_reach_every_generation_not_the_first() {
-    const BETA: TaskKey = TaskKey(1);
-
-    let fixture = Fixture::build(
-        "loops-reach-every",
-        Damage {
-            two_tasks: true,
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Retained {
-                        retained_session: SessionId("alpha-session".to_owned()),
-                        retained_incarnation: Epoch(0),
-                    },
-                ),
-                for_task(BETA, "beta", dispatched()),
-                for_task(BETA, "beta", attempt_started(1)),
-                for_task(
-                    BETA,
-                    "beta",
-                    attempt_finished(
-                        1,
-                        AttemptSettlement::Retained {
-                            retained_session: SessionId("beta-session".to_owned()),
-                            retained_incarnation: Epoch(0),
-                        },
-                    ),
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let before = replayed(&fixture);
-    assert!(
-        before.ready_retry(ALPHA) && before.ready_retry(BETA),
-        "both tasks must be retryable before the resume, or a `.take(1)` would \
-         pass this test by accident"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a run with two retained sessions resumes");
-
-    assert_eq!(
-        recovered.retained_closed, 2,
-        "step (e) closed {} of two retained generations — a loop that stops at \
-         the first leaves the rest holding their entitlements for the whole run",
-        recovered.retained_closed
-    );
-
-    let after = replayed(&fixture);
-    for (key, name) in [(ALPHA, "alpha"), (BETA, "beta")] {
-        assert!(
-            !after.ready_retry(key),
-            "{name}'s retained generation survived the resume"
-        );
-    }
-    assert_replays_twice_equal(&fixture, "loops-reach-every");
-}
-
-/// `T-ATTEMPT.resume_action`: "the task worktree scrubbed with force". Step
-/// (d) closes the interrupted attempt's generation; the worktree that
-/// generation owned (R9) goes with the close.
-#[test]
-fn an_interrupted_attempts_worktree_and_intent_are_reclaimed_by_recovery() {
-    let fixture = Fixture::build(
-        "interrupted-worktree-reclaimed",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    assert!(
-        worktree.exists()
-            && fixture
-                .manager()
-                .intents()
-                .expect("intents")
-                .contains(&slot),
-        "the dead incarnation left the in-flight attempt's worktree and intent"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a run with an in-flight attempt resumes");
-    assert_eq!(
-        recovered.interrupted, 1,
-        "(d) settles the attempt interrupted"
-    );
-    assert_eq!(
-        replayed(&fixture).task_state(ALPHA),
-        Some(TaskState::Pending),
-        "and the task returns to Pending for a fresh generation"
-    );
-    assert!(
-        !worktree.exists()
-            && !fixture
-                .manager()
-                .intents()
-                .expect("intents")
-                .contains(&slot),
-        "the closed generation's worktree and intent are reclaimed (worktree={}, intent={})",
-        worktree.exists(),
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&slot)
-    );
-}
-
-/// PR #249's adequacy review, finding 4's second half. Recovery stops right
-/// after its closing append is durable — `attempt_interrupted` for an
-/// in-flight attempt, `generation_closed` for a retained generation — and
-/// before the scrub. The next recovery finds the generation already `Closed`,
-/// so neither (d) nor (e) selects it: the reclaim has to be derived from the
-/// durable closed state itself, or the checkout and intent outlive every
-/// later resume ([`reclaim_closed_generations`]).
-fn a_reclaim_the_closing_recovery_never_reached_is_finished_by_the_next(retained: bool) {
-    let fixture = Fixture::build(
-        if retained {
-            "retained-close-then-death"
-        } else {
-            "interrupted-close-then-death"
-        },
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_rejected_repair(&fixture);
-    let worktree = plant_repair_worktree(&fixture, repair, rejection.rejecting_head.as_str());
-    let slot = crate::engine::topology::dispatch::task_slot(repair, GEN);
-    let mut planted = vec![
-        repair_dispatched(&rejection, repair, GEN),
-        repair_attempt_started(repair, 1),
-    ];
-    if retained {
-        planted.push(for_task(
-            repair,
-            "repair",
-            attempt_finished(1, retained_by_the_creator("retained-session")),
-        ));
-    }
-    append_events(&fixture, &planted);
-    let has_intent = || {
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&slot)
-    };
-    assert!(worktree.exists() && has_intent());
-    let expected = if retained {
-        "generation_closed"
-    } else {
-        "attempt_interrupted"
-    };
-
-    // The first recovery: its closing append returns an error at `Synced`,
-    // so the close is durable and nothing after the append runs.
-    let first = harness();
-    first
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .arm(
-            EffectSiteId::Event(EventSite::Append),
-            SubEffectPoint::Synced,
-            InjectionMode::ErrorReturn,
-        )
-        .expect("Event.Append has a Synced point");
-    let mut first_hooks = HarnessTopologyHooks::new(Arc::clone(&first));
-    let Err(error) = resume_as(
-        &fixture,
-        RESUMER,
-        &runtime_holding_the_record(),
-        &mut first_hooks,
-    ) else {
-        panic!("the first recovery stops at its durable close append");
-    };
-    assert!(
-        error.to_string().contains(expected),
-        "the interruption is the {expected} append: {error}"
-    );
-    let closed = replayed(&fixture);
-    assert!(
-        matches!(
-            closed
-                .task(repair)
-                .expect("the repair")
-                .generations
-                .first()
-                .expect("its generation")
-                .class,
-            crate::topology::fold::GenerationClass::Closed
-        ),
-        "the close is durable"
-    );
-    assert!(
-        worktree.exists() && has_intent(),
-        "and the interruption precedes the scrub"
-    );
-
-    // The next recovery has nothing in flight and nothing retained to close,
-    // and reclaims the closed generation's checkout and intent all the same.
-    let removes = |harness: &Arc<Mutex<HookHarness>>| {
-        harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .count(
-                EffectSiteId::Worktree(WorktreeSite::Remove),
-                HookPhase::After,
-            )
-    };
-    let second = harness();
-    let mut second_hooks = HarnessTopologyHooks::new(Arc::clone(&second));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        RESUMER,
-        &runtime_holding_the_record(),
-        &mut second_hooks,
-    )
-    .expect("the next recovery resumes");
-    assert_eq!(recovered.interrupted, 0, "(d) closes nothing");
-    assert_eq!(recovered.retained_closed, 0, "(e) closes nothing");
-    drop(handle);
-    assert!(
-        !worktree.exists() && !has_intent(),
-        "{expected}: a durable close whose scrub never ran is reclaimed by the next recovery \
-         from the closed state (worktree={}, intent={})",
-        worktree.exists(),
-        has_intent()
-    );
-
-    assert!(
-        removes(&second) >= 1,
-        "the reclaim went through `Worktree.Remove`, as every scrub does"
-    );
-
-    // A third recovery finds nothing left to reclaim — not the closed
-    // generation's checkout and nothing else — so the reclaim was complete.
-    // (The second also finished the promotions the interrupted first never
-    // reached, step (f), which is why its removals are not counted exactly.)
-    let third = harness();
-    let mut third_hooks = HarnessTopologyHooks::new(Arc::clone(&third));
-    let (_, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut third_hooks,
-    )
-    .expect("another complete resume");
-    drop(handle);
-    assert_eq!(
-        removes(&third),
-        0,
-        "after the reclaim a further recovery removes no worktree at all"
-    );
-    assert!(!worktree.exists() && !has_intent());
-}
-
-#[test]
-fn an_interrupted_attempts_reclaim_the_closing_recovery_never_reached_is_finished_by_the_next() {
-    a_reclaim_the_closing_recovery_never_reached_is_finished_by_the_next(false);
-}
-
-#[test]
-fn a_retained_generations_reclaim_the_closing_recovery_never_reached_is_finished_by_the_next() {
-    a_reclaim_the_closing_recovery_never_reached_is_finished_by_the_next(true);
-}
-
-#[test]
-fn retry_refused_after_resume() {
-    let fixture = Fixture::build(
-        "retained-retry",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Retained {
-                        retained_session: SessionId("session-of-the-dead-incarnation".to_owned()),
-                        retained_incarnation: Epoch(0),
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let before = replayed(&fixture);
-    assert!(
-        before.ready_retry(ALPHA),
-        "before the resume the retained generation is retryable, or this test proves nothing"
-    );
-
-    let retained_worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    let retained_slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness, &given);
-    let recovered = result.expect("a run with a retained session resumes");
-
-    assert_eq!(
-        recovered.retained_closed, 1,
-        "step (e) closes every RetainedIdle generation"
-    );
-    let after = replayed(&fixture);
-    assert!(
-        !after.ready_retry(ALPHA),
-        "the retained session is gone, so there is no same-session retry to take"
-    );
-    assert!(
-        !retained_worktree.exists()
-            && !fixture
-                .manager()
-                .intents()
-                .expect("intents")
-                .contains(&retained_slot),
-        "an ordinary generation (e) closes is reclaimed like a repair's: the class, not \
-         the instance the review walked (worktree={}, intent={})",
-        retained_worktree.exists(),
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&retained_slot)
-    );
-    let refused = after
-        .plan_transition(&event(attempt_started(2)))
-        .expect_err("a retry into a closed generation is refused");
-    assert!(
-        format!("{refused}").contains("generation"),
-        "the refusal is about the generation: {refused}"
-    );
-    assert_replays_twice_equal(&fixture, "retained-retry");
-}
-
-/// Rows 9 and 10 of Gate 5's audit, `Worktree.Verify` before and after: the retry row's prefix
-/// built as a crash leaves it. A stepping incarnation has always resumed once (the creator never
-/// steps), so the run is resumed first — the creator's marker removed, the execution root and the
-/// integration ref created, `run_resumed` durable, the handle released — and only then does the
-/// dead incarnation's work go in: the dispatch at the recorded base, the attempt, and its
-/// settlement retained for that incarnation's epoch, with the attempt's worktree standing at the
-/// base and the worker's edit staged in it (R9). The next resume closes the retained generation
-/// at step (e), reclaims the worktree and its intent through their own funnels, verifies nothing
-/// and repairs nothing else, and its first step runs a fresh generation to an accepted attempt.
-#[test]
-fn a_retained_generation_left_by_a_dead_incarnation_is_closed_by_the_next_resume_and_its_worktree_reclaimed()
- {
-    use crate::topology::events::GenerationCloseReason;
-    use crate::topology::fold::GenerationClass;
-    use crate::workspace_manager::fixture::{git, git_out, write_file};
-
-    let tag = "retained-idle-exact";
-    let fixture = Fixture::healthy(tag);
-    let marker = fixture.public().join(rundir::MARKER);
-    {
-        let (_, handle) = resume_as(
-            &fixture,
-            RESUMER,
-            &runtime_holding_the_record(),
-            &mut HarnessTopologyHooks::new(harness()),
-        )
-        .expect("the run's first resume");
-        drop(handle);
-    }
-    assert!(
-        !marker.exists() && fixture.manager().execution_root().is_dir(),
-        "{tag}: the first resume removed the creator's marker and created the execution root"
-    );
-    let epoch = replayed(&fixture)
-        .epoch()
-        .expect("a resumed run has an epoch");
-    assert_eq!(
-        epoch,
-        Epoch(1),
-        "{tag}: one resume, so the retaining incarnation is epoch 1"
-    );
-    let planted = durable_kinds(&fixture).len();
-
-    append_events(
-        &fixture,
-        &[
-            dispatched_at(&fixture.base_sha),
-            attempt_started(1),
-            attempt_finished(
-                1,
-                AttemptSettlement::Retained {
-                    retained_session: SessionId("session-of-the-dead-incarnation".to_owned()),
-                    retained_incarnation: epoch,
-                },
-            ),
-        ],
-    );
-    let retained_worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    write_file(
-        &retained_worktree.join("worker.txt"),
-        b"the worker's edit\n",
-    );
-    git(&retained_worktree, &["add", "--", "worker.txt"]);
-    let edit = git(&retained_worktree, &["hash-object", "worker.txt"]);
-    let retained_slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let manager = fixture.manager();
-    assert!(
-        replayed(&fixture).ready_retry(ALPHA),
-        "{tag}: the retained generation is retryable by the incarnation that retained it, or the \
-         close below closes nothing"
-    );
-    assert!(
-        retained_worktree.is_dir()
-            && registered_with_git(&manager, &retained_worktree)
-            && manager.intents().expect("intents").contains(&retained_slot),
-        "{tag}: the dead incarnation left the retained generation's worktree, registered with \
-         Git, and its intent"
-    );
-    assert!(
-        !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&edit),
-        "{tag}: R9: the retained worktree's index keeps the staged edit reachable"
-    );
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "{tag}: no process holds the run"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.retained_closed, 1,
-        "{tag}: step (e) closes the retained generation"
-    );
-    assert_eq!(recovered.interrupted, 0, "{tag}: nothing is in flight");
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "task_dispatched",
-            "attempt_started",
-            "attempt_finished",
-            "generation_closed",
-            "run_resumed",
-        ],
-        "{tag}: the close is appended by the recovery, before its `run_resumed`"
-    );
-    let closed = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::GenerationClosed { data } if data.key == ALPHA => Some(data),
-            _ => None,
-        })
-        .expect("the generation is closed");
-    assert_eq!(
-        closed.reason,
-        GenerationCloseReason::ResumeDiscardsRetainedSession,
-        "{tag}: the session died with its incarnation"
-    );
-    let after = replayed(&fixture);
-    assert!(
-        !after.ready_retry(ALPHA),
-        "{tag}: the retained session is gone, so there is no retry to verify a worktree for"
-    );
-    assert_eq!(
-        after
-            .task(ALPHA)
-            .and_then(|task| task.generations.first())
-            .map(|generation| generation.class.clone()),
-        Some(GenerationClass::Closed),
-        "{tag}"
-    );
-    assert!(
-        !retained_worktree.exists()
-            && !registered_with_git(&manager, &retained_worktree)
-            && !manager.intents().expect("intents").contains(&retained_slot),
-        "{tag}: the closed generation's worktree is reclaimed with the close, its Git \
-         registration and its intent with it"
-    );
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&edit)
-            && git_out(&fixture.repo_root, &["cat-file", "-e", &edit])
-                .status
-                .success(),
-        "{tag}: R27: the scrub released the staged edit to Git, neither adopted nor deleted"
-    );
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for phase in [HookPhase::Before, HookPhase::After] {
-            assert!(
-                seen.observed(EffectSiteId::Worktree(WorktreeSite::Remove), phase)
-                    && seen.observed(EffectSiteId::Worktree(WorktreeSite::RemoveIntent), phase),
-                "{tag}: the reclaim went through the worktree's own funnels ({phase})"
-            );
-        }
-        assert!(
-            !seen.observed(
-                EffectSiteId::Worktree(WorktreeSite::Verify),
-                HookPhase::Before
-            ),
-            "{tag}: the resume verifies nothing: a retained generation is closed, never retried"
-        );
-        assert_eq!(
-            seen.count(
-                EffectSiteId::RunDir(RunDirSite::RemoveMarker),
-                HookPhase::Before
-            ),
-            0,
-            "{tag}: the prefix carries no marker for the resume to remove"
-        );
-        assert_eq!(
-            seen.count(
-                EffectSiteId::Worktree(WorktreeSite::CreateExecutionRoot),
-                HookPhase::Before
-            ),
-            0,
-            "{tag}: nor a missing execution root to recreate"
-        );
-    }
-    assert_replays_twice_equal(&fixture, tag);
-
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key: ALPHA,
-                accepted: true,
-                ..
-            }))
-        ),
-        "{tag}: the next generation's attempt is accepted: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "task_dispatched",
-            "attempt_started",
-            "attempt_finished",
-            "generation_closed",
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-        ],
-        "{tag}: the close, then a fresh generation's whole attempt"
-    );
-    assert_eq!(
-        repair_dispatches(&driven.log, ALPHA)
-            .iter()
-            .map(|dispatched| dispatched.generation)
-            .collect::<Vec<_>>(),
-        vec![GEN, GenerationId(1)],
-        "{tag}: a closed generation is never retried; the task opens its next one"
-    );
-    assert_replays_twice_equal(&fixture, &format!("{tag}: after the next step"));
-}
-
-#[test]
-fn run_resumed_records_identical_runner_identity() {
-    let fixture = Fixture::healthy("identical-runner");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (result, _) = resume(&fixture, &harness, &given);
-    result.expect("the healthy resume completes");
-
-    let bytes = fixture.log_bytes();
-    let events = TopologyFold::parse_log(&bytes).expect("the log parses");
-    let resumed = events
-        .iter()
-        .rev()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::RunResumed { data } => Some(data.clone()),
-            _ => None,
-        })
-        .expect("the log ends with a run_resumed");
-
-    assert_eq!(
-        fixture.started.runner.difference(&resumed.runner),
-        None,
-        "the incarnation established exactly the recorded runner"
-    );
-    assert_eq!(resumed.incarnation.0, RESUMER, "and recorded its own id");
-    assert_eq!(
-        resumed.probed_agents, fixture.started.probed_agents,
-        "and the agents its pre-flight certified"
-    );
-}
-
-#[test]
-fn forged_run_resumed_with_different_runner_identity_refused_on_replay() {
-    let fixture = Fixture::healthy("forged-runner");
-    let mut forged = fixture.started.runner.clone();
-    if let Some(image) = forged.image.as_mut() {
-        image.id = format!("sha256:{}", "9".repeat(64));
-    }
-    let mut warnings = Vec::new();
-    let mut log =
-        EventLog::open(EventSite::OpenLog, &fixture.log(), &mut warnings).expect("the log reopens");
-    let (line, _) = TopologyLine::round_trip(&event(TopologyEventBody::RunResumed {
-        data: Box::new(RunResumed4 {
-            incarnation: IncarnationId(RESUMER.to_owned()),
-            runner: forged,
-            probed_agents: vec![AGENT.to_owned()],
-            upstroke_version: env!("CARGO_PKG_VERSION").to_owned(),
-        }),
-    }))
-    .expect("the forged event serializes — the wire format is not the check");
-    log.append_topology(EventSite::Append, &line)
-        .expect("nothing stops a forged line reaching the file");
-    drop(log);
-
-    let bytes = fixture.log_bytes();
-    let events = TopologyFold::parse_log(&bytes).expect("the forged log still parses");
-    let error = TopologyFold::replay(fixture.inputs(), &events)
-        .expect_err("the checked fold refuses the forged identity");
-    assert!(
-        format!("{error}").contains("image id"),
-        "the refusal names which field moved: {error}"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness, &given);
-    let text = message(&result.expect_err("the barrier refuses a forged prefix"));
-    assert!(
-        text.contains(BarrierStep::CheckedReplay.name()),
-        "the refusal names the barrier step: {text}"
-    );
-}
-
-#[test]
-fn resume_after_append_error_follows_surviving_prefix() {
-    let fixture = Fixture::healthy("append-error");
-    let first = harness();
-    first
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .arm(
-            EffectSiteId::Event(EventSite::Append),
-            SubEffectPoint::Synced,
-            InjectionMode::ErrorReturn,
-        )
-        .expect("the Synced point supports an error return");
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let lines_before = fixture.log_bytes().iter().filter(|b| **b == b'\n').count();
-    let (result, _) = resume(&fixture, &first, &given);
-    let text = message(&result.expect_err("an errored append ends the command"));
-    assert!(
-        text.contains(crate::events::log::INJECTED_PREFIX),
-        "the error is the funnel's own: {text}"
-    );
-    assert!(
-        !text.contains(crate::events::log::POISONED_PREFIX),
-        "the command ended at the errored append; it did not attempt a second one: {text}"
-    );
-    let lines_after = fixture.log_bytes().iter().filter(|b| **b == b'\n').count();
-    assert_eq!(
-        lines_after,
-        lines_before + 1,
-        "the line is durable — this is the after-append order of T-APPEND (e-s)"
-    );
-
-    assert!(text.contains(RUN_ID), "the report names the run: {text}");
-    assert!(
-        text.contains("run_resumed"),
-        "and the event kind whose outcome is unknown: {text}"
-    );
-    assert!(
-        text.contains("Event.Append"),
-        "and the site it was filed at: {text}"
-    );
-    assert!(
-        text.contains("the proven prefix contains the line"),
-        "and whether the proven prefix contains the line. Present here, and asserted as the \
-         sentence rather than as \"some outcome\": the injection is at `Synced`, after the bytes \
-         reached the file, so a protocol that reported `absent` would be wrong in the direction \
-         that loses a durable transition: {text}"
-    );
-    assert!(
-        text.contains("resumable"),
-        "and the run is reported resumable, which is what makes ending here safe: {text}"
-    );
-
-    let seen = first.lock().unwrap_or_else(PoisonError::into_inner);
-    assert_eq!(
-        seen.count(EffectSiteId::Event(EventSite::OpenLog), HookPhase::Before),
-        2,
-        "`Event.OpenLog` twice: recovery step (a1)'s barrier, then the protocol's reopen after \
-         the failed append. Once means no reopen happened and the outcome was never established."
-    );
-    assert_eq!(
-        seen.count(
-            EffectSiteId::Event(EventSite::ProvePrefixStable),
-            HookPhase::Before
-        ),
-        2,
-        "and the stable-prefix barrier is re-established over the reopened log before anything is \
-         reported"
-    );
-    assert_eq!(
-        seen.count(EffectSiteId::Event(EventSite::Append), HookPhase::Before),
-        1,
-        "and the append itself is never retried"
-    );
-    drop(seen);
-
-    let second = harness();
-    let runtime = runtime_holding_the_record();
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume_holding(&fixture, &second, &given);
-    let (recovered, handle) =
-        result.expect("the next resume establishes its own barrier and continues");
-    assert_eq!(
-        recovered.resumed.epoch, 2,
-        "the surviving prefix already carried one resume, so this is the second epoch"
-    );
-    assert!(
-        first_observation(&second, EffectSiteId::Event(EventSite::ProvePrefixStable)).is_some(),
-        "and it proved the prefix before acting on it"
-    );
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the next resume");
-}
-
-#[test]
-fn an_append_error_during_recovery_cancels_the_reservation_and_every_running_invocation() {
-    let fixture = Fixture::healthy("append-error-ledgers");
-    let harness = harness();
-    harness
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .arm(
-            EffectSiteId::Event(EventSite::Append),
-            SubEffectPoint::Synced,
-            InjectionMode::ErrorReturn,
-        )
-        .expect("the Synced point supports an error return");
-    let runtime = runtime_holding_the_record();
-    let incarnation = IncarnationId(RESUMER.to_owned());
-
-    let censused =
-        chain_to_census(&fixture, &harness, &runtime, &incarnation).expect("the census completes");
-    let rebuilt = RunnerRebuilt::rebuild(censused, &container_selection(), Some(&runtime))
-        .expect("the recorded runner rebuilds by inspection");
-    let certified =
-        PreflightCertified::certify(rebuilt, &AlwaysCertifies).expect("the pre-flight certifies");
-
-    let mut reservations = Reservations::new();
-    reservations
-        .take(ALPHA, ReservationKind::Dispatch)
-        .expect("a provisional reservation is held");
-    let mut invocations = InvocationLedger::new();
-    let invocation = crate::runner::InvocationId::probe(crate::runner::ProbeTarget::Shell, 11)
-        .expect("an invocation identity");
-    invocations
-        .register(&invocation)
-        .expect("and one invocation is running");
-    assert!(
-        !reservations.is_empty() && invocations.running().len() == 1,
-        "the ledgers must be non-empty, or this test proves nothing"
-    );
-
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let mut warnings = Vec::new();
-    let mut context = EmitContext {
-        clock: &Frozen,
-        hooks: &mut hooks,
-        inputs: fixture.inputs(),
-        reservations: &mut reservations,
-        invocations: &mut invocations,
-        warnings: &mut warnings,
-    };
-    let error = run_resumed(certified, &mut context, &incarnation)
-        .expect_err("the injected append error ends the command");
-    let text = message(&error);
-    assert!(
-        text.contains(crate::events::log::INJECTED_PREFIX),
-        "the report carries the funnel's own error as its cause: {text}"
-    );
-
-    assert!(
-        reservations.is_empty(),
-        "obligation (2): whatever reservation was held is cancelled"
-    );
-    assert!(
-        reservations.balances(),
-        "and the reservation ledger balances — taken once, cancelled once"
-    );
-    assert_eq!(
-        invocations.cancelled(),
-        1,
-        "obligation (3): every still-running invocation is cancelled"
-    );
-    assert!(
-        invocations.running().is_empty() && invocations.balances(),
-        "and the invocation ledger balances: no entry is left running"
-    );
-}
-
-fn real_preflight<'a>(
-    runner: &'a dyn Runner,
-    adapters: &'a StubAdapters,
-    fixture: &Fixture,
-) -> RunPreflight<'a> {
-    RunPreflight::new(
-        runner,
-        adapters,
-        ShellKind::Bash,
-        &fixture.repo_root,
-        fixture.started.probed_agents.clone(),
-    )
-}
-
-#[test]
-fn resume_refuses_by_preflight_probe_when_shell_or_cli_fails_before_any_recovery_event() {
-    for (tag, program, expected) in [
-        ("shell", "bash", "the recorded shell"),
-        ("cli", "claude", "the `claude-code` CLI"),
-    ] {
-        let fixture = Fixture::healthy(&format!("probe-{tag}"));
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let runner = RecordingRunner::failing(program);
-        let adapters = StubAdapters;
-        let preflight = real_preflight(&runner, &adapters, &fixture);
-        let given = Given::healthy(&fixture, &runtime, &preflight);
-
-        let before = fixture.log_bytes();
-        let (result, _) = resume(&fixture, &harness, &given);
-
-        let text = message(&result.expect_err("a failing probe refuses"));
-        assert!(
-            text.contains(expected),
-            "the refusal names what did not answer ({tag}): {text}"
-        );
-        assert!(
-            text.contains(IMAGE_REF),
-            "and the image it was probed inside ({tag}): {text}"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            before,
-            "a probe refusal precedes every recovery event ({tag})"
-        );
-        assert!(
-            preflight.ledgers_balance(),
-            "every probe invocation is settled and every slot released ({tag}); still running: \
-             {:?}",
-            preflight.running()
-        );
-        let programs: Vec<String> = runner
-            .requests()
-            .into_iter()
-            .map(|request| request.command.program)
-            .collect();
-        if tag == "shell" {
-            assert_eq!(
-                programs,
-                vec!["bash".to_owned()],
-                "no agent is probed after the shell fails"
-            );
-        } else {
-            assert_eq!(
-                programs,
-                vec!["bash".to_owned(), "claude".to_owned()],
-                "the shell probe runs first and the agent probe second"
-            );
-        }
-    }
-}
-
-#[test]
-fn ledgers_empty_after_resume() {
-    let fixture = Fixture::healthy("ledgers-empty");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let runner = RecordingRunner::default();
-    let adapters = StubAdapters;
-    let preflight = real_preflight(&runner, &adapters, &fixture);
-    let given = Given::healthy(&fixture, &runtime, &preflight);
-
-    let (result, _) = resume(&fixture, &harness, &given);
-    result.expect("the healthy resume completes");
-
-    assert!(
-        preflight.ledgers_balance(),
-        "R3 and R4 balance at the end of the pre-flight"
-    );
-    assert!(
-        preflight.running().is_empty(),
-        "no invocation is still registered as running: {:?}",
-        preflight.running()
-    );
-    let roles: Vec<(String, bool)> = runner
-        .requests()
-        .into_iter()
-        .map(|request| {
-            (
-                request.command.program.clone(),
-                crate::engine::topology::identity::is_slotted(&request.invocation),
-            )
-        })
-        .collect();
-    assert_eq!(
-        roles,
-        vec![("bash".to_owned(), false), ("claude".to_owned(), true)],
-        "the shell probe is non-slotted and the agent probe is slotted"
-    );
-    assert!(crate::engine::topology::identity::Reservations::new().is_empty());
-    assert!(crate::engine::topology::identity::SlotTable::new().is_empty());
-    assert!(crate::engine::topology::identity::InvocationLedger::new().balances());
-}
-
-struct ProbeContainerRunner<'a> {
-    runtime: &'a dyn ContainerRuntime,
-    private_root: PathBuf,
-    run_dir: PathBuf,
-    repo_key: String,
-    incarnation: String,
-    policy_digest: String,
-    failing: String,
-}
-
-impl crate::runner::contract::tests::InlineRunner for ProbeContainerRunner<'_> {
-    fn run_inline(&self, request: &RunnerRequest) -> Result<ProcessOutput, RunnerError> {
-        use crate::runner::container::intent::{ContainerIntent, ContainerName};
-        use crate::runner::container::runtime::CreateSpec;
-        use crate::runner::container::{
-            GitViewRequest, NoHooks as ContainerNoHooks, launch, release,
-        };
-
-        let name = ContainerName::new(
-            &self.repo_key,
-            RUN_ID,
-            &self.incarnation,
-            &request.invocation,
-        )
-        .map_err(|error| RunnerError::never_started(&request.invocation, error))?;
-        let intent = ContainerIntent::new(
-            RUN_ID.to_owned(),
-            &self.run_dir,
-            self.incarnation.clone(),
-            self.repo_key.clone(),
-            request.invocation.render(),
-            self.policy_digest.clone(),
-        );
-        let plan = crate::runner::container::LaunchPlan {
-            private_root: self.private_root.clone(),
-            name: name.clone(),
-            invocation: request.invocation.clone(),
-            intent: intent.clone(),
-            spec: CreateSpec {
-                name: name.as_str().to_owned(),
-                image_id: IMAGE_ID.to_owned(),
-                labels: intent.labels(&self.private_root),
-                mounts: Vec::new(),
-                env: Vec::new(),
-                command: std::iter::once(request.command.program.clone())
-                    .chain(request.command.args.iter().cloned())
-                    .collect(),
-                workdir: Some("/".to_owned()),
-                read_only_root: true,
-                user: None,
-                open_stdin: false,
-            },
-            view: GitViewRequest {
-                path: crate::runner::container::exec::view_dir(&self.private_root, &name),
-                workspace: request.workspace.clone(),
-                head: None,
-            },
-        };
-        let mut hooks = ContainerNoHooks;
-        let view = DisposableDirView::new(ContainerTrace::off());
-        let launched = launch(&mut hooks, self.runtime, &view, &plan)
-            .map_err(|error| RunnerError::never_started(&request.invocation, error))?;
-        let code = if request.command.program == self.failing {
-            127
-        } else {
-            0
-        };
-        release(
-            &mut hooks,
-            self.runtime,
-            &view,
-            &self.private_root,
-            &launched,
-        )
-        .map_err(|error| RunnerError::unresolved(&request.invocation, error))?;
-        Ok(ProcessOutput {
-            code: Some(code),
-            stdout: String::new(),
-            stderr: "the recorded shell is not in this image".to_owned(),
-            duration: Duration::from_millis(1),
-            timed_out: false,
-            output_limited: false,
-        })
-    }
-}
-
-#[test]
-fn resume_preflight_probe_containers_reclaimed_after_refusal() {
-    let fixture = Fixture::healthy("probe-reclaim");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let runner = ProbeContainerRunner {
-        runtime: &runtime,
-        private_root: fixture.private_root.clone(),
-        run_dir: fixture.public(),
-        repo_key: fixture.repo_key.as_str().to_owned(),
-        incarnation: RESUMER.to_owned(),
-        policy_digest: crate::runner::policy::runner_policy_sha256(&fixture.started.runner),
-        failing: "bash".to_owned(),
-    };
-    let adapters = StubAdapters;
-    let preflight = real_preflight(&runner, &adapters, &fixture);
-    let given = Given::healthy(&fixture, &runtime, &preflight);
-
-    let before = fixture.log_bytes();
-    let (result, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&result.expect_err("a shell that fails inside the image refuses"));
-    assert!(text.contains("the recorded shell"), "{text}");
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "the refusal precedes every recovery event"
-    );
-    assert!(
-        runtime.container_names().is_empty(),
-        "every probe container is reclaimed: {:?}",
-        runtime.container_names()
-    );
-    assert!(
-        crate::runner::container::list_intents(&fixture.private_root)
-            .expect("the namespace scans")
-            .is_empty(),
-        "and its intent went with it"
-    );
-    assert!(
-        preflight.ledgers_balance(),
-        "and the probe invocations are settled: {:?}",
-        preflight.running()
-    );
-}
-
 fn create_ref_entries(harness: &Arc<Mutex<HookHarness>>) -> u32 {
     harness
         .lock()
@@ -4143,279 +1696,6 @@ fn cas_integration_entries(harness: &Arc<Mutex<HookHarness>>) -> u32 {
             EffectSiteId::Ref(RefSite::CompareAndSwapIntegration),
             HookPhase::Before,
         )
-}
-
-#[test]
-fn kill_after_run_started_creates_integration_ref() {
-    let fixture = Fixture::healthy("ref-p78-create");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let committed = fixture.log_bytes();
-    assert_eq!(
-        given.refs.target(),
-        None,
-        "the fixture is the P6/P7 prefix: nothing created the ref"
-    );
-
-    let (result, _) = resume(&fixture, &harness, &given);
-    result.expect("a resume of a run killed before P8 completes");
-
-    assert_eq!(
-        given.refs.created(),
-        vec![(
-            fixture.started.integration_ref.as_str().to_owned(),
-            fixture.started.base_sha.as_str().to_owned(),
-        )],
-        "the ref is created once, at the name and base the record carries"
-    );
-    assert_eq!(
-        create_ref_entries(&harness),
-        1,
-        "and the funnel was entered exactly once"
-    );
-
-    assert_eq!(
-        given.refs.log_kinds_at_entries(),
-        vec![vec!["run_started".to_owned()]],
-        "the ref was created after a recovery event had already been appended"
-    );
-    assert_eq!(
-        given.refs.log_bytes_at_entries(),
-        vec![committed.clone()],
-        "the log the funnel saw was not byte-identical to the committed prefix"
-    );
-    let after = fixture.log_bytes();
-    assert!(
-        after.len() > committed.len()
-            && String::from_utf8_lossy(&after).contains("\"run_resumed\""),
-        "the resume did not reach (h), so `before any recovery event` proves nothing"
-    );
-}
-
-#[test]
-fn a_resume_adopts_an_integration_ref_already_at_the_recorded_base() {
-    {
-        let fixture = Fixture::healthy("ref-p78-adopt");
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let mut given = Given::healthy(&fixture, &runtime, &certifies);
-        given.refs = RecordingRefs::at(&fixture, fixture.started.base_sha.as_str());
-
-        let (result, _) = resume(&fixture, &harness, &given);
-        result.expect("present == base continues");
-
-        assert_eq!(
-            create_ref_entries(&harness),
-            0,
-            "the funnel was entered for a ref that was already at the base"
-        );
-        assert!(
-            given.refs.created().is_empty(),
-            "and nothing was created: {:?}",
-            given.refs.created()
-        );
-        assert_eq!(
-            given.refs.target().as_deref(),
-            Some(fixture.started.base_sha.as_str()),
-            "the ref still names the recorded base"
-        );
-    }
-
-    {
-        let fixture = Fixture::healthy("ref-p78-twice");
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-
-        let first = harness();
-        let (result, _) = resume(&fixture, &first, &given);
-        let opened = result.expect("the first resume completes").resumed.epoch;
-        assert_eq!(create_ref_entries(&first), 1, "the first resume creates it");
-
-        let second = harness();
-        let (result, _) = resume(&fixture, &second, &given);
-        let reopened = result.expect("the second resume completes").resumed.epoch;
-
-        assert_eq!(
-            create_ref_entries(&second),
-            0,
-            "the second resume entered `Ref.CreateIntegration` again; `no spend repeats` is not \
-             held"
-        );
-        assert_eq!(
-            given.refs.created().len(),
-            1,
-            "the ref was created twice: {:?}",
-            given.refs.created()
-        );
-        assert!(
-            reopened > opened,
-            "the second resume did not open an epoch of its own ({opened} then {reopened}), so \
-             it never reached the step this test is about"
-        );
-    }
-}
-
-#[test]
-fn a_resume_refuses_an_integration_ref_at_another_sha_before_touching_anything() {
-    let fixture = Fixture::healthy("ref-p78-elsewhere");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let mut given = Given::healthy(&fixture, &runtime, &certifies);
-    let elsewhere = "b".repeat(40);
-    given.refs = RecordingRefs::at(&fixture, &elsewhere);
-
-    let committed = fixture.log_bytes();
-    let (result, _) = resume(&fixture, &harness, &given);
-
-    let text = message(&result.expect_err("a ref at another commit refuses"));
-    assert!(
-        text.contains(fixture.started.integration_ref.as_str())
-            && text.contains(&elsewhere)
-            && text.contains(fixture.started.base_sha.as_str()),
-        "the refusal names the ref, where it is, and where the record says it should be: {text}"
-    );
-    assert_eq!(
-        create_ref_entries(&harness),
-        0,
-        "the funnel was entered for a ref the step must have refused on sight"
-    );
-    assert!(given.refs.created().is_empty());
-    assert_eq!(
-        given.refs.target().as_deref(),
-        Some(elsewhere.as_str()),
-        "the ref was moved to make room for the run"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        committed,
-        "a P7/P8 refusal precedes every recovery event"
-    );
-}
-
-#[test]
-fn a_resume_refuses_a_symbolic_or_checked_out_integration_ref() {
-    for (tag, shape, expected) in [
-        ("symbolic", RefShape::Symbolic, "it is a symbolic ref"),
-        (
-            "checked-out",
-            RefShape::CheckedOut,
-            "it is checked out in the worktree",
-        ),
-    ] {
-        let fixture = Fixture::healthy(&format!("ref-p78-{tag}"));
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let mut given = Given::healthy(&fixture, &runtime, &certifies);
-        given.refs = RecordingRefs::shaped(&fixture, shape);
-
-        let committed = fixture.log_bytes();
-        let (result, _) = resume(&fixture, &harness, &given);
-
-        let text = message(&result.expect_err("an unpublishable ref refuses"));
-        assert!(
-            text.contains(expected),
-            "the refusal says which shape it found ({tag}): {text}"
-        );
-        assert!(
-            text.contains(fixture.started.integration_ref.as_str()),
-            "and names the recorded ref ({tag}): {text}"
-        );
-        assert_eq!(
-            create_ref_entries(&harness),
-            0,
-            "the funnel ran for an unpublishable ref ({tag})"
-        );
-        assert_eq!(
-            given.refs.target(),
-            None,
-            "and nothing was written to it ({tag})"
-        );
-        assert_eq!(
-            given.refs.targets_read(),
-            0,
-            "`assert_publishable` did not refuse first: the target was read for an \
-             unpublishable ref ({tag})"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            committed,
-            "a P7/P8 refusal precedes every recovery event ({tag})"
-        );
-    }
-}
-
-#[test]
-fn the_p7_p8_step_runs_after_the_refusals_that_bound_it() {
-    {
-        let fixture = Fixture::build(
-            "ref-p78-after-b",
-            Damage {
-                extra: vec![
-                    dispatched(),
-                    attempt_started(1),
-                    attempt_finished(
-                        1,
-                        AttemptSettlement::Closed {
-                            transition: SettlementTransition::Failed {
-                                halts_run: true,
-                                reason: "the ladder ran out".to_owned(),
-                            },
-                            lease: LeaseDisposition::PredictedReleased,
-                        },
-                    ),
-                    run_finished(RunOutcome::Halted, Some(ALPHA)),
-                ],
-                ..Damage::default()
-            },
-        );
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-
-        let text = message(
-            &resume(&fixture, &harness, &given)
-                .0
-                .expect_err("a finished run does not continue"),
-        );
-        assert!(text.contains("already finished"), "{text}");
-        assert_eq!(
-            create_ref_entries(&harness),
-            0,
-            "(b) refused and the ref was published anyway"
-        );
-        assert_eq!(given.refs.target(), None);
-    }
-
-    {
-        let fixture = Fixture::healthy("ref-p78-after-c");
-        let harness = harness();
-        let runtime = runtime_holding_the_record();
-        let runner = RecordingRunner::failing("bash");
-        let adapters = StubAdapters;
-        let preflight = real_preflight(&runner, &adapters, &fixture);
-        let given = Given::healthy(&fixture, &runtime, &preflight);
-
-        let text = message(
-            &resume(&fixture, &harness, &given)
-                .0
-                .expect_err("a failing probe refuses"),
-        );
-        assert!(text.contains("the recorded shell"), "{text}");
-        assert_eq!(
-            create_ref_entries(&harness),
-            0,
-            "(c) refused and the ref was published anyway"
-        );
-        assert_eq!(given.refs.target(), None);
-    }
 }
 
 #[test]
@@ -4589,2423 +1869,6 @@ fn kill_during_recovery_repeats_recovery() {
     assert_eq!(
         recovered.resumed.epoch, 2,
         "the killed process's `run_resumed` line survived, so this resume opens the epoch after it"
-    );
-}
-
-#[test]
-fn the_barrier_is_the_only_topology_route_from_a_proven_prefix_to_an_append_handle() {
-    const ENTRY: &str = "into_log_and_fold(";
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let test_modules = {
-        let mut all = Vec::new();
-        let mut stack = vec![src.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("src is readable") {
-                let path = entry.expect("a directory entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    all.push(path);
-                }
-            }
-        }
-        crate::effects::census_domain::whole_file_test_modules(&src, &all, 13)
-    };
-    let mut stack = vec![src.clone()];
-    let mut callers: Vec<(String, usize)> = Vec::new();
-    let mut regions: Vec<(String, usize, usize)> = Vec::new();
-    let mut scanned = 0_usize;
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("src is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if path.extension().is_none_or(|ext| ext != "rs") {
-                continue;
-            }
-            let relative = path
-                .strip_prefix(&src)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if !relative.starts_with("engine/topology") {
-                continue;
-            }
-            if test_modules.contains(&path) {
-                continue;
-            }
-            scanned += 1;
-            let source = std::fs::read_to_string(&path).expect("a source file");
-            let production = crate::effects::production_code(&source);
-            let production = production.as_str();
-            regions.push((relative.clone(), production.len(), source.len()));
-
-            let count = production
-                .match_indices(ENTRY)
-                .filter(|(at, _)| !production[..*at].trim_end().ends_with("fn"))
-                .count();
-            if count > 0 {
-                callers.push((relative, count));
-            }
-        }
-    }
-    callers.sort();
-
-    assert!(
-        scanned >= 4,
-        "the walk found only {scanned} topology sources, so its zero counts would prove nothing"
-    );
-    for (file, region, whole) in &regions {
-        assert!(
-            *region * 10 > *whole,
-            "{file}'s production region is {region} of {whole} bytes. A census over a fraction \
-             of a file reports zero for the part it never read — this is `PR4-CENSUS-COMMENT-ORACLE`, \
-             and it is how the driver was scanned at 4.7% while reading as a pass"
-        );
-    }
-    assert_eq!(
-        callers,
-        vec![("engine/topology/recover.rs".to_owned(), 1)],
-        "a proven prefix becomes an append handle in exactly one production place in the topology \
-         engine, and that place is `BarrierHeld::from`"
-    );
-}
-
-#[test]
-fn the_recovery_order_performs_every_step_the_packet_names() {
-    let fixture = Fixture::healthy("every-step");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-    let recovered = outcome.expect("the healthy resume completes");
-
-    let owed: Vec<RecoveryStep> = RecoveryStep::ALL
-        .into_iter()
-        .filter(|step| step.performer() == Performer::ThisOrder)
-        .collect();
-
-    let mut performed = recovered.steps.clone();
-    performed.sort_unstable();
-    let mut expected = owed.clone();
-    expected.sort_unstable();
-    assert_eq!(
-        performed,
-        expected,
-        "the order performed {:?} and the packet names {:?} for it; a step in \
-         the second list and not the first is a step no code performs, which \
-         is the defect this test exists for",
-        recovered
-            .steps
-            .iter()
-            .map(|step| step.label())
-            .collect::<Vec<_>>(),
-        owed.iter().map(|step| step.label()).collect::<Vec<_>>()
-    );
-
-    let packet_order: Vec<RecoveryStep> = owed
-        .iter()
-        .copied()
-        .filter(|step| step.position_override().is_none())
-        .collect();
-    let performed_order: Vec<RecoveryStep> = recovered
-        .steps
-        .iter()
-        .copied()
-        .filter(|step| step.position_override().is_none())
-        .collect();
-    assert_eq!(
-        performed_order, packet_order,
-        "the steps the packet alone positions ran out of order; a step that \
-         must move carries the clause that moves it"
-    );
-
-    let at = |step: RecoveryStep| {
-        recovered
-            .steps
-            .iter()
-            .position(|performed| *performed == step)
-            .expect("every owed step was performed")
-    };
-    assert!(
-        at(RecoveryStep::D) < at(RecoveryStep::F) && at(RecoveryStep::E) < at(RecoveryStep::F),
-        "(f)'s converging half appends, so it belongs with (d) and (e) rather \
-         than before them. Its refusing half is unmarked because a refusal ends \
-         the command and records no step"
-    );
-    assert!(
-        at(RecoveryStep::F) < at(RecoveryStep::G) && at(RecoveryStep::G) < at(RecoveryStep::H),
-        "and it stays in the packet's position: after (e), before (g) and (h)"
-    );
-}
-
-#[test]
-fn the_transcribed_recovery_steps_are_the_packets_eleven() {
-    assert_eq!(
-        RecoveryStep::ALL
-            .iter()
-            .map(|step| step.label())
-            .collect::<Vec<_>>(),
-        vec!["a0", "a", "a1", "b", "c", "d", "e", "f", "g", "h", "i"],
-        "transcribed from `decisions.sequential_substrate.recovery_order`"
-    );
-    assert_eq!(
-        RecoveryStep::ALL
-            .iter()
-            .filter(|step| step.performer() != Performer::ThisOrder)
-            .map(|step| (step.label(), step.performer()))
-            .collect::<Vec<_>>(),
-        vec![("a0", Performer::CallerBefore), ("i", Performer::LoopAfter)],
-        "exactly two steps are delegated, and each is delegated to a named \
-         performer with a reason: a step whose performer nobody states is \
-         indistinguishable from a step nobody performs"
-    );
-}
-
-#[test]
-fn resume_recreates_an_open_no_attempt_worktree_at_its_base() {
-    let fixture = Fixture::build(
-        "step-g-recreate",
-        Damage {
-            open_generation: true,
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        !worktree.exists(),
-        "the fixture leaves the generation open with no worktree, which is what \
-         the kill leaves and what (g) has to answer"
-    );
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-    let recovered = outcome.expect("the resume completes");
-
-    assert_eq!(
-        recovered
-            .recreated
-            .iter()
-            .map(|(key, generation, _)| (*key, *generation))
-            .collect::<Vec<_>>(),
-        vec![(ALPHA, GEN)],
-        "(g) acts on exactly the open generation, and on nothing else"
-    );
-    assert!(
-        worktree.exists(),
-        "(g) recreates the worktree the generation records; without it the \
-         resumed loop has a dispatched generation whose checkout does not exist"
-    );
-    assert_eq!(
-        crate::workspace_manager::fixture::git(&worktree, &["rev-parse", "HEAD"]),
-        fixture.base_sha.0,
-        "at its **base** — `recovery_order` (g) says where, and a worktree cut \
-         anywhere else silently changes what the next attempt starts from"
-    );
-}
-
-#[test]
-fn an_inherited_lease_on_an_ordinary_task_is_refused_at_the_barrier_before_step_g() {
-    let repair = {
-        let TopologyEventBody::TaskDispatched { mut data } = dispatched() else {
-            unreachable!("`dispatched` builds a `TaskDispatched`")
-        };
-        data.lease = LeaseGrant::InheritedLineage { root: TaskKey(1) };
-        TopologyEventBody::TaskDispatched { data }
-    };
-    let fixture = Fixture::build(
-        "step-g-repair",
-        Damage {
-            extra: vec![repair],
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-    let text = outcome
-        .expect_err("the fold refuses the shape before any step sees it")
-        .to_string();
-    assert!(
-        text.contains("an ordinary task belongs to no lineage and cannot inherit one's lease"),
-        "the refusal is the fold's, at the replay, and not step (g)'s: {text}"
-    );
-    assert!(
-        text.contains("stable-prefix barrier"),
-        "and it lands at the barrier, so nothing fold-derived was acted on: {text}"
-    );
-
-    let registry = TaskRegistry::originals_with_agents(
-        &fixture.plan,
-        &fixture.started.registry_record(),
-        &fixture.started.probed_agents,
-    )
-    .expect("the fixture's plan registers");
-    assert!(
-        !registry.entries().is_empty(),
-        "a registry with no entries would satisfy the next assertion by having \
-         nothing to check"
-    );
-    assert!(
-        registry
-            .entries()
-            .iter()
-            .all(|entry| entry.lineage.is_none()),
-        "no original entry descends from a lineage; lineage members enter the registry \
-         only through `merge_rejected`, so an inherited lease on an original is never valid \
-         (a repair generation's own path through (g) is \
-         `a_repair_dispatch_interrupted_before_its_attempt_is_recreated_at_its_base_and_materialized_once`)"
-    );
-}
-
-#[test]
-fn the_recovery_order_hands_the_run_on_rather_than_dropping_it() {
-    let fixture = Fixture::healthy("hand-on");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (recovered, handle) = outcome.expect("the healthy resume completes");
-
-    assert_eq!(
-        handle.started.run_id, RUN_ID,
-        "the handle names the run the order recovered"
-    );
-    assert!(
-        !handle.fold.is_poisoned(),
-        "and hands on a fold that may still be transitioned"
-    );
-    assert_eq!(
-        handle.fold.epoch().map(|epoch| epoch.0),
-        Some(recovered.resumed.epoch),
-        "the fold in the handle is the one `(h)` incremented, not a second \
-         derivation of the same log — a rebuilt fold is a rule that can \
-         disagree with the one the barrier proved"
-    );
-
-    let contested = rundir::RunLock::acquire(&rundir::public_dir(&fixture.repo_root, RUN_ID));
-    assert!(
-        contested.is_err(),
-        "the run lock is still held by the handle; a loop that had to retake \
-         it would be racing itself"
-    );
-
-    drop(handle);
-    rundir::RunLock::acquire(&rundir::public_dir(&fixture.repo_root, RUN_ID))
-        .expect("dropping the handle releases the run lock");
-}
-
-#[test]
-fn the_driver_takes_over_from_the_recovery_order_and_steps() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("driver-steps");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::default();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let kinds_before = durable_kinds(&fixture);
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the branch performs its first four clauses");
-
-    let Progress::Settled {
-        key,
-        accepted,
-        spent_attempt,
-    } = progress
-    else {
-        panic!("the ready-dispatch branch did not run an attempt: {progress:?}");
-    };
-    assert_eq!(key, TaskKey(0));
-
-    assert!(
-        !accepted,
-        "a worker that edited nothing was judged acceptable, which means the \
-         cheap rungs of the verification ladder did not run"
-    );
-
-    assert_eq!(
-        durable_kinds(&fixture),
-        {
-            let mut expected = kinds_before.clone();
-            expected.push("task_dispatched".to_owned());
-            expected.push("attempt_started".to_owned());
-            expected.push("attempt_finished".to_owned());
-            expected
-        },
-        "the whole branch, in order: the dispatch, the attempt, the settlement"
-    );
-
-    assert!(
-        spent_attempt,
-        "an attempt whose worker ran and produced a diff to judge did not spend \
-         one of its rung's attempts"
-    );
-
-    assert!(
-        !runner.requests().is_empty(),
-        "the attempt appended `attempt_started` and never spawned anything"
-    );
-
-    let recorded = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::TaskDispatched { data } => Some(data.lease),
-            _ => None,
-        })
-        .expect("the dispatch is durable");
-    let LeaseGrant::Predicted { paths: recorded } = recorded else {
-        panic!("an ordinary dispatch takes a predicted lease")
-    };
-    assert_eq!(
-        Some(recorded),
-        run.fold().predicted_region(ALPHA),
-        "the region in the log is the one the fold admitted on. Compared \
-         against the fold rather than against a literal, because a literal \
-         would agree with whichever derivation this test happened to use"
-    );
-
-    assert_eq!(
-        run.entitlements_held(),
-        0,
-        "the dispatch reservation was converted at `task_dispatched`, not left \
-         held across the refusal. A leaked entitlement here is
-         `PR7-INTEGRATION-NO-ENTITLEMENT`'s failure wearing a different hat: at \
-         the only width production creates, one held entitlement is a full \
-         pipeline and nothing is ever selected again"
-    );
-}
-
-#[test]
-fn a_run_assembled_with_a_profiled_pool_hands_its_worker_that_profile() {
-    use crate::capacity::{Pool, PoolKind};
-    use crate::engine::topology::profiled::profiled;
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("driver-profiled");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let profile = fixture.repo_root.join("profiles").join("personal");
-    let mut pool = Pool::discovered("max", PoolKind::SubscriptionWindow, AGENT, Vec::new());
-    pool.profile = Some(profile.to_string_lossy().into_owned());
-    let pools = vec![pool];
-    let recording = Arc::new(RecordingRunner::default());
-    let runner = profiled(Arc::clone(&recording) as Arc<dyn Runner>, &pools);
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &pools,
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &*runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks)
-        .expect("the branch performs its first four clauses");
-
-    let requests = recording.requests();
-    let workers: Vec<&RunnerRequest> = requests
-        .iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .collect();
-    assert!(
-        !workers.is_empty(),
-        "the step ran no worker, so there is nothing to read a profile from: {requests:?}"
-    );
-    for worker in workers {
-        assert_eq!(
-            worker.agent.as_ref().map(crate::runner::AgentId::as_str),
-            Some(AGENT),
-            "the fixture's worker is the profiled pool's agent"
-        );
-        assert_eq!(
-            worker.credential_profile.as_deref(),
-            Some(profile.as_path()),
-            "the worker reached the runner without its agent's bound profile"
-        );
-    }
-    for request in requests.iter().filter(|request| request.agent.is_none()) {
-        assert_eq!(
-            request.credential_profile, None,
-            "a request with no agent was given a profile: {request:?}"
-        );
-    }
-}
-
-#[test]
-fn the_driver_carries_an_accepted_attempt_through_the_candidate_sequence() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("driver-promotes");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = TracedHooks::new(&harness);
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let kinds_before = durable_kinds(&fixture);
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the branch performs its first four clauses");
-
-    let Progress::Settled { key, accepted, .. } = progress else {
-        panic!("the ready-dispatch branch did not run an attempt: {progress:?}");
-    };
-    assert_eq!(key, TaskKey(0));
-    assert!(
-        accepted,
-        "the worker left a change and the plan configures no gates or reviewers, \
-     so nothing could reject it"
-    );
-
-    assert_eq!(
-        durable_kinds(&fixture),
-        {
-            let mut expected = kinds_before.clone();
-            expected.push("task_dispatched".to_owned());
-            expected.push("attempt_started".to_owned());
-            expected.push("candidate_prepared".to_owned());
-            expected.push("task_candidate_created".to_owned());
-            expected
-        },
-        "the whole branch, in the order the packet specifies"
-    );
-
-    assert_eq!(
-        hooks.timeline.order(&[
-            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
-            EffectSiteId::Ref(RefSite::PinCandidatePrepared),
-            EffectSiteId::Event(EventSite::Append),
-            EffectSiteId::Ref(RefSite::CreateCandidates),
-            EffectSiteId::Ref(RefSite::DeleteCandidatePin),
-            EffectSiteId::Worktree(WorktreeSite::Remove),
-        ]),
-        vec![
-            "Event.Append".to_owned(),
-            "Event.Append".to_owned(),
-            "Object.CandidateCommitTree".to_owned(),
-            "Ref.PinCandidatePrepared".to_owned(),
-            "Event.Append".to_owned(),
-            "Ref.CreateCandidates".to_owned(),
-            "Event.Append".to_owned(),
-            "Ref.DeleteCandidatePin".to_owned(),
-            "Worktree.Remove".to_owned(),
-        ],
-        "the driver's candidate sequence, as one observed order over both families"
-    );
-}
-
-#[test]
-fn a_runs_spend_is_the_same_live_as_on_replay() {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::{Ceiling, Spend};
-
-    let fixture = Fixture::healthy("spend-parity");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks)
-        .expect("the accepted attempt runs the candidate sequence");
-
-    let live = run.spend().run_total();
-
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses");
-    let replayed = Spend::replay(&events).run_total();
-
-    assert!(
-        live > 0.0,
-        "the fixture priced nothing, so this asserts two zeroes and proves \
-         nothing: give the scaffold adapter a cost"
-    );
-    assert!(
-        (live - replayed).abs() < 1e-9,
-        "a live run and a replay of its own log price it differently: live \
-         {live}, replay {replayed}. A resumed run would refuse work it could \
-         afford, or buy work it could not"
-    );
-}
-
-#[test]
-fn the_driver_settles_an_outage_from_the_folds_deferral_count() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "driver-outage",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Deferred {
-                            defers: 1,
-                            reason: "the pool was exhausted".to_owned(),
-                        },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::rate_limiting();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the branch settles an outage");
-
-    let Progress::Settled {
-        accepted,
-        spent_attempt,
-        ..
-    } = progress
-    else {
-        panic!("the ready-dispatch branch did not settle: {progress:?}");
-    };
-    assert!(
-        !accepted,
-        "a rate-limited worker produced nothing to accept"
-    );
-
-    assert!(
-        !spent_attempt,
-        "an outage spent one of the rung's attempts, which is the cell \
-         `ladder::spends_allowance` exists to get right"
-    );
-
-    let settlements: Vec<u32> = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => match data.settlement {
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Deferred { defers, .. },
-                    ..
-                } => Some(defers),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        settlements,
-        vec![1, 2],
-        "the second deferral did not continue the first. A driver reading a \
-         process-local zero records `1` here and defers forever"
-    );
-}
-
-#[test]
-fn the_driver_parks_an_attempt_with_the_question_it_raised() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("driver-parks");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::asking();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let progress = run.step(&seams, &mut hooks).expect("the branch parks");
-
-    let Progress::Settled {
-        accepted,
-        spent_attempt,
-        ..
-    } = progress
-    else {
-        panic!("the ready-dispatch branch did not settle: {progress:?}");
-    };
-    assert!(
-        !accepted,
-        "an agent that asked a question produced no verdict"
-    );
-
-    assert!(
-        !spent_attempt,
-        "a park spent one of the rung's attempts, which is the cell the \
-         allowance fix exists for"
-    );
-
-    let parked = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => match data.settlement {
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Parked { question },
-                    ..
-                } => Some(question),
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("a parking settlement is durable");
-
-    assert_eq!(parked.id, crate::ir::QuestionId("q-park-fixed".to_owned()));
-    assert_eq!(parked.key, TaskKey(0));
-    assert_eq!(parked.kind, crate::ir::QuestionKind::Clarify);
-
-    assert!(
-        parked.context.contains("stopped and asked for a decision"),
-        "the context is not `question_context`'s: {}",
-        parked.context
-    );
-    assert!(
-        parked
-            .context
-            .contains("two incompatible \\\n                      formats")
-            || parked.context.contains("incompatible"),
-        "the agent's own words are not quoted back: {}",
-        parked.context
-    );
-    assert_eq!(
-        parked.options,
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify),
-        "the options are the schema-4 list, which promises nothing about typed text"
-    );
-}
-
-#[test]
-fn the_driver_refuses_a_tree_a_filter_has_transformed() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("driver-filtered");
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::filtering();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the branch settles the refusal");
-
-    let Progress::Settled { accepted, .. } = progress else {
-        panic!("the ready-dispatch branch did not settle: {progress:?}");
-    };
-    assert!(
-        !accepted,
-        "a tree a filter has transformed was accepted, so the ladder's third \
-         cheap rung did not run"
-    );
-
-    let failure = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => data.record.failure.clone(),
-            _ => None,
-        })
-        .expect("the settlement records a failure");
-
-    assert_eq!(failure.kind, crate::ladder::FailureKind::ReviewInputOpaque);
-    assert_eq!(failure.origin, crate::ladder::FailureOrigin::Reviewer);
-    assert!(
-        failure.reason.contains("filter"),
-        "the reason is not the policy's: {}",
-        failure.reason
-    );
-}
-
-#[test]
-fn the_retaining_incarnation_retries_in_place() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    const RETRY_POOL: &str = "the-retrying-agents-pool";
-
-    let fixture = Fixture::healthy("driver-retries");
-    let caps = vec![(
-        crate::engine::topology::scaffold::AGENT.to_owned(),
-        crate::agent::Caps {
-            version: "1.2.3".to_owned(),
-            json_output: true,
-            session_resume: true,
-            cost_reporting: true,
-            read_only_mode: true,
-            acp: false,
-            model_list: false,
-        },
-    )];
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let pools = vec![crate::capacity::Pool::discovered(
-        RETRY_POOL,
-        crate::capacity::PoolKind::SubscriptionWindow,
-        crate::engine::topology::scaffold::AGENT,
-        vec![crate::capacity::Source::Signals],
-    )];
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &pools,
-        caps: &caps,
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let first = run
-        .step(&seams, &mut hooks)
-        .expect("the first attempt settles");
-    let Progress::Settled { accepted, .. } = first else {
-        panic!("the first iteration did not settle: {first:?}");
-    };
-    assert!(!accepted, "an agent error is not an acceptable attempt");
-
-    let retained = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => Some(data.settlement),
-            _ => None,
-        })
-        .next_back()
-        .expect("the first attempt settled");
-    assert!(
-        matches!(retained, AttemptSettlement::Retained { .. }),
-        "the generation did not retain its session: {retained:?}"
-    );
-
-    let second = run
-        .step(&seams, &mut hooks)
-        .expect("the retry runs in the retained generation");
-    let Progress::Settled { key, .. } = second else {
-        panic!("the second iteration did not run a retry: {second:?}");
-    };
-    assert_eq!(key, TaskKey(0));
-
-    let starts: Vec<(u32, bool, Option<String>)> = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptStarted { data } => Some((
-                data.attempt.0,
-                data.resume_session.is_some(),
-                data.pool.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        starts,
-        vec![
-            (1, false, Some(RETRY_POOL.to_owned())),
-            (2, true, Some(RETRY_POOL.to_owned())),
-        ],
-        "the retry is not the same generation's second attempt on a resumed session, drawing on \
-         the pool the assembler resolves for its agent. A `None` here is the ledger and the plan \
-         disagreeing about which subscription one attempt drained"
-    );
-    assert_eq!(
-        durable_kinds(&fixture)
-            .iter()
-            .filter(|kind| *kind == "task_dispatched")
-            .count(),
-        1,
-        "the retry opened a fresh generation instead of continuing the retained one"
-    );
-
-    let briefed = runner
-        .requests()
-        .iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .filter(|request| {
-            request
-                .command
-                .args
-                .iter()
-                .any(|arg| arg.contains("agent error"))
-        })
-        .count();
-    assert_eq!(
-        briefed, 1,
-        "exactly one of the two worker prompts should carry the previous \
-         attempt's failure, and it is the second"
-    );
-
-    assert!(
-        run.invocations_balance(),
-        "the invocation ledger does not balance, so some process was \
-         registered and never settled"
-    );
-
-    let resumed = runner
-        .requests()
-        .iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .filter(|request| request.command.args.iter().any(|arg| arg == "--resume"))
-        .count();
-    assert_eq!(
-        resumed, 1,
-        "exactly one of the two worker invocations should carry a session to \
-         resume, and it is the second"
-    );
-}
-
-#[test]
-fn a_refused_step_leaves_no_entitlement_held() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "refused-entitlement",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(
-        handle,
-        fixture.inputs(),
-        Ceiling {
-            run_usd: Some(0.000_001),
-            task_usd: None,
-        },
-    );
-    assert!(
-        run.spend().run_total() > 0.000_001,
-        "the seeded attempt must cost more than the ceiling, or this test drives \
-         an ordinary dispatch and asserts nothing about a refusal"
-    );
-
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let progress = run.step(&seams, &mut hooks).expect("the ceiling refuses");
-    assert!(
-        matches!(progress, Progress::BudgetExceeded),
-        "the seeded spend did not breach the ceiling: {progress:?}"
-    );
-    assert!(
-        !run.holds_entitlement(),
-        "the refused step is still holding a pipeline entitlement. At \
-         `max_parallel = 1` that is the whole pipeline, held by a step that \
-         did nothing"
-    );
-}
-
-#[test]
-fn a_retried_worker_is_told_what_the_last_attempt_failed_on() {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "driver-brief",
-        Damage {
-            two_tier: true,
-            ..Damage::default()
-        },
-    );
-
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks)
-        .expect("the first attempt settles");
-    run.step(&seams, &mut hooks)
-        .expect("the second attempt settles");
-
-    let prompts: Vec<String> = runner
-        .requests()
-        .into_iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .map(|request| String::from_utf8_lossy(&request.command.stdin).into_owned())
-        .collect();
-    assert!(
-        prompts.len() >= 2,
-        "the fixture ran {} implementer(s); this test needs a second attempt to \
-         have a prompt at all",
-        prompts.len()
-    );
-    assert!(
-        prompts[1].len() > prompts[0].len(),
-        "the second worker's prompt is no longer than the first's, so nothing \
-         was carried forward:\n--- first ---\n{}\n--- second ---\n{}",
-        prompts[0],
-        prompts[1]
-    );
-
-    let settled: Vec<serde_json::Value> = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => {
-                serde_json::to_value(data.record.failure.as_ref()?).ok()
-            }
-            _ => None,
-        })
-        .collect();
-    assert!(
-        !settled.is_empty(),
-        "no failed settlement in the log, so the assertion below is vacuous"
-    );
-    assert!(
-        settled
-            .iter()
-            .any(|failure| failure["detail"].as_str().is_some_and(|d| !d.is_empty())),
-        "every failed attempt this run settled carries `detail: null`, so the \
-         schema-4 driver is asking for the legacy carrier and §11.4's feedback \
-         is durable nowhere: {settled:?}"
-    );
-}
-
-#[derive(Clone, Default)]
-struct Timeline(Arc<Mutex<Vec<String>>>);
-
-impl Timeline {
-    fn push(&self, site: EffectSiteId, phase: HookPhase) {
-        if phase != HookPhase::Before {
-            return;
-        }
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(site.to_string());
-    }
-
-    fn order(&self, of_interest: &[EffectSiteId]) -> Vec<String> {
-        let names: Vec<String> = of_interest.iter().map(ToString::to_string).collect();
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|seen| names.contains(seen))
-            .cloned()
-            .collect()
-    }
-}
-
-struct TracedEffects {
-    inner: crate::workspace_manager::HarnessEffects,
-    timeline: Timeline,
-}
-
-impl crate::workspace_manager::EffectHooks for TracedEffects {
-    fn phase(
-        &mut self,
-        site: EffectSiteId,
-        phase: HookPhase,
-    ) -> crate::topology::effects::Injection {
-        let answered = self.inner.phase(site, phase);
-        self.timeline.push(site, phase);
-        answered
-    }
-
-    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
-        self.inner.durability_ledger()
-    }
-
-    fn refusal_cause(&self) -> Option<String> {
-        self.inner.refusal_cause()
-    }
-}
-
-struct TracedEvents {
-    inner: crate::events::log::HarnessEventHooks,
-    timeline: Timeline,
-}
-
-impl crate::events::log::EventHooks for TracedEvents {
-    fn phase(&mut self, site: crate::topology::effects::EventSite, phase: HookPhase) {
-        self.inner.phase(site, phase);
-        self.timeline.push(EffectSiteId::Event(site), phase);
-    }
-}
-
-struct TracedHooks {
-    effects: TracedEffects,
-    events: TracedEvents,
-    rest: HarnessTopologyHooks,
-    timeline: Timeline,
-}
-
-impl TracedHooks {
-    fn new(harness: &Arc<Mutex<HookHarness>>) -> Self {
-        let timeline = Timeline::default();
-        Self {
-            effects: TracedEffects {
-                inner: crate::workspace_manager::HarnessEffects::new(Arc::clone(harness)),
-                timeline: timeline.clone(),
-            },
-            events: TracedEvents {
-                inner: crate::events::log::HarnessEventHooks::new(Arc::clone(harness)),
-                timeline: timeline.clone(),
-            },
-            rest: HarnessTopologyHooks::new(Arc::clone(harness)),
-            timeline,
-        }
-    }
-}
-
-impl TopologyHooks for TracedHooks {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        &mut self.effects
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.rest.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        &mut self.events
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.rest.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.rest.spawn()
-    }
-}
-
-#[test]
-fn the_driver_escalates_onto_the_rung_above() {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "driver-escalates",
-        Damage {
-            two_tier: true,
-            ..Damage::default()
-        },
-    );
-
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks)
-        .expect("the first attempt settles");
-
-    let escalated = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => match data.settlement {
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Escalated { rung },
-                    ..
-                } => Some(rung),
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("the exhausted rung escalates");
-
-    assert_eq!(
-        escalated, 1,
-        "the driver recorded an escalation onto rung {escalated}, the rung it is \
-         leaving. The fold assigns `task.rung` from this number and resets the \
-         allowance, so the task is selected again at the same tier and loops \
-         forever — never reaching the tier its chain escalated it to"
-    );
-
-    run.step(&seams, &mut hooks)
-        .expect("the second attempt settles");
-    let ran_at = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptStarted { data } => Some(data.binding.model.clone()),
-            _ => None,
-        })
-        .next_back()
-        .expect("the driver started a second attempt");
-    assert_eq!(
-        ran_at, "claude-fable-5",
-        "the escalated task ran at {ran_at}, which is rung 0's model"
-    );
-
-    run.step(&seams, &mut hooks)
-        .expect("the exhausted chain settles");
-    let parked = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .find_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => match data.settlement {
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Parked { question },
-                    ..
-                } => Some(question),
-                _ => None,
-            },
-            _ => None,
-        })
-        .expect("the exhausted chain parks a question");
-
-    assert!(
-        parked.context.contains("2 attempt(s) across 2 rung(s)"),
-        "the human is told the wrong history of this task. Two attempts across \
-         two rungs failed; the question says:\n{}",
-        parked.context
-    );
-}
-
-#[test]
-fn the_driver_dispatches_at_the_rung_the_log_records() {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "driver-rung",
-        Damage {
-            two_tier: true,
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Escalated { rung: 1 },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks).expect("the attempt settles");
-
-    let ran_at = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptStarted { data } => Some(data.binding.model.clone()),
-            _ => None,
-        })
-        .next_back()
-        .expect("the driver started an attempt");
-
-    assert_eq!(
-        ran_at, "claude-fable-5",
-        "the task escalated onto rung 1 and the driver ran it at {ran_at}, which \
-         is rung 0's model. An escalated task dispatched at rung 0 never reaches \
-         the tier its chain escalated it to, and the only symptom is a task that \
-         never gets better"
-    );
-}
-
-#[test]
-fn a_crash_does_not_erase_what_the_last_attempt_was_told_to_fix() {
-    const TAIL: &str = "error[E0308]: mismatched types\n  --> src/alpha.rs:12:9\n   \
-                        expected `u32`, found `&str`";
-
-    let fixture = Fixture::build(
-        "driver-brief-resume",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished_failing(
-                    1,
-                    crate::ladder::FailureKind::GateFailed,
-                    "gate `cargo test` failed: 1 failed",
-                    TAIL,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let runner = RecordingRunner::editing();
-    let prompts = drive_one_attempt(&fixture, &runner);
-
-    assert_eq!(
-        prompts.len(),
-        1,
-        "the resumed run dispatched {} implementer(s); this test needs exactly \
-         the one the log entitles it to",
-        prompts.len()
-    );
-    assert!(
-        prompts[0].contains(TAIL),
-        "the retry after the crash was not told what the gate printed. §11.4 \
-         sends the gate log back to the same rung, and this prompt carries none \
-         of it:\n--- prompt ---\n{}",
-        prompts[0]
-    );
-}
-
-#[test]
-fn an_escalation_after_a_crash_carries_the_accumulated_feedback() {
-    const FIRST_SUMMARY: &str = "review failed: the parser accepts a trailing comma";
-    const SECOND_SUMMARY: &str = "review failed: the empty list still panics";
-    const SECOND_DETAIL: &str = "- reject a trailing comma in `parse_list`\n\
-                                 - the empty list must round-trip";
-
-    let fixture = Fixture::build(
-        "driver-brief-escalate",
-        Damage {
-            deep_ladder: true,
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished_failing(
-                    1,
-                    crate::ladder::FailureKind::ReviewFailed,
-                    FIRST_SUMMARY,
-                    "- reject a trailing comma in `parse_list`",
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-                in_generation(GenerationId(1), dispatched()),
-                in_generation(GenerationId(1), attempt_started(1)),
-                in_generation(
-                    GenerationId(1),
-                    attempt_finished_failing(
-                        1,
-                        crate::ladder::FailureKind::ReviewFailed,
-                        SECOND_SUMMARY,
-                        SECOND_DETAIL,
-                        AttemptSettlement::Closed {
-                            transition: SettlementTransition::Escalated { rung: 1 },
-                            lease: LeaseDisposition::PredictedReleased,
-                        },
-                    ),
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let runner = RecordingRunner::editing();
-    let prompts = drive_one_attempt(&fixture, &runner);
-    assert_eq!(
-        prompts.len(),
-        1,
-        "the resumed run dispatched {} implementer(s); this test needs the \
-         escalation the log entitles it to",
-        prompts.len()
-    );
-    let prompt = &prompts[0];
-
-    for summary in [FIRST_SUMMARY, SECOND_SUMMARY] {
-        assert!(
-            prompt.contains(summary),
-            "the escalated worker was not told `{summary}`. §11.4 carries the \
-             accumulated feedback onto the next rung, and this prompt carries \
-             part of it at best:\n--- prompt ---\n{prompt}"
-        );
-    }
-    assert!(
-        prompt.contains(SECOND_DETAIL),
-        "the escalated worker was not given the reviewer's required changes \
-         verbatim. §11.2 is what the retry gets back, and after a crash it \
-         reached this prompt as a summary or not at \
-         all:\n--- prompt ---\n{prompt}"
-    );
-    assert!(
-        prompt.contains("Earlier attempts at this task failed"),
-        "the escalated worker's prompt has no accumulated section, so at most \
-         one record below its rung reached it:\n--- prompt ---\n{prompt}"
-    );
-}
-
-#[test]
-fn a_log_predating_the_detail_field_folds_and_resumes() {
-    let fixture = Fixture::build(
-        "driver-brief-oldlog",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished_failing(
-                    1,
-                    crate::ladder::FailureKind::GateFailed,
-                    "gate `cargo test` failed: 1 failed",
-                    "error[E0308]: mismatched types",
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-
-    let current = String::from_utf8(fixture.log_bytes()).expect("the log is utf-8");
-    let aged: String = current
-        .lines()
-        .enumerate()
-        .map(|(position, line)| {
-            if position == 0 {
-                return format!("{line}\n");
-            }
-            let mut value: serde_json::Value =
-                serde_json::from_str(line).expect("every log line is a json object");
-            if let Some(failure) = value.pointer_mut("/data/record/failure") {
-                if let Some(object) = failure.as_object_mut() {
-                    object.remove("detail");
-                }
-            }
-            format!("{value}\n")
-        })
-        .collect();
-    assert!(
-        !aged.contains("\"detail\""),
-        "the aged log still carries a detail key, so this test is reading the \
-         current shape and proving nothing about the older one"
-    );
-    assert!(
-        aged.contains("attempt_finished"),
-        "the aged log has no settlement in it, so the field being absent is \
-         vacuous"
-    );
-
-    let events = TopologyFold::parse_log(aged.as_bytes()).expect(
-        "a log written before the detail field existed still parses — if this \
-         refuses, the field is not additive and SCHEMA_VERSION had to move",
-    );
-    let details: Vec<Option<String>> = events
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::AttemptFinished { data } => {
-                Some(data.record.failure.as_ref()?.detail.clone())
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        details,
-        vec![None],
-        "an absent detail key must read back as None; anything else means an \
-         older log folds to a different value than it was written with"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    crate::workspace_manager::fixture::write_file(&fixture.log(), aged.as_bytes());
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("a run whose log predates the field still resumes");
-
-    let brief = crate::engine::topology::run::Brief::replay(&handle.events);
-    let lines = brief.lines(ALPHA);
-    assert_eq!(
-        lines.len(),
-        1,
-        "an older log's failure must still contribute its summary; the brief holds \
-         {} line(s): {lines:?}",
-        lines.len()
-    );
-    assert_eq!(
-        lines[0].summary, "gate `cargo test` failed: 1 failed",
-        "the summary is what an older log preserved and it must reach the next worker"
-    );
-    assert_eq!(
-        lines[0].detail, None,
-        "a log that never recorded the tail cannot produce one"
-    );
-}
-
-fn drive_one_attempt(fixture: &Fixture, runner: &RecordingRunner) -> Vec<String> {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    run.step(&seams, &mut hooks)
-        .expect("the resumed attempt settles");
-
-    runner
-        .requests()
-        .into_iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .map(|request| String::from_utf8_lossy(&request.command.stdin).into_owned())
-        .collect()
-}
-
-#[test]
-fn the_driver_spends_the_allowance_the_log_records() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "driver-allowance",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the second attempt settles");
-    let Progress::Settled { accepted, .. } = progress else {
-        panic!("the ready-dispatch branch did not settle: {progress:?}");
-    };
-    assert!(!accepted, "an agent error is not an acceptable attempt");
-
-    let last = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter_map(|event| match event.body {
-            TopologyEventBody::AttemptFinished { data } => Some(data.settlement),
-            _ => None,
-        })
-        .next_back()
-        .expect("the attempt settled");
-
-    let AttemptSettlement::Closed { transition, .. } = last else {
-        panic!("the second attempt did not close its generation: {last:?}");
-    };
-    let SettlementTransition::Parked { question } = transition else {
-        panic!(
-            "the second attempt on a two-attempt rung with nowhere to escalate \
-             settled as {transition:?}. A driver reading a constant \
-             `attempts_on_rung: 1` gets `Retry` here and the task retries forever"
-        );
-    };
-
-    assert!(
-        question.context.contains("2 attempt(s)"),
-        "the question quotes the wrong attempt count: {}",
-        question.context
-    );
-}
-
-#[test]
-fn the_loop_continues_an_attempt_recovery_recreated() {
-    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "continue-open",
-        Damage {
-            open_generation: true,
-            ..Damage::default()
-        },
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("the healthy resume completes");
-
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let before = durable_kinds(&fixture);
-    assert_eq!(
-        before.iter().filter(|k| *k == "task_dispatched").count(),
-        1,
-        "the fixture must leave exactly one dispatch for the continuation to reuse"
-    );
-
-    let progress = run
-        .step(&seams, &mut hooks)
-        .expect("the loop continues the attempt rather than stalling");
-    let Progress::Settled { key, .. } = progress else {
-        panic!("the ready-dispatch branch did not continue the attempt: {progress:?}");
-    };
-    assert_eq!(key, TaskKey(0));
-
-    let after = durable_kinds(&fixture);
-    assert_eq!(
-        after.iter().filter(|k| *k == "task_dispatched").count(),
-        1,
-        "the continuation opened a fresh generation instead of continuing the \
-         one recovery recreated — `T-DISPATCH` says continue attempt, no spend \
-         repeats"
-    );
-    assert_eq!(
-        after.iter().filter(|k| *k == "attempt_started").count(),
-        1,
-        "the continuation started no attempt, so the entitlement is still held \
-         by a generation nothing can drive"
-    );
-}
-
-#[test]
-fn a_reviewer_runs_at_the_review_effort_not_the_implementers() {
-    let fixture = Fixture::healthy("review-effort");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("the healthy resume completes");
-
-    let entry = handle
-        .fold
-        .registry()
-        .and_then(|registry| registry.get(TaskKey(0)))
-        .expect("the fixture registers alpha");
-    assert_eq!(
-        entry.ladder.effort.review,
-        Effort::Medium,
-        "the fixture's review axis moved; this test needs it to differ from the rung's"
-    );
-    assert_eq!(
-        entry
-            .ladder
-            .effort
-            .implementation_for(entry.ladder.rungs[0].tier),
-        Effort::High,
-        "the fixture's Mid rung moved; this test needs it to differ from review"
-    );
-
-    let manager = fixture.manager();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    use crate::engine::topology::scaffold::REVIEW_AGENT;
-
-    let mut reviewer_bound = entry.clone();
-    reviewer_bound.reviews.primary = Some(crate::review::PassBinding::new(REVIEW_AGENT, "gpt"));
-    let entry = &reviewer_bound;
-    let pools = vec![
-        crate::capacity::Pool::discovered(
-            "the-implementers-pool",
-            crate::capacity::PoolKind::SubscriptionWindow,
-            AGENT,
-            vec![crate::capacity::Source::Signals],
-        ),
-        crate::capacity::Pool::discovered(
-            "the-reviewers-own-pool",
-            crate::capacity::PoolKind::SubscriptionWindow,
-            REVIEW_AGENT,
-            vec![crate::capacity::Source::Signals],
-        ),
-    ];
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &pools,
-        caps: &[],
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let binding = handle
-        .fold
-        .frozen_rung_binding(TaskKey(0), 0)
-        .expect("rung 0 is frozen");
-    let plan = crate::engine::topology::attempt::AttemptPlans::plan(
-        &plans,
-        &crate::engine::topology::attempt::PlanRequest {
-            key: TaskKey(0),
-            entry,
-            attempt: crate::topology::events::AttemptNumber(1),
-            rung: 0,
-            binding,
-            pool: crate::engine::topology::attempt::AttemptPlans::pool_for(&plans, AGENT),
-            workspace: &fixture.repo_root,
-            resume_session: None,
-            feedback: Vec::new(),
-            materialization_observed: None,
-        },
-    )
-    .expect("the plan assembles");
-
-    assert!(
-        !plan.reviewers.is_empty(),
-        "this fixture plans no reviewer, so the effort below is unasserted"
-    );
-    assert_eq!(
-        plan.pool.as_deref(),
-        Some("the-implementers-pool"),
-        "the implementer did not resolve its own agent's pool, so a reviewer carrying that value \
-         would not tell us anything"
-    );
-    for reviewer in &plan.reviewers {
-        assert_eq!(
-            reviewer.agent.as_str(),
-            REVIEW_AGENT,
-            "reviewer `{}` runs on the implementer's agent, so its pool lookup and the \
-             implementer's are one lookup and both behaviours pass",
-            reviewer.lens.name()
-        );
-        assert_eq!(
-            reviewer.profile.effort,
-            Some(Effort::Medium),
-            "reviewer `{}` runs at the implementer's effort",
-            reviewer.lens.name()
-        );
-
-        assert_eq!(
-            reviewer.profile.pool,
-            "the-reviewers-own-pool",
-            "reviewer `{}` carries pool `{}`",
-            reviewer.lens.name(),
-            reviewer.profile.pool
-        );
-    }
-    let _ = manager;
-}
-
-#[test]
-fn a_plan_carries_the_credential_profile_of_its_pool() {
-    let fixture = Fixture::healthy("plan-profile");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("the healthy resume completes");
-
-    let entry = handle
-        .fold
-        .registry()
-        .and_then(|registry| registry.get(TaskKey(0)))
-        .expect("the fixture registers alpha");
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-
-    for profile in [Some("/profiles/implementer"), None] {
-        let mut implementers = crate::capacity::Pool::discovered(
-            "the-implementers-pool",
-            crate::capacity::PoolKind::SubscriptionWindow,
-            AGENT,
-            vec![crate::capacity::Source::Signals],
-        );
-        implementers.profile = profile.map(str::to_owned);
-        let mut spare = crate::capacity::Pool::discovered(
-            "the-implementers-spare-pool",
-            crate::capacity::PoolKind::SubscriptionWindow,
-            AGENT,
-            vec![crate::capacity::Source::Signals],
-        );
-        spare.profile = Some("/profiles/spare".to_owned());
-        let mut reviewers = crate::capacity::Pool::discovered(
-            "the-reviewers-own-pool",
-            crate::capacity::PoolKind::SubscriptionWindow,
-            crate::engine::topology::scaffold::REVIEW_AGENT,
-            vec![crate::capacity::Source::Signals],
-        );
-        reviewers.profile = Some("/profiles/reviewer".to_owned());
-        let pools = vec![implementers, reviewers, spare];
-        let plans = crate::engine::assembly::FrozenPlans {
-            adapters: &adapters,
-            paths: &paths,
-            gates: &[],
-            pools: &pools,
-            caps: &[],
-            worker_timeout: std::time::Duration::from_secs(300),
-            decisions: &[],
-        };
-        assert_eq!(
-            crate::engine::topology::attempt::AttemptPlans::pools_for(&plans, AGENT),
-            ["the-implementers-pool", "the-implementers-spare-pool"],
-            "the implementer's agent has exactly the two pools the requests below name, in the \
-             order the table lists them, and another agent's pool between them is not one"
-        );
-
-        for (named, named_profile) in [
-            (Some("the-implementers-pool"), profile),
-            (Some("the-implementers-spare-pool"), Some("/profiles/spare")),
-            (None, None),
-        ] {
-            let binding = handle
-                .fold
-                .frozen_rung_binding(TaskKey(0), 0)
-                .expect("rung 0 is frozen");
-            let plan = crate::engine::topology::attempt::AttemptPlans::plan(
-                &plans,
-                &crate::engine::topology::attempt::PlanRequest {
-                    key: TaskKey(0),
-                    entry,
-                    attempt: crate::topology::events::AttemptNumber(1),
-                    rung: 0,
-                    binding,
-                    pool: named.map(str::to_owned),
-                    workspace: &fixture.repo_root,
-                    resume_session: None,
-                    feedback: Vec::new(),
-                    materialization_observed: None,
-                },
-            )
-            .expect("the plan assembles");
-
-            assert_eq!(
-                plan.pool.as_deref(),
-                named,
-                "the plan is not on the pool its request named, so the profile below would be \
-                 another pool's"
-            );
-            assert_eq!(
-                plan.credential_profile,
-                named_profile.map(PathBuf::from),
-                "the plan on `{named:?}` does not carry that pool's own profile \
-                 (`{named_profile:?}`), as written"
-            );
-        }
-    }
-}
-
-#[test]
-fn the_loop_inherits_the_committed_digest_recovery_verified() {
-    let fixture = Fixture::healthy("digest-inherited");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_recovered, handle) = outcome.expect("the healthy resume completes");
-
-    let expected = crate::rundir::run_started_sha256(&fixture.first_line);
-
-    assert_eq!(
-        handle.committed_first_line_sha256, expected,
-        "the handle carries a digest that is not the committed first line's"
-    );
-    assert!(
-        !handle.committed_first_line_sha256.is_empty(),
-        "an empty digest asserts nothing: this fixture must publish a commit \
-         record for the comparison to mean anything"
-    );
-
-    let run = crate::engine::topology::run::TopologyRun::resumed(
-        handle,
-        fixture.inputs(),
-        crate::engine::topology::select::Ceiling::unlimited(),
-    );
-    assert_eq!(
-        run.commitment_digest(),
-        Some(expected.as_str()),
-        "the loop's appends cannot prove their committed first line"
-    );
-}
-
-#[test]
-fn a_prepared_pin_without_a_candidate_record_is_orphan_residue() {
-    let fixture = Fixture::build(
-        "e6-orphan",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let commit = seed_candidate_commit(&fixture, 0);
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (recovered, _handle) = outcome.expect("the resume completes rather than refusing");
-
-    assert_eq!(
-        recovered.interrupted, 1,
-        "the attempt was running and nothing settled it, so the resume settles it \
-         interrupted"
-    );
-    assert!(
-        recovered.finished.is_empty(),
-        "there is no candidate record, so there is no promotion to carry through: {:?}",
-        recovered.finished
-    );
-
-    let prepared: Vec<_> = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the log parses")
-        .into_iter()
-        .filter(|event| matches!(event.body, TopologyEventBody::CandidatePrepared { .. }))
-        .collect();
-    assert!(
-        prepared.is_empty(),
-        "recovery synthesised a candidate around the pinned commit {commit:?}; with one \
-         atomic settlement a pin without a record is residue, not authorization"
     );
 }
 
@@ -7236,55 +2099,6 @@ fn merged_sequences(fixture: &Fixture) -> Vec<u32> {
             _ => None,
         })
         .collect()
-}
-
-#[test]
-fn a_resume_completes_a_prepared_fast_transaction_through_the_barrier_and_cas() {
-    let fixture = Fixture::healthy("finish-fast");
-    let planted = plant_prepared_fast(&fixture);
-
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(fixture.base_sha.as_str()),
-        "the fixture is the pre-CAS state: the ref is still at the base"
-    );
-    assert!(
-        merged_sequences(&fixture).is_empty(),
-        "and no task_merged was durable before the crash"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    outcome.expect("the resume completes the authorized publication rather than refusing");
-
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the compare-and-swap moved the integration ref to the proposal"
-    );
-    assert_eq!(
-        merged_sequences(&fixture),
-        vec![0],
-        "recovery appended exactly one task_merged, for the open transaction's sequence"
-    );
-
-    let fold = {
-        let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-        TopologyFold::replay(fixture.inputs(), &events).expect("replays")
-    };
-    assert!(
-        fold.transaction().is_none(),
-        "the transaction resolved: a completed publication leaves none open"
-    );
-    assert_eq!(
-        fold.task_state(planted.candidate.key),
-        Some(TaskState::Merged),
-        "the candidate's task is merged"
-    );
-    let _ = planted.tree;
 }
 
 fn resume_with_real_refs(
@@ -7525,102 +2339,6 @@ fn assert_no_repair_of_the_creation_prefix(harness: &Arc<Mutex<HookHarness>>, ta
     }
 }
 
-#[test]
-fn a_resume_after_a_completed_publication_accepts_its_own_head() {
-    let fixture = Fixture::healthy("published-head");
-    let planted = plant_prepared_fast(&fixture);
-
-    let first = resume_with_real_refs(&fixture, &harness())
-        .expect("the first resume completes the authorized publication");
-    assert_eq!(merged_sequences(&fixture), vec![0]);
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str())
-    );
-    drop(first);
-
-    let (_, handle) = resume_with_real_refs(&fixture, &harness())
-        .expect("a second resume accepts the head its own publication put there");
-    assert_eq!(
-        merged_sequences(&fixture),
-        vec![0],
-        "the publication was recorded once and nothing was published again"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the ref stays where the publication put it"
-    );
-    assert!(handle.fold.transaction().is_none());
-    assert_eq!(handle.fold.task_state(ALPHA), Some(TaskState::Merged));
-}
-
-#[test]
-fn a_resume_after_a_publication_refuses_a_ref_that_disagrees_with_the_log() {
-    let fixture = Fixture::healthy("published-disagrees");
-    let planted = plant_prepared_fast(&fixture);
-    drop(
-        resume_with_real_refs(&fixture, &harness())
-            .expect("the first resume completes the authorized publication"),
-    );
-
-    let elsewhere = commit_on(
-        &fixture,
-        planted.commit.as_str(),
-        "elsewhere.txt",
-        "someone else\n",
-        "upstroke: elsewhere",
-    );
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            elsewhere.as_str(),
-        ],
-    );
-    let moved = harness();
-    let text = message(
-        &resume_with_real_refs(&fixture, &moved)
-            .expect_err("a ref that disagrees with the recorded publication refuses"),
-    );
-    assert!(
-        text.contains(elsewhere.as_str()) && text.contains(planted.commit.as_str()),
-        "the refusal names what it found and what the log published: {text}"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(elsewhere.as_str()),
-        "the foreign ref is left exactly as it was"
-    );
-    assert_eq!(
-        cas_integration_entries(&moved) + create_ref_entries(&moved),
-        0,
-        "nothing swapped or created a ref"
-    );
-
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &["update-ref", "-d", fixture.started.integration_ref.as_str()],
-    );
-    let absent = harness();
-    let text = message(
-        &resume_with_real_refs(&fixture, &absent)
-            .expect_err("an absent ref after a publication refuses rather than being recreated"),
-    );
-    assert!(
-        text.contains(planted.commit.as_str()),
-        "the refusal names the head the log published: {text}"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()),
-        None,
-        "the P7/P8 repair is for a run killed at run start, not for a published run"
-    );
-    assert_eq!(create_ref_entries(&absent), 0);
-    assert_eq!(merged_sequences(&fixture), vec![0]);
-}
-
 struct FixedIds;
 
 impl crate::engine::topology::seams::IdSource for FixedIds {
@@ -7786,6 +2504,7 @@ fn plant_stale_verification(
     );
     (planted.candidate, head, pin)
 }
+
 fn interrupted_sequences(fixture: &Fixture) -> Vec<u32> {
     TopologyFold::parse_log(&fixture.log_bytes())
         .expect("the log parses")
@@ -8098,82 +2817,6 @@ fn two_crash_kill_child() {
 }
 
 #[test]
-fn unsynced_merge_prepared_two_crash_barrier_before_cas_then_power_loss_keeps_log_and_ref_agreeing()
-{
-    let fixture = Fixture::healthy("two-crash");
-    the_runs_first_resume_by_an_incarnation_that_then_dies(&fixture, "two-crash");
-    let planted = plant_queued_candidate(&fixture);
-    prune_the_planted_candidate_pins(&fixture, &[ALPHA], "two-crash");
-    let first = crash_with_unsynced_merge_prepared(&fixture, &planted);
-    let prefix_with_prepared = u64::try_from(fixture.log_bytes().len()).expect("a small log");
-    drop(first);
-    assert_the_creation_prefix_is_complete(&fixture, "two-crash");
-
-    let report_path = fixture.root.join("two-crash-report");
-    let status = crate::workspace_manager::fixture::run_kill_child(
-        "engine::topology::recover::tests::two_crash_kill_child",
-        &[
-            ("UPSTROKE_TEST_KILL_REPO", fixture.repo_root.as_os_str()),
-            ("UPSTROKE_TEST_KILL_GITDIR", fixture.git_dir.as_os_str()),
-            ("UPSTROKE_TEST_KILL_REPORT", report_path.as_os_str()),
-        ],
-    );
-    assert!(
-        crate::workspace_manager::fixture::died_by_abort(&status),
-        "the child must have died at the task_merged write, and it ended {status:?}; it \
-         reported: {}",
-        std::fs::read_to_string(&report_path).unwrap_or_default()
-    );
-
-    let reported = std::fs::read_to_string(&report_path).expect("the child reported");
-    assert_eq!(
-        reported.lines().collect::<Vec<_>>(),
-        vec![format!("synced {prefix_with_prepared}").as_str(), "cas"],
-        "the barrier's sync covered the merge_prepared line and preceded the swap, and the \
-         resumed incarnation repaired nothing of the creation's prefix on the way to it"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the swap moved the ref to the proposal"
-    );
-    let killed = fixture.log_bytes();
-    assert!(
-        u64::try_from(killed.len()).expect("a small log") > prefix_with_prepared
-            && killed.ends_with(b"\n")
-            && String::from_utf8_lossy(&killed).contains("task_merged"),
-        "the complete task_merged line reached the file before the kill"
-    );
-
-    lose_unsynced_writes(&fixture, prefix_with_prepared);
-    let surviving = String::from_utf8_lossy(&fixture.log_bytes()).into_owned();
-    assert!(
-        surviving.contains("merge_prepared") && !surviving.contains("task_merged"),
-        "the log still contains merge_prepared and lost task_merged"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the ref is at proposed_sha: the log and the ref agree on an authorized, completed swap"
-    );
-
-    let third = harness();
-    let (_, handle) = resume_with_real_refs(&fixture, &third)
-        .expect("the ref already at the proposal is recorded, not swapped again");
-    assert_no_repair_of_the_creation_prefix(&third, "two-crash");
-    assert_eq!(merged_sequences(&fixture), vec![0]);
-    assert_eq!(cas_integration_entries(&third), 0);
-    assert!(handle.fold.transaction().is_none());
-    assert_eq!(handle.fold.task_state(ALPHA), Some(TaskState::Merged));
-    drop(handle);
-
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-    let once = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
-    let twice = TopologyFold::replay(fixture.inputs(), &events).expect("replays again");
-    assert_eq!(once.state(), twice.state(), "replay twice equal");
-}
-
-#[test]
 fn barrier_sync_failure_before_cas_issues_no_cas_and_converges_after_loss() {
     let fixture = Fixture::healthy("barrier-sync-fails");
     the_runs_first_resume_by_an_incarnation_that_then_dies(&fixture, "barrier-sync-fails");
@@ -8264,599 +2907,6 @@ fn barrier_sync_failure_before_cas_issues_no_cas_and_converges_after_loss() {
     assert_eq!(
         ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
         Some(planted.commit.as_str())
-    );
-}
-
-#[test]
-fn a_resume_of_a_prepared_transaction_whose_ref_moved_elsewhere_refuses_a_third_sha() {
-    let fixture = Fixture::healthy("finish-third-sha");
-    let planted = plant_prepared_fast(&fixture);
-    let elsewhere = commit_on(
-        &fixture,
-        fixture.base_sha.as_str(),
-        "elsewhere.txt",
-        "someone else\n",
-        "upstroke: elsewhere",
-    );
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            elsewhere.as_str(),
-        ],
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let text = message(&outcome.expect_err("a third sha under the integration ref refuses"));
-    assert!(
-        text.contains(elsewhere.as_str()) && text.contains(planted.commit.as_str()),
-        "the refusal names what it found and what it would have published: {text}"
-    );
-    assert!(
-        merged_sequences(&fixture).is_empty(),
-        "a refusal before the compare-and-swap appends no task_merged"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(elsewhere.as_str()),
-        "the third writer's ref is left exactly as it was"
-    );
-    let _ = planted.tree;
-}
-
-#[test]
-fn a_resume_completes_a_prepared_transaction_whose_cas_already_ran_by_recording_the_merge() {
-    let fixture = Fixture::healthy("finish-cas-done");
-    let planted = plant_prepared_fast(&fixture);
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            planted.commit.as_str(),
-        ],
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let mark_before = create_ref_entries(&harness);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    outcome.expect("the resume records the merge rather than refusing a no-op swap");
-    let _ = mark_before;
-
-    assert_eq!(
-        merged_sequences(&fixture),
-        vec![0],
-        "recovery appended the task_merged the crash withheld"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the ref stayed at the proposal it already named"
-    );
-    assert!(
-        cas_integration_entries(&harness) == 0,
-        "a ref already at the proposal is recorded, never swapped a second time"
-    );
-}
-
-#[test]
-fn a_resume_settles_an_interrupted_stale_verification_and_reclaims_its_residue() {
-    let fixture = Fixture::two_tasks("finish-interrupt");
-    let (_candidate, head, pin) = plant_stale_verification(&fixture);
-
-    assert!(
-        ref_target(&fixture, pin.as_str()).is_some(),
-        "the fixture pinned the proposal under prepared/1"
-    );
-    assert!(
-        fixture.manager().intents().expect("intents").contains(
-            &crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(
-                1
-            ))
-        ),
-        "the fixture left a staging intent"
-    );
-
-    resume_with_real_refs(&fixture, &harness())
-        .expect("the resume settles the interrupted verification rather than refusing");
-
-    assert_eq!(
-        interrupted_sequences(&fixture),
-        vec![1],
-        "recovery appended exactly one merge_verification_interrupted, for the open transaction"
-    );
-    assert_eq!(
-        merged_sequences(&fixture),
-        vec![0],
-        "an interrupted verification is not a publication: only BETA's sequence 0 merged"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(head.as_str()),
-        "the integration ref did not move: an interrupt authorizes no compare-and-swap"
-    );
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()),
-        None,
-        "the proposal pin was pruned"
-    );
-    let staging =
-        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
-    assert!(
-        !fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&staging),
-        "the staging intent was reclaimed"
-    );
-    assert!(
-        !fixture.manager().slot_path(&staging).exists(),
-        "the staging worktree itself was removed, not only its intent"
-    );
-
-    let fold = {
-        let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-        TopologyFold::replay(fixture.inputs(), &events).expect("replays")
-    };
-    assert!(
-        fold.transaction().is_none(),
-        "the interrupt released the transaction so the candidate can re-verify under a new sequence"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated {
-                key: ALPHA,
-                sequence: crate::topology::events::SequenceId(2),
-                ..
-            }))
-        ),
-        "the candidate re-verified and published under the next sequence: {:?}",
-        driven.progress
-    );
-    assert_eq!(merged_sequences(&fixture), vec![0, 2]);
-    assert!(
-        driven.invocations_balance && driven.entitlements_held == 0,
-        "the re-verification's invocations settled and its holdings were released"
-    );
-}
-
-#[test]
-fn a_resume_reclaims_an_interrupted_verifications_snapshots_after_settling_it() {
-    let fixture = Fixture::two_tasks("interrupted-snapshot");
-    let (_candidate, _head, pin) = plant_stale_verification(&fixture);
-    let proposed = ref_target(&fixture, pin.as_str()).expect("the recorded proposal");
-    let snapshot = plant_snapshot(&fixture, 1, &proposed);
-    let slot = crate::workspace_manager::Slot::Snapshot {
-        name: crate::workspace_manager::SnapshotName::integration(1),
-    };
-    assert!(
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&slot)
-            && snapshot.exists(),
-        "the fixture left the snapshot and its intent"
-    );
-
-    let harness = harness();
-    resume_with_real_refs(&fixture, &harness)
-        .expect("the resume settles the interrupted verification");
-    assert_eq!(interrupted_sequences(&fixture), vec![1]);
-    assert!(
-        !fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&slot)
-            && !snapshot.exists(),
-        "the interrupted verification's snapshot and its intent were reclaimed"
-    );
-
-    let seen = harness.lock().unwrap_or_else(PoisonError::into_inner);
-    let position = |site: EffectSiteId, phase: HookPhase| {
-        seen.coverage()
-            .iter()
-            .position(|observation| observation.site == site && observation.phase == phase)
-            .unwrap_or_else(|| panic!("`{site}` `{phase}` was never observed"))
-    };
-    let terminal = position(EffectSiteId::Event(EventSite::Append), HookPhase::After);
-    let removed = position(
-        EffectSiteId::Snapshot(crate::topology::effects::SnapshotSite::Remove),
-        HookPhase::Before,
-    );
-    assert!(
-        terminal < removed,
-        "the snapshot was removed (at {removed}) before the interrupted terminal (at {terminal})"
-    );
-}
-
-#[test]
-fn a_resume_reclaims_the_orphan_pin_at_the_next_sequence_and_orphan_staging() {
-    let fixture = Fixture::healthy("finish-orphan");
-    let orphan_commit = commit_on(
-        &fixture,
-        fixture.base_sha.as_str(),
-        "orphan.txt",
-        "orphan\n",
-        "upstroke: orphan",
-    );
-    let orphan_pin = crate::engine::topology::integrate::prepared_pin_ref(
-        RUN_ID,
-        crate::topology::events::SequenceId(0),
-    );
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &["update-ref", orphan_pin.as_str(), orphan_commit.as_str()],
-    );
-    let staging = plant_staging_worktree(&fixture, 0, orphan_commit.as_str());
-    plant_staging_intent(&fixture, 7);
-    let snapshot = plant_snapshot(&fixture, 0, orphan_commit.as_str());
-    assert!(
-        ref_target(&fixture, orphan_pin.as_str()).is_some()
-            && staging.exists()
-            && snapshot.exists(),
-        "the fixture left the orphan pin, the staging worktree and the snapshot"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let (_, handle) =
-        outcome.expect("the resume reclaims the residue rather than refusing on an unexpected ref");
-
-    assert_eq!(
-        ref_target(&fixture, orphan_pin.as_str()),
-        None,
-        "the orphan pin at the next sequence was deleted so the sequence can take the name"
-    );
-    assert!(
-        fixture.manager().intents().expect("intents").is_empty()
-            && !staging.exists()
-            && !snapshot.exists(),
-        "the staging and snapshot residue was reclaimed with force"
-    );
-    assert!(
-        crate::workspace_manager::fixture::git_out(
-            &fixture.repo_root,
-            &["cat-file", "-e", orphan_commit.as_str()]
-        )
-        .status
-        .success(),
-        "the proposal object is Git's once unreferenced, never deleted by recovery"
-    );
-    assert!(
-        merged_sequences(&fixture).is_empty() && interrupted_sequences(&fixture).is_empty(),
-        "no transaction was open, so no terminal was appended"
-    );
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the resume");
-}
-
-#[test]
-fn a_resume_refuses_a_prepared_pin_outside_the_sequences_the_log_pinned() {
-    let fixture = Fixture::healthy("orphan-outside");
-    let pin = crate::engine::topology::integrate::prepared_pin_ref(
-        RUN_ID,
-        crate::topology::events::SequenceId(3),
-    );
-    let (object, _) = alpha_commit(&fixture);
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &["update-ref", pin.as_str(), object.as_str()],
-    );
-    let before = fixture.log_bytes();
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let text = message(&outcome.expect_err("prepared/3 is not the next sequence, 0"));
-    assert!(
-        text.contains(pin.as_str()),
-        "the refusal names the unexpected ref: {text}"
-    );
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()).as_deref(),
-        Some(object.as_str()),
-        "a ref recovery refuses is never deleted"
-    );
-    assert_eq!(fixture.log_bytes(), before, "refused before any append");
-}
-
-#[test]
-fn a_resume_refuses_a_substituted_verification_pin_before_settling_it() {
-    let fixture = Fixture::two_tasks("substituted-pin");
-    let (_candidate, _head, pin) = plant_stale_verification(&fixture);
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &["update-ref", pin.as_str(), fixture.base_sha.as_str()],
-    );
-    let before = fixture.log_bytes();
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let text = message(&outcome.expect_err("a pin that differs from its record refuses"));
-    assert!(
-        text.contains(fixture.base_sha.as_str()) && text.contains(pin.as_str()),
-        "the refusal names the pin and what it found: {text}"
-    );
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()).as_deref(),
-        Some(fixture.base_sha.as_str()),
-        "the substituted pin is neither adopted nor deleted"
-    );
-    assert!(
-        interrupted_sequences(&fixture).is_empty() && fixture.log_bytes() == before,
-        "refused before the interrupted terminal, before any append"
-    );
-    assert!(
-        fixture.manager().intents().expect("intents").contains(
-            &crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(
-                1
-            ))
-        ),
-        "the open transaction's staging is resumably open and untouched"
-    );
-}
-
-fn stale_clean_prepared(
-    candidate: &crate::topology::events::CandidateRef,
-    head: &CommitSha,
-    proposal: &CommitSha,
-    pin: &GitRef,
-) -> TopologyEventBody {
-    TopologyEventBody::MergePrepared {
-        data: Box::new(crate::topology::events::MergePrepared {
-            sequence: crate::topology::events::SequenceId(1),
-            disposition: crate::topology::events::PreparedDisposition::StaleClean,
-            expected_head: head.clone(),
-            proposed_sha: proposal.clone(),
-            key: candidate.key,
-            generation: candidate.generation,
-            candidate_sha: candidate.commit_sha.clone(),
-            candidate_ref: candidate.candidate_ref.clone(),
-            prepared_ref: Some(pin.clone()),
-            verification_source: crate::topology::events::VerificationSource::Verification {
-                sequence: crate::topology::events::SequenceId(1),
-            },
-            verification: Some(passed_verification()),
-            satisfies: vec![ALPHA],
-        }),
-    }
-}
-
-fn passed_verification() -> crate::topology::events::VerificationRecord {
-    crate::topology::events::VerificationRecord {
-        verdict: crate::topology::events::VerificationVerdict::Passed,
-        gates_passed: true,
-        reviews: Vec::new(),
-        detail: "the integration verification passed".to_owned(),
-    }
-}
-
-#[test]
-fn a_resume_keeps_a_prepared_transactions_pin_when_publication_refuses() {
-    let fixture = Fixture::two_tasks("prepared-pin-kept");
-    let (candidate, head, pin) = plant_stale_verification(&fixture);
-    let proposal = CommitSha(ref_target(&fixture, pin.as_str()).expect("the pinned proposal"));
-    append_events(
-        &fixture,
-        &[stale_clean_prepared(&candidate, &head, &proposal, &pin)],
-    );
-    let staging =
-        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
-
-    {
-        let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-        let fold = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
-        let recovered = crate::engine::topology::integrate::Authorized::from_fold(&fold)
-            .expect("read")
-            .expect("merge_prepared authorized a publication");
-        assert_eq!(
-            recovered,
-            crate::engine::topology::integrate::Authorized {
-                sequence: crate::topology::events::SequenceId(1),
-                key: ALPHA,
-                expected_head: head.clone(),
-                proposed_sha: proposal.clone(),
-                satisfies: vec![ALPHA],
-                lease_release: crate::topology::events::MergeLeaseRelease::Candidate {
-                    key: ALPHA,
-                    generation: GEN,
-                },
-                integration_ref: fixture.started.integration_ref.clone(),
-                pin: Some(pin.clone()),
-                staging: Some(staging.clone()),
-            }
-        );
-    }
-
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            fixture.base_sha.as_str(),
-        ],
-    );
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (outcome, _) = resume_holding(&fixture, &harness, &given);
-    let text = message(&outcome.expect_err("a third SHA under the integration ref refuses"));
-    assert!(text.contains("third SHA"), "{text}");
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()).as_deref(),
-        Some(proposal.as_str()),
-        "the still-authorized proposal kept its pin"
-    );
-    assert!(
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&staging)
-            && fixture.manager().slot_path(&staging).exists(),
-        "the still-open transaction kept its staging worktree"
-    );
-    assert_eq!(merged_sequences(&fixture), vec![0]);
-}
-
-#[test]
-fn a_resume_prunes_a_resolved_sequences_pin_at_its_recorded_proposal_and_refuses_it_elsewhere() {
-    for substituted in [false, true] {
-        let fixture = Fixture::two_tasks(if substituted {
-            "resolved-pin-substituted"
-        } else {
-            "resolved-pin-pruned"
-        });
-        let (candidate, head, pin) = plant_stale_verification(&fixture);
-        let proposal = CommitSha(ref_target(&fixture, pin.as_str()).expect("the pinned proposal"));
-        append_events(
-            &fixture,
-            &[
-                stale_clean_prepared(&candidate, &head, &proposal, &pin),
-                TopologyEventBody::TaskMerged {
-                    data: crate::topology::events::TaskMerged {
-                        sequence: crate::topology::events::SequenceId(1),
-                        merged_sha: proposal.clone(),
-                        satisfies: vec![ALPHA],
-                        lease_release: crate::topology::events::MergeLeaseRelease::Candidate {
-                            key: ALPHA,
-                            generation: GEN,
-                        },
-                    },
-                },
-            ],
-        );
-        crate::workspace_manager::fixture::git(
-            &fixture.repo_root,
-            &[
-                "update-ref",
-                fixture.started.integration_ref.as_str(),
-                proposal.as_str(),
-            ],
-        );
-        if substituted {
-            crate::workspace_manager::fixture::git(
-                &fixture.repo_root,
-                &["update-ref", pin.as_str(), fixture.base_sha.as_str()],
-            );
-        }
-
-        let outcome = resume_with_real_refs(&fixture, &harness());
-        if substituted {
-            let text = message(&outcome.expect_err("a resolved pin at another SHA refuses"));
-            assert!(
-                text.contains(pin.as_str()) && text.contains(fixture.base_sha.as_str()),
-                "{text}"
-            );
-            assert_eq!(
-                ref_target(&fixture, pin.as_str()).as_deref(),
-                Some(fixture.base_sha.as_str()),
-                "the substitution stays visible rather than being deleted"
-            );
-        } else {
-            outcome.expect("a resolved sequence's pin at its recorded proposal is pruned");
-            assert_eq!(
-                ref_target(&fixture, pin.as_str()),
-                None,
-                "the pin of a published sequence was pruned"
-            );
-        }
-        assert_eq!(merged_sequences(&fixture), vec![0, 1]);
-    }
-}
-
-#[test]
-fn a_resume_completes_an_already_present_publication_at_the_candidate_commit_and_reclaims_its_staging()
- {
-    let fixture = Fixture::healthy("already-present-at-candidate");
-    let planted = plant_queued_candidate(&fixture);
-    crate::workspace_manager::fixture::git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            planted.commit.as_str(),
-        ],
-    );
-    let staging = plant_staging_worktree(&fixture, 0, planted.commit.as_str());
-    append_events(
-        &fixture,
-        &[
-            TopologyEventBody::MergeVerificationStarted {
-                data: crate::topology::events::MergeVerificationStarted {
-                    sequence: crate::topology::events::SequenceId(0),
-                    candidate: planted.candidate.clone(),
-                    basis: crate::topology::events::VerificationBasis::AlreadyPresent,
-                    expected_head: planted.commit.clone(),
-                    proposed_sha: planted.commit.clone(),
-                },
-            },
-            TopologyEventBody::MergePrepared {
-                data: Box::new(crate::topology::events::MergePrepared {
-                    sequence: crate::topology::events::SequenceId(0),
-                    disposition: crate::topology::events::PreparedDisposition::AlreadyPresent,
-                    expected_head: planted.commit.clone(),
-                    proposed_sha: planted.commit.clone(),
-                    key: ALPHA,
-                    generation: GEN,
-                    candidate_sha: planted.commit.clone(),
-                    candidate_ref: planted.candidate.candidate_ref.clone(),
-                    prepared_ref: None,
-                    verification_source:
-                        crate::topology::events::VerificationSource::Verification {
-                            sequence: crate::topology::events::SequenceId(0),
-                        },
-                    verification: Some(passed_verification()),
-                    satisfies: vec![ALPHA],
-                }),
-            },
-        ],
-    );
-
-    let harness = harness();
-    resume_with_real_refs(&fixture, &harness).expect("record the already-present publication");
-    assert_eq!(merged_sequences(&fixture), vec![0]);
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the ref did not move"
-    );
-    assert_eq!(
-        cas_integration_entries(&harness),
-        1,
-        "the validation-only swap ran once, expected-old at the head"
-    );
-    assert!(
-        !fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .iter()
-            .any(|slot| matches!(slot, crate::workspace_manager::Slot::Staging { .. }))
-            && !staging.exists(),
-        "recovery read the disposition rather than inferring fast, and reclaimed the staging"
     );
 }
 
@@ -9464,52 +3514,6 @@ fn unavailable_terminals(
 }
 
 #[test]
-fn an_integration_review_is_selected_against_the_candidates_recorded_implementer() {
-    let fixture = Fixture::build(
-        "recorded-implementer",
-        Damage {
-            two_tasks: true,
-            two_tier: true,
-            alternative_reviewer: true,
-            ..Damage::default()
-        },
-    );
-    plant_stale_verification(&fixture);
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    driven
-        .progress
-        .first()
-        .expect("one step")
-        .as_ref()
-        .expect("the re-verification publishes");
-    assert_eq!(
-        driven.implementers,
-        vec![PassBinding::new(AGENT, "claude-opus-5")],
-        "the verification plan was requested against the binding the candidate ran under"
-    );
-    assert_eq!(
-        driven.reviewer_models,
-        vec!["claude-fable-5".to_owned()],
-        "the alternative reviewed the candidate; its own model did not"
-    );
-    let recorded: Vec<String> = driven
-        .log
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::MergePrepared { data } => data.verification.clone(),
-            _ => None,
-        })
-        .flat_map(|verification| verification.reviews)
-        .map(|review| review.model)
-        .collect();
-    assert_eq!(
-        recorded,
-        vec!["claude-fable-5".to_owned()],
-        "and the durable merge_prepared records that reviewer"
-    );
-}
-
-#[test]
 fn a_gate_spawn_failure_during_integration_verification_defers_inside_max_defers() {
     let fixture = Fixture::two_tasks("gate-spawn-outage");
     plant_stale_verification(&fixture);
@@ -9650,184 +3654,6 @@ fn snapshot_intents(fixture: &Fixture) -> Vec<crate::workspace_manager::Slot> {
 }
 
 #[test]
-fn a_runner_that_loses_track_of_a_running_gate_refuses_resumably_and_reclaims_nothing() {
-    let fixture = Fixture::two_tasks("lost-gate");
-    plant_stale_verification(&fixture);
-    let fake = runtime_holding_the_record();
-    for op in RUNTIME_LOST_MID_GATE {
-        fake.set_unreachable(op);
-    }
-    let runner = production_container_runner(&fixture, &fake);
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let driven = drive_with(&fixture, &DriveSeams::default(), 1, &runner, &mut hooks);
-
-    let text = message(
-        driven
-            .progress
-            .first()
-            .expect("one step")
-            .as_ref()
-            .expect_err("a gate whose process may still be running ends the command"),
-    );
-    assert!(
-        text.contains("may still be running") && text.contains("gate"),
-        "the refusal says what the Runner could not establish: {text}"
-    );
-    let names = fake.container_names();
-    let survivor = names
-        .first()
-        .and_then(|name| fake.container(name))
-        .expect("the gate's container was created and survives");
-    assert_eq!(names.len(), 1, "exactly the one gate container: {names:?}");
-    assert_eq!(
-        survivor.state,
-        crate::runner::container::runtime::Liveness::Running,
-        "the runtime never confirmed the gate stopped"
-    );
-    assert!(
-        unavailable_terminals(&driven.log).is_empty(),
-        "no terminal authorized cleanup or readmission while the gate may run"
-    );
-    assert_eq!(
-        last_event_kind(&fixture),
-        "merge_verification_started",
-        "the verification stays open for recovery to settle"
-    );
-    assert_eq!(
-        snapshot_intents(&fixture).len(),
-        1,
-        "the gate's snapshot is retained: the container has it mounted"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_host_integration_reaper_holds_the_runs_cleanup_lease() {
-    struct LeaseObserver {
-        public: PathBuf,
-        holds: Arc<Mutex<Vec<bool>>>,
-    }
-
-    impl crate::agent::proc::SpawnHooks for LeaseObserver {
-        fn point(&mut self, point: SubEffectPoint) -> Injection {
-            if point == SubEffectPoint::ReaperStarted {
-                self.holds
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(rundir::observe_cleanup_hold(&self.public, &mut NoHooks));
-            }
-            Injection::Proceed
-        }
-    }
-
-    let fixture = Fixture::build(
-        "host-reaper-lease",
-        Damage {
-            two_tasks: true,
-            host_runner: true,
-            host_gate: Some("exit 1"),
-            ..Damage::default()
-        },
-    );
-    plant_stale_verification(&fixture);
-    let holds = Arc::new(Mutex::new(Vec::new()));
-    let runner = crate::runner::host::HostRunner::new().with_hooks(Box::new(LeaseObserver {
-        public: fixture.public(),
-        holds: Arc::clone(&holds),
-    }));
-    let driven = drive_with(
-        &fixture,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut HarnessTopologyHooks::new(harness()),
-    );
-    assert!(
-        matches!(driven.progress.first(), Some(Ok(Progress::Rejected { .. }))),
-        "the re-verification ran its gate through the production host runner and the gate's \
-         exit 1 rejected it: {:?}",
-        driven.progress
-    );
-    let observed = holds.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    assert!(
-        !observed.is_empty(),
-        "no reaper was started for the gate, so nothing was observed"
-    );
-    assert!(
-        observed.iter().all(|held| *held),
-        "at ReaperStarted the gate's reaper held no lease on this run's cleanup.lock (R28), so a \
-         resume after the coordinator's death would take the exclusive side while the reaper \
-         still reclaims the group: {observed:?}"
-    );
-    if let Err(held) = wait_for_cleanup_hold_release_within(&fixture.public(), RELEASE_BOUND) {
-        panic!("the hold outlived the reaper that took it: {held}");
-    }
-}
-
-#[test]
-fn a_removal_another_reclaimer_holds_is_not_proof_the_gate_is_gone() {
-    use crate::runner::container::runtime::RuntimeOp;
-
-    let fixture = Fixture::two_tasks("removal-in-progress");
-    plant_stale_verification(&fixture);
-    let fake = runtime_holding_the_record();
-    for op in [RuntimeOp::Observe, RuntimeOp::Stop] {
-        fake.set_unreachable(op);
-    }
-    fake.set_docker_stderr(
-        RuntimeOp::Remove,
-        "Error response from daemon: removal of container upstroke-gate is already in progress",
-    );
-    let runner = production_container_runner(&fixture, &fake);
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let driven = drive_with(&fixture, &DriveSeams::default(), 1, &runner, &mut hooks);
-
-    let text = message(
-        driven
-            .progress
-            .first()
-            .expect("one step")
-            .as_ref()
-            .expect_err(
-                "a removal another reclaimer holds establishes nothing, so the command ends",
-            ),
-    );
-    assert!(
-        text.contains("may still be running") && text.contains("already in progress"),
-        "the refusal says the process may run and why the removal answer is not evidence: {text}"
-    );
-    let names = fake.container_names();
-    let survivor = names
-        .first()
-        .and_then(|name| fake.container(name))
-        .expect("the gate's container was created and survives the other reclaimer's flag");
-    assert_eq!(names.len(), 1, "exactly the one gate container: {names:?}");
-    assert_eq!(
-        survivor.state,
-        crate::runner::container::runtime::Liveness::Running,
-        "the daemon sets its removal-in-progress flag before it kills, so the gate still runs"
-    );
-    assert!(
-        unavailable_terminals(&driven.log).is_empty(),
-        "no terminal authorized cleanup or readmission over the running gate"
-    );
-    assert_eq!(
-        last_event_kind(&fixture),
-        "merge_verification_started",
-        "the verification stays open for recovery to settle"
-    );
-    assert_eq!(
-        snapshot_intents(&fixture).len(),
-        1,
-        "the gate's snapshot is retained: the container has it mounted"
-    );
-    assert!(
-        driven.transaction_open && driven.pipeline_held == 1,
-        "the open transaction keeps its entitlements"
-    );
-}
-
-#[test]
 fn a_lost_gate_container_is_reclaimed_by_the_next_resume_before_the_verification_is_settled() {
     use crate::topology::effects::ContainerSite;
 
@@ -9924,1108 +3750,6 @@ fn a_lost_gate_container_is_reclaimed_by_the_next_resume_before_the_verification
     );
 }
 
-struct ProbeDiesLeaving<'a> {
-    residue: &'a dyn Fn(),
-}
-
-impl RunnerPreflight for ProbeDiesLeaving<'_> {
-    fn certify(&self, _policy: &RunnerPolicy) -> Result<(), UpstrokeError> {
-        (self.residue)();
-        Err(UpstrokeError::Refused {
-            message: "the pre-flight probe did not survive its launch".to_owned(),
-        })
-    }
-}
-
-#[test]
-fn each_container_state_a_dead_incarnations_launch_or_release_leaves_is_reclaimed_by_the_next_resume()
- {
-    use crate::runner::container::intent::{ContainerIntent, ContainerName};
-    use crate::runner::container::runtime::Liveness;
-    use crate::topology::effects::ContainerSite;
-
-    for (cell, intent, view, container) in [
-        ("nothing", false, false, None),
-        ("intent", true, false, None),
-        ("intent-and-view", true, true, None),
-        (
-            "intent-view-and-exited-container",
-            true,
-            true,
-            Some(Liveness::Exited),
-        ),
-        (
-            "intent-view-and-running-container",
-            true,
-            true,
-            Some(Liveness::Running),
-        ),
-    ] {
-        let fixture = Fixture::healthy(&format!("container-state-{cell}"));
-        let runtime = runtime_holding_the_record();
-        let invocation = crate::runner::InvocationId::probe(
-            crate::runner::ProbeTarget::Agent(crate::runner::AgentId::new(AGENT)),
-            0,
-        )
-        .expect("the agent probe identity");
-        let name = ContainerName::new(
-            fixture.repo_key.as_str(),
-            RUN_ID,
-            FIRST_RESUMER,
-            &invocation,
-        )
-        .expect("a container name for the incarnation whose probe dies");
-        let record = ContainerIntent::new(
-            RUN_ID.to_owned(),
-            &fixture.public(),
-            FIRST_RESUMER.to_owned(),
-            fixture.repo_key.as_str().to_owned(),
-            invocation.render(),
-            crate::runner::policy::runner_policy_sha256(&fixture.started.runner),
-        );
-        let view_path = crate::runner::container::exec::view_dir(&fixture.private_root, &name);
-        let residue = || {
-            let mut container_hooks = crate::runner::container::NoHooks;
-            if intent {
-                crate::runner::container::write_intent(
-                    &mut container_hooks,
-                    ContainerSite::WriteIntent,
-                    &fixture.private_root,
-                    &name,
-                    &record,
-                )
-                .expect("the container funnel writes the intent");
-            }
-            if view {
-                crate::runner::container::mount_git_view(
-                    &mut container_hooks,
-                    ContainerSite::MountGitView,
-                    &DisposableDirView::new(ContainerTrace::off()),
-                    &crate::runner::container::GitViewRequest {
-                        path: view_path.clone(),
-                        workspace: fixture.repo_root.clone(),
-                        head: None,
-                    },
-                )
-                .expect("the container funnel mounts the view");
-            }
-            if let Some(state) = container {
-                runtime.seed_container(
-                    name.as_str(),
-                    record.labels(&fixture.private_root),
-                    IMAGE_ID,
-                    IMAGE_ID,
-                    state,
-                );
-            }
-        };
-
-        let dying = harness();
-        let refused = message(
-            &resume_as_certified_by(
-                &fixture,
-                FIRST_RESUMER,
-                &runtime,
-                &ProbeDiesLeaving { residue: &residue },
-                &mut HarnessTopologyHooks::new(Arc::clone(&dying)),
-            )
-            .map(|_| ())
-            .expect_err("the run's first resume ends in its pre-flight probe"),
-        );
-        assert!(
-            refused.contains("did not survive its launch"),
-            "{cell}: the command ended where the probe did: {refused}"
-        );
-        assert_eq!(
-            dying.lock().unwrap_or_else(PoisonError::into_inner).count(
-                EffectSiteId::RunDir(RunDirSite::RemoveMarker),
-                HookPhase::After
-            ),
-            1,
-            "{cell}: that resume's census removed the creator's marker before its probe"
-        );
-        assert!(
-            !fixture.public().join(rundir::MARKER).exists()
-                && !fixture.manager().execution_root().exists()
-                && ref_target(&fixture, fixture.started.integration_ref.as_str()).is_none(),
-            "{cell}: the marker is gone, and the probe precedes the execution root and the \
-             integration ref"
-        );
-        assert_eq!(
-            durable_kinds(&fixture),
-            vec!["run_started"],
-            "{cell}: and it precedes `run_resumed`"
-        );
-        assert!(
-            !rundir::is_running(&fixture.public()),
-            "{cell}: no process holds the run"
-        );
-        assert_eq!(
-            (
-                !crate::runner::container::list_intents(&fixture.private_root)
-                    .expect("the namespace scans")
-                    .is_empty(),
-                view_path.exists(),
-                runtime.container_names().len(),
-            ),
-            (intent, view, usize::from(container.is_some())),
-            "{cell}: the planted state"
-        );
-
-        let recovery = harness();
-        let (_, handle) = resume_as(
-            &fixture,
-            RESUMER,
-            &runtime,
-            &mut HarnessTopologyHooks::new(Arc::clone(&recovery)),
-        )
-        .unwrap_or_else(|error| panic!("{cell}: the resume converges: {error}"));
-        assert!(
-            runtime.container_names().is_empty(),
-            "{cell}: the census removed the container: {:?}",
-            runtime.container_names()
-        );
-        assert!(
-            crate::runner::container::list_intents(&fixture.private_root)
-                .expect("the namespace scans")
-                .is_empty(),
-            "{cell}: and the intent"
-        );
-        assert!(!view_path.exists(), "{cell}: and the view");
-        {
-            let seen = recovery.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                seen.count(
-                    EffectSiteId::RunDir(RunDirSite::RemoveMarker),
-                    HookPhase::Before
-                ),
-                0,
-                "{cell}: the resume enters no `RunDir.RemoveMarker`: the dead resume's census \
-                 had removed the marker"
-            );
-            for own in [
-                EffectSiteId::Worktree(WorktreeSite::CreateExecutionRoot),
-                EffectSiteId::Ref(RefSite::CreateIntegration),
-            ] {
-                assert_eq!(
-                    seen.count(own, HookPhase::After),
-                    1,
-                    "{cell}: `{own}` is this resume's to perform: no resume of the run had \
-                     reached it"
-                );
-            }
-        }
-        assert_log_replays_twice_equal(&fixture, Some(&handle.fold), cell);
-    }
-}
-
-#[test]
-fn a_gate_whose_runner_lost_it_after_start_and_reclaimed_it_defers_as_an_outage() {
-    let fixture = Fixture::two_tasks("gate-gone");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            gate_fails: Some(crate::error::ProcessFate::Gone),
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Unavailable { parked: false, .. }))
-        ),
-        "a process the Runner established gone is an observed outage: {:?}",
-        driven.progress
-    );
-    let terminals = unavailable_terminals(&driven.log);
-    let crate::topology::events::UnavailableCause::Infrastructure {
-        kind: crate::topology::events::InfrastructureKind::Other { detail },
-    } = &terminals[0].cause
-    else {
-        panic!(
-            "not a spawn failure, an outage of its own: {:?}",
-            terminals[0].cause
-        );
-    };
-    assert!(
-        detail.contains("gone") && detail.contains("gate"),
-        "the terminal says the Runner lost a started gate: {detail}"
-    );
-    assert!(
-        fixture.manager().intents().expect("intents").is_empty(),
-        "with no process alive the snapshot and staging were reclaimed at the terminal"
-    );
-}
-
-#[test]
-fn an_unresolved_verification_leaves_its_entitlements_with_the_open_transaction() {
-    let fixture = Fixture::two_tasks("unresolved-entitlements");
-    plant_stale_verification(&fixture);
-    let fake = runtime_holding_the_record();
-    for op in RUNTIME_LOST_MID_GATE {
-        fake.set_unreachable(op);
-    }
-    let runner = production_container_runner(&fixture, &fake);
-    let driven = drive_with(
-        &fixture,
-        &DriveSeams::default(),
-        2,
-        &runner,
-        &mut HarnessTopologyHooks::new(harness()),
-    );
-    assert!(
-        driven.progress.first().is_some_and(Result::is_err),
-        "the first step ends the command resumably: {:?}",
-        driven.progress
-    );
-    assert_eq!(fake.container_names().len(), 1, "the running gate survives");
-    assert!(
-        unavailable_terminals(&driven.log).is_empty(),
-        "no terminal was appended over the running gate"
-    );
-    assert!(
-        driven.transaction_open,
-        "the verification transaction is still open in the fold"
-    );
-    assert_eq!(
-        driven.pipeline_held, 1,
-        "the open transaction is what holds the pipeline entitlement now"
-    );
-    assert_eq!(
-        (driven.entitlements_held, driven.reservations_cancelled),
-        (0, 0),
-        "the provisional reservation converted at merge_verification_started, before any \
-         process ran, exactly as C.side_effect_vs_event_ordering has it, and nothing cancelled \
-         it; it is not what holds the entitlements after the append, so a count of it says \
-         nothing about a release"
-    );
-    assert_eq!(
-        driven.log.len(),
-        TopologyFold::parse_log(&fixture.log_bytes())
-            .expect("the log parses")
-            .len(),
-        "the second step in the same incarnation appended nothing"
-    );
-    assert!(
-        !matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Integrated { .. }
-                | Progress::Rejected { .. }
-                | Progress::Unavailable { .. }))
-        ),
-        "the second step admitted no sequence beside the open transaction: {:?}",
-        driven.progress
-    );
-    assert_eq!(
-        fake.container_names().len(),
-        1,
-        "and started no second gate beside the surviving one"
-    );
-    assert_eq!(
-        last_event_kind(&fixture),
-        "merge_verification_started",
-        "the transaction is the next resume's to settle"
-    );
-}
-
-#[test]
-fn repeated_container_launch_outages_before_start_consume_defers_through_the_production_runner() {
-    use crate::runner::container::ContainerHooks;
-    use crate::runner::container::runtime::RuntimeOp;
-    use crate::topology::effects::ContainerSite;
-
-    struct RuntimeLostAtCreate {
-        fake: FakeRuntime,
-        trace: ContainerTrace,
-    }
-
-    impl ContainerHooks for RuntimeLostAtCreate {
-        fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-            if site == EffectSiteId::Container(ContainerSite::Create) && phase == HookPhase::Before
-            {
-                for op in [RuntimeOp::Create, RuntimeOp::Stop, RuntimeOp::Remove] {
-                    self.fake.set_unreachable(op);
-                }
-            }
-            Injection::Proceed
-        }
-
-        fn trace(&self) -> ContainerTrace {
-            self.trace.clone()
-        }
-    }
-
-    let fixture = Fixture::two_tasks("container-launch-outages");
-    plant_stale_verification(&fixture);
-    let fake = runtime_holding_the_record();
-    let mut shapes = Vec::new();
-    for (restart, incarnation) in ["resumer-1", "resumer-2", "resumer-3"]
-        .into_iter()
-        .enumerate()
-    {
-        for op in [RuntimeOp::Create, RuntimeOp::Stop, RuntimeOp::Remove] {
-            fake.set_reachable(op);
-        }
-        let runner = production_container_runner(&fixture, &fake).with_hooks(Box::new(
-            RuntimeLostAtCreate {
-                fake: fake.clone(),
-                trace: ContainerTrace::default(),
-            },
-        ));
-        let driven = drive_as(
-            &fixture,
-            incarnation,
-            &fake,
-            &DriveSeams::default(),
-            1,
-            &runner,
-            &mut HarnessTopologyHooks::new(harness()),
-        );
-        shapes.push(match driven.progress.first() {
-            Some(Ok(Progress::Unavailable {
-                parked, sequence, ..
-            })) => format!("unavailable(s{}, parked={parked})", sequence.0),
-            other => format!("restart {restart}: {other:?}"),
-        });
-        assert!(
-            fake.container_names().is_empty(),
-            "restart {restart}: no container exists after an outage before start"
-        );
-        assert!(
-            driven.entitlements_held == 0 && driven.invocations_balance,
-            "restart {restart}: the terminal released the sequence's holdings"
-        );
-    }
-    assert_eq!(
-        shapes,
-        vec![
-            "unavailable(s2, parked=false)",
-            "unavailable(s3, parked=false)",
-            "unavailable(s4, parked=true)",
-        ],
-        "each observed pre-start outage consumed a defer and the third parked at the limit"
-    );
-    assert!(
-        !fake.calls().contains(&RuntimeOp::Start),
-        "no gate process was ever started: {:?}",
-        fake.calls()
-    );
-    let terminals = unavailable_terminals(
-        &TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses"),
-    );
-    assert_eq!(terminals.len(), 3);
-    for (index, terminal) in terminals.iter().enumerate() {
-        assert!(
-            matches!(
-                terminal.cause,
-                crate::topology::events::UnavailableCause::Infrastructure {
-                    kind: crate::topology::events::InfrastructureKind::RunnerSpawnFailure
-                }
-            ),
-            "terminal {index} is the spawn failure it was: {:?}",
-            terminal.cause
-        );
-    }
-    assert!(matches!(
-        terminals[0].outcome,
-        crate::topology::events::UnavailableOutcome::Deferred { defers: 1 }
-    ));
-    assert!(matches!(
-        terminals[1].outcome,
-        crate::topology::events::UnavailableOutcome::Deferred { defers: 2 }
-    ));
-    assert!(matches!(
-        terminals[2].outcome,
-        crate::topology::events::UnavailableOutcome::Parked { .. }
-    ));
-    assert_eq!(
-        interrupted_sequences(&fixture),
-        vec![1],
-        "only the planted stale verification was settled interrupted; none of the three \
-         outages was mistaken for one"
-    );
-}
-
-#[test]
-fn a_git_error_observed_by_the_verification_settles_an_infrastructure_outage() {
-    let fixture = Fixture::two_tasks("git-state");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            input_git_error: true,
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Unavailable { parked: false, .. }))
-        ),
-        "foreign Git state under the review-input reader is an outage of the sequence, \
-         not an interruption: {:?}",
-        driven.progress
-    );
-    let terminals = unavailable_terminals(&driven.log);
-    let crate::topology::events::UnavailableCause::Infrastructure {
-        kind: crate::topology::events::InfrastructureKind::Other { detail },
-    } = &terminals[0].cause
-    else {
-        panic!(
-            "an infrastructure outage of its own kind: {:?}",
-            terminals[0].cause
-        );
-    };
-    assert!(
-        detail.contains("foreign Git state") && detail.contains("index"),
-        "the terminal carries what Git reported: {detail}"
-    );
-    assert!(
-        matches!(
-            terminals[0].outcome,
-            crate::topology::events::UnavailableOutcome::Deferred { defers: 1 }
-        ),
-        "deferred inside the allowance: {:?}",
-        terminals[0].outcome
-    );
-    assert!(
-        driven.reviewer_models.is_empty(),
-        "no reviewer ran on a tree the verification could not read"
-    );
-    assert!(
-        fixture.manager().intents().expect("intents").is_empty(),
-        "the staging worktree with the corrupt index was reclaimed with force at the terminal"
-    );
-}
-
-#[test]
-fn a_gate_that_times_out_during_integration_verification_defers_instead_of_registering_a_repair() {
-    let fixture = Fixture::two_tasks("gate-timeout");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            gate_times_out: true,
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Unavailable { parked: false, .. }))
-        ),
-        "a timeout is not a repair (decisions.repairs.not_repairs): {:?}",
-        driven.progress
-    );
-    assert!(
-        driven
-            .log
-            .iter()
-            .all(|event| !matches!(event.body, TopologyEventBody::MergeRejected { .. })),
-        "no repair was registered for a gate that produced no verdict"
-    );
-    let terminals = unavailable_terminals(&driven.log);
-    let crate::topology::events::UnavailableCause::Infrastructure {
-        kind: crate::topology::events::InfrastructureKind::Other { detail },
-    } = &terminals[0].cause
-    else {
-        panic!("an outage of its own kind: {:?}", terminals[0].cause);
-    };
-    assert!(
-        detail.contains("timed out") && detail.contains("gate"),
-        "the terminal names the timed-out gate: {detail}"
-    );
-    assert!(
-        driven.reviewer_models.is_empty(),
-        "no reviewer ran after a gate that produced no verdict"
-    );
-}
-
-fn plant_stale_verification_of_a_test_candidate(
-    fixture: &Fixture,
-) -> (crate::topology::events::CandidateRef, CommitSha, CommitSha) {
-    use crate::workspace_manager::fixture::{git, write_file};
-    const SHARED_TEST: &str = "#[test]\nfn shared() {\n    assert!(true);\n}\n";
-    let head = plant_published_beta_editing(fixture, "tests/shared.rs", SHARED_TEST);
-
-    let repo = &fixture.repo_root;
-    write_file(&repo.join("tests/shared.rs"), SHARED_TEST.as_bytes());
-    write_file(&repo.join("support.rs"), b"pub fn helper() {}\n");
-    git(repo, &["add", "--", "tests/shared.rs", "support.rs"]);
-    let tree = CommitSha(git(repo, &["write-tree"]));
-    let commit = CommitSha(git(
-        repo,
-        &[
-            "commit-tree",
-            tree.as_str(),
-            "-p",
-            fixture.base_sha.as_str(),
-            "-m",
-            "upstroke: alpha attempt 1",
-        ],
-    ));
-    git(
-        repo,
-        &["rm", "-q", "-f", "--", "tests/shared.rs", "support.rs"],
-    );
-    let names = crate::engine::topology::candidate::CandidateNames::of(RUN_ID, ALPHA, GEN);
-    for refname in [&names.prepared_ref, &names.candidate_ref] {
-        git(repo, &["update-ref", refname.as_str(), commit.as_str()]);
-    }
-    let candidate = crate::topology::events::CandidateRef {
-        key: ALPHA,
-        generation: GEN,
-        commit_sha: commit.clone(),
-        candidate_ref: names.candidate_ref.clone(),
-    };
-    append_events(
-        fixture,
-        &[
-            dispatched_at(&fixture.base_sha),
-            attempt_started(1),
-            candidate_prepared_for(fixture, ALPHA, &commit, &tree, &names, "support.rs"),
-            TopologyEventBody::TaskCandidateCreated {
-                data: crate::topology::events::TaskCandidateCreated {
-                    candidate: candidate.clone(),
-                },
-            },
-        ],
-    );
-
-    let proposal = commit_on(
-        fixture,
-        head.as_str(),
-        "support.rs",
-        "pub fn helper() {}\n",
-        "upstroke: proposal s1",
-    );
-    let pin = crate::engine::topology::integrate::prepared_pin_ref(
-        RUN_ID,
-        crate::topology::events::SequenceId(1),
-    );
-    git(repo, &["update-ref", pin.as_str(), proposal.as_str()]);
-    plant_staging_worktree(fixture, 1, proposal.as_str());
-    append_events(
-        fixture,
-        &[TopologyEventBody::MergeVerificationStarted {
-            data: crate::topology::events::MergeVerificationStarted {
-                sequence: crate::topology::events::SequenceId(1),
-                candidate: candidate.clone(),
-                basis: crate::topology::events::VerificationBasis::StaleClean { prepared_ref: pin },
-                expected_head: head.clone(),
-                proposed_sha: proposal.clone(),
-            },
-        }],
-    );
-    (candidate, head, proposal)
-}
-
-#[test]
-fn a_test_candidate_whose_test_was_already_published_is_verified_not_rejected_for_provenance() {
-    let fixture = Fixture::build(
-        "test-provenance",
-        Damage {
-            two_tasks: true,
-            alpha_kind: Some(TaskKind::Test),
-            ..Damage::default()
-        },
-    );
-    let (candidate, head, proposal) = plant_stale_verification_of_a_test_candidate(&fixture);
-
-    let manager = fixture.manager();
-    let own_diff = manager
-        .candidate_diff(
-            &crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(
-                1,
-            )),
-            fixture.base_sha.as_str(),
-            candidate.commit_sha.as_str(),
-        )
-        .expect("the candidate's own diff");
-    let integration_diff = manager
-        .candidate_diff(
-            &crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(
-                1,
-            )),
-            head.as_str(),
-            proposal.as_str(),
-        )
-        .expect("the integration diff");
-    assert!(
-        crate::engine::classify::diff_failure(&own_diff, TaskKind::Test, true).is_none(),
-        "the candidate's own diff passes the Test-provenance rule"
-    );
-    assert!(
-        crate::engine::classify::diff_failure(&integration_diff, TaskKind::Test, true)
-            .is_some_and(|failure| failure.kind == crate::ladder::FailureKind::TestProvenance),
-        "the integration diff, the candidate cherry-picked onto a head that already holds its \
-         test, would fail that rule: the witness discriminates"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated { key: ALPHA, .. }))
-        ),
-        "the integration judges size and opacity only, and the candidate publishes: {:?}",
-        driven.progress
-    );
-    assert!(
-        driven
-            .log
-            .iter()
-            .all(|event| !matches!(event.body, TopologyEventBody::MergeRejected { .. })),
-        "no repair was registered for a test the tree already contains"
-    );
-    assert_eq!(
-        driven.reviewer_models.len(),
-        1,
-        "the reviewer judged the proposal"
-    );
-}
-
-#[test]
-fn the_production_verifier_judges_the_recorded_proposal_and_removes_its_snapshots_after_the_terminal()
- {
-    for (label, seams, terminal) in [
-        ("prepared", DriveSeams::default(), "merge_prepared"),
-        (
-            "rejected",
-            DriveSeams {
-                gate_exit_code: Some(1),
-                ..DriveSeams::default()
-            },
-            "merge_rejected",
-        ),
-        (
-            "parked",
-            DriveSeams {
-                review_needs_human: true,
-                ..DriveSeams::default()
-            },
-            "merge_verification_unavailable",
-        ),
-    ] {
-        let fixture = Fixture::two_tasks(&format!("verifier-oracle-{label}"));
-        let (candidate, _, _) = plant_stale_verification(&fixture);
-        let mut hooks = SnapshotOrderHooks {
-            rest: HarnessTopologyHooks::new(harness()),
-            effects: SnapshotRemovalObserver {
-                log: fixture.log(),
-                last_event_at_removal: Vec::new(),
-            },
-        };
-        let driven = drive_hooked(&fixture, &seams, 1, &mut hooks);
-        assert!(
-            driven.progress.first().is_some_and(Result::is_ok),
-            "{label}: the sequence reached its terminal: {:?}",
-            driven.progress
-        );
-
-        let proposed = driven
-            .log
-            .iter()
-            .filter_map(|event| match &event.body {
-                TopologyEventBody::MergeVerificationStarted { data }
-                    if data.sequence == crate::topology::events::SequenceId(2) =>
-                {
-                    Some(data.proposed_sha.clone())
-                }
-                _ => None,
-            })
-            .next()
-            .expect("the re-verification under sequence 2 recorded its proposal");
-        assert_ne!(
-            proposed, candidate.commit_sha,
-            "{label}: a stale proposal is a new commit"
-        );
-        let gates: Vec<&(crate::runner::InvocationId, Option<String>)> = driven
-            .gate_heads
-            .iter()
-            .filter(|(invocation, _)| {
-                matches!(invocation, crate::runner::InvocationId::Sequence { .. })
-            })
-            .collect();
-        assert_eq!(
-            gates.len(),
-            1,
-            "{label}: one gate ran: {:?}",
-            driven.gate_heads
-        );
-        assert!(
-            gates
-                .iter()
-                .all(|(_, head)| head.as_deref() == Some(proposed.as_str())),
-            "{label}: the gate judged a checkout whose HEAD is the recorded proposal {proposed}, \
-             never the candidate commit {}: {gates:?}",
-            candidate.commit_sha
-        );
-
-        let reviews: Vec<&DrivenRun> = driven
-            .runs
-            .iter()
-            .filter(|run| run.role == crate::runner::ExecutionRole::Review)
-            .collect();
-        let gate_workspace = driven
-            .runs
-            .iter()
-            .find(|run| run.role == crate::runner::ExecutionRole::Gate)
-            .map(|run| run.workspace.clone())
-            .expect("the gate ran");
-        let staging =
-            fixture
-                .manager()
-                .slot_path(&crate::engine::topology::integrate::staging_slot(
-                    crate::topology::events::SequenceId(2),
-                ));
-        if label == "rejected" {
-            assert!(
-                reviews.is_empty(),
-                "{label}: no reviewer runs after a failed gate"
-            );
-        } else {
-            assert_eq!(
-                reviews.len(),
-                1,
-                "{label}: one reviewer ran: {:?}",
-                driven.runs
-            );
-            let review = reviews[0];
-            assert_eq!(
-                review.head.as_deref(),
-                Some(proposed.as_str()),
-                "{label}: the reviewer judged a checkout whose HEAD is the recorded proposal"
-            );
-            assert_ne!(
-                review.workspace, staging,
-                "{label}: the reviewer ran in the staging worktree"
-            );
-            assert_ne!(
-                review.workspace, gate_workspace,
-                "{label}: the reviewer shared the gate's snapshot"
-            );
-            assert_eq!(
-                review.workspace,
-                fixture
-                    .manager()
-                    .slot_path(&crate::workspace_manager::Slot::Snapshot {
-                        name: crate::workspace_manager::SnapshotName::integration_review(2, 0),
-                    }),
-                "{label}: the reviewer's checkout is its own exact snapshot of the proposal"
-            );
-        }
-        assert!(
-            driven.runs.iter().all(|run| run.workspace != staging),
-            "{label}: a process ran in the staging worktree: {:?}",
-            driven.runs
-        );
-
-        let removals = &hooks.effects.last_event_at_removal;
-        assert_eq!(
-            removals.len(),
-            if label == "rejected" { 1 } else { 2 },
-            "{label}: every snapshot of the sequence was removed once: {removals:?}"
-        );
-
-        assert!(
-            removals.iter().all(|last| last == terminal),
-            "{label}: a snapshot removal began while the log ended in {removals:?} rather than \
-             the terminal `{terminal}`"
-        );
-    }
-}
-
-#[test]
-fn a_paid_review_that_parks_is_charged_live_and_its_cost_replays() {
-    let options =
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
-    let fixture = Fixture::two_tasks("paid-park");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            review_needs_human: true,
-            review_cost_usd: Some(2.5),
-            run_ceiling_usd: Some(2.2),
-            answer: Some(crate::ir::Answer::Answered {
-                text: options[0].clone(),
-            }),
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    let shapes: Vec<String> = driven
-        .progress
-        .iter()
-        .map(|step| match step {
-            Ok(Progress::Unavailable { parked, .. }) => format!("unavailable(parked={parked})"),
-            Ok(Progress::Answered { declined, .. }) => format!("answered(declined={declined})"),
-            Ok(Progress::BudgetExceeded) => "budget_exceeded".to_owned(),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        shapes,
-        vec![
-            "unavailable(parked=true)",
-            "answered(declined=false)",
-            "budget_exceeded"
-        ],
-        "the paid review parks, the answer returns the candidate, and the live total refuses \
-         the next integration under the ceiling"
-    );
-    assert!(
-        (driven.spend_after - (driven.spend_before + 2.5)).abs() < 1e-9,
-        "the parked review was charged live: {} -> {}",
-        driven.spend_before,
-        driven.spend_after
-    );
-    assert!(
-        driven.spend_before < 2.2 && driven.spend_after > 2.2,
-        "the ceiling sits between the replayed and the live total: {} < 2.2 < {}",
-        driven.spend_before,
-        driven.spend_after
-    );
-
-    assert_eq!(
-        unavailable_terminals(&driven.log)
-            .iter()
-            .map(|terminal| terminal
-                .reviews
-                .iter()
-                .map(|review| review.cost_usd)
-                .collect::<Vec<_>>())
-            .collect::<Vec<_>>(),
-        vec![vec![Some(2.5)]],
-        "the parked terminal carries the review pass its verification charged"
-    );
-    let replayed = crate::engine::topology::select::Spend::replay(&driven.log).run_total();
-    assert!(
-        (replayed - driven.spend_after).abs() < 1e-9,
-        "PR8-R2-SPEND-REPLAY: a replay restores {replayed} where the incarnation that parked the \
-         candidate reached {}; `merge_verification_unavailable` now carries the review records \
-         the verification charged, so replay and the live charge agree",
-        driven.spend_after
-    );
-}
-
-/// PR8-R2-SPEND-REPLAY's own sequence, across the restart that is the whole of
-/// it: the paid park charges the run live, the answer returns the candidate,
-/// and a second incarnation replaying that log must refuse the integration the
-/// first one refused. Before the terminal carried its reviews the replayed
-/// total came back without the 2.50 and the restarted selector admitted it.
-#[test]
-fn the_cost_of_a_parked_verification_still_refuses_the_next_integration_after_a_restart() {
-    let options =
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
-    let fixture = Fixture::two_tasks("paid-park-restart");
-    plant_stale_verification(&fixture);
-    let paid = DriveSeams {
-        review_needs_human: true,
-        review_cost_usd: Some(2.5),
-        run_ceiling_usd: Some(2.2),
-        answer: Some(crate::ir::Answer::Answered {
-            text: options[0].clone(),
-        }),
-        ..DriveSeams::default()
-    };
-    let first = drive_as(
-        &fixture,
-        "resumer-park",
-        &runtime_holding_the_record(),
-        &paid,
-        2,
-        &driven_runner(&paid),
-        &mut HarnessTopologyHooks::new(harness()),
-    );
-    let shapes: Vec<String> = first
-        .progress
-        .iter()
-        .map(|step| match step {
-            Ok(Progress::Unavailable { parked, .. }) => format!("unavailable(parked={parked})"),
-            Ok(Progress::Answered { declined, .. }) => format!("answered(declined={declined})"),
-            other => format!("{other:?}"),
-        })
-        .collect();
-    assert_eq!(
-        shapes,
-        vec!["unavailable(parked=true)", "answered(declined=false)"],
-        "the paid review parks and the answer returns the candidate to the queue"
-    );
-    assert!(
-        first.spend_before < 2.2 && first.spend_after > 2.2,
-        "the ceiling sits between the first incarnation's opening and closing total: {} < 2.2 < {}",
-        first.spend_before,
-        first.spend_after
-    );
-
-    let restarted = DriveSeams {
-        run_ceiling_usd: Some(2.2),
-        ..DriveSeams::default()
-    };
-    let second = drive_as(
-        &fixture,
-        "resumer-restart",
-        &runtime_holding_the_record(),
-        &restarted,
-        1,
-        &driven_runner(&restarted),
-        &mut HarnessTopologyHooks::new(harness()),
-    );
-    assert!(
-        matches!(second.progress.first(), Some(Ok(Progress::BudgetExceeded))),
-        "the restarted incarnation refuses the integration the one before it refused: {:?}",
-        second.progress
-    );
-    assert!(
-        second.reviewer_models.is_empty(),
-        "so no reviewer was invoked by it: {:?}",
-        second.reviewer_models
-    );
-    assert!(
-        (second.spend_before - first.spend_after).abs() < 1e-9,
-        "and its replayed total is the one the parked incarnation reached: {} vs {}",
-        second.spend_before,
-        first.spend_after
-    );
-}
-
-#[test]
-fn an_unjudgeable_proposal_parks_the_candidate_for_a_person() {
-    let fixture = Fixture::two_tasks("input-rejected");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            input_rejected: true,
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Unavailable { parked: true, .. }))
-        ),
-        "the policy's refusal parks the candidate: {:?}",
-        driven.progress
-    );
-    let terminals = unavailable_terminals(&driven.log);
-    let crate::topology::events::UnavailableCause::HumanRequired { verdict } = &terminals[0].cause
-    else {
-        panic!("a person is required: {:?}", terminals[0].cause);
-    };
-    assert!(
-        verdict.contains("opaque review inputs"),
-        "the terminal carries the policy's problem: {verdict}"
-    );
-    assert!(
-        driven.reviewer_models.is_empty(),
-        "no reviewer was invoked on an input the policy refused"
-    );
-    assert_eq!(merged_sequences(&fixture), vec![0], "only BETA merged");
-}
-
-#[test]
-fn an_integration_reviews_cost_reaches_the_run_spend() {
-    let fixture = Fixture::two_tasks("integration-spend");
-    plant_stale_verification(&fixture);
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            review_cost_usd: Some(2.5),
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    driven
-        .progress
-        .first()
-        .expect("one step")
-        .as_ref()
-        .expect("the re-verification publishes");
-    assert!(
-        (driven.spend_after - (driven.spend_before + 2.5)).abs() < 1e-9,
-        "the integration review charged 2.5 and spend went {} -> {}",
-        driven.spend_before,
-        driven.spend_after
-    );
-    let replayed = crate::engine::topology::select::Spend::replay(&driven.log).run_total();
-    assert!(
-        (replayed - driven.spend_after).abs() < 1e-9,
-        "a replay of the log charges what the live run charged: {replayed} vs {}",
-        driven.spend_after
-    );
-}
-
-#[test]
-fn a_verification_park_answer_is_ingested_and_the_candidate_re_verifies() {
-    let options =
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
-    let fixture = Fixture::two_tasks("park-answered");
-    plant_stale_verification(&fixture);
-    append_events(
-        &fixture,
-        &[TopologyEventBody::MergeVerificationUnavailable {
-            data: crate::topology::events::MergeVerificationUnavailable {
-                sequence: crate::topology::events::SequenceId(1),
-                cause: crate::topology::events::UnavailableCause::HumanRequired {
-                    verdict: "a person must decide this integration".to_owned(),
-                },
-                outcome: crate::topology::events::UnavailableOutcome::Parked {
-                    question: crate::topology::events::FrozenQuestion {
-                        id: crate::ir::QuestionId("q-park-planted".to_owned()),
-                        key: ALPHA,
-                        kind: crate::ir::QuestionKind::Clarify,
-                        context: "integration verification needs a person".to_owned(),
-                        options: options.clone(),
-                    },
-                },
-                reviews: Vec::new(),
-            },
-        }],
-    );
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Answered {
-                text: options[0].clone(),
-            }),
-            ..DriveSeams::default()
-        },
-        2,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key: ALPHA,
-                declined: false,
-                ..
-            }))
-        ),
-        "the verification-park answer was ingested: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Integrated {
-                key: ALPHA,
-                sequence: crate::topology::events::SequenceId(2),
-                ..
-            }))
-        ),
-        "an answered park returns the candidate to the queue and it re-verifies: {:?}",
-        driven.progress
-    );
-}
-
 fn plant_over_limit_repair(fixture: &Fixture) -> (crate::topology::events::MergeRejected, TaskKey) {
     let (rejection, key) = plant_rejected_repair(fixture);
     assert!(
@@ -11074,403 +3798,6 @@ fn plant_rejected_repair(fixture: &Fixture) -> (crate::topology::events::MergeRe
         }],
     );
     (rejection, key)
-}
-
-#[test]
-fn an_over_limit_repair_spends_nothing_until_its_answer_activates_it() {
-    let fixture = Fixture::build(
-        "over-limit-waits",
-        Damage {
-            two_tasks: true,
-            no_automatic_repairs: true,
-            ..Damage::default()
-        },
-    );
-    let (_rejection, repair) = plant_over_limit_repair(&fixture);
-    let kinds_before = durable_kinds(&fixture);
-
-    let driven = drive(&fixture, &DriveSeams::default(), 2);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Parked,
-                closed: 0,
-                ..
-            }))
-        ),
-        "an over-limit repair is `AwaitingInput`; the hard block asks its one question, nobody \
-         answers, and the loop falls through to run-end closure, which ends the run parked with \
-         nothing to spend on: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(driven.progress.get(1), Some(Err(error)) if error.to_string().contains("already finished as `parked`")),
-        "a step after the end is refused at the checkpoint, before any append: {:?}",
-        driven.progress
-    );
-    assert_eq!(
-        durable_kinds(&fixture),
-        {
-            let mut expected = kinds_before;
-            expected.push("run_resumed".to_owned());
-            expected.push("run_finished".to_owned());
-            expected
-        },
-        "beyond the resume's own `run_resumed` and the parked end, nothing was appended while \
-         the question stood: no dispatch, no attempt, no spend"
-    );
-    assert!(
-        driven.runs.is_empty(),
-        "no process ran for a repair a person has not approved: {:?}",
-        driven.runs
-    );
-    assert!(
-        (driven.spend_after - driven.spend_before).abs() < 1e-9,
-        "and no spend was recorded"
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(fold.task_state(repair), Some(TaskState::AwaitingInput));
-    assert_eq!(fold.task_state(ALPHA), Some(TaskState::AwaitingRepair));
-}
-
-#[test]
-fn a_repair_admission_answer_activates_the_repair_which_materializes_and_merges_through_the_queue()
-{
-    for delivery in [AnswerDelivery::Polled, AnswerDelivery::Blocking] {
-        admission_answer_activates_the_repair(delivery);
-    }
-}
-
-/// The whole of a repair's life at the loop, with the admission answer
-/// arriving by one path only: polled before the step, or resolved at the
-/// hard block. Each path activates on its own, so neither can hide the
-/// other's absence.
-fn admission_answer_activates_the_repair(delivery: AnswerDelivery) {
-    let fixture = Fixture::build(
-        &format!("repair-admission-answer-{delivery:?}"),
-        Damage {
-            two_tasks: true,
-            no_automatic_repairs: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_over_limit_repair(&fixture);
-    let candidate = rejection.candidate.clone();
-    let question_options = rejection
-        .repair
-        .admission
-        .question()
-        .expect("a human admission carries its question")
-        .options
-        .clone();
-    let head_before =
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).expect("the ref exists");
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Answered {
-                text: question_options[0].clone(),
-            }),
-            answer_delivery: delivery,
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: false,
-                ..
-            })) if *key == repair
-        ),
-        "step 1 ingests the over-limit activation: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair
-        ),
-        "step 2 dispatches the activated repair, materializes its source candidate and runs its \
-         first attempt through to a candidate: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(2),
-            Some(Ok(Progress::Integrated {
-                key,
-                sequence: crate::topology::events::SequenceId(2),
-                ..
-            })) if *key == repair
-        ),
-        "step 3 integrates the lineage candidate through the same queue: {:?}",
-        driven.progress
-    );
-
-    let kinds: Vec<&str> = driven.log.iter().map(|event| event.body.kind()).collect();
-    let position = |kind: &str| {
-        kinds
-            .iter()
-            .rposition(|seen| *seen == kind)
-            .unwrap_or_else(|| panic!("`{kind}` is not in the log: {kinds:?}"))
-    };
-    assert!(
-        position("question_answered") < position("task_dispatched"),
-        "`question_answered` before dispatch of an activated repair \
-         (`side_effect_vs_event_ordering`): {kinds:?}"
-    );
-
-    let dispatched = driven
-        .log
-        .iter()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::TaskDispatched { data } if data.key == repair => Some(data),
-            _ => None,
-        })
-        .expect("the repair was dispatched");
-    assert_eq!(
-        dispatched.lease,
-        LeaseGrant::InheritedLineage { root: ALPHA },
-        "a repair executes inside its root's lineage lease"
-    );
-    assert_eq!(
-        dispatched.source_candidate.as_ref(),
-        Some(&candidate),
-        "and records the rejected candidate as the source it was materialized from"
-    );
-    assert_eq!(
-        dispatched.base_sha.0, head_before,
-        "at the integration head current at its actual dispatch"
-    );
-
-    let started = driven
-        .log
-        .iter()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::AttemptStarted { data } if data.key == repair => Some(data),
-            _ => None,
-        })
-        .expect("the repair's attempt started");
-    assert_eq!(
-        started.materialization_observed,
-        Some(crate::topology::events::Materialization::Clean),
-        "the candidate's change applied cleanly onto the moved head, and the observation is \
-         recorded before the spawn"
-    );
-    assert_eq!(started.resume_session, None, "a first attempt, not a retry");
-
-    let prepared = driven
-        .log
-        .iter()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::CandidatePrepared { data } if data.key == repair => Some(data),
-            _ => None,
-        })
-        .expect("the repair's candidate was prepared");
-    assert!(
-        matches!(
-            &prepared.lease_effect,
-            crate::topology::events::CandidateLeaseEffect::WidensLineage { root, .. } if *root == ALPHA
-        ),
-        "a lineage member's candidate widens its lineage and takes no lease of its own: {:?}",
-        prepared.lease_effect
-    );
-
-    let merged = driven
-        .log
-        .iter()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::MergePrepared { data } if data.key == repair => Some(data),
-            _ => None,
-        })
-        .expect("the lineage candidate was published");
-    assert_eq!(
-        merged.disposition,
-        crate::topology::events::PreparedDisposition::Fast,
-        "the repair's base is the head it merges onto, so the publication is exact-base"
-    );
-    assert_eq!(
-        merged.satisfies,
-        vec![ALPHA, repair],
-        "`satisfies` is the canonical ordered closure: the root and its repair"
-    );
-    let task_merged = driven
-        .log
-        .iter()
-        .find_map(|event| match &event.body {
-            TopologyEventBody::TaskMerged { data }
-                if data.sequence == crate::topology::events::SequenceId(2) =>
-            {
-                Some(data)
-            }
-            _ => None,
-        })
-        .expect("task_merged");
-    assert_eq!(
-        task_merged.lease_release,
-        crate::topology::events::MergeLeaseRelease::Lineage { root: ALPHA },
-        "the publication that settles the root releases the lineage lease"
-    );
-
-    let fold = replayed(&fixture);
-    assert_eq!(fold.task_state(ALPHA), Some(TaskState::Merged));
-    assert_eq!(fold.task_state(repair), Some(TaskState::Merged));
-    assert!(
-        !fold.leases().expect("started").any_candidate_or_lineage(),
-        "no lineage lease survives the publication"
-    );
-    assert!(fold.queue().expect("started").is_empty());
-    assert!(!driven.transaction_open);
-    assert_eq!(driven.pipeline_held, 0);
-    assert_eq!(driven.entitlements_held, 0);
-    assert!(driven.invocations_balance);
-    assert!(
-        ref_target(&fixture, candidate.candidate_ref.as_str()).is_some(),
-        "R11: the rejected candidate's candidates ref is never pruned while the run can resume"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(merged.proposed_sha.as_str()),
-        "the integration ref is at the lineage candidate the publication named"
-    );
-
-    // What the worker saw and what was published, as bytes against the
-    // commits, never as SHAs against each other: PR #249's refusals review
-    // (M6) kept the index right and overwrote the checkout, and every SHA
-    // oracle stayed green while the corruption was published.
-    let blob = |commit: &str, path: &str| {
-        String::from_utf8(
-            crate::workspace_manager::fixture::git_out(
-                &fixture.repo_root,
-                &["show", &format!("{commit}:{path}")],
-            )
-            .stdout,
-        )
-        .expect("a text fixture file")
-    };
-    let source_bytes = blob(candidate.commit_sha.as_str(), "candidate.txt");
-    let merged_before = blob(&head_before, "other.txt");
-    assert_eq!(source_bytes, "the candidate edit\n");
-    let worker = driven
-        .runs
-        .iter()
-        .find(|run| run.role == crate::runner::ExecutionRole::Implement)
-        .expect("the repair worker was invoked");
-    assert_eq!(
-        worker.checkout.get("candidate.txt"),
-        Some(&source_bytes),
-        "the clean materialization hands the worker the protected source's bytes: {:?}",
-        worker.checkout
-    );
-    assert_eq!(
-        worker.checkout.get("other.txt"),
-        Some(&merged_before),
-        "and the content already merged at its base, untouched: {:?}",
-        worker.checkout
-    );
-    assert_eq!(
-        blob(merged.proposed_sha.as_str(), "candidate.txt"),
-        source_bytes,
-        "with this fixture's no-edit worker, publishing the repair preserves the source's bytes"
-    );
-    assert_eq!(
-        blob(merged.proposed_sha.as_str(), "other.txt"),
-        merged_before,
-        "and the already merged content"
-    );
-}
-
-/// DESIGN §4 (6): "Questions never stop the runnable frontier", and the
-/// loop's first branch: a delivered answer is ingested before any other work
-/// is admitted. Beta is genuinely runnable and a halting decline is already
-/// delivered — the decline is ingested first, beta never dispatches, and no
-/// process runs. PR #249's refusals review showed the admission fixtures
-/// could not tell: with nothing else runnable, ingestion removed (M4) or the
-/// non-blocking poll replaced by the blocking resolve (M5) both passed,
-/// because the hard block delivered the same answer a step later. Here the
-/// poll is the only source that answers, and beta is what the step spends
-/// on if the poll is skipped.
-#[test]
-fn a_delivered_answer_is_ingested_before_unrelated_runnable_work_dispatches() {
-    let fixture = Fixture::build(
-        "answer-before-frontier",
-        Damage {
-            two_tasks: true,
-            no_automatic_repairs: true,
-            ..Damage::default()
-        },
-    );
-    let alpha = plant_queued_candidate(&fixture);
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("events parse");
-    let fold = TopologyFold::replay(fixture.inputs(), &events).expect("events replay");
-    let paths = PathSet::Prefixes {
-        paths: vec![GitPath("candidate.txt".to_owned())],
-    };
-    let rejection = crate::engine::topology::repair::merge_rejected(
-        &fold,
-        &FixedIds,
-        &alpha.candidate,
-        fixture.base_sha.clone(),
-        crate::topology::events::SequenceId(0),
-        crate::topology::events::RejectionDisposition::Conflict {
-            paths: paths.clone(),
-        },
-        paths,
-    )
-    .expect("alpha's rejection registers an over-limit repair");
-    let repair = rejection.repair.key;
-    append_events(
-        &fixture,
-        &[TopologyEventBody::MergeRejected {
-            data: Box::new(rejection),
-        }],
-    );
-    let fold = replayed(&fixture);
-    assert!(
-        fold.ready(BETA),
-        "the unrelated task must really be runnable, or this test proves nothing"
-    );
-    assert_eq!(fold.task_state(repair), Some(TaskState::AwaitingInput));
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Declined),
-            halts_run: true,
-            ..DriveSeams::default()
-        },
-        1,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: true,
-                ..
-            })) if *key == repair
-        ),
-        "an already delivered halting decline is ingested before unrelated work: {:?}",
-        driven.progress
-    );
-    assert!(
-        !driven.log.iter().any(|event| matches!(
-            &event.body,
-            TopologyEventBody::TaskDispatched { data } if data.key == BETA
-        )),
-        "beta must not dispatch after a delivered halting decline"
-    );
-    assert!(driven.runs.is_empty(), "no process ran: {:?}", driven.runs);
-    assert!(replayed(&fixture).run_is_ending());
 }
 
 const BETA: TaskKey = TaskKey(1);
@@ -11605,676 +3932,6 @@ fn assert_staging_residue_reclaimed(fixture: &Fixture, staging: &Path, handle: &
     );
 }
 
-#[test]
-fn synthetic_cherry_pick_residue_unreferenced_objects_and_cherry_pick_head_then_forced_reclaim_converges()
- {
-    let fixture = Fixture::build(
-        "synthetic-residue",
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (planted, head) = plant_stale_queued_candidate(&fixture);
-    let staging = plant_staging_worktree(&fixture, 1, head.as_str());
-    let git_dir = worktree_git_dir(&staging);
-
-    let orphan_file = fixture.root.join("orphan-bytes");
-    crate::workspace_manager::fixture::write_file(&orphan_file, b"orphaned by a killed pick\n");
-    let blob = crate::workspace_manager::fixture::git(
-        &staging,
-        &[
-            "hash-object",
-            "-w",
-            orphan_file.to_str().expect("utf-8 scratch path"),
-        ],
-    );
-    let tree = crate::workspace_manager::fixture::git(&staging, &["rev-parse", "HEAD^{tree}"]);
-    let dangling = crate::workspace_manager::fixture::git(
-        &staging,
-        &[
-            "commit-tree",
-            &tree,
-            "-p",
-            head.as_str(),
-            "-m",
-            "upstroke: a proposal the pick never published",
-        ],
-    );
-    for (name, content) in [
-        ("CHERRY_PICK_HEAD", format!("{}\n", planted.commit)),
-        ("MERGE_MSG", "upstroke: alpha attempt 1\n".to_owned()),
-        ("index.lock", String::new()),
-        ("sequencer/todo", format!("pick {} alpha\n", planted.commit)),
-    ] {
-        crate::workspace_manager::fixture::write_file(&git_dir.join(name), content.as_bytes());
-    }
-
-    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
-    let target = crate::workspace_manager::ResidueTarget::new(&fixture.repo_root)
-        .at(&staging)
-        .from_base(head.as_str());
-    assert_eq!(
-        crate::workspace_manager::classify_object_residue(site, &target).expect("classified"),
-        crate::topology::effects::ObjectResidue::Internal
-    );
-    let elements = crate::workspace_manager::observed_residue_elements(site, &target)
-        .expect("the elements are observable");
-    for element in [
-        crate::topology::effects::ResidueElement::CherryPickHead,
-        crate::topology::effects::ResidueElement::MergeMsg,
-        crate::topology::effects::ResidueElement::IndexLock,
-        crate::topology::effects::ResidueElement::SequencerState,
-    ] {
-        assert!(
-            elements.contains(&element),
-            "{element:?} was planted and not observed: {elements:?}"
-        );
-    }
-
-    let (_, handle) = resume_with_real_refs(&fixture, &harness())
-        .expect("the resume reclaims the residue rather than refusing");
-    assert_staging_residue_reclaimed(&fixture, &staging, &handle);
-    drop(handle);
-    for object in [&blob, &dangling] {
-        assert!(
-            crate::workspace_manager::fixture::git_out(
-                &fixture.repo_root,
-                &["cat-file", "-e", object]
-            )
-            .status
-            .success(),
-            "an object the pick wrote is Git's once unreferenced, never deleted by recovery"
-        );
-    }
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated {
-                key: ALPHA,
-                sequence: crate::topology::events::SequenceId(1),
-                ..
-            }))
-        ),
-        "the candidate integrates under the sequence the residue held: {:?}",
-        driven.progress
-    );
-    let published =
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).expect("the ref moved");
-    assert_eq!(
-        crate::workspace_manager::fixture::git(
-            &fixture.repo_root,
-            &["rev-parse", &format!("{published}^")]
-        ),
-        head.0,
-        "the fresh pick's proposal sits on the moved head, not on the residue"
-    );
-}
-
-fn remove_packed_refs_lock_residue(git_dir: &Path) -> Option<PathBuf> {
-    let packed = git_dir.join("packed-refs.lock");
-    packed.exists().then(|| {
-        crate::workspace_manager::fixture::remove_file(&packed);
-        packed
-    })
-}
-
-#[test]
-fn sampled_cherry_pick_child_kills_every_residue_classified_and_recovered() {
-    use crate::workspace_manager::fixture::{KillBudget, KillableGitChild, died_by_kill, time_git};
-
-    const SAMPLING_N: u32 = 8;
-    /// One bounded retry: when the first `SAMPLING_N` all completed before
-    /// their kill, the ladder has been re-aimed inside what they took, and
-    /// `SAMPLING_N` more are sampled on it before the refusal below fires.
-    const MAX_SPAWNS: u32 = 2 * SAMPLING_N;
-    /// A warm-up the budget discards, then the three it takes the median of.
-    const PROBE_PICKS: usize = 4;
-    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
-
-    let two_tasks = || Damage {
-        two_tasks: true,
-        ..Damage::default()
-    };
-    let mut budget = {
-        let probe = Fixture::build("sample-probe", two_tasks());
-        let (planted, head) = plant_stale_queued_candidate(&probe);
-        let staging = plant_staging_worktree(&probe, 1, head.as_str());
-        let argv = vec!["cherry-pick".to_owned(), planted.commit.0.clone()];
-        let mut picks = Vec::with_capacity(PROBE_PICKS);
-        for _ in 0..PROBE_PICKS {
-            picks.push(time_git(&staging, &argv));
-            crate::workspace_manager::fixture::git(
-                &staging,
-                &["reset", "-q", "--hard", head.as_str()],
-            );
-        }
-        KillBudget::probed(&picks)
-    };
-
-    let mut observed = Vec::new();
-    let mut refusals = Vec::new();
-    let mut timeline = Vec::new();
-    let mut killed_while_running = 0_u32;
-    // Kills that found the pick's own state — its index lock, its sequencer
-    // state, an object written and not yet published (`Internal`): a kill
-    // after the pick's first write and before its publish, inside a pick
-    // under way, which is what a sample is advertised as evidence of. A
-    // kill that found nothing written (`None`) interrupted a child that had
-    // not begun, and one that found the commit published (`After`) a pick
-    // that had finished; both are kills, and the ultra reviews of
-    // `2d3fa9d1` and `8441c5fe` each passed this test on seven of the
-    // first kind alone.
-    let mut killed_while_writing = 0_u32;
-    let mut spawns = 0_u32;
-    let mut planned = SAMPLING_N;
-    while spawns < planned {
-        let run = spawns;
-        spawns += 1;
-        let fixture = Fixture::build(&format!("sample-{run}"), two_tasks());
-        let (planted, head) = plant_stale_queued_candidate(&fixture);
-        let staging = plant_staging_worktree(&fixture, 1, head.as_str());
-
-        let aim = budget.aim(run % SAMPLING_N, SAMPLING_N);
-        let mut child = KillableGitChild::spawn(
-            &staging,
-            &["cherry-pick".to_owned(), planted.commit.0.clone()],
-        );
-        let ran = child.run_until(aim);
-        let running_at_kill = ran.is_none();
-        let status = child.wait();
-        let died_by_kill = died_by_kill(&status);
-        assert!(
-            died_by_kill || status.success(),
-            "run {run}: the child ended {status:?}, which is neither the kill's signature nor \
-             a completed pick; the sample says nothing about a kill"
-        );
-        if died_by_kill {
-            killed_while_running += 1;
-        } else {
-            assert!(
-                !running_at_kill || child_outran_the_kill(&status),
-                "run {run}: the child was running when the kill fired and yet exited \
-                 {status:?}"
-            );
-            // A completed pick measured the pick, and what is fed back is the
-            // clock at which the parent established its exit: `ran`, the poll
-            // that found it gone, or, when the kill attempt did not stop it —
-            // it exited between the poll that found it running and the system
-            // call, or the attempt failed and sent nothing — the clock once
-            // `wait` had returned its status. The kill's own clock is neither
-            // (the ultra reviews of `2d3fa9d1` and `8441c5fe`, finding 1 of
-            // each).
-            if let Some(clock) = ran.or(child.reaped()) {
-                budget.completed(clock);
-            }
-        }
-        let fired = child
-            .fired()
-            .map_or_else(|| "never".to_owned(), |fired| format!("{fired:?}"));
-        let reaped = child
-            .reaped()
-            .map_or_else(|| "never".to_owned(), |reaped| format!("{reaped:?}"));
-        timeline.push(format!(
-            "run {run}: aimed at {aim:?}, {}",
-            match (ran, child.kill_error()) {
-                (Some(ran), _) => format!("completed in {ran:?}"),
-                (None, _) if died_by_kill => format!("killed, the kill returned at {fired}"),
-                (None, None) => {
-                    format!("outran the kill, which returned at {fired}; exited by {reaped}")
-                }
-                (None, Some(error)) => format!(
-                    "outlived the kill, which failed at {fired} ({error}); exited by {reaped}"
-                ),
-            }
-        ));
-        let _ = remove_packed_refs_lock_residue(&fixture.git_dir);
-
-        let target = crate::workspace_manager::ResidueTarget::new(&fixture.repo_root)
-            .at(&staging)
-            .from_base(head.as_str());
-        match crate::workspace_manager::classify_object_residue(site, &target) {
-            Ok(class) => {
-                if died_by_kill && class == crate::topology::effects::ObjectResidue::Internal {
-                    killed_while_writing += 1;
-                }
-                observed.push((class, status));
-            }
-            Err(error) => refusals.push(format!("run {run}: {error}")),
-        }
-
-        let (_, handle) = resume_with_real_refs(&fixture, &harness())
-            .unwrap_or_else(|error| panic!("run {run}: the resume did not converge: {error}"));
-        assert_staging_residue_reclaimed(&fixture, &staging, &handle);
-        drop(handle);
-        let driven = drive(&fixture, &DriveSeams::default(), 1);
-        assert!(
-            matches!(
-                driven.progress.first(),
-                Some(Ok(Progress::Integrated {
-                    key: ALPHA,
-                    sequence: crate::topology::events::SequenceId(1),
-                    ..
-                }))
-            ),
-            "run {run}: the candidate integrates after the reclaim under sequence 1: {:?}",
-            driven.progress
-        );
-
-        // The first batch is in. When no kill in it landed inside a writing
-        // pick — every child completed before its kill, or every kill found
-        // a child that had not begun or one that had finished — the ladder
-        // has by then been re-aimed inside every pick that completed, and a
-        // whole second batch is sampled on it, as the T-ATTEMPT sibling's is
-        // — not a second batch cut short at its first kill, which made one
-        // earliest-rung kill the evidence of eight.
-        if spawns == SAMPLING_N && killed_while_writing == 0 {
-            planned = MAX_SPAWNS;
-        }
-    }
-
-    assert!(
-        refusals.is_empty(),
-        "the classifier refused {} of {spawns} samples: {refusals:?}",
-        refusals.len()
-    );
-    assert_eq!(
-        observed.len(),
-        spawns as usize,
-        "every sample was classified into one of the site's classes and recovered"
-    );
-    assert!(
-        killed_while_running >= 1,
-        "no sample died by the kill: the ladder is aimed at fractions of the probe's median pick \
-         and re-aimed inside every pick that completed before its kill, and when the first \
-         {SAMPLING_N} samples all completed, {SAMPLING_N} more were sampled on the re-aimed \
-         ladder, so a kill that reaches a running child cannot leave it exit 0, and a run in \
-         which every child exited cleanly is a run in which nothing was killed — the evidence of \
-         {spawns} samples was of completed picks, not of kills: {observed:?}; the probe measured \
-         {:?}, and the ladder followed {} completion(s): {timeline:?}",
-        budget.probe(),
-        budget.completions()
-    );
-    assert!(
-        killed_while_writing >= 1,
-        "none of the {killed_while_running} kills in {spawns} spawns landed while the pick was \
-         writing — each found a child that had not begun (`None`, nothing written) or one \
-         that had published its commit (`After`) — so the sample interrupted no pick under \
-         way: {observed:?}; the probe measured {:?}, and the ladder followed {} \
-         completion(s): {timeline:?}",
-        budget.probe(),
-        budget.completions()
-    );
-}
-
-fn child_outran_the_kill(status: &std::process::ExitStatus) -> bool {
-    status.success()
-}
-
-fn plant_integration_lock(fixture: &Fixture, content: &[u8]) -> PathBuf {
-    let lock = fixture
-        .git_dir
-        .join(format!("{}.lock", fixture.started.integration_ref.as_str()));
-    crate::workspace_manager::fixture::write_file(&lock, content);
-    lock
-}
-
-fn assert_publication_completed(fixture: &Fixture, planted: &PlantedTransaction, lock: &Path) {
-    assert!(
-        !lock.exists(),
-        "the reclaimed lock is gone: {}",
-        lock.display()
-    );
-    assert_eq!(
-        ref_target(fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "the compare-and-swap moved the integration ref to the proposal"
-    );
-    assert_eq!(
-        merged_sequences(fixture),
-        vec![0],
-        "and task_merged was appended once"
-    );
-}
-
-#[test]
-fn an_empty_ref_lock_left_by_a_killed_compare_and_swap_is_reclaimed_and_the_publication_completes()
-{
-    let fixture = Fixture::healthy("cas-lock-empty");
-    let planted = plant_prepared_fast(&fixture);
-    let lock = plant_integration_lock(&fixture, b"");
-
-    let harness = harness();
-    resume_with_real_refs(&fixture, &harness).expect(
-        "the resume reclaims the lock its own killed write left and completes the publication",
-    );
-    assert_eq!(
-        cas_integration_entries(&harness),
-        1,
-        "one compare-and-swap, at its site"
-    );
-    assert_publication_completed(&fixture, &planted, &lock);
-}
-
-#[test]
-fn a_ref_lock_naming_the_authorized_proposal_is_reclaimed_with_or_without_its_newline() {
-    for (tag, newline) in [("cas-lock-named", "\n"), ("cas-lock-named-cut", "")] {
-        let fixture = Fixture::healthy(tag);
-        let planted = plant_prepared_fast(&fixture);
-        let lock = plant_integration_lock(
-            &fixture,
-            format!("{}{newline}", planted.commit.as_str()).as_bytes(),
-        );
-        resume_with_real_refs(&fixture, &harness())
-            .unwrap_or_else(|error| panic!("{tag}: the resume did not complete: {error}"));
-        assert_publication_completed(&fixture, &planted, &lock);
-    }
-}
-
-#[test]
-fn a_ref_lock_naming_another_object_is_left_and_refuses_resumably_until_removed() {
-    let fixture = Fixture::healthy("cas-lock-foreign");
-    let planted = plant_prepared_fast(&fixture);
-    let lock = plant_integration_lock(
-        &fixture,
-        format!("{}\n", fixture.base_sha.as_str()).as_bytes(),
-    );
-    let before = fixture.log_bytes();
-
-    let locked = harness();
-    let text = message(
-        &resume_with_real_refs(&fixture, &locked)
-            .expect_err("a lock naming a value this swap would not write is not the engine's"),
-    );
-    assert!(
-        text.contains("names a value this write would not produce"),
-        "the refusal says why the lock was left: {text}"
-    );
-    assert!(
-        text.contains("integration.lock"),
-        "and names the lock: {text}"
-    );
-    assert_eq!(
-        cas_integration_entries(&locked),
-        1,
-        "the swap was attempted once, as T-FAST's resume action asks"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(fixture.base_sha.as_str()),
-        "the ref is unchanged"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "nothing was appended: resumable"
-    );
-    assert!(lock.exists(), "the lock was left in place for an operator");
-
-    crate::workspace_manager::fixture::remove_file(&lock);
-    resume_with_real_refs(&fixture, &harness())
-        .expect("with the lock gone the authorized publication completes");
-    assert_publication_completed(&fixture, &planted, &lock);
-}
-
-#[test]
-fn a_ref_lock_on_a_packed_integration_ref_is_left_and_refuses_resumably_until_removed() {
-    let fixture = Fixture::healthy("cas-lock-packed");
-    let planted = plant_prepared_fast(&fixture);
-    crate::workspace_manager::fixture::git(&fixture.repo_root, &["pack-refs", "--all"]);
-    assert!(
-        !fixture
-            .git_dir
-            .join(fixture.started.integration_ref.as_str())
-            .exists(),
-        "pack-refs packed the integration ref and pruned its loose file"
-    );
-    let lock = plant_integration_lock(&fixture, b"");
-    let before = fixture.log_bytes();
-
-    let text = message(
-        &resume_with_real_refs(&fixture, &harness())
-            .expect_err("a lock on a packed ref may be a prune's, and the repository cannot say"),
-    );
-    assert!(
-        text.contains("the ref is in packed-refs"),
-        "the refusal says why the lock was left: {text}"
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
-        Some(fixture.base_sha.as_str()),
-        "the ref is unchanged, read from the packed file"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "nothing was appended: resumable"
-    );
-    assert!(lock.exists(), "the lock was left in place");
-
-    crate::workspace_manager::fixture::remove_file(&lock);
-    resume_with_real_refs(&fixture, &harness())
-        .expect("with the lock gone the swap writes the loose ref over the packed copy");
-    assert_publication_completed(&fixture, &planted, &lock);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_surviving_ref_writer_of_the_dead_coordinator_refuses_the_resume_until_it_exits() {
-    let fixture = Fixture::healthy("cas-lock-live-writer");
-    let planted = plant_prepared_fast(&fixture);
-    let lock = plant_integration_lock(&fixture, b"");
-    let mut writer = crate::workspace_manager::fixture::spawn_ready_helper(
-        "rundir::tests::cleanup_hold_child",
-        &[("UPSTROKE_TEST_CLEANUP_DIR", fixture.public().as_os_str())],
-    );
-    writer
-        .await_line("held", Duration::from_secs(30))
-        .or_fail("the writer never took its hold");
-    let before = fixture.log_bytes();
-
-    let text = message(
-        &resume_with_real_refs(&fixture, &harness())
-            .expect_err("the resume is refused while a writer of the run is alive"),
-    );
-    assert!(
-        text.contains("still has a process of its own alive"),
-        "the refusal is the worktree lease's observation of the run's cleanup lease: {text}"
-    );
-    assert!(
-        lock.exists(),
-        "nothing reclaimed a lock its writer may still be about to rename"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "nothing was appended: resumable"
-    );
-
-    drop(writer);
-    let (_, handle) = resume_with_real_refs(&fixture, &harness())
-        .expect("once the writer is gone the lock is stale and the publication completes");
-    assert_publication_completed(&fixture, &planted, &lock);
-    assert_log_replays_twice_equal(&fixture, Some(&handle.fold), "after the resume");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_copy_a_sibling_fork_inherited_is_waited_out_before_the_next_incarnation_resumes() {
-    use crate::workspace_manager::fixture::ParkedFork;
-
-    let fixture = Fixture::two_tasks("inherited-lease-copy");
-    plant_stale_verification(&fixture);
-    let first = drive(&fixture, &DriveSeams::default(), 1);
-    first
-        .progress
-        .first()
-        .expect("one step")
-        .as_ref()
-        .expect("the previous incarnation re-verified and published");
-    assert_eq!(
-        fixture.resume_attempts.get(),
-        1,
-        "the previous incarnation was this process's first resume of the run"
-    );
-
-    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
-    let holder = parked.pid();
-    assert!(parked.is_alive(), "the parked fork {holder} is alive");
-    assert!(
-        rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
-        "and its inherited copy alone holds the run's cleanup lease, this process having closed \
-         its own"
-    );
-    fixture.release_once_held.replace(Some(parked));
-    let resumed = resume_as(
-        &fixture,
-        "resumer-after-the-fork",
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    );
-    let Some((released_at, status)) = fixture.holder_released.get() else {
-        panic!(
-            "the later resume's wait observed the copy held and, from inside that observation, \
-             released the fork {holder}: without the wait there is no observation and no release"
-        );
-    };
-    assert_eq!(
-        released_at, 1,
-        "the wait's first observation read the copy held, so the release came after it and the \
-         resume after the release"
-    );
-    assert!(
-        status.success(),
-        "the released fork exited cleanly: {status:?}"
-    );
-    let (_, handle) =
-        resumed.expect("the next incarnation resumes once the parked fork's copy is released");
-    assert!(
-        fixture.hold_past_bound.get().is_none(),
-        "the wait ended inside its bound: {:?}",
-        fixture.hold_past_bound.get()
-    );
-    drop(handle);
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_holder_that_outlives_the_bound_still_refuses_the_next_incarnation() {
-    use crate::workspace_manager::fixture::ParkedFork;
-
-    let fixture = Fixture::two_tasks("lease-holder-past-bound");
-    plant_stale_verification(&fixture);
-    fixture.release_bound.set(Duration::from_millis(500));
-    let first = drive(&fixture, &DriveSeams::default(), 1);
-    first
-        .progress
-        .first()
-        .expect("one step")
-        .as_ref()
-        .expect("the previous incarnation re-verified and published");
-    let before = fixture.log_bytes();
-
-    // Two parked copies of the lease: the holder that outlives the bound, and
-    // a sibling -- a second fork in its own window -- whose copy outlasts the
-    // holder's release, which is the condition the observation after that
-    // release is bounded for.
-    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
-    let sibling = ParkedFork::holding_the_lease_of(&fixture.public());
-    let holder = parked.pid();
-    let sibling_pid = sibling.pid();
-    assert!(
-        rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
-        "the parked forks' copies hold the run's cleanup lease"
-    );
-    let started = std::time::Instant::now();
-    let error = resume_as(
-        &fixture,
-        "resumer-past-the-bound",
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect_err("a holder still alive after the bound is refused by the resume itself");
-    let refused_after = started.elapsed();
-    let text = message(&error);
-    assert!(
-        text.contains("still has a process of its own alive") && text.contains(RUN_ID),
-        "the production refusal, naming the run: {text}"
-    );
-    assert!(
-        text.contains("still held after the full 500ms bound"),
-        "and the fixture's note that it waited the bound out first: {text}"
-    );
-    let held = fixture
-        .hold_past_bound
-        .get()
-        .expect("the wait recorded that it ran out");
-    assert!(
-        held.waited >= held.bound,
-        "the wait ran its whole bound: {held}"
-    );
-    assert!(
-        refused_after >= Duration::from_millis(500),
-        "the bound was waited out before the resume was made: {refused_after:?}"
-    );
-    assert!(
-        parked.is_alive() && rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
-        "the holder {holder} outlived the probe that refused: alive and holding after it"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "nothing was appended: resumable"
-    );
-
-    let status = parked.release();
-    assert!(
-        status.success(),
-        "the released fork exited cleanly: {status:?}"
-    );
-    // The lease is still held, by the sibling's copy: observed within the
-    // bound with the sibling's release in the observation's hands, so that
-    // held, released, free is an order the observation acknowledged, and a
-    // single observation right after the holder's release -- which reads the
-    // sibling's copy -- is never made.
-    let mut sibling = Some(sibling);
-    let mut released = None;
-    let observed = wait_for_cleanup_hold_release_observing(
-        &fixture.public(),
-        RELEASE_BOUND,
-        &mut |observation| {
-            if let Some(sibling) = sibling.take() {
-                released = Some((observation, sibling.release()));
-            }
-        },
-    );
-    let (released_at, sibling_status) = released.expect(
-        "the observation after the holder's release read the sibling's copy held, and only then \
-         released the sibling",
-    );
-    assert_eq!(
-        released_at, 1,
-        "the sibling {sibling_pid} held its copy until the first observation had read it"
-    );
-    assert!(
-        sibling_status.success(),
-        "the released sibling exited cleanly: {sibling_status:?}"
-    );
-    if let Err(held) = observed {
-        panic!("released with the forks' exits: {held}");
-    }
-    let (_, handle) = resume_as(
-        &fixture,
-        "resumer-after-the-holder",
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect("with the holder gone the next incarnation resumes");
-    drop(handle);
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "run in a process of its own by the later-resume rest-refused regressions"]
@@ -12360,465 +4017,6 @@ fn resume_through(fixture: &Fixture, trunk: &str) -> Result<(Recovered, RunHandl
         "resume_holding_manager" => resume_holding_manager(fixture, &fixture.manager(), &mut hooks),
         other => panic!("no trunk is named {other}"),
     }
-}
-
-#[cfg(target_os = "linux")]
-fn assert_a_later_resume_whose_every_rest_is_refused_reaches_production(trunk: &str) {
-    let status = crate::workspace_manager::fixture::run_kill_child_within(
-        "engine::topology::recover::tests::a_later_resume_whose_every_rest_is_refused_child",
-        &[(
-            "UPSTROKE_TEST_REST_REFUSED_TRUNK",
-            std::ffi::OsStr::new(trunk),
-        )],
-        Duration::from_secs(60),
-    );
-    assert!(
-        status.is_some_and(|status| status.success()),
-        "the later resume through `{trunk}`, every rest of its thread refused, came back to its \
-         100 ms bound and reached production in a process of its own: {status:?} -- `None` is a \
-         wait that never came back, its process killed at the end of the bound"
-    );
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_later_resume_through_resume_with_whose_every_rest_is_refused_reaches_production_at_its_bound()
-{
-    assert_a_later_resume_whose_every_rest_is_refused_reaches_production("resume_with");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_later_resume_through_resume_as_certified_by_whose_every_rest_is_refused_reaches_production_at_its_bound()
- {
-    assert_a_later_resume_whose_every_rest_is_refused_reaches_production("resume_as_certified_by");
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn a_later_resume_through_resume_holding_manager_whose_every_rest_is_refused_reaches_production_at_its_bound()
- {
-    assert_a_later_resume_whose_every_rest_is_refused_reaches_production("resume_holding_manager");
-}
-
-#[test]
-fn a_call_census_needle_is_not_satisfied_by_a_longer_name_ending_in_it() {
-    assert_eq!(
-        crate::effects::census_domain::production_calls(
-            "            .refuse_unexpected_refs(&namespace, &expected)?;\n",
-            "expected_refs",
-            crate::effects::census_domain::Call::Free
-        ),
-        0,
-        "a longer identifier ending in the entry's name satisfied its census entry"
-    );
-    assert_eq!(
-        crate::effects::census_domain::production_calls(
-            "        let expected = crate::engine::topology::candidate::expected_refs(&r, f);\n",
-            "expected_refs",
-            crate::effects::census_domain::Call::Free
-        ),
-        1,
-        "a genuine call through a path was rejected: `:` is not an identifier byte"
-    );
-    assert_eq!(
-        crate::effects::census_domain::production_calls(
-            "    let e = expected_refs(&run_id, fold);\n",
-            "expected_refs",
-            crate::effects::census_domain::Call::Free
-        ),
-        1,
-        "a genuine bare call was rejected"
-    );
-    assert_eq!(
-        crate::effects::census_domain::production_calls(
-            "pub fn expected_refs(run_id: &str, fold: &TopologyFold) -> Vec<String> {\n",
-            "expected_refs",
-            crate::effects::census_domain::Call::Free
-        ),
-        0,
-        "a definition is not a call: a function that calls only itself is what this census exists \
-         to catch"
-    );
-
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let source =
-        std::fs::read_to_string(manifest.join("src/workspace_manager.rs")).expect("a source file");
-    let moved = std::fs::read_to_string(manifest.join("src/workspace_manager/tests.rs"))
-        .expect("a source file");
-    let code = crate::effects::production_code(&source);
-    let whole = source.matches("expected_refs(").count() + moved.matches("expected_refs(").count();
-    let region = code.matches("expected_refs(").count();
-    assert!(
-        whole >= 4 && region >= 1,
-        "`workspace_manager` no longer carries the substring this test is about ({whole} in \
-         the module, {region} in the production region), so the zero below proves nothing"
-    );
-    assert_eq!(
-        crate::effects::census_domain::production_calls(
-            &code,
-            "expected_refs",
-            crate::effects::census_domain::Call::Free
-        ),
-        0,
-        "the production region of `workspace_manager.rs` has {region} occurrence(s) of \
-         `expected_refs(` and every one of them belongs to `refuse_unexpected_refs`; counting \
-         them is how a census entry gets proved by a function that is not the one it names"
-    );
-}
-
-#[test]
-fn every_packet_named_recovery_action_has_a_production_caller() {
-    const CLAUSES: &[(&str, crate::effects::census_domain::Call, &str)] = &[
-        (
-            "prune_orphan_pin",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-CAND-OBJ].resume_action (b): delete the exact orphan pin \
-             expected-old",
-        ),
-        (
-            "refuse_unexpected_refs",
-            crate::effects::census_domain::Call::Method,
-            "transaction_fault_matrix[T-CAND-OBJ].refusal_condition: an unexpected ref under the \
-             run namespace",
-        ),
-        (
-            "expected_refs",
-            crate::effects::census_domain::Call::Free,
-            "the entitlement `refuse_unexpected_refs` refuses against, derived from the fold",
-        ),
-        (
-            "finish_promotions",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-CAND-REF].resume_action: verify, create the ref, append \
-             task_candidate_created, prune the pin",
-        ),
-        (
-            "recreate_open_no_attempt",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-DISPATCH].resume_action: verify the worktree or recreate it",
-        ),
-        (
-            "settle_interrupted",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-ATTEMPT].resume_action: append attempt_interrupted",
-        ),
-        (
-            "close_retained_idle",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-RETAINED].resume_action: a fresh process closes it in \
-             recovery",
-        ),
-        (
-            "ensure_recorded_integration_ref",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-RUNSTART].resume_action: P7/P8 create the ref zero-old at \
-             the recorded base",
-        ),
-        (
-            "finish_integration",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-FAST/T-PREPARED/T-VERIFY].resume_action: complete an \
-             authorized publication after the barrier, or settle a verification interrupted",
-        ),
-        (
-            "resume_open_no_attempt",
-            crate::effects::census_domain::Call::Free,
-            "transaction_fault_matrix[T-DISPATCH].resume_action: continue attempt (no spend \
-             repeats)",
-        ),
-    ];
-
-    let mut test_files_skipped = 0_usize;
-    let sources: Vec<(String, String)> = {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut all = Vec::new();
-        let mut stack = vec![root.clone()];
-        while let Some(dir) = stack.pop() {
-            for entry in std::fs::read_dir(&dir).expect("src is readable") {
-                let path = entry.expect("a directory entry").path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path.extension().is_some_and(|ext| ext == "rs") {
-                    all.push(path);
-                }
-            }
-        }
-        let test_modules = crate::effects::census_domain::whole_file_test_modules(&root, &all, 13);
-        let mut out = Vec::new();
-        {
-            for path in all {
-                if test_modules.contains(&path) {
-                    test_files_skipped += 1;
-                    continue;
-                }
-                let relative = path
-                    .strip_prefix(&root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                let source = std::fs::read_to_string(&path).expect("a source file");
-                out.push((relative, crate::effects::production_code(&source)));
-            }
-        }
-        out
-    };
-    assert!(
-        sources.len() > 20,
-        "the walk found {} sources, so its zero counts would prove nothing",
-        sources.len()
-    );
-    assert!(
-        test_files_skipped >= crate::effects::tests::cfg::WHOLE_FILE_TEST_MODULES.len()
-            && sources.iter().all(|(rel, _)| !rel.ends_with("tests.rs")
-                && !rel.ends_with("scaffold.rs")
-                && !rel.ends_with("premove.rs")
-                && !rel.ends_with("fake.rs")
-                && !rel.ends_with("fixture.rs")
-                && !rel.ends_with("scratch_tree.rs")
-                && !rel.ends_with("readiness.rs")),
-        "the out-of-line test modules are not being skipped ({test_files_skipped} skipped of all \
-         the crate declares), so a fixture's call can satisfy a clause on production's behalf. \
-         The six named here are the ones a file-name rule misses, and they are named rather \
-         than counted because the count above cannot see a substitution: a skip set of the \
-         right size that dropped one of these and gained an unrelated production file \
-         satisfies it, and one of these carrying a needle then answers a census on \
-         production's behalf"
-    );
-
-    let mut uncalled: Vec<String> = Vec::new();
-    let mut undefined: Vec<String> = Vec::new();
-    for (name, form, clause) in CLAUSES {
-        let defined: usize = sources
-            .iter()
-            .map(|(_, code)| code.matches(&format!("fn {name}(")).count())
-            .sum();
-        if defined == 0 {
-            undefined.push((*name).to_owned());
-        }
-        let calls: usize = sources
-            .iter()
-            .map(|(_, code)| crate::effects::census_domain::production_calls(code, name, *form))
-            .sum();
-        if calls == 0 {
-            uncalled.push(format!("`{name}` performs `{clause}`"));
-        }
-    }
-
-    assert!(
-        undefined.is_empty(),
-        "these are named as performing a packet clause and no production item of that name \
-         exists, so the row below cannot fail for the right reason and has been passing on \
-         somebody else's call sites: {undefined:?}"
-    );
-
-    assert!(
-        uncalled.is_empty(),
-        "these implement a packet clause and nothing in production calls them, so the clause is \
-         not performed by any run — which is how this slice shipped a converged promotion that \
-         stalled forever and a resumed run that forgot its spend:\n  {}",
-        uncalled.join("\n  ")
-    );
-}
-
-struct BlockNthSnapshotAdd {
-    rest: HarnessTopologyHooks,
-    blocked: PathBuf,
-    at: usize,
-    adds: usize,
-}
-
-impl crate::workspace_manager::EffectHooks for BlockNthSnapshotAdd {
-    fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-        if site == EffectSiteId::Snapshot(crate::topology::effects::SnapshotSite::Add)
-            && phase == HookPhase::Before
-        {
-            self.adds += 1;
-            if self.adds == self.at {
-                crate::workspace_manager::fixture::write_file(
-                    &self.blocked.join("occupied"),
-                    b"a foreign non-empty directory",
-                );
-            }
-        }
-        Injection::Proceed
-    }
-
-    fn refusal_cause(&self) -> Option<String> {
-        None
-    }
-}
-
-impl TopologyHooks for BlockNthSnapshotAdd {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.rest.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.rest.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.rest.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.rest.spawn()
-    }
-}
-
-#[test]
-fn a_completed_integration_review_is_charged_when_the_next_reviewers_snapshot_fails() {
-    let fixture = Fixture::build(
-        "paid-review-then-failed-snapshot",
-        Damage {
-            two_tasks: true,
-            integration_second_opinion: true,
-            ..Damage::default()
-        },
-    );
-    plant_stale_verification(&fixture);
-    let blocked = fixture
-        .manager()
-        .slot_path(&crate::workspace_manager::Slot::Snapshot {
-            name: crate::workspace_manager::SnapshotName::integration_review(2, 1),
-        });
-    let mut hooks = BlockNthSnapshotAdd {
-        rest: HarnessTopologyHooks::new(harness()),
-        blocked,
-        at: 3,
-        adds: 0,
-    };
-    let driven = drive_hooked(
-        &fixture,
-        &DriveSeams {
-            review_cost_usd: Some(2.5),
-            run_ceiling_usd: Some(2.2),
-            ..DriveSeams::default()
-        },
-        3,
-        &mut hooks,
-    );
-
-    let unavailable = unavailable_terminals(&driven.log);
-    assert_eq!(
-        unavailable.len(),
-        1,
-        "the failed snapshot settles one unavailable terminal: {unavailable:?}"
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(crate::engine::topology::run::Progress::Unavailable {
-                parked: false,
-                ..
-            }))
-        ),
-        "the second snapshot's Git error is an infrastructure deferral, not a park and not the \
-         end of the command: {:?}",
-        driven.progress
-    );
-    assert!(
-        (driven.spend_after - driven.spend_before - 2.5).abs() < 1e-9,
-        "the review that returned is charged live even though the judgement it belonged to \
-         failed afterwards: {} -> {}",
-        driven.spend_before,
-        driven.spend_after
-    );
-    assert!(
-        driven.spend_before < 2.2 && driven.spend_after > 2.2,
-        "the ceiling sits between the replayed and the live total: {} < 2.2 < {}",
-        driven.spend_before,
-        driven.spend_after
-    );
-    assert_eq!(
-        driven.reviewer_models.len(),
-        1,
-        "one review crossed the ceiling, so this incarnation admits no further review: {:?}",
-        driven.reviewer_models
-    );
-    assert_eq!(
-        unavailable
-            .iter()
-            .map(|terminal| terminal
-                .reviews
-                .iter()
-                .map(|review| review.cost_usd)
-                .collect::<Vec<_>>())
-            .collect::<Vec<_>>(),
-        vec![vec![Some(2.5)]],
-        "the deferred terminal carries the pass that returned, which is the whole of the spend \
-         this verification made: {unavailable:?}"
-    );
-    let replayed = crate::engine::topology::select::Spend::replay(&driven.log).run_total();
-    assert!(
-        (replayed - driven.spend_after).abs() < 1e-9,
-        "and a replay charges it again, so a restart is refused where this incarnation was: \
-         {replayed} vs {}",
-        driven.spend_after
-    );
-}
-
-#[test]
-fn a_reviewer_whose_process_never_started_is_a_runner_spawn_failure() {
-    use crate::error::ProcessFate;
-    use crate::topology::events::{InfrastructureKind, UnavailableCause, UnavailableOutcome};
-
-    let cause = |tag: &str, fate: ProcessFate| {
-        let fixture = Fixture::build(
-            tag,
-            Damage {
-                two_tasks: true,
-                ..Damage::default()
-            },
-        );
-        plant_stale_verification(&fixture);
-        let driven = drive(
-            &fixture,
-            &DriveSeams {
-                review_fails: Some(fate),
-                ..DriveSeams::default()
-            },
-            1,
-        );
-        let terminals = unavailable_terminals(&driven.log);
-        assert_eq!(
-            terminals.len(),
-            1,
-            "the reviewer's runner failure settles exactly one terminal: {terminals:?}"
-        );
-        let terminal = terminals
-            .first()
-            .expect("the terminal just counted")
-            .clone();
-        assert!(
-            matches!(terminal.outcome, UnavailableOutcome::Deferred { .. }),
-            "containment and deferral are unchanged by the attribution: {:?}",
-            terminal.outcome
-        );
-        terminal.cause
-    };
-
-    assert_eq!(
-        cause("reviewer-never-started", ProcessFate::NeverStarted),
-        UnavailableCause::Infrastructure {
-            kind: InfrastructureKind::RunnerSpawnFailure
-        },
-        "a reviewer's process that was never started is the runner's failure, not the \
-         reviewer's answer"
-    );
-    assert_eq!(
-        cause("reviewer-gone", ProcessFate::Gone),
-        UnavailableCause::Infrastructure {
-            kind: InfrastructureKind::ReviewUnavailable
-        },
-        "and a reviewer whose process started and is now gone is still an unavailable review: \
-         INV-23 names the never-started fate and no other"
-    );
 }
 
 #[test]
@@ -13085,197 +4283,6 @@ fn attempt_starts_of(log: &[TopologyEvent], key: TaskKey) -> Vec<&AttemptStarted
         .collect()
 }
 
-#[derive(Debug, Clone, Copy)]
-enum InterruptedRepairPrefix {
-    /// `task_dispatched` durable, the process killed before `Worktree.Add`.
-    NoWorktree,
-    /// The worktree added and the materialization killed inside its message
-    /// write: the held `MERGE_MSG.lock`, the form the kill sampler first found.
-    HeldMessageLock,
-    /// The materialization completed, its state files cleared by the funnel,
-    /// and the process killed before `attempt_started`: a merged index at the
-    /// base, which the quiescence rule reads as reusable.
-    CompletedMaterialization,
-}
-
-/// `T-REPAIR-DISPATCH`: whatever the kill left between the repair's dispatch
-/// and its first attempt, recovery (g) verifies the worktree at its recorded
-/// base, recreates it when the verification fails, and materializes nothing
-/// (`R6`); the resumed loop continues the same generation and materializes
-/// exactly once — onto a fresh worktree, or onto the one a completed pick
-/// left, whose index the funnel restores to the base's tree before it picks
-/// again (a second pick onto the merged index is not a no-op: it applies the
-/// hunk again) — so the observation recorded before the spawn is the one the
-/// attempt ran on.
-#[test]
-fn a_repair_dispatch_interrupted_before_its_attempt_is_recreated_at_its_base_and_materialized_once()
-{
-    use crate::engine::topology::dispatch::Reuse;
-    use crate::topology::effects::ResidueElement;
-    use crate::workspace_manager::VerifyFailure;
-
-    for prefix in [
-        InterruptedRepairPrefix::NoWorktree,
-        InterruptedRepairPrefix::HeldMessageLock,
-        InterruptedRepairPrefix::CompletedMaterialization,
-    ] {
-        let fixture = Fixture::build(
-            &format!("repair-prefix-{prefix:?}"),
-            Damage {
-                two_tasks: true,
-                ..Damage::default()
-            },
-        );
-        let (rejection, repair) = plant_rejected_repair(&fixture);
-        assert!(
-            matches!(
-                rejection.repair.admission,
-                crate::topology::events::SpawnAdmission::Runnable
-            ),
-            "{prefix:?}: one automatic repair is allowed, so the first is runnable"
-        );
-        append_events(&fixture, &[repair_dispatched(&rejection, repair, GEN)]);
-        let head = rejection.rejecting_head.clone();
-        let slot = crate::engine::topology::dispatch::task_slot(repair, GEN);
-        let worktree = fixture.manager().slot_path(&slot);
-        match prefix {
-            InterruptedRepairPrefix::NoWorktree => {
-                assert!(!worktree.exists());
-            }
-            InterruptedRepairPrefix::HeldMessageLock => {
-                let worktree = plant_repair_worktree(&fixture, repair, head.as_str());
-                crate::workspace_manager::fixture::write_file(
-                    &worktree_git_dir(&worktree).join("MERGE_MSG.lock"),
-                    b"side\n",
-                );
-            }
-            InterruptedRepairPrefix::CompletedMaterialization => {
-                plant_repair_worktree(&fixture, repair, head.as_str());
-                fixture
-                    .manager()
-                    .repair_materialize(
-                        &mut crate::workspace_manager::NoHooks,
-                        &slot,
-                        rejection.candidate.commit_sha.as_str(),
-                    )
-                    .expect("the creator's materialization completed");
-            }
-        }
-
-        let harness = harness();
-        let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-        let (recovered, handle) =
-            resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-                .unwrap_or_else(|error| panic!("{prefix:?}: the resume converges: {error}"));
-        let expected_reuse = match prefix {
-            InterruptedRepairPrefix::NoWorktree => Reuse::Recreated {
-                failure: VerifyFailure::NotRegistered,
-            },
-            InterruptedRepairPrefix::HeldMessageLock => Reuse::Recreated {
-                failure: VerifyFailure::Residue(ResidueElement::MergeMsg),
-            },
-            InterruptedRepairPrefix::CompletedMaterialization => Reuse::Verified,
-        };
-        assert_eq!(
-            recovered.recreated,
-            vec![(repair, GEN, expected_reuse)],
-            "{prefix:?}: (g) acts on exactly the repair's open generation: recreated when \
-             the kill left it non-quiescent, reused when the completed pick left it at its \
-             base with no state file"
-        );
-        assert_eq!(
-            crate::workspace_manager::fixture::git(&worktree, &["rev-parse", "HEAD"]),
-            head.0,
-            "{prefix:?}: at its recorded base, the head that rejected the candidate"
-        );
-        assert_eq!(
-            harness
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .count(REPAIR_MATERIALIZE, HookPhase::Before),
-            0,
-            "{prefix:?}: recovery materializes nothing (`R6`): a recreated repair worktree is \
-             at its base and the continuation is what materializes it"
-        );
-
-        let seams = DriveSeams::default();
-        let runner = driven_runner(&seams);
-        let driven = drive_handle(&fixture, handle, &seams, 2, &runner, &mut hooks);
-        assert!(
-            matches!(
-                driven.progress.first(),
-                Some(Ok(Progress::Settled {
-                    key,
-                    accepted: true,
-                    ..
-                })) if *key == repair
-            ),
-            "{prefix:?}: the loop continues the recreated generation through its first attempt \
-             to a candidate: {:?}",
-            driven.progress
-        );
-        assert!(
-            matches!(
-                driven.progress.get(1),
-                Some(Ok(Progress::Integrated {
-                    key,
-                    sequence: crate::topology::events::SequenceId(2),
-                    ..
-                })) if *key == repair
-            ),
-            "{prefix:?}: and the lineage candidate merges: {:?}",
-            driven.progress
-        );
-        let dispatches = repair_dispatches(&driven.log, repair);
-        assert_eq!(
-            dispatches.len(),
-            1,
-            "{prefix:?}: `T-REPAIR-DISPATCH` continues the dispatched generation; a second \
-             dispatch would be a fresh generation the kill did not earn"
-        );
-        let starts = attempt_starts_of(&driven.log, repair);
-        assert_eq!(starts.len(), 1, "{prefix:?}: one attempt");
-        assert_eq!(
-            starts[0].materialization_observed,
-            Some(crate::topology::events::Materialization::Clean),
-            "{prefix:?}: the observation recorded before the spawn is the continuation's"
-        );
-        assert_eq!(
-            harness
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .count(REPAIR_MATERIALIZE, HookPhase::Before),
-            1,
-            "{prefix:?}: the continuation materializes exactly once, whatever the kill left"
-        );
-        let worker = runner
-            .runs()
-            .into_iter()
-            .find(|run| run.role == crate::runner::ExecutionRole::Implement)
-            .unwrap_or_else(|| panic!("{prefix:?}: the repair worker was invoked"));
-        assert_eq!(
-            worker.checkout.get("candidate.txt").map(String::as_str),
-            Some("the candidate edit\n"),
-            "{prefix:?}: the worker is handed the protected source's bytes, whatever the kill \
-             left: {:?}",
-            worker.checkout
-        );
-        let fold = replayed(&fixture);
-        assert_eq!(
-            fold.task_state(ALPHA),
-            Some(TaskState::Merged),
-            "{prefix:?}"
-        );
-        assert_eq!(
-            fold.task_state(repair),
-            Some(TaskState::Merged),
-            "{prefix:?}"
-        );
-        assert!(driven.invocations_balance, "{prefix:?}");
-        assert_eq!(driven.entitlements_held, 0, "{prefix:?}");
-    }
-}
-
 /// `ST-11` for a repair: a fresh incarnation closes the retained generation
 /// with `LineageHeld` (the lineage keeps its region; the generation held no
 /// lease of its own) and the loop opens the next generation, which is
@@ -13511,70 +4518,6 @@ fn a_fresh_incarnation_closes_a_retained_repair_generation_lineage_held_and_the_
     assert_replays_twice_equal(&fixture, "retained-repair");
 }
 
-/// `R11` across a budget stop: the rejected candidate's ref is what keeps the
-/// repair's source reachable, the stop and the resume prune nothing of it, and
-/// the repair dispatches from it once the next epoch opens.
-#[test]
-fn a_rejected_candidates_ref_survives_a_budget_stop_and_the_repair_dispatches_after_the_resume() {
-    let fixture = Fixture::build(
-        "budget-lineage",
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_rejected_repair(&fixture);
-    append_events(
-        &fixture,
-        &[TopologyEventBody::BudgetExceeded {
-            data: BudgetExceeded4 {
-                epoch: Epoch(0),
-                budget: BudgetKind::Run,
-                limit_usd: 1.0,
-                spent_usd: 2.0,
-                key: Some(repair),
-            },
-        }],
-    );
-    let candidate_ref = rejection.candidate.candidate_ref.clone();
-    assert!(
-        replayed(&fixture).budget_stop().is_some(),
-        "the fixture must carry a stop, or this test proves nothing"
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate_ref.as_str()).as_deref(),
-        Some(rejection.candidate.commit_sha.as_str()),
-        "the rejected candidate is protected by its candidates ref when the run stops"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair
-        ),
-        "the resume opens the next epoch and the repair dispatches from the protected \
-         candidate: {:?}",
-        driven.progress
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate_ref.as_str()).as_deref(),
-        Some(rejection.candidate.commit_sha.as_str()),
-        "and the ref is still there afterwards: it is pruned only by finalization"
-    );
-    let dispatches = repair_dispatches(&driven.log, repair);
-    assert_eq!(dispatches.len(), 1);
-    assert_eq!(
-        dispatches[0].source_candidate.as_ref(),
-        Some(&rejection.candidate)
-    );
-    assert!(replayed(&fixture).budget_stop().is_none());
-}
-
 fn answers_of(
     log: &[TopologyEvent],
     key: TaskKey,
@@ -13585,414 +4528,6 @@ fn answers_of(
             _ => None,
         })
         .collect()
-}
-
-/// `ST-12` at the loop: a repair whose Mid floor intersects its root's frozen
-/// ladder empty is admitted `HumanBinding`; the person names an agent, the
-/// answer carries the one-off binding derived once at ingest (E2, `R1`/`R2`:
-/// the repair ladder's floor, pinned, the catalogue's lowest model at or above
-/// it, the policy's effort for that tier), and the repair runs under exactly
-/// that binding.
-#[test]
-fn a_one_off_binding_answer_activates_a_repair_no_frozen_rung_can_run() {
-    for delivery in [AnswerDelivery::Polled, AnswerDelivery::Blocking] {
-        one_off_binding_answer_activates_the_repair(delivery);
-    }
-}
-
-/// `ST-12` with the answer arriving by one path only. The `Blocking` arm is
-/// the one PR8's hard-block refusal would fail: PR #249's refusals review
-/// restored that refusal (M11) and every test passed, because the polled
-/// path had ingested the answer before the block was reached.
-fn one_off_binding_answer_activates_the_repair(delivery: AnswerDelivery) {
-    let fixture = Fixture::build(
-        &format!("one-off-binding-{delivery:?}"),
-        Damage {
-            two_tasks: true,
-            small_only: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_rejected_repair(&fixture);
-    let crate::topology::events::SpawnAdmission::HumanBinding { options, question } =
-        &rejection.repair.admission
-    else {
-        panic!(
-            "a Small-only root leaves the repair's Mid floor with no rung: {:?}",
-            rejection.repair.admission
-        );
-    };
-    assert_eq!(
-        options,
-        &vec![AGENT.to_owned()],
-        "the options are the root's allowed agents"
-    );
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Answered {
-                text: AGENT.to_owned(),
-            }),
-            answer_delivery: delivery,
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: false,
-                ..
-            })) if *key == repair
-        ),
-        "step 1 ingests the binding answer: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair
-        ),
-        "step 2 runs the repair under the one-off binding to a candidate: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(2),
-            Some(Ok(Progress::Integrated { key, .. })) if *key == repair
-        ),
-        "step 3 merges the lineage: {:?}",
-        driven.progress
-    );
-
-    let answers = answers_of(&driven.log, repair);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(
-        answers[0].answer,
-        crate::topology::events::Answer4::Answered {
-            option_index: 0,
-            binding_override: Some(crate::topology::events::BindingOverride {
-                key: repair,
-                question: question.id.clone(),
-                option_index: 0,
-                agent: AGENT.to_owned(),
-                model: "claude-sonnet-4-5".to_owned(),
-                effort: Effort::High,
-            }),
-        },
-        "the answer carries the five-field override, derived once at ingest: the \
-         catalogue's lowest `{AGENT}` model at or above the repair ladder's Mid floor and \
-         the policy's Mid effort"
-    );
-    let starts = attempt_starts_of(&driven.log, repair);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].rung, 0);
-    assert_eq!(
-        starts[0].binding,
-        RungBinding {
-            tier: Tier::Mid,
-            agent: AGENT.to_owned(),
-            model: "claude-sonnet-4-5".to_owned(),
-            pinned: true,
-            effort: Effort::High,
-        },
-        "the attempt runs under the override at the floor, pinned: not under the root's \
-         Small rung, which the repair's floor excludes"
-    );
-    assert_eq!(
-        starts[0].materialization_observed,
-        Some(crate::topology::events::Materialization::Clean)
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(fold.task_state(ALPHA), Some(TaskState::Merged));
-    assert_eq!(fold.task_state(repair), Some(TaskState::Merged));
-    assert!(driven.invocations_balance);
-    assert_eq!(driven.entitlements_held, 0);
-}
-
-#[test]
-fn an_overridden_repair_that_exhausts_its_one_rung_parks_on_a_fresh_unblock_question() {
-    let fixture = Fixture::build(
-        "one-off-binding-exhausted",
-        Damage {
-            two_tasks: true,
-            small_only: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_rejected_repair(&fixture);
-    let crate::topology::events::SpawnAdmission::HumanBinding { question, .. } =
-        &rejection.repair.admission
-    else {
-        panic!(
-            "a Small-only root leaves the repair's Mid floor with no rung: {:?}",
-            rejection.repair.admission
-        );
-    };
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Answered {
-                text: AGENT.to_owned(),
-            }),
-            gate_exit_code: Some(1),
-            counting_question_ids: true,
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: false,
-                ..
-            })) if *key == repair
-        ),
-        "step 1 ingests the binding answer: {:?}",
-        driven.progress
-    );
-    let answers = answers_of(&driven.log, repair);
-    assert!(
-        matches!(
-            answers.as_slice(),
-            [answered] if matches!(
-                &answered.answer,
-                crate::topology::events::Answer4::Answered {
-                    binding_override: Some(_),
-                    ..
-                }
-            )
-        ),
-        "the one answer carries the one-off binding: {answers:?}"
-    );
-    assert!(
-        replayed(&fixture).binding_override(repair).is_some(),
-        "the override is recorded, so the repair's ladder is the one rung"
-    );
-    for step in [1, 2] {
-        assert!(
-            matches!(
-                driven.progress.get(step),
-                Some(Ok(Progress::Settled {
-                    key,
-                    accepted: false,
-                    ..
-                })) if *key == repair
-            ),
-            "step {}: the repair runs under the override and its gate fails: {:?}",
-            step + 1,
-            driven.progress
-        );
-    }
-
-    let starts = attempt_starts_of(&driven.log, repair);
-    assert_eq!(
-        starts
-            .iter()
-            .map(|started| (started.rung, started.binding.tier, started.binding.pinned))
-            .collect::<Vec<_>>(),
-        vec![(0, Tier::Mid, true); 2],
-        "both attempts ran on the override's one rung"
-    );
-    let finished: Vec<&AttemptFinished4> = driven
-        .log
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::AttemptFinished { data } if data.key == repair => Some(&**data),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(finished.len(), 2, "{finished:?}");
-    assert!(
-        finished.iter().all(|data| {
-            data.record
-                .failure
-                .as_ref()
-                .is_some_and(|failure| failure.kind == crate::ladder::FailureKind::GateFailed)
-        }),
-        "each attempt failed at the gate: {finished:?}"
-    );
-    assert!(
-        matches!(
-            &finished[0].settlement,
-            AttemptSettlement::Closed {
-                transition: SettlementTransition::Retry,
-                ..
-            }
-        ),
-        "the first failure retries on the one rung, inside its `attempts_per`: {:?}",
-        finished[0].settlement
-    );
-    let AttemptSettlement::Closed {
-        transition: SettlementTransition::Parked { question: parked },
-        ..
-    } = &finished[1].settlement
-    else {
-        panic!(
-            "the second failure exhausts the one rung and parks for a person rather than \
-             failing the lineage: {:?}",
-            finished[1].settlement
-        );
-    };
-    assert_eq!(parked.key, repair);
-    assert_eq!(parked.kind, crate::ir::QuestionKind::Unblock);
-    assert_ne!(
-        parked.id, question.id,
-        "a fresh question, not the admission question the binding answered"
-    );
-    assert!(
-        parked.context.contains("2 attempt(s) across 1 rung(s)"),
-        "the exhaustion is counted on one rung: {}",
-        parked.context
-    );
-
-    let fold = replayed(&fixture);
-    assert_eq!(fold.task_state(repair), Some(TaskState::AwaitingInput));
-    assert_ne!(
-        fold.task_state(ALPHA),
-        Some(TaskState::Failed),
-        "the lineage waits on the person; it is not failed"
-    );
-    let open: Vec<(crate::ir::QuestionId, crate::ir::QuestionKind)> = fold
-        .open_questions()
-        .expect("started")
-        .values()
-        .filter(|open| open.question.key == repair)
-        .map(|open| (open.question.id.clone(), open.question.kind))
-        .collect();
-    assert_eq!(
-        open,
-        vec![(parked.id.clone(), crate::ir::QuestionKind::Unblock)],
-        "the parked question is the repair's one open question"
-    );
-}
-
-/// PR #249's conformance review, finding 1: with two agents offered, the
-/// person picks the second by number at the production parser. That is a
-/// one-off binding to the second agent — `option_index: 1`, the catalogue's
-/// lowest model for it at or above the floor — and not a decline of the
-/// lineage, which is what the parser's last-option rule made of it.
-#[test]
-fn picking_the_last_of_two_offered_agents_binds_the_repair_to_it_rather_than_declining() {
-    let fixture = Fixture::build(
-        "one-off-binding-second-agent",
-        Damage {
-            two_tasks: true,
-            small_only: true,
-            integration_second_opinion: true,
-            ..Damage::default()
-        },
-    );
-    let (_rejection, repair) = plant_rejected_repair(&fixture);
-    let fold = replayed(&fixture);
-    let open = fold
-        .open_questions()
-        .expect("started")
-        .values()
-        .find(|open| open.question.key == repair)
-        .expect("the repair's admission question is open")
-        .clone();
-    let second_agent = crate::engine::topology::scaffold::REVIEW_AGENT;
-    assert_eq!(
-        open.question.options,
-        vec![AGENT.to_owned(), second_agent.to_owned()],
-        "the options are the root's two allowed agents, or this test proves nothing"
-    );
-    let rendered = crate::ir::Question {
-        id: open.question.id.clone(),
-        kind: open.question.kind,
-        affected_tasks: Vec::new(),
-        context: open.question.context.clone(),
-        options: open.question.options.clone(),
-    };
-    let typed = crate::interaction::interpret(&rendered, "2\n");
-    assert_eq!(
-        typed,
-        crate::ir::Answer::Answered {
-            text: second_agent.to_owned()
-        },
-        "`2` at the prompt is the second agent, not a decline"
-    );
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(typed),
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: false,
-                ..
-            })) if *key == repair
-        ),
-        "step 1 ingests a binding, not a decline: {:?}",
-        driven.progress
-    );
-    let answers = answers_of(&driven.log, repair);
-    assert_eq!(answers.len(), 1);
-    let crate::topology::events::Answer4::Answered {
-        option_index,
-        binding_override: Some(binding),
-    } = &answers[0].answer
-    else {
-        panic!("the answer is a one-off binding: {:?}", answers[0].answer);
-    };
-    assert_eq!(*option_index, 1, "the second option");
-    assert_eq!(binding.option_index, 1);
-    assert_eq!(binding.agent, second_agent);
-    assert_eq!(
-        binding.model,
-        crate::catalog::CATALOG
-            .iter()
-            .filter(|entry| entry.agent == second_agent && entry.tier >= Tier::Mid)
-            .min_by_key(|entry| entry.tier)
-            .map(|entry| entry.model.to_owned())
-            .expect("the catalogue has a model for the second agent at or above Mid"),
-        "the catalogue's lowest model for the chosen agent at or above the floor"
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair
-        ),
-        "step 2 runs the repair under the second agent: {:?}",
-        driven.progress
-    );
-    let starts = attempt_starts_of(&driven.log, repair);
-    assert_eq!(starts.len(), 1);
-    assert_eq!(starts[0].binding.agent, second_agent);
-    assert!(starts[0].binding.pinned);
-    assert_eq!(starts[0].binding.tier, Tier::Mid);
-    let fold = replayed(&fixture);
-    assert_eq!(
-        fold.task_state(ALPHA),
-        Some(TaskState::Merged),
-        "the lineage merges instead of failing: {:?}",
-        driven.progress
-    );
-    assert_eq!(fold.task_state(repair), Some(TaskState::Merged));
-    assert!(driven.invocations_balance);
-    assert_eq!(driven.entitlements_held, 0);
 }
 
 /// A one-off binding activates only through an option the spawn froze: text
@@ -14039,402 +4574,6 @@ fn a_binding_answer_naming_no_frozen_option_is_refused_before_any_append() {
         Some(TaskState::AwaitingInput),
         "the question is still open"
     );
-}
-
-/// Declining a repair's admission question fails its lineage: the repair and
-/// its root are terminal, the lineage lease is released, and with
-/// `halts_run` the decline is also the run's halt.
-#[test]
-fn declining_a_repairs_admission_fails_its_lineage_and_halts_the_run_only_when_asked_to() {
-    for (halts_run, delivery) in [
-        (false, AnswerDelivery::Polled),
-        (true, AnswerDelivery::Blocking),
-    ] {
-        let fixture = Fixture::build(
-            &format!("decline-lineage-halts-{halts_run}"),
-            Damage {
-                two_tasks: true,
-                small_only: true,
-                ..Damage::default()
-            },
-        );
-        let (_rejection, repair) = plant_rejected_repair(&fixture);
-        let driven = drive(
-            &fixture,
-            &DriveSeams {
-                answer: Some(crate::ir::Answer::Declined),
-                answer_delivery: delivery,
-                halts_run,
-                ..DriveSeams::default()
-            },
-            2,
-        );
-        assert!(
-            matches!(
-                driven.progress.first(),
-                Some(Ok(Progress::Answered {
-                    key,
-                    declined: true,
-                    ..
-                })) if *key == repair
-            ),
-            "halts_run={halts_run}: the decline is ingested: {:?}",
-            driven.progress
-        );
-        let answers = answers_of(&driven.log, repair);
-        assert_eq!(
-            answers.first().map(|answered| &answered.answer),
-            Some(&crate::topology::events::Answer4::Declined {
-                decline_halts_run: halts_run
-            }),
-            "halts_run={halts_run}: the record says whether the decline halts"
-        );
-        let fold = replayed(&fixture);
-        assert_eq!(
-            fold.task_state(repair),
-            Some(TaskState::Failed),
-            "halts_run={halts_run}: the declined repair fails"
-        );
-        assert_eq!(
-            fold.task_state(ALPHA),
-            Some(TaskState::Failed),
-            "halts_run={halts_run}: and its root with it: a lineage that a person declines \
-             has no further repair to wait for"
-        );
-        assert!(
-            !fold.leases().expect("started").any_candidate_or_lineage(),
-            "halts_run={halts_run}: the lineage lease is released"
-        );
-        assert_eq!(
-            fold.run_is_ending(),
-            halts_run,
-            "halts_run={halts_run}: the run ends on a decline exactly when the seam says so"
-        );
-        let expected = if halts_run {
-            RunOutcome::Halted
-        } else {
-            RunOutcome::Complete
-        };
-        assert!(
-            matches!(
-                driven.progress.get(1),
-                Some(Ok(Progress::Finished { outcome, closed: 0, .. })) if *outcome == expected
-            ),
-            "halts_run={halts_run}: with alpha failed and beta merged the run has only its \
-             closure left, and closure ends it as `{expected:?}` with no generation to close: \
-             {:?}",
-            driven.progress
-        );
-        assert_eq!(
-            replayed(&fixture).finished(),
-            Some(&expected),
-            "halts_run={halts_run}: the durable `run_finished` records the same outcome"
-        );
-        assert_eq!(driven.entitlements_held, 0, "halts_run={halts_run}");
-    }
-}
-
-/// `ST-15` for a repair: the incarnation that retained a repair attempt's
-/// session retries it in place, in the same generation, without
-/// materializing again, and the retry records `Retained` as what it observed.
-#[test]
-fn a_repairs_same_session_retry_records_retained_and_is_not_materialized_again() {
-    use crate::engine::topology::run::{RunSeams, TopologyRun};
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::build(
-        "repair-retry-in-place",
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_rejected_repair(&fixture);
-    let caps = vec![(
-        AGENT.to_owned(),
-        Caps {
-            version: "1.2.3".to_owned(),
-            json_output: true,
-            session_resume: true,
-            cost_reporting: true,
-            read_only_mode: true,
-            acp: false,
-            model_list: false,
-        },
-    )];
-    let harness = harness();
-    let (_recovered, handle) =
-        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
-    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
-    let sleeper = RecordingSleeper::default();
-    let manager = fixture.manager();
-    let runner = RecordingRunner::editing();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let plans = crate::engine::assembly::FrozenPlans {
-        adapters: &adapters,
-        paths: &paths,
-        gates: &[],
-        pools: &[],
-        caps: &caps,
-        worker_timeout: std::time::Duration::from_secs(300),
-        decisions: &[],
-    };
-    let seams = RunSeams {
-        manager: &manager,
-        clock: &Frozen,
-        sleeper: &sleeper,
-        runner: &runner,
-        adapters: &adapters,
-        paths: &paths,
-        plans: &plans,
-        reviews: &crate::engine::attempt::LegacyReviewPasses,
-        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
-        answers: &crate::interaction::UnattendedAnswers,
-        ids: &FixedIds,
-        halts_run: false,
-    };
-
-    let first = run
-        .step(&seams, &mut hooks)
-        .expect("the repair dispatches, materializes and its first attempt settles");
-    assert!(
-        matches!(first, Progress::Settled { key, accepted: false, .. } if key == repair),
-        "an agent error is not an acceptable attempt: {first:?}"
-    );
-    let second = run
-        .step(&seams, &mut hooks)
-        .expect("the retry runs in the retained generation");
-    assert!(
-        matches!(second, Progress::Settled { key, accepted: false, .. } if key == repair),
-        "{second:?}"
-    );
-
-    let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses");
-    let dispatches = repair_dispatches(&log, repair);
-    assert_eq!(
-        dispatches.len(),
-        1,
-        "the retry is the same generation's second attempt, not a fresh dispatch"
-    );
-    assert_eq!(
-        dispatches[0].source_candidate.as_ref(),
-        Some(&rejection.candidate)
-    );
-    let starts: Vec<(u32, bool, Option<crate::topology::events::Materialization>)> =
-        attempt_starts_of(&log, repair)
-            .iter()
-            .map(|started| {
-                (
-                    started.attempt.0,
-                    started.resume_session.is_some(),
-                    started.materialization_observed,
-                )
-            })
-            .collect();
-    assert_eq!(
-        starts,
-        vec![
-            (
-                1,
-                false,
-                Some(crate::topology::events::Materialization::Clean)
-            ),
-            (
-                2,
-                true,
-                Some(crate::topology::events::Materialization::Retained)
-            ),
-        ],
-        "the first attempt observed the pick; the same-session retry resumes the session \
-         and records `Retained`: the worktree it re-enters is the one the first attempt left"
-    );
-    assert_eq!(
-        harness
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .count(REPAIR_MATERIALIZE, HookPhase::Before),
-        1,
-        "the materialization ran once, for the generation; the retry re-runs none of it"
-    );
-    let resumed = runner
-        .requests()
-        .iter()
-        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
-        .filter(|request| request.command.args.iter().any(|arg| arg == "--resume"))
-        .count();
-    assert_eq!(
-        resumed, 1,
-        "exactly the second worker invocation resumes a session"
-    );
-    assert!(run.invocations_balance());
-}
-
-/// `T-ANSWER` through the production reader: a person publishes the answer into
-/// the run directory's `answers/` while the engine is away, and the next step of
-/// the next incarnation ingests it before selecting anything else.
-#[test]
-fn an_answer_published_into_the_run_directory_is_ingested_by_the_next_incarnations_first_step() {
-    let tag = "answer-file";
-    let fixture = Fixture::build(
-        tag,
-        Damage {
-            two_tasks: true,
-            no_automatic_repairs: true,
-            ..Damage::default()
-        },
-    );
-    the_runs_first_resume_by_an_incarnation_that_then_dies(&fixture, tag);
-    let (rejection, repair) = plant_over_limit_repair(&fixture);
-    prune_the_planted_candidate_pins(&fixture, &[ALPHA, BETA], tag);
-    assert_the_creation_prefix_is_complete(&fixture, tag);
-    let question = rejection
-        .repair
-        .admission
-        .question()
-        .expect("a human admission carries its question")
-        .clone();
-    let seams = DriveSeams {
-        answers_from_run_dir: true,
-        ..DriveSeams::default()
-    };
-    let first_drive = harness();
-    let blocked = drive_hooked(
-        &fixture,
-        &seams,
-        1,
-        &mut HarnessTopologyHooks::new(Arc::clone(&first_drive)),
-    );
-    assert_no_repair_of_the_creation_prefix(&first_drive, tag);
-    assert!(
-        matches!(
-            blocked.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Parked,
-                ..
-            }))
-        ),
-        "with no answer file the hard block finds nobody and the run ends parked: {:?}",
-        blocked.progress
-    );
-    assert_log_replays_twice_equal(&fixture, None, "with no answer file");
-
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    let component = crate::util::filename_component(question.id.as_str());
-    let stage = crate::rundir::stage_answer(
-        &paths.answers(),
-        &component,
-        &crate::ir::Answer::Answered {
-            text: question.options.first().expect("an option").clone(),
-        },
-        &mut crate::rundir::NoHooks,
-    )
-    .expect("the answer is staged");
-    let partial = stage.path().to_path_buf();
-    let staged = std::fs::read(&partial).expect("the staged answer");
-    let unpublished = drive_observing(
-        &fixture,
-        &seams,
-        1,
-        &driven_runner(&seams),
-        &mut |_, run| {
-            assert_log_replays_twice_equal(
-                &fixture,
-                Some(run.fold()),
-                "with the answer unpublished",
-            )
-        },
-    );
-    assert!(
-        matches!(
-            unpublished.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Parked,
-                ..
-            }))
-        ),
-        "an answer staged and never published is not ingested, and the run parks again: {:?}",
-        unpublished.progress
-    );
-    assert!(answers_of(&unpublished.log, repair).is_empty());
-    assert_eq!(
-        std::fs::read(&partial).expect("the staged answer"),
-        staged,
-        "the incarnation that ingested nothing left the partial byte-identical"
-    );
-    assert_eq!(
-        crate::rundir::publish_answer(stage, &mut crate::rundir::NoHooks).expect("and published"),
-        crate::interaction::AnswerPublication::Published
-    );
-    let answer_file = crate::interaction::answer_path(&paths.answers(), &question.id);
-    let published = std::fs::read(&answer_file).expect("the published answer");
-
-    let driven = drive_observing(
-        &fixture,
-        &seams,
-        2,
-        &driven_runner(&seams),
-        &mut |step, run| {
-            if step == 1 {
-                assert!(
-                    answer_file.is_file(),
-                    "R21's read-never-take rule for the loop's ingestion: the published answer \
-                     {} must still be present after the ingestion",
-                    answer_file.display()
-                );
-                assert_eq!(
-                    std::fs::read(&answer_file).expect("the answer file after the ingestion"),
-                    published,
-                    "R21's read-never-take rule for the loop's ingestion: the published answer \
-                     must be byte-identical to what was published"
-                );
-            }
-            if step == 2 {
-                assert_log_replays_twice_equal(&fixture, Some(run.fold()), "after the ingestion");
-            }
-        },
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key,
-                declined: false,
-                ..
-            })) if *key == repair
-        ),
-        "the next incarnation's first step ingests the published answer: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair
-        ),
-        "and the activated repair runs: {:?}",
-        driven.progress
-    );
-    let answers = answers_of(&driven.log, repair);
-    assert_eq!(answers.len(), 1);
-    assert_eq!(
-        answers[0].via, "event-log",
-        "the record names the production reader that ingested it"
-    );
-    assert_eq!(answers[0].question, question.id);
 }
 
 const ANSWER_INGEST_KILL_CHILD: &str = "engine::topology::recover::tests::answer_ingest_kill_child";
@@ -14827,134 +4966,6 @@ fn a_kill_after_an_answer_is_read_appends_nothing_and_the_next_incarnation_inges
         HookPhase::After,
         "answer-ingest-kill-after",
     );
-}
-
-#[test]
-fn an_answer_left_on_disk_under_a_budget_stop_is_ingested_once_by_the_resume_in_its_epoch_and_never_again()
- {
-    let fixture = Fixture::build(
-        "answers-stopped-epoch",
-        Damage {
-            two_tasks: true,
-            no_automatic_repairs: true,
-            ..Damage::default()
-        },
-    );
-    let (rejection, repair) = plant_over_limit_repair(&fixture);
-    let question = rejection
-        .repair
-        .admission
-        .question()
-        .expect("a human admission carries its question")
-        .clone();
-    append_events(
-        &fixture,
-        &[TopologyEventBody::BudgetExceeded {
-            data: BudgetExceeded4 {
-                epoch: Epoch(0),
-                budget: BudgetKind::Run,
-                limit_usd: 1.0,
-                spent_usd: 2.0,
-                key: Some(repair),
-            },
-        }],
-    );
-    let paths = crate::rundir::RunPaths::with_private_root(
-        &fixture.repo_root,
-        &fixture.started.run_id,
-        &fixture.private_root,
-    );
-    paths.create().expect("the run directories are creatable");
-    let component = crate::util::filename_component(question.id.as_str());
-    let stage = crate::rundir::stage_answer(
-        &paths.answers(),
-        &component,
-        &crate::ir::Answer::Answered {
-            text: question.options.first().expect("an option").clone(),
-        },
-        &mut crate::rundir::NoHooks,
-    )
-    .expect("the answer is staged");
-    assert_eq!(
-        crate::rundir::publish_answer(stage, &mut crate::rundir::NoHooks).expect("and published"),
-        crate::interaction::AnswerPublication::Published
-    );
-    let published = crate::interaction::answer_path(&paths.answers(), &question.id);
-    let bytes = std::fs::read(&published).expect("the published answer");
-    let stopped = replayed(&fixture);
-    assert!(
-        stopped.budget_stop().is_some()
-            && stopped
-                .open_questions()
-                .is_some_and(|open| open.contains_key(&question.id)),
-        "the durable state is budget-stopped in epoch 0 with the question open"
-    );
-
-    let seams = DriveSeams {
-        answers_from_run_dir: true,
-        ..DriveSeams::default()
-    };
-    let first = drive(&fixture, &seams, 2);
-    assert!(
-        matches!(
-            first.progress.first(),
-            Some(Ok(Progress::Answered { key, declined: false, .. })) if *key == repair
-        ),
-        "the resume's first step ingests the answer left on disk under the stop: {:?}",
-        first
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    let (resumed, log) = replayed_with_events(&fixture);
-    assert_eq!(answers_of(&log, repair).len(), 1, "ingested exactly once");
-    assert_eq!(
-        resumed.epoch().map(|epoch| epoch.0),
-        Some(1),
-        "in the resumed epoch, not the stopped one"
-    );
-    assert!(
-        resumed.budget_stop().is_none(),
-        "the resume cleared the stop"
-    );
-    assert!(
-        resumed
-            .open_questions()
-            .is_none_or(|open| !open.contains_key(&question.id)),
-        "the ingestion closes the question"
-    );
-    assert_eq!(
-        std::fs::read(&published).expect("retained"),
-        bytes,
-        "R21: the answer file is retained byte for byte after its ingestion"
-    );
-
-    let second = drive(&fixture, &seams, 2);
-    assert!(
-        second
-            .progress
-            .iter()
-            .all(|step| !matches!(step, Ok(Progress::Answered { .. }))),
-        "the file names a closed question and is not ingested again: {:?}",
-        second
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    let (_, log) = replayed_with_events(&fixture);
-    assert_eq!(
-        answers_of(&log, repair).len(),
-        1,
-        "still exactly one `question_answered` for the repair"
-    );
-    assert_eq!(
-        std::fs::read(&published).expect("retained"),
-        bytes,
-        "and the file is untouched"
-    );
-    assert_replays_twice_equal(&fixture, "answers-stopped-epoch");
 }
 
 fn plant_a_budget_stopped_run_whose_finalization_pruned_the_root(
@@ -15762,976 +5773,10 @@ fn a_kill_before_the_candidate_commit_is_written_is_settled_interrupted_and_the_
     assert_replays_twice_equal(&fixture, tag);
 }
 
-fn candidate_commits_left_to_git(fixture: &Fixture) -> Vec<String> {
-    use crate::workspace_manager::fixture::git;
-
-    crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-        .expect("fsck")
-        .into_iter()
-        .filter(|object| {
-            git(&fixture.repo_root, &["cat-file", "-t", object]) == "commit"
-                && git(&fixture.repo_root, &["show", "-s", "--format=%s", object])
-                    != "upstroke: ephemeral snapshot input"
-        })
-        .collect()
-}
-
-fn a_kill_after_the_candidate_commit_is_written_is_settled_interrupted_and_the_commit_left_to_git(
-    coordinate: &str,
-    tag: &str,
-) {
-    use crate::engine::topology::candidate::{CandidateRecovery, recovery_for};
-
-    let fixture = Fixture::healthy(tag);
-    let planted = kill_the_candidate_sequence(&fixture, coordinate, tag);
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed", "task_dispatched", "attempt_started"],
-        "{tag}: the attempt is in flight and nothing durable names a candidate"
-    );
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        worktree.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: R9: the attempt's worktree and intent stand"
-    );
-    assert!(
-        registered_with_git(&manager, &worktree),
-        "{tag}: and Git lists the worktree"
-    );
-    let left = candidate_commits_left_to_git(&fixture);
-    assert_eq!(
-        left.len(),
-        1,
-        "{tag}: the candidate commit the killed capture wrote is in the object store, and \
-         nothing references it: {left:?}"
-    );
-    assert!(
-        pins_of(&fixture).is_empty() && candidates_refs_of(&fixture).is_empty(),
-        "{tag}: no ref names it"
-    );
-    assert_eq!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA).expect("classify"),
-        CandidateRecovery {
-            promotion: None,
-            orphan_pin: None,
-            settles_interrupted: true,
-        },
-        "{tag}: the unsettled attempt is owed an interrupted settlement, and its object nothing"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.interrupted, 1,
-        "{tag}: step (d) settles the attempt the dead incarnation left in flight"
-    );
-    assert!(
-        recovered.finished.is_empty(),
-        "{tag}: there is no promotion to finish"
-    );
-    assert!(
-        !worktree.exists() && !manager.intents().expect("intents").contains(&slot),
-        "{tag}: the closed generation's worktree and intent are reclaimed"
-    );
-    assert!(
-        !registered_with_git(&manager, &worktree),
-        "{tag}: and its Git registration is gone"
-    );
-    assert_eq!(
-        candidate_commits_left_to_git(&fixture),
-        left,
-        "{tag}: the settlement leaves the dead capture's commit to Git, neither adopted nor \
-         deleted"
-    );
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for (site, phase) in [
-            (
-                EffectSiteId::Object(ObjectSite::CandidateCommitTree),
-                HookPhase::Before,
-            ),
-            (
-                EffectSiteId::Ref(RefSite::PinCandidatePrepared),
-                HookPhase::Before,
-            ),
-        ] {
-            assert!(
-                !seen.observed(site, phase),
-                "{tag}: the recovery performs no `{site}` ({phase}) of its own"
-            );
-        }
-    }
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key: ALPHA,
-                accepted: true,
-                ..
-            }))
-        ),
-        "{tag}: the next generation's attempt is accepted: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "attempt_interrupted",
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-        ],
-        "{tag}: the settlement, then the next generation's whole candidate sequence"
-    );
-    let prepared = prepared_candidates_of(&fixture);
-    let [candidate] = prepared.as_slice() else {
-        panic!("{tag}: one candidate across the kill: {prepared:?}");
-    };
-    assert_eq!(candidate.generation, GenerationId(1), "{tag}");
-    assert_eq!(
-        candidates_refs_of(&fixture),
-        vec![(
-            candidate.candidate_ref.0.clone(),
-            candidate.commit_sha.0.clone()
-        )],
-        "{tag}: R11 at the commit the next generation wrote"
-    );
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(EffectSiteId::Object(ObjectSite::CandidateCommitTree), phase),
-            "{tag}: the next generation's capture performs its own commit-tree ({phase})"
-        );
-    }
-    let still_left = candidate_commits_left_to_git(&fixture);
-    assert!(
-        left.iter()
-            .all(|commit| still_left.contains(commit) || *commit == candidate.commit_sha.0),
-        "{tag}: the dead capture's commit is still Git's unless the next generation's own \
-         commit-tree wrote the same object: {left:?} then {still_left:?}"
-    );
-    assert!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA)
-            .expect("classify again")
-            .is_empty(),
-        "{tag}: nothing is owed after the recovery"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-}
-
-#[test]
-fn a_kill_before_the_candidate_pin_is_settled_interrupted_and_leaves_the_written_commit_to_git() {
-    a_kill_after_the_candidate_commit_is_written_is_settled_interrupted_and_the_commit_left_to_git(
-        "before-candidate-pin",
-        "kill-before-candidate-pin",
-    );
-}
-
-#[test]
-fn a_kill_before_the_candidate_commits_id_is_read_is_settled_interrupted_and_leaves_the_commit_to_git()
- {
-    a_kill_after_the_candidate_commit_is_written_is_settled_interrupted_and_the_commit_left_to_git(
-        "commit-tree-id-unread",
-        "kill-candidate-commit-id-unread",
-    );
-}
-
-#[test]
-fn a_kill_after_the_candidates_ref_is_created_is_adopted_by_the_next_resume_which_appends_the_queue_position_once()
- {
-    use crate::engine::topology::candidate::recovery_for;
-    use crate::topology::effects::{EntryPhase, ResourceRow, ResumeAction};
-    use crate::topology::fold::GenerationClass;
-
-    let tag = "kill-after-candidates-ref";
-    let fixture = Fixture::healthy(tag);
-    let planted = kill_the_candidate_sequence(&fixture, "after-candidates-ref", tag);
-
-    let site = EffectSiteId::Ref(RefSite::CreateCandidates);
-    let semantics = site.semantics(EntryPhase::After);
-    assert_eq!(semantics.rows, vec![ResourceRow::R11], "{tag}");
-    assert_eq!(semantics.action, ResumeAction::AdoptPerformed, "{tag}");
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared"
-        ],
-        "{tag}: the candidate is prepared and its queue position is not appended"
-    );
-    let prepared = prepared_candidates_of(&fixture);
-    let candidate = prepared.first().expect("the prepared candidate").clone();
-    let commit = candidate.commit_sha.0.clone();
-    assert_eq!(
-        candidates_refs_of(&fixture),
-        vec![(candidate.candidate_ref.0.clone(), commit.clone())],
-        "{tag}: R11: the candidates ref stands at the recorded commit"
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate.prepared_ref.as_str()),
-        Some(commit.clone()),
-        "{tag}: and the pin is not yet pruned"
-    );
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        worktree.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: nor the worktree reclaimed"
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(
-        fold.task(ALPHA)
-            .and_then(|task| task.generations.last())
-            .map(|generation| generation.class.clone()),
-        Some(GenerationClass::Promoting),
-        "{tag}"
-    );
-    let recovery = recovery_for(&manager, RUN_ID, &fold, ALPHA).expect("classify");
-    assert!(
-        !recovery.settles_interrupted && recovery.orphan_pin.is_none(),
-        "{tag}: {recovery:?}"
-    );
-    let Some(promoting) = recovery.promotion else {
-        panic!("{tag}: a durable `candidate_prepared` is an unfinished promotion");
-    };
-    assert_eq!(
-        promoting.candidate().commit_sha,
-        candidate.commit_sha,
-        "{tag}"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.finished,
-        vec![ALPHA],
-        "{tag}: step (f) finishes the promotion"
-    );
-    assert_eq!(recovered.interrupted, 0, "{tag}: nothing is in flight");
-    assert_eq!(
-        observed
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .count(site, HookPhase::Before),
-        0,
-        "{tag}: the resume adopts the ref the dead incarnation created and enters no create \
-         funnel"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-            "run_resumed",
-        ],
-        "{tag}: the queue position is appended by the recovery, before its `run_resumed`"
-    );
-    assert_eq!(
-        candidates_refs_of(&fixture),
-        vec![(candidate.candidate_ref.0.clone(), commit.clone())],
-        "{tag}: R11 is not moved"
-    );
-    assert!(pins_of(&fixture).is_empty(), "{tag}: the pin is pruned");
-    assert!(
-        !worktree.exists() && !manager.intents().expect("intents").contains(&slot),
-        "{tag}: the promoted generation's worktree and intent are reclaimed"
-    );
-    assert!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA)
-            .expect("classify again")
-            .is_empty(),
-        "{tag}: a finished promotion owes nothing"
-    );
-
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated { key: ALPHA, .. }))
-        ),
-        "{tag}: the adopted candidate integrates: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()),
-        Some(commit),
-        "{tag}: the integration ref is at the candidate the dead incarnation prepared"
-    );
-    assert_eq!(
-        durable_kinds(&fixture)
-            .iter()
-            .filter(|kind| *kind == "task_candidate_created")
-            .count(),
-        1,
-        "{tag}: one queue position across the kill and the recovery"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-}
-
-fn index_blobs_of(worktree: &Path) -> Vec<String> {
-    crate::workspace_manager::fixture::git(worktree, &["ls-files", "-s"])
-        .lines()
-        .filter_map(|line| line.split_whitespace().nth(1).map(str::to_owned))
-        .collect()
-}
-
-/// The unreferenced commits in the object store that are the judge's snapshot inputs: what a
-/// snapshot's ephemeral commit is once nothing checks it out (R27).
-fn ephemeral_snapshot_commits_left_to_git(fixture: &Fixture) -> Vec<String> {
-    use crate::workspace_manager::fixture::git;
-
-    crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-        .expect("fsck")
-        .into_iter()
-        .filter(|object| {
-            git(&fixture.repo_root, &["cat-file", "-t", object]) == "commit"
-                && git(&fixture.repo_root, &["show", "-s", "--format=%s", object])
-                    == "upstroke: ephemeral snapshot input"
-        })
-        .collect()
-}
-
 fn object_present(fixture: &Fixture, object: &str) -> bool {
     crate::workspace_manager::fixture::git_out(&fixture.repo_root, &["cat-file", "-e", object])
         .status
         .success()
-}
-
-fn snapshot_slots_of(
-    manager: &crate::workspace_manager::WorkspaceManager,
-) -> Vec<crate::workspace_manager::Slot> {
-    manager
-        .intents()
-        .expect("intents")
-        .into_iter()
-        .filter(|slot| matches!(slot, crate::workspace_manager::Slot::Snapshot { .. }))
-        .collect()
-}
-
-/// What a kill inside the attempt's capture or the judge's gates snapshot leaves for the next
-/// resume to read, beside the attempt in flight and its worktree with the worker's edit staged.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AttemptResidue {
-    /// Only the staged edit (R9): no snapshot commit, intent or worktree.
-    Staged,
-    /// One ephemeral snapshot commit written and unreferenced (R27); no snapshot intent.
-    EphemeralCommit,
-    /// The snapshot intent durable with no snapshot worktree; the ephemeral commit unreferenced.
-    SnapshotIntent,
-    /// The snapshot worktree checked out at the ephemeral commit, which its HEAD keeps
-    /// reachable (R24), and its intent.
-    SnapshotWorktree,
-}
-
-fn a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-    coordinate: &str,
-    site: EffectSiteId,
-    residue: AttemptResidue,
-    tag: &str,
-) {
-    use crate::engine::topology::candidate::{CandidateRecovery, recovery_for};
-    use crate::workspace_manager::fixture::git;
-
-    let fixture = Fixture::healthy(tag);
-    let planted = kill_the_candidate_sequence(&fixture, coordinate, tag);
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed", "task_dispatched", "attempt_started"],
-        "{tag}: the attempt is in flight and nothing durable names a capture or a snapshot"
-    );
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        worktree.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: R9: the attempt's worktree and intent stand"
-    );
-    assert!(
-        registered_with_git(&manager, &worktree),
-        "{tag}: and Git lists the worktree"
-    );
-    let edit = git(&worktree, &["hash-object", "worker.txt"]);
-    assert!(
-        index_blobs_of(&worktree).contains(&edit),
-        "{tag}: the capture staged the worker's edit before the kill"
-    );
-    assert!(
-        !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&edit),
-        "{tag}: R9: the task index keeps the staged blob reachable"
-    );
-    assert!(
-        pins_of(&fixture).is_empty() && candidates_refs_of(&fixture).is_empty(),
-        "{tag}: no ref names a candidate"
-    );
-    let snapshots = snapshot_slots_of(&manager);
-    let unreferenced = ephemeral_snapshot_commits_left_to_git(&fixture);
-    let snapshot_path = snapshots.first().map(|slot| manager.slot_path(slot));
-    let snapshot_head = match residue {
-        AttemptResidue::Staged => {
-            assert!(
-                snapshots.is_empty() && unreferenced.is_empty(),
-                "{tag}: no snapshot was begun: {snapshots:?} {unreferenced:?}"
-            );
-            None
-        }
-        AttemptResidue::EphemeralCommit => {
-            assert!(
-                snapshots.is_empty(),
-                "{tag}: no snapshot intent names the commit: {snapshots:?}"
-            );
-            assert_eq!(
-                unreferenced.len(),
-                1,
-                "{tag}: R27: exactly one ephemeral commit, unreferenced: {unreferenced:?}"
-            );
-            None
-        }
-        AttemptResidue::SnapshotIntent => {
-            assert_eq!(
-                snapshots.len(),
-                1,
-                "{tag}: the synced snapshot intent survives: {snapshots:?}"
-            );
-            let path = snapshot_path.as_deref().expect("the snapshot slot");
-            assert!(
-                !path.exists() && !registered_with_git(&manager, path),
-                "{tag}: and no snapshot worktree was added for it, nor registered"
-            );
-            assert_eq!(
-                unreferenced.len(),
-                1,
-                "{tag}: the ephemeral commit written before the intent is unreferenced: \
-                 {unreferenced:?}"
-            );
-            None
-        }
-        AttemptResidue::SnapshotWorktree => {
-            assert_eq!(
-                snapshots.len(),
-                1,
-                "{tag}: one snapshot intent survives: {snapshots:?}"
-            );
-            let path = snapshot_path.as_deref().expect("the snapshot slot");
-            assert!(
-                path.is_dir() && registered_with_git(&manager, path),
-                "{tag}: and its worktree was added and registered"
-            );
-            let head = git(path, &["rev-parse", "HEAD"]);
-            assert_eq!(
-                git(&fixture.repo_root, &["show", "-s", "--format=%s", &head]),
-                "upstroke: ephemeral snapshot input",
-                "{tag}"
-            );
-            assert!(
-                !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-                    .expect("fsck")
-                    .contains(&head),
-                "{tag}: R24: the snapshot's HEAD keeps its ephemeral commit reachable"
-            );
-            assert!(
-                unreferenced.is_empty(),
-                "{tag}: and no other ephemeral commit is loose: {unreferenced:?}"
-            );
-            Some(head)
-        }
-    };
-    assert_eq!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA).expect("classify"),
-        CandidateRecovery {
-            promotion: None,
-            orphan_pin: None,
-            settles_interrupted: true,
-        },
-        "{tag}: the unsettled attempt is owed an interrupted settlement and nothing of a candidate"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.interrupted, 1,
-        "{tag}: step (d) settles the attempt the dead incarnation left in flight"
-    );
-    assert!(
-        recovered.finished.is_empty(),
-        "{tag}: there is no promotion to finish"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "attempt_interrupted",
-            "run_resumed",
-        ],
-        "{tag}: the settlement is appended by the recovery, before its `run_resumed`"
-    );
-    assert!(
-        !worktree.exists()
-            && !registered_with_git(&manager, &worktree)
-            && !manager.intents().expect("intents").contains(&slot),
-        "{tag}: the closed generation's worktree is scrubbed, its Git registration and intent gone"
-    );
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&edit)
-            && object_present(&fixture, &edit),
-        "{tag}: R27: the scrub released the staged edit to Git, neither adopted nor deleted"
-    );
-    assert!(
-        manager.intents().expect("intents").is_empty(),
-        "{tag}: the snapshot intent, where one stood, is reclaimed with the attempt's"
-    );
-    if let Some(path) = snapshot_path.as_deref() {
-        assert!(
-            !path.exists() && !registered_with_git(&manager, path),
-            "{tag}: the snapshot worktree is gone and no longer registered"
-        );
-    }
-    let left = ephemeral_snapshot_commits_left_to_git(&fixture);
-    match residue {
-        AttemptResidue::Staged => assert!(
-            left.is_empty(),
-            "{tag}: the recovery writes no snapshot: {left:?}"
-        ),
-        AttemptResidue::EphemeralCommit | AttemptResidue::SnapshotIntent => assert_eq!(
-            left, unreferenced,
-            "{tag}: the ephemeral commit is left to Git, neither adopted nor deleted"
-        ),
-        AttemptResidue::SnapshotWorktree => {
-            let head = snapshot_head.as_deref().expect("the snapshot's HEAD");
-            assert_eq!(
-                left,
-                vec![head.to_owned()],
-                "{tag}: R27: the ephemeral commit went back to Git once its snapshot was removed"
-            );
-        }
-    }
-    for commit in &left {
-        assert!(
-            object_present(&fixture, commit),
-            "{tag}: released, not deleted: {commit}"
-        );
-    }
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for phase in [HookPhase::Before, HookPhase::After] {
-            assert!(
-                seen.observed(EffectSiteId::Worktree(WorktreeSite::Remove), phase)
-                    && seen.observed(EffectSiteId::Worktree(WorktreeSite::RemoveIntent), phase),
-                "{tag}: the scrub went through the worktree's own funnels ({phase})"
-            );
-            let snapshot_reclaimed = seen
-                .observed(EffectSiteId::Snapshot(SnapshotSite::Remove), phase)
-                && seen.observed(EffectSiteId::Snapshot(SnapshotSite::RemoveIntent), phase);
-            assert_eq!(
-                snapshot_reclaimed,
-                matches!(
-                    residue,
-                    AttemptResidue::SnapshotIntent | AttemptResidue::SnapshotWorktree
-                ),
-                "{tag}: the snapshot residue is reclaimed through its own funnels exactly when an \
-                 intent named it ({phase})"
-            );
-        }
-        for own in [
-            EffectSiteId::Object(ObjectSite::CandidateStage),
-            EffectSiteId::Object(ObjectSite::CandidateWriteTree),
-            EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
-            EffectSiteId::Snapshot(SnapshotSite::WriteIntent),
-            EffectSiteId::Snapshot(SnapshotSite::Add),
-        ] {
-            assert!(
-                !seen.observed(own, HookPhase::Before),
-                "{tag}: the recovery performs no `{own}` of its own"
-            );
-        }
-    }
-    assert!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA)
-            .expect("classify again")
-            .is_empty(),
-        "{tag}: nothing is owed after the recovery"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key: ALPHA,
-                accepted: true,
-                ..
-            }))
-        ),
-        "{tag}: the next generation's attempt is accepted: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "attempt_interrupted",
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-        ],
-        "{tag}: the settlement, then the next generation's whole attempt"
-    );
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(site, phase),
-            "{tag}: the next generation performs `{site}` ({phase}) from the prefix in which \
-             nothing was performed"
-        );
-    }
-    assert!(
-        manager.intents().expect("intents").is_empty(),
-        "{tag}: the next generation's snapshots are removed as each role finishes, and its \
-         worktree with its promotion"
-    );
-    assert_replays_twice_equal(&fixture, &format!("{tag}: after the next step"));
-}
-
-#[test]
-fn a_kill_after_the_candidate_stage_is_settled_interrupted_and_the_scrub_releases_the_staged_edit()
-{
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "after-candidate-stage",
-        EffectSiteId::Object(ObjectSite::CandidateStage),
-        AttemptResidue::Staged,
-        "kill-after-candidate-stage",
-    );
-}
-
-#[test]
-fn a_kill_before_the_candidate_write_tree_is_settled_interrupted_and_the_scrub_releases_the_staged_edit()
- {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "before-candidate-write-tree",
-        EffectSiteId::Object(ObjectSite::CandidateWriteTree),
-        AttemptResidue::Staged,
-        "kill-before-candidate-write-tree",
-    );
-}
-
-#[test]
-fn a_kill_after_the_candidate_write_tree_is_settled_interrupted_and_the_scrub_releases_the_staged_edit()
- {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "after-candidate-write-tree",
-        EffectSiteId::Object(ObjectSite::CandidateWriteTree),
-        AttemptResidue::Staged,
-        "kill-after-candidate-write-tree",
-    );
-}
-
-#[test]
-fn a_kill_after_the_snapshot_commit_tree_is_settled_interrupted_and_leaves_the_ephemeral_commit_to_git()
- {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "after-snapshot-commit-tree",
-        EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
-        AttemptResidue::EphemeralCommit,
-        "kill-after-snapshot-commit-tree",
-    );
-}
-
-#[test]
-fn a_kill_before_the_snapshot_commits_id_is_read_is_settled_interrupted_and_leaves_the_ephemeral_commit_to_git()
- {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "snapshot-commit-tree-id-unread",
-        EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
-        AttemptResidue::EphemeralCommit,
-        "kill-snapshot-commit-tree-id-unread",
-    );
-}
-
-#[test]
-fn a_kill_after_the_snapshot_intent_is_settled_interrupted_and_the_intent_reclaimed() {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "after-snapshot-intent",
-        EffectSiteId::Snapshot(SnapshotSite::WriteIntent),
-        AttemptResidue::SnapshotIntent,
-        "kill-after-snapshot-intent",
-    );
-}
-
-#[test]
-fn a_kill_before_the_snapshot_add_is_settled_interrupted_and_the_intent_reclaimed() {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "before-snapshot-add",
-        EffectSiteId::Snapshot(SnapshotSite::Add),
-        AttemptResidue::SnapshotIntent,
-        "kill-before-snapshot-add",
-    );
-}
-
-#[test]
-fn a_kill_after_the_snapshot_add_is_settled_interrupted_and_the_snapshot_reclaimed() {
-    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left(
-        "after-snapshot-add",
-        EffectSiteId::Snapshot(SnapshotSite::Add),
-        AttemptResidue::SnapshotWorktree,
-        "kill-after-snapshot-add",
-    );
-}
-
-#[test]
-fn a_kill_before_the_candidates_ref_is_created_is_finished_by_the_next_resume_which_creates_it_and_appends_the_queue_position_once()
- {
-    use crate::engine::topology::candidate::recovery_for;
-    use crate::topology::effects::{EntryPhase, ResumeAction};
-    use crate::topology::fold::GenerationClass;
-
-    let tag = "kill-before-candidates-ref";
-    let fixture = Fixture::healthy(tag);
-    let planted = kill_the_candidate_sequence(&fixture, "before-candidates-ref", tag);
-
-    let site = EffectSiteId::Ref(RefSite::CreateCandidates);
-    let semantics = site.semantics(EntryPhase::Before);
-    assert!(
-        semantics.rows.is_empty(),
-        "{tag}: nothing of `{site}` was performed, so no row holds anything ({:?})",
-        semantics.rows
-    );
-    assert_eq!(semantics.action, ResumeAction::ResumeUnperformed, "{tag}");
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared"
-        ],
-        "{tag}: the candidate is prepared, and neither its ref nor its queue position exists"
-    );
-    let prepared = prepared_candidates_of(&fixture);
-    let candidate = prepared.first().expect("the prepared candidate").clone();
-    let commit = candidate.commit_sha.0.clone();
-    assert!(
-        candidates_refs_of(&fixture).is_empty(),
-        "{tag}: no candidates ref was created"
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate.prepared_ref.as_str()),
-        Some(commit.clone()),
-        "{tag}: R23: the pin holds the prepared commit"
-    );
-    assert!(
-        !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&commit),
-        "{tag}: and keeps it reachable"
-    );
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        worktree.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: the promoting generation's worktree and intent stand"
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(
-        fold.task(ALPHA)
-            .and_then(|task| task.generations.last())
-            .map(|generation| generation.class.clone()),
-        Some(GenerationClass::Promoting),
-        "{tag}"
-    );
-    let recovery = recovery_for(&manager, RUN_ID, &fold, ALPHA).expect("classify");
-    assert!(
-        !recovery.settles_interrupted && recovery.orphan_pin.is_none(),
-        "{tag}: {recovery:?}"
-    );
-    let Some(promoting) = recovery.promotion else {
-        panic!("{tag}: a durable `candidate_prepared` is an unfinished promotion");
-    };
-    assert_eq!(
-        promoting.candidate().commit_sha,
-        candidate.commit_sha,
-        "{tag}"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.finished,
-        vec![ALPHA],
-        "{tag}: step (f) finishes the promotion"
-    );
-    assert_eq!(recovered.interrupted, 0, "{tag}: nothing is in flight");
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(site, phase),
-            "{tag}: the recovery performs `{site}` ({phase}) from the prefix in which nothing \
-             was performed"
-        );
-    }
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-            "run_resumed",
-        ],
-        "{tag}: the queue position is appended by the recovery, before its `run_resumed`"
-    );
-    assert_eq!(
-        candidates_refs_of(&fixture),
-        vec![(candidate.candidate_ref.0.clone(), commit.clone())],
-        "{tag}: R11: the candidates ref, at the recorded commit"
-    );
-    assert!(pins_of(&fixture).is_empty(), "{tag}: the pin is pruned");
-    assert!(
-        !worktree.exists() && !manager.intents().expect("intents").contains(&slot),
-        "{tag}: the promoted generation's worktree and intent are reclaimed"
-    );
-    assert!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA)
-            .expect("classify again")
-            .is_empty(),
-        "{tag}: a finished promotion owes nothing"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated { key: ALPHA, .. }))
-        ),
-        "{tag}: the finished candidate integrates: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()),
-        Some(commit),
-        "{tag}: the integration ref is at the candidate the dead incarnation prepared"
-    );
-    assert_eq!(
-        durable_kinds(&fixture)
-            .iter()
-            .filter(|kind| *kind == "task_candidate_created")
-            .count(),
-        1,
-        "{tag}: one queue position across the kill and the recovery"
-    );
-    assert_replays_twice_equal(&fixture, &format!("{tag}: after the next step"));
 }
 
 fn a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume(phase: HookPhase) {
@@ -16932,223 +5977,6 @@ fn a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume(phase: Hoo
             .count(),
         1,
         "{tag}: one queue position across the kill and the recovery"
-    );
-    assert_replays_twice_equal(&fixture, &format!("{tag}: after the next step"));
-}
-
-#[test]
-fn a_kill_before_the_candidate_pin_is_deleted_is_finished_by_the_next_resume_which_deletes_it_once()
-{
-    a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume(HookPhase::Before);
-}
-
-#[test]
-fn a_kill_after_the_candidate_pin_is_deleted_is_adopted_by_the_next_resume_which_deletes_nothing() {
-    a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume(HookPhase::After);
-}
-
-#[test]
-fn a_kill_after_the_candidate_pin_is_settled_interrupted_by_the_next_resume_which_prunes_the_orphan_pin()
- {
-    use crate::engine::topology::candidate::{CandidateNames, recovery_for};
-    use crate::topology::effects::{EntryPhase, ResourceRow};
-
-    let tag = "kill-after-candidate-pin";
-    let fixture = Fixture::healthy(tag);
-    let planted = kill_the_candidate_sequence(&fixture, "after-candidate-pin", tag);
-
-    let site = EffectSiteId::Ref(RefSite::PinCandidatePrepared);
-    assert_eq!(
-        site.semantics(EntryPhase::After).rows,
-        vec![ResourceRow::R23],
-        "{tag}"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed", "task_dispatched", "attempt_started"],
-        "{tag}: the attempt is in flight and nothing durable names the pinned commit"
-    );
-    let pin = CandidateNames::of(RUN_ID, ALPHA, GEN).prepared_ref;
-    let object = ref_target(&fixture, pin.as_str()).expect("the pin the dead incarnation created");
-    assert_eq!(
-        pins_of(&fixture),
-        vec![pin.0.clone()],
-        "{tag}: the pin, and only the pin"
-    );
-    assert!(
-        candidates_refs_of(&fixture).is_empty(),
-        "{tag}: no candidates ref"
-    );
-    assert!(
-        !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&object),
-        "{tag}: R23: while the pin holds it the commit is reachable"
-    );
-    assert!(
-        candidate_commits_left_to_git(&fixture).is_empty(),
-        "{tag}: and no candidate commit is loose"
-    );
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    assert!(
-        worktree.is_dir()
-            && registered_with_git(&manager, &worktree)
-            && manager.intents().expect("intents").contains(&slot),
-        "{tag}: R9: the attempt's worktree stands, registered with Git, with its intent"
-    );
-    let recovery = recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA).expect("classify");
-    assert!(
-        recovery.settles_interrupted && recovery.promotion.is_none(),
-        "{tag}: {recovery:?}"
-    );
-    let Some(orphan) = recovery.orphan_pin else {
-        panic!("{tag}: an unsettled attempt with a pin on disk owes an orphan pin");
-    };
-    assert_eq!(
-        (orphan.refname.as_str(), orphan.object.0.as_str()),
-        (pin.as_str(), object.as_str()),
-        "{tag}: the orphan pin at its exact recorded value"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next incarnation resumes");
-    assert_eq!(
-        recovered.interrupted, 1,
-        "{tag}: step (d) settles the attempt the dead incarnation left in flight"
-    );
-    assert!(
-        recovered.finished.is_empty(),
-        "{tag}: an unprepared commit is no promotion to finish"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "attempt_interrupted",
-            "run_resumed",
-        ],
-        "{tag}: the settlement is appended by the recovery, before its `run_resumed`"
-    );
-    assert!(
-        pins_of(&fixture).is_empty(),
-        "{tag}: step (f) prunes the orphan pin"
-    );
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()),
-        None,
-        "{tag}: the pin is gone"
-    );
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&object)
-            && object_present(&fixture, &object),
-        "{tag}: R27: the commit is again Git's, and not deleted"
-    );
-    assert_eq!(
-        candidate_commits_left_to_git(&fixture),
-        vec![object.clone()],
-        "{tag}: it is the one candidate commit left to Git"
-    );
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for phase in [HookPhase::Before, HookPhase::After] {
-            assert!(
-                seen.observed(EffectSiteId::Ref(RefSite::DeleteCandidatePin), phase),
-                "{tag}: the prune went through its own funnel ({phase})"
-            );
-        }
-        for own in [site, EffectSiteId::Ref(RefSite::CreateCandidates)] {
-            assert!(
-                !seen.observed(own, HookPhase::Before),
-                "{tag}: the recovery performs no `{own}` of its own"
-            );
-        }
-    }
-    assert!(
-        !worktree.exists()
-            && !registered_with_git(&manager, &worktree)
-            && !manager.intents().expect("intents").contains(&slot),
-        "{tag}: the closed generation's worktree is reclaimed, its Git registration and intent \
-         gone"
-    );
-    assert!(
-        recovery_for(&manager, RUN_ID, &replayed(&fixture), ALPHA)
-            .expect("classify again")
-            .is_empty(),
-        "{tag}: nothing is owed after the recovery"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key: ALPHA,
-                accepted: true,
-                ..
-            }))
-        ),
-        "{tag}: the next generation's attempt is accepted: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "attempt_interrupted",
-            "run_resumed",
-            "task_dispatched",
-            "attempt_started",
-            "candidate_prepared",
-            "task_candidate_created",
-        ],
-        "{tag}: the settlement, then the next generation's whole candidate sequence"
-    );
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(site, phase),
-            "{tag}: the next generation pins its own candidate ({phase})"
-        );
-    }
-    let prepared = prepared_candidates_of(&fixture);
-    let [candidate] = prepared.as_slice() else {
-        panic!("{tag}: one candidate across the kill: {prepared:?}");
-    };
-    assert_eq!(candidate.generation, GenerationId(1), "{tag}");
-    assert!(
-        pins_of(&fixture).is_empty(),
-        "{tag}: its pin is pruned with its promotion"
     );
     assert_replays_twice_equal(&fixture, &format!("{tag}: after the next step"));
 }
@@ -17474,7 +6302,6 @@ fn a_fault_after_the_worktree_lease_is_taken_ends_the_resume_with_it_released_an
     );
 }
 
-const PROCESS_SPAWN_KILL_CHILD: &str = "engine::topology::recover::tests::process_spawn_kill_child";
 const SPAWNED_WORKER_PID: &str = "spawned-worker.pid";
 
 struct SpawnPhaseFault {
@@ -17624,153 +6451,6 @@ fn process_spawn_kill_child() {
     );
 }
 
-fn a_kill_in_the_workers_spawn_converges_on_the_next_resume(coordinate: &str, tag: &str) {
-    use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
-    use crate::workspace_manager::fixture::{died_by_abort, run_kill_child_within};
-
-    let fixture = Fixture::healthy(tag);
-    let planted = durable_kinds(&fixture).len();
-    let Some(status) = run_kill_child_within(
-        PROCESS_SPAWN_KILL_CHILD,
-        &[
-            ("UPSTROKE_TEST_KILL_ROOT", fixture.root.as_os_str()),
-            (
-                "UPSTROKE_TEST_KILL_COORDINATE",
-                std::ffi::OsStr::new(coordinate),
-            ),
-        ],
-        KILL_CHILD_BOUND,
-    ) else {
-        panic!(
-            "{tag}: the kill child armed at `{coordinate}` did not end within \
-             {KILL_CHILD_BOUND:?}, and was killed and reaped"
-        );
-    };
-    assert!(
-        died_by_abort(&status),
-        "{tag}: the child did not die by the kill at `{coordinate}`: {status:?}"
-    );
-    let contained_only = coordinate == "AmbientJobJoined";
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        if contained_only {
-            Vec::new()
-        } else {
-            vec!["run_resumed", "task_dispatched", "attempt_started"]
-        },
-        "{tag}: the durable prefix the kill left"
-    );
-    assert!(
-        wait_for_cleanup_hold_release(&fixture.public()),
-        "{tag}: the run's cleanup hold is still observed: nothing settled what the spawn left"
-    );
-    #[cfg(windows)]
-    if let Ok(record) = std::fs::read_to_string(fixture.root.join(SPAWNED_WORKER_PID)) {
-        let mut fields = record.split_whitespace();
-        let pid: u32 = fields
-            .next()
-            .and_then(|field| field.parse().ok())
-            .expect("the recorded pid");
-        let created: u64 = fields
-            .next()
-            .and_then(|field| field.parse().ok())
-            .expect("the recorded creation time");
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while crate::agent::proc::process_alive(pid, created) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "{tag}: the worker the dead coordinator spawned is still alive (pid {pid})"
-            );
-            std::thread::sleep(Duration::from_millis(50));
-        }
-    }
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "{tag}: the run lock went with the dead process"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (recovered, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut hooks,
-    )
-    .expect("the next resume converges");
-    assert_eq!(
-        recovered.interrupted,
-        usize::from(!contained_only),
-        "{tag}: step (d) settles the attempt whose worker's spawn the kill took"
-    );
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key: ALPHA,
-                accepted: true,
-                ..
-            }))
-        ),
-        "{tag}: the next attempt is accepted: {:?}",
-        driven
-            .progress
-            .iter()
-            .map(progress_shape)
-            .collect::<Vec<_>>()
-    );
-    assert_replays_twice_equal(&fixture, tag);
-}
-
-#[test]
-fn a_kill_after_the_workers_process_is_spawned_is_settled_and_the_next_resume_converges() {
-    a_kill_in_the_workers_spawn_converges_on_the_next_resume("After", "spawn-kill-after");
-}
-
-#[cfg(unix)]
-#[test]
-fn a_kill_at_each_unix_point_of_the_workers_spawn_is_settled_by_the_reaper_and_the_next_resume_converges()
- {
-    for point in [
-        "ReaperStarted",
-        "PreExecPgidAndRegister",
-        "Exec",
-        "Registered",
-    ] {
-        a_kill_in_the_workers_spawn_converges_on_the_next_resume(
-            point,
-            &format!("spawn-kill-{point}"),
-        );
-    }
-}
-
-#[cfg(windows)]
-#[test]
-fn a_kill_at_each_windows_point_of_the_workers_spawn_leaves_no_process_and_the_next_resume_converges()
- {
-    for point in [
-        "AmbientJobJoined",
-        "CreatedSuspended",
-        "PrivateJobAssigned",
-        "Resumed",
-    ] {
-        a_kill_in_the_workers_spawn_converges_on_the_next_resume(
-            point,
-            &format!("spawn-kill-{point}"),
-        );
-    }
-}
-
 fn a_fault_at_the_workers_termination_ends_the_step_and_the_next_resume_converges(
     phase: HookPhase,
     tag: &str,
@@ -17881,52 +6561,6 @@ fn a_fault_after_the_workers_termination_ends_the_step_and_the_next_resume_conve
         HookPhase::After,
         "terminate-fault-after-engine",
     );
-}
-
-#[cfg(windows)]
-#[test]
-fn an_error_at_the_ambient_job_join_refuses_the_write_command_and_the_next_resume_converges() {
-    let tag = "ambient-job-join-error";
-    let fixture = Fixture::healthy(tag);
-    let planted = durable_kinds(&fixture).len();
-    let site = crate::runner::SPAWN_SITE;
-    let point = SubEffectPoint::AmbientJobJoined;
-    let mode = InjectionMode::ErrorReturn;
-    let faulted = harness();
-    faulted
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .arm(site, point, mode)
-        .expect("the ambient join supports an error return");
-    let mut hooks = crate::runner::HarnessHooks::new(Arc::clone(&faulted));
-    let refused = crate::runner::host::contain_write_command(&mut hooks);
-    drop(hooks);
-    assert!(
-        refused.is_err(),
-        "{tag}: the write command refuses before the ambient join"
-    );
-    assert!(
-        faulted
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observed(site, HookPhase::Point { point, mode }),
-        "{tag}: the armed point fired"
-    );
-    assert!(
-        kinds_after(&fixture, planted).is_empty(),
-        "{tag}: the refused command appended nothing"
-    );
-
-    let (_, handle) = resume_as(
-        &fixture,
-        "01KZTCCCCCCCCCCCCCCCCCCCCC",
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect("the next resume converges");
-    drop(handle);
-    assert_eq!(kinds_after(&fixture, planted), vec!["run_resumed"], "{tag}");
-    assert_replays_twice_equal(&fixture, tag);
 }
 
 #[test]
@@ -18041,9 +6675,6 @@ fn an_error_before_the_workers_process_is_spawned_spawns_nothing_and_the_next_st
     assert_replays_twice_equal(&fixture, tag);
 }
 
-const CONTAINER_MOUNT_KILL_CHILD: &str =
-    "engine::topology::recover::tests::container_mount_kill_child";
-
 struct ContainerKilledAt {
     inner: crate::runner::container::HarnessHooks,
     at: (EffectSiteId, HookPhase),
@@ -18105,161 +6736,6 @@ fn container_mount_kill_child() {
             .iter()
             .map(progress_shape)
             .collect::<Vec<_>>()
-    );
-}
-
-fn a_kill_at_the_gate_containers_git_view_mount_is_reclaimed_by_the_next_resume(
-    phase: HookPhase,
-    tag: &str,
-) {
-    use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
-    use crate::topology::effects::{ContainerSite, EntryPhase, ResourceRow, ResumeAction};
-    use crate::workspace_manager::fixture::{died_by_abort, run_kill_child_within};
-
-    let fixture = Fixture::two_tasks(tag);
-    plant_stale_verification(&fixture);
-    let planted = durable_kinds(&fixture).len();
-    let site = EffectSiteId::Container(ContainerSite::MountGitView);
-    let semantics = site.semantics(match phase {
-        HookPhase::Before => EntryPhase::Before,
-        HookPhase::After => EntryPhase::After,
-        HookPhase::Point { .. } => panic!("the mount's coordinates are its two phases"),
-    });
-    let Some(status) = run_kill_child_within(
-        CONTAINER_MOUNT_KILL_CHILD,
-        &[
-            ("UPSTROKE_TEST_KILL_ROOT", fixture.root.as_os_str()),
-            (
-                "UPSTROKE_TEST_KILL_COORDINATE",
-                std::ffi::OsStr::new(&format!("{phase:?}")),
-            ),
-        ],
-        KILL_CHILD_BOUND,
-    ) else {
-        panic!(
-            "{tag}: the kill child armed at the mount ({phase}) did not end within \
-             {KILL_CHILD_BOUND:?}, and was killed and reaped"
-        );
-    };
-    assert!(
-        died_by_abort(&status),
-        "{tag}: the child did not die by the kill at the mount ({phase}): {status:?}"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec![
-            "merge_verification_interrupted",
-            "run_resumed",
-            "merge_verification_started"
-        ],
-        "{tag}: the kill came inside the re-verification's gate launch"
-    );
-    let intents = crate::runner::container::list_intents(&fixture.private_root)
-        .expect("the container namespace lists");
-    let [intent] = intents.as_slice() else {
-        panic!("{tag}: the launch left exactly its own intent: {intents:?}");
-    };
-    assert_eq!(
-        intent.record.incarnation, RESUMER,
-        "{tag}: the intent is the dead incarnation's"
-    );
-    let view = crate::runner::container::census::view_path(&fixture.private_root, &intent.name);
-    assert_eq!(
-        view.exists(),
-        semantics.rows.contains(&ResourceRow::R19),
-        "{tag}: the view is left exactly where the authority's rows say R19 holds it ({:?})",
-        semantics.rows
-    );
-    assert_eq!(
-        semantics.action,
-        match phase {
-            HookPhase::Before => ResumeAction::ResumeUnperformed,
-            _ => ResumeAction::AdoptPerformed,
-        },
-        "{tag}: the action the authority tables for `{site}` ({phase})"
-    );
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "{tag}: the run lock went with the dead process"
-    );
-
-    let recovery = harness();
-    let (_, handle) = resume_as(
-        &fixture,
-        "resumer-2",
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(Arc::clone(&recovery)),
-    )
-    .expect("the next resume converges");
-    drop(handle);
-    assert!(
-        crate::runner::container::list_intents(&fixture.private_root)
-            .expect("the container namespace lists")
-            .is_empty()
-            && !view.exists(),
-        "{tag}: neither the intent nor the view survives the census"
-    );
-    {
-        let seen = recovery.lock().unwrap_or_else(PoisonError::into_inner);
-        for (reclaim, reclaim_phase) in [
-            (ContainerSite::UnmountGitView, HookPhase::After),
-            (ContainerSite::RemoveIntent, HookPhase::After),
-        ] {
-            assert_eq!(
-                seen.count(EffectSiteId::Container(reclaim), reclaim_phase),
-                1,
-                "{tag}: the census reclaimed through `Container.{}` ({reclaim_phase}) once",
-                reclaim.name()
-            );
-        }
-    }
-    let reclaimed_at = first_observation(
-        &recovery,
-        EffectSiteId::Container(ContainerSite::RemoveIntent),
-    )
-    .expect("the intent was removed through its funnel");
-    let appended_at = first_observation(&recovery, EffectSiteId::Event(EventSite::Append))
-        .expect("the resume appended");
-    assert!(
-        reclaimed_at < appended_at,
-        "{tag}: the launch was reclaimed (at {reclaimed_at}) before any recovery event (at \
-         {appended_at})"
-    );
-    assert_eq!(
-        interrupted_sequences(&fixture),
-        vec![1, 2],
-        "{tag}: the verification the kill took is settled interrupted after the planted one"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated {
-                key: ALPHA,
-                sequence: crate::topology::events::SequenceId(3),
-                ..
-            }))
-        ),
-        "{tag}: the candidate re-verifies and publishes under the next sequence: {:?}",
-        driven.progress
-    );
-    assert_replays_twice_equal(&fixture, tag);
-}
-
-#[test]
-fn a_kill_before_the_gate_containers_git_view_is_mounted_is_reclaimed_by_the_next_resume() {
-    a_kill_at_the_gate_containers_git_view_mount_is_reclaimed_by_the_next_resume(
-        HookPhase::Before,
-        "mount-kill-before-engine",
-    );
-}
-
-#[test]
-fn a_kill_after_the_gate_containers_git_view_is_mounted_is_reclaimed_by_the_next_resume() {
-    a_kill_at_the_gate_containers_git_view_mount_is_reclaimed_by_the_next_resume(
-        HookPhase::After,
-        "mount-kill-after-engine",
     );
 }
 
@@ -18439,247 +6915,6 @@ fn a_resume_over_a_creation_that_stopped_after_creating_its_integration_ref_adop
     );
 }
 
-#[cfg(unix)]
-#[test]
-fn a_resume_over_a_creation_prefix_waits_out_a_lease_copy_a_sibling_fork_kept_from_its_ref_write() {
-    a_resume_over_a_creation_that_stopped_after_its_marker_was_removed_converges(
-        true,
-        "creation-stopped-at-p8-sibling-copy",
-        &|fixture| {
-            let parked = crate::workspace_manager::fixture::ParkedFork::holding_the_lease_of(
-                &fixture.public(),
-            );
-            assert!(
-                rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
-                "the parked fork's copy alone holds the lease the prefix's ref write took"
-            );
-            fixture.release_once_held.replace(Some(parked));
-        },
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_copy_a_sibling_fork_kept_from_the_first_resume_is_waited_out_before_its_death_is_read() {
-    use crate::workspace_manager::fixture::ParkedFork;
-
-    let tag = "first-dies-sibling-copy";
-    let fixture = Fixture::healthy(tag);
-    let (_, handle) = resume_as(
-        &fixture,
-        FIRST_RESUMER,
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect("the run's first resume");
-    drop(handle);
-    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
-    let holder = parked.pid();
-    assert!(
-        rundir::is_running(&fixture.public()),
-        "the copy the parked fork {holder} keeps reads the run as held, in one observation"
-    );
-    fixture.release_once_held.replace(Some(parked));
-    assert_no_process_holds_the_run(&fixture, tag);
-    let Some((released_at, status)) = fixture.holder_released.get() else {
-        panic!(
-            "the wait observed the copy held and, from inside that observation, released the \
-             fork {holder}: without the wait there is no observation and no release"
-        );
-    };
-    assert_eq!(
-        released_at, 1,
-        "the wait's first observation read the copy held, and the run was read after the release"
-    );
-    assert!(
-        status.success(),
-        "the released fork exited cleanly: {status:?}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_copy_that_outlives_the_bound_still_fails_the_first_incarnations_death() {
-    use crate::workspace_manager::fixture::ParkedFork;
-
-    let tag = "first-dies-copy-past-bound";
-    let fixture = Fixture::healthy(tag);
-    let (_, handle) = resume_as(
-        &fixture,
-        FIRST_RESUMER,
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect("the run's first resume");
-    drop(handle);
-    fixture.release_bound.set(Duration::from_millis(500));
-    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_no_process_holds_the_run(&fixture, tag);
-    }));
-    assert!(
-        parked.is_alive(),
-        "the copy's holder {} lived through the whole bound",
-        parked.pid()
-    );
-    drop(parked);
-    let message = failed
-        .expect_err("a copy that outlives the bound fails the observation")
-        .downcast::<String>()
-        .map(|text| *text)
-        .unwrap_or_default();
-    assert!(
-        message.contains(&format!("{tag}: and no process holds the run"))
-            && message.contains("CleanupHoldPastBound")
-            && message.contains("cleanup.lock"),
-        "the failure names the lease's expired wait and the lease the run lock's acquisition \
-         refused on: {message}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_observation_that_fails_still_fails_the_first_incarnations_death_at_once() {
-    use crate::workspace_manager::fixture::unreadable_until_read_held;
-
-    let tag = "first-dies-lease-unobservable";
-    let fixture = Fixture::healthy(tag);
-    let (_, handle) = resume_as(
-        &fixture,
-        FIRST_RESUMER,
-        &runtime_holding_the_record(),
-        &mut HarnessTopologyHooks::new(harness()),
-    )
-    .expect("the run's first resume");
-    drop(handle);
-    let public = fixture.public();
-    if let Err(held) = wait_for_cleanup_hold_release_within(&public, RELEASE_BOUND) {
-        panic!("this process's own copies of the lease are released first: {held}");
-    }
-    assert!(
-        !rundir::is_running(&public),
-        "no process holds the run, and no observation of it fails, before the lease is made \
-         unreadable"
-    );
-    fixture.release_bound.set(Duration::from_millis(500));
-    let unreadable = unreadable_until_read_held(&public.join("cleanup.lock"));
-    assert!(
-        rundir::is_running(&public),
-        "production reads a lease it cannot inspect as held, fail-closed"
-    );
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        assert_no_process_holds_the_run(&fixture, tag);
-    }));
-    assert!(
-        unreadable.never_read_held(),
-        "no observation read the unreadable lease as a holder: a wait that did put its mode back \
-         and passed on the next"
-    );
-    drop(unreadable);
-    let message = failed
-        .expect_err("an observation that fails fails the first incarnation's death")
-        .downcast::<String>()
-        .map(|text| *text)
-        .unwrap_or_default();
-    assert!(
-        message.contains(&format!("{tag}: and no process holds the run")),
-        "the failure is the observation's, made at once: {message}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_observation_that_fails_still_fails_a_creation_prefixs_first_resume_at_once() {
-    use crate::workspace_manager::fixture::{UnreadableUntilReadHeld, unreadable_until_read_held};
-
-    let armed: RefCell<Option<UnreadableUntilReadHeld>> = RefCell::new(None);
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        a_resume_over_a_creation_that_stopped_after_its_marker_was_removed_converges(
-            true,
-            "creation-stopped-at-p8-lease-unobservable",
-            &|fixture| {
-                let public = fixture.public();
-                if let Err(held) = wait_for_cleanup_hold_release_within(&public, RELEASE_BOUND) {
-                    panic!("this process's own copies of P8's lease are released first: {held}");
-                }
-                assert!(
-                    !rundir::observe_cleanup_hold(&public, &mut NoHooks),
-                    "the lease is free, and its observation does not fail, before it is made \
-                     unreadable"
-                );
-                fixture.release_bound.set(Duration::from_millis(500));
-                armed.replace(Some(unreadable_until_read_held(
-                    &public.join("cleanup.lock"),
-                )));
-                assert!(
-                    rundir::observe_cleanup_hold(&public, &mut NoHooks),
-                    "production reads a lease it cannot inspect as held, fail-closed"
-                );
-            },
-        );
-    }));
-    let message = failed.err().map(|payload| {
-        payload
-            .downcast::<String>()
-            .map(|text| *text)
-            .unwrap_or_default()
-    });
-    let Some(unreadable) = armed.into_inner() else {
-        panic!("the body reached its resume, having made the lease unreadable: {message:?}");
-    };
-    assert!(
-        unreadable.never_read_held(),
-        "no observation read the unreadable lease as a holder: a wait that did put its mode back, \
-         and the resume converged"
-    );
-    drop(unreadable);
-    let message =
-        message.expect("an observation that fails fails the creation prefix's first resume");
-    assert!(
-        message.contains("cleanup lease"),
-        "the failure is the lease observation's, made at once: {message}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn a_lease_copy_that_outlives_the_bound_still_refuses_a_creation_prefixs_first_resume() {
-    use crate::workspace_manager::fixture::ParkedFork;
-
-    let parked: RefCell<Option<ParkedFork>> = RefCell::new(None);
-    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        a_resume_over_a_creation_that_stopped_after_its_marker_was_removed_converges(
-            true,
-            "creation-stopped-at-p8-copy-past-bound",
-            &|fixture| {
-                fixture.release_bound.set(Duration::from_millis(500));
-                parked.replace(Some(ParkedFork::holding_the_lease_of(&fixture.public())));
-            },
-        );
-    }));
-    let Some(parked) = parked.into_inner() else {
-        panic!("the body reached its resume, with a copy of P8's lease parked before it");
-    };
-    assert!(
-        parked.is_alive(),
-        "the copy's holder {} lived through the whole bound",
-        parked.pid()
-    );
-    drop(parked);
-    let message = failed
-        .expect_err("a copy that outlives the bound refuses the resume")
-        .downcast::<String>()
-        .map(|text| *text)
-        .unwrap_or_default();
-    assert!(
-        message.contains("still has a process of its own alive")
-            && message.contains("still held after the full 500ms bound"),
-        "the production refusal, with the wait's report that its whole bound ran out: {message}"
-    );
-}
-
-const STAGING_PATH_KILL_CHILD: &str = "engine::topology::recover::tests::staging_path_kill_child";
-
 #[test]
 #[ignore = "spawned as a subprocess by the staging-path kill witness"]
 fn staging_path_kill_child() {
@@ -18715,354 +6950,6 @@ fn staging_path_kill_child() {
             .map(progress_shape)
             .collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn a_kill_before_the_proposals_pin_leaves_a_picked_staging_worktree_the_next_resume_reclaims_and_the_candidate_integrates()
- {
-    use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
-    use crate::workspace_manager::fixture::{died_by_abort, git, run_kill_child_within};
-
-    let tag = "kill-before-prepared-pin";
-    let fixture = Fixture::build(
-        tag,
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (_planted, head) = plant_stale_queued_candidate(&fixture);
-    let planted = durable_kinds(&fixture).len();
-    let Some(status) = run_kill_child_within(
-        STAGING_PATH_KILL_CHILD,
-        &[
-            ("UPSTROKE_TEST_KILL_ROOT", fixture.root.as_os_str()),
-            (
-                "UPSTROKE_TEST_KILL_COORDINATE",
-                std::ffi::OsStr::new("before-prepared-pin"),
-            ),
-        ],
-        KILL_CHILD_BOUND,
-    ) else {
-        panic!(
-            "{tag}: the kill child armed before the proposal's pin did not end within \
-             {KILL_CHILD_BOUND:?}, and was killed and reaped"
-        );
-    };
-    assert!(
-        died_by_abort(&status),
-        "{tag}: the child did not die by the kill before the proposal's pin: {status:?}"
-    );
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed"],
-        "{tag}: the staging path records nothing before its pin"
-    );
-    let manager = fixture.manager();
-    let slot =
-        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
-    let staging = manager.slot_path(&slot);
-    assert!(
-        staging.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: R10: the staging worktree and its intent stand"
-    );
-    let proposal = git(&staging, &["rev-parse", "HEAD"]);
-    assert_eq!(
-        git(&fixture.repo_root, &["rev-parse", &format!("{proposal}^")]),
-        head.0,
-        "{tag}: the pick completed: the staging worktree's head is the proposal on the moved head"
-    );
-    assert_eq!(
-        ref_target(
-            &fixture,
-            crate::engine::topology::integrate::prepared_pin_ref(
-                RUN_ID,
-                crate::topology::events::SequenceId(1)
-            )
-            .as_str()
-        ),
-        None,
-        "{tag}: and no prepared pin names it"
-    );
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "{tag}: the run lock went with the dead process"
-    );
-
-    let (_, handle) = resume_with_real_refs(&fixture, &harness())
-        .expect("the resume reclaims the picked staging worktree rather than refusing");
-    assert_staging_residue_reclaimed(&fixture, &staging, &handle);
-    drop(handle);
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&proposal),
-        "{tag}: the unpinned proposal commit is left to Git"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert_the_candidate_integrates_under_the_next_sequence_on_the_moved_head(
-        &fixture, &driven, &head, tag,
-    );
-}
-
-fn kill_the_staging_path(fixture: &Fixture, coordinate: &str, tag: &str) -> usize {
-    use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
-    use crate::workspace_manager::fixture::{died_by_abort, run_kill_child_within};
-
-    let planted = durable_kinds(fixture).len();
-    let Some(status) = run_kill_child_within(
-        STAGING_PATH_KILL_CHILD,
-        &[
-            ("UPSTROKE_TEST_KILL_ROOT", fixture.root.as_os_str()),
-            (
-                "UPSTROKE_TEST_KILL_COORDINATE",
-                std::ffi::OsStr::new(coordinate),
-            ),
-        ],
-        KILL_CHILD_BOUND,
-    ) else {
-        panic!(
-            "{tag}: the kill child armed at `{coordinate}` did not end within \
-             {KILL_CHILD_BOUND:?}, and was killed and reaped"
-        );
-    };
-    assert!(
-        died_by_abort(&status),
-        "{tag}: the child did not die by the kill at `{coordinate}`: {status:?}"
-    );
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "{tag}: the run lock went with the dead process"
-    );
-    planted
-}
-
-fn a_kill_between_the_staging_intent_and_its_worktree_leaves_an_intent_the_next_resume_reclaims(
-    coordinate: &str,
-    site: EffectSiteId,
-    tag: &str,
-) {
-    let fixture = Fixture::build(
-        tag,
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (_planted, head) = plant_stale_queued_candidate(&fixture);
-    let planted = kill_the_staging_path(&fixture, coordinate, tag);
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed"],
-        "{tag}: the staging path records nothing before its verification starts"
-    );
-    let manager = fixture.manager();
-    let slot =
-        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
-    let staging = manager.slot_path(&slot);
-    assert_eq!(
-        manager.intents().expect("intents"),
-        vec![slot.clone()],
-        "{tag}: R10: the staging intent is durable, and it is the only intent"
-    );
-    assert!(
-        !staging.exists() && !registered_with_git(&manager, &staging),
-        "{tag}: and no staging worktree was added for it, nor registered"
-    );
-    assert_eq!(
-        ref_target(
-            &fixture,
-            crate::engine::topology::integrate::prepared_pin_ref(
-                RUN_ID,
-                crate::topology::events::SequenceId(1)
-            )
-            .as_str()
-        ),
-        None,
-        "{tag}: no prepared pin exists"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed)).recording_durability();
-    let (recovered, handle) = resume_with_real_refs_hooked(&fixture, &mut hooks)
-        .expect("the resume reclaims the staging intent rather than refusing");
-    assert_eq!(recovered.interrupted, 0, "{tag}: nothing is in flight");
-    assert_staging_residue_reclaimed(&fixture, &staging, &handle);
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for phase in [HookPhase::Before, HookPhase::After] {
-            assert!(
-                seen.observed(EffectSiteId::Worktree(WorktreeSite::RemoveStaging), phase)
-                    && seen.observed(
-                        EffectSiteId::Worktree(WorktreeSite::RemoveStagingIntent),
-                        phase
-                    ),
-                "{tag}: the reclaim went through the staging slot's own funnels ({phase})"
-            );
-        }
-        for own in [
-            EffectSiteId::Worktree(WorktreeSite::WriteStagingIntent),
-            EffectSiteId::Worktree(WorktreeSite::AddStaging),
-            EffectSiteId::Ref(RefSite::PinPrepared),
-        ] {
-            assert!(
-                !seen.observed(own, HookPhase::Before),
-                "{tag}: the recovery performs no `{own}` of its own"
-            );
-        }
-    }
-    drop(handle);
-    assert_replays_twice_equal(&fixture, tag);
-
-    let driven = drive_hooked(&fixture, &DriveSeams::default(), 1, &mut hooks);
-    assert_the_candidate_integrates_under_the_next_sequence_on_the_moved_head(
-        &fixture, &driven, &head, tag,
-    );
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(site, phase),
-            "{tag}: the next step performs `{site}` ({phase}) from the prefix in which nothing \
-             was performed"
-        );
-    }
-}
-
-#[test]
-fn a_kill_after_the_staging_intent_leaves_an_intent_the_next_resume_reclaims_and_the_candidate_integrates()
- {
-    a_kill_between_the_staging_intent_and_its_worktree_leaves_an_intent_the_next_resume_reclaims(
-        "after-staging-intent",
-        EffectSiteId::Worktree(WorktreeSite::WriteStagingIntent),
-        "kill-after-staging-intent",
-    );
-}
-
-#[test]
-fn a_kill_before_the_staging_worktree_is_added_leaves_an_intent_the_next_resume_reclaims_and_the_candidate_integrates()
- {
-    a_kill_between_the_staging_intent_and_its_worktree_leaves_an_intent_the_next_resume_reclaims(
-        "before-staging-add",
-        EffectSiteId::Worktree(WorktreeSite::AddStaging),
-        "kill-before-staging-add",
-    );
-}
-
-#[test]
-fn a_kill_after_the_proposals_pin_leaves_a_pinned_staging_worktree_the_next_resume_reclaims_with_its_pin_and_the_candidate_integrates()
- {
-    use crate::workspace_manager::fixture::git;
-
-    let tag = "kill-after-prepared-pin";
-    let fixture = Fixture::build(
-        tag,
-        Damage {
-            two_tasks: true,
-            ..Damage::default()
-        },
-    );
-    let (_planted, head) = plant_stale_queued_candidate(&fixture);
-    let planted = kill_the_staging_path(&fixture, "after-prepared-pin", tag);
-    assert_eq!(
-        kinds_after(&fixture, planted),
-        vec!["run_resumed"],
-        "{tag}: the pin precedes the verification's start, so nothing durable records the \
-         sequence"
-    );
-    let manager = fixture.manager();
-    let slot =
-        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
-    let staging = manager.slot_path(&slot);
-    assert!(
-        staging.is_dir() && manager.intents().expect("intents").contains(&slot),
-        "{tag}: R10: the staging worktree and its intent stand"
-    );
-    let proposal = git(&staging, &["rev-parse", "HEAD"]);
-    assert_eq!(
-        git(&fixture.repo_root, &["rev-parse", &format!("{proposal}^")]),
-        head.0,
-        "{tag}: the pick completed: the staging worktree's head is the proposal on the moved head"
-    );
-    let pin = crate::engine::topology::integrate::prepared_pin_ref(
-        RUN_ID,
-        crate::topology::events::SequenceId(1),
-    );
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()),
-        Some(proposal.clone()),
-        "{tag}: R12: the prepared pin names the proposal"
-    );
-    assert!(
-        !crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&proposal),
-        "{tag}: and keeps it reachable"
-    );
-
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed)).recording_durability();
-    let (recovered, handle) = resume_with_real_refs_hooked(&fixture, &mut hooks)
-        .expect("the resume reclaims the pinned staging worktree rather than refusing");
-    assert_eq!(recovered.interrupted, 0, "{tag}: nothing is in flight");
-    assert_staging_residue_reclaimed(&fixture, &staging, &handle);
-    assert_eq!(
-        ref_target(&fixture, pin.as_str()),
-        None,
-        "{tag}: the orphan pin at the next sequence is deleted, so the sequence can take the name"
-    );
-    {
-        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
-        for phase in [HookPhase::Before, HookPhase::After] {
-            assert!(
-                seen.observed(EffectSiteId::Ref(RefSite::DeletePreparedPin), phase),
-                "{tag}: the pin's deletion went through its own funnel ({phase})"
-            );
-            assert!(
-                seen.observed(EffectSiteId::Worktree(WorktreeSite::RemoveStaging), phase)
-                    && seen.observed(
-                        EffectSiteId::Worktree(WorktreeSite::RemoveStagingIntent),
-                        phase
-                    ),
-                "{tag}: and the reclaim through the staging slot's ({phase})"
-            );
-        }
-        for own in [
-            EffectSiteId::Ref(RefSite::PinPrepared),
-            EffectSiteId::Worktree(WorktreeSite::WriteStagingIntent),
-            EffectSiteId::Worktree(WorktreeSite::AddStaging),
-        ] {
-            assert!(
-                !seen.observed(own, HookPhase::Before),
-                "{tag}: the recovery performs no `{own}` of its own"
-            );
-        }
-    }
-    drop(handle);
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .contains(&proposal)
-            && object_present(&fixture, &proposal),
-        "{tag}: the unpinned proposal commit is left to Git, neither adopted nor deleted"
-    );
-    assert_replays_twice_equal(&fixture, tag);
-
-    let driven = drive_hooked(&fixture, &DriveSeams::default(), 1, &mut hooks);
-    assert_the_candidate_integrates_under_the_next_sequence_on_the_moved_head(
-        &fixture, &driven, &head, tag,
-    );
-    for phase in [HookPhase::Before, HookPhase::After] {
-        assert!(
-            observed
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .observed(EffectSiteId::Ref(RefSite::PinPrepared), phase),
-            "{tag}: the next step pins its own proposal ({phase})"
-        );
-    }
 }
 
 /// Beta's candidate queued at the base, unmerged, so that a second lineage
@@ -19107,266 +6994,6 @@ fn plant_queued_beta(fixture: &Fixture) -> crate::topology::events::CandidateRef
         ],
     );
     candidate
-}
-
-/// A lineage member's prepared candidate: it widens its lineage by the region
-/// its diff touched and takes no lease of its own.
-fn lineage_candidate_prepared(
-    fixture: &Fixture,
-    key: TaskKey,
-    root: TaskKey,
-    commit: &CommitSha,
-    tree: &CommitSha,
-    names: &crate::engine::topology::candidate::CandidateNames,
-    paths: &[&str],
-) -> TopologyEventBody {
-    let first = paths.first().expect("a candidate touches a path");
-    let TopologyEventBody::CandidatePrepared { mut data } =
-        candidate_prepared_for(fixture, key, commit, tree, names, first)
-    else {
-        panic!("candidate_prepared_for builds a candidate_prepared")
-    };
-    let region = PathSet::Prefixes {
-        paths: paths
-            .iter()
-            .map(|path| GitPath((*path).to_owned()))
-            .collect(),
-    };
-    data.actual_paths = region.clone();
-    data.lease_effect = crate::topology::events::CandidateLeaseEffect::WidensLineage {
-        root,
-        paths: region,
-    };
-    TopologyEventBody::CandidatePrepared { data }
-}
-
-/// A commit on `parent` editing several files: `commit_on` for more than one.
-fn commit_editing(
-    fixture: &Fixture,
-    parent: &str,
-    files: &[(&str, &str)],
-    message: &str,
-) -> CommitSha {
-    use crate::workspace_manager::fixture::{git, write_file};
-    let repo = &fixture.repo_root;
-    for (file, content) in files {
-        write_file(&repo.join(file), content.as_bytes());
-        git(repo, &["add", "--", file]);
-    }
-    let tree = git(repo, &["write-tree"]);
-    let commit = git(repo, &["commit-tree", &tree, "-p", parent, "-m", message]);
-    for (file, _) in files {
-        git(repo, &["rm", "-q", "-f", "--", file]);
-    }
-    CommitSha(commit)
-}
-
-/// Two lineages at runtime, overlapping on one path: the younger lineage's
-/// repair has already queued its candidate when the older lineage's repair has
-/// not started. The loop dispatches the older repair first (the younger
-/// candidate is queued but ineligible behind the older lineage it overlaps),
-/// publishes the older lineage, and only then the younger — lineage order,
-/// not queue position.
-#[test]
-fn two_lineages_publish_in_lineage_order_and_the_younger_candidate_waits_behind_the_older() {
-    use crate::workspace_manager::fixture::git;
-
-    let fixture = Fixture::two_tasks("two-lineages");
-    let alpha = plant_queued_candidate(&fixture);
-    let beta = plant_queued_beta(&fixture);
-    let base = fixture.base_sha.clone();
-
-    let reject =
-        |candidate: &crate::topology::events::CandidateRef, sequence: u32, contended: &[&str]| {
-            let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-            let fold = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
-            let paths = PathSet::Prefixes {
-                paths: contended
-                    .iter()
-                    .map(|path| GitPath((*path).to_owned()))
-                    .collect(),
-            };
-            let rejection = crate::engine::topology::repair::merge_rejected(
-                &fold,
-                &FixedIds,
-                candidate,
-                base.clone(),
-                crate::topology::events::SequenceId(sequence),
-                crate::topology::events::RejectionDisposition::Conflict {
-                    paths: paths.clone(),
-                },
-                paths,
-            )
-            .expect("the conflict registers a repair");
-            assert!(
-                matches!(
-                    rejection.repair.admission,
-                    crate::topology::events::SpawnAdmission::Runnable
-                ),
-                "sequence {sequence}: the first repair of a lineage is runnable"
-            );
-            append_events(
-                &fixture,
-                &[TopologyEventBody::MergeRejected {
-                    data: Box::new(rejection.clone()),
-                }],
-            );
-            rejection
-        };
-    // Both conflicts contend `shared.txt`, so the two lineage regions overlap
-    // and the younger lineage's candidate, which touches it, queues behind the
-    // older lineage.
-    let rejection_a = reject(&alpha.candidate, 0, &["candidate.txt", "shared.txt"]);
-    let repair_a = rejection_a.repair.key;
-    let rejection_b = reject(&beta, 1, &["other.txt", "shared.txt"]);
-    let repair_b = rejection_b.repair.key;
-    assert!(
-        repair_a < repair_b,
-        "the older lineage's repair registered first"
-    );
-
-    // The younger lineage's repair already ran to a candidate.
-    let repaired_b = commit_editing(
-        &fixture,
-        base.as_str(),
-        &[
-            ("other.txt", "another task, repaired\n"),
-            ("shared.txt", "the younger lineage's resolution\n"),
-        ],
-        "upstroke: task 3 attempt 1",
-    );
-    let tree_b = CommitSha(git(
-        &fixture.repo_root,
-        &["rev-parse", &format!("{repaired_b}^{{tree}}")],
-    ));
-    let names_b = crate::engine::topology::candidate::CandidateNames::of(RUN_ID, repair_b, GEN);
-    for refname in [&names_b.prepared_ref, &names_b.candidate_ref] {
-        git(
-            &fixture.repo_root,
-            &["update-ref", refname.as_str(), repaired_b.as_str()],
-        );
-    }
-    let candidate_b = crate::topology::events::CandidateRef {
-        key: repair_b,
-        generation: GEN,
-        commit_sha: repaired_b.clone(),
-        candidate_ref: names_b.candidate_ref.clone(),
-    };
-    append_events(
-        &fixture,
-        &[
-            repair_dispatched_in(&rejection_b, repair_b, GEN, BETA),
-            repair_attempt_started(repair_b, 1),
-            lineage_candidate_prepared(
-                &fixture,
-                repair_b,
-                BETA,
-                &repaired_b,
-                &tree_b,
-                &names_b,
-                &["other.txt", "shared.txt"],
-            ),
-            TopologyEventBody::TaskCandidateCreated {
-                data: crate::topology::events::TaskCandidateCreated {
-                    candidate: candidate_b,
-                },
-            },
-        ],
-    );
-    let before = replayed(&fixture);
-    assert!(
-        before
-            .queue()
-            .expect("started")
-            .get(repair_b, GEN)
-            .is_some(),
-        "the younger lineage's candidate is queued"
-    );
-    assert!(
-        before.eligible_integration_candidate().is_none(),
-        "and ineligible: it overlaps the older lineage's region, and that lineage has no \
-         candidate yet"
-    );
-
-    let driven = drive(&fixture, &DriveSeams::default(), 3);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled {
-                key,
-                accepted: true,
-                ..
-            })) if *key == repair_a
-        ),
-        "step 1 dispatches the older lineage's repair rather than integrating the younger's \
-         queued candidate: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Integrated {
-                key,
-                sequence: crate::topology::events::SequenceId(2),
-                ..
-            })) if *key == repair_a
-        ),
-        "step 2 publishes the older lineage: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(2),
-            Some(Ok(Progress::Integrated {
-                key,
-                sequence: crate::topology::events::SequenceId(3),
-                ..
-            })) if *key == repair_b
-        ),
-        "step 3 publishes the younger, re-verified onto the head the older left: {:?}",
-        driven.progress
-    );
-    let merged: Vec<(
-        u32,
-        Vec<TaskKey>,
-        crate::topology::events::MergeLeaseRelease,
-    )> = driven
-        .log
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::TaskMerged { data } => Some((
-                data.sequence.0,
-                data.satisfies.clone(),
-                data.lease_release.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        merged,
-        vec![
-            (
-                2,
-                vec![ALPHA, repair_a],
-                crate::topology::events::MergeLeaseRelease::Lineage { root: ALPHA },
-            ),
-            (
-                3,
-                vec![BETA, repair_b],
-                crate::topology::events::MergeLeaseRelease::Lineage { root: BETA },
-            ),
-        ],
-        "each publication satisfies its lineage's closure and releases its lineage lease, \
-         in lineage order"
-    );
-    let fold = replayed(&fixture);
-    for key in [ALPHA, BETA, repair_a, repair_b] {
-        assert_eq!(fold.task_state(key), Some(TaskState::Merged), "task {key}");
-    }
-    assert!(!fold.leases().expect("started").any_candidate_or_lineage());
-    assert!(fold.queue().expect("started").is_empty());
-    assert!(driven.invocations_balance);
-    assert_eq!(driven.entitlements_held, 0);
 }
 
 fn with_live_run<R>(
@@ -19465,26 +7092,6 @@ fn finished_events(log: &[TopologyEvent]) -> Vec<RunFinished4> {
         .collect()
 }
 
-fn refuses_end(fold: &TopologyFold, outcome: RunOutcome, halted_at: Option<TaskKey>) -> String {
-    let refused = fold
-        .plan_transition(&event(run_finished(outcome.clone(), halted_at)))
-        .expect_err("the fold refuses this end");
-    assert!(
-        matches!(
-            refused,
-            crate::topology::fold::FoldError::OutcomeMismatch { .. }
-        ),
-        "`run_finished({outcome:?})` is refused as an outcome mismatch and not as anything else: \
-         {refused}"
-    );
-    refused.to_string()
-}
-
-fn accepts_end(fold: &TopologyFold, outcome: RunOutcome, halted_at: Option<TaskKey>) {
-    fold.plan_transition(&event(run_finished(outcome.clone(), halted_at)))
-        .unwrap_or_else(|error| panic!("`run_finished({outcome:?})` is the derived end: {error}"));
-}
-
 fn parked_settlement(attempt: u32, question: &str) -> TopologyEventBody {
     attempt_finished(
         attempt,
@@ -19503,64 +7110,6 @@ fn parked_settlement(attempt: u32, question: &str) -> TopologyEventBody {
             lease: LeaseDisposition::PredictedReleased,
         },
     )
-}
-
-#[test]
-fn closure_refuses_an_in_flight_generation_and_an_unresolved_transaction_before_any_append() {
-    use crate::engine::topology::closure;
-
-    let in_flight = Fixture::build(
-        "closure-in-flight",
-        Damage {
-            extra: vec![dispatched(), attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let fold = replayed(&in_flight);
-    let shapes = closure::unclosable(&fold);
-    assert!(
-        shapes.len() == 1 && shapes[0].contains("is in flight"),
-        "an attempt started and never settled is the in-flight shape: {shapes:?}"
-    );
-    let text = closure::refuse_unclosable(&fold)
-        .expect_err("closure refuses a log with an attempt in flight")
-        .to_string();
-    assert!(
-        text.contains("is in flight")
-            && text.contains("PR11")
-            && text.contains("nothing was appended"),
-        "{text}"
-    );
-
-    let mut trace = crate::topology::census::tests::deferred_verification_trace();
-    let outage = trace
-        .pop()
-        .expect("the trace ends in the outage that deferred the candidate");
-    assert!(
-        matches!(
-            outage.body,
-            TopologyEventBody::MergeVerificationUnavailable { .. }
-        ),
-        "{:?}",
-        outage.body.kind()
-    );
-    let unresolved = TopologyFold::replay(crate::topology::census::tests::inputs(), &trace)
-        .expect("a verification started and never settled replays");
-    assert!(unresolved.transaction().is_some());
-    let shapes = closure::unclosable(&unresolved);
-    assert!(
-        shapes.len() == 1 && shapes[0].contains("is unresolved"),
-        "a verification started and never settled is the unresolved-transaction shape: {shapes:?}"
-    );
-    let text = closure::refuse_unclosable(&unresolved)
-        .expect_err("closure refuses a log with an integration sequence open")
-        .to_string();
-    assert!(
-        text.contains("is unresolved")
-            && text.contains("PR11")
-            && text.contains("nothing was appended"),
-        "{text}"
-    );
 }
 
 #[test]
@@ -19731,723 +7280,6 @@ fn a_budget_stopped_run_with_a_retained_generation_is_closed_run_ending_and_ends
     );
 }
 
-#[test]
-fn a_live_worktree_missing_close_reclaims_the_generations_worktree_and_intent() {
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("closure-live-close-scrub");
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-
-    with_live_run(
-        &fixture,
-        &harness,
-        Ceiling::unlimited(),
-        &adapters,
-        |run, seams, hooks| {
-            let first = run.step(seams, hooks).expect("the first attempt settles");
-            assert!(
-                matches!(
-                    first,
-                    Progress::Settled {
-                        accepted: false,
-                        ..
-                    }
-                ),
-                "{first:?}"
-            );
-            assert!(run.fold().ready_retry(ALPHA), "the generation is retained");
-            assert!(worktree.exists());
-
-            let git_file = std::fs::read_to_string(worktree.join(".git"))
-                .expect("a linked worktree's .git file");
-            let git_dir = PathBuf::from(
-                git_file
-                    .trim()
-                    .strip_prefix("gitdir: ")
-                    .expect("the .git file names the worktree's git dir"),
-            );
-            crate::workspace_manager::fixture::write_file(&git_dir.join("index.lock"), b"");
-
-            let second = run
-                .step(seams, hooks)
-                .expect("the retry finds the residue and closes");
-            assert_eq!(
-                second,
-                Progress::GenerationClosed { key: ALPHA },
-                "the verification fails and the generation closes instead of retrying"
-            );
-            assert!(
-                !worktree.exists(),
-                "the live `Close` arm removes the closed generation's worktree (R9: pruned, \
-                 forced, with its administrative residue)"
-            );
-            assert!(
-                !manager.intents().expect("intents").contains(&slot),
-                "and its durable intent, which `G4G` measured still present after a live close"
-            );
-            let closed =
-                closed_generations(&TopologyFold::parse_log(&fixture.log_bytes()).expect("parses"));
-            assert_eq!(closed.len(), 1);
-            assert_eq!(
-                closed[0].reason,
-                crate::topology::events::GenerationCloseReason::WorktreeMissing
-            );
-
-            let third = run
-                .step(seams, hooks)
-                .expect("the next iteration dispatches afresh");
-            assert!(
-                matches!(third, Progress::Settled { key: ALPHA, .. }),
-                "{third:?}"
-            );
-        },
-    );
-    let dispatches: Vec<u32> = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("parses")
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::TaskDispatched { data } => Some(data.generation.0),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        dispatches,
-        vec![0, 1],
-        "a closed generation is never recreated; the next attempt opens generation 1 in its \
-         own slot"
-    );
-}
-
-#[test]
-fn over_budget_prefix_without_budget_exceeded_is_not_ending() {
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::build(
-        "closure-over-budget",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-    let before = replayed(&fixture);
-    assert!(before.ready(ALPHA) && before.structurally_admissible());
-    assert!(before.budget_stop().is_none());
-    assert_eq!(
-        before.derived_outcome(),
-        DerivedOutcome::NotEnding,
-        "whatever the (unmodeled) spend, a state with admissible work and no \
-         `budget_exceeded` is not ending"
-    );
-    let text = refuses_end(&before, RunOutcome::BudgetExceeded, None);
-    assert!(text.contains("not ending"), "{text}");
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            run_ceiling_usd: Some(0.000_001),
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(driven.progress.first(), Some(Ok(Progress::BudgetExceeded))),
-        "the ceiling refuses alpha's next spawn and records it before any effect: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::BudgetExceeded,
-                closed: 0,
-                ..
-            }))
-        ),
-        "with the record durable, closure ends the run for budget: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(driven.progress.get(2), Some(Err(error)) if error.to_string().contains("already finished as `budget exceeded`")),
-        "{:?}",
-        driven.progress
-    );
-    let kinds = durable_kinds(&fixture);
-    assert_eq!(
-        &kinds[kinds.len() - 2..],
-        ["budget_exceeded", "run_finished"],
-        "`budget_exceeded` precedes the budget-driven end: {kinds:?}"
-    );
-    assert!(driven.runs.is_empty(), "nothing spawned after the stop");
-    assert_eq!(driven.entitlements_held, 0);
-}
-
-#[test]
-fn run_finished_complete_refused_with_queued_candidate() {
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::healthy("closure-queued-candidate");
-    let planted = plant_queued_candidate(&fixture);
-    let fold = replayed(&fixture);
-    assert!(
-        fold.integration_admissible(),
-        "the queued candidate is eligible"
-    );
-    assert_eq!(fold.derived_outcome(), DerivedOutcome::NotEnding);
-    let text = refuses_end(&fold, RunOutcome::Complete, None);
-    assert!(
-        text.contains("complete") && text.contains("not ending"),
-        "{text}"
-    );
-    refuses_end(&fold, RunOutcome::Parked, None);
-
-    let driven = drive(&fixture, &DriveSeams::default(), 3);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Integrated { key: ALPHA, .. }))
-        ),
-        "the loop integrates the queued candidate rather than ending: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Complete,
-                closed: 0,
-                ..
-            }))
-        ),
-        "and ends Complete once the queue is empty and every task terminal: {:?}",
-        driven.progress
-    );
-    assert_eq!(
-        ref_target(&fixture, planted.candidate.candidate_ref.as_str()),
-        None,
-        "Complete finalization prunes the candidates ref (R11)"
-    );
-    assert!(report_of(&fixture).retained_candidates.is_empty());
-    assert_eq!(finished_events(&driven.log).len(), 1);
-}
-
-#[test]
-fn run_finished_parked_refused_with_admissible_work() {
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::two_tasks("closure-parked-admissible");
-    append_events(
-        &fixture,
-        &[
-            dispatched(),
-            attempt_started_in(&fixture, 1),
-            parked_settlement(1, "q-alpha-parked"),
-        ],
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(fold.task_state(ALPHA), Some(TaskState::AwaitingInput));
-    assert!(fold.questions_open() && fold.ready(BETA));
-    assert_eq!(fold.derived_outcome(), DerivedOutcome::NotEnding);
-    let text = refuses_end(&fold, RunOutcome::Parked, None);
-    assert!(
-        text.contains("parked") && text.contains("not ending"),
-        "{text}"
-    );
-    refuses_end(&fold, RunOutcome::Complete, None);
-
-    let driven = drive(&fixture, &DriveSeams::default(), 1);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Settled { key: BETA, .. }))
-        ),
-        "the open question parks alpha alone; beta runs: {:?}",
-        driven.progress
-    );
-    assert!(
-        finished_events(&driven.log).is_empty(),
-        "nothing ended the run while work was admissible"
-    );
-}
-
-#[test]
-fn run_finished_parked_or_complete_refused_while_deferred_items_exist() {
-    use crate::engine::topology::select::Ceiling;
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::healthy("closure-deferred-task");
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::rate_limiting();
-    with_live_run(
-        &fixture,
-        &harness,
-        Ceiling::unlimited(),
-        &adapters,
-        |run, seams, hooks| {
-            let first = run.step(seams, hooks).expect("the outage defers alpha");
-            assert!(
-                matches!(
-                    first,
-                    Progress::Settled {
-                        accepted: false,
-                        spent_attempt: false,
-                        ..
-                    }
-                ),
-                "{first:?}"
-            );
-            let fold = run.fold();
-            assert_eq!(fold.task_state(ALPHA), Some(TaskState::Deferred));
-            assert!(fold.backoff_pending());
-            assert_eq!(fold.derived_outcome(), DerivedOutcome::NotEnding);
-            refuses_end(fold, RunOutcome::Complete, None);
-            refuses_end(fold, RunOutcome::Parked, None);
-
-            let second = run.step(seams, hooks).expect("the loop sleeps the backoff");
-            assert!(
-                matches!(second, Progress::Waited { round: 1, .. }),
-                "a deferred task with neither a halt nor a budget stop wakes, it does not close: \
-                 {second:?}"
-            );
-            assert!(
-                finished_events(&TopologyFold::parse_log(&fixture.log_bytes()).expect("parses"))
-                    .is_empty()
-            );
-        },
-    );
-
-    let fixture = Fixture::two_tasks("closure-deferred-candidate");
-    plant_stale_verification(&fixture);
-    append_events(
-        &fixture,
-        &[TopologyEventBody::MergeVerificationUnavailable {
-            data: crate::topology::events::MergeVerificationUnavailable {
-                sequence: crate::topology::events::SequenceId(1),
-                cause: crate::topology::events::UnavailableCause::Infrastructure {
-                    kind: crate::topology::events::InfrastructureKind::RunnerSpawnFailure,
-                },
-                outcome: crate::topology::events::UnavailableOutcome::Deferred { defers: 1 },
-                reviews: Vec::new(),
-            },
-        }],
-    );
-    let fold = replayed(&fixture);
-    assert!(
-        fold.queue()
-            .expect("started")
-            .entries()
-            .iter()
-            .any(|entry| entry.verification_deferred),
-        "the candidate is verification-deferred"
-    );
-    assert!(fold.backoff_pending() && !fold.integration_admissible());
-    assert_eq!(fold.derived_outcome(), DerivedOutcome::NotEnding);
-    refuses_end(&fold, RunOutcome::Complete, None);
-    refuses_end(&fold, RunOutcome::Parked, None);
-    let observed = ledger::observe(
-        &fold,
-        &replayed_with_events(&fixture).1,
-        &ledger::PhysicalInventory::default(),
-        &ledger::ProcessLocal::default(),
-    );
-    assert_eq!(
-        observed
-            .observation(Row::R14)
-            .and_then(|observation| observation.part("verification_defers")),
-        Some(Fact::Present(1)),
-        "R14's verification-defer counter is the candidate's, consumed once here"
-    );
-}
-
-#[test]
-fn run_finished_halted_and_budget_exceeded_accepted_with_deferred_items() {
-    use crate::engine::topology::select::Ceiling;
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::two_tasks("closure-halted-deferred");
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let (_, mut handle) = resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-        .expect("the started run resumes");
-    plant_live(
-        &fixture,
-        &mut handle,
-        vec![
-            dispatched(),
-            attempt_started_in(&fixture, 1),
-            attempt_finished(
-                1,
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Deferred {
-                        defers: 1,
-                        reason: "the pool was exhausted".to_owned(),
-                    },
-                    lease: LeaseDisposition::PredictedReleased,
-                },
-            ),
-            for_task(BETA, "beta", dispatched()),
-            for_task(BETA, "beta", attempt_started_in(&fixture, 1)),
-            for_task(
-                BETA,
-                "beta",
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Failed {
-                            halts_run: true,
-                            reason: "the ladder ran out".to_owned(),
-                        },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ),
-        ],
-        &mut hooks,
-    );
-    {
-        let fold = &handle.fold;
-        assert_eq!(fold.task_state(ALPHA), Some(TaskState::Deferred));
-        assert!(
-            fold.backoff_pending(),
-            "the deferral is pending in the live epoch: nothing woke it"
-        );
-        assert_eq!(fold.halted_at(), Some(BETA));
-        assert_eq!(
-            fold.derived_outcome(),
-            DerivedOutcome::Ending(RunOutcome::Halted),
-            "a halting settlement yields Halted whatever is deferred"
-        );
-        accepts_end(fold, RunOutcome::Halted, Some(BETA));
-        refuses_end(fold, RunOutcome::Parked, None);
-        refuses_end(fold, RunOutcome::Complete, None);
-        refuses_end(fold, RunOutcome::BudgetExceeded, None);
-    }
-    let seams = DriveSeams::default();
-    let runner = driven_runner(&seams);
-    let driven = drive_handle(&fixture, handle, &seams, 2, &runner, &mut hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Halted,
-                closed: 0,
-                ..
-            }))
-        ),
-        "the loop's first selection, with alpha still deferred, is the halted closure: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(driven.progress.get(1), Some(Err(error)) if error.to_string().contains("already finished as `halted`")),
-        "{:?}",
-        driven.progress
-    );
-    let ends = finished_events(&driven.log);
-    assert_eq!(ends.len(), 1);
-    assert_eq!(
-        (ends[0].outcome.clone(), ends[0].halted_at),
-        (RunOutcome::Halted, Some(BETA))
-    );
-    assert_eq!(
-        replayed(&fixture).task_state(ALPHA),
-        Some(TaskState::Deferred),
-        "the deferral is void with the halted run, not woken by it"
-    );
-
-    let fixture = Fixture::two_tasks("closure-budget-deferred");
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::rate_limiting();
-    with_live_run(
-        &fixture,
-        &harness,
-        Ceiling {
-            run_usd: Some(0.2),
-            task_usd: None,
-        },
-        &adapters,
-        |run, seams, hooks| {
-            let first = run.step(seams, hooks).expect("the outage defers alpha");
-            assert!(
-                matches!(first, Progress::Settled { key: ALPHA, .. }),
-                "{first:?}"
-            );
-            assert_eq!(run.fold().task_state(ALPHA), Some(TaskState::Deferred));
-            let second = run.step(seams, hooks).expect("the ceiling refuses beta");
-            assert!(matches!(second, Progress::BudgetExceeded), "{second:?}");
-            let fold = run.fold();
-            assert!(fold.backoff_pending(), "the deferral is still pending");
-            assert_eq!(
-                fold.derived_outcome(),
-                DerivedOutcome::Ending(RunOutcome::BudgetExceeded),
-                "pending backoff never blocks BudgetExceeded once common holds"
-            );
-            accepts_end(fold, RunOutcome::BudgetExceeded, None);
-            refuses_end(fold, RunOutcome::Parked, None);
-            refuses_end(fold, RunOutcome::Complete, None);
-            let third = run
-                .step(seams, hooks)
-                .expect("closure ends the run for budget");
-            assert!(
-                matches!(
-                    third,
-                    Progress::Finished {
-                        outcome: RunOutcome::BudgetExceeded,
-                        closed: 0,
-                        ..
-                    }
-                ),
-                "{third:?}"
-            );
-            assert_eq!(
-                run.fold().task_state(ALPHA),
-                Some(TaskState::Deferred),
-                "step (5b) appends nothing for a deferred item: it stays resumably_open"
-            );
-        },
-    );
-    let ends = finished_events(&TopologyFold::parse_log(&fixture.log_bytes()).expect("parses"));
-    assert_eq!(ends.len(), 1);
-    assert_eq!(ends[0].outcome, RunOutcome::BudgetExceeded);
-
-    let fresh = Arc::new(Mutex::new(HookHarness::new()));
-    let (_, handle) =
-        resume_with_real_refs(&fixture, &fresh).expect("a budget-stopped run resumes");
-    assert_eq!(handle.fold.task_state(ALPHA), Some(TaskState::Pending));
-    assert!(handle.fold.budget_stop().is_none());
-
-    let fixture = Fixture::two_tasks("closure-halted-verification-deferred");
-    let planted = plant_queued_candidate(&fixture);
-    let mut hooks = HarnessTopologyHooks::new(Arc::new(Mutex::new(HookHarness::new())));
-    let (_, mut handle) = resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-        .expect("the started run resumes");
-    let pin = plant_live_verification_deferral(&fixture, &mut handle, &planted, &mut hooks);
-    plant_live(
-        &fixture,
-        &mut handle,
-        vec![
-            for_task(BETA, "beta", dispatched()),
-            for_task(BETA, "beta", attempt_started_in(&fixture, 1)),
-            for_task(
-                BETA,
-                "beta",
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Failed {
-                            halts_run: true,
-                            reason: "the ladder ran out".to_owned(),
-                        },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ),
-        ],
-        &mut hooks,
-    );
-    {
-        let fold = &handle.fold;
-        assert!(
-            verification_deferred(fold),
-            "the candidate is verification-deferred live"
-        );
-        assert!(fold.backoff_pending() && fold.halted_at() == Some(BETA));
-        assert_eq!(
-            fold.derived_outcome(),
-            DerivedOutcome::Ending(RunOutcome::Halted),
-            "a halting settlement yields Halted with a verification deferred"
-        );
-        accepts_end(fold, RunOutcome::Halted, Some(BETA));
-        refuses_end(fold, RunOutcome::Complete, None);
-        refuses_end(fold, RunOutcome::Parked, None);
-    }
-    let seams = DriveSeams::default();
-    let runner = driven_runner(&seams);
-    let driven = drive_handle(&fixture, handle, &seams, 2, &runner, &mut hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Halted,
-                closed: 0,
-                ..
-            }))
-        ),
-        "the halted closure finishes over a verification-deferred candidate: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(driven.progress.get(1), Some(Err(error)) if error.to_string().contains("already finished as `halted`")),
-        "{:?}",
-        driven.progress
-    );
-    let ends = finished_events(&driven.log);
-    assert_eq!(ends.len(), 1);
-    assert_eq!(
-        (ends[0].outcome.clone(), ends[0].halted_at),
-        (RunOutcome::Halted, Some(BETA))
-    );
-    assert!(
-        verification_deferred(&replayed(&fixture)),
-        "the deferral is void with the halted run, not woken by it"
-    );
-    assert_eq!(
-        ref_target(&fixture, planted.candidate.candidate_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "Halted retains the deferred candidate's candidates ref (R11)"
-    );
-    assert!(
-        ref_target(&fixture, pin.as_str()).is_none(),
-        "and finalization's step (iv) pruned its prepared pin, as at every outcome"
-    );
-
-    let fixture = Fixture::two_tasks("closure-budget-verification-deferred");
-    let planted = plant_queued_candidate(&fixture);
-    let mut hooks = HarnessTopologyHooks::new(Arc::new(Mutex::new(HookHarness::new())));
-    let (_, mut handle) = resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-        .expect("the started run resumes");
-    let epoch = handle.fold.epoch().expect("the resume opened an epoch").0;
-    let pin = plant_live_verification_deferral(&fixture, &mut handle, &planted, &mut hooks);
-    plant_live(
-        &fixture,
-        &mut handle,
-        vec![budget_exceeded(epoch)],
-        &mut hooks,
-    );
-    {
-        let fold = &handle.fold;
-        assert!(verification_deferred(fold) && fold.backoff_pending());
-        assert!(fold.budget_stop().is_some());
-        assert_eq!(
-            fold.derived_outcome(),
-            DerivedOutcome::Ending(RunOutcome::BudgetExceeded),
-            "a pending verification backoff never blocks BudgetExceeded once common holds"
-        );
-        accepts_end(fold, RunOutcome::BudgetExceeded, None);
-        refuses_end(fold, RunOutcome::Parked, None);
-        refuses_end(fold, RunOutcome::Complete, None);
-    }
-    let seams = DriveSeams::default();
-    let runner = driven_runner(&seams);
-    let driven = drive_handle(&fixture, handle, &seams, 1, &runner, &mut hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::BudgetExceeded,
-                closed: 0,
-                ..
-            }))
-        ),
-        "the budget closure finishes over a verification-deferred candidate: {:?}",
-        driven.progress
-    );
-    let ends = finished_events(&driven.log);
-    assert_eq!(ends.len(), 1);
-    assert_eq!(ends[0].outcome, RunOutcome::BudgetExceeded);
-    assert!(
-        verification_deferred(&replayed(&fixture)),
-        "step (5b) appends nothing for a deferred candidate: it stays resumably_open"
-    );
-    assert_eq!(
-        ref_target(&fixture, planted.candidate.candidate_ref.as_str()).as_deref(),
-        Some(planted.commit.as_str()),
-        "BudgetExceeded retains the deferred candidate's candidates ref (R11)"
-    );
-    assert!(
-        ref_target(&fixture, pin.as_str()).is_none(),
-        "and its prepared pin is pruned by step (iv)"
-    );
-    let fresh = Arc::new(Mutex::new(HookHarness::new()));
-    let (_, handle) =
-        resume_with_real_refs(&fixture, &fresh).expect("a budget-stopped run resumes");
-    assert!(
-        !verification_deferred(&handle.fold),
-        "the resume wakes the deferred candidate"
-    );
-    assert!(handle.fold.budget_stop().is_none());
-}
-
-fn verification_deferred(fold: &TopologyFold) -> bool {
-    fold.queue().is_some_and(|queue| {
-        queue
-            .entries()
-            .iter()
-            .any(|entry| entry.verification_deferred)
-    })
-}
-
-fn plant_live_verification_deferral(
-    fixture: &Fixture,
-    handle: &mut RunHandle,
-    planted: &PlantedTransaction,
-    hooks: &mut dyn TopologyHooks,
-) -> GitRef {
-    use crate::workspace_manager::fixture::git;
-    let moved = commit_on(
-        fixture,
-        fixture.base_sha.as_str(),
-        "moved.txt",
-        "the head moved\n",
-        "upstroke: the head moved",
-    );
-    let proposal = commit_on(
-        fixture,
-        moved.as_str(),
-        "candidate.txt",
-        "the candidate edit\n",
-        "upstroke: proposal s0",
-    );
-    let pin = crate::engine::topology::integrate::prepared_pin_ref(
-        RUN_ID,
-        crate::topology::events::SequenceId(0),
-    );
-    git(
-        &fixture.repo_root,
-        &["update-ref", pin.as_str(), proposal.as_str()],
-    );
-    plant_live(
-        fixture,
-        handle,
-        vec![
-            TopologyEventBody::MergeVerificationStarted {
-                data: crate::topology::events::MergeVerificationStarted {
-                    sequence: crate::topology::events::SequenceId(0),
-                    candidate: planted.candidate.clone(),
-                    basis: crate::topology::events::VerificationBasis::StaleClean {
-                        prepared_ref: pin.clone(),
-                    },
-                    expected_head: moved,
-                    proposed_sha: proposal,
-                },
-            },
-            TopologyEventBody::MergeVerificationUnavailable {
-                data: crate::topology::events::MergeVerificationUnavailable {
-                    sequence: crate::topology::events::SequenceId(0),
-                    cause: crate::topology::events::UnavailableCause::Infrastructure {
-                        kind: crate::topology::events::InfrastructureKind::RunnerSpawnFailure,
-                    },
-                    outcome: crate::topology::events::UnavailableOutcome::Deferred { defers: 1 },
-                    reviews: Vec::new(),
-                },
-            },
-        ],
-        hooks,
-    );
-    pin
-}
-
 fn publish_alpha(fixture: &Fixture) -> PlantedTransaction {
     use crate::workspace_manager::fixture::git;
     let planted = plant_queued_candidate(fixture);
@@ -20477,539 +7309,6 @@ fn publish_alpha(fixture: &Fixture) -> PlantedTransaction {
         ],
     );
     planted
-}
-
-fn recorded_spend(fixture: &Fixture) -> f64 {
-    crate::engine::topology::select::Spend::replay(
-        &TopologyFold::parse_log(&fixture.log_bytes()).expect("the planted log parses"),
-    )
-    .run_usd()
-}
-
-fn step_until_budget_stop(
-    run: &mut crate::engine::topology::run::TopologyRun,
-    seams: &crate::engine::topology::run::RunSeams<'_>,
-    hooks: &mut dyn TopologyHooks,
-) -> Vec<String> {
-    let mut shapes = Vec::new();
-    for _ in 0..6 {
-        let step = run.step(seams, hooks);
-        shapes.push(progress_shape(&step));
-        if matches!(step, Ok(Progress::BudgetExceeded)) {
-            return shapes;
-        }
-    }
-    panic!("no budget stop within six steps: {shapes:?}");
-}
-
-#[test]
-fn a_fault_between_the_closure_close_and_its_scrub_is_reclaimed_by_the_next_resume() {
-    use crate::engine::topology::select::Ceiling;
-    use crate::topology::fold::GenerationClass;
-
-    let fixture = Fixture::two_tasks("closure-prefix-fault");
-    publish_alpha(&fixture);
-    let shared = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(BETA, GEN);
-    let worktree = manager.slot_path(&slot);
-    let refs_before = candidates_refs_of(&fixture);
-    assert_eq!(
-        refs_before.len(),
-        1,
-        "alpha's candidates ref stands before the closure: {refs_before:?}"
-    );
-    let mut armed = ArmedFinalization::answering_at_nth(
-        &shared,
-        (
-            EffectSiteId::Worktree(WorktreeSite::Remove),
-            HookPhase::Before,
-        ),
-        Injection::Error,
-        2,
-    );
-    let error = with_live_run_hooked(
-        &fixture,
-        &mut armed,
-        Ceiling {
-            run_usd: Some(recorded_spend(&fixture) + 0.01),
-            task_usd: None,
-        },
-        &adapters,
-        |run, seams, hooks| {
-            let shapes = step_until_budget_stop(run, seams, hooks);
-            assert_eq!(
-                shapes,
-                vec!["settled(k1, false)", "BudgetExceeded"],
-                "alpha's recorded cost and beta's one attempt meet the ceiling"
-            );
-            assert!(
-                matches!(
-                    run.fold()
-                        .task(BETA)
-                        .and_then(|task| task.generations.first())
-                        .map(|generation| &generation.class),
-                    Some(GenerationClass::RetainedIdle { .. })
-                ),
-                "beta's session is retained at the stop: {shapes:?}"
-            );
-            run.step(seams, hooks)
-                .expect_err("the scrub after the close is refused, and the command ends")
-        },
-    );
-    assert!(
-        message(&error).contains("Worktree.Remove") || message(&error).contains("injected"),
-        "{}",
-        message(&error)
-    );
-    assert_eq!(
-        shared.lock().unwrap_or_else(PoisonError::into_inner).count(
-            EffectSiteId::Worktree(WorktreeSite::Remove),
-            HookPhase::Before
-        ),
-        2,
-        "the resume's scrub of alpha's closed generation came first; the closure's scrub of \
-         beta's is the one faulted"
-    );
-    let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses");
-    let closed = closed_generations(&log);
-    assert_eq!(
-        closed.len(),
-        1,
-        "one close for the retained generation: {closed:?}"
-    );
-    assert_eq!((closed[0].key, closed[0].generation), (BETA, GEN));
-    assert!(
-        finished_events(&log).is_empty(),
-        "the fault stopped closure before `run_finished`"
-    );
-    assert!(
-        worktree.exists() && manager.intents().expect("intents").contains(&slot),
-        "the fault came before the removal: the worktree and intent stand"
-    );
-    assert_eq!(
-        log.iter()
-            .filter(|event| matches!(event.body, TopologyEventBody::BudgetExceeded { .. }))
-            .count(),
-        1
-    );
-
-    let (recovered, handle) =
-        resume_with_real_refs(&fixture, &harness()).expect("the interrupted closure resumes");
-    assert!(
-        !worktree.exists() && !manager.intents().expect("intents").contains(&slot),
-        "the resume reclaims the closed generation's worktree and intent"
-    );
-    assert_eq!(
-        candidates_refs_of(&fixture),
-        refs_before,
-        "every candidates ref is kept"
-    );
-    assert!(
-        recovered.resumed.budget_stop_cleared,
-        "the epoch's stop is cleared"
-    );
-    assert!(handle.fold.budget_stop().is_none() && handle.fold.finished().is_none());
-    assert_eq!(
-        closed_generations(&TopologyFold::parse_log(&fixture.log_bytes()).expect("parses")).len(),
-        1,
-        "the resume closes nothing again"
-    );
-    let seams = DriveSeams {
-        run_ceiling_usd: Some(0.2),
-        ..DriveSeams::default()
-    };
-    let runner = driven_runner(&seams);
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let driven = drive_handle(&fixture, handle, &seams, 1, &runner, &mut hooks);
-    assert!(
-        matches!(driven.progress.first(), Some(Ok(Progress::BudgetExceeded))),
-        "the ceiling is met again in the new epoch: {:?}",
-        driven.progress
-    );
-    let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses");
-    let mut resumes = 0u32;
-    let mut stops: Vec<(u32, u32)> = Vec::new();
-    for event in &log {
-        match &event.body {
-            TopologyEventBody::RunResumed { .. } => resumes += 1,
-            TopologyEventBody::BudgetExceeded { data } => stops.push((data.epoch.0, resumes)),
-            _ => {}
-        }
-    }
-    assert_eq!(
-        stops,
-        vec![(1, 1), (2, 2)],
-        "a budget stop per epoch as (epoch, resumes before it)"
-    );
-}
-
-#[test]
-fn an_append_error_at_the_run_ending_close_ends_the_command_and_the_next_resume_closes_the_generation()
- {
-    use crate::engine::topology::select::Ceiling;
-    use crate::topology::events::GenerationCloseReason;
-    use crate::topology::fold::GenerationClass;
-
-    for (point, durable, fail_barrier) in [
-        (SubEffectPoint::Written, false, false),
-        (SubEffectPoint::WrittenFull, true, false),
-        (SubEffectPoint::WrittenFull, true, true),
-    ] {
-        let tag = format!(
-            "close-append-{point}{}",
-            if fail_barrier { "-barrier-fails" } else { "" }
-        );
-        let fixture = Fixture::two_tasks(&tag);
-        publish_alpha(&fixture);
-        let shared = harness();
-        let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
-        let manager = fixture.manager();
-        let slot = crate::engine::topology::dispatch::task_slot(BETA, GEN);
-        let worktree = manager.slot_path(&slot);
-        let refs_before = candidates_refs_of(&fixture);
-        assert_eq!(refs_before.len(), 1, "{tag}: alpha's candidates ref stands");
-        let untouched_after = [
-            EffectSiteId::Worktree(WorktreeSite::Remove),
-            EffectSiteId::Worktree(WorktreeSite::RemoveIntent),
-            EffectSiteId::RunDir(RunDirSite::WriteReport),
-        ];
-        let (error, poisoned, counts_before) = with_live_run(
-            &fixture,
-            &shared,
-            Ceiling {
-                run_usd: Some(recorded_spend(&fixture) + 0.01),
-                task_usd: None,
-            },
-            &adapters,
-            |run, seams, hooks| {
-                let shapes = step_until_budget_stop(run, seams, hooks);
-                assert_eq!(
-                    shapes,
-                    vec!["settled(k1, false)", "BudgetExceeded"],
-                    "{tag}: alpha's recorded cost and beta's one attempt meet the ceiling"
-                );
-                assert!(
-                    matches!(
-                        run.fold()
-                            .task(BETA)
-                            .and_then(|task| task.generations.first())
-                            .map(|generation| &generation.class),
-                        Some(GenerationClass::RetainedIdle { .. })
-                    ),
-                    "{tag}: beta's session is retained at the stop: {shapes:?}"
-                );
-                let counts_before: Vec<u32> = {
-                    let mut seen = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    seen.arm(
-                        EffectSiteId::Event(EventSite::Append),
-                        point,
-                        InjectionMode::ErrorReturn,
-                    )
-                    .expect("the point supports an error return");
-                    if fail_barrier {
-                        seen.arm(
-                            EffectSiteId::Event(EventSite::OpenLog),
-                            SubEffectPoint::SyncPrefix,
-                            InjectionMode::ErrorReturn,
-                        )
-                        .expect("the barrier supports an error return");
-                    }
-                    untouched_after
-                        .iter()
-                        .map(|site| seen.count(*site, HookPhase::Before))
-                        .collect()
-                };
-                let error = run
-                    .step(seams, hooks)
-                    .expect_err("the generation_closed append errors and ends the command");
-                (error, run.fold().is_poisoned(), counts_before)
-            },
-        );
-        let text = message(&error);
-        assert!(
-            text.contains("generation_closed"),
-            "{tag}: the protocol names the event kind: {text}"
-        );
-        assert_eq!(
-            text.contains("undetermined"),
-            fail_barrier,
-            "{tag}: the outcome is undetermined exactly when the replacement barrier failed \
-             after the whole line was written, and asserted otherwise: {text}"
-        );
-        assert!(poisoned, "{tag}: the fold is poisoned");
-        assert!(
-            worktree.exists() && manager.intents().expect("intents").contains(&slot),
-            "{tag}: the error came before the scrub: the worktree and intent stand"
-        );
-        {
-            let seen = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            for (site, before) in untouched_after.iter().zip(counts_before) {
-                assert_eq!(
-                    seen.count(*site, HookPhase::Before),
-                    before,
-                    "{tag}: `{site}` ran after the append error"
-                );
-            }
-        }
-        assert!(
-            !fixture.public().join("report.json").exists(),
-            "{tag}: no report was derived from the poisoned fold"
-        );
-        let log =
-            TopologyFold::parse_log(&fixture.log_bytes()).expect("the reader drops a torn tail");
-        assert_eq!(
-            closed_generations(&log).len(),
-            usize::from(durable),
-            "{tag}: the close is durable exactly when the whole line was written"
-        );
-        assert!(finished_events(&log).is_empty(), "{tag}");
-
-        let (recovered, handle) =
-            resume_with_real_refs(&fixture, &harness()).expect("the interrupted closure resumes");
-        assert_log_replays_twice_equal(&fixture, Some(&handle.fold), &tag);
-        assert!(
-            !worktree.exists() && !manager.intents().expect("intents").contains(&slot),
-            "{tag}: the resume reclaims the closed generation's worktree and intent"
-        );
-        assert_eq!(
-            candidates_refs_of(&fixture),
-            refs_before,
-            "{tag}: every candidates ref is kept"
-        );
-        assert!(
-            recovered.resumed.budget_stop_cleared,
-            "{tag}: the epoch's stop is cleared"
-        );
-        assert!(handle.fold.budget_stop().is_none() && handle.fold.finished().is_none());
-        let closed = closed_generations(
-            &TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses"),
-        );
-        assert_eq!(
-            closed.len(),
-            1,
-            "{tag}: one close for beta's generation: {closed:?}"
-        );
-        assert_eq!((closed[0].key, closed[0].generation), (BETA, GEN), "{tag}");
-        let expected = if durable {
-            GenerationCloseReason::RunEnding {
-                outcome: RunOutcome::BudgetExceeded,
-            }
-        } else {
-            GenerationCloseReason::ResumeDiscardsRetainedSession
-        };
-        assert_eq!(
-            closed[0].reason, expected,
-            "{tag}: a durable close is the closure's own; a torn one is redone by the resume"
-        );
-    }
-}
-
-#[test]
-fn run_finished_budget_exceeded_refused_after_halting_drain_settlement() {
-    use crate::topology::events::DerivedOutcome;
-
-    let fixture = Fixture::healthy("closure-halting-drain");
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let (_, mut handle) = resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-        .expect("the started run resumes");
-    let epoch = handle.fold.epoch().expect("the resume opened an epoch").0;
-    plant_live(
-        &fixture,
-        &mut handle,
-        vec![
-            dispatched(),
-            attempt_started(1),
-            budget_exceeded(epoch),
-            attempt_finished(
-                1,
-                AttemptSettlement::Closed {
-                    transition: SettlementTransition::Failed {
-                        halts_run: true,
-                        reason: "the drained settlement halts".to_owned(),
-                    },
-                    lease: LeaseDisposition::PredictedReleased,
-                },
-            ),
-        ],
-        &mut hooks,
-    );
-    let fold = handle.fold.clone();
-    assert!(fold.budget_stop().is_some() && fold.halted_at() == Some(ALPHA));
-    assert_eq!(
-        fold.derived_outcome(),
-        DerivedOutcome::Ending(RunOutcome::Halted),
-        "halt outranks budget"
-    );
-    let text = refuses_end(&fold, RunOutcome::BudgetExceeded, None);
-    assert!(text.contains("budget") && text.contains("halted"), "{text}");
-    accepts_end(&fold, RunOutcome::Halted, Some(ALPHA));
-
-    let seams = DriveSeams::default();
-    let runner = driven_runner(&seams);
-    let driven = drive_handle(&fixture, handle, &seams, 1, &runner, &mut hooks);
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Halted,
-                closed: 0,
-                ..
-            }))
-        ),
-        "{:?}",
-        driven.progress
-    );
-    let ends = finished_events(&driven.log);
-    assert_eq!(ends.len(), 1);
-    assert_eq!(
-        (ends[0].outcome.clone(), ends[0].halted_at),
-        (RunOutcome::Halted, Some(ALPHA))
-    );
-    assert!(
-        ref_target(&fixture, fixture.started.integration_ref.as_str()).is_some(),
-        "the integration ref is not finalization's to touch"
-    );
-}
-
-#[test]
-fn run_finished_halted_accepted_after_declined_verification_park() {
-    let options =
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
-    let fixture = Fixture::two_tasks("closure-declined-park");
-    let (candidate, _, _) = plant_stale_verification(&fixture);
-    append_events(
-        &fixture,
-        &[TopologyEventBody::MergeVerificationUnavailable {
-            data: crate::topology::events::MergeVerificationUnavailable {
-                sequence: crate::topology::events::SequenceId(1),
-                cause: crate::topology::events::UnavailableCause::HumanRequired {
-                    verdict: "a person must decide this integration".to_owned(),
-                },
-                outcome: crate::topology::events::UnavailableOutcome::Parked {
-                    question: crate::topology::events::FrozenQuestion {
-                        id: crate::ir::QuestionId("q-park-declined".to_owned()),
-                        key: ALPHA,
-                        kind: crate::ir::QuestionKind::Clarify,
-                        context: "integration verification needs a person".to_owned(),
-                        options,
-                    },
-                },
-                reviews: Vec::new(),
-            },
-        }],
-    );
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Declined),
-            answer_delivery: AnswerDelivery::Blocking,
-            halts_run: true,
-            ..DriveSeams::default()
-        },
-        3,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Answered {
-                key: ALPHA,
-                declined: true,
-                ..
-            }))
-        ),
-        "the hard block ingests the decline: {:?}",
-        driven.progress
-    );
-    assert!(
-        matches!(
-            driven.progress.get(1),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Halted,
-                closed: 0,
-                ..
-            }))
-        ),
-        "and the closure ends the run Halted: {:?}",
-        driven.progress
-    );
-    let fold = replayed(&fixture);
-    assert_eq!(fold.halted_at(), Some(ALPHA));
-    assert_eq!(fold.task_state(ALPHA), Some(TaskState::Failed));
-    assert_eq!(fold.finished(), Some(&RunOutcome::Halted));
-    assert!(
-        fold.queue().expect("started").is_empty(),
-        "a declined verification park consumes the queue position (R6)"
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate.candidate_ref.as_str()).as_deref(),
-        Some(candidate.commit_sha.as_str()),
-        "Halted retains the candidates ref (R11, forensic)"
-    );
-    let report = report_of(&fixture);
-    assert_eq!(report.outcome, Some(RunOutcome::Halted));
-    assert_eq!(report.halted_at, Some(ALPHA.0));
-    assert!(
-        report
-            .retained_candidates
-            .iter()
-            .any(|retained| retained.candidates_ref == candidate.candidate_ref.as_str()),
-        "and the report lists it: {:?}",
-        report.retained_candidates
-    );
-}
-
-#[test]
-fn replayed_conflicting_outcome_refused() {
-    let fixture = Fixture::build(
-        "closure-conflicting-outcome",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                parked_settlement(1, "q-alpha-parked"),
-                run_finished(RunOutcome::Complete, None),
-            ],
-            ..Damage::default()
-        },
-    );
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("the forged log parses");
-    let error = TopologyFold::replay(fixture.inputs(), &events)
-        .expect_err("the checked replay refuses the conflicting outcome");
-    assert!(
-        matches!(
-            error,
-            crate::topology::fold::FoldError::OutcomeMismatch { .. }
-        ),
-        "{error}"
-    );
-    let text = error.to_string();
-    assert!(
-        text.contains("complete") && text.contains("parked"),
-        "the refusal names both outcomes: {text}"
-    );
-
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let before = fixture.log_bytes();
-    let (result, _) = resume(&fixture, &harness, &given);
-    let refused = message(&result.expect_err("a resume refuses at the barrier"));
-    assert!(
-        refused.contains("parked") && refused.contains("complete"),
-        "the barrier's checked replay carries the same refusal: {refused}"
-    );
-    assert_eq!(
-        fixture.log_bytes(),
-        before,
-        "nothing appended; the run stays resumable"
-    );
-    assert!(
-        !fixture.public().join("report.json").exists(),
-        "no report is derived from a log the fold refuses"
-    );
 }
 
 #[test]
@@ -21235,153 +7534,6 @@ fn closure_kill_child() {
     };
     let _ = run.step(&seams, &mut hooks);
     unreachable!("the kill must have taken this process");
-}
-
-#[test]
-fn kill_inside_closure_recovers() {
-    for shape in ["torn", "complete"] {
-        let fixture = Fixture::build(
-            &format!("kill-closure-{shape}"),
-            Damage {
-                extra: vec![
-                    dispatched(),
-                    attempt_started(1),
-                    attempt_finished(
-                        1,
-                        AttemptSettlement::Closed {
-                            transition: SettlementTransition::Failed {
-                                halts_run: false,
-                                reason: "the ladder ran out".to_owned(),
-                            },
-                            lease: LeaseDisposition::PredictedReleased,
-                        },
-                    ),
-                ],
-                ..Damage::default()
-            },
-        );
-        let before = fixture.log_bytes();
-
-        let exe = std::env::current_exe().expect("the test binary knows where it is");
-        let request = RunnerRequest {
-            command: CommandSpec {
-                program: exe.display().to_string(),
-                args: vec![
-                    "--exact".to_owned(),
-                    "engine::topology::recover::tests::closure_kill_child".to_owned(),
-                    "--ignored".to_owned(),
-                    "--test-threads".to_owned(),
-                    "1".to_owned(),
-                ],
-                env: [
-                    (
-                        "UPSTROKE_TEST_KILL_REPO".to_owned(),
-                        fixture.repo_root.display().to_string(),
-                    ),
-                    (
-                        "UPSTROKE_TEST_KILL_GITDIR".to_owned(),
-                        fixture.git_dir.display().to_string(),
-                    ),
-                    ("UPSTROKE_TEST_KILL_SHAPE".to_owned(), shape.to_owned()),
-                ]
-                .into_iter()
-                .chain(observation_export_env())
-                .collect(),
-                stdin: Vec::new(),
-                settings_file: None,
-            },
-            workspace: fixture.repo_root.clone(),
-            role: crate::runner::ExecutionRole::Gate,
-            timeout: Duration::from_secs(120),
-            agent: None,
-            invocation: crate::runner::InvocationId::probe(crate::runner::ProbeTarget::Shell, 9)
-                .expect("a probe identity for the spawned child"),
-            credential_profile: None,
-        };
-        let output = crate::runner::host::HostRunner::new()
-            .run_blocking(&request)
-            .expect("the child runs");
-        assert_ne!(output.code, Some(0), "{shape}: the child died: {output:?}");
-        assert!(
-            !output.stdout.contains("test result:")
-                && !output
-                    .stdout
-                    .contains("the kill must have taken this process"),
-            "{shape}: the child finished rather than dying: {}",
-            output.stdout
-        );
-
-        let after_kill = fixture.log_bytes();
-        assert!(
-            after_kill.len() > before.len(),
-            "{shape}: the child appended"
-        );
-        let torn = after_kill.last() != Some(&b'\n');
-        assert_eq!(
-            torn,
-            shape == "torn",
-            "{shape}: the kill shape the child was told"
-        );
-        let durable = TopologyFold::parse_log(&after_kill).expect("the reader drops a torn tail");
-        assert_eq!(
-            finished_events(&durable).len(),
-            usize::from(!torn),
-            "{shape}: a torn `run_finished` is not an event; a complete one is"
-        );
-        assert!(
-            !fixture.public().join("report.json").exists(),
-            "{shape}: the child died before the report"
-        );
-
-        if torn {
-            let seams = DriveSeams::default();
-            let driven = drive_observing(
-                &fixture,
-                &seams,
-                1,
-                &driven_runner(&seams),
-                &mut |_, run| assert_log_replays_twice_equal(&fixture, Some(run.fold()), shape),
-            );
-            assert!(
-                matches!(
-                    driven.progress.first(),
-                    Some(Ok(Progress::Finished {
-                        outcome: RunOutcome::Complete,
-                        closed: 0,
-                        ..
-                    }))
-                ),
-                "{shape}: the next process repeats the closure: {:?}",
-                driven.progress
-            );
-        } else {
-            let harness = harness();
-            let runtime = runtime_holding_the_record();
-            let certifies = AlwaysCertifies;
-            let given = Given::healthy(&fixture, &runtime, &certifies);
-            let (result, _) = resume(&fixture, &harness, &given);
-            let text = message(&result.expect_err("a finished run does not continue"));
-            assert!(
-                text.contains("already finished as `complete`") && text.contains("finalized"),
-                "{shape}: the next process finalizes then refuses: {text}"
-            );
-            assert_log_replays_twice_equal(&fixture, None, shape);
-        }
-        let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-        let ends = finished_events(&log);
-        assert_eq!(ends.len(), 1, "{shape}: exactly one terminal per start");
-        assert_eq!(ends[0].outcome, RunOutcome::Complete);
-        assert_eq!(report_of(&fixture).outcome, Some(RunOutcome::Complete));
-        assert!(
-            !fixture.manager().execution_root().exists(),
-            "{shape}: finalization emptied and removed the execution root"
-        );
-        assert_eq!(
-            replayed(&fixture).finished(),
-            Some(&RunOutcome::Complete),
-            "{shape}: replay twice agrees"
-        );
-    }
 }
 
 struct ArmedFinalization {
@@ -22148,1425 +8300,6 @@ fn kill_after_report_before_each_cleanup_step_after_the_effect() {
     a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume(HookPhase::After);
 }
 
-#[test]
-fn a_fault_inside_the_candidate_pin_sweep_over_a_declared_pin_stops_finalization_and_the_next_resume_converges()
- {
-    let site = EffectSiteId::Ref(RefSite::DeleteCandidatePin);
-    for outcome in [RunOutcome::Halted, RunOutcome::Complete] {
-        for phase in [HookPhase::Before, HookPhase::After] {
-            let tag = format!("{outcome:?}/{site}/{phase}");
-            let planted = with_a_candidate_pin_no_crash_leaves(plant_finished_run_with(
-                &format!(
-                    "finalize-fault-declared-pin-{}-{phase}",
-                    outcome_short(&outcome)
-                ),
-                outcome.clone(),
-                if outcome == RunOutcome::Complete {
-                    AlphaEnd::Published
-                } else {
-                    AlphaEnd::Queued
-                },
-                FinishedResidue {
-                    snapshot: true,
-                    staging: true,
-                    prepared_pin: true,
-                },
-            ));
-            fault_at_a_finalization_cell_and_converge(&planted, &outcome, (site, phase), &tag);
-        }
-    }
-}
-
-#[test]
-fn a_fault_at_a_staging_leftovers_own_removal_stops_finalization_and_the_next_resume_converges() {
-    use crate::topology::effects::SnapshotSite;
-    for outcome in [RunOutcome::Halted, RunOutcome::Complete] {
-        for (kind, site) in [
-            ("task", EffectSiteId::Worktree(WorktreeSite::RemoveIntent)),
-            (
-                "snapshot",
-                EffectSiteId::Snapshot(SnapshotSite::RemoveIntent),
-            ),
-            (
-                "staging",
-                EffectSiteId::Worktree(WorktreeSite::RemoveStagingIntent),
-            ),
-        ] {
-            for phase in [HookPhase::Before, HookPhase::After] {
-                let tag = format!("{outcome:?}/{kind}/{phase}");
-                let planted = plant_finished_run_with(
-                    &format!(
-                        "leftover-fault-{kind}-{}-{}",
-                        outcome_short(&outcome),
-                        if phase == HookPhase::Before {
-                            "before"
-                        } else {
-                            "after"
-                        }
-                    ),
-                    outcome.clone(),
-                    if outcome == RunOutcome::Complete {
-                        AlphaEnd::Published
-                    } else {
-                        AlphaEnd::Queued
-                    },
-                    FinishedResidue {
-                        snapshot: true,
-                        staging: true,
-                        prepared_pin: true,
-                    },
-                );
-                let fixture = &planted.fixture;
-                let manager = fixture.manager();
-                let intents = manager.execution_root().join("intents");
-                let leftovers: BTreeMap<&str, PathBuf> = ["task", "snapshot", "staging"]
-                    .into_iter()
-                    .map(|leftover| {
-                        let path =
-                            intents.join(format!(".stage-{leftover}-{}.tmp", crate::ulid::ulid()));
-                        crate::workspace_manager::fixture::write_file(&path, b"{\"half\":");
-                        (leftover, path)
-                    })
-                    .collect();
-                let faulted_leftover = &leftovers[kind];
-                let before = fixture.log_bytes();
-                let runtime = runtime_holding_the_record();
-                let certifies = AlwaysCertifies;
-                let given = Given::healthy(fixture, &runtime, &certifies);
-
-                let faulted = harness();
-                let mut armed = ArmedFinalization::answering_at_nth(
-                    &faulted,
-                    (site, phase),
-                    Injection::Error,
-                    2,
-                );
-                let (result, _) = resume_with(fixture, &mut armed, &given);
-                let error = message(&result.expect_err("the fault ends the command"));
-                assert!(
-                    error.contains("was made to fail") && error.contains(&site.to_string()),
-                    "{tag}: the error names the injected fault: {error}"
-                );
-                assert!(
-                    !error.contains("already finished"),
-                    "{tag}: the faulted resume did not reach the refusal: {error}"
-                );
-                assert_eq!(
-                    faulted
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .count(site, phase),
-                    2,
-                    "{tag}: the fault fired at the leftover's own removal, the site's second \
-                     occurrence after the ordinary intent's"
-                );
-                assert_eq!(
-                    faulted_leftover.exists(),
-                    phase == HookPhase::Before,
-                    "{tag}: the leftover stands at a fault before its removal and is gone at one \
-                     after it"
-                );
-                assert!(
-                    manager.execution_root().exists(),
-                    "{tag}: the root is not pruned past a fault inside the leftovers' removal"
-                );
-                assert_eq!(fixture.log_bytes(), before, "{tag}: nothing appended");
-                assert!(
-                    wait_for_cleanup_hold_release(&fixture.public()),
-                    "{tag}: the run's cleanup lease is still held"
-                );
-                assert!(
-                    !rundir::is_running(&fixture.public()),
-                    "{tag}: the faulted resume's guard released the run lock file"
-                );
-
-                let second = harness();
-                let (result, _) = resume(fixture, &second, &given);
-                let text = message(&result.expect_err("the next resume finalizes then refuses"));
-                assert!(
-                    text.contains("already finished as") && text.contains("finalized"),
-                    "{tag}: {text}"
-                );
-                assert!(
-                    leftovers.values().all(|path| !path.exists()),
-                    "{tag}: every leftover is reclaimed by the un-injected finalization"
-                );
-                assert_finalized(&planted, &outcome, &tag);
-                assert_eq!(fixture.log_bytes(), before, "{tag}: still nothing appended");
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct BarrierSeen {
-    site: EffectSiteId,
-    phase: HookPhase,
-    barriers: crate::util::BarrierCounts,
-    synced_dirs: Vec<PathBuf>,
-}
-
-type BarrierTimeline = Arc<Mutex<Vec<BarrierSeen>>>;
-
-fn barrier_seen(
-    timeline: &BarrierTimeline,
-    ledger: &crate::util::DurabilityLedger,
-    site: EffectSiteId,
-    phase: HookPhase,
-) {
-    let synced_dirs = ledger
-        .records()
-        .into_iter()
-        .filter(|record| record.step == crate::util::DurableStep::SyncedDirectory)
-        .map(|record| record.path)
-        .collect();
-    timeline
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push(BarrierSeen {
-            site,
-            phase,
-            barriers: crate::util::barriers_on_this_thread(),
-            synced_dirs,
-        });
-}
-
-struct BarrierEffects {
-    inner: ArmedSite,
-    timeline: BarrierTimeline,
-    ledger: crate::util::DurabilityLedger,
-}
-
-struct BarrierRunDir {
-    inner: ArmedSite,
-    timeline: BarrierTimeline,
-    ledger: crate::util::DurabilityLedger,
-}
-
-struct BarrierHooks {
-    inner: HarnessTopologyHooks,
-    effects: BarrierEffects,
-    rundir: BarrierRunDir,
-    ledger: crate::util::DurabilityLedger,
-}
-
-impl BarrierHooks {
-    fn armed(
-        harness: &Arc<Mutex<HookHarness>>,
-        at: (EffectSiteId, HookPhase),
-        injection: Injection,
-    ) -> Self {
-        let timeline: BarrierTimeline = Arc::new(Mutex::new(Vec::new()));
-        let ledger = crate::util::DurabilityLedger::recording();
-        let armed = || ArmedSite {
-            harness: Arc::clone(harness),
-            at,
-            injection,
-            nth: 1,
-            seen: 0,
-            report: None,
-        };
-        Self {
-            inner: HarnessTopologyHooks::new(Arc::clone(harness)),
-            effects: BarrierEffects {
-                inner: armed(),
-                timeline: Arc::clone(&timeline),
-                ledger: ledger.clone(),
-            },
-            rundir: BarrierRunDir {
-                inner: armed(),
-                timeline,
-                ledger: ledger.clone(),
-            },
-            ledger,
-        }
-    }
-
-    fn timeline(&self) -> Vec<BarrierSeen> {
-        self.effects
-            .timeline
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-
-    fn ledger_records(&self) -> Vec<crate::util::DurableRecord> {
-        self.ledger.records()
-    }
-}
-
-impl crate::workspace_manager::EffectHooks for BarrierEffects {
-    fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-        barrier_seen(&self.timeline, &self.ledger, site, phase);
-        self.inner.consult(site, phase)
-    }
-
-    fn refusal_cause(&self) -> Option<String> {
-        None
-    }
-
-    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
-        self.ledger.clone()
-    }
-}
-
-impl rundir::RunDirHooks for BarrierRunDir {
-    fn hook(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
-        barrier_seen(&self.timeline, &self.ledger, site, phase);
-        self.inner.consult(site, phase)
-    }
-
-    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
-        self.ledger.clone()
-    }
-}
-
-impl TopologyHooks for BarrierHooks {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        &mut self.effects
-    }
-
-    fn rundir(&mut self) -> &mut dyn rundir::RunDirHooks {
-        &mut self.rundir
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        self.inner.events()
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.inner.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.inner.spawn()
-    }
-}
-
-#[test]
-fn the_report_is_durable_before_any_ref_is_pruned_and_a_current_report_is_not_rewritten() {
-    use crate::topology::effects::ReportSite;
-    let planted = plant_finished_run_with(
-        "report-durable",
-        RunOutcome::Complete,
-        AlphaEnd::Published,
-        FinishedResidue {
-            snapshot: true,
-            staging: true,
-            prepared_pin: true,
-        },
-    );
-    let fixture = &planted.fixture;
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    let report_path = fixture.public().join(rundir::REPORT);
-
-    let first = harness();
-    let mut hooks = BarrierHooks::armed(
-        &first,
-        (
-            EffectSiteId::Ref(RefSite::DeleteCandidatesRef),
-            HookPhase::Before,
-        ),
-        Injection::Error,
-    );
-    let (result, _) = resume_with(fixture, &mut hooks, &given);
-    let error =
-        message(&result.expect_err("the fault before the first ref deletion ends the command"));
-    assert!(error.contains("was made to fail"), "{error}");
-    let timeline = hooks.timeline();
-    let position = |site: EffectSiteId, phase: HookPhase| {
-        timeline
-            .iter()
-            .position(|seen| seen.site == site && seen.phase == phase)
-            .unwrap_or_else(|| panic!("`{site}`/{phase} was not reached: {timeline:?}"))
-    };
-    let written = position(EffectSiteId::Report(ReportSite::Write), HookPhase::Before);
-    let durable = position(EffectSiteId::Report(ReportSite::Write), HookPhase::After);
-    assert!(written < durable);
-    let before = timeline[written].barriers;
-    let after = timeline[durable].barriers;
-    assert!(
-        after.file >= before.file + 2 && after.directory >= before.directory + 2,
-        "between the report site's two phases the staging record's file and its private directory \
-         and then the report's own staged file and the run directory were synced — two file \
-         barriers and two directory barriers at least: {before:?} -> {after:?}"
-    );
-    let records = hooks.ledger_records();
-    let public = fixture.public();
-    let staged_report_synced = records.iter().any(|record| {
-        record.step == crate::util::DurableStep::SyncedFile
-            && record.path.file_name().and_then(|name| name.to_str()) == Some(rundir::REPORT)
-            && record.path.parent().is_some_and(|staging| {
-                staging.parent() == Some(public.as_path())
-                    && staging
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with(rundir::REPORT_STAGING_PREFIX))
-            })
-    });
-    let run_directory_synced = records.iter().any(|record| {
-        record.step == crate::util::DurableStep::SyncedDirectory && record.path == public
-    });
-    assert!(
-        staged_report_synced && run_directory_synced,
-        "the report's own staged file, inside the staging directory made for the write under the \
-         run directory, and the run directory itself are each on the ledger as synced — the \
-         record's barriers in the private half do not stand in for them: {records:?}"
-    );
-    let first_deletion = timeline
-        .iter()
-        .position(|seen| {
-            matches!(seen.site, EffectSiteId::Ref(_)) && seen.phase == HookPhase::Before
-        })
-        .expect("a ref deletion was reached");
-    assert!(
-        durable < first_deletion,
-        "the report was durable before any ref was touched: {timeline:?}"
-    );
-    assert!(
-        rundir::report_staging_leftovers(&fixture.public(), &fixture.private())
-            .expect("listed")
-            .is_empty(),
-        "the staged report was renamed onto its name"
-    );
-    let bytes = std::fs::read(&report_path).expect("the report is present under its name");
-    assert!(
-        report_of(fixture).is_fresh_against(&bytes),
-        "and it is the derived report, current by digest"
-    );
-    assert_eq!(
-        candidates_refs_of(fixture).len(),
-        1,
-        "the fault stopped finalization before the candidates ref was pruned"
-    );
-    assert!(
-        wait_for_cleanup_hold_release(&fixture.public()),
-        "the run's cleanup lease is still held"
-    );
-
-    let second = harness();
-    let mut hooks = BarrierHooks::armed(
-        &second,
-        (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
-        Injection::Proceed,
-    );
-    let (result, _) = resume_with(fixture, &mut hooks, &given);
-    let text = message(&result.expect_err("the next resume finalizes then refuses"));
-    assert!(
-        text.contains("already current") && text.contains("finalized"),
-        "{text}"
-    );
-    assert_fresh_branch_took_the_report_sites(
-        &hooks.timeline(),
-        &hooks.ledger_records(),
-        &fixture.public(),
-        &fixture.private(),
-        "the restart",
-    );
-    assert_eq!(
-        std::fs::read(&report_path).expect("the report stands"),
-        bytes,
-        "byte for byte the report the first finalization published"
-    );
-    assert!(
-        candidates_refs_of(fixture).is_empty(),
-        "and the refs are pruned behind the report the rename proved durable"
-    );
-    assert_finalized(&planted, &RunOutcome::Complete, "after the restart");
-}
-
-#[test]
-fn a_checkouts_deletion_is_made_durable_before_its_intent_is_removed() {
-    use crate::topology::effects::{LockSite, SnapshotSite};
-    for (outcome, alpha) in [
-        (RunOutcome::Complete, AlphaEnd::Published),
-        (RunOutcome::Halted, AlphaEnd::Queued),
-    ] {
-        let planted = plant_finished_run_with(
-            &format!("scrub-durable-{}", outcome_short(&outcome)),
-            outcome.clone(),
-            alpha,
-            FinishedResidue {
-                snapshot: true,
-                staging: true,
-                prepared_pin: true,
-            },
-        );
-        let fixture = &planted.fixture;
-        let plain = |path: &Path| -> PathBuf {
-            let shown = path.to_string_lossy();
-            PathBuf::from(shown.strip_prefix(r"\\?\").unwrap_or(&shown))
-        };
-        let canonical = |path: &Path| {
-            plain(&std::fs::canonicalize(path).expect("the checkout exists before the resume"))
-        };
-        let parent_of =
-            |checkout: &Path| canonical(checkout.parent().expect("a slot has a parent directory"));
-        let slots = [
-            (
-                "beta's task worktree",
-                EffectSiteId::Worktree(WorktreeSite::Remove),
-                EffectSiteId::Worktree(WorktreeSite::RemoveIntent),
-                parent_of(&planted.beta_worktree),
-                canonical(&planted.beta_worktree),
-            ),
-            (
-                "the snapshot",
-                EffectSiteId::Snapshot(SnapshotSite::Remove),
-                EffectSiteId::Snapshot(SnapshotSite::RemoveIntent),
-                parent_of(planted.snapshot.as_deref().expect("planted")),
-                canonical(planted.snapshot.as_deref().expect("planted")),
-            ),
-            (
-                "the staging worktree",
-                EffectSiteId::Worktree(WorktreeSite::RemoveStaging),
-                EffectSiteId::Worktree(WorktreeSite::RemoveStagingIntent),
-                parent_of(planted.staging.as_deref().expect("planted")),
-                canonical(planted.staging.as_deref().expect("planted")),
-            ),
-        ];
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let harness = harness();
-        let mut hooks = BarrierHooks::armed(
-            &harness,
-            (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
-            Injection::Proceed,
-        );
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let text = message(&result.expect_err("the resume finalizes then refuses"));
-        assert!(text.contains("already finished as"), "{outcome:?}: {text}");
-        let timeline = hooks.timeline();
-        let records = hooks.ledger_records();
-        let position = |site: EffectSiteId, phase: HookPhase| {
-            timeline
-                .iter()
-                .position(|seen| seen.site == site && seen.phase == phase)
-                .unwrap_or_else(|| {
-                    panic!("{outcome:?}: `{site}`/{phase} was not reached: {timeline:?}")
-                })
-        };
-        for (label, remove, remove_intent, parent, checkout) in &slots {
-            let before = position(*remove, HookPhase::Before);
-            let after = position(*remove, HookPhase::After);
-            let intent = position(*remove_intent, HookPhase::Before);
-            assert!(
-                before < after && after < intent,
-                "{outcome:?}/{label}: the removal's two phases precede the intent's removal: \
-                 {timeline:?}"
-            );
-            let synced_at = |index: usize| {
-                timeline[index]
-                    .synced_dirs
-                    .iter()
-                    .any(|dir| plain(dir) == *parent)
-            };
-            assert!(
-                !synced_at(before),
-                "{outcome:?}/{label}: the checkout's directory was not yet synced when its \
-                 removal began: {:?}",
-                timeline[before].synced_dirs
-            );
-            assert!(
-                synced_at(after),
-                "{outcome:?}/{label}: the checkout's directory ({}) was synced inside the \
-                 removal's site, before its after phase — the deletion durable before the funnel \
-                 returned: {:?}",
-                parent.display(),
-                timeline[after].synced_dirs
-            );
-            assert!(
-                synced_at(intent),
-                "{outcome:?}/{label}: and therefore before the intent that names the checkout \
-                 was removed"
-            );
-            let barrier = records
-                .iter()
-                .find(|record| {
-                    record.step == crate::util::DurableStep::SyncedDirectory
-                        && plain(&record.path) == *parent
-                        && record
-                            .entry
-                            .as_ref()
-                            .is_some_and(|entry| plain(&entry.path) == *checkout)
-                })
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{outcome:?}/{label}: the checkout's directory was synced with the \
-                         checkout itself observed in the statement before the barrier: {records:?}"
-                    )
-                });
-            assert_eq!(
-                barrier.entry.as_ref().map(|entry| entry.present),
-                Some(false),
-                "{outcome:?}/{label}: at the instant of the barrier the checkout was already \
-                 gone — the sync followed the deletion, not the other way round"
-            );
-        }
-        assert_finalized(&planted, &outcome, "after the resume");
-    }
-}
-
-#[test]
-fn a_failed_checkout_barrier_is_retried_before_its_intent_is_removed() {
-    for outcome in [RunOutcome::Complete, RunOutcome::Halted] {
-        let planted = plant_finished_run(
-            &format!("checkout-barrier-retry-{}", outcome_short(&outcome)),
-            outcome.clone(),
-        );
-        let fixture = &planted.fixture;
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let parent = planted
-            .beta_worktree
-            .parent()
-            .expect("a checkout has a parent directory")
-            .to_path_buf();
-        let fault = crate::util::fail_barriers_at(&parent);
-        for attempt in 1..=2 {
-            let (result, _) = resume(fixture, &harness(), &given);
-            let error =
-                message(&result.expect_err(
-                    "the checkout's directory barrier refuses, and the resume ends there",
-                ));
-            assert!(
-                error.contains("injected barrier fault"),
-                "{outcome:?}, attempt {attempt}: the resume ends at the barrier's own diagnostic, \
-                 the checkout's deletion unproven — absence is not proof: {error}"
-            );
-            assert!(
-                !planted.beta_worktree.exists(),
-                "{outcome:?}, attempt {attempt}: the checkout is gone, its deletion unproven"
-            );
-            assert!(
-                fixture
-                    .manager()
-                    .intents()
-                    .expect("intents")
-                    .contains(&planted.beta_slot),
-                "{outcome:?}, attempt {attempt}: the intent that names the checkout stands until \
-                 the barrier holds"
-            );
-            assert!(
-                wait_for_cleanup_hold_release(&fixture.public()),
-                "{outcome:?}, attempt {attempt}: the run's cleanup lease is still held"
-            );
-        }
-        drop(fault);
-        let (result, _) = resume(fixture, &harness(), &given);
-        let text = message(&result.expect_err("with the barrier holding, finalize then refuse"));
-        assert!(
-            text.contains("already finished as") && text.contains("finalized"),
-            "{outcome:?}: {text}"
-        );
-        assert_finalized(
-            &planted,
-            &outcome,
-            &format!("{outcome:?}: after the barrier holds"),
-        );
-    }
-}
-
-#[test]
-fn an_absent_slot_directory_is_made_durably_absent_in_the_root_before_the_intent_is_removed() {
-    use crate::topology::effects::LockSite;
-    let planted = plant_finished_run("absent-slot-directory", RunOutcome::Complete);
-    let fixture = &planted.fixture;
-    let plain = |path: &Path| -> PathBuf {
-        let shown = path.to_string_lossy();
-        PathBuf::from(shown.strip_prefix(r"\\?\").unwrap_or(&shown))
-    };
-    let tasks = planted
-        .beta_worktree
-        .parent()
-        .expect("a checkout has a parent directory")
-        .to_path_buf();
-    let root = plain(
-        &std::fs::canonicalize(fixture.manager().execution_root())
-            .expect("the execution root exists before the resume"),
-    );
-    let tasks_plain = root.join(
-        tasks
-            .file_name()
-            .expect("the slot kind's directory has a name"),
-    );
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    let fault = crate::util::fail_barriers_at(&tasks);
-    let (result, _) = resume(fixture, &harness(), &given);
-    let error = message(
-        &result.expect_err("the first resume removes the checkout and its barrier refuses"),
-    );
-    assert!(error.contains("injected barrier fault"), "{error}");
-    assert!(
-        !planted.beta_worktree.exists()
-            && fixture
-                .manager()
-                .intents()
-                .expect("intents")
-                .contains(&planted.beta_slot),
-        "the checkout is gone, its deletion unproven, and the intent stands"
-    );
-    assert!(
-        wait_for_cleanup_hold_release(&fixture.public()),
-        "the run's cleanup lease is still held"
-    );
-    drop(fault);
-    crate::workspace_manager::fixture::remove_dir(&tasks);
-    let harness = harness();
-    let mut hooks = BarrierHooks::armed(
-        &harness,
-        (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
-        Injection::Proceed,
-    );
-    let (result, _) = resume_with(fixture, &mut hooks, &given);
-    let text = message(&result.expect_err("the resume finalizes then refuses"));
-    assert!(
-        text.contains("already finished as") && text.contains("finalized"),
-        "{text}"
-    );
-    let records = hooks.ledger_records();
-    let barrier = records
-        .iter()
-        .find(|record| {
-            record.step == crate::util::DurableStep::SyncedDirectory
-                && plain(&record.path) == root
-                && record
-                    .entry
-                    .as_ref()
-                    .is_some_and(|entry| plain(&entry.path) == tasks_plain)
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "the execution root was synced with the absent slot directory observed in the \
-                 statement before the barrier: {records:?}"
-            )
-        });
-    assert_eq!(
-        barrier.entry.as_ref().map(|entry| entry.present),
-        Some(false),
-        "the slot kind's directory was absent at the instant of the barrier, its absence made \
-         durable in the root before the intent went"
-    );
-    assert_finalized(&planted, &RunOutcome::Complete, "after the resume");
-}
-
-#[test]
-fn an_absent_checkout_retries_its_parent_barrier() {
-    let planted = plant_finished_run("absent-checkout-barrier", RunOutcome::Complete);
-    let manager = planted.fixture.manager();
-    let parent = planted
-        .beta_worktree
-        .parent()
-        .expect("a checkout has a parent directory")
-        .to_path_buf();
-    let fault = crate::util::fail_barriers_at(&parent);
-    let mut hooks = crate::workspace_manager::NoHooks;
-    let first = message(
-        &manager
-            .remove_worktree_proving(
-                &mut hooks,
-                &planted.beta_slot,
-                crate::workspace_manager::WriterProof::NoWriterAlive,
-            )
-            .expect_err("the first removal deletes the checkout and its barrier refuses"),
-    );
-    assert!(first.contains("injected barrier fault"), "{first}");
-    assert!(
-        !planted.beta_worktree.exists(),
-        "the checkout is gone, its deletion unproven"
-    );
-    let second = message(
-        &manager
-            .remove_worktree_proving(
-                &mut hooks,
-                &planted.beta_slot,
-                crate::workspace_manager::WriterProof::NoWriterAlive,
-            )
-            .expect_err(
-                "the retry meets an absent checkout and takes the barrier again: absence is not \
-                 proof that the first attempt finished",
-            ),
-    );
-    assert!(second.contains("injected barrier fault"), "{second}");
-    assert!(
-        manager
-            .intents()
-            .expect("intents")
-            .contains(&planted.beta_slot),
-        "the intent stands: nothing has removed it"
-    );
-    drop(fault);
-    manager
-        .remove_worktree_proving(
-            &mut hooks,
-            &planted.beta_slot,
-            crate::workspace_manager::WriterProof::NoWriterAlive,
-        )
-        .expect("with the barrier holding, the absent checkout's removal converges");
-}
-
-#[test]
-fn a_failed_execution_root_barrier_is_retried_before_the_intent_is_removed() {
-    for outcome in [RunOutcome::Complete, RunOutcome::Halted] {
-        let planted = plant_finished_run(
-            &format!("root-barrier-retry-{}", outcome_short(&outcome)),
-            outcome.clone(),
-        );
-        let fixture = &planted.fixture;
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let tasks = planted
-            .beta_worktree
-            .parent()
-            .expect("a checkout has a parent directory")
-            .to_path_buf();
-        let root = fixture.manager().execution_root().to_path_buf();
-        {
-            let fault = crate::util::fail_barriers_at(&tasks);
-            let (result, _) = resume(fixture, &harness(), &given);
-            let error = message(
-                &result.expect_err("the first resume removes the checkout and its barrier refuses"),
-            );
-            assert!(
-                error.contains("injected barrier fault"),
-                "{outcome:?}: {error}"
-            );
-            assert!(
-                wait_for_cleanup_hold_release(&fixture.public()),
-                "{outcome:?}: the run's cleanup lease is still held"
-            );
-            drop(fault);
-        }
-        assert!(
-            !planted.beta_worktree.exists(),
-            "{outcome:?}: the checkout is gone, its deletion unproven"
-        );
-        crate::workspace_manager::fixture::remove_dir(&tasks);
-        let fault = crate::util::fail_barriers_at(&root);
-        for attempt in 1..=2 {
-            let (result, _) = resume(fixture, &harness(), &given);
-            let error = message(
-                &result
-                    .expect_err("the execution root's barrier refuses, and the resume ends there"),
-            );
-            assert!(
-                fixture
-                    .manager()
-                    .intents()
-                    .expect("intents")
-                    .contains(&planted.beta_slot),
-                "{outcome:?}, attempt {attempt}: the intent that names the checkout stands until \
-                 the root's barrier holds — a barrier whose error was discarded would have let the \
-                 intent go: {error}"
-            );
-            assert!(
-                error.contains("injected barrier fault"),
-                "{outcome:?}, attempt {attempt}: the resume ends at the barrier's own diagnostic: \
-                 {error}"
-            );
-            assert!(
-                !tasks.exists() && !planted.beta_worktree.exists(),
-                "{outcome:?}, attempt {attempt}: the slot directory and the checkout are absent \
-                 throughout"
-            );
-            assert!(
-                wait_for_cleanup_hold_release(&fixture.public()),
-                "{outcome:?}, attempt {attempt}: the run's cleanup lease is still held"
-            );
-        }
-        drop(fault);
-        let (result, _) = resume(fixture, &harness(), &given);
-        let text = message(&result.expect_err("with the barrier holding, finalize then refuse"));
-        assert!(
-            text.contains("already finished as") && text.contains("finalized"),
-            "{outcome:?}: {text}"
-        );
-        assert_finalized(
-            &planted,
-            &outcome,
-            &format!("{outcome:?}: after the root's barrier holds"),
-        );
-    }
-}
-
-#[track_caller]
-fn assert_no_ref_site(timeline: &[BarrierSeen], tag: &str) {
-    assert!(
-        timeline
-            .iter()
-            .all(|seen| !matches!(seen.site, EffectSiteId::Ref(_))),
-        "{tag}: no ref site was reached: {timeline:?}"
-    );
-}
-
-#[track_caller]
-fn assert_report_site_entered_and_not_left(timeline: &[BarrierSeen], tag: &str) {
-    use crate::topology::effects::ReportSite;
-    let report = EffectSiteId::Report(ReportSite::Write);
-    assert!(
-        timeline
-            .iter()
-            .any(|seen| seen.site == report && seen.phase == HookPhase::Before)
-            && timeline
-                .iter()
-                .all(|seen| !(seen.site == report && seen.phase == HookPhase::After)),
-        "{tag}: the report site was entered and not left — the barrier failed inside it: \
-         {timeline:?}"
-    );
-}
-
-#[track_caller]
-fn assert_fresh_branch_took_the_report_sites(
-    timeline: &[BarrierSeen],
-    records: &[crate::util::DurableRecord],
-    public: &Path,
-    private: &Path,
-    tag: &str,
-) {
-    use crate::topology::effects::ReportSite;
-    let run_dir = EffectSiteId::RunDir(RunDirSite::WriteReport);
-    let report = EffectSiteId::Report(ReportSite::Write);
-    let position = |site: EffectSiteId, phase: HookPhase| {
-        timeline
-            .iter()
-            .position(|seen| seen.site == site && seen.phase == phase)
-            .unwrap_or_else(|| {
-                panic!("{tag}: `{site}`/{phase} was not reached on the fresh branch: {timeline:?}")
-            })
-    };
-    let outer_before = position(run_dir, HookPhase::Before);
-    let inner_before = position(report, HookPhase::Before);
-    let inner_after = position(report, HookPhase::After);
-    let outer_after = position(run_dir, HookPhase::After);
-    assert!(
-        outer_before < inner_before && inner_before < inner_after && inner_after < outer_after,
-        "{tag}: `Report.Write` inside `RunDir.WriteReport`, as the write is: {timeline:?}"
-    );
-    assert!(
-        !timeline[inner_before]
-            .synced_dirs
-            .iter()
-            .any(|dir| dir == public)
-            && timeline[inner_after]
-                .synced_dirs
-                .iter()
-                .any(|dir| dir == public),
-        "{tag}: the public directory's barrier ran between the report site's two phases: {:?} \
-         -> {:?}",
-        timeline[inner_before].synced_dirs,
-        timeline[inner_after].synced_dirs
-    );
-    let under_public: Vec<_> = records
-        .iter()
-        .filter(|record| record.path.starts_with(public))
-        .collect();
-    assert!(
-        !under_public.is_empty()
-            && under_public
-                .iter()
-                .all(|record| record.step == crate::util::DurableStep::SyncedDirectory),
-        "{tag}: under the public directory the fresh branch synced and staged, wrote or renamed \
-         nothing: {under_public:?}"
-    );
-    assert!(
-        rundir::report_staging_leftovers(public, private)
-            .expect("listed")
-            .is_empty(),
-        "{tag}: no staged report"
-    );
-}
-
-#[test]
-fn a_report_directory_barrier_that_fails_refuses_pruning_on_every_resume_until_it_holds() {
-    for (outcome, alpha) in [
-        (RunOutcome::Complete, AlphaEnd::Published),
-        (RunOutcome::Halted, AlphaEnd::Queued),
-    ] {
-        let tag = outcome_short(&outcome);
-        let planted = plant_finished_run_with(
-            &format!("report-dir-barrier-fault-{tag}"),
-            outcome.clone(),
-            alpha,
-            FinishedResidue {
-                snapshot: true,
-                staging: true,
-                prepared_pin: true,
-            },
-        );
-        let planted = with_a_candidate_pin_no_crash_leaves(planted);
-        let fixture = &planted.fixture;
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let report_path = fixture.public().join(rundir::REPORT);
-        let no_injection = (EffectSiteId::Lock(LockSite::Release), HookPhase::After);
-        let pins_before = pins_of(fixture);
-        assert_eq!(
-            pins_before.len(),
-            2,
-            "{tag}: a prepared pin and a candidate-prepared pin stand to be pruned"
-        );
-        rundir::sync_report_dir(&fixture.public(), &fixture.private(), &mut NoHooks)
-            .expect("the planted dead writer's leftover is reclaimed before the fault is armed");
-        let fault = crate::util::fail_barriers_at(&fixture.public());
-
-        let first = harness();
-        let mut hooks = BarrierHooks::armed(&first, no_injection, Injection::Proceed);
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let error = message(&result.expect_err("the failed directory barrier ends the command"));
-        assert!(error.contains("injected barrier fault"), "{tag}: {error}");
-        let timeline = hooks.timeline();
-        assert_report_site_entered_and_not_left(
-            &timeline,
-            &format!("{tag}: the first finalization"),
-        );
-        assert_no_ref_site(&timeline, &format!("{tag}: the first finalization"));
-        let bytes =
-            std::fs::read(&report_path).expect("the renamed report is visible under its name");
-        assert!(
-            report_of(fixture).is_fresh_against(&bytes),
-            "{tag}: and current by digest — the shape the next resume takes the fresh branch on"
-        );
-        assert_eq!(
-            rundir::report_staging_leftovers(&fixture.public(), &fixture.private())
-                .expect("listed"),
-            vec![rundir::report_staging_record(&fixture.private())],
-            "{tag}: the record of the staging directory the publication removed outlives the \
-             refused barrier, and nothing else of the protocol is left"
-        );
-        assert_eq!(
-            candidates_refs_of(fixture).len(),
-            1,
-            "{tag}: the candidates ref stands: nothing was pruned behind an unproven name"
-        );
-        assert_eq!(
-            pins_of(fixture),
-            pins_before,
-            "{tag}: and both pin families stand"
-        );
-        assert!(
-            wait_for_cleanup_hold_release(&fixture.public()),
-            "{tag}: the run's cleanup lease is still held"
-        );
-
-        let second = harness();
-        let mut hooks = BarrierHooks::armed(&second, no_injection, Injection::Proceed);
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let error = message(&result.expect_err(
-            "the fresh report's name is still not proven durable: the barrier refuses again",
-        ));
-        assert!(error.contains("injected barrier fault"), "{tag}: {error}");
-        let timeline = hooks.timeline();
-        assert_report_site_entered_and_not_left(
-            &timeline,
-            &format!(
-                "{tag}: the restart's fresh branch, whose barrier runs inside the report site"
-            ),
-        );
-        assert_no_ref_site(&timeline, &format!("{tag}: the restart"));
-        assert_eq!(
-            std::fs::read(&report_path).expect("the report stands"),
-            bytes,
-            "{tag}: a current report is not rewritten"
-        );
-        assert_eq!(
-            candidates_refs_of(fixture).len(),
-            1,
-            "{tag}: the candidates ref still stands"
-        );
-        assert_eq!(
-            pins_of(fixture),
-            pins_before,
-            "{tag}: both pin families still stand"
-        );
-        assert!(
-            wait_for_cleanup_hold_release(&fixture.public()),
-            "{tag}: the run's cleanup lease is still held"
-        );
-
-        drop(fault);
-        let third = harness();
-        let mut hooks = BarrierHooks::armed(&third, no_injection, Injection::Proceed);
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let text = message(&result.expect_err("with the barrier holding, finalize then refuse"));
-        assert!(
-            text.contains("already current") && text.contains("finalized"),
-            "{tag}: {text}"
-        );
-        let timeline = hooks.timeline();
-        assert_fresh_branch_took_the_report_sites(
-            &timeline,
-            &hooks.ledger_records(),
-            &fixture.public(),
-            &fixture.private(),
-            &format!("{tag}: the barrier held"),
-        );
-        let first_deletion = timeline
-            .iter()
-            .position(|seen| {
-                matches!(seen.site, EffectSiteId::Ref(_)) && seen.phase == HookPhase::Before
-            })
-            .expect("a ref deletion was reached");
-        assert!(
-            timeline[first_deletion]
-                .synced_dirs
-                .iter()
-                .any(|dir| *dir == fixture.public()),
-            "{tag}: the public directory was synced before the first ref deletion: {:?}",
-            timeline[first_deletion].synced_dirs
-        );
-        assert_eq!(
-            std::fs::read(&report_path).expect("the report stands"),
-            bytes,
-            "{tag}: byte for byte"
-        );
-        assert_finalized(
-            &planted,
-            &outcome,
-            &format!("{tag}: after the barrier held"),
-        );
-    }
-}
-
-#[test]
-fn a_report_rename_without_directory_sync_is_proven_before_pruning() {
-    use crate::topology::effects::ReportSite;
-    for (outcome, alpha) in [
-        (RunOutcome::Complete, AlphaEnd::Published),
-        (RunOutcome::Halted, AlphaEnd::Queued),
-    ] {
-        let tag = outcome_short(&outcome);
-        let planted = plant_finished_run_with(
-            &format!("report-rename-unsynced-{tag}"),
-            outcome.clone(),
-            alpha,
-            FinishedResidue {
-                snapshot: true,
-                staging: true,
-                prepared_pin: true,
-            },
-        );
-        let planted = with_a_candidate_pin_no_crash_leaves(planted);
-        let fixture = &planted.fixture;
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let report_path = fixture.public().join(rundir::REPORT);
-        let pins_before = pins_of(fixture);
-        assert_eq!(
-            pins_before.len(),
-            2,
-            "{tag}: a prepared pin and a candidate-prepared pin stand to be pruned"
-        );
-        rundir::sync_report_dir(&fixture.public(), &fixture.private(), &mut NoHooks)
-            .expect("the planted dead writer's leftover is reclaimed before the fault is armed");
-
-        {
-            let _fault = crate::util::fail_barriers_at(&fixture.public());
-            let first = harness();
-            let (result, _) = resume(fixture, &first, &given);
-            let error =
-                message(&result.expect_err("the failed directory barrier ends the command"));
-            assert!(error.contains("injected barrier fault"), "{tag}: {error}");
-        }
-        let bytes =
-            std::fs::read(&report_path).expect("the rename landed: the report is under its name");
-        assert!(
-            report_of(fixture).is_fresh_against(&bytes),
-            "{tag}: and current by digest"
-        );
-        assert_eq!(
-            candidates_refs_of(fixture).len(),
-            1,
-            "{tag}: the candidates ref stands"
-        );
-        assert_eq!(
-            pins_of(fixture),
-            pins_before,
-            "{tag}: both pin families stand"
-        );
-        assert!(
-            wait_for_cleanup_hold_release(&fixture.public()),
-            "{tag}: the run's cleanup lease is still held"
-        );
-
-        let armed = harness();
-        let mut hooks = BarrierHooks::armed(
-            &armed,
-            (EffectSiteId::Report(ReportSite::Write), HookPhase::Before),
-            Injection::Error,
-        );
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let error = message(&result.expect_err(
-            "an injected error at the report site's before phase ends the restart before its \
-             barrier",
-        ));
-        assert!(
-            error.contains("was made to fail") && error.contains("Report.Write"),
-            "{tag}: the error names the injected coordinate: {error}"
-        );
-        let timeline = hooks.timeline();
-        assert!(
-            timeline.iter().any(|seen| {
-                seen.site == EffectSiteId::Report(ReportSite::Write)
-                    && seen.phase == HookPhase::Before
-            }),
-            "{tag}: the armed coordinate was observed on the fresh branch: {timeline:?}"
-        );
-        assert!(
-            timeline.iter().any(|seen| {
-                seen.site == EffectSiteId::RunDir(RunDirSite::WriteReport)
-                    && seen.phase == HookPhase::Before
-            }),
-            "{tag}: inside `RunDir.WriteReport`, as the write is: {timeline:?}"
-        );
-        assert!(
-            timeline.iter().all(|seen| seen.phase != HookPhase::After
-                || !(seen.site == EffectSiteId::Report(ReportSite::Write)
-                    || seen.site == EffectSiteId::RunDir(RunDirSite::WriteReport))),
-            "{tag}: neither report site was left: {timeline:?}"
-        );
-        assert_no_ref_site(&timeline, &format!("{tag}: the refused coordinate"));
-        assert!(
-            hooks
-                .ledger_records()
-                .iter()
-                .all(|record| !record.path.starts_with(fixture.public())),
-            "{tag}: nothing under the public directory was synced, staged or renamed: the \
-             barrier was never reached: {:?}",
-            hooks.ledger_records()
-        );
-        assert_eq!(
-            std::fs::read(&report_path).expect("the report stands"),
-            bytes,
-            "{tag}: byte for byte"
-        );
-        assert_eq!(
-            candidates_refs_of(fixture).len(),
-            1,
-            "{tag}: the candidates ref stands behind the refused coordinate"
-        );
-        assert_eq!(
-            pins_of(fixture),
-            pins_before,
-            "{tag}: and both pin families stand"
-        );
-        assert!(
-            wait_for_cleanup_hold_release(&fixture.public()),
-            "{tag}: the run's cleanup lease is still held"
-        );
-
-        let second = harness();
-        let mut hooks = BarrierHooks::armed(
-            &second,
-            (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
-            Injection::Proceed,
-        );
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let text = message(&result.expect_err("the restart finalizes then refuses"));
-        assert!(
-            text.contains("already current") && text.contains("finalized"),
-            "{tag}: {text}"
-        );
-        let timeline = hooks.timeline();
-        assert_fresh_branch_took_the_report_sites(
-            &timeline,
-            &hooks.ledger_records(),
-            &fixture.public(),
-            &fixture.private(),
-            &format!("{tag}: the restart"),
-        );
-        let first_deletion = timeline
-            .iter()
-            .position(|seen| {
-                matches!(seen.site, EffectSiteId::Ref(_)) && seen.phase == HookPhase::Before
-            })
-            .expect("a ref deletion was reached");
-        let synced = &timeline[first_deletion].synced_dirs;
-        assert!(
-            synced.iter().any(|dir| *dir == fixture.public()),
-            "{tag}: the public directory — that directory, not a count of directories — was \
-             synced before the first ref deletion: {synced:?}"
-        );
-        let at_public: Vec<_> = hooks
-            .ledger_records()
-            .into_iter()
-            .filter(|record| record.path.starts_with(fixture.public()))
-            .collect();
-        assert!(
-            !at_public.is_empty()
-                && at_public
-                    .iter()
-                    .all(|record| record.step == crate::util::DurableStep::SyncedDirectory),
-            "{tag}: under the public directory the restart synced and staged or renamed \
-             nothing: {at_public:?}"
-        );
-        assert_eq!(
-            std::fs::read(&report_path).expect("the report stands"),
-            bytes,
-            "{tag}: byte for byte"
-        );
-        assert_finalized(&planted, &outcome, &format!("{tag}: after the restart"));
-    }
-}
-
-#[test]
-fn fresh_report_hook_errors_stop_cleanup_and_retry() {
-    use crate::topology::effects::ReportSite;
-    for (outcome, alpha) in [
-        (RunOutcome::Complete, AlphaEnd::Published),
-        (RunOutcome::Halted, AlphaEnd::Queued),
-    ] {
-        let tag = outcome_short(&outcome);
-        let planted = plant_finished_run_with(
-            &format!("fresh-report-hooks-{tag}"),
-            outcome.clone(),
-            alpha,
-            FinishedResidue {
-                snapshot: true,
-                staging: true,
-                prepared_pin: true,
-            },
-        );
-        let planted = with_a_candidate_pin_no_crash_leaves(planted);
-        let fixture = &planted.fixture;
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let report_path = fixture.public().join(rundir::REPORT);
-        let pins_before = pins_of(fixture);
-        assert_eq!(
-            pins_before.len(),
-            2,
-            "{tag}: a prepared pin and a candidate-prepared pin stand to be pruned"
-        );
-        rundir::sync_report_dir(&fixture.public(), &fixture.private(), &mut NoHooks)
-            .expect("the planted dead writer's leftover is reclaimed before the fault is armed");
-
-        {
-            let _fault = crate::util::fail_barriers_at(&fixture.public());
-            let first = harness();
-            let (result, _) = resume(fixture, &first, &given);
-            let error =
-                message(&result.expect_err("the failed directory barrier ends the command"));
-            assert!(error.contains("injected barrier fault"), "{tag}: {error}");
-        }
-        let bytes =
-            std::fs::read(&report_path).expect("the rename landed: the report is under its name");
-        assert!(
-            report_of(fixture).is_fresh_against(&bytes),
-            "{tag}: and current by digest"
-        );
-        assert!(
-            wait_for_cleanup_hold_release(&fixture.public()),
-            "{tag}: the run's cleanup lease is still held"
-        );
-
-        for (site, phase) in [
-            (
-                EffectSiteId::RunDir(RunDirSite::WriteReport),
-                HookPhase::Before,
-            ),
-            (EffectSiteId::Report(ReportSite::Write), HookPhase::Before),
-            (EffectSiteId::Report(ReportSite::Write), HookPhase::After),
-            (
-                EffectSiteId::RunDir(RunDirSite::WriteReport),
-                HookPhase::After,
-            ),
-        ] {
-            let cell = format!("{tag}/{site}/{phase}");
-            let armed = harness();
-            let mut hooks = BarrierHooks::armed(&armed, (site, phase), Injection::Error);
-            let (result, _) = resume_with(fixture, &mut hooks, &given);
-            let error = message(&result.expect_err(
-                "an injected error at a report coordinate of the fresh branch ends the restart",
-            ));
-            assert!(
-                error.contains("was made to fail")
-                    && error.contains(&site.to_string())
-                    && error.contains(&phase.to_string()),
-                "{cell}: the error names the injected coordinate: {error}"
-            );
-            let timeline = hooks.timeline();
-            assert!(
-                timeline
-                    .iter()
-                    .any(|seen| seen.site == site && seen.phase == phase),
-                "{cell}: the armed coordinate was observed on the fresh branch: {timeline:?}"
-            );
-            assert_no_ref_site(&timeline, &cell);
-            assert_eq!(
-                std::fs::read(&report_path).expect("the report stands"),
-                bytes,
-                "{cell}: the report is byte-identical"
-            );
-            assert_eq!(
-                rundir::report_staging_leftovers(&fixture.public(), &fixture.private())
-                    .expect("listed"),
-                if phase == HookPhase::Before {
-                    vec![rundir::report_staging_record(&fixture.private())]
-                } else {
-                    Vec::new()
-                },
-                "{cell}: nothing was staged; the record of the directory the first finalization \
-                 removed before its refused barrier stands until the fresh branch's reclaim, \
-                 between the report site's two phases, takes the barrier and removes it"
-            );
-            assert_eq!(
-                candidates_refs_of(fixture).len(),
-                1,
-                "{cell}: the candidates ref stands behind the refused coordinate"
-            );
-            assert_eq!(
-                pins_of(fixture),
-                pins_before,
-                "{cell}: both pin families stand"
-            );
-            assert!(
-                wait_for_cleanup_hold_release(&fixture.public()),
-                "{cell}: the run's cleanup lease is still held"
-            );
-        }
-
-        let restart = harness();
-        let mut hooks = BarrierHooks::armed(
-            &restart,
-            (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
-            Injection::Proceed,
-        );
-        let (result, _) = resume_with(fixture, &mut hooks, &given);
-        let text = message(&result.expect_err("the unarmed restart finalizes then refuses"));
-        assert!(
-            text.contains("already current") && text.contains("finalized"),
-            "{tag}: {text}"
-        );
-        assert_fresh_branch_took_the_report_sites(
-            &hooks.timeline(),
-            &hooks.ledger_records(),
-            &fixture.public(),
-            &fixture.private(),
-            &format!("{tag}: the unarmed restart"),
-        );
-        assert_eq!(
-            std::fs::read(&report_path).expect("the report stands"),
-            bytes,
-            "{tag}: byte for byte"
-        );
-        assert_finalized(
-            &planted,
-            &outcome,
-            &format!("{tag}: after the unarmed restart"),
-        );
-    }
-}
-
 const FINALIZATION_KILL_CHILD: &str = "engine::topology::recover::tests::finalization_kill_child";
 
 const FINALIZATION_RESUME_CHILD: &str =
@@ -23791,66 +8524,6 @@ fn candidate_pin_deletions_of_the_fresh_resume(planted: &FinishedPlanting, tag: 
         })
 }
 
-#[test]
-fn a_kill_inside_finalization_after_the_execution_root_is_removed_converges_on_the_next_resume() {
-    let planted = plant_finished_run_with(
-        "finalize-kill-inside",
-        RunOutcome::Complete,
-        AlphaEnd::Published,
-        FinishedResidue {
-            snapshot: true,
-            staging: true,
-            prepared_pin: true,
-        },
-    );
-    let fixture = &planted.fixture;
-    let before = fixture.log_bytes();
-    kill_inside_finalization(
-        &planted,
-        (
-            EffectSiteId::Worktree(WorktreeSite::RemoveExecutionRoot),
-            HookPhase::After,
-        ),
-        "Complete/Worktree.RemoveExecutionRoot/after, the single real kill",
-    );
-    assert_eq!(fixture.log_bytes(), before, "the death appended nothing");
-    let effects = finalization_effects(&RunOutcome::Complete);
-    for effect in &effects {
-        assert!(
-            (effect.done)(&planted),
-            "`{}` ({}) was done before the kill, or the kill landed earlier than armed",
-            effect
-                .sites
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("+"),
-            effect.label
-        );
-    }
-    assert!(
-        !rundir::is_running(&fixture.public()),
-        "the run lock went with the dead process"
-    );
-    assert_objects_kept(&planted, "after the kill, before the restart");
-
-    let (text, released) = resume_in_a_fresh_process(
-        &planted,
-        "Complete/Worktree.RemoveExecutionRoot/after, the single real kill",
-    );
-    assert!(text.contains("already current"), "{text}");
-    assert_finalized(&planted, &RunOutcome::Complete, "after the kill");
-    assert_eq!(fixture.log_bytes(), before, "still nothing appended");
-    assert!(
-        released,
-        "the converging resume released the run lock through the funnel"
-    );
-    assert!(
-        !fixture.manager().execution_root().exists(),
-        "the root the child removed stays removed"
-    );
-}
-
 fn kill_at_a_finalization_cell_and_converge(
     planted: &FinishedPlanting,
     outcome: &RunOutcome,
@@ -23978,55 +8651,6 @@ fn kill_at_every_finalization_cell(outcome: &RunOutcome, part: HookPhase) {
     );
 }
 
-#[test]
-fn a_kill_inside_the_candidate_pin_sweep_over_a_declared_pin_converges_on_the_next_resume() {
-    let site = EffectSiteId::Ref(RefSite::DeleteCandidatePin);
-    for outcome in [RunOutcome::Halted, RunOutcome::Complete] {
-        for phase in [HookPhase::Before, HookPhase::After] {
-            let tag = format!("{outcome:?}/{site}/{phase}");
-            let planted = with_a_candidate_pin_no_crash_leaves(plant_finished_run_with(
-                &format!(
-                    "finalize-killed-declared-pin-{}-{phase}",
-                    outcome_short(&outcome)
-                ),
-                outcome.clone(),
-                if outcome == RunOutcome::Complete {
-                    AlphaEnd::Published
-                } else {
-                    AlphaEnd::Queued
-                },
-                FinishedResidue {
-                    snapshot: true,
-                    staging: true,
-                    prepared_pin: true,
-                },
-            ));
-            kill_at_a_finalization_cell_and_converge(&planted, &outcome, (site, phase), &tag);
-        }
-    }
-}
-
-#[test]
-fn a_kill_at_every_cell_of_a_complete_finalization_converges_on_the_next_resume_before_the_effect()
-{
-    kill_at_every_finalization_cell(&RunOutcome::Complete, HookPhase::Before);
-}
-
-#[test]
-fn a_kill_at_every_cell_of_a_complete_finalization_converges_on_the_next_resume_after_the_effect() {
-    kill_at_every_finalization_cell(&RunOutcome::Complete, HookPhase::After);
-}
-
-#[test]
-fn a_kill_at_every_cell_of_a_halted_finalization_converges_on_the_next_resume_before_the_effect() {
-    kill_at_every_finalization_cell(&RunOutcome::Halted, HookPhase::Before);
-}
-
-#[test]
-fn a_kill_at_every_cell_of_a_halted_finalization_converges_on_the_next_resume_after_the_effect() {
-    kill_at_every_finalization_cell(&RunOutcome::Halted, HookPhase::After);
-}
-
 fn outcome_short(outcome: &RunOutcome) -> &'static str {
     match outcome {
         RunOutcome::Complete => "complete",
@@ -24113,52 +8737,6 @@ fn kill_after_run_finished_before_report() {
     );
 }
 
-#[test]
-fn halted_report_lists_candidate_refs() {
-    let planted = plant_finished_run("finalize-halted-refs", RunOutcome::Halted);
-    let fixture = &planted.fixture;
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    let (result, _) = resume(fixture, &harness(), &given);
-    result.expect_err("finalize then refuse");
-
-    let report = report_of(fixture);
-    assert_eq!(report.outcome, Some(RunOutcome::Halted));
-    let mut listed: Vec<(String, String)> = report
-        .retained_candidates
-        .iter()
-        .map(|retained| (retained.candidates_ref.clone(), retained.commit_sha.clone()))
-        .collect();
-    listed.sort();
-    let held = candidates_refs_of(fixture);
-    assert_eq!(
-        listed, held,
-        "the report's retained list is exactly the candidates refs Git holds after \
-         finalization"
-    );
-    assert_eq!(
-        held,
-        vec![(
-            planted.candidate.candidate_ref.as_str().to_owned(),
-            planted.candidate.commit_sha.as_str().to_owned()
-        )]
-    );
-    assert!(
-        fixture
-            .manager()
-            .object_exists(planted.candidate.commit_sha.as_str())
-            .expect("cat-file"),
-        "and the object behind the retained ref is reachable, not R27"
-    );
-    let rendered = report.render();
-    assert!(
-        rendered.contains("retained candidates refs: 1")
-            && rendered.contains(planted.candidates_ref_display()),
-        "the renderer lists it too:\n{rendered}"
-    );
-}
-
 impl FinishedPlanting {
     fn candidates_ref_display(&self) -> &str {
         self.candidate.candidate_ref.as_str()
@@ -24179,676 +8757,6 @@ fn publish_answer_file(answers: &Path, id: &crate::ir::QuestionId, text: &str) {
     assert_eq!(
         crate::rundir::publish_answer(staged, &mut NoHooks).expect("the answer is published"),
         crate::interaction::AnswerPublication::Published
-    );
-}
-
-#[test]
-fn answer_files_untouched_by_finalization() {
-    let planted = plant_finished_run_with(
-        "finalize-answer-files",
-        RunOutcome::Halted,
-        AlphaEnd::Parked,
-        FinishedResidue::default(),
-    );
-    let fixture = &planted.fixture;
-    let published = planted.answer_files.published.clone();
-    let partial = planted.answer_files.partial.clone();
-    let published_bytes = planted.answer_files.published_bytes.clone();
-    let partial_bytes = planted.answer_files.partial_bytes.clone();
-    let before = fixture.log_bytes();
-
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    for round in 1..=2 {
-        let (result, _) = resume(fixture, &harness(), &given);
-        result.expect_err("finalize then refuse");
-        assert_eq!(
-            std::fs::read(&published).expect("still published"),
-            published_bytes,
-            "round {round}: the published answer is byte-identical"
-        );
-        assert_eq!(
-            std::fs::read(&partial).expect("still staged"),
-            partial_bytes,
-            "round {round}: the writer-owned residue is byte-identical"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            before,
-            "round {round}: nothing ingested the answer — no `question_answered`"
-        );
-    }
-    assert_eq!(report_of(fixture).outcome, Some(RunOutcome::Halted));
-    assert_eq!(
-        report_of(fixture).open_questions.len(),
-        1,
-        "the question is still open in the fold: void with the run, not answered"
-    );
-}
-
-#[test]
-fn late_answer_after_finalization_is_inert_and_reported_not_live() {
-    let planted = plant_finished_run_with(
-        "finalize-late-answer",
-        RunOutcome::Halted,
-        AlphaEnd::Parked,
-        FinishedResidue::default(),
-    );
-    let fixture = &planted.fixture;
-    let questions = fixture.public().join("questions");
-    mkdir(&questions);
-    crate::rundir::write_question_payload(
-        &questions,
-        &crate::util::filename_component(PARKED_QUESTION),
-        &crate::interaction::QuestionRecord::open(crate::ir::Question {
-            id: crate::ir::QuestionId(PARKED_QUESTION.to_owned()),
-            kind: crate::ir::QuestionKind::Unblock,
-            affected_tasks: vec![crate::ir::TaskId::from("alpha")],
-            context: "the worker asked a person".to_owned(),
-            options: crate::engine::coordinator::topology_question_options(
-                crate::ir::QuestionKind::Unblock,
-            ),
-        }),
-        &mut NoHooks,
-    )
-    .expect("the question payload the park published");
-
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    let (result, _) = resume(fixture, &harness(), &given);
-    result.expect_err("finalize then refuse");
-    let before = fixture.log_bytes();
-    let report_bytes = std::fs::read(fixture.public().join("report.json")).expect("report");
-
-    let answers = fixture.public().join("answers");
-    mkdir(&answers);
-    let id = crate::ir::QuestionId(PARKED_QUESTION.to_owned());
-    crate::workspace_manager::fixture::remove_file(&planted.answer_files.published);
-    publish_answer_file(&answers, &id, "go ahead");
-    assert!(
-        !crate::rundir::is_running(&fixture.public()),
-        "the command reports the run not live: nothing holds its lock"
-    );
-    let published = crate::interaction::answer_path(&answers, &id);
-    let bytes = std::fs::read(&published).expect("the late answer file");
-
-    for round in 1..=2 {
-        let (result, _) = resume(fixture, &harness(), &given);
-        let text = message(&result.expect_err("a finalized run refuses again"));
-        assert!(text.contains("already finished"), "round {round}: {text}");
-        assert_eq!(
-            std::fs::read(&published).expect("inert"),
-            bytes,
-            "round {round}"
-        );
-        assert_eq!(fixture.log_bytes(), before, "round {round}: never ingested");
-        assert_eq!(
-            std::fs::read(fixture.public().join("report.json")).expect("report"),
-            report_bytes,
-            "round {round}: the report is current"
-        );
-    }
-}
-
-#[test]
-fn late_answer_before_halting_settlement_is_inert_and_retained() {
-    let fixture = Fixture::two_tasks("finalize-answer-before-halt");
-    append_events(
-        &fixture,
-        &[
-            dispatched_at(&fixture.base_sha),
-            attempt_started_in(&fixture, 1),
-            parked_settlement(1, PARKED_QUESTION),
-        ],
-    );
-    let answers = fixture.public().join("answers");
-    mkdir(&answers);
-    let id = crate::ir::QuestionId(PARKED_QUESTION.to_owned());
-    publish_answer_file(&answers, &id, "go ahead");
-    let published = crate::interaction::answer_path(&answers, &id);
-    let bytes = std::fs::read(&published).expect("published");
-    append_events(
-        &fixture,
-        &[
-            for_task(BETA, "beta", dispatched_at(&fixture.base_sha)),
-            for_task(BETA, "beta", attempt_started_in(&fixture, 1)),
-            for_task(
-                BETA,
-                "beta",
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Failed {
-                            halts_run: true,
-                            reason: "the ladder ran out".to_owned(),
-                        },
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ),
-        ],
-    );
-    assert!(replayed(&fixture).halted_at() == Some(BETA));
-
-    let driven = drive(
-        &fixture,
-        &DriveSeams {
-            answers_from_run_dir: true,
-            ..DriveSeams::default()
-        },
-        2,
-    );
-    assert!(
-        matches!(
-            driven.progress.first(),
-            Some(Ok(Progress::Finished {
-                outcome: RunOutcome::Halted,
-                ..
-            }))
-        ),
-        "the halted run closes without reading the answer: {:?}",
-        driven.progress
-    );
-    assert!(
-        answers_of(&driven.log, ALPHA).is_empty(),
-        "no `question_answered` was appended in the halting epoch"
-    );
-    assert_eq!(std::fs::read(&published).expect("retained"), bytes);
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-    let (result, _) = resume(&fixture, &harness(), &given);
-    result.expect_err("a halted run finalizes then refuses");
-    assert_eq!(
-        std::fs::read(&published).expect("retained across finalization"),
-        bytes
-    );
-}
-
-#[test]
-fn private_records_untouched_by_finalization() {
-    for outcome in [RunOutcome::Halted, RunOutcome::Complete] {
-        let planted = plant_finished_run(
-            &format!("finalize-private-{}", outcome_short(&outcome)),
-            outcome.clone(),
-        );
-        let fixture = &planted.fixture;
-        let private = fixture.private();
-        let owner = private.join(rundir::OWNER_RECORD);
-        let commit = private.join(rundir::COMMIT_RECORD);
-        let staging_record = PathBuf::from(rundir::REPORT_STAGING_RECORD);
-        let but_the_record = |tree: std::collections::BTreeMap<PathBuf, Vec<u8>>| {
-            tree.into_iter()
-                .filter(|(path, _)| *path != staging_record)
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let planted_tree = tree_bytes(&private);
-        assert!(
-            planted_tree.contains_key(&staging_record),
-            "{outcome:?}: the planting left the dead writer's staging record in the private half"
-        );
-        let before = (
-            std::fs::read(&owner).expect("owner record"),
-            std::fs::read(&commit).expect("commit record"),
-            but_the_record(planted_tree),
-        );
-        let runtime = runtime_holding_the_record();
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(fixture, &runtime, &certifies);
-        let (result, _) = resume(fixture, &harness(), &given);
-        result.expect_err("finalize then refuse");
-        let finalized_tree = tree_bytes(&private);
-        assert!(
-            !finalized_tree.contains_key(&staging_record),
-            "{outcome:?}: finalization reclaimed the dead writer's staging record, the one file \
-             of the private half the report write owns"
-        );
-        assert_eq!(
-            (
-                std::fs::read(&owner).expect("owner record"),
-                std::fs::read(&commit).expect("commit record"),
-                but_the_record(finalized_tree),
-            ),
-            before,
-            "{outcome:?}: the private half is byte-identical after finalization but for that record"
-        );
-        assert_finalized(&planted, &outcome, &format!("{outcome:?}"));
-    }
-}
-
-#[test]
-fn finalized_report_names_runner_identity() {
-    let planted = plant_finished_run("finalize-runner-identity", RunOutcome::Halted);
-    let fixture = &planted.fixture;
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(fixture, &runtime, &certifies);
-    let (result, _) = resume(fixture, &harness(), &given);
-    result.expect_err("finalize then refuse");
-
-    let report = report_of(fixture);
-    let runner = &fixture.started.runner;
-    assert_eq!(&report.runner, runner);
-    let image = runner
-        .image
-        .as_ref()
-        .expect("the fixture records a container image");
-    assert_eq!(runner.kind, RunnerKind::Container);
-    assert_eq!(runner.policy, RunnerContract::ContainerV1);
-    let rendered = report.render();
-    for named in [
-        "runner: container (container-v1)",
-        image.reference.as_str(),
-        image.id.as_str(),
-        image
-            .digest
-            .as_deref()
-            .expect("the fixture records a digest"),
-        "halted at task 1",
-    ] {
-        assert!(
-            rendered.contains(named),
-            "the rendering names `{named}`:\n{rendered}"
-        );
-    }
-
-    let mut warnings = Vec::new();
-    let prefix = crate::events::log::establish_stable_prefix(
-        &fixture.log(),
-        fixture.inputs(),
-        Some(&rundir::run_started_sha256(&fixture.first_line)),
-        &mut warnings,
-        &mut crate::events::log::NoEventHooks,
-    )
-    .expect("the finalized log's prefix is stable");
-    let status = crate::engine::topology::report::topology_status(RUN_ID, &prefix)
-        .expect("status derives from the proven prefix");
-    assert_eq!(
-        status.digest, report.digest,
-        "status and report.json are one projection of the fold"
-    );
-    assert_eq!(status.runner, report.runner);
-    assert_eq!(status.outcome, Some(RunOutcome::Halted));
-    assert!(warnings.is_empty(), "{warnings:?}");
-
-    assert_eq!(report.tasks.len(), 2);
-    for task in &report.tasks {
-        assert_eq!(task.origin, "original", "task {}", task.key);
-        assert!(task.lineage.is_none(), "task {}", task.key);
-        assert!(task.lineage_root.is_none(), "task {}", task.key);
-    }
-
-    let report_path = fixture.public().join("report.json");
-    let tampered = |mutate: &dyn Fn(&mut crate::engine::topology::report::TopologyReport)| {
-        let mut stored = report_of(fixture);
-        mutate(&mut stored);
-        assert_eq!(stored.digest, report.digest, "the tamper keeps the digest");
-        crate::workspace_manager::fixture::write_file(
-            &report_path,
-            &serde_json::to_vec_pretty(&stored).expect("serializes"),
-        );
-        assert!(
-            !report.is_fresh_against(&std::fs::read(&report_path).expect("reads")),
-            "the tampered file reads as fresh"
-        );
-        let (result, _) = resume(fixture, &harness(), &given);
-        let text = message(&result.expect_err("a finalized run refuses"));
-        assert!(text.contains("regenerated"), "{text}");
-        assert_eq!(
-            report_of(fixture),
-            report,
-            "the regenerated report is the derived one"
-        );
-    };
-    tampered(&|stored| {
-        stored
-            .runner
-            .image
-            .as_mut()
-            .expect("the fixture records an image")
-            .reference = "ghcr.io/example/another-runner:9".to_owned();
-    });
-    tampered(&|stored| {
-        stored.outcome = Some(RunOutcome::Complete);
-    });
-    assert!(report.is_fresh_against(&std::fs::read(&report_path).expect("reads")));
-    let (result, _) = resume(fixture, &harness(), &given);
-    let text = message(&result.expect_err("a finalized run refuses"));
-    assert!(text.contains("already current"), "{text}");
-}
-
-struct LiveVsReplay {
-    state_equal: bool,
-    live_digest: String,
-    replay_digest: String,
-    replay_twice_equal: bool,
-}
-
-fn live_vs_replay(
-    fixture: &Fixture,
-    run: &crate::engine::topology::run::TopologyRun,
-) -> LiveVsReplay {
-    use crate::engine::topology::report::TopologyReport;
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses");
-    let replayed = TopologyFold::replay(fixture.inputs(), &events).expect("the log replays");
-    let again = TopologyFold::replay(fixture.inputs(), &events).expect("the log replays again");
-    let live_report =
-        TopologyReport::derive(RUN_ID, run.fold(), run.events()).expect("the live report derives");
-    let replay_report =
-        TopologyReport::derive(RUN_ID, &replayed, &events).expect("the replayed report derives");
-    LiveVsReplay {
-        state_equal: run.fold().state() == replayed.state(),
-        live_digest: live_report.digest,
-        replay_digest: replay_report.digest,
-        replay_twice_equal: replayed.state() == again.state(),
-    }
-}
-
-#[track_caller]
-fn assert_live_equals_replay(
-    fixture: &Fixture,
-    run: &crate::engine::topology::run::TopologyRun,
-    step: usize,
-) {
-    let compared = live_vs_replay(fixture, run);
-    assert!(
-        compared.state_equal,
-        "after step {step}: the live fold and a replay of the bytes on disk disagree"
-    );
-    assert_eq!(
-        compared.live_digest, compared.replay_digest,
-        "after step {step}: the report derived live and the report derived from replay differ"
-    );
-    assert!(
-        compared.replay_twice_equal,
-        "after step {step}: replay twice equal"
-    );
-}
-
-struct UserCheckout {
-    head: String,
-    tracked: BTreeMap<String, Vec<u8>>,
-    status: String,
-    untracked: BTreeMap<String, String>,
-}
-
-fn user_checkout(repo_root: &Path) -> UserCheckout {
-    use crate::workspace_manager::fixture::git;
-    use sha2::{Digest, Sha256};
-    let head = git(repo_root, &["rev-parse", "HEAD"]);
-    let tracked = git(repo_root, &["ls-files"])
-        .lines()
-        .map(|name| {
-            (
-                name.to_owned(),
-                std::fs::read(repo_root.join(name)).expect("a tracked file"),
-            )
-        })
-        .collect();
-    let status = git(
-        repo_root,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )
-    .lines()
-    .filter(|line| !line.starts_with("?? .upstroke/"))
-    .collect::<Vec<_>>()
-    .join("\n");
-    let listed = |args: &[&str]| -> Vec<String> {
-        git(repo_root, args)
-            .lines()
-            .filter(|name| !name.starts_with(".upstroke/"))
-            .map(str::to_owned)
-            .collect()
-    };
-    let mut names = listed(&["ls-files", "--others", "--exclude-standard"]);
-    names.extend(listed(&[
-        "ls-files",
-        "--others",
-        "--ignored",
-        "--exclude-standard",
-    ]));
-    let untracked = names
-        .into_iter()
-        .map(|name| {
-            let digest = format!(
-                "{:x}",
-                Sha256::digest(std::fs::read(repo_root.join(&name)).expect("an untracked file"))
-            );
-            (name, digest)
-        })
-        .collect();
-    UserCheckout {
-        head,
-        tracked,
-        status,
-        untracked,
-    }
-}
-
-#[test]
-fn max_parallel_one_completes_a_two_task_chain_with_one_linear_commit_per_task_and_the_checkout_unchanged()
- {
-    use crate::engine::topology::select::Ceiling;
-    use crate::workspace_manager::fixture::git;
-
-    let fixture = Fixture::build(
-        "acceptance-chain",
-        Damage {
-            two_tasks: true,
-            beta_depends_on_alpha: true,
-            ..Damage::default()
-        },
-    );
-    git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            fixture.base_sha.as_str(),
-        ],
-    );
-    crate::workspace_manager::fixture::write_file(
-        &fixture.repo_root.join("untracked-user.txt"),
-        b"an untracked note the user keeps beside the checkout\n",
-    );
-    crate::workspace_manager::fixture::write_file(
-        &fixture.repo_root.join(".git").join("info").join("exclude"),
-        b"ignored-user.txt\n",
-    );
-    crate::workspace_manager::fixture::write_file(
-        &fixture.repo_root.join("ignored-user.txt"),
-        b"an ignored note the user keeps beside the checkout\n",
-    );
-    let checkout_before = user_checkout(&fixture.repo_root);
-    assert_eq!(
-        checkout_before.status.trim(),
-        "?? untracked-user.txt",
-        "the fixture's checkout is clean before the run but for the user's untracked note; \
-         the ignored one is not status's to list"
-    );
-    assert_eq!(
-        checkout_before.untracked.keys().collect::<Vec<_>>(),
-        vec!["ignored-user.txt", "untracked-user.txt"]
-    );
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let manager = fixture.manager();
-
-    let progress = with_live_run_hooked_runner(
-        &fixture,
-        &harness,
-        Ceiling::unlimited(),
-        &adapters,
-        &RecordingRunner::editing_per_task(),
-        |run, seams, hooks| {
-            let mut progress = Vec::new();
-            for step in 1..=6 {
-                let outcome = run.step(seams, hooks);
-                if outcome.is_ok() {
-                    assert_live_equals_replay(&fixture, run, step);
-                }
-                progress.push(outcome);
-            }
-            progress
-        },
-    );
-    let shapes: Vec<String> = progress
-        .iter()
-        .map(|step| match step {
-            Ok(Progress::Settled { key, accepted, .. }) => {
-                format!("settled(k{}, {accepted})", key.0)
-            }
-            Ok(Progress::Integrated { key, sequence, .. }) => {
-                format!("integrated(k{}, s{})", key.0, sequence.0)
-            }
-            Ok(Progress::Finished {
-                outcome,
-                closed,
-                report_written,
-                execution_root_removed,
-            }) => format!(
-                "finished({outcome:?}, {closed}, {report_written}, {execution_root_removed})"
-            ),
-            Ok(other) => format!("{other:?}"),
-            Err(error) if error.to_string().contains("already finished as `complete`") => {
-                "refused(finished)".to_owned()
-            }
-            Err(error) => format!("error({error})"),
-        })
-        .collect();
-    assert_eq!(
-        shapes,
-        vec![
-            "settled(k0, true)",
-            "integrated(k0, s0)",
-            "settled(k1, true)",
-            "integrated(k1, s1)",
-            "finished(Complete, 0, true, true)",
-            "refused(finished)",
-        ],
-        "alpha attempts and publishes, beta dispatches at alpha's head, attempts and publishes, \
-         the run ends Complete, and a further step is refused"
-    );
-
-    let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-    let merged: Vec<(u32, String, Vec<u32>)> = log
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::TaskMerged { data } => Some((
-                data.sequence.0,
-                data.merged_sha.0.clone(),
-                data.satisfies.iter().map(|key| key.0).collect(),
-            )),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(merged.len(), 2);
-    assert_eq!(merged[0].2, vec![0]);
-    assert_eq!(merged[1].2, vec![1]);
-    let dispositions: Vec<String> = log
-        .iter()
-        .filter_map(|event| match &event.body {
-            TopologyEventBody::MergePrepared { data } => Some(format!("{:?}", data.disposition)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        dispositions,
-        vec!["Fast", "Fast"],
-        "each candidate's base was the head when it integrated, so each publishes the exact \
-         commit its gates judged"
-    );
-
-    let head = ref_target(&fixture, fixture.started.integration_ref.as_str())
-        .expect("the integration ref");
-    assert_eq!(
-        head, merged[1].1,
-        "the integration ref is at beta's publication"
-    );
-    let lineage = git(
-        &fixture.repo_root,
-        &[
-            "rev-list",
-            "--parents",
-            &format!("{}..{}", fixture.base_sha.as_str(), head),
-        ],
-    );
-    let lineage: Vec<Vec<&str>> = lineage
-        .lines()
-        .map(|line| line.split_whitespace().collect())
-        .collect();
-    assert_eq!(
-        lineage,
-        vec![
-            vec![merged[1].1.as_str(), merged[0].1.as_str()],
-            vec![merged[0].1.as_str(), fixture.base_sha.as_str()],
-        ],
-        "one linear engine commit per plan task, beta's on alpha's on the base, no merge parents"
-    );
-    for (sequence, commit, _) in &merged {
-        let tree_files = git(&fixture.repo_root, &["ls-tree", "--name-only", commit]);
-        assert!(
-            tree_files
-                .lines()
-                .any(|name| name == format!("worker-k{sequence}.txt")),
-            "commit s{sequence} carries its task's edit: {tree_files}"
-        );
-    }
-
-    let checkout_after = user_checkout(&fixture.repo_root);
-    assert!(
-        checkout_after.head == checkout_before.head
-            && checkout_after.tracked == checkout_before.tracked
-            && checkout_after.status == checkout_before.status
-            && checkout_after.untracked == checkout_before.untracked,
-        "the user's checkout — HEAD, every tracked file, the index, and every untracked file, \
-         ignored or not, with its bytes — is byte-for-byte unchanged: status {:?} -> {:?}, \
-         untracked {:?} -> {:?}",
-        checkout_before.status,
-        checkout_after.status,
-        checkout_before.untracked,
-        checkout_after.untracked
-    );
-
-    let report = report_of(&fixture);
-    assert_eq!(report.outcome, Some(RunOutcome::Complete));
-    assert_eq!(
-        report
-            .tasks
-            .iter()
-            .map(|task| task.state.as_str())
-            .collect::<Vec<_>>(),
-        vec!["merged", "merged"]
-    );
-    assert_eq!(
-        report
-            .integration_ledger
-            .iter()
-            .map(|row| (row.sequence, row.basis.as_str(), row.terminal.as_str()))
-            .collect::<Vec<_>>(),
-        vec![(0, "fast", "task_merged"), (1, "fast", "task_merged")],
-        "the integration ledger section (INV-13)"
-    );
-    assert!(report.retained_candidates.is_empty());
-    let ends = finished_events(&log);
-    assert_eq!(ends.len(), 1);
-    assert_eq!((ends[0].merged, ends[0].parked), (2, 0));
-    assert!(
-        candidates_refs_of(&fixture).is_empty(),
-        "Complete pruned both candidates refs"
-    );
-    assert!(pins_of(&fixture).is_empty());
-    assert!(manager.intents().expect("intents").is_empty());
-    assert!(!manager.execution_root().exists());
-    assert!(
-        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
-            .expect("fsck")
-            .iter()
-            .all(|object| fixture.manager().object_exists(object).unwrap_or(false)),
-        "every object the pruning released is still in Git's store (R27: left to Git, never \
-         deleted)"
     );
 }
 
@@ -24902,98 +8810,6 @@ fn with_live_run_hooked_runner<R>(
         halts_run: false,
     };
     body(&mut run, &seams, &mut hooks)
-}
-
-#[test]
-fn projections_are_equal_between_live_and_replay_at_every_prefix() {
-    use crate::engine::topology::report::TopologyReport;
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::two_tasks("projection-equivalence");
-    let durable_before = TopologyFold::parse_log(&fixture.log_bytes())
-        .expect("the planted log parses")
-        .len();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::rate_limiting();
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let steps = with_live_run_hooked(
-        &fixture,
-        &mut hooks,
-        Ceiling {
-            run_usd: Some(0.2),
-            task_usd: None,
-        },
-        &adapters,
-        |run, seams, hooks| {
-            let mut steps = 0;
-            loop {
-                let outcome = run.step(seams, hooks);
-                steps += 1;
-                match outcome {
-                    Ok(_) => assert_live_equals_replay(&fixture, run, steps),
-                    Err(_) => break,
-                }
-                assert!(steps < 8, "the run did not end");
-            }
-            steps
-        },
-    );
-    assert!(
-        steps >= 4,
-        "the run deferred, stopped, closed and refused: {steps} steps"
-    );
-
-    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
-    assert_eq!(finished_events(&events).len(), 1);
-    let live = hooks.live_projections();
-    let first_appended = durable_before + 1;
-    assert_eq!(
-        live.first().map(|projection| projection.prefix),
-        Some(first_appended),
-        "the first live snapshot is the resume's `run_resumed`, the first append after the \
-         {durable_before} events the fixture planted; a snapshot sequence that starts later \
-         skipped a prefix this process appended"
-    );
-    assert_eq!(
-        live.iter()
-            .map(|projection| projection.prefix)
-            .collect::<Vec<_>>(),
-        (first_appended..=events.len()).collect::<Vec<_>>(),
-        "every durable prefix this process appended, from `run_resumed` to `run_finished`, had \
-         exactly one live snapshot, in order"
-    );
-    assert!(
-        live.len() >= 5,
-        "{} live snapshots: the resume, a deferral, a wait, a budget stop and an end",
-        live.len()
-    );
-    for projection in &live {
-        let prefix = projection.prefix;
-        let replayed =
-            TopologyFold::replay(fixture.inputs(), &events[..prefix]).expect("the prefix replays");
-        let from_replay =
-            TopologyReport::derive(RUN_ID, &replayed, &events[..prefix]).expect("derives");
-        assert_eq!(
-            projection.digest.as_deref(),
-            Some(from_replay.digest.as_str()),
-            "prefix {prefix}: the report derived from the live fold right after this append is \
-             not the report derived from a replay of these bytes"
-        );
-    }
-
-    for prefix in 1..=events.len() {
-        let once = TopologyFold::replay(fixture.inputs(), &events[..prefix]).expect("replays");
-        let twice = TopologyFold::replay(fixture.inputs(), &events[..prefix]).expect("replays");
-        let first = TopologyReport::derive(RUN_ID, &once, &events[..prefix]).expect("derives");
-        let second = TopologyReport::derive(RUN_ID, &twice, &events[..prefix]).expect("derives");
-        assert_eq!(
-            first, second,
-            "prefix {prefix}: the projection is a function of the prefix"
-        );
-        assert!(
-            first.is_fresh_against(serde_json::to_vec(&first).expect("serializes").as_slice()),
-            "prefix {prefix}: a report is fresh against its own bytes"
-        );
-    }
 }
 
 fn referenced_objects(fixture: &Fixture) -> Vec<String> {
@@ -25289,109 +9105,6 @@ fn refusal_after_an_expired_wait(
     }
 }
 
-fn process_local_of(
-    run: &crate::engine::topology::run::TopologyRun,
-    public: &Path,
-) -> ProcessLocal {
-    ProcessLocal {
-        invocations_balanced: run.invocations_balance(),
-        entitlements_held: run.entitlements_held(),
-        run_lock_held: rundir::is_running(public),
-        cleanup_hold_observed: rundir::observe_cleanup_hold(public, &mut crate::rundir::NoHooks),
-    }
-}
-
-fn process_local_after(public: &Path, last: (bool, u32)) -> ProcessLocal {
-    let _ = wait_for_cleanup_hold_release(public);
-    ProcessLocal {
-        invocations_balanced: last.0,
-        entitlements_held: last.1,
-        run_lock_held: rundir::is_running(public),
-        cleanup_hold_observed: rundir::observe_cleanup_hold(public, &mut crate::rundir::NoHooks),
-    }
-}
-
-fn last_process_facts(run: &crate::engine::topology::run::TopologyRun) -> (bool, u32) {
-    (run.invocations_balance(), run.entitlements_held())
-}
-
-fn observe_live(
-    fixture: &Fixture,
-    run: &crate::engine::topology::run::TopologyRun,
-    released: &[String],
-    store: &[String],
-) -> Ledger {
-    ledger::observe(
-        run.fold(),
-        run.events(),
-        &ledger_inventory(fixture, run.fold(), released, store),
-        &process_local_of(run, &fixture.public()),
-    )
-}
-
-fn observe_after_drop(
-    fixture: &Fixture,
-    released: &[String],
-    store_before: &[String],
-    last: (bool, u32),
-) -> Ledger {
-    let (fold, events) = replayed_with_events(fixture);
-    ledger::observe(
-        &fold,
-        &events,
-        &ledger_inventory(fixture, &fold, released, store_before),
-        &process_local_after(&fixture.public(), last),
-    )
-}
-
-#[track_caller]
-fn fact_of(observed: &Ledger, row: Row) -> Fact {
-    observed
-        .fact(row)
-        .unwrap_or_else(|| panic!("{row} is observed"))
-}
-
-#[track_caller]
-fn assert_ledger(before: &Ledger, after: &Ledger, outcome: LedgerOutcome, tag: &str) {
-    let record = ledger::record(before, after, outcome);
-    if let Ok(dir) = std::env::var("UPSTROKE_LEDGER_EXPORT") {
-        crate::workspace_manager::fixture::write_file(
-            &PathBuf::from(dir).join(format!("{tag}.md")),
-            record.render().as_bytes(),
-        );
-    }
-    let disagreements = ledger::check(before, after, outcome);
-    assert!(
-        disagreements.is_empty(),
-        "{tag}: the {outcome:?} outcome equation does not hold:\n{disagreements:#?}\n\n{}",
-        record.render()
-    );
-}
-
-fn tree_of(root: &Path) -> Vec<String> {
-    fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            out.push(
-                path.strip_prefix(root)
-                    .unwrap_or(&path)
-                    .display()
-                    .to_string(),
-            );
-            if path.is_dir() && !path.join(".git").exists() {
-                walk(root, &path, out);
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out.sort();
-    out
-}
-
 fn progress_shape(step: &Result<Progress, UpstrokeError>) -> String {
     match step {
         Ok(Progress::Settled { key, accepted, .. }) => format!("settled(k{}, {accepted})", key.0),
@@ -25417,647 +9130,6 @@ fn progress_shape(step: &Result<Progress, UpstrokeError>) -> String {
     }
 }
 
-#[test]
-fn the_ledger_balances_at_complete() {
-    use crate::engine::topology::select::Ceiling;
-    use crate::workspace_manager::fixture::git;
-
-    let fixture = Fixture::build(
-        "ledger-complete",
-        Damage {
-            two_tasks: true,
-            beta_depends_on_alpha: true,
-            ..Damage::default()
-        },
-    );
-    git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            fixture.base_sha.as_str(),
-        ],
-    );
-    let answer_files = PlantedAnswerFiles::plant(&fixture);
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let (shapes, before, released, store, orphan, last) = with_live_run_hooked_runner(
-        &fixture,
-        &harness,
-        Ceiling::unlimited(),
-        &adapters,
-        &RecordingRunner::editing_per_task(),
-        |run, seams, hooks| {
-            let mut shapes = Vec::new();
-            for _ in 0..4 {
-                shapes.push(progress_shape(&run.step(seams, hooks)));
-            }
-            let orphan = plant_unreachable_object(&fixture, "complete");
-            let released = referenced_objects(&fixture);
-            let store = store_objects(&fixture.repo_root);
-            let before = observe_live(&fixture, run, &released, &store);
-            shapes.push(progress_shape(&run.step(seams, hooks)));
-            (
-                shapes,
-                before,
-                released,
-                store,
-                orphan,
-                last_process_facts(run),
-            )
-        },
-    );
-    assert_eq!(
-        shapes,
-        vec![
-            "settled(k0, true)",
-            "integrated(k0, s0)",
-            "settled(k1, true)",
-            "integrated(k1, s1)",
-            "finished(Complete, 0, true, true)",
-        ]
-    );
-    let after = observe_after_drop(&fixture, &released, &store, last);
-    assert_ledger(&before, &after, LedgerOutcome::Complete, "ledger-complete");
-    answer_files.assert_untouched("ledger-complete");
-    for part in ["answer_files", "partial_files"] {
-        assert_eq!(
-            after
-                .observation(Row::R21)
-                .and_then(|observation| observation.part(part)),
-            Some(Fact::Present(1)),
-            "{part}: the planted answer files are observed, and retained, at Complete"
-        );
-    }
-    assert!(
-        fixture.manager().object_exists(&orphan).expect("cat-file"),
-        "the already-unreachable object survived finalization untouched"
-    );
-    assert!(
-        store.contains(&orphan) && store.len() >= 3,
-        "the store listing the ledger compared against held the orphan: {}",
-        store.len()
-    );
-    assert_eq!(
-        fact_of(&before, Row::R11),
-        Fact::Present(2),
-        "both candidates refs stood until finalization"
-    );
-    assert_eq!(
-        fact_of(&after, Row::R11),
-        Fact::Absent,
-        "and Complete pruned them"
-    );
-    assert!(
-        released.len() >= 2,
-        "the pruned refs released their commits to Git: {released:?}"
-    );
-    assert_eq!(
-        fact_of(&after, Row::R27),
-        Fact::Balanced,
-        "and every one of them is still in the store"
-    );
-    assert_eq!(fact_of(&after, Row::R6), Fact::Zero);
-    assert_eq!(fact_of(&after, Row::R15), Fact::Zero);
-    assert_eq!(fact_of(&after, Row::R18), Fact::Absent);
-}
-
-#[test]
-fn the_ledger_balances_at_parked() {
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::two_tasks("ledger-parked");
-    let alpha = plant_queued_candidate(&fixture);
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::asking();
-    let (shapes, before, released, store, last) = with_live_run(
-        &fixture,
-        &harness,
-        Ceiling::unlimited(),
-        &adapters,
-        |run, seams, hooks| {
-            let mut shapes = vec![
-                progress_shape(&run.step(seams, hooks)),
-                progress_shape(&run.step(seams, hooks)),
-            ];
-            plant_unreachable_object(&fixture, "parked");
-            let released = referenced_objects(&fixture);
-            let store = store_objects(&fixture.repo_root);
-            let before = observe_live(&fixture, run, &released, &store);
-            shapes.push(progress_shape(&run.step(seams, hooks)));
-            (shapes, before, released, store, last_process_facts(run))
-        },
-    );
-    assert_eq!(
-        shapes,
-        vec![
-            "integrated(k0, s0)",
-            "settled(k1, false)",
-            "finished(Parked, 0, true, true)",
-        ],
-        "execution root: {:?}",
-        tree_of(fixture.manager().execution_root())
-    );
-    let after = observe_after_drop(&fixture, &released, &store, last);
-    assert_ledger(&before, &after, LedgerOutcome::Parked, "ledger-parked");
-    assert_eq!(
-        fact_of(&after, Row::R15),
-        Fact::Held(1),
-        "beta's question is open"
-    );
-    assert_eq!(
-        fact_of(&after, Row::R11),
-        Fact::Present(1),
-        "alpha's candidates ref is retained"
-    );
-    assert_eq!(
-        ref_target(&fixture, alpha.candidate.candidate_ref.as_str()),
-        Some(alpha.commit.as_str().to_owned())
-    );
-    assert_eq!(
-        fact_of(&after, Row::R6),
-        Fact::Zero,
-        "alpha's queue position was consumed by `task_merged`"
-    );
-    assert_eq!(fact_of(&after, Row::R9), Fact::Absent);
-    assert_eq!(fact_of(&after, Row::R18), Fact::Absent);
-}
-
-#[test]
-fn the_ledger_balances_at_halted() {
-    let options =
-        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
-    let fixture = Fixture::two_tasks("ledger-halted");
-    let (candidate, _, pin) = plant_stale_verification(&fixture);
-    append_events(
-        &fixture,
-        &[TopologyEventBody::MergeVerificationUnavailable {
-            data: crate::topology::events::MergeVerificationUnavailable {
-                sequence: crate::topology::events::SequenceId(1),
-                cause: crate::topology::events::UnavailableCause::HumanRequired {
-                    verdict: "a person must decide this integration".to_owned(),
-                },
-                outcome: crate::topology::events::UnavailableOutcome::Parked {
-                    question: crate::topology::events::FrozenQuestion {
-                        id: crate::ir::QuestionId("q-ledger-halted".to_owned()),
-                        key: ALPHA,
-                        kind: crate::ir::QuestionKind::Clarify,
-                        context: "integration verification needs a person".to_owned(),
-                        options,
-                    },
-                },
-                reviews: Vec::new(),
-            },
-        }],
-    );
-    let mut before = None;
-    let mut released = Vec::new();
-    let mut store = Vec::new();
-    let mut last = (false, 0);
-    let driven = drive_observing(
-        &fixture,
-        &DriveSeams {
-            answer: Some(crate::ir::Answer::Declined),
-            answer_delivery: AnswerDelivery::Blocking,
-            halts_run: true,
-            ..DriveSeams::default()
-        },
-        2,
-        &RecordingRunner::editing(),
-        &mut |step, run| {
-            if step == 1 {
-                plant_unreachable_object(&fixture, "halted");
-                released = referenced_objects(&fixture);
-                store = store_objects(&fixture.repo_root);
-                before = Some(observe_live(&fixture, run, &released, &store));
-            }
-            last = last_process_facts(run);
-        },
-    );
-    let shapes: Vec<String> = driven.progress.iter().map(progress_shape).collect();
-    assert_eq!(
-        shapes,
-        vec![
-            "answered(k0, declined true)",
-            "finished(Halted, 0, true, true)"
-        ]
-    );
-    let before = before.expect("observed after the decline");
-    let after = observe_after_drop(&fixture, &released, &store, last);
-    assert_ledger(&before, &after, LedgerOutcome::Halted, "ledger-halted");
-    assert_eq!(
-        fact_of(&after, Row::R11),
-        Fact::Present(2),
-        "Halted retains the candidates refs for forensics: the parked candidate's and the \
-         published beta's"
-    );
-    assert_eq!(
-        ref_target(&fixture, candidate.candidate_ref.as_str()).as_deref(),
-        Some(candidate.commit_sha.as_str())
-    );
-    assert_eq!(
-        fact_of(&after, Row::R6),
-        Fact::Zero,
-        "the declined park consumed the queue position"
-    );
-    assert_eq!(fact_of(&after, Row::R15), Fact::Zero, "and the question");
-    assert_eq!(
-        fact_of(&before, Row::R12),
-        Fact::Absent,
-        "the planted terminal's proposal pin was pruned by the resume, at the recorded \
-         proposal, before the loop ran (R12: pruned at the Parked terminal)"
-    );
-    assert_eq!(fact_of(&after, Row::R12), Fact::Absent);
-    assert!(ref_target(&fixture, pin.as_str()).is_none());
-    assert_eq!(
-        fact_of(&before, Row::R10),
-        Fact::Absent,
-        "and so was its staging worktree"
-    );
-    assert_eq!(fact_of(&after, Row::R10), Fact::Absent);
-}
-
-#[test]
-fn a_closed_settlement_scrubs_the_generations_worktree_and_intent() {
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::healthy("closed-settlement-scrub");
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::rate_limiting();
-    let manager = fixture.manager();
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let worktree = manager.slot_path(&slot);
-    let mut ordered = OrderedHooks::new(&harness);
-    let timeline = ordered.timeline();
-    with_live_run_hooked(
-        &fixture,
-        &mut ordered,
-        Ceiling::unlimited(),
-        &adapters,
-        |run, seams, hooks| {
-            let from = timeline
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .len();
-            let first = run.step(seams, hooks).expect("the outage defers alpha");
-            let seen = timeline.lock().unwrap_or_else(PoisonError::into_inner);
-            let step = &seen[from..];
-            let appended = step
-                .iter()
-                .rposition(|(site, phase)| {
-                    *site == EffectSiteId::Event(EventSite::Append) && *phase == HookPhase::After
-                })
-                .expect("the settlement was appended");
-            let scrubbed = step
-                .iter()
-                .position(|(site, phase)| {
-                    *site == EffectSiteId::Worktree(WorktreeSite::Remove)
-                        && *phase == HookPhase::Before
-                })
-                .expect("the slot was scrubbed");
-            assert!(
-                appended < scrubbed,
-                "the scrub follows the durable close: append after at {appended}, remove \
-                 before at {scrubbed}: {step:?}"
-            );
-            drop(seen);
-            assert!(
-                matches!(
-                    first,
-                    Progress::Settled {
-                        accepted: false,
-                        ..
-                    }
-                ),
-                "{first:?}"
-            );
-            assert_eq!(run.fold().task_state(ALPHA), Some(TaskState::Deferred));
-            assert!(
-                !worktree.exists(),
-                "the closed generation's worktree is pruned with the settlement"
-            );
-            assert!(
-                manager.intents().expect("intents").is_empty(),
-                "and its intent: {:?}",
-                manager.intents().expect("intents")
-            );
-            let kinds = durable_kinds(&fixture);
-            assert_eq!(
-                kinds.last().map(String::as_str),
-                Some("attempt_finished"),
-                "the scrub follows the durable close: {kinds:?}"
-            );
-        },
-    );
-}
-
-#[test]
-fn the_ledger_balances_at_budget_exceeded() {
-    use crate::engine::topology::select::Ceiling;
-    use crate::workspace_manager::fixture::git;
-
-    let fixture = Fixture::build(
-        "ledger-budget",
-        Damage {
-            two_tasks: true,
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Closed {
-                        transition: SettlementTransition::Retry,
-                        lease: LeaseDisposition::PredictedReleased,
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-    let beta = plant_queued_beta(&fixture);
-    git(
-        &fixture.repo_root,
-        &[
-            "update-ref",
-            fixture.started.integration_ref.as_str(),
-            fixture.base_sha.as_str(),
-        ],
-    );
-    let harness = harness();
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let (shapes, before, released, store, last) = with_live_run(
-        &fixture,
-        &harness,
-        Ceiling {
-            run_usd: Some(0.000_001),
-            task_usd: None,
-        },
-        &adapters,
-        |run, seams, hooks| {
-            let mut shapes = vec![progress_shape(&run.step(seams, hooks))];
-            plant_unreachable_object(&fixture, "budget");
-            let released = referenced_objects(&fixture);
-            let store = store_objects(&fixture.repo_root);
-            let before = observe_live(&fixture, run, &released, &store);
-            shapes.push(progress_shape(&run.step(seams, hooks)));
-            (shapes, before, released, store, last_process_facts(run))
-        },
-    );
-    assert_eq!(shapes[0], "BudgetExceeded", "{shapes:?}");
-    assert!(
-        shapes[1].starts_with("finished(BudgetExceeded, "),
-        "{shapes:?}"
-    );
-    let after = observe_after_drop(&fixture, &released, &store, last);
-    assert_ledger(
-        &before,
-        &after,
-        LedgerOutcome::BudgetExceeded,
-        "ledger-budget-exceeded",
-    );
-    assert_eq!(
-        fact_of(&after, Row::R6),
-        Fact::Held(1),
-        "beta's queue position is resumably open"
-    );
-    assert_eq!(
-        fact_of(&after, Row::R7),
-        Fact::Held(1),
-        "and its candidate lease"
-    );
-    assert_eq!(
-        fact_of(&after, Row::R11),
-        Fact::Present(1),
-        "and its candidates ref"
-    );
-    assert_eq!(
-        ref_target(&fixture, beta.candidate_ref.as_str()).as_deref(),
-        Some(beta.commit_sha.as_str())
-    );
-    assert_eq!(
-        fact_of(&after, Row::R23),
-        Fact::Absent,
-        "the candidate-prepared pin is pruned"
-    );
-    assert_eq!(fact_of(&after, Row::R5), Fact::Zero);
-    assert_eq!(fact_of(&after, Row::R18), Fact::Absent);
-}
-
-struct ArmedAppendError {
-    events: ArmedAppendEvents,
-    rest: HarnessTopologyHooks,
-}
-
-struct ArmedAppendEvents {
-    inner: crate::events::log::HarnessEventHooks,
-    countdown: Arc<AtomicU32>,
-    fired: Arc<AtomicU32>,
-}
-
-impl ArmedAppendError {
-    fn new(
-        harness: &Arc<Mutex<HookHarness>>,
-        countdown: &Arc<AtomicU32>,
-        fired: &Arc<AtomicU32>,
-    ) -> Self {
-        Self {
-            events: ArmedAppendEvents {
-                inner: crate::events::log::HarnessEventHooks::new(Arc::clone(harness)),
-                countdown: Arc::clone(countdown),
-                fired: Arc::clone(fired),
-            },
-            rest: HarnessTopologyHooks::new(Arc::clone(harness)),
-        }
-    }
-}
-
-impl crate::events::log::EventHooks for ArmedAppendEvents {
-    fn phase(&mut self, site: EventSite, phase: HookPhase) {
-        self.inner.phase(site, phase);
-    }
-
-    fn point(&mut self, site: EventSite, point: SubEffectPoint, mode: InjectionMode) -> Injection {
-        if matches!(site, EventSite::Append)
-            && matches!(point, SubEffectPoint::Written)
-            && matches!(mode, InjectionMode::ErrorReturn)
-        {
-            let remaining = self.countdown.load(Ordering::SeqCst);
-            if remaining > 0 {
-                self.countdown.store(remaining - 1, Ordering::SeqCst);
-                if remaining == 1 {
-                    self.fired.fetch_add(1, Ordering::SeqCst);
-                    return Injection::Error;
-                }
-            }
-        }
-        self.inner.point(site, point, mode)
-    }
-
-    fn written_kill_shape(&mut self, site: EventSite) -> crate::events::log::WrittenShape {
-        self.inner.written_kill_shape(site)
-    }
-
-    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
-        self.inner.durability_ledger()
-    }
-
-    fn synced(&mut self, record: &crate::events::log::SyncRecord) {
-        self.inner.synced(record);
-    }
-}
-
-impl TopologyHooks for ArmedAppendError {
-    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
-        self.rest.effects()
-    }
-
-    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
-        self.rest.rundir()
-    }
-
-    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
-        &mut self.events
-    }
-
-    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
-        self.rest.container()
-    }
-
-    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
-        self.rest.spawn()
-    }
-}
-
-#[test]
-fn the_ledger_is_resumably_open_when_no_run_finished_and_balances_after_the_resume() {
-    use crate::engine::topology::select::Ceiling;
-
-    let fixture = Fixture::two_tasks("ledger-no-run-finished");
-    plant_queued_candidate(&fixture);
-    let harness = harness();
-    let countdown = Arc::new(AtomicU32::new(0));
-    let fired = Arc::new(AtomicU32::new(0));
-    let mut hooks = ArmedAppendError::new(&harness, &countdown, &fired);
-    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
-    let (first, error, before, released, store, last) = with_live_run_hooked(
-        &fixture,
-        &mut hooks,
-        Ceiling::unlimited(),
-        &adapters,
-        |run, seams, hooks| {
-            let first = progress_shape(&run.step(seams, hooks));
-            plant_unreachable_object(&fixture, "no-run-finished");
-            countdown.store(3, Ordering::SeqCst);
-            let error = run
-                .step(seams, hooks)
-                .expect_err("the append-error protocol ends the command");
-            assert!(run.fold().is_poisoned(), "the fold is poisoned");
-            let released = referenced_objects(&fixture);
-            let store = store_objects(&fixture.repo_root);
-            let before = observe_live(&fixture, run, &released, &store);
-            (
-                first,
-                error.to_string(),
-                before,
-                released,
-                store,
-                last_process_facts(run),
-            )
-        },
-    );
-    assert_eq!(first, "integrated(k0, s0)");
-    assert_eq!(
-        fired.load(Ordering::SeqCst),
-        1,
-        "the armed append errored once"
-    );
-    assert!(error.contains("does not contain the line"), "{error}");
-    let kinds = durable_kinds(&fixture);
-    assert_eq!(
-        kinds.last().map(String::as_str),
-        Some("attempt_started"),
-        "the surviving prefix ends inside beta's attempt: {kinds:?}"
-    );
-    let observed = observe_after_drop(&fixture, &released, &store, last);
-    assert_eq!(
-        fact_of(&before, Row::R17),
-        Fact::Present(1),
-        "the live observation saw the lock held"
-    );
-    assert_ne!(
-        before, observed,
-        "the two observations are independent: the lock and the process-local rows differ"
-    );
-    assert_ledger(
-        &before,
-        &observed,
-        LedgerOutcome::NoRunFinished,
-        "ledger-no-run-finished",
-    );
-    assert_eq!(
-        fact_of(&observed, Row::R1),
-        Fact::Held(1),
-        "beta's in-flight generation holds the pipeline"
-    );
-    assert_eq!(
-        fact_of(&observed, Row::R9),
-        Fact::Present(1),
-        "its worktree and intent stand"
-    );
-    assert_eq!(fact_of(&observed, Row::R18), Fact::Present(1));
-    assert_eq!(fact_of(&observed, Row::R11), Fact::Present(1));
-    assert_eq!(
-        fact_of(&observed, Row::R17),
-        Fact::Absent,
-        "the lock went with the process"
-    );
-    assert_eq!(
-        last,
-        (true, 0),
-        "the protocol settled every invocation and cancelled the reservation"
-    );
-
-    let mut before = observed.clone();
-    let mut released = released;
-    let mut store = store;
-    let mut last = last;
-    let driven = drive_observing(
-        &fixture,
-        &DriveSeams::default(),
-        4,
-        &RecordingRunner::editing_per_task(),
-        &mut |_, run| {
-            if run.fold().finished().is_none() {
-                released = referenced_objects(&fixture);
-                store = store_objects(&fixture.repo_root);
-                before = observe_live(&fixture, run, &released, &store);
-            }
-            last = last_process_facts(run);
-        },
-    );
-    let shapes: Vec<String> = driven.progress.iter().map(progress_shape).collect();
-    assert_eq!(
-        shapes,
-        vec![
-            "settled(k1, true)",
-            "integrated(k1, s1)",
-            "finished(Complete, 0, true, true)",
-            "refused(finished)",
-        ],
-        "the resume settles the interrupted attempt and the run completes"
-    );
-    let after = observe_after_drop(&fixture, &released, &store, last);
-    assert_ledger(
-        &before,
-        &after,
-        LedgerOutcome::Complete,
-        "ledger-no-run-finished-then-complete",
-    );
-    assert_eq!(fact_of(&after, Row::R1), Fact::Zero);
-    assert_eq!(fact_of(&after, Row::R9), Fact::Absent);
-    assert_eq!(fact_of(&after, Row::R11), Fact::Absent);
-}
-
 fn observation_export_env() -> Vec<(String, String)> {
     std::env::var(crate::observations::OBSERVATIONS_ENV)
         .ok()
@@ -26065,244 +9137,8 @@ fn observation_export_env() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn certified_resume(fixture: &Fixture) -> PreflightCertified {
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let incarnation = IncarnationId(RESUMER.to_owned());
-    let censused =
-        chain_to_census(fixture, &harness, &runtime, &incarnation).expect("the census completes");
-    let rebuilt = RunnerRebuilt::rebuild(censused, &container_selection(), Some(&runtime))
-        .expect("the recorded runner rebuilds by inspection");
-    PreflightCertified::certify(rebuilt, &AlwaysCertifies).expect("the pre-flight certifies")
-}
-
-fn with_emit_context<T>(fixture: &Fixture, body: impl FnOnce(&mut EmitContext<'_>) -> T) -> T {
-    let mut hooks = HarnessTopologyHooks::new(harness());
-    let mut reservations = Reservations::new();
-    let mut invocations = InvocationLedger::new();
-    let mut warnings = Vec::new();
-    let mut context = EmitContext {
-        clock: &Frozen,
-        hooks: &mut hooks,
-        inputs: fixture.inputs(),
-        reservations: &mut reservations,
-        invocations: &mut invocations,
-        warnings: &mut warnings,
-    };
-    body(&mut context)
-}
-
-fn tear(manager: &crate::workspace_manager::WorkspaceManager, checkout: &Path) -> PathBuf {
-    let admin = crate::workspace_manager::fixture::tear_registration(manager, checkout);
-    let name = admin
-        .file_name()
-        .expect("an administrative directory has a name")
-        .to_string_lossy()
-        .into_owned();
-    let refused = message(
-        &manager
-            .worktree_records()
-            .expect_err("Git's enumeration dies on a zero-length commondir"),
-    );
-    assert!(
-        refused.contains(&name) && refused.contains("commondir"),
-        "the enumeration dies on {name}'s commondir: {refused}"
-    );
-    admin
-}
-
-fn plant_task_checkout(
-    manager: &crate::workspace_manager::WorkspaceManager,
-    head: &str,
-) -> (crate::workspace_manager::Slot, PathBuf) {
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    manager
-        .write_intent(&mut crate::workspace_manager::NoHooks, &slot)
-        .expect("the task's intent");
-    let path = manager
-        .add_worktree(&mut crate::workspace_manager::NoHooks, &slot, head)
-        .expect("the task's worktree");
-    (slot, path)
-}
-
-fn snapshot_slot(sequence: u64) -> crate::workspace_manager::Slot {
-    crate::workspace_manager::Slot::Snapshot {
-        name: crate::workspace_manager::SnapshotName::integration(sequence),
-    }
-}
-
 fn staging(sequence: u32) -> crate::workspace_manager::Slot {
     crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(sequence))
-}
-
-fn assert_unregistered(manager: &crate::workspace_manager::WorkspaceManager, paths: &[&Path]) {
-    let records = manager.worktree_records().expect("Git enumerates again");
-    for path in paths {
-        assert!(
-            records
-                .iter()
-                .all(|record| !crate::util::same_path(record.path(), path)),
-            "{} is no longer registered: {records:?}",
-            path.display()
-        );
-    }
-}
-
-#[test]
-fn a_torn_snapshot_registration_does_not_wedge_the_snapshot_reclaim() {
-    let fixture = Fixture::healthy("torn-snapshot-reclaim-same-kind");
-    let first = plant_snapshot(&fixture, 1, fixture.base_sha.as_str());
-    let second = plant_snapshot(&fixture, 2, fixture.base_sha.as_str());
-    let manager = fixture.manager();
-    let admin = tear(&manager, &second);
-    assert_eq!(
-        manager.intents().expect("intents"),
-        vec![snapshot_slot(1), snapshot_slot(2)],
-        "the torn snapshot sorts second, behind one the reclaim reaches first"
-    );
-
-    with_emit_context(&fixture, |context| {
-        reclaim_snapshot_residue(&manager, context)
-    })
-    .expect("one torn snapshot registration does not wedge the reclaim of the other");
-    assert!(manager.intents().expect("intents").is_empty());
-    assert!(!first.exists() && !second.exists() && !admin.exists());
-    assert_unregistered(&manager, &[&first, &second]);
-}
-
-#[test]
-fn a_torn_task_registration_does_not_wedge_the_snapshot_reclaim() {
-    let fixture = Fixture::healthy("torn-snapshot-reclaim-other-kind");
-    let snapshot = plant_snapshot(&fixture, 1, fixture.base_sha.as_str());
-    let manager = fixture.manager();
-    let (task, task_path) = plant_task_checkout(&manager, fixture.base_sha.as_str());
-    let admin = tear(&manager, &task_path);
-
-    with_emit_context(&fixture, |context| {
-        reclaim_snapshot_residue(&manager, context)
-            .expect("a torn task registration does not wedge the snapshot reclaim");
-        assert_eq!(
-            manager.intents().expect("intents"),
-            vec![task.clone()],
-            "the snapshot is reclaimed and the task's intent is left for the task's own step"
-        );
-        assert!(!snapshot.exists());
-        assert!(!task_path.exists() && !admin.exists());
-        assert_unregistered(&manager, &[&snapshot, &task_path]);
-        crate::engine::topology::dispatch::scrub(&manager, context.hooks, &task)
-            .expect("the task's own step converges with nothing left to remove");
-    });
-    assert!(manager.intents().expect("intents").is_empty());
-}
-
-#[test]
-fn a_torn_staging_registration_does_not_wedge_the_stale_staging_reclaim() {
-    let fixture = Fixture::healthy("torn-staging-reclaim-same-kind");
-    let first = plant_staging_worktree(&fixture, 1, fixture.base_sha.as_str());
-    let second = plant_staging_worktree(&fixture, 2, fixture.base_sha.as_str());
-    let certified = certified_resume(&fixture);
-    let manager = fixture.manager();
-    let admin = tear(&manager, &second);
-    assert_eq!(
-        manager.intents().expect("intents"),
-        vec![staging(1), staging(2)],
-        "the torn staging slot sorts second, behind one the reclaim reaches first"
-    );
-
-    let live_pin = with_emit_context(&fixture, |context| {
-        reclaim_stale_residue(&certified, &manager, context)
-    })
-    .expect("one torn staging registration does not wedge the reclaim of the other");
-    assert_eq!(live_pin, None);
-    assert!(manager.intents().expect("intents").is_empty());
-    assert!(!first.exists() && !second.exists() && !admin.exists());
-    assert_unregistered(&manager, &[&first, &second]);
-}
-
-#[test]
-fn a_torn_snapshot_registration_does_not_wedge_the_stale_staging_reclaim() {
-    let fixture = Fixture::healthy("torn-staging-reclaim-other-kind");
-    let stale = plant_staging_worktree(&fixture, 1, fixture.base_sha.as_str());
-    let snapshot = plant_snapshot(&fixture, 1, fixture.base_sha.as_str());
-    let certified = certified_resume(&fixture);
-    let manager = fixture.manager();
-    let admin = tear(&manager, &snapshot);
-
-    with_emit_context(&fixture, |context| {
-        reclaim_stale_residue(&certified, &manager, context)
-            .expect("a torn snapshot registration does not wedge the stale staging reclaim");
-        assert_eq!(
-            manager.intents().expect("intents"),
-            vec![snapshot_slot(1)],
-            "the stale staging slot is reclaimed and the snapshot's intent is left for its loop"
-        );
-        assert!(!stale.exists());
-        assert!(!snapshot.exists() && !admin.exists());
-        reclaim_snapshot_residue(&manager, context)
-            .expect("the snapshot reclaim converges with nothing left to remove");
-    });
-    assert!(manager.intents().expect("intents").is_empty());
-    assert_unregistered(&manager, &[&stale, &snapshot]);
-}
-
-#[test]
-fn a_torn_snapshot_registration_does_not_wedge_an_interrupted_verifications_staging_removal() {
-    let fixture = Fixture::two_tasks("torn-verification-other-kind");
-    let (_candidate, _head, pin) = plant_stale_verification(&fixture);
-    let proposed = ref_target(&fixture, pin.as_str()).expect("the recorded proposal");
-    let snapshot = plant_snapshot(&fixture, 1, &proposed);
-    let live = fixture.manager().slot_path(&staging(1));
-    let mut certified = certified_resume(&fixture);
-    let manager = fixture.manager();
-    let admin = tear(&manager, &snapshot);
-    assert_eq!(
-        manager.intents().expect("intents"),
-        vec![staging(1), snapshot_slot(1)]
-    );
-
-    with_emit_context(&fixture, |context| {
-        finish_integration(&mut certified, &manager, context)
-    })
-    .expect("a torn snapshot registration does not wedge the interrupted verification's removal");
-    assert_eq!(interrupted_sequences(&fixture), vec![1]);
-    assert_eq!(ref_target(&fixture, pin.as_str()), None);
-    assert!(manager.intents().expect("intents").is_empty());
-    assert!(!live.exists() && !snapshot.exists() && !admin.exists());
-    assert_unregistered(&manager, &[&live, &snapshot]);
-}
-
-#[test]
-fn a_torn_staging_registration_does_not_wedge_an_interrupted_verifications_staging_removal() {
-    let fixture = Fixture::two_tasks("torn-verification-same-kind");
-    let (_candidate, _head, pin) = plant_stale_verification(&fixture);
-    let proposed = ref_target(&fixture, pin.as_str()).expect("the recorded proposal");
-    let other = plant_staging_worktree(&fixture, 2, &proposed);
-    let live = fixture.manager().slot_path(&staging(1));
-    let mut certified = certified_resume(&fixture);
-    let manager = fixture.manager();
-    let admin = tear(&manager, &other);
-    assert_eq!(
-        manager.intents().expect("intents"),
-        vec![staging(1), staging(2)]
-    );
-
-    with_emit_context(&fixture, |context| {
-        finish_integration(&mut certified, &manager, context).expect(
-            "a torn staging registration does not wedge the interrupted verification's removal",
-        );
-        assert_eq!(
-            manager.intents().expect("intents"),
-            vec![staging(2)],
-            "the live staging slot is reclaimed and the other's intent is left for its loop"
-        );
-        assert!(!live.exists() && !other.exists() && !admin.exists());
-        let live_pin = reclaim_stale_residue(&certified, &manager, context)
-            .expect("the stale staging reclaim converges with nothing left to remove");
-        assert_eq!(live_pin, None);
-    });
-    assert_eq!(interrupted_sequences(&fixture), vec![1]);
-    assert!(manager.intents().expect("intents").is_empty());
-    assert_unregistered(&manager, &[&live, &other]);
 }
 
 fn resume_holding_manager(
@@ -26339,6 +9175,1006 @@ fn resume_holding_manager(
         &mut warnings,
     )
     .map_err(|error| refusal_after_an_expired_wait(error, past_bound))
+}
+
+// ===========================================================================
+// Helpers for retained pinned tests
+// ===========================================================================
+
+/// A lineage member's prepared candidate: it widens its lineage by the region
+/// its diff touched and takes no lease of its own.
+fn lineage_candidate_prepared(
+    fixture: &Fixture,
+    key: TaskKey,
+    root: TaskKey,
+    commit: &CommitSha,
+    tree: &CommitSha,
+    names: &crate::engine::topology::candidate::CandidateNames,
+    paths: &[&str],
+) -> TopologyEventBody {
+    let first = paths.first().expect("a candidate touches a path");
+    let TopologyEventBody::CandidatePrepared { mut data } =
+        candidate_prepared_for(fixture, key, commit, tree, names, first)
+    else {
+        panic!("candidate_prepared_for builds a candidate_prepared")
+    };
+    let region = PathSet::Prefixes {
+        paths: paths
+            .iter()
+            .map(|path| GitPath((*path).to_owned()))
+            .collect(),
+    };
+    data.actual_paths = region.clone();
+    data.lease_effect = crate::topology::events::CandidateLeaseEffect::WidensLineage {
+        root,
+        paths: region,
+    };
+    TopologyEventBody::CandidatePrepared { data }
+}
+
+/// A commit on `parent` editing several files: `commit_on` for more than one.
+fn commit_editing(
+    fixture: &Fixture,
+    parent: &str,
+    files: &[(&str, &str)],
+    message: &str,
+) -> CommitSha {
+    use crate::workspace_manager::fixture::{git, write_file};
+    let repo = &fixture.repo_root;
+    for (file, content) in files {
+        write_file(&repo.join(file), content.as_bytes());
+        git(repo, &["add", "--", file]);
+    }
+    let tree = git(repo, &["write-tree"]);
+    let commit = git(repo, &["commit-tree", &tree, "-p", parent, "-m", message]);
+    for (file, _) in files {
+        git(repo, &["rm", "-q", "-f", "--", file]);
+    }
+    CommitSha(commit)
+}
+
+thread_local! {
+    static ABANDONED_AT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn abandon_the_build(owner: &mut OwnerRecord) {
+    ABANDONED_AT.set(Some(PathBuf::from(&owner.public_dir)));
+    panic!("the build is abandoned half-way");
+}
+
+fn remove_packed_refs_lock_residue(git_dir: &Path) -> Option<PathBuf> {
+    let packed = git_dir.join("packed-refs.lock");
+    packed.exists().then(|| {
+        crate::workspace_manager::fixture::remove_file(&packed);
+        packed
+    })
+}
+
+fn child_outran_the_kill(status: &std::process::ExitStatus) -> bool {
+    status.success()
+}
+
+// ===========================================================================
+// Retained tests cited by findings/ records (and kill_inside_closure_recovers)
+// ===========================================================================
+
+#[test]
+fn kill_inside_closure_recovers() {
+    for shape in ["torn", "complete"] {
+        let fixture = Fixture::build(
+            &format!("kill-closure-{shape}"),
+            Damage {
+                extra: vec![
+                    dispatched(),
+                    attempt_started(1),
+                    attempt_finished(
+                        1,
+                        AttemptSettlement::Closed {
+                            transition: SettlementTransition::Failed {
+                                halts_run: false,
+                                reason: "the ladder ran out".to_owned(),
+                            },
+                            lease: LeaseDisposition::PredictedReleased,
+                        },
+                    ),
+                ],
+                ..Damage::default()
+            },
+        );
+        let before = fixture.log_bytes();
+
+        let exe = std::env::current_exe().expect("the test binary knows where it is");
+        let request = RunnerRequest {
+            command: CommandSpec {
+                program: exe.display().to_string(),
+                args: vec![
+                    "--exact".to_owned(),
+                    "engine::topology::recover::tests::closure_kill_child".to_owned(),
+                    "--ignored".to_owned(),
+                    "--test-threads".to_owned(),
+                    "1".to_owned(),
+                ],
+                env: [
+                    (
+                        "UPSTROKE_TEST_KILL_REPO".to_owned(),
+                        fixture.repo_root.display().to_string(),
+                    ),
+                    (
+                        "UPSTROKE_TEST_KILL_GITDIR".to_owned(),
+                        fixture.git_dir.display().to_string(),
+                    ),
+                    ("UPSTROKE_TEST_KILL_SHAPE".to_owned(), shape.to_owned()),
+                ]
+                .into_iter()
+                .chain(observation_export_env())
+                .collect(),
+                stdin: Vec::new(),
+                settings_file: None,
+            },
+            workspace: fixture.repo_root.clone(),
+            role: crate::runner::ExecutionRole::Gate,
+            timeout: Duration::from_secs(120),
+            agent: None,
+            invocation: crate::runner::InvocationId::probe(crate::runner::ProbeTarget::Shell, 9)
+                .expect("a probe identity for the spawned child"),
+            credential_profile: None,
+        };
+        let output = crate::runner::host::HostRunner::new()
+            .run_blocking(&request)
+            .expect("the child runs");
+        assert_ne!(output.code, Some(0), "{shape}: the child died: {output:?}");
+        assert!(
+            !output.stdout.contains("test result:")
+                && !output
+                    .stdout
+                    .contains("the kill must have taken this process"),
+            "{shape}: the child finished rather than dying: {}",
+            output.stdout
+        );
+
+        let after_kill = fixture.log_bytes();
+        assert!(
+            after_kill.len() > before.len(),
+            "{shape}: the child appended"
+        );
+        let torn = after_kill.last() != Some(&b'\n');
+        assert_eq!(
+            torn,
+            shape == "torn",
+            "{shape}: the kill shape the child was told"
+        );
+        let durable = TopologyFold::parse_log(&after_kill).expect("the reader drops a torn tail");
+        assert_eq!(
+            finished_events(&durable).len(),
+            usize::from(!torn),
+            "{shape}: a torn `run_finished` is not an event; a complete one is"
+        );
+        assert!(
+            !fixture.public().join("report.json").exists(),
+            "{shape}: the child died before the report"
+        );
+
+        if torn {
+            let seams = DriveSeams::default();
+            let driven = drive_observing(
+                &fixture,
+                &seams,
+                1,
+                &driven_runner(&seams),
+                &mut |_, run| assert_log_replays_twice_equal(&fixture, Some(run.fold()), shape),
+            );
+            assert!(
+                matches!(
+                    driven.progress.first(),
+                    Some(Ok(Progress::Finished {
+                        outcome: RunOutcome::Complete,
+                        closed: 0,
+                        ..
+                    }))
+                ),
+                "{shape}: the next process repeats the closure: {:?}",
+                driven.progress
+            );
+        } else {
+            let harness = harness();
+            let runtime = runtime_holding_the_record();
+            let certifies = AlwaysCertifies;
+            let given = Given::healthy(&fixture, &runtime, &certifies);
+            let (result, _) = resume(&fixture, &harness, &given);
+            let text = message(&result.expect_err("a finished run does not continue"));
+            assert!(
+                text.contains("already finished as `complete`") && text.contains("finalized"),
+                "{shape}: the next process finalizes then refuses: {text}"
+            );
+            assert_log_replays_twice_equal(&fixture, None, shape);
+        }
+        let log = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
+        let ends = finished_events(&log);
+        assert_eq!(ends.len(), 1, "{shape}: exactly one terminal per start");
+        assert_eq!(ends[0].outcome, RunOutcome::Complete);
+        assert_eq!(report_of(&fixture).outcome, Some(RunOutcome::Complete));
+        assert!(
+            !fixture.manager().execution_root().exists(),
+            "{shape}: finalization emptied and removed the execution root"
+        );
+        assert_eq!(
+            replayed(&fixture).finished(),
+            Some(&RunOutcome::Complete),
+            "{shape}: replay twice agrees"
+        );
+    }
+}
+
+#[test]
+fn a_checkouts_deletion_is_made_durable_before_its_intent_is_removed() {
+    use crate::topology::effects::{LockSite, SnapshotSite};
+    for (outcome, alpha) in [
+        (RunOutcome::Complete, AlphaEnd::Published),
+        (RunOutcome::Halted, AlphaEnd::Queued),
+    ] {
+        let planted = plant_finished_run_with(
+            &format!("scrub-durable-{}", outcome_short(&outcome)),
+            outcome.clone(),
+            alpha,
+            FinishedResidue {
+                snapshot: true,
+                staging: true,
+                prepared_pin: true,
+            },
+        );
+        let fixture = &planted.fixture;
+        let plain = |path: &Path| -> PathBuf {
+            let shown = path.to_string_lossy();
+            PathBuf::from(shown.strip_prefix(r"\\?\").unwrap_or(&shown))
+        };
+        let canonical = |path: &Path| {
+            plain(&std::fs::canonicalize(path).expect("the checkout exists before the resume"))
+        };
+        let parent_of =
+            |checkout: &Path| canonical(checkout.parent().expect("a slot has a parent directory"));
+        let slots = [
+            (
+                "beta's task worktree",
+                EffectSiteId::Worktree(WorktreeSite::Remove),
+                EffectSiteId::Worktree(WorktreeSite::RemoveIntent),
+                parent_of(&planted.beta_worktree),
+                canonical(&planted.beta_worktree),
+            ),
+            (
+                "the snapshot",
+                EffectSiteId::Snapshot(SnapshotSite::Remove),
+                EffectSiteId::Snapshot(SnapshotSite::RemoveIntent),
+                parent_of(planted.snapshot.as_deref().expect("planted")),
+                canonical(planted.snapshot.as_deref().expect("planted")),
+            ),
+            (
+                "the staging worktree",
+                EffectSiteId::Worktree(WorktreeSite::RemoveStaging),
+                EffectSiteId::Worktree(WorktreeSite::RemoveStagingIntent),
+                parent_of(planted.staging.as_deref().expect("planted")),
+                canonical(planted.staging.as_deref().expect("planted")),
+            ),
+        ];
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(fixture, &runtime, &certifies);
+        let harness = harness();
+        let mut hooks = BarrierHooks::armed(
+            &harness,
+            (EffectSiteId::Lock(LockSite::Release), HookPhase::After),
+            Injection::Proceed,
+        );
+        let (result, _) = resume_with(fixture, &mut hooks, &given);
+        let text = message(&result.expect_err("the resume finalizes then refuses"));
+        assert!(text.contains("already finished as"), "{outcome:?}: {text}");
+        let timeline = hooks.timeline();
+        let records = hooks.ledger_records();
+        let position = |site: EffectSiteId, phase: HookPhase| {
+            timeline
+                .iter()
+                .position(|seen| seen.site == site && seen.phase == phase)
+                .unwrap_or_else(|| {
+                    panic!("{outcome:?}: `{site}`/{phase} was not reached: {timeline:?}")
+                })
+        };
+        for (label, remove, remove_intent, parent, checkout) in &slots {
+            let before = position(*remove, HookPhase::Before);
+            let after = position(*remove, HookPhase::After);
+            let intent = position(*remove_intent, HookPhase::Before);
+            assert!(
+                before < after && after < intent,
+                "{outcome:?}/{label}: the removal's two phases precede the intent's removal: \
+                 {timeline:?}"
+            );
+            let synced_at = |index: usize| {
+                timeline[index]
+                    .synced_dirs
+                    .iter()
+                    .any(|dir| plain(dir) == *parent)
+            };
+            assert!(
+                !synced_at(before),
+                "{outcome:?}/{label}: the checkout's directory was not yet synced when its \
+                 removal began: {:?}",
+                timeline[before].synced_dirs
+            );
+            assert!(
+                synced_at(after),
+                "{outcome:?}/{label}: the checkout's directory ({}) was synced inside the \
+                 removal's site, before its after phase — the deletion durable before the funnel \
+                 returned: {:?}",
+                parent.display(),
+                timeline[after].synced_dirs
+            );
+            assert!(
+                synced_at(intent),
+                "{outcome:?}/{label}: and therefore before the intent that names the checkout \
+                 was removed"
+            );
+            let barrier = records
+                .iter()
+                .find(|record| {
+                    record.step == crate::util::DurableStep::SyncedDirectory
+                        && plain(&record.path) == *parent
+                        && record
+                            .entry
+                            .as_ref()
+                            .is_some_and(|entry| plain(&entry.path) == *checkout)
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{outcome:?}/{label}: the checkout's directory was synced with the \
+                         checkout itself observed in the statement before the barrier: {records:?}"
+                    )
+                });
+            assert_eq!(
+                barrier.entry.as_ref().map(|entry| entry.present),
+                Some(false),
+                "{outcome:?}/{label}: at the instant of the barrier the checkout was already \
+                 gone — the sync followed the deletion, not the other way round"
+            );
+        }
+        assert_finalized(&planted, &outcome, "after the resume");
+    }
+}
+
+#[test]
+fn a_failed_checkout_barrier_is_retried_before_its_intent_is_removed() {
+    for outcome in [RunOutcome::Complete, RunOutcome::Halted] {
+        let planted = plant_finished_run(
+            &format!("checkout-barrier-retry-{}", outcome_short(&outcome)),
+            outcome.clone(),
+        );
+        let fixture = &planted.fixture;
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(fixture, &runtime, &certifies);
+        let parent = planted
+            .beta_worktree
+            .parent()
+            .expect("a checkout has a parent directory")
+            .to_path_buf();
+        let fault = crate::util::fail_barriers_at(&parent);
+        for attempt in 1..=2 {
+            let (result, _) = resume(fixture, &harness(), &given);
+            let error =
+                message(&result.expect_err(
+                    "the checkout's directory barrier refuses, and the resume ends there",
+                ));
+            assert!(
+                error.contains("injected barrier fault"),
+                "{outcome:?}, attempt {attempt}: the resume ends at the barrier's own diagnostic, \
+                 the checkout's deletion unproven — absence is not proof: {error}"
+            );
+            assert!(
+                !planted.beta_worktree.exists(),
+                "{outcome:?}, attempt {attempt}: the checkout is gone, its deletion unproven"
+            );
+            assert!(
+                fixture
+                    .manager()
+                    .intents()
+                    .expect("intents")
+                    .contains(&planted.beta_slot),
+                "{outcome:?}, attempt {attempt}: the intent that names the checkout stands until \
+                 the barrier holds"
+            );
+            assert!(
+                wait_for_cleanup_hold_release(&fixture.public()),
+                "{outcome:?}, attempt {attempt}: the run's cleanup lease is still held"
+            );
+        }
+        drop(fault);
+        let (result, _) = resume(fixture, &harness(), &given);
+        let text = message(&result.expect_err("with the barrier holding, finalize then refuse"));
+        assert!(
+            text.contains("already finished as") && text.contains("finalized"),
+            "{outcome:?}: {text}"
+        );
+        assert_finalized(
+            &planted,
+            &outcome,
+            &format!("{outcome:?}: after the barrier holds"),
+        );
+    }
+}
+
+#[test]
+fn an_absent_checkout_retries_its_parent_barrier() {
+    let planted = plant_finished_run("absent-checkout-barrier", RunOutcome::Complete);
+    let manager = planted.fixture.manager();
+    let parent = planted
+        .beta_worktree
+        .parent()
+        .expect("a checkout has a parent directory")
+        .to_path_buf();
+    let fault = crate::util::fail_barriers_at(&parent);
+    let mut hooks = crate::workspace_manager::NoHooks;
+    let first = message(
+        &manager
+            .remove_worktree_proving(
+                &mut hooks,
+                &planted.beta_slot,
+                crate::workspace_manager::WriterProof::NoWriterAlive,
+            )
+            .expect_err("the first removal deletes the checkout and its barrier refuses"),
+    );
+    assert!(first.contains("injected barrier fault"), "{first}");
+    assert!(
+        !planted.beta_worktree.exists(),
+        "the checkout is gone, its deletion unproven"
+    );
+    let second = message(
+        &manager
+            .remove_worktree_proving(
+                &mut hooks,
+                &planted.beta_slot,
+                crate::workspace_manager::WriterProof::NoWriterAlive,
+            )
+            .expect_err(
+                "the retry meets an absent checkout and takes the barrier again: absence is not \
+                 proof that the first attempt finished",
+            ),
+    );
+    assert!(second.contains("injected barrier fault"), "{second}");
+    assert!(
+        manager
+            .intents()
+            .expect("intents")
+            .contains(&planted.beta_slot),
+        "the intent stands: nothing has removed it"
+    );
+    drop(fault);
+    manager
+        .remove_worktree_proving(
+            &mut hooks,
+            &planted.beta_slot,
+            crate::workspace_manager::WriterProof::NoWriterAlive,
+        )
+        .expect("with the barrier holding, the absent checkout's removal converges");
+}
+
+#[test]
+fn a_failed_execution_root_barrier_is_retried_before_the_intent_is_removed() {
+    for outcome in [RunOutcome::Complete, RunOutcome::Halted] {
+        let planted = plant_finished_run(
+            &format!("root-barrier-retry-{}", outcome_short(&outcome)),
+            outcome.clone(),
+        );
+        let fixture = &planted.fixture;
+        let runtime = runtime_holding_the_record();
+        let certifies = AlwaysCertifies;
+        let given = Given::healthy(fixture, &runtime, &certifies);
+        let tasks = planted
+            .beta_worktree
+            .parent()
+            .expect("a checkout has a parent directory")
+            .to_path_buf();
+        let root = fixture.manager().execution_root().to_path_buf();
+        {
+            let fault = crate::util::fail_barriers_at(&tasks);
+            let (result, _) = resume(fixture, &harness(), &given);
+            let error = message(
+                &result.expect_err("the first resume removes the checkout and its barrier refuses"),
+            );
+            assert!(
+                error.contains("injected barrier fault"),
+                "{outcome:?}: {error}"
+            );
+            assert!(
+                wait_for_cleanup_hold_release(&fixture.public()),
+                "{outcome:?}: the run's cleanup lease is still held"
+            );
+            drop(fault);
+        }
+        assert!(
+            !planted.beta_worktree.exists(),
+            "{outcome:?}: the checkout is gone, its deletion unproven"
+        );
+        crate::workspace_manager::fixture::remove_dir(&tasks);
+        let fault = crate::util::fail_barriers_at(&root);
+        for attempt in 1..=2 {
+            let (result, _) = resume(fixture, &harness(), &given);
+            let error = message(
+                &result
+                    .expect_err("the execution root's barrier refuses, and the resume ends there"),
+            );
+            assert!(
+                fixture
+                    .manager()
+                    .intents()
+                    .expect("intents")
+                    .contains(&planted.beta_slot),
+                "{outcome:?}, attempt {attempt}: the intent that names the checkout stands until \
+                 the root's barrier holds — a barrier whose error was discarded would have let the \
+                 intent go: {error}"
+            );
+            assert!(
+                error.contains("injected barrier fault"),
+                "{outcome:?}, attempt {attempt}: the resume ends at the barrier's own diagnostic: \
+                 {error}"
+            );
+            assert!(
+                !tasks.exists() && !planted.beta_worktree.exists(),
+                "{outcome:?}, attempt {attempt}: the slot directory and the checkout are absent \
+                 throughout"
+            );
+            assert!(
+                wait_for_cleanup_hold_release(&fixture.public()),
+                "{outcome:?}, attempt {attempt}: the run's cleanup lease is still held"
+            );
+        }
+        drop(fault);
+        let (result, _) = resume(fixture, &harness(), &given);
+        let text = message(&result.expect_err("with the barrier holding, finalize then refuse"));
+        assert!(
+            text.contains("already finished as") && text.contains("finalized"),
+            "{outcome:?}: {text}"
+        );
+        assert_finalized(
+            &planted,
+            &outcome,
+            &format!("{outcome:?}: after the root's barrier holds"),
+        );
+    }
+}
+
+#[test]
+fn a_kill_before_the_proposals_pin_leaves_a_picked_staging_worktree_the_next_resume_reclaims_and_the_candidate_integrates()
+ {
+    use crate::engine::topology::scaffold::KILL_CHILD_BOUND;
+    use crate::workspace_manager::fixture::{died_by_abort, git, run_kill_child_within};
+
+    let tag = "kill-before-prepared-pin";
+    let fixture = Fixture::build(
+        tag,
+        Damage {
+            two_tasks: true,
+            ..Damage::default()
+        },
+    );
+    let (_planted, head) = plant_stale_queued_candidate(&fixture);
+    let planted = durable_kinds(&fixture).len();
+    let Some(status) = run_kill_child_within(
+        STAGING_PATH_KILL_CHILD,
+        &[
+            ("UPSTROKE_TEST_KILL_ROOT", fixture.root.as_os_str()),
+            (
+                "UPSTROKE_TEST_KILL_COORDINATE",
+                std::ffi::OsStr::new("before-prepared-pin"),
+            ),
+        ],
+        KILL_CHILD_BOUND,
+    ) else {
+        panic!(
+            "{tag}: the kill child armed before the proposal's pin did not end within \
+             {KILL_CHILD_BOUND:?}, and was killed and reaped"
+        );
+    };
+    assert!(
+        died_by_abort(&status),
+        "{tag}: the child did not die by the kill before the proposal's pin: {status:?}"
+    );
+    assert_eq!(
+        kinds_after(&fixture, planted),
+        vec!["run_resumed"],
+        "{tag}: the staging path records nothing before its pin"
+    );
+    let manager = fixture.manager();
+    let slot =
+        crate::engine::topology::integrate::staging_slot(crate::topology::events::SequenceId(1));
+    let staging = manager.slot_path(&slot);
+    assert!(
+        staging.is_dir() && manager.intents().expect("intents").contains(&slot),
+        "{tag}: R10: the staging worktree and its intent stand"
+    );
+    let proposal = git(&staging, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git(&fixture.repo_root, &["rev-parse", &format!("{proposal}^")]),
+        head.0,
+        "{tag}: the pick completed: the staging worktree's head is the proposal on the moved head"
+    );
+    assert_eq!(
+        ref_target(
+            &fixture,
+            crate::engine::topology::integrate::prepared_pin_ref(
+                RUN_ID,
+                crate::topology::events::SequenceId(1)
+            )
+            .as_str()
+        ),
+        None,
+        "{tag}: and no prepared pin names it"
+    );
+    assert!(
+        !rundir::is_running(&fixture.public()),
+        "{tag}: the run lock went with the dead process"
+    );
+
+    let (_, handle) = resume_with_real_refs(&fixture, &harness())
+        .expect("the resume reclaims the picked staging worktree rather than refusing");
+    assert_staging_residue_reclaimed(&fixture, &staging, &handle);
+    drop(handle);
+    assert!(
+        crate::workspace_manager::unreachable_objects(&fixture.repo_root)
+            .expect("fsck")
+            .contains(&proposal),
+        "{tag}: the unpinned proposal commit is left to Git"
+    );
+
+    let driven = drive(&fixture, &DriveSeams::default(), 1);
+    assert_the_candidate_integrates_under_the_next_sequence_on_the_moved_head(
+        &fixture, &driven, &head, tag,
+    );
+}
+
+/// Two lineages at runtime, overlapping on one path: the younger lineage's
+/// repair has already queued its candidate when the older lineage's repair has
+/// not started. The loop dispatches the older repair first (the younger
+/// candidate is queued but ineligible behind the older lineage it overlaps),
+/// publishes the older lineage, and only then the younger — lineage order,
+/// not queue position.
+#[test]
+fn two_lineages_publish_in_lineage_order_and_the_younger_candidate_waits_behind_the_older() {
+    use crate::workspace_manager::fixture::git;
+
+    let fixture = Fixture::two_tasks("two-lineages");
+    let alpha = plant_queued_candidate(&fixture);
+    let beta = plant_queued_beta(&fixture);
+    let base = fixture.base_sha.clone();
+
+    let reject =
+        |candidate: &crate::topology::events::CandidateRef, sequence: u32, contended: &[&str]| {
+            let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
+            let fold = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
+            let paths = PathSet::Prefixes {
+                paths: contended
+                    .iter()
+                    .map(|path| GitPath((*path).to_owned()))
+                    .collect(),
+            };
+            let rejection = crate::engine::topology::repair::merge_rejected(
+                &fold,
+                &FixedIds,
+                candidate,
+                base.clone(),
+                crate::topology::events::SequenceId(sequence),
+                crate::topology::events::RejectionDisposition::Conflict {
+                    paths: paths.clone(),
+                },
+                paths,
+            )
+            .expect("the conflict registers a repair");
+            assert!(
+                matches!(
+                    rejection.repair.admission,
+                    crate::topology::events::SpawnAdmission::Runnable
+                ),
+                "sequence {sequence}: the first repair of a lineage is runnable"
+            );
+            append_events(
+                &fixture,
+                &[TopologyEventBody::MergeRejected {
+                    data: Box::new(rejection.clone()),
+                }],
+            );
+            rejection
+        };
+    // Both conflicts contend `shared.txt`, so the two lineage regions overlap
+    // and the younger lineage's candidate, which touches it, queues behind the
+    // older lineage.
+    let rejection_a = reject(&alpha.candidate, 0, &["candidate.txt", "shared.txt"]);
+    let repair_a = rejection_a.repair.key;
+    let rejection_b = reject(&beta, 1, &["other.txt", "shared.txt"]);
+    let repair_b = rejection_b.repair.key;
+    assert!(
+        repair_a < repair_b,
+        "the older lineage's repair registered first"
+    );
+
+    // The younger lineage's repair already ran to a candidate.
+    let repaired_b = commit_editing(
+        &fixture,
+        base.as_str(),
+        &[
+            ("other.txt", "another task, repaired\n"),
+            ("shared.txt", "the younger lineage's resolution\n"),
+        ],
+        "upstroke: task 3 attempt 1",
+    );
+    let tree_b = CommitSha(git(
+        &fixture.repo_root,
+        &["rev-parse", &format!("{repaired_b}^{{tree}}")],
+    ));
+    let names_b = crate::engine::topology::candidate::CandidateNames::of(RUN_ID, repair_b, GEN);
+    for refname in [&names_b.prepared_ref, &names_b.candidate_ref] {
+        git(
+            &fixture.repo_root,
+            &["update-ref", refname.as_str(), repaired_b.as_str()],
+        );
+    }
+    let candidate_b = crate::topology::events::CandidateRef {
+        key: repair_b,
+        generation: GEN,
+        commit_sha: repaired_b.clone(),
+        candidate_ref: names_b.candidate_ref.clone(),
+    };
+    append_events(
+        &fixture,
+        &[
+            repair_dispatched_in(&rejection_b, repair_b, GEN, BETA),
+            repair_attempt_started(repair_b, 1),
+            lineage_candidate_prepared(
+                &fixture,
+                repair_b,
+                BETA,
+                &repaired_b,
+                &tree_b,
+                &names_b,
+                &["other.txt", "shared.txt"],
+            ),
+            TopologyEventBody::TaskCandidateCreated {
+                data: crate::topology::events::TaskCandidateCreated {
+                    candidate: candidate_b,
+                },
+            },
+        ],
+    );
+    let before = replayed(&fixture);
+    assert!(
+        before
+            .queue()
+            .expect("started")
+            .get(repair_b, GEN)
+            .is_some(),
+        "the younger lineage's candidate is queued"
+    );
+    assert!(
+        before.eligible_integration_candidate().is_none(),
+        "and ineligible: it overlaps the older lineage's region, and that lineage has no \
+         candidate yet"
+    );
+
+    let driven = drive(&fixture, &DriveSeams::default(), 3);
+    assert!(
+        matches!(
+            driven.progress.first(),
+            Some(Ok(Progress::Settled {
+                key,
+                accepted: true,
+                ..
+            })) if *key == repair_a
+        ),
+        "step 1 dispatches the older lineage's repair rather than integrating the younger's \
+         queued candidate: {:?}",
+        driven.progress
+    );
+    assert!(
+        matches!(
+            driven.progress.get(1),
+            Some(Ok(Progress::Integrated {
+                key,
+                sequence: crate::topology::events::SequenceId(2),
+                ..
+            })) if *key == repair_a
+        ),
+        "step 2 publishes the older lineage: {:?}",
+        driven.progress
+    );
+    assert!(
+        matches!(
+            driven.progress.get(2),
+            Some(Ok(Progress::Integrated {
+                key,
+                sequence: crate::topology::events::SequenceId(3),
+                ..
+            })) if *key == repair_b
+        ),
+        "step 3 publishes the younger, re-verified onto the head the older left: {:?}",
+        driven.progress
+    );
+    let merged: Vec<(
+        u32,
+        Vec<TaskKey>,
+        crate::topology::events::MergeLeaseRelease,
+    )> = driven
+        .log
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskMerged { data } => Some((
+                data.sequence.0,
+                data.satisfies.clone(),
+                data.lease_release.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        merged,
+        vec![
+            (
+                2,
+                vec![ALPHA, repair_a],
+                crate::topology::events::MergeLeaseRelease::Lineage { root: ALPHA },
+            ),
+            (
+                3,
+                vec![BETA, repair_b],
+                crate::topology::events::MergeLeaseRelease::Lineage { root: BETA },
+            ),
+        ],
+        "each publication satisfies its lineage's closure and releases its lineage lease, \
+         in lineage order"
+    );
+    let fold = replayed(&fixture);
+    for key in [ALPHA, BETA, repair_a, repair_b] {
+        assert_eq!(fold.task_state(key), Some(TaskState::Merged), "task {key}");
+    }
+    assert!(!fold.leases().expect("started").any_candidate_or_lineage());
+    assert!(fold.queue().expect("started").is_empty());
+    assert!(driven.invocations_balance);
+    assert_eq!(driven.entitlements_held, 0);
+}
+
+#[test]
+fn unsynced_merge_prepared_two_crash_barrier_before_cas_then_power_loss_keeps_log_and_ref_agreeing()
+{
+    let fixture = Fixture::healthy("two-crash");
+    the_runs_first_resume_by_an_incarnation_that_then_dies(&fixture, "two-crash");
+    let planted = plant_queued_candidate(&fixture);
+    prune_the_planted_candidate_pins(&fixture, &[ALPHA], "two-crash");
+    let first = crash_with_unsynced_merge_prepared(&fixture, &planted);
+    let prefix_with_prepared = u64::try_from(fixture.log_bytes().len()).expect("a small log");
+    drop(first);
+    assert_the_creation_prefix_is_complete(&fixture, "two-crash");
+
+    let report_path = fixture.root.join("two-crash-report");
+    let status = crate::workspace_manager::fixture::run_kill_child(
+        "engine::topology::recover::tests::two_crash_kill_child",
+        &[
+            ("UPSTROKE_TEST_KILL_REPO", fixture.repo_root.as_os_str()),
+            ("UPSTROKE_TEST_KILL_GITDIR", fixture.git_dir.as_os_str()),
+            ("UPSTROKE_TEST_KILL_REPORT", report_path.as_os_str()),
+        ],
+    );
+    assert!(
+        crate::workspace_manager::fixture::died_by_abort(&status),
+        "the child must have died at the task_merged write, and it ended {status:?}; it \
+         reported: {}",
+        std::fs::read_to_string(&report_path).unwrap_or_default()
+    );
+
+    let reported = std::fs::read_to_string(&report_path).expect("the child reported");
+    assert_eq!(
+        reported.lines().collect::<Vec<_>>(),
+        vec![format!("synced {prefix_with_prepared}").as_str(), "cas"],
+        "the barrier's sync covered the merge_prepared line and preceded the swap, and the \
+         resumed incarnation repaired nothing of the creation's prefix on the way to it"
+    );
+    assert_eq!(
+        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
+        Some(planted.commit.as_str()),
+        "the swap moved the ref to the proposal"
+    );
+    let killed = fixture.log_bytes();
+    assert!(
+        u64::try_from(killed.len()).expect("a small log") > prefix_with_prepared
+            && killed.ends_with(b"\n")
+            && String::from_utf8_lossy(&killed).contains("task_merged"),
+        "the complete task_merged line reached the file before the kill"
+    );
+
+    lose_unsynced_writes(&fixture, prefix_with_prepared);
+    let surviving = String::from_utf8_lossy(&fixture.log_bytes()).into_owned();
+    assert!(
+        surviving.contains("merge_prepared") && !surviving.contains("task_merged"),
+        "the log still contains merge_prepared and lost task_merged"
+    );
+    assert_eq!(
+        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
+        Some(planted.commit.as_str()),
+        "the ref is at proposed_sha: the log and the ref agree on an authorized, completed swap"
+    );
+
+    let third = harness();
+    let (_, handle) = resume_with_real_refs(&fixture, &third)
+        .expect("the ref already at the proposal is recorded, not swapped again");
+    assert_no_repair_of_the_creation_prefix(&third, "two-crash");
+    assert_eq!(merged_sequences(&fixture), vec![0]);
+    assert_eq!(cas_integration_entries(&third), 0);
+    assert!(handle.fold.transaction().is_none());
+    assert_eq!(handle.fold.task_state(ALPHA), Some(TaskState::Merged));
+    drop(handle);
+
+    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
+    let once = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
+    let twice = TopologyFold::replay(fixture.inputs(), &events).expect("replays again");
+    assert_eq!(once.state(), twice.state(), "replay twice equal");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_host_integration_reaper_holds_the_runs_cleanup_lease() {
+    struct LeaseObserver {
+        public: PathBuf,
+        holds: Arc<Mutex<Vec<bool>>>,
+    }
+
+    impl crate::agent::proc::SpawnHooks for LeaseObserver {
+        fn point(&mut self, point: SubEffectPoint) -> Injection {
+            if point == SubEffectPoint::ReaperStarted {
+                self.holds
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(rundir::observe_cleanup_hold(&self.public, &mut NoHooks));
+            }
+            Injection::Proceed
+        }
+    }
+
+    let fixture = Fixture::build(
+        "host-reaper-lease",
+        Damage {
+            two_tasks: true,
+            host_runner: true,
+            host_gate: Some("exit 1"),
+            ..Damage::default()
+        },
+    );
+    plant_stale_verification(&fixture);
+    let holds = Arc::new(Mutex::new(Vec::new()));
+    let runner = crate::runner::host::HostRunner::new().with_hooks(Box::new(LeaseObserver {
+        public: fixture.public(),
+        holds: Arc::clone(&holds),
+    }));
+    let driven = drive_with(
+        &fixture,
+        &DriveSeams::default(),
+        1,
+        &runner,
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    assert!(
+        matches!(driven.progress.first(), Some(Ok(Progress::Rejected { .. }))),
+        "the re-verification ran its gate through the production host runner and the gate's \
+         exit 1 rejected it: {:?}",
+        driven.progress
+    );
+    let observed = holds.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    assert!(
+        !observed.is_empty(),
+        "no reaper was started for the gate, so nothing was observed"
+    );
+    assert!(
+        observed.iter().all(|held| *held),
+        "at ReaperStarted the gate's reaper held no lease on this run's cleanup.lock (R28), so a \
+         resume after the coordinator's death would take the exclusive side while the reaper \
+         still reclaims the group: {observed:?}"
+    );
+    if let Err(held) = wait_for_cleanup_hold_release_within(&fixture.public(), RELEASE_BOUND) {
+        panic!("the hold outlived the reaper that took it: {held}");
+    }
 }
 
 #[test]
@@ -26394,631 +10230,854 @@ fn a_resume_over_a_torn_open_generation_recreates_its_worktree() {
     );
 }
 
-fn f_prune_entry_of(fixture: &Fixture, checkout: &Path) {
-    use crate::workspace_manager::fixture::{git, remove_file, write_file};
-    let pointer = checkout.join(".git");
-    let bytes = std::fs::read(&pointer).expect("the checkout's .git");
-    remove_file(&pointer);
-    git(&fixture.repo_root, &["worktree", "prune", "--expire=now"]);
-    write_file(&pointer, &bytes);
-}
+#[test]
+fn the_retaining_incarnation_retries_in_place() {
+    use crate::engine::topology::run::{Progress, RunSeams, TopologyRun};
+    use crate::engine::topology::select::Ceiling;
 
-fn f_keep_the_store(fixture: &Fixture) {
-    let keeper = fixture.root.join("store-keeper");
-    crate::workspace_manager::fixture::git(
+    const RETRY_POOL: &str = "the-retrying-agents-pool";
+
+    let fixture = Fixture::healthy("driver-retries");
+    let caps = vec![(
+        crate::engine::topology::scaffold::AGENT.to_owned(),
+        crate::agent::Caps {
+            version: "1.2.3".to_owned(),
+            json_output: true,
+            session_resume: true,
+            cost_reporting: true,
+            read_only_mode: true,
+            acp: false,
+            model_list: false,
+        },
+    )];
+    let harness = harness();
+    let (_recovered, handle) =
+        resume_with_real_refs(&fixture, &harness).expect("the healthy resume completes");
+
+    let mut run = TopologyRun::resumed(handle, fixture.inputs(), Ceiling::unlimited());
+    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
+    let sleeper = RecordingSleeper::default();
+    let manager = fixture.manager();
+    let runner = RecordingRunner::editing();
+    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::erroring();
+    let paths = crate::rundir::RunPaths::with_private_root(
         &fixture.repo_root,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "--detach",
-            keeper.to_str().expect("a fixture path is UTF-8"),
-            fixture.base_sha.as_str(),
+        &fixture.started.run_id,
+        &fixture.private_root,
+    );
+    paths.create().expect("the run directories are creatable");
+    let pools = vec![crate::capacity::Pool::discovered(
+        RETRY_POOL,
+        crate::capacity::PoolKind::SubscriptionWindow,
+        crate::engine::topology::scaffold::AGENT,
+        vec![crate::capacity::Source::Signals],
+    )];
+    let plans = crate::engine::assembly::FrozenPlans {
+        adapters: &adapters,
+        paths: &paths,
+        gates: &[],
+        pools: &pools,
+        caps: &caps,
+        worker_timeout: std::time::Duration::from_secs(300),
+        decisions: &[],
+    };
+    let seams = RunSeams {
+        manager: &manager,
+        clock: &Frozen,
+        sleeper: &sleeper,
+        runner: &runner,
+        adapters: &adapters,
+        paths: &paths,
+        plans: &plans,
+        reviews: &crate::engine::attempt::LegacyReviewPasses,
+        input_policy: &crate::engine::attempt::LegacyReviewInputPolicy,
+        answers: &crate::interaction::UnattendedAnswers,
+        ids: &FixedIds,
+        halts_run: false,
+    };
+
+    let first = run
+        .step(&seams, &mut hooks)
+        .expect("the first attempt settles");
+    let Progress::Settled { accepted, .. } = first else {
+        panic!("the first iteration did not settle: {first:?}");
+    };
+    assert!(!accepted, "an agent error is not an acceptable attempt");
+
+    let retained = TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("the log parses")
+        .into_iter()
+        .filter_map(|event| match event.body {
+            TopologyEventBody::AttemptFinished { data } => Some(data.settlement),
+            _ => None,
+        })
+        .next_back()
+        .expect("the first attempt settled");
+    assert!(
+        matches!(retained, AttemptSettlement::Retained { .. }),
+        "the generation did not retain its session: {retained:?}"
+    );
+
+    let second = run
+        .step(&seams, &mut hooks)
+        .expect("the retry runs in the retained generation");
+    let Progress::Settled { key, .. } = second else {
+        panic!("the second iteration did not run a retry: {second:?}");
+    };
+    assert_eq!(key, TaskKey(0));
+
+    let starts: Vec<(u32, bool, Option<String>)> = TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("the log parses")
+        .into_iter()
+        .filter_map(|event| match event.body {
+            TopologyEventBody::AttemptStarted { data } => Some((
+                data.attempt.0,
+                data.resume_session.is_some(),
+                data.pool.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        starts,
+        vec![
+            (1, false, Some(RETRY_POOL.to_owned())),
+            (2, true, Some(RETRY_POOL.to_owned())),
         ],
+        "the retry is not the same generation's second attempt on a resumed session, drawing on \
+         the pool the assembler resolves for its agent. A `None` here is the ledger and the plan \
+         disagreeing about which subscription one attempt drained"
+    );
+    assert_eq!(
+        durable_kinds(&fixture)
+            .iter()
+            .filter(|kind| *kind == "task_dispatched")
+            .count(),
+        1,
+        "the retry opened a fresh generation instead of continuing the retained one"
+    );
+
+    let briefed = runner
+        .requests()
+        .iter()
+        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
+        .filter(|request| {
+            request
+                .command
+                .args
+                .iter()
+                .any(|arg| arg.contains("agent error"))
+        })
+        .count();
+    assert_eq!(
+        briefed, 1,
+        "exactly one of the two worker prompts should carry the previous \
+         attempt's failure, and it is the second"
+    );
+
+    assert!(
+        run.invocations_balance(),
+        "the invocation ledger does not balance, so some process was \
+         registered and never settled"
+    );
+
+    let resumed = runner
+        .requests()
+        .iter()
+        .filter(|request| request.role == crate::runner::ExecutionRole::Implement)
+        .filter(|request| request.command.args.iter().any(|arg| arg == "--resume"))
+        .count();
+    assert_eq!(
+        resumed, 1,
+        "exactly one of the two worker invocations should carry a session to \
+         resume, and it is the second"
     );
 }
 
-fn f_files_under(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
-    let mut files = BTreeMap::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).expect("list a kept directory") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                let bytes = std::fs::read(&path).expect("a kept file");
-                files.insert(
-                    path.strip_prefix(root)
-                        .expect("under the root")
-                        .to_path_buf(),
-                    bytes,
-                );
-            }
-        }
-    }
-    files
+#[test]
+fn a_fixture_never_builds_on_a_root_a_crashed_process_under_this_pid_left() {
+    let tag = format!("recycled-{}", crate::ulid::ulid());
+    let predecessor = Predecessor {
+        root: the_root_the_pid_keyed_helper_gave_a_first_fixture(&tag),
+    };
+    let left = predecessor.root.join("a-crashed-fixtures-bytes");
+    crate::workspace_manager::fixture::write_file(&left, b"a predecessor's fixture");
+
+    let fixture = Fixture::healthy(&tag);
+
+    assert_ne!(
+        fixture.root, predecessor.root,
+        "the fixture was built on the root a crashed process under this pid left"
+    );
+    assert!(
+        !fixture.root.join("a-crashed-fixtures-bytes").exists(),
+        "a fresh fixture holds a predecessor's bytes"
+    );
+    drop(fixture);
+    assert_eq!(
+        crate::util::read_file_bounded(&left).expect("the predecessor's bytes survive the fixture"),
+        b"a predecessor's fixture",
+        "the fixture's teardown removed a root it never owned"
+    );
 }
 
-fn f_remove_tree(root: &Path) {
-    use crate::workspace_manager::fixture::{remove_dir, remove_file};
-    let mut directories = vec![root.to_path_buf()];
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).expect("list a directory to remove") {
-            let path = entry.expect("an entry").path();
-            if path.is_dir() {
-                directories.push(path.clone());
-                pending.push(path);
-            } else {
-                remove_file(&path);
-            }
-        }
-    }
-    for directory in directories.iter().rev() {
-        remove_dir(directory);
-    }
+#[test]
+fn a_build_that_panics_half_way_leaves_no_tree_behind() {
+    let outcome = std::panic::catch_unwind(|| {
+        Fixture::build(
+            "abandoned-build",
+            Damage {
+                owner: Some(abandon_the_build),
+                ..Damage::default()
+            },
+        )
+    });
+    assert!(outcome.is_err(), "the build has to actually panic");
+    let public = ABANDONED_AT
+        .take()
+        .expect("the build reached the owner record before it was abandoned");
+    let root = public
+        .ancestors()
+        .nth(4)
+        .expect("the public directory is four levels below the fixture root");
+    assert!(
+        crate::rundir::scratch_tree::proves_absent(root),
+        "the half-built fixture survived the panic: {}",
+        root.display()
+    );
 }
 
-fn f_kept_refusal(
-    result: Result<(Recovered, RunHandle), UpstrokeError>,
-    checkout: &Path,
-    found: &str,
-) -> String {
-    match result {
-        Err(UpstrokeError::RegistryRefused { message }) => {
-            assert!(
-                message.contains("kept for the operator")
-                    && message.contains("recovery's reclaim")
-                    && message.contains(&checkout.display().to_string())
-                    && message.contains(found),
-                "{message}"
+#[test]
+fn repeated_container_launch_outages_before_start_consume_defers_through_the_production_runner() {
+    use crate::runner::container::ContainerHooks;
+    use crate::runner::container::runtime::RuntimeOp;
+    use crate::topology::effects::ContainerSite;
+
+    struct RuntimeLostAtCreate {
+        fake: FakeRuntime,
+        trace: ContainerTrace,
+    }
+
+    impl ContainerHooks for RuntimeLostAtCreate {
+        fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+            if site == EffectSiteId::Container(ContainerSite::Create) && phase == HookPhase::Before
+            {
+                for op in [RuntimeOp::Create, RuntimeOp::Stop, RuntimeOp::Remove] {
+                    self.fake.set_unreachable(op);
+                }
+            }
+            Injection::Proceed
+        }
+
+        fn trace(&self) -> ContainerTrace {
+            self.trace.clone()
+        }
+    }
+
+    let fixture = Fixture::two_tasks("container-launch-outages");
+    plant_stale_verification(&fixture);
+    let fake = runtime_holding_the_record();
+    let mut shapes = Vec::new();
+    for (restart, incarnation) in ["resumer-1", "resumer-2", "resumer-3"]
+        .into_iter()
+        .enumerate()
+    {
+        for op in [RuntimeOp::Create, RuntimeOp::Stop, RuntimeOp::Remove] {
+            fake.set_reachable(op);
+        }
+        let runner = production_container_runner(&fixture, &fake).with_hooks(Box::new(
+            RuntimeLostAtCreate {
+                fake: fake.clone(),
+                trace: ContainerTrace::default(),
+            },
+        ));
+        let driven = drive_as(
+            &fixture,
+            incarnation,
+            &fake,
+            &DriveSeams::default(),
+            1,
+            &runner,
+            &mut HarnessTopologyHooks::new(harness()),
+        );
+        shapes.push(match driven.progress.first() {
+            Some(Ok(Progress::Unavailable {
+                parked, sequence, ..
+            })) => format!("unavailable(s{}, parked={parked})", sequence.0),
+            other => format!("restart {restart}: {other:?}"),
+        });
+        assert!(
+            fake.container_names().is_empty(),
+            "restart {restart}: no container exists after an outage before start"
+        );
+        assert!(
+            driven.entitlements_held == 0 && driven.invocations_balance,
+            "restart {restart}: the terminal released the sequence's holdings"
+        );
+    }
+    assert_eq!(
+        shapes,
+        vec![
+            "unavailable(s2, parked=false)",
+            "unavailable(s3, parked=false)",
+            "unavailable(s4, parked=true)",
+        ],
+        "each observed pre-start outage consumed a defer and the third parked at the limit"
+    );
+    assert!(
+        !fake.calls().contains(&RuntimeOp::Start),
+        "no gate process was ever started: {:?}",
+        fake.calls()
+    );
+    let terminals = unavailable_terminals(
+        &TopologyFold::parse_log(&fixture.log_bytes()).expect("the log parses"),
+    );
+    assert_eq!(terminals.len(), 3);
+    for (index, terminal) in terminals.iter().enumerate() {
+        assert!(
+            matches!(
+                terminal.cause,
+                crate::topology::events::UnavailableCause::Infrastructure {
+                    kind: crate::topology::events::InfrastructureKind::RunnerSpawnFailure
+                }
+            ),
+            "terminal {index} is the spawn failure it was: {:?}",
+            terminal.cause
+        );
+    }
+    assert!(matches!(
+        terminals[0].outcome,
+        crate::topology::events::UnavailableOutcome::Deferred { defers: 1 }
+    ));
+    assert!(matches!(
+        terminals[1].outcome,
+        crate::topology::events::UnavailableOutcome::Deferred { defers: 2 }
+    ));
+    assert!(matches!(
+        terminals[2].outcome,
+        crate::topology::events::UnavailableOutcome::Parked { .. }
+    ));
+    assert_eq!(
+        interrupted_sequences(&fixture),
+        vec![1],
+        "only the planted stale verification was settled interrupted; none of the three \
+         outages was mistaken for one"
+    );
+}
+
+/// PR8-R2-SPEND-REPLAY's own sequence, across the restart that is the whole of
+/// it: the paid park charges the run live, the answer returns the candidate,
+/// and a second incarnation replaying that log must refuse the integration the
+/// first one refused. Before the terminal carried its reviews the replayed
+/// total came back without the 2.50 and the restarted selector admitted it.
+#[test]
+fn the_cost_of_a_parked_verification_still_refuses_the_next_integration_after_a_restart() {
+    let options =
+        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
+    let fixture = Fixture::two_tasks("paid-park-restart");
+    plant_stale_verification(&fixture);
+    let paid = DriveSeams {
+        review_needs_human: true,
+        review_cost_usd: Some(2.5),
+        run_ceiling_usd: Some(2.2),
+        answer: Some(crate::ir::Answer::Answered {
+            text: options[0].clone(),
+        }),
+        ..DriveSeams::default()
+    };
+    let first = drive_as(
+        &fixture,
+        "resumer-park",
+        &runtime_holding_the_record(),
+        &paid,
+        2,
+        &driven_runner(&paid),
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    let shapes: Vec<String> = first
+        .progress
+        .iter()
+        .map(|step| match step {
+            Ok(Progress::Unavailable { parked, .. }) => format!("unavailable(parked={parked})"),
+            Ok(Progress::Answered { declined, .. }) => format!("answered(declined={declined})"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        vec!["unavailable(parked=true)", "answered(declined=false)"],
+        "the paid review parks and the answer returns the candidate to the queue"
+    );
+    assert!(
+        first.spend_before < 2.2 && first.spend_after > 2.2,
+        "the ceiling sits between the first incarnation's opening and closing total: {} < 2.2 < {}",
+        first.spend_before,
+        first.spend_after
+    );
+
+    let restarted = DriveSeams {
+        run_ceiling_usd: Some(2.2),
+        ..DriveSeams::default()
+    };
+    let second = drive_as(
+        &fixture,
+        "resumer-restart",
+        &runtime_holding_the_record(),
+        &restarted,
+        1,
+        &driven_runner(&restarted),
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    assert!(
+        matches!(second.progress.first(), Some(Ok(Progress::BudgetExceeded))),
+        "the restarted incarnation refuses the integration the one before it refused: {:?}",
+        second.progress
+    );
+    assert!(
+        second.reviewer_models.is_empty(),
+        "so no reviewer was invoked by it: {:?}",
+        second.reviewer_models
+    );
+    assert!(
+        (second.spend_before - first.spend_after).abs() < 1e-9,
+        "and its replayed total is the one the parked incarnation reached: {} vs {}",
+        second.spend_before,
+        first.spend_after
+    );
+}
+
+#[test]
+fn sampled_cherry_pick_child_kills_every_residue_classified_and_recovered() {
+    use crate::workspace_manager::fixture::{KillBudget, KillableGitChild, died_by_kill, time_git};
+
+    const SAMPLING_N: u32 = 8;
+    /// One bounded retry: when the first `SAMPLING_N` all completed before
+    /// their kill, the ladder has been re-aimed inside what they took, and
+    /// `SAMPLING_N` more are sampled on it before the refusal below fires.
+    const MAX_SPAWNS: u32 = 2 * SAMPLING_N;
+    /// A warm-up the budget discards, then the three it takes the median of.
+    const PROBE_PICKS: usize = 4;
+    let site = EffectSiteId::Object(ObjectSite::ProposalCherryPick);
+
+    let two_tasks = || Damage {
+        two_tasks: true,
+        ..Damage::default()
+    };
+    let mut budget = {
+        let probe = Fixture::build("sample-probe", two_tasks());
+        let (planted, head) = plant_stale_queued_candidate(&probe);
+        let staging = plant_staging_worktree(&probe, 1, head.as_str());
+        let argv = vec!["cherry-pick".to_owned(), planted.commit.0.clone()];
+        let mut picks = Vec::with_capacity(PROBE_PICKS);
+        for _ in 0..PROBE_PICKS {
+            picks.push(time_git(&staging, &argv));
+            crate::workspace_manager::fixture::git(
+                &staging,
+                &["reset", "-q", "--hard", head.as_str()],
             );
-            message
         }
-        Err(other) => panic!("the guard's registry refusal, not {other:?}"),
-        Ok(_) => panic!("the resume refuses rather than reclaiming the kept slot"),
+        KillBudget::probed(&picks)
+    };
+
+    let mut observed = Vec::new();
+    let mut refusals = Vec::new();
+    let mut timeline = Vec::new();
+    let mut killed_while_running = 0_u32;
+    // Kills that found the pick's own state — its index lock, its sequencer
+    // state, an object written and not yet published (`Internal`): a kill
+    // after the pick's first write and before its publish, inside a pick
+    // under way, which is what a sample is advertised as evidence of. A
+    // kill that found nothing written (`None`) interrupted a child that had
+    // not begun, and one that found the commit published (`After`) a pick
+    // that had finished; both are kills, and the ultra reviews of
+    // `2d3fa9d1` and `8441c5fe` each passed this test on seven of the
+    // first kind alone.
+    let mut killed_while_writing = 0_u32;
+    let mut spawns = 0_u32;
+    let mut planned = SAMPLING_N;
+    while spawns < planned {
+        let run = spawns;
+        spawns += 1;
+        let fixture = Fixture::build(&format!("sample-{run}"), two_tasks());
+        let (planted, head) = plant_stale_queued_candidate(&fixture);
+        let staging = plant_staging_worktree(&fixture, 1, head.as_str());
+
+        let aim = budget.aim(run % SAMPLING_N, SAMPLING_N);
+        let mut child = KillableGitChild::spawn(
+            &staging,
+            &["cherry-pick".to_owned(), planted.commit.0.clone()],
+        );
+        let ran = child.run_until(aim);
+        let running_at_kill = ran.is_none();
+        let status = child.wait();
+        let died_by_kill = died_by_kill(&status);
+        assert!(
+            died_by_kill || status.success(),
+            "run {run}: the child ended {status:?}, which is neither the kill's signature nor \
+             a completed pick; the sample says nothing about a kill"
+        );
+        if died_by_kill {
+            killed_while_running += 1;
+        } else {
+            assert!(
+                !running_at_kill || child_outran_the_kill(&status),
+                "run {run}: the child was running when the kill fired and yet exited \
+                 {status:?}"
+            );
+            // A completed pick measured the pick, and what is fed back is the
+            // clock at which the parent established its exit: `ran`, the poll
+            // that found it gone, or, when the kill attempt did not stop it —
+            // it exited between the poll that found it running and the system
+            // call, or the attempt failed and sent nothing — the clock once
+            // `wait` had returned its status. The kill's own clock is neither
+            // (the ultra reviews of `2d3fa9d1` and `8441c5fe`, finding 1 of
+            // each).
+            if let Some(clock) = ran.or(child.reaped()) {
+                budget.completed(clock);
+            }
+        }
+        let fired = child
+            .fired()
+            .map_or_else(|| "never".to_owned(), |fired| format!("{fired:?}"));
+        let reaped = child
+            .reaped()
+            .map_or_else(|| "never".to_owned(), |reaped| format!("{reaped:?}"));
+        timeline.push(format!(
+            "run {run}: aimed at {aim:?}, {}",
+            match (ran, child.kill_error()) {
+                (Some(ran), _) => format!("completed in {ran:?}"),
+                (None, _) if died_by_kill => format!("killed, the kill returned at {fired}"),
+                (None, None) => {
+                    format!("outran the kill, which returned at {fired}; exited by {reaped}")
+                }
+                (None, Some(error)) => format!(
+                    "outlived the kill, which failed at {fired} ({error}); exited by {reaped}"
+                ),
+            }
+        ));
+        let _ = remove_packed_refs_lock_residue(&fixture.git_dir);
+
+        let target = crate::workspace_manager::ResidueTarget::new(&fixture.repo_root)
+            .at(&staging)
+            .from_base(head.as_str());
+        match crate::workspace_manager::classify_object_residue(site, &target) {
+            Ok(class) => {
+                if died_by_kill && class == crate::topology::effects::ObjectResidue::Internal {
+                    killed_while_writing += 1;
+                }
+                observed.push((class, status));
+            }
+            Err(error) => refusals.push(format!("run {run}: {error}")),
+        }
+
+        let (_, handle) = resume_with_real_refs(&fixture, &harness())
+            .unwrap_or_else(|error| panic!("run {run}: the resume did not converge: {error}"));
+        assert_staging_residue_reclaimed(&fixture, &staging, &handle);
+        drop(handle);
+        let driven = drive(&fixture, &DriveSeams::default(), 1);
+        assert!(
+            matches!(
+                driven.progress.first(),
+                Some(Ok(Progress::Integrated {
+                    key: ALPHA,
+                    sequence: crate::topology::events::SequenceId(1),
+                    ..
+                }))
+            ),
+            "run {run}: the candidate integrates after the reclaim under sequence 1: {:?}",
+            driven.progress
+        );
+
+        // The first batch is in. When no kill in it landed inside a writing
+        // pick — every child completed before its kill, or every kill found
+        // a child that had not begun or one that had finished — the ladder
+        // has by then been re-aimed inside every pick that completed, and a
+        // whole second batch is sampled on it, as the T-ATTEMPT sibling's is
+        // — not a second batch cut short at its first kill, which made one
+        // earliest-rung kill the evidence of eight.
+        if spawns == SAMPLING_N && killed_while_writing == 0 {
+            planned = MAX_SPAWNS;
+        }
     }
+
+    assert!(
+        refusals.is_empty(),
+        "the classifier refused {} of {spawns} samples: {refusals:?}",
+        refusals.len()
+    );
+    assert_eq!(
+        observed.len(),
+        spawns as usize,
+        "every sample was classified into one of the site's classes and recovered"
+    );
+    assert!(
+        killed_while_running >= 1,
+        "no sample died by the kill: the ladder is aimed at fractions of the probe's median pick \
+         and re-aimed inside every pick that completed before its kill, and when the first \
+         {SAMPLING_N} samples all completed, {SAMPLING_N} more were sampled on the re-aimed \
+         ladder, so a kill that reaches a running child cannot leave it exit 0, and a run in \
+         which every child exited cleanly is a run in which nothing was killed — the evidence of \
+         {spawns} samples was of completed picks, not of kills: {observed:?}; the probe measured \
+         {:?}, and the ladder followed {} completion(s): {timeline:?}",
+        budget.probe(),
+        budget.completions()
+    );
+    assert!(
+        killed_while_writing >= 1,
+        "none of the {killed_while_running} kills in {spawns} spawns landed while the pick was \
+         writing — each found a child that had not begun (`None`, nothing written) or one \
+         that had published its commit (`After`) — so the sample interrupted no pick under \
+         way: {observed:?}; the probe measured {:?}, and the ladder followed {} \
+         completion(s): {timeline:?}",
+        budget.probe(),
+        budget.completions()
+    );
 }
 
-fn f_has_intent(fixture: &Fixture, slot: &crate::workspace_manager::Slot) -> bool {
-    fixture.manager().intents().expect("intents").contains(slot)
+#[cfg(unix)]
+#[test]
+fn a_lease_copy_a_sibling_fork_inherited_is_waited_out_before_the_next_incarnation_resumes() {
+    use crate::workspace_manager::fixture::ParkedFork;
+
+    let fixture = Fixture::two_tasks("inherited-lease-copy");
+    plant_stale_verification(&fixture);
+    let first = drive(&fixture, &DriveSeams::default(), 1);
+    first
+        .progress
+        .first()
+        .expect("one step")
+        .as_ref()
+        .expect("the previous incarnation re-verified and published");
+    assert_eq!(
+        fixture.resume_attempts.get(),
+        1,
+        "the previous incarnation was this process's first resume of the run"
+    );
+
+    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
+    let holder = parked.pid();
+    assert!(parked.is_alive(), "the parked fork {holder} is alive");
+    assert!(
+        rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
+        "and its inherited copy alone holds the run's cleanup lease, this process having closed \
+         its own"
+    );
+    fixture.release_once_held.replace(Some(parked));
+    let resumed = resume_as(
+        &fixture,
+        "resumer-after-the-fork",
+        &runtime_holding_the_record(),
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    let Some((released_at, status)) = fixture.holder_released.get() else {
+        panic!(
+            "the later resume's wait observed the copy held and, from inside that observation, \
+             released the fork {holder}: without the wait there is no observation and no release"
+        );
+    };
+    assert_eq!(
+        released_at, 1,
+        "the wait's first observation read the copy held, so the release came after it and the \
+         resume after the release"
+    );
+    assert!(
+        status.success(),
+        "the released fork exited cleanly: {status:?}"
+    );
+    let (_, handle) =
+        resumed.expect("the next incarnation resumes once the parked fork's copy is released");
+    assert!(
+        fixture.hold_past_bound.get().is_none(),
+        "the wait ended inside its bound: {:?}",
+        fixture.hold_past_bound.get()
+    );
+    drop(handle);
 }
 
-fn f_resume(fixture: &Fixture) -> Result<(Recovered, RunHandle), UpstrokeError> {
-    resume_as(
-        fixture,
-        RESUMER,
+#[cfg(unix)]
+#[test]
+fn a_lease_holder_that_outlives_the_bound_still_refuses_the_next_incarnation() {
+    use crate::workspace_manager::fixture::ParkedFork;
+
+    let fixture = Fixture::two_tasks("lease-holder-past-bound");
+    plant_stale_verification(&fixture);
+    fixture.release_bound.set(Duration::from_millis(500));
+    let first = drive(&fixture, &DriveSeams::default(), 1);
+    first
+        .progress
+        .first()
+        .expect("one step")
+        .as_ref()
+        .expect("the previous incarnation re-verified and published");
+    let before = fixture.log_bytes();
+
+    // Two parked copies of the lease: the holder that outlives the bound, and
+    // a sibling -- a second fork in its own window -- whose copy outlasts the
+    // holder's release, which is the condition the observation after that
+    // release is bounded for.
+    let parked = ParkedFork::holding_the_lease_of(&fixture.public());
+    let sibling = ParkedFork::holding_the_lease_of(&fixture.public());
+    let holder = parked.pid();
+    let sibling_pid = sibling.pid();
+    assert!(
+        rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
+        "the parked forks' copies hold the run's cleanup lease"
+    );
+    let started = std::time::Instant::now();
+    let error = resume_as(
+        &fixture,
+        "resumer-past-the-bound",
         &runtime_holding_the_record(),
         &mut HarnessTopologyHooks::new(harness()),
     )
-}
-
-#[test]
-fn t_pres_1_an_in_flight_attempts_pruned_populated_slot_is_kept_and_the_resume_refuses() {
-    let fixture = Fixture::build(
-        "pres-1-in-flight",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    crate::workspace_manager::fixture::write_file(
-        &worktree.join("worker.txt"),
-        b"the attempt's unpinned output\n",
-    );
-    f_keep_the_store(&fixture);
-    f_prune_entry_of(&fixture, &worktree);
-    assert!(fixture.git_dir.join("worktrees").is_dir());
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let before = f_files_under(&worktree);
-    let planted = durable_kinds(&fixture).len();
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert_eq!(f_files_under(&worktree), before);
-    assert!(f_has_intent(&fixture, &slot));
-    assert_eq!(kinds_after(&fixture, planted), vec!["attempt_interrupted"]);
-
-    f_remove_tree(&worktree);
-    let observed = harness();
-    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&observed));
-    let (_, handle) = resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
-        .expect("once the operator removed the directory the next resume reclaims the slot");
-    assert!(!f_has_intent(&fixture, &slot));
-    let runner = RecordingRunner::editing();
-    let driven = drive_handle(
-        &fixture,
-        handle,
-        &DriveSeams::default(),
-        1,
-        &runner,
-        &mut hooks,
-    );
-    drop(hooks);
-    assert_eq!(
-        repair_dispatches(&driven.log, ALPHA)
-            .iter()
-            .map(|dispatched| dispatched.generation)
-            .collect::<Vec<_>>(),
-        vec![GEN, GenerationId(1)]
-    );
-}
-
-#[test]
-fn t_pres_2_a_retained_generations_pruned_populated_slot_is_closed_kept_and_the_resume_refuses() {
-    let fixture = Fixture::build(
-        "pres-2-retained",
-        Damage {
-            extra: vec![
-                dispatched(),
-                attempt_started(1),
-                attempt_finished(
-                    1,
-                    AttemptSettlement::Retained {
-                        retained_session: SessionId("session-of-the-dead-incarnation".to_owned()),
-                        retained_incarnation: Epoch(0),
-                    },
-                ),
-            ],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    crate::workspace_manager::fixture::write_file(
-        &worktree.join("worker.txt"),
-        b"the retained session's unpinned output\n",
-    );
-    f_keep_the_store(&fixture);
-    f_prune_entry_of(&fixture, &worktree);
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let before = f_files_under(&worktree);
-    let planted = durable_kinds(&fixture).len();
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert_eq!(f_files_under(&worktree), before);
-    assert!(f_has_intent(&fixture, &slot));
-    assert_eq!(kinds_after(&fixture, planted), vec!["generation_closed"]);
-    assert!(matches!(
-        replayed(&fixture)
-            .task(ALPHA)
-            .and_then(|task| task.generations.first())
-            .map(|generation| generation.class.clone()),
-        Some(crate::topology::fold::GenerationClass::Closed)
-    ));
-}
-
-#[test]
-fn t_pres_3_one_name_removed_from_a_populated_slots_entry_keeps_the_slot() {
-    for name in ["HEAD", "commondir", "gitdir"] {
-        let fixture = Fixture::build(
-            &format!("pres-3-{name}"),
-            Damage {
-                open_generation: true,
-                extra: vec![attempt_started(1)],
-                ..Damage::default()
-            },
-        );
-        let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-        crate::workspace_manager::fixture::write_file(
-            &worktree.join("worker.txt"),
-            b"the attempt's unpinned output\n",
-        );
-        let entry =
-            crate::workspace_manager::fixture::registration_of(&fixture.manager(), &worktree);
-        crate::workspace_manager::fixture::remove_file(&entry.join(name));
-        let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-        let before = f_files_under(&worktree);
-        f_kept_refusal(f_resume(&fixture), &worktree, name);
-        assert_eq!(f_files_under(&worktree), before, "{name}");
-        assert!(f_has_intent(&fixture, &slot), "{name}");
-    }
-}
-
-#[test]
-fn t_pres_4_a_whole_populated_slot_is_reclaimed_as_before() {
-    let fixture = Fixture::build(
-        "pres-4-whole",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    crate::workspace_manager::fixture::write_file(
-        &worktree.join("worker.txt"),
-        b"the attempt's unpinned output\n",
-    );
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let (recovered, handle) = f_resume(&fixture).expect("a whole registration is reclaimed");
-    drop(handle);
-    assert_eq!(recovered.interrupted, 1);
-    assert!(!worktree.exists() && !f_has_intent(&fixture, &slot));
-}
-
-#[test]
-fn t_pres_5_an_empty_slot_whose_registration_is_gone_is_reclaimed() {
-    let fixture = Fixture::build(
-        "pres-5-empty",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    f_prune_entry_of(&fixture, &worktree);
-    let held: Vec<PathBuf> = std::fs::read_dir(&worktree)
-        .expect("the slot")
-        .map(|entry| entry.expect("an entry").path())
-        .collect();
-    for path in held {
-        assert!(!path.is_dir(), "the base checkout holds only files");
-        crate::workspace_manager::fixture::remove_file(&path);
-    }
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let (_, handle) = f_resume(&fixture).expect("an empty slot is reclaimed");
-    drop(handle);
-    assert!(!worktree.exists() && !f_has_intent(&fixture, &slot));
-}
-
-fn f_earlier_manager(fixture: &Fixture) -> crate::workspace_manager::WorkspaceManager {
-    crate::workspace_manager::WorkspaceManager::derive(
-        &fixture.repo_root,
-        &fixture.private_root,
-        &fixture.started.run_id,
-        "01KZT0EARLIER0INCARNATION0",
-    )
-    .expect("a manager of an earlier incarnation")
-}
-
-fn f_plant_earlier_instance(
-    fixture: &Fixture,
-) -> (crate::workspace_manager::WorkspaceManager, PathBuf) {
-    let earlier = f_earlier_manager(fixture);
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    earlier
-        .write_intent(&mut crate::workspace_manager::NoHooks, &slot)
-        .expect("the earlier incarnation's intent");
-    let worktree = earlier
-        .add_worktree(
-            &mut crate::workspace_manager::NoHooks,
-            &slot,
-            fixture.base_sha.as_str(),
-        )
-        .expect("the earlier incarnation's instance");
-    assert_ne!(worktree, fixture.manager().slot_path(&slot));
-    crate::workspace_manager::fixture::write_file(
-        &worktree.join("worker.txt"),
-        b"the earlier incarnation's unpinned output\n",
-    );
-    (earlier, worktree)
-}
-
-#[test]
-fn t_pres_6_an_earlier_incarnations_pruned_populated_instance_is_kept() {
-    let fixture = Fixture::build(
-        "pres-6-earlier-pruned",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let (_, worktree) = f_plant_earlier_instance(&fixture);
-    f_keep_the_store(&fixture);
-    f_prune_entry_of(&fixture, &worktree);
-    let before = f_files_under(&worktree);
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert_eq!(f_files_under(&worktree), before);
-}
-
-#[test]
-fn t_pres_6_an_earlier_incarnations_whole_populated_instance_is_removed() {
-    let fixture = Fixture::build(
-        "pres-6-earlier-whole",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let (_, worktree) = f_plant_earlier_instance(&fixture);
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let (_, handle) = f_resume(&fixture).expect("a whole earlier instance is reclaimed");
-    drop(handle);
-    assert!(!worktree.exists() && !f_has_intent(&fixture, &slot));
-}
-
-#[test]
-fn t_pres_7_an_earlier_instance_reached_only_through_its_directory_is_kept() {
-    let fixture = Fixture::build(
-        "pres-7-directory-only",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let (earlier, worktree) = f_plant_earlier_instance(&fixture);
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    crate::workspace_manager::fixture::remove_file(&earlier.intent_path(&slot));
+    .expect_err("a holder still alive after the bound is refused by the resume itself");
+    let refused_after = started.elapsed();
+    let text = message(&error);
     assert!(
-        fixture
-            .manager()
-            .intents()
-            .expect("intents")
-            .contains(&slot)
+        text.contains("still has a process of its own alive") && text.contains(RUN_ID),
+        "the production refusal, naming the run: {text}"
     );
-    f_keep_the_store(&fixture);
-    f_prune_entry_of(&fixture, &worktree);
-    let before = f_files_under(&worktree);
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert_eq!(f_files_under(&worktree), before);
-}
-
-#[test]
-fn t_pres_8_a_promoted_candidates_pruned_populated_slot_is_kept_and_the_resume_refuses() {
-    let fixture = Fixture::build("pres-8-promoted", Damage::default());
-    plant_queued_candidate(&fixture);
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    f_keep_the_store(&fixture);
-    f_prune_entry_of(&fixture, &worktree);
-    assert!(matches!(
-        replayed(&fixture)
-            .task(ALPHA)
-            .and_then(|task| task.generations.first())
-            .map(|generation| generation.class.clone()),
-        Some(crate::topology::fold::GenerationClass::Closed)
-    ));
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    let before = f_files_under(&worktree);
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert_eq!(f_files_under(&worktree), before);
-    assert!(f_has_intent(&fixture, &slot));
-}
-
-#[test]
-fn t_pres_9_a_registration_repaired_by_the_operator_is_reclaimed_with_what_it_holds() {
-    let fixture = Fixture::build(
-        "pres-9-repaired",
-        Damage {
-            open_generation: true,
-            extra: vec![attempt_started(1)],
-            ..Damage::default()
-        },
-    );
-    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
-    crate::workspace_manager::fixture::write_file(
-        &worktree.join("worker.txt"),
-        b"the attempt's unpinned output\n",
-    );
-    let entry = crate::workspace_manager::fixture::registration_of(&fixture.manager(), &worktree);
-    crate::workspace_manager::fixture::remove_file(&entry.join("gitdir"));
-    let slot = crate::engine::topology::dispatch::task_slot(ALPHA, GEN);
-    f_kept_refusal(f_resume(&fixture), &worktree, "gitdir");
-    assert!(worktree.join("worker.txt").exists() && f_has_intent(&fixture, &slot));
-
-    let repaired = crate::workspace_manager::fixture::git_out(
-        &fixture.repo_root,
-        &[
-            "worktree",
-            "repair",
-            worktree.to_str().expect("a fixture path is UTF-8"),
-        ],
-    );
-    assert!(repaired.status.success(), "{repaired:?}");
     assert!(
-        entry.join("gitdir").is_file(),
-        "the repair wrote gitdir again"
+        text.contains("still held after the full 500ms bound"),
+        "and the fixture's note that it waited the bound out first: {text}"
     );
-    let (_, handle) = f_resume(&fixture).expect("a whole registration is reclaimed");
-    drop(handle);
-    assert!(!worktree.exists() && !f_has_intent(&fixture, &slot));
-}
-
-/// A mount source recorded as a fresh run records one: resolved and identified by the
-/// production `resolve_mounts`, in a world of its own outside the fixture's repository and
-/// private root.
-struct MountSource {
-    _tree: crate::rundir::scratch_tree::ScratchTree,
-    root: PathBuf,
-    source: PathBuf,
-    recorded: Vec<crate::topology::events::RecordedMount>,
-}
-
-fn mount_source(tag: &str) -> MountSource {
-    use crate::runner::container::resolve::{MountContext, resolve_mounts};
-
-    let tree = fixture_tree(tag);
-    let root = std::fs::canonicalize(tree.path()).expect("the mount world canonicalizes");
-    let repo = root.join("repo");
-    mkdir(&repo);
-    mkdir(&repo.join(".git"));
-    let private = root.join("private");
-    mkdir(&private);
-    let source = root.join("shared");
-    mkdir(&source);
-    let context = MountContext::bind_with(
-        &repo,
-        crate::runner::container::resolve::fixtures::plain_checkout(&repo.join(".git")),
-        &private,
-        &[],
-    )
-    .expect("the mount world binds a mount context");
-    let recorded = resolve_mounts(
-        &[crate::config::RunnerMount {
-            source: source.clone(),
-            target: "/data".to_owned(),
-            read_only: true,
-        }],
-        &context,
-    )
-    .expect("the source is recorded as a fresh run records it");
-    MountSource {
-        _tree: tree,
-        root,
-        source,
-        recorded,
-    }
-}
-
-/// J5, `PR12-MOVED-MOUNT-REFUSED-AFTER-RECOVERY-EFFECTS`. DESIGN §26 refuses a missing or
-/// rebound recorded mount source before any recovery. At the reviewed head the refusal came
-/// from the runner's rebuild, after the stable-prefix barrier had truncated the log's torn
-/// tail and the census had reclaimed the stale marker (1924 -> 1910 bytes, `RemoveMarker`).
-/// Each case leaves a torn tail and the reclaimable marker in place, and the refusal leaves
-/// both exactly as they were.
-fn a_moved_recorded_mount_refuses_before_recovery(
-    tag: &str,
-    moved: fn(&MountSource),
-    expected: &str,
-) {
-    let mounted = mount_source(&format!("{tag}-source"));
-    let fixture = Fixture::build(
-        tag,
-        Damage {
-            recorded_mounts: mounted.recorded.clone(),
-            ..Damage::default()
-        },
-    );
-    moved(&mounted);
-    let mut torn = fixture.log_bytes();
-    torn.extend_from_slice(b"{\"event\":\"torn");
-    crate::workspace_manager::fixture::write_file(&fixture.log(), &torn);
-    let marker = fixture.public().join(rundir::MARKER);
-    let marker_before = std::fs::read(&marker).expect("the reclaimable marker is in place");
-    let harness = harness();
-    let runtime = runtime_holding_the_record();
-    let certifies = AlwaysCertifies;
-    let given = Given::healthy(&fixture, &runtime, &certifies);
-
-    let (outcome, _) = resume(&fixture, &harness, &given);
-
-    let refused = message(&outcome.expect_err("a moved recorded mount refuses the resume"));
+    let held = fixture
+        .hold_past_bound
+        .get()
+        .expect("the wait recorded that it ran out");
     assert!(
-        refused.contains("cannot be re-established") && refused.contains(expected),
-        "the refusal names the moved source: {refused}"
+        held.waited >= held.bound,
+        "the wait ran its whole bound: {held}"
+    );
+    assert!(
+        refused_after >= Duration::from_millis(500),
+        "the bound was waited out before the resume was made: {refused_after:?}"
+    );
+    assert!(
+        parked.is_alive() && rundir::observe_cleanup_hold(&fixture.public(), &mut NoHooks),
+        "the holder {holder} outlived the probe that refused: alive and holding after it"
     );
     assert_eq!(
         fixture.log_bytes(),
-        torn,
-        "the log, its torn tail included, is as it was"
+        before,
+        "nothing was appended: resumable"
+    );
+
+    let status = parked.release();
+    assert!(
+        status.success(),
+        "the released fork exited cleanly: {status:?}"
+    );
+    // The lease is still held, by the sibling's copy: observed within the
+    // bound with the sibling's release in the observation's hands, so that
+    // held, released, free is an order the observation acknowledged, and a
+    // single observation right after the holder's release -- which reads the
+    // sibling's copy -- is never made.
+    let mut sibling = Some(sibling);
+    let mut released = None;
+    let observed = wait_for_cleanup_hold_release_observing(
+        &fixture.public(),
+        RELEASE_BOUND,
+        &mut |observation| {
+            if let Some(sibling) = sibling.take() {
+                released = Some((observation, sibling.release()));
+            }
+        },
+    );
+    let (released_at, sibling_status) = released.expect(
+        "the observation after the holder's release read the sibling's copy held, and only then \
+         released the sibling",
     );
     assert_eq!(
-        std::fs::read(&marker).ok(),
-        Some(marker_before),
-        "the reclaimable marker is still there"
+        released_at, 1,
+        "the sibling {sibling_pid} held its copy until the first observation had read it"
     );
     assert!(
-        first_observation(&harness, EffectSiteId::Event(EventSite::OpenLog)).is_none(),
-        "the stable-prefix barrier never opened the log"
+        sibling_status.success(),
+        "the released sibling exited cleanly: {sibling_status:?}"
     );
-    assert!(
-        first_observation(&harness, EffectSiteId::RunDir(RunDirSite::RemoveMarker)).is_none(),
-        "the census never reclaimed the marker"
-    );
-}
-
-#[test]
-fn a_missing_recorded_mount_source_refuses_before_any_recovery() {
-    a_moved_recorded_mount_refuses_before_recovery(
-        "mount-gone-before-recovery",
-        |mounted| crate::workspace_manager::fixture::remove_dir(&mounted.source),
-        "its source is gone",
-    );
-}
-
-#[test]
-fn a_rebound_recorded_mount_source_refuses_before_any_recovery() {
-    a_moved_recorded_mount_refuses_before_recovery(
-        "mount-rebound-before-recovery",
-        |mounted| {
-            let elsewhere = mounted.root.join("elsewhere");
-            mkdir(&elsewhere);
-            crate::workspace_manager::fixture::remove_dir(&mounted.source);
-            crate::workspace_manager::fixture::link_directory(&elsewhere, &mounted.source);
-        },
-        "rebound it",
-    );
-}
-
-#[test]
-fn a_recorded_target_a_fresh_run_refuses_refuses_the_resume_before_any_recovery_or_runtime_question()
- {
-    use crate::runner::container::resolve::fixtures::{
-        REFUSED_RECORDED_TARGETS, with_recorded_targets,
-    };
-
-    for (index, (targets, needle)) in REFUSED_RECORDED_TARGETS.iter().enumerate() {
-        let tag = format!("recorded-target-before-recovery-{index}");
-        let mounted = mount_source(&format!("{tag}-source"));
-        let planted = with_recorded_targets(
-            &RunnerPolicy {
-                mounts: mounted.recorded.clone(),
-                ..container_runner()
-            },
-            targets,
-        );
-        assert_eq!(
-            planted.completeness(),
-            Ok(()),
-            "{targets:?}: the record is self-consistent, so only the target rule can refuse it"
-        );
-        let fixture = Fixture::build(
-            &tag,
-            Damage {
-                recorded_mounts: planted.mounts,
-                ..Damage::default()
-            },
-        );
-        let mut torn = fixture.log_bytes();
-        torn.extend_from_slice(b"{\"event\":\"torn");
-        crate::workspace_manager::fixture::write_file(&fixture.log(), &torn);
-        let marker = fixture.public().join(rundir::MARKER);
-        let marker_before = std::fs::read(&marker).expect("the reclaimable marker is in place");
-        let harness = harness();
-        let trace = ContainerTrace::recording();
-        let runtime = FakeRuntime::new(trace.clone());
-        runtime.add_image(IMAGE_ID, Some("sha256:2222"));
-        runtime.tag(IMAGE_REF, IMAGE_ID);
-        runtime.add_volume(VOLUME);
-        let certifies = AlwaysCertifies;
-        let given = Given::healthy(&fixture, &runtime, &certifies);
-
-        let (outcome, _) = resume(&fixture, &harness, &given);
-
-        let refused = message(
-            &outcome.expect_err("a recorded target a fresh run refuses refuses the resume"),
-        );
-        assert!(
-            refused.contains("is refused")
-                && refused.contains(needle)
-                && refused.contains("A fresh run refuses that target"),
-            "{targets:?}: the refusal names the target rule: {refused}"
-        );
-        assert_eq!(
-            fixture.log_bytes(),
-            torn,
-            "{targets:?}: the log, its torn tail included, is as it was"
-        );
-        assert_eq!(
-            std::fs::read(&marker).ok(),
-            Some(marker_before),
-            "{targets:?}: the reclaimable marker is still there"
-        );
-        assert!(
-            first_observation(&harness, EffectSiteId::Event(EventSite::OpenLog)).is_none(),
-            "{targets:?}: the stable-prefix barrier never opened the log"
-        );
-        assert!(
-            first_observation(&harness, EffectSiteId::RunDir(RunDirSite::RemoveMarker)).is_none(),
-            "{targets:?}: the census never reclaimed the marker"
-        );
-        assert!(
-            trace.ops().is_empty(),
-            "{targets:?}: the runtime was asked before the record was refused: {:?}",
-            trace.rendered()
-        );
+    if let Err(held) = observed {
+        panic!("released with the forks' exits: {held}");
     }
+    let (_, handle) = resume_as(
+        &fixture,
+        "resumer-after-the-holder",
+        &runtime_holding_the_record(),
+        &mut HarnessTopologyHooks::new(harness()),
+    )
+    .expect("with the holder gone the next incarnation resumes");
+    drop(handle);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_later_resume_through_resume_with_whose_every_rest_is_refused_reaches_production_at_its_bound()
+{
+    assert_a_later_resume_whose_every_rest_is_refused_reaches_production("resume_with");
+}
+
+#[test]
+fn a_call_census_needle_is_not_satisfied_by_a_longer_name_ending_in_it() {
+    assert_eq!(
+        crate::effects::census_domain::production_calls(
+            "            .refuse_unexpected_refs(&namespace, &expected)?;\n",
+            "expected_refs",
+            crate::effects::census_domain::Call::Free
+        ),
+        0,
+        "a longer identifier ending in the entry's name satisfied its census entry"
+    );
+    assert_eq!(
+        crate::effects::census_domain::production_calls(
+            "        let expected = crate::engine::topology::candidate::expected_refs(&r, f);\n",
+            "expected_refs",
+            crate::effects::census_domain::Call::Free
+        ),
+        1,
+        "a genuine call through a path was rejected: `:` is not an identifier byte"
+    );
+    assert_eq!(
+        crate::effects::census_domain::production_calls(
+            "    let e = expected_refs(&run_id, fold);\n",
+            "expected_refs",
+            crate::effects::census_domain::Call::Free
+        ),
+        1,
+        "a genuine bare call was rejected"
+    );
+    assert_eq!(
+        crate::effects::census_domain::production_calls(
+            "pub fn expected_refs(run_id: &str, fold: &TopologyFold) -> Vec<String> {\n",
+            "expected_refs",
+            crate::effects::census_domain::Call::Free
+        ),
+        0,
+        "a definition is not a call: a function that calls only itself is what this census exists \
+         to catch"
+    );
+
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source =
+        std::fs::read_to_string(manifest.join("src/workspace_manager.rs")).expect("a source file");
+    let moved = std::fs::read_to_string(manifest.join("src/workspace_manager/tests.rs"))
+        .expect("a source file");
+    let code = crate::effects::production_code(&source);
+    let whole = source.matches("expected_refs(").count() + moved.matches("expected_refs(").count();
+    let region = code.matches("expected_refs(").count();
+    assert!(
+        whole >= 4 && region >= 1,
+        "`workspace_manager` no longer carries the substring this test is about ({whole} in \
+         the module, {region} in the production region), so the zero below proves nothing"
+    );
+    assert_eq!(
+        crate::effects::census_domain::production_calls(
+            &code,
+            "expected_refs",
+            crate::effects::census_domain::Call::Free
+        ),
+        0,
+        "the production region of `workspace_manager.rs` has {region} occurrence(s) of \
+         `expected_refs(` and every one of them belongs to `refuse_unexpected_refs`; counting \
+         them is how a census entry gets proved by a function that is not the one it names"
+    );
 }

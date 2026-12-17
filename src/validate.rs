@@ -966,8 +966,9 @@ mod tests {
         assert!(!encode.contains("second opinion"), "{encode}");
         assert_eq!(
             review_line(&rendered),
-            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks it \
-             implements itself would be reviewed by codex/gpt-6-astra instead, if installed)"
+            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks its \
+             own model implements, through any CLI, would be reviewed by codex/gpt-6-astra \
+             instead, if installed)"
         );
         let effort = rendered
             .lines()
@@ -1043,11 +1044,75 @@ mod tests {
         assert_eq!(on, unset, "cross_family = true must preview as unset does");
         assert_eq!(
             review_line(&unset),
-            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks it \
-             implements itself would be reviewed by codex/gpt-6-astra instead, if installed)"
+            "review: claude-code/claude-opus-5-5 (5400s independent timeout per pass) (tasks its \
+             own model implements, through any CLI, would be reviewed by codex/gpt-6-astra \
+             instead, if installed)"
         );
         assert!(!unset.contains("turned off"), "{unset}");
         assert!(!unset.contains("cross_family"), "{unset}");
+    }
+
+    #[test]
+    fn the_preview_states_any_cli_alternative_for_cross_cli_same_model_workers() {
+        let options = opts_with(
+            WIDGET_PLAN,
+            "[routing]\nimplement = { chain = [\"mid\"] }\n\n\
+             [[pins]]\ntier = \"mid\"\nagent = \"copilot\"\nmodel = \"claude-opus-5\"\n",
+        );
+
+        let analysis = analyze(&options).expect("analyze");
+        let [chain] = analysis.chains.as_slice() else {
+            panic!("expected one resolved chain: {:?}", analysis.chains);
+        };
+        let [rung] = chain.rungs.as_slice() else {
+            panic!("expected one rung: {:?}", chain.rungs);
+        };
+        let worker = &rung.binding;
+        assert_eq!(worker.agent, "copilot");
+        assert_eq!(worker.model, "claude-opus-5");
+
+        let mut plan_warnings = Vec::new();
+        let reviews = review::plan_for(
+            &analysis.plan,
+            &analysis.chains,
+            &analysis.config,
+            builtin_adapter,
+            &mut plan_warnings,
+        )
+        .expect("plan reviews");
+        assert!(plan_warnings.is_empty(), "warnings: {plan_warnings:?}");
+
+        let passes = review::passes_for(
+            review::ReviewBindings::of_plan(&reviews, 0),
+            &review::PassBinding::new(&worker.agent, &worker.model),
+        );
+        let [pass] = passes.as_slice() else {
+            panic!("expected one review pass: {passes:?}");
+        };
+        assert_eq!(pass.lens, review::Lens::Acceptance);
+        assert_eq!(
+            pass.binding,
+            review::PassBinding::new("codex", "gpt-6-astra")
+        );
+
+        let report = run(&options).expect("validate");
+        assert!(
+            report.warnings.is_empty(),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let rendered = report.render();
+        let widget = rendered
+            .lines()
+            .find(|line| line.starts_with("widget"))
+            .expect("widget row");
+        assert!(widget.contains("copilot/claude-opus-5(pin)"), "{widget}");
+        assert_eq!(
+            review_line(&rendered),
+            "review: claude-code/claude-opus-5 (5400s independent timeout per pass) (tasks its own \
+             model implements, through any CLI, would be reviewed by codex/gpt-6-astra instead, \
+             if installed)"
+        );
     }
 
     #[test]

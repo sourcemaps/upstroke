@@ -230,46 +230,75 @@ fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
     );
 }
 
-#[test]
-fn every_driver_append_propagates_its_error() {
-    const FILE: &str = "src/engine/topology/run.rs";
-
-    let source =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
-            .expect("the driver's own source");
-    let code = crate::effects::production_code(&source);
-
-    assert_blanked_region(FILE, &source, &code, 10);
-
+fn unpropagated_driver_appends(files: &[(&str, &str)]) -> (usize, Vec<String>) {
     let needle = "self.emit(";
     let mut sites = 0;
     let mut unpropagated = Vec::new();
-    for (at, _) in code.match_indices(needle) {
-        sites += 1;
-        let mut depth = 0_i32;
-        let mut end = None;
-        for (offset, ch) in code[at + needle.len() - 1..].char_indices() {
-            match ch {
-                '(' => depth += 1,
-                ')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(at + needle.len() - 1 + offset + 1);
-                        break;
+    for &(file, code) in files {
+        for (at, _) in code.match_indices(needle) {
+            sites += 1;
+            let mut depth = 0_i32;
+            let mut end = None;
+            for (offset, ch) in code[at + needle.len() - 1..].char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(at + needle.len() - 1 + offset + 1);
+                            break;
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+            let Some(end) = end else {
+                unpropagated.push(format!("{file}: unbalanced call at byte {at}"));
+                continue;
+            };
+            if !code[end..].trim_start().starts_with('?') {
+                let line = code[..at].matches('\n').count() + 1;
+                unpropagated.push(format!("{file}: line {line} (of the blanked region)"));
             }
         }
-        let Some(end) = end else {
-            unpropagated.push(format!("unbalanced call at byte {at}"));
-            continue;
-        };
-        if !code[end..].trim_start().starts_with('?') {
-            let line = code[..at].matches('\n').count() + 1;
-            unpropagated.push(format!("line {line} (of the blanked region)"));
-        }
     }
+    (sites, unpropagated)
+}
+
+fn selector_and_checkpoint_calls(files: &[(&str, &str)]) -> (usize, usize) {
+    let count = |needle: &str| -> usize {
+        files
+            .iter()
+            .map(|&(_, code)| {
+                code.match_indices(needle)
+                    .filter(|(at, _)| !code[..*at].trim_end().ends_with("fn"))
+                    .count()
+            })
+            .sum()
+    };
+    (count("select("), count("checkpoint("))
+}
+
+#[test]
+fn every_driver_append_propagates_its_error() {
+    let walked = run_production_sources();
+    let combined_source: String = walked
+        .iter()
+        .map(|(_, source, _)| source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let combined_code: String = walked
+        .iter()
+        .map(|(_, _, code)| code.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_blanked_region("engine/topology/run", &combined_source, &combined_code, 10);
+
+    let pairs: Vec<(&str, &str)> = walked
+        .iter()
+        .map(|(file, _, code)| (file.as_str(), code.as_str()))
+        .collect();
+    let (sites, unpropagated) = unpropagated_driver_appends(&pairs);
 
     assert!(
         sites >= 4,
@@ -284,36 +313,118 @@ fn every_driver_append_propagates_its_error() {
 
 #[test]
 fn the_loop_selects_through_one_function() {
-    const FILE: &str = "src/engine/topology/run.rs";
+    let walked = run_production_sources();
+    let combined_source: String = walked
+        .iter()
+        .map(|(_, source, _)| source.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let combined_code: String = walked
+        .iter()
+        .map(|(_, _, code)| code.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_blanked_region("engine/topology/run", &combined_source, &combined_code, 10);
 
-    let source =
-        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(FILE))
-            .expect("the driver's own source");
-    let code = crate::effects::production_code(&source);
-
-    assert_blanked_region(FILE, &source, &code, 10);
-
-    let calls = |needle: &str| {
-        code.match_indices(needle)
-            .filter(|(at, _)| !code[..*at].trim_end().ends_with("fn"))
-            .count()
-    };
+    let pairs: Vec<(&str, &str)> = walked
+        .iter()
+        .map(|(file, _, code)| (file.as_str(), code.as_str()))
+        .collect();
+    let (selects, checkpoints) = selector_and_checkpoint_calls(&pairs);
 
     assert_eq!(
-        calls("select("),
-        1,
-        "the driver reaches its branch order through {} calls to `select`. Zero \
+        selects, 1,
+        "the driver reaches its branch order through {selects} calls to `select`. Zero \
          means a second selector was written and this one bypassed — the branch \
          order the packet specifies is then not the order the run takes, and \
-         `select`'s own tests still pass",
-        calls("select(")
+         `select`'s own tests still pass"
     );
     assert_eq!(
-        calls("checkpoint("),
-        1,
+        checkpoints, 1,
         "`checkpoint` refuses the terminals this build does not implement. One \
          selector guarded by one checkpoint is the pair; a selected step that \
          reached the loop unguarded is `INV-07`'s failure"
+    );
+}
+
+#[test]
+fn run_production_sources_covers_all_production_submodules_and_catches_submodule_bypasses() {
+    let walked = run_production_sources();
+    let paths: Vec<&str> = walked.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "src/engine/topology/run.rs",
+            "src/engine/topology/run/attempts.rs",
+            "src/engine/topology/run/emitter.rs",
+            "src/engine/topology/run/helpers.rs",
+            "src/engine/topology/run/integration.rs",
+            "src/engine/topology/run/operator.rs",
+            "src/engine/topology/run/questions.rs",
+            "src/engine/topology/run/spend_and_backoff.rs",
+            "src/engine/topology/run/types.rs",
+            "src/engine/topology/run/verification.rs",
+        ],
+        "driver censuses must walk run.rs and every non-test child submodule, excluding test files"
+    );
+
+    let mut pairs: Vec<(&str, &str)> = walked
+        .iter()
+        .map(|(file, _, code)| (file.as_str(), code.as_str()))
+        .collect();
+    pairs.push((
+        "src/engine/topology/run/planted.rs",
+        "fn bypass() { let _ = self.emit(body, seams, hooks); let _ = select(&fold); }",
+    ));
+    let (_, unpropagated) = unpropagated_driver_appends(&pairs);
+    assert_eq!(
+        unpropagated.len(),
+        1,
+        "an unpropagated self.emit in a child submodule must be reported: {unpropagated:?}"
+    );
+    assert!(unpropagated[0].starts_with("src/engine/topology/run/planted.rs:"));
+
+    let (selects, checkpoints) = selector_and_checkpoint_calls(&pairs);
+    assert_eq!(
+        (selects, checkpoints),
+        (2, 1),
+        "a stray select() in a child submodule must be counted"
+    );
+
+    let (mut run, coordinator) = driver_sources();
+    run.push_str(
+        "\nfn bypass() { settle_judged(&mut Stepping { run: self, seams, hooks: &mut NoTopologyHooks::new() }, manager, &job, &judged); }\n",
+    );
+    assert!(
+        !transition_bypasses(&run, &coordinator).is_empty(),
+        "a foreign transition call in a child submodule must be reported by transition_bypasses"
+    );
+}
+
+#[test]
+fn coordinator_production_sources_covers_all_production_submodules_and_catches_submodule_bypasses()
+{
+    let walked = coordinator_production_sources();
+    let paths: Vec<&str> = walked.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "src/engine/topology/coordinator.rs",
+            "src/engine/topology/coordinator/gate.rs",
+            "src/engine/topology/coordinator/lifecycle.rs",
+            "src/engine/topology/coordinator/messages.rs",
+            "src/engine/topology/coordinator/protocol.rs",
+            "src/engine/topology/coordinator/runtime.rs",
+            "src/engine/topology/coordinator/spawn.rs",
+        ],
+        "driver censuses must walk coordinator.rs and every non-test child submodule, excluding test files"
+    );
+
+    let (run, mut coordinator) = driver_sources();
+    coordinator.push_str("\nfn bypass() { settle_judged(&mut cx, manager, &job, &judged); }\n");
+    assert!(
+        !transition_bypasses(&run, &coordinator).is_empty(),
+        "a foreign transition call in a coordinator child submodule must be reported by transition_bypasses"
     );
 }
 

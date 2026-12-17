@@ -1,0 +1,1218 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use super::*;
+
+/// `slice_contract.proof_tests[7]`: "IdUnread hook tests for the
+/// commit-tree primitives".
+#[test]
+fn the_commit_tree_primitives_consult_their_id_unread_point() {
+    let fixture = Fixture::created("id-unread");
+    let (mut hooks, shared) = harness();
+    let tree = git(
+        &fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", fixture.head)],
+    );
+    fixture
+        .manager
+        .snapshot_commit_tree(&mut hooks, &tree, &fixture.head)
+        .expect("ephemeral");
+    fixture
+        .manager
+        .candidate_commit_tree(&mut hooks, &tree, &fixture.head, "candidate")
+        .expect("candidate");
+
+    let harness = shared.lock().expect("harness");
+    let mut with_point = Vec::new();
+    for site in lane_sites() {
+        let declared = site.sub_effects().contains(&SubEffectPoint::IdUnread);
+        let reached = harness.reached_point(site, SubEffectPoint::IdUnread, InjectionMode::Kill);
+        assert_eq!(
+            declared, reached,
+            "`{site}` declares IdUnread = {declared} but the funnels reached it = {reached}"
+        );
+        if declared {
+            with_point.push(site);
+        }
+    }
+    assert_eq!(
+        with_point.len(),
+        2,
+        "exactly the two commit-tree sites expose IdUnread: {with_point:?}"
+    );
+    assert!(
+        !harness.observed(
+            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+            HookPhase::Point {
+                point: SubEffectPoint::IdUnread,
+                mode: InjectionMode::Kill,
+            }
+        ),
+        "reaching a point is not executing its injection: nothing was armed"
+    );
+}
+
+/// The durable state a kill at `IdUnread` leaves, without aborting this
+/// process: the object is written and no id was recorded.
+///
+/// `transaction_fault_matrix[T-CAND-OBJ].resume_action` for that prefix is
+/// "(a) nothing to delete: the unpinned object is left to Git (never
+/// adopted)". The abort itself is exercised by
+/// `a_kill_at_id_unread_aborts_before_the_id_is_recorded`, which runs in a
+/// child process because `Injection::Kill` aborts by design.
+#[test]
+fn a_kill_at_id_unread_leaves_a_gc_owned_object_nothing_adopts() {
+    let fixture = Fixture::created("id-unread-residue");
+    let tree = git(
+        &fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", fixture.head)],
+    );
+    let commit = fixture
+        .manager
+        .candidate_commit_tree(&mut NoHooks, &tree, &fixture.head, "candidate")
+        .expect("candidate commit");
+
+    // The parent never recorded the id: exactly `IdUnread`.
+    let target = ResidueTarget::new(&fixture.base);
+    assert_eq!(
+        classify_object_residue(
+            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+            &target
+        )
+        .expect("classify"),
+        ObjectResidue::Internal
+    );
+    // And with the id recorded, the very same durable state is the after
+    // phase. The classifier's answer is a function of the record, which is
+    // what `IdUnread` is defined by the absence of.
+    assert_eq!(
+        classify_object_residue(
+            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+            &ResidueTarget::new(&fixture.base).published(&commit)
+        )
+        .expect("classify"),
+        ObjectResidue::After
+    );
+
+    let before = unreachable_objects(&fixture.base).expect("fsck");
+    assert!(before.contains(&commit));
+    fixture
+        .manager
+        .reclaim_intents(&mut NoHooks)
+        .expect("the tabled recovery");
+    let after = unreachable_objects(&fixture.base).expect("fsck");
+    assert!(
+        after.contains(&commit),
+        "fsck still lists the object unreachable and untouched: the run never deletes it"
+    );
+}
+
+#[test]
+fn classify_object_residue_refuses_a_site_that_registers_no_class() {
+    let fixture = Fixture::created("classifier-domain");
+    let target = ResidueTarget::new(&fixture.base);
+    for site in lane_sites() {
+        let answer = classify_object_residue(site, &target);
+        assert_eq!(
+            answer.is_ok(),
+            !site.residue_classes().is_empty(),
+            "`{site}` registers {} residue classes, so the classifier must {} it",
+            site.residue_classes().len(),
+            if site.residue_classes().is_empty() {
+                "refuse"
+            } else {
+                "answer for"
+            }
+        );
+    }
+    let message = refusal_of(
+        &classify_object_residue(EffectSiteId::Worktree(WorktreeSite::Verify), &target)
+            .expect_err("a site with no class refuses"),
+    );
+    assert!(
+        message.contains("registers no residue class"),
+        "the refusal must name its reason: {message}"
+    );
+}
+
+/// `command_internal_sub_effects`: "the classifier is **total** over
+/// `{None, Internal, After}` for every Object site and for `Worktree.Add` /
+/// `Snapshot.Add`".
+///
+/// Totality is proved by *producing all three at every site*, not by an
+/// exhaustive `match` returning a default. The site list is
+/// [`residue_classified_sites`], derived from the frozen enums — a grid over
+/// the sites its author remembered is the `bounded_grid` failure this
+/// project has recorded three times.
+#[test]
+fn the_classifier_is_total_over_three_classes_for_every_registered_site() {
+    let sites = residue_classified_sites();
+    assert_eq!(
+        sites.len(),
+        ObjectSite::ALL.len() + 3,
+        "six Object sites plus Worktree.Add, Worktree.AddStaging and Snapshot.Add: {sites:?}"
+    );
+    for site in &sites {
+        let observed = observed_three_classes(*site);
+        assert_eq!(
+            observed,
+            [
+                ObjectResidue::None,
+                ObjectResidue::Internal,
+                ObjectResidue::After
+            ],
+            "`{site}` must answer each of the three classes for the state that is that class"
+        );
+    }
+    // And every value of the codomain was produced, which is the property
+    // a per-site assertion alone would not state.
+    assert_eq!(ObjectResidue::ALL.len(), 3);
+}
+
+/// [`is_mingw_real_git`] accepts the real git under each of the four MinGW
+/// prefixes, and refuses Git for Windows' launchers, the MSYS2 `usr\bin\git.exe`
+/// and `git` by name.
+#[test]
+fn sampled_git_real_git_check_accepts_mingw_prefixes_and_refuses_launchers() {
+    for real in [
+        r"C:\Program Files\Git\mingw64\bin\git.exe",
+        r"C:\Program Files\Git\ucrt64\bin\git.exe",
+        r"C:\Program Files\Git\clangarm64\bin\git.exe",
+        r"C:\Program Files\Git\mingw32\bin\git.exe",
+        r"C:/Program Files/Git/ucrt64\bin\git.exe",
+    ] {
+        assert!(is_mingw_real_git(Path::new(real)), "{real} is the real git");
+    }
+    for launcher in [
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+        r"C:\Program Files\Git\usr\bin\git.exe",
+        "git",
+    ] {
+        assert!(
+            !is_mingw_real_git(Path::new(launcher)),
+            "{launcher} is not the real git"
+        );
+    }
+}
+
+/// [`may_sample_as_git`] asked about a Windows host refuses Git for Windows'
+/// launchers and `git` by name and accepts the real git; asked about any
+/// other host, it accepts `git` by name. It runs on every platform, so the
+/// refusal is checked on hosts that never sample on Windows.
+#[test]
+fn sampled_git_decision_refuses_launchers_on_a_windows_host() {
+    for launcher in [
+        r"C:\Program Files\Git\cmd\git.exe",
+        r"C:\Program Files\Git\bin\git.exe",
+        "git",
+    ] {
+        assert!(
+            !may_sample_as_git(Path::new(launcher), true),
+            "a Windows host must not sample {launcher}"
+        );
+    }
+    let real = r"C:\Program Files\Git\ucrt64\bin\git.exe";
+    assert!(
+        may_sample_as_git(Path::new(real), true),
+        "a Windows host samples {real}"
+    );
+    assert!(
+        may_sample_as_git(Path::new("git"), false),
+        "a host other than Windows samples git by name"
+    );
+}
+
+/// The tripwire's own controls: what it does catch, and one thing it does not.
+///
+/// The first violation is the one the census was written for — a fixed Git
+/// argument spelt `OsString::from("…")` beside the shared list. The second is
+/// pass 1's: `"--ignore-errors".into()` is the same defect in another
+/// spelling, and it left both `OsString::from` counts where they were, which
+/// is why literals are counted at all. The negative case is the same text in a
+/// comment, which is what blanking is for; the third case shows the extent is
+/// taken from the blanked text, so a literal cannot end the body early.
+///
+/// **None of this makes the census a guarantee.** A `const`, a variable, a
+/// call, or the decoy function of pass 3's finding 1 all pass every assertion
+/// here. The controls prove it catches what it claims to catch, and the claim
+/// is small.
+#[test]
+fn the_sampled_argv_census_counts_code_and_never_comments() {
+    let clean = "\
+impl WorkspaceManager {
+    pub fn sampled(&self) {
+        let mut argv = fixed(&Self::SAMPLED_ARGV);
+        // Never OsString::from(\"--force\") here: it belongs in the list.
+        argv.push(OsString::from(commit));
+    }
+}
+";
+    let comment = "// Never OsString::from(\"--force\") here: it belongs in the list.";
+    assert_eq!(
+        sampled_argv_counts(clean, "pub fn sampled("),
+        SampledArgvCounts {
+            from_literal: 0,
+            dynamic: 1,
+            literals: 0,
+        },
+        "a comment naming either construct is prose and is not an argument"
+    );
+
+    let inline = clean.replace(comment, "argv.push(OsString::from(\"--force\"));");
+    assert_eq!(
+        sampled_argv_counts(&inline, "pub fn sampled("),
+        SampledArgvCounts {
+            from_literal: 1,
+            dynamic: 2,
+            literals: 1,
+        },
+        "an argument spelt `OsString::from(\"…\")` must move every count that can see it"
+    );
+
+    // **The reviewer's false-boundary reproduction** (PR #136 pass 2,
+    // finding 1): a raw string carrying a line of four spaces and a brace,
+    // added together with a Git argument. Over unblanked text the scan stops
+    // inside that raw string and reads a body short of the real one, and the
+    // injected argument makes the truncated counts match what was declared.
+    // The structural extent is not fooled, so the counts are the true ones.
+    let truncating = clean.replace(
+        comment,
+        "argv.push(OsString::from(flag));\n        let _boundary = r\"\n    }\n\";",
+    );
+    assert_eq!(
+        sampled_argv_counts(&truncating, "pub fn sampled("),
+        SampledArgvCounts {
+            from_literal: 0,
+            dynamic: 2,
+            literals: 1,
+        },
+        "the extent comes from the blanked text, so the whole body is read: two \
+         `OsString::from(` and one literal, the raw string itself — a scan that stopped \
+         inside that raw string would see the second `argv.push` and neither of the \
+         literals after it"
+    );
+
+    let sibling = clean.replace(comment, "argv.push(\"--ignore-errors\".into());");
+    let counts = sampled_argv_counts(&sibling, "pub fn sampled(");
+    assert_eq!(
+        (counts.from_literal, counts.dynamic),
+        (0, 1),
+        "the reviewer's reproduction: `.into()` moves neither `OsString::from` count, which \
+         is exactly why this census was fail-open"
+    );
+    assert_eq!(
+        counts.literals, 1,
+        "…and it is the literal count that sees it, which is the repair"
+    );
+}
+
+/// A rung inside [`RUNG_SPIN_WITHIN`], from a clock at zero, is spun out
+/// and never slept: a sleep there would have no margin left to take up its
+/// overshoot, and the test's overshoot, [`RUNG_TEST_OVERSHOOT`], is as late
+/// as the macOS job's latest kill fired.
+#[test]
+fn a_rung_inside_the_spin_margin_is_never_slept() {
+    // A number, not a fraction of `RUNG_SPIN_WITHIN`: a rung taken from the
+    // margin would shrink with it, and a margin of zero would leave this
+    // test nothing to wait.
+    let rung = std::time::Duration::from_millis(200);
+    let wait = wait_out_rung_on_a_fake_clock(rung, std::time::Duration::ZERO, RUNG_TEST_OVERSHOOT);
+    assert!(
+        wait.sleeps.is_empty(),
+        "a rung of {rung:?} from a clock at zero is inside the {RUNG_SPIN_WITHIN:?} margin, \
+         and the wait asked for the sleeps {:?}",
+        wait.sleeps
+    );
+    wait.assert_returned_at_first_reading_past(rung);
+}
+
+/// A sleep that returns 148.311690 ms late, inside the margin, does not
+/// make the kill late: the wait sleeps only to the margin short of the
+/// rung, the overshoot and the one pause this clock puts before the sleep,
+/// the reading's own tick, end inside that margin, and the spin carries the
+/// clock the rest of the way. That overshoot, [`RUNG_TEST_OVERSHOOT`], is a
+/// test input and not a measured sleep: it is as late as the latest of the
+/// macOS job's 32 kills fired, 148.31 ms after its rung, behind
+/// `std::thread::sleep(after)`.
+#[test]
+fn a_sleep_that_overshoots_inside_the_margin_does_not_make_the_kill_late() {
+    let rung = std::time::Duration::from_nanos(735_527_593);
+    let wait = wait_out_rung_on_a_fake_clock(rung, std::time::Duration::ZERO, RUNG_TEST_OVERSHOOT);
+    // What was left at the first reading, the whole rung, less the 250 ms
+    // margin; a number, for the reason the test above gives.
+    assert_eq!(
+        wait.sleeps,
+        [std::time::Duration::from_nanos(485_527_593)],
+        "the wait for {rung:?} from a clock at zero sleeps once, for the rung less the 250 ms \
+         margin"
+    );
+    wait.assert_returned_at_first_reading_past(rung);
+    let returned = *wait.readings.last().expect("the wait read the clock");
+    let late = returned.saturating_sub(rung);
+    assert!(
+        late < RUNG_TEST_TICK,
+        "the wait for {rung:?} returned at {returned:?}, {late:?} after the rung: the kill \
+         after it would fire that late, as the macOS job's did"
+    );
+}
+
+/// A rung the clock has already passed at the wait's first reading is
+/// neither slept nor spun: the wait reads the clock once and returns.
+#[test]
+fn a_rung_already_passed_returns_without_waiting() {
+    let rung = std::time::Duration::from_millis(1);
+    let start = std::time::Duration::from_millis(3);
+    let wait = wait_out_rung_on_a_fake_clock(rung, start, RUNG_TEST_OVERSHOOT);
+    assert!(
+        wait.sleeps.is_empty(),
+        "the clock read {start:?}, past the rung {rung:?}, and the wait asked for the sleeps {:?}",
+        wait.sleeps
+    );
+    // A spin is followed by a reading, so a single reading is no spin.
+    assert_eq!(
+        wait.readings,
+        [start],
+        "the wait reads the clock once, finds it past the rung and returns"
+    );
+}
+
+/// A wait whose first reading is part-way into its rung sleeps for what is
+/// left of the rung less the margin, and returns at its first reading at or
+/// past the rung. Here a rung of 735.527593 ms is waited out on a fake
+/// clock whose first reading is 200 ms and whose sleeps return
+/// [`RUNG_TEST_OVERSHOOT`] late, a test input and not a measured sleep:
+/// 535.527593 ms are left, the one sleep is for 285.527593 ms and returns
+/// 101.687310 ms short of the rung, inside the 250 ms margin, and the spin
+/// carries the clock the rest of the way.
+///
+/// `a_sleep_that_overshoots_inside_the_margin_does_not_make_the_kill_late` above
+/// and `kill_git_child_waits_out_its_rung_on_the_clock_and_sleeper_it_is_given`
+/// in `tests.rs` both start their clocks at zero, where what is
+/// left is the whole rung, so a sleep planned from the whole rung passed
+/// them both. From 200 ms in, that sleep returns 98.312690 ms past the rung,
+/// and this test fails on it.
+#[test]
+fn a_wait_begun_part_way_into_its_rung_sleeps_only_for_what_is_left() {
+    let rung = std::time::Duration::from_nanos(735_527_593);
+    let start = std::time::Duration::from_millis(200);
+    let wait = wait_out_rung_on_a_fake_clock(rung, start, RUNG_TEST_OVERSHOOT);
+    // What was left at the first reading, the rung less the 200 ms the clock
+    // had passed, less the 250 ms margin: a number, for the reason
+    // `a_rung_inside_the_spin_margin_is_never_slept` gives.
+    assert_eq!(
+        wait.sleeps,
+        [std::time::Duration::from_nanos(285_527_593)],
+        "the wait for {rung:?} from a clock at {start:?} sleeps once, for what is left of the \
+         rung less the 250 ms margin"
+    );
+    wait.assert_returned_at_first_reading_past(rung);
+    let returned = *wait.readings.last().expect("the wait read the clock");
+    let late = returned.saturating_sub(rung);
+    assert!(
+        late < RUNG_TEST_TICK,
+        "the wait for {rung:?} from a clock at {start:?} returned at {returned:?}, {late:?} \
+         after the rung: the kill after it would fire that late"
+    );
+}
+
+/// `proposal_state` classifies a failed pick and writes **nothing** — not the
+/// index (`decisions.effect_site_inventory.{mechanism,identity,claim_scope}`).
+///
+/// It takes no hooks and names no effect site, on the stated ground that it
+/// "creates no object, moves no ref and touches no index". Its unmerged-entry
+/// query was the porcelain `git diff`, which silently runs `update-index
+/// --refresh` against the working tree first (`diff.autoRefreshIndex`, default
+/// true) — and that refresh writes: measured on git 2.43,
+/// `open(index.lock, O_RDWR|O_CREAT|O_EXCL)` and `rename(index.lock, index)`,
+/// moving the index's hash with the 209 bytes unchanged. So the one function
+/// in the manager that claims to be a pure read was writing a resource outside
+/// every effect hook, which is exactly the observation the effect-site
+/// inventory exists to make impossible.
+///
+/// Both diffs the classifier runs are inside the hashed window, so this covers
+/// the `--cached` one too. The classification itself is pinned elsewhere —
+/// `integrate::tests::a_conflicting_candidate_is_rejected_with_an_atomic_repair_before_any_repair_effect`
+/// drives the conflict arm through this same function, and the empty arm is
+/// asserted here — so a repair that bought silence by answering differently
+/// would fail one of the two.
+#[test]
+fn the_proposal_classifier_writes_no_index_while_reading_an_empty_pick() {
+    let fixture = Fixture::created("proposal-state-readonly");
+    let staging = Slot::Staging { sequence: 1 };
+    fixture
+        .manager
+        .write_intent(&mut NoHooks, &staging)
+        .expect("the staging intent");
+    let path = fixture
+        .manager
+        .add_worktree(&mut NoHooks, &staging, &fixture.head)
+        .expect("the staging worktree");
+    fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &staging, &fixture.side)
+        .expect("the first pick applies the side change");
+    let head = git(&path, &["rev-parse", "HEAD"]);
+    fixture
+        .manager
+        .proposal_cherry_pick(&mut NoHooks, &staging, &fixture.side)
+        .expect_err("the same change a second time is an empty pick");
+
+    age_tracked_file(&path, 1_000_000_100);
+    let before = worktree_index(&path);
+    let state = fixture
+        .manager
+        .proposal_state(&staging, &head)
+        .expect("the classifier reads the worktree");
+    let after = worktree_index(&path);
+
+    assert!(
+        matches!(state, ProposalState::Empty),
+        "an already-present change with no unmerged entry, HEAD where it was and \
+         CHERRY_PICK_HEAD left behind is the empty pick: {state:?}"
+    );
+    assert_eq!(
+        before.len(),
+        after.len(),
+        "the index is the same size across the read"
+    );
+    assert!(
+        before == after,
+        "a read that names no effect site rewrote the {}-byte index it was only asked to \
+         classify, and answered {state:?} either way, so nothing about the answer needed the \
+         write",
+        before.len()
+    );
+}
+
+/// The manager's worktree-inspecting reads write no index either
+/// (`PR5-CONF-002`, swept).
+///
+/// That finding named the mechanism — Git's porcelain takes the index lock
+/// opportunistically to write back a refreshed stat cache — and
+/// `--no-optional-locks` was applied at the one call site it was found at.
+/// Every other read through `read_only_git` kept the behaviour, and one of them
+/// is reached from the residue classifier: `git status --porcelain` moves the
+/// index's hash after nothing but a timestamp did, measured on git 2.43. That
+/// makes the classifier's own optional lock a thing a later classification can
+/// read as evidence — an `index.lock` left by a crash inside it is read as
+/// proof that the interrupted `git add` never published.
+#[test]
+fn a_worktree_inspecting_read_writes_no_index() {
+    let fixture = Fixture::created("read-only-reads");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let path = fixture.manager.slot_path(&slot);
+
+    age_tracked_file(&path, 1_000_000_100);
+    let before = worktree_index(&path);
+    let unstaged = worktree_has_unstaged_changes(fixture.manager.base(), &path)
+        .expect("inspect the working tree");
+    let midpoint = worktree_index(&path);
+    age_tracked_file(&path, 1_000_000_200);
+    let staged = index_differs_from_head(fixture.manager.base(), &path).expect("inspect the index");
+    let after = worktree_index(&path);
+    assert!(
+        before == midpoint,
+        "`git status` rewrote the {}-byte index it was only asked to read",
+        before.len()
+    );
+
+    assert!(
+        !unstaged,
+        "the fixture worktree holds exactly what its index records"
+    );
+    assert!(!staged, "and its index holds exactly HEAD");
+    assert!(
+        before == after,
+        "a read that classifies residue rewrote the {}-byte index it was classifying",
+        before.len()
+    );
+}
+
+/// A listing that fails part-way through is an inspection failure, not the
+/// end of the listing.
+///
+/// `fs::read_dir` yields its entries one at a time and can fail between two
+/// of them; `holds_name_prefixed` reads that failure as an answer nobody has
+/// rather than as "no more names" (§7). No filesystem the suite runs on fails
+/// a `readdir` to order, so the listing is constructed
+/// (`PR258-ERROR-ARMS-SILENCEABLE`).
+#[test]
+fn a_listing_that_fails_part_way_through_is_an_inspection_error_not_the_end_of_it() {
+    use std::ffi::OsString;
+    let name = |name: &str| -> std::io::Result<OsString> { Ok(OsString::from(name)) };
+    let failure = || -> std::io::Result<OsString> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "the listing failed after its first entry",
+        ))
+    };
+
+    assert!(
+        matches!(
+            holds_name_prefixed([name("ef0123"), name("tmp_obj_x")].into_iter(), "tmp_"),
+            Ok(true)
+        ),
+        "a name with the prefix is found"
+    );
+    assert!(
+        matches!(
+            holds_name_prefixed([name("ef0123")].into_iter(), "tmp_"),
+            Ok(false)
+        ),
+        "a listing without the prefix holds none"
+    );
+    let error = holds_name_prefixed(
+        [name("ef0123"), failure(), name("tmp_obj_x")].into_iter(),
+        "tmp_",
+    )
+    .expect_err("a failure before the name is not the end of the listing");
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(
+        matches!(
+            holds_name_prefixed([name("tmp_obj_x"), failure()].into_iter(), "tmp_"),
+            Ok(true)
+        ),
+        "a name found before the failure is an answer, and the listing stops there"
+    );
+}
+
+// =======================================================================
+// A Git lock file a killed engine ref write left (PR8-CRASH-002)
+// =======================================================================
+
+/// A ref under this run's namespace, `refs/upstroke/runs/<run-id>/<name>`.
+fn run_ref(name: &str) -> String {
+    format!("{RUN_REF_ROOT}/{}/{name}", super::fixture::RUN_ID)
+}
+
+/// Where Git's files backend keeps the lock of `refname`, as
+/// `WorkspaceManager::ref_lock_path` spells it.
+fn lock_of(fixture: &Fixture, refname: &str) -> PathBuf {
+    fixture
+        .manager
+        .common_git_dir
+        .join(format!("{refname}.lock"))
+}
+
+/// The three primitives each reclaim the lock a killed write of their own
+/// left: empty, as a kill between Git's `open` and its content write leaves
+/// it, for a create; naming the value being written, as a kill between that
+/// write and the publishing rename leaves it, for a swap; and empty for a
+/// delete, whose lock Git never writes into.
+#[test]
+fn a_stale_lock_of_the_engines_own_write_is_reclaimed_by_the_write_that_retries() {
+    let fixture = Fixture::created("ref-lock-reclaim");
+    let name = run_ref("candidates/kalpha/1");
+    let lock = lock_of(&fixture, &name);
+
+    write_file(&lock, b"");
+    fixture
+        .manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateCandidates,
+            &name,
+            &fixture.head,
+        )
+        .expect("the create reclaims the empty lock its killed predecessor left");
+    assert!(!lock.exists(), "the reclaimed lock is gone");
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.head.clone())
+    );
+
+    write_file(&lock, format!("{}\n", fixture.seed).as_bytes());
+    fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect("the swap reclaims the lock naming the value it writes");
+    assert!(!lock.exists());
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.seed.clone())
+    );
+
+    write_file(&lock, b"");
+    fixture
+        .manager
+        .delete_ref_expected_old(
+            &mut NoHooks,
+            RefSite::DeleteCandidatesRef,
+            &name,
+            &fixture.seed,
+        )
+        .expect("the delete reclaims the empty lock");
+    assert!(!lock.exists());
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        None
+    );
+}
+
+/// A lock naming anything but the value this write writes belongs to another
+/// write: it is left where it is and the write refuses, saying so. For a
+/// delete that is any content at all, since a deletion's lock is never
+/// written into -- the ref's own current value included.
+#[test]
+fn a_lock_naming_another_value_is_left_and_the_write_refuses() {
+    let fixture = Fixture::created("ref-lock-foreign");
+    let name = run_ref("candidates/kalpha/1");
+    fixture
+        .manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateCandidates,
+            &name,
+            &fixture.head,
+        )
+        .expect("create");
+    let lock = lock_of(&fixture, &name);
+
+    write_file(&lock, format!("{}\n", fixture.side).as_bytes());
+    let error = fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect_err("a lock naming a third value is not this write's");
+    assert!(
+        error
+            .to_string()
+            .contains("names a value this write would not produce"),
+        "{error}"
+    );
+    assert!(lock.exists(), "left in place");
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.head.clone()),
+        "the ref is untouched"
+    );
+
+    write_file(&lock, format!("{}\n", fixture.head).as_bytes());
+    let error = fixture
+        .manager
+        .delete_ref_expected_old(
+            &mut NoHooks,
+            RefSite::DeleteCandidatesRef,
+            &name,
+            &fixture.head,
+        )
+        .expect_err(
+            "a deletion writes nothing into its lock, so a lock with content is not a deletion's",
+        );
+    assert!(
+        error
+            .to_string()
+            .contains("names a value this write would not produce"),
+        "{error}"
+    );
+    assert!(lock.exists());
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.head.clone())
+    );
+
+    // A lock longer than any object id and its newline is read only as far as
+    // the bound and is then, whatever follows, not this write's.
+    write_file(&lock, &vec![b'a'; 4096]);
+    let error = fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect_err("a long lock is not this write's");
+    assert!(
+        error
+            .to_string()
+            .contains("names a value this write would not produce"),
+        "{error}"
+    );
+    assert!(lock.exists());
+}
+
+/// A lock on a ref outside the run's namespace, offered to a namespace site,
+/// is nothing this manager reasons about: it is left exactly as before, and
+/// Git refuses the write on it as Git always did.
+#[test]
+fn a_lock_outside_the_run_namespace_is_left_for_git_to_refuse() {
+    let fixture = Fixture::created("ref-lock-elsewhere");
+    for name in [
+        "refs/upstroke/runs/01KZSOMEOTHERRUN0000000000/candidates/kalpha/1",
+        "refs/heads/elsewhere",
+    ] {
+        let lock = lock_of(&fixture, name);
+        write_file(&lock, b"");
+        let error = fixture
+            .manager
+            .create_ref_zero_old(&mut NoHooks, RefSite::CreateCandidates, name, &fixture.head)
+            .expect_err("Git refuses on the lock, as before");
+        assert!(
+            matches!(&error, UpstrokeError::Git { message } if message.contains(".lock")),
+            "{name}: Git's own refusal, naming the lock: {error}"
+        );
+        assert!(lock.exists(), "{name}: the lock was not touched");
+        assert_eq!(
+            fixture.manager.direct_ref_target(name).expect("read"),
+            None,
+            "{name}: nothing was created"
+        );
+    }
+}
+
+/// The two integration sites write the ref `run_started` recorded, wherever
+/// it lives -- the scaffold's is `refs/heads/upstroke/run-<id>` -- so a stale
+/// lock on it is reclaimed by its name being the run's integration ref rather
+/// than by the namespace.
+#[test]
+fn the_integration_sites_reclaim_a_stale_lock_on_the_recorded_integration_ref() {
+    let fixture = Fixture::created("ref-lock-integration");
+    let name = format!("refs/heads/upstroke/run-{}", super::fixture::RUN_ID);
+    let lock = lock_of(&fixture, &name);
+
+    write_file(&lock, b"");
+    fixture
+        .manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateIntegration,
+            &name,
+            &fixture.head,
+        )
+        .expect("the integration ref's create reclaims its stale lock");
+    assert!(!lock.exists());
+
+    write_file(&lock, fixture.seed.as_bytes());
+    fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect("the integration ref's swap reclaims a lock naming the value it writes");
+    assert!(!lock.exists());
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.seed.clone())
+    );
+
+    // The same name offered to a namespace site is outside that site's
+    // namespace, and is left for Git.
+    write_file(&lock, b"");
+    let error = fixture
+        .manager
+        .delete_ref_expected_old(
+            &mut NoHooks,
+            RefSite::DeleteCandidatesRef,
+            &name,
+            &fixture.seed,
+        )
+        .expect_err("a namespace site does not reclaim outside the namespace");
+    assert!(
+        matches!(&error, UpstrokeError::Git { .. }),
+        "Git's own refusal: {error}"
+    );
+    assert!(lock.exists());
+}
+
+/// With the ref in `packed-refs`, a `git pack-refs --prune` may be holding
+/// the lock at this instant and nothing the repository records says
+/// otherwise, so the lock is left and the write refuses -- and once an
+/// operator has removed it, the swap writes the loose ref over the packed
+/// copy as any swap of a packed ref does.
+#[test]
+fn a_stale_lock_on_a_packed_ref_is_left_and_the_write_refuses() {
+    let fixture = Fixture::created("ref-lock-packed");
+    let name = run_ref("candidates/kalpha/1");
+    fixture
+        .manager
+        .create_ref_zero_old(
+            &mut NoHooks,
+            RefSite::CreateCandidates,
+            &name,
+            &fixture.head,
+        )
+        .expect("create");
+    git(&fixture.base, &["pack-refs", "--all"]);
+    assert!(
+        !fixture.manager.common_git_dir.join(&name).exists(),
+        "pack-refs packed the ref and pruned its loose file"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .packed_ref_value(&name)
+            .expect("read packed-refs"),
+        Some(fixture.head.clone()),
+        "and the packed file names it"
+    );
+
+    let lock = lock_of(&fixture, &name);
+    write_file(&lock, b"");
+    let error = fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect_err("a lock on a packed ref may be a prune's");
+    assert!(
+        error.to_string().contains("the ref is in packed-refs"),
+        "{error}"
+    );
+    assert!(lock.exists(), "left in place");
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.head.clone()),
+        "the ref is untouched"
+    );
+
+    super::fixture::remove_file(&lock);
+    fixture
+        .manager
+        .compare_and_swap_ref(
+            &mut NoHooks,
+            RefSite::CompareAndSwapIntegration,
+            &name,
+            &fixture.head,
+            &fixture.seed,
+        )
+        .expect("with the lock gone the swap writes the loose ref");
+    assert_eq!(
+        fixture.manager.direct_ref_target(&name).expect("read"),
+        Some(fixture.seed.clone())
+    );
+}
+
+/// `packed-refs` is read as Git writes it: the `# pack-refs with:` header and
+/// the `^<peeled>` lines are skipped, every other line is `<id> <refname>`,
+/// an absent file and an absent name both read as nothing.
+#[test]
+fn packed_refs_is_read_as_git_writes_it() {
+    let fixture = Fixture::created("packed-refs-read");
+    let packed = fixture.manager.common_git_dir.join("packed-refs");
+    let name = run_ref("candidates/kalpha/1");
+    assert_eq!(
+        fixture.manager.packed_ref_value(&name).expect("no file"),
+        None
+    );
+    write_file(
+        &packed,
+        format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} refs/heads/main\n{} refs/tags/v1\n^{}\n{} {name}\n",
+            fixture.head, fixture.side, fixture.seed, fixture.seed
+        )
+        .as_bytes(),
+    );
+    assert_eq!(
+        fixture.manager.packed_ref_value(&name).expect("read"),
+        Some(fixture.seed.clone())
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .packed_ref_value("refs/heads/main")
+            .expect("read"),
+        Some(fixture.head.clone())
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .packed_ref_value(&run_ref("candidates/kalpha/2"))
+            .expect("read"),
+        None,
+        "a name the file does not list"
+    );
+    assert_eq!(
+        fixture
+            .manager
+            .packed_ref_value(&fixture.seed)
+            .expect("read"),
+        None,
+        "a peeled line is not a ref"
+    );
+}
+
+/// The check a swap runs after it reclaimed a lock: `packed-refs` now holding
+/// the ref at anything but the value just written means a `pack-refs` ran
+/// during the reclaim, and its prune may remove the loose ref, so the swap is
+/// refused rather than recorded. The same file holding the new value, or
+/// nothing, is no such sign.
+#[test]
+fn a_swap_that_reclaimed_a_lock_refuses_when_packed_refs_then_holds_the_ref_elsewhere() {
+    let fixture = Fixture::created("packed-refs-post-check");
+    let packed = fixture.manager.common_git_dir.join("packed-refs");
+    let name = run_ref("candidates/kalpha/1");
+
+    fixture
+        .manager
+        .refuse_if_repacked_elsewhere(&name, &fixture.seed)
+        .expect("no packed file, nothing to refuse");
+
+    write_file(
+        &packed,
+        format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} {name}\n",
+            fixture.seed
+        )
+        .as_bytes(),
+    );
+    fixture
+        .manager
+        .refuse_if_repacked_elsewhere(&name, &fixture.seed)
+        .expect("packed at the value just written: a pack-refs that ran after the swap");
+
+    write_file(
+        &packed,
+        format!(
+            "# pack-refs with: peeled fully-peeled sorted \n{} {name}\n",
+            fixture.head
+        )
+        .as_bytes(),
+    );
+    let error = fixture
+        .manager
+        .refuse_if_repacked_elsewhere(&name, &fixture.seed)
+        .expect_err("packed at the old value: a pack-refs that ran during the reclaim");
+    let text = error.to_string();
+    assert!(text.contains("packed-refs now holds it"), "{text}");
+    assert!(
+        text.contains(&fixture.head),
+        "names the packed value: {text}"
+    );
+    assert!(text.contains(&fixture.seed), "and the one written: {text}");
+}
+
+/// Every `git update-ref` this module runs hands its child the run's cleanup
+/// lease, and it is the one place the module spells that command: the
+/// liveness fact `reclaim_own_ref_lock` rests on is made by the same
+/// function that makes the write.
+#[test]
+fn the_one_update_ref_spawn_gives_its_child_the_cleanup_lease() {
+    let source =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
+            .expect("this module's source")
+            // Normalised, so a checkout with Windows line endings reads the same
+            // source as one without: the body search below ends on a newline.
+            .replace("\r\n", "\n");
+    let code = crate::effects::production_code(&source);
+    assert_eq!(
+        code.matches("hold_cleanup_lease_for_child(").count(),
+        1,
+        "the lease is handed to exactly one child"
+    );
+    let start = source
+        .find("    fn update_ref(&self, args: &[&str])")
+        .expect("the update-ref runner");
+    let body = &source[start..];
+    let end = body.find("\n    }\n").expect("the end of its body");
+    let body = &body[..end];
+    assert!(
+        body.contains("hold_cleanup_lease_for_child("),
+        "and that child is the update-ref"
+    );
+    assert!(
+        body.contains("OsString::from(\"update-ref\")"),
+        "which this function spells"
+    );
+    assert_eq!(
+        source.matches("OsString::from(\"update-ref\")").count(),
+        1,
+        "and nothing else in the module does"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #329: the tolerant registry access
+// (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §5 to §9).
+// ---------------------------------------------------------------------------
+
+/// B16 (the record's §9.33): a [`super::RegistryClock`] reaches only the
+/// accesses of its own repository; it stands still while the host's time
+/// passes and moves by exactly what it is moved by; nested guards share it,
+/// and it goes with its last guard, on an unwinding as on a return. It takes
+/// only its table's lock: nothing of it waits. That it goes is read from its
+/// table, its entry absent after each last guard (B17-1, the record's §9.34).
+#[test]
+fn a_registry_clock_reaches_only_its_own_repository_and_goes_with_its_last_guard() {
+    let (_tree, held) = contract_key("registry-clock-held");
+    let (_other_tree, other) = contract_key("registry-clock-other");
+    let before = std::time::Instant::now();
+    let clock = super::RegistryClock::hold(&held);
+    let reading = clock.now();
+    assert!(
+        reading >= before,
+        "it starts at the monotonic clock's reading"
+    );
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    assert_eq!(
+        super::registry_now(&held),
+        reading,
+        "it stands still while the host's time passes"
+    );
+    assert!(
+        super::registry_now(&other) >= reading + std::time::Duration::from_millis(2),
+        "another repository's accesses read the monotonic clock"
+    );
+    clock.advance(REGISTRY_ACCESS_DEADLINE);
+    assert_eq!(
+        super::registry_now(&held),
+        reading + REGISTRY_ACCESS_DEADLINE,
+        "it moves by exactly what it is moved by"
+    );
+    let nested = super::RegistryClock::hold(&held);
+    assert_eq!(nested.now(), clock.now(), "a nested guard shares the clock");
+    drop(clock);
+    assert_eq!(
+        nested.now(),
+        reading + REGISTRY_ACCESS_DEADLINE,
+        "the clock stays while a guard lives"
+    );
+    drop(nested);
+    assert!(
+        !clock_entry_stands(&held),
+        "with its last guard gone, its repository's clock entry is gone"
+    );
+    let after = std::time::Instant::now();
+    assert!(
+        super::registry_now(&held) >= after,
+        "with its last guard gone, its repository's accesses read the monotonic clock again"
+    );
+    let unwound = std::panic::catch_unwind(|| {
+        let _clock = super::RegistryClock::hold(&held);
+        panic!("a test that holds a clock fails");
+    });
+    assert!(unwound.is_err(), "the holder unwound");
+    assert!(
+        !clock_entry_stands(&held),
+        "a guard dropped by an unwinding takes its clock's entry with it"
+    );
+    let later = std::time::Instant::now();
+    assert!(
+        super::registry_now(&held) >= later,
+        "a guard dropped by an unwinding takes its clock with it"
+    );
+}
+
+/// T4 (record §5.5, §6.4): a veto that answers `Return` after the first
+/// failure returns that failure exactly as the attempt returned it, after one
+/// attempt, the veto asked once and nothing counted as contended.
+#[test]
+fn a_registry_access_returns_a_vetoed_failure_unchanged_after_one_attempt() {
+    let (_tree, key) = contract_key("registry-access-veto");
+    let mut asked = 0_u32;
+    let mut made = 0_u32;
+    let result: Result<(), _> = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut crate::workspace_manager::sleep_for,
+        &mut || {
+            asked += 1;
+            Again::Return
+        },
+        &mut || {
+            made += 1;
+            Err(attempt_failed(made))
+        },
+    );
+    match result {
+        Err(UpstrokeError::Git { message }) => assert_eq!(message, "attempt 1 failed"),
+        other => panic!("a vetoed failure is returned as the attempt returned it: {other:?}"),
+    }
+    assert_eq!((made, asked), (1, 1), "one attempt, the veto asked once");
+    assert_eq!(contended_attempts(&key), 0, "`Return` is not an `Attempt`");
+}
+
+/// T4: an access whose every attempt fails refuses at its deadline as a
+/// registry refusal, never as Git state, naming the store, the deadline, the
+/// attempt count and the last failure; every failure answered `Attempt` and was
+/// counted, the last one included. The final attempt is the first that begins
+/// at or after the deadline (§6.4, step 7): with attempts that take no time it
+/// follows the sleep the deadline cut short, and the backoff fits sixteen in
+/// 500 ms.
+///
+/// **On its repository's test clock** (the record's §9.33, B16): the deadline
+/// and `took` are that [`super::RegistryClock`]'s readings, which only the
+/// waits the access asks for move, so a stall of the host before the first
+/// attempt makes that attempt no later on it. Wall time is held twice: to the
+/// containment, and, as before, to the deadline and 5 s; a long enough stall of
+/// the host can trip either. A refusal no earlier than the deadline in wall
+/// time stays a real repository's
+/// (`a_list_over_a_registration_half_written_refuses_at_its_deadline_and_is_never_git_state`).
+#[test]
+fn a_registry_access_that_always_fails_refuses_at_its_deadline_naming_the_count_and_the_last_failure()
+ {
+    let (_tree, key) = contract_key("registry-access-deadline");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut made = 0_u32;
+    let started = clock.now();
+    let result: Result<(), _> = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || Again::Attempt,
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            Err(attempt_failed(made))
+        },
+    );
+    let took = clock.now().saturating_duration_since(started);
+    let ran = wall.elapsed();
+    contained(wall, "the refusal");
+    let message = registry_refusal(result, "an access that always fails");
+    assert!(
+        ran < REGISTRY_ACCESS_DEADLINE + std::time::Duration::from_secs(5),
+        "and within the deadline and 5 s of wall time: {ran:?}"
+    );
+    assert!(
+        took >= REGISTRY_ACCESS_DEADLINE,
+        "it refused only at its deadline, {REGISTRY_ACCESS_DEADLINE:?}: it took {took:?}"
+    );
+    assert!(
+        took < REGISTRY_ACCESS_DEADLINE + std::time::Duration::from_secs(5),
+        "and returned by the deadline plus its last attempt and veto, which take no time here: \
+         {took:?}"
+    );
+    assert!(
+        (2..=16).contains(&made),
+        "the backoff of 1 ms doubling to 50 ms makes at most sixteen attempts in 500 ms, the \
+         final one included: {made}"
+    );
+    assert!(
+        message.contains(&key.join("worktrees").display().to_string())
+            && message.contains(&format!("{REGISTRY_ACCESS_DEADLINE:?}"))
+            && message.contains(&format!("{made} attempt(s)"))
+            && message.ends_with(&format!("git error: attempt {made} failed")),
+        "the refusal names the store, the deadline, the count and the last failure: {message}"
+    );
+    assert_eq!(
+        contended_attempts(&key),
+        usize::try_from(made).expect("a count fits"),
+        "every failure answered `Attempt`, and each was counted"
+    );
+}

@@ -1,0 +1,1435 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use super::*;
+
+/// **An intent's removal leaves every other intended checkout reclaimable**
+/// (the round-2 regression lens of #308, P2, executed). `alpha`'s worktree has
+/// gone, and its intent's removal repairs `bravo`'s torn registration and
+/// passes over `charlie`, which no registration binds. At `db67a82b` that
+/// repair, `bravo`'s forced removal, ended in `git worktree prune`, which
+/// deleted `charlie`'s registration and then the emptied `<common git
+/// dir>/worktrees`, and `charlie`'s forced removal refused its checkout on
+/// every attempt. Now the empty-`commondir` branch stops at the registration
+/// it removed, so the prune that deletes `charlie`'s registration is
+/// `charlie`'s own, after its checkout has gone.
+#[test]
+fn an_intents_removal_repair_leaves_another_intended_checkout_reclaimable() {
+    let fixture = Fixture::created("torn-repair-keeps-store");
+    let alpha = fixture.add_task(&mut NoHooks, "alpha", 1);
+    fixture
+        .manager
+        .remove_worktree(&mut NoHooks, &alpha)
+        .expect("alpha's worktree");
+    let slots = TornBesideUnbound::build(&fixture);
+
+    let repaired = fixture.manager.remove_intent(&mut NoHooks, &alpha);
+    slots.assert_charlie_reclaimable(&fixture);
+    repaired.expect("alpha's intent goes although bravo's registration is torn");
+    assert!(
+        !slots.bravo_admin.exists() && !slots.bravo_path.exists(),
+        "the repair took bravo's checkout and registration"
+    );
+    fixture
+        .manager
+        .reclaim_intents(&mut NoHooks)
+        .expect("bravo's and charlie's intents go");
+    assert!(fixture.manager.intents().expect("intents").is_empty());
+    fixture
+        .manager
+        .worktree_records()
+        .expect("Git enumerates again");
+}
+
+/// **A torn registration's own forced removal leaves every other intended
+/// checkout reclaimable**: the same wedge without the repair, through the
+/// empty-`commondir` branch, which at `db523cd3` also ended in `git worktree
+/// prune`. There `bravo`'s removal deleted its torn registration, and the
+/// prune then deleted `charlie`'s and the emptied store, so `charlie`'s
+/// removal refused its checkout on every attempt.
+#[test]
+fn a_torn_registrations_removal_leaves_another_intended_checkout_reclaimable() {
+    let fixture = Fixture::created("torn-removal-keeps-store");
+    let slots = TornBesideUnbound::build(&fixture);
+
+    fixture
+        .manager
+        .remove_worktree(&mut NoHooks, &slots.bravo)
+        .expect("bravo's forced removal repairs its torn registration");
+    assert!(
+        !slots.bravo_admin.exists() && !slots.bravo_path.exists(),
+        "bravo's checkout and registration are gone"
+    );
+    slots.assert_charlie_reclaimable(&fixture);
+    fixture
+        .manager
+        .reclaim_intents(&mut NoHooks)
+        .expect("bravo's and charlie's intents go");
+    assert!(fixture.manager.intents().expect("intents").is_empty());
+}
+
+/// The other half of the cancellation clause: "an ephemeral snapshot commit
+/// created *before* the intent is left to Git".
+#[test]
+fn an_ephemeral_snapshot_commit_created_before_the_intent_is_left_to_git() {
+    let fixture = Fixture::created("ephemeral-before-intent");
+    let (mut hooks, _shared) = harness();
+    let tree = git(
+        &fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", fixture.head)],
+    );
+
+    let commit = fixture
+        .manager
+        .snapshot_commit_tree(&mut hooks, &tree, &fixture.head)
+        .expect("ephemeral commit");
+    let slot = Slot::Snapshot {
+        name: SnapshotName::gates(0, 1, 1),
+    };
+    assert!(
+        !fixture.manager.intent_path(&slot).exists(),
+        "the object exists and nothing durable claims it yet"
+    );
+    assert!(
+        unreachable_objects(&fixture.base)
+            .expect("fsck")
+            .contains(&commit),
+        "so it is unreferenced R27 residue: Git's"
+    );
+
+    // Nothing reclaims it and nothing may: the resume action is to leave it.
+    fixture
+        .manager
+        .reclaim_intents(&mut hooks)
+        .expect("reclaim finds no intent");
+    assert!(
+        unreachable_objects(&fixture.base)
+            .expect("fsck")
+            .contains(&commit),
+        "reclaim leaves the object exactly where Git put it"
+    );
+
+    // And the full sequence puts the commit-tree before the intent.
+    //
+    // **On a harness of its own** (`PR5-WORKSPACE-022`). `HookHarness::
+    // coverage()` is a *first-observation* log — one entry per `(site,
+    // phase)` however many times it fires — and this test has already
+    // driven `snapshot_commit_tree` standalone above, through `hooks`. So
+    // the entry a `position()` first-match found for
+    // `SnapshotCommitTree/After` was that earlier, unrelated invocation,
+    // which precedes every event `add_snapshot` emits whatever order
+    // `add_snapshot` uses internally: the assertion below passed with the
+    // intent written first, which is exactly what it exists to forbid, and
+    // the ordering it names was never measured at all. A fresh harness
+    // starts empty, so every index below is this call's own. Taking a
+    // *mark* into the old log would not have worked either — the second
+    // occurrence is not recorded, so there is nothing after the mark.
+    let (mut measured, ordering) = harness();
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut measured,
+            &SnapshotName::gates(0, 2, 1),
+            &SnapshotInput::Tree {
+                tree: oid(&tree),
+                parent: oid(&fixture.head),
+            },
+        )
+        .expect("snapshot");
+    let observed = ordering.lock().expect("harness").coverage().to_vec();
+    let index = |site: EffectSiteId, phase: HookPhase| {
+        observed
+            .iter()
+            .position(|seen| seen.site == site && seen.phase == phase)
+            .unwrap_or_else(|| panic!("{site} {phase} was never observed inside this add_snapshot"))
+    };
+    assert!(
+        index(
+            EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
+            HookPhase::After
+        ) < index(
+            EffectSiteId::Snapshot(SnapshotSite::WriteIntent),
+            HookPhase::Before
+        ),
+        "the ephemeral commit is created before the intent"
+    );
+    // The fresh harness is load-bearing, so it is checked rather than
+    // trusted: this log holds this add's own commit-tree and nothing
+    // earlier could have supplied it.
+    assert_eq!(
+        ordering.lock().expect("harness").count(
+            EffectSiteId::Object(ObjectSite::SnapshotCommitTree),
+            HookPhase::After
+        ),
+        1,
+        "this add's commit-tree fired exactly once, on a log that began empty"
+    );
+    assert_eq!(snapshot.ephemeral(), Some(snapshot.head()));
+    assert!(
+        !unreachable_objects(&fixture.base)
+            .expect("fsck")
+            .contains(&snapshot.head().to_string()),
+        "and the add makes it the snapshot HEAD: R24, no longer R27"
+    );
+}
+
+/// R7, the add: a sibling whose checkout cannot be read while its removal is
+/// in flight does not fail an add. The gate's list and the resolution of every
+/// path it names are one registry access, so the read that failed is attempted
+/// again, after a wait made through the call's own hooks — R1's guarantee that
+/// the coordinator answers its messages for the length of every wait — and the
+/// attempt after it reads the sibling as absent. At `f9c88fdb` the gate
+/// returned the failed read at once, as `UpstrokeError::Io`, and no wait ran.
+/// The gate's access waits to the production deadline (the follow-up B record,
+/// `48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.31,
+/// B14), so it asks for the wait after its first failed attempt only if time
+/// remains when it reads its clock after that attempt's veto and count. If
+/// the deadline has passed by then, wherever the time went (the attempt, its
+/// veto, the count, or its thread descheduled), it asks for no wait: it makes
+/// its final attempt, or refuses if the failed attempt was already its final
+/// one (the record's §9.32 and §9.34).
+#[cfg(unix)]
+#[test]
+fn a_sibling_whose_checkout_cannot_be_read_while_its_removal_is_in_flight_does_not_fail_an_add() {
+    let fixture = Fixture::created("r7-sibling-read-add");
+    let _deadline = super::RegistryDeadline::hold(
+        fixture.manager.common_git_dir(),
+        PRODUCTION_REGISTRY_DEADLINE,
+    );
+    let sibling = plant_a_sibling_whose_checkout_cannot_be_read(&fixture, 1);
+    let attempted_again = contended_attempts(fixture.manager.common_git_dir());
+    let mut hooks = EndsTheSiblingsRemovalAtAPause {
+        link: sibling,
+        plant_at: None,
+        pauses: 0,
+    };
+
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut hooks,
+            &SnapshotName::gates(3, 0, 1),
+            &SnapshotInput::Commit(oid(&fixture.head)),
+        )
+        .expect("a sibling's removal in flight does not fail the add");
+
+    assert!(
+        hooks.pauses >= 1,
+        "the read that failed waited through the call's hooks before it was attempted again"
+    );
+    assert!(
+        contended_attempts(fixture.manager.common_git_dir()) > attempted_again,
+        "the registry access answered that it would attempt again"
+    );
+    assert!(
+        fs::symlink_metadata(&hooks.link).is_err(),
+        "the sibling's removal ended at the wait"
+    );
+    assert!(
+        snapshot.path().join(".git").is_file(),
+        "and the add made its checkout"
+    );
+}
+
+/// R7, the bound: a sibling whose checkout stays unreadable refuses the add
+/// resumably, at the registry access's deadline, as
+/// `UpstrokeError::RegistryRefused` carrying the read's own error — never as
+/// the raw I/O error, which `f9c88fdb` returned at once. The gate refuses
+/// before the add's intent is written, so nothing of the add is left.
+#[cfg(unix)]
+#[test]
+fn a_sibling_whose_checkout_stays_unreadable_refuses_the_add_resumably_and_never_as_io() {
+    let fixture = Fixture::created("r7-sibling-read-refused");
+    let sibling = plant_a_sibling_whose_checkout_cannot_be_read(&fixture, 1);
+    let sibling = sibling
+        .file_name()
+        .expect("a checkout name")
+        .to_string_lossy();
+    let name = SnapshotName::gates(3, 0, 1);
+
+    let error = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &name,
+            &SnapshotInput::Commit(oid(&fixture.head)),
+        )
+        .expect_err("a sibling that stays unreadable refuses the add");
+
+    let UpstrokeError::RegistryRefused { message } = &error else {
+        panic!("the refusal is the registry's, typed and resumable, not {error:?}");
+    };
+    assert!(
+        message.contains(&format!("{sibling}: ")) && message.contains("failed to read"),
+        "it carries the read that failed: {message}"
+    );
+    let slot = Slot::Snapshot { name };
+    assert!(
+        !fixture.manager.intent_path(&slot).exists() && !fixture.manager.slot_path(&slot).exists(),
+        "the gate refused before the add wrote its intent or made its destination"
+    );
+}
+
+/// R7, the verification's lookup: the same read in `worktree_record`, where a
+/// verification looks its slot up among the paths the list names. The sibling's
+/// checkout is made unreadable at the verification's `Before` hook, after its
+/// gate has passed, and its removal ends at the lookup's first wait: the lookup
+/// attempts again and answers for the slot, which is not registered. At
+/// `f9c88fdb` the lookup returned the failed read at once, as
+/// `UpstrokeError::Io`. The lookup waits to the production deadline (the
+/// record's §9.31, B14).
+#[cfg(unix)]
+#[test]
+fn a_sibling_whose_checkout_cannot_be_read_while_its_removal_is_in_flight_does_not_fail_a_verification()
+ {
+    let fixture = Fixture::created("r7-sibling-read-verify");
+    let _deadline = super::RegistryDeadline::hold(
+        fixture.manager.common_git_dir(),
+        PRODUCTION_REGISTRY_DEADLINE,
+    );
+    let sibling = a_sibling_snapshot(&fixture, 1);
+    let slot = fixture.task("alpha", 1);
+    let mut hooks = EndsTheSiblingsRemovalAtAPause {
+        link: sibling,
+        plant_at: Some(EffectSiteId::Worktree(WorktreeSite::Verify)),
+        pauses: 0,
+    };
+
+    let verified = fixture
+        .manager
+        .verify_worktree(&mut hooks, &slot, &Quiescence::AtBase(fixture.head.clone()))
+        .expect("a sibling's removal in flight does not fail the verification");
+
+    assert_eq!(verified, Err(VerifyFailure::NotRegistered));
+    assert!(
+        hooks.pauses >= 1,
+        "the lookup's read that failed waited through the call's hooks"
+    );
+    assert!(
+        fs::symlink_metadata(&hooks.link).is_err(),
+        "the sibling's removal ended at the wait"
+    );
+}
+
+/// The early review's `R1-REG-1` (the PR11 record, §13, round R1): the removal
+/// held the registry lock across the whole funnel, `Before` and `After` hooks
+/// included, and `worktree_records` takes the same lock, so an observer that
+/// lists the worktrees from either hook waited for ever on the thread that
+/// called it. The removal runs on a thread of its own and is waited for a
+/// bounded time, so the regression fails here instead of hanging the suite; the
+/// thread it would leave blocked holds only this fixture's repository's lock.
+#[test]
+fn an_observer_lists_the_worktrees_from_both_hooks_of_a_removal() {
+    const BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+    type Seen = Vec<(HookPhase, Result<usize, String>)>;
+
+    struct Listing {
+        manager: WorkspaceManager,
+        site: EffectSiteId,
+        seen: Seen,
+    }
+
+    impl EffectHooks for Listing {
+        fn phase(&mut self, site: EffectSiteId, phase: HookPhase) -> Injection {
+            if site == self.site {
+                let listed = self
+                    .manager
+                    .worktree_records()
+                    .map(|records| records.len())
+                    .map_err(|error| error.to_string());
+                self.seen.push((phase, listed));
+            }
+            Injection::Proceed
+        }
+
+        fn refusal_cause(&self) -> Option<String> {
+            None
+        }
+    }
+
+    let fixture = Fixture::created("list-from-removal-hooks");
+    let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+    let mut hooks = Listing {
+        manager: fixture.manager.clone(),
+        site: slot.remove_site(),
+        seen: Vec::new(),
+    };
+    let manager = fixture.manager.clone();
+    let (done, finished) = std::sync::mpsc::channel::<(Result<(), String>, Seen)>();
+    std::thread::spawn(move || {
+        let removed = manager
+            .remove_worktree(&mut hooks, &slot)
+            .map_err(|error| error.to_string());
+        let _ = done.send((removed, hooks.seen));
+    });
+    let (removed, seen) = finished.recv_timeout(BOUND).unwrap_or_else(|_| {
+        panic!(
+            "the removal did not return within {BOUND:?}: an observer listing the worktrees from \
+             its hook waits on the registry lock its own caller holds"
+        )
+    });
+    removed.expect("the removal completes");
+    assert_eq!(
+        seen,
+        vec![(HookPhase::Before, Ok(2)), (HookPhase::After, Ok(1))],
+        "the `Before` hook lists the base checkout and the slot, the `After` hook the base \
+         checkout alone"
+    );
+    assert_eq!(
+        fixture.manager.intents().expect("intents").len(),
+        1,
+        "the removal leaves the slot's intent for its caller to remove"
+    );
+}
+
+/// An integration snapshot **creates no object**, and two snapshot names in
+/// one repository are two live checkouts (`PR5-CONF-007`, `PR5-CONF-008`).
+///
+/// One function, two clauses of `workspace_candidates`, and neither had a
+/// witness — both mutations survived the whole suite:
+///
+/// * make the `SnapshotInput::Commit` arm fabricate an ephemeral commit and
+///   return it as the head, against "integration snapshots check out the
+///   proposal or head commit and **create no object**";
+/// * ignore the supplied `SnapshotName`, derive one slot from the judged
+///   tree and hand back the existing checkout on later calls, against "one
+///   snapshot for the gate set and one fresh snapshot per reviewer, **never
+///   reused across roles or attempts**".
+///
+/// The measured cause was the same for both: `SnapshotInput::Commit` and
+/// `SnapshotName::review` were **constructed nowhere in the crate**, and
+/// `add_snapshot`'s two callers each used a separate fixture, so no fixture
+/// ever held two snapshots alive at once. The recorded carry justification
+/// said a second live request needed orchestration "PR5's scope stops
+/// before"; it is two calls in one fixture, and here they are.
+/// `review-common`'s standing ruling is the general form: *"'No production
+/// caller' has a shelf life of one slice."*
+///
+/// The two axes are the *input variant* and the *name*, and this test is one
+/// test rather than two because the surviving pair is one function: every
+/// other `add_snapshot` call in the tree holds both constant at
+/// `Tree`/`gates(0, 1, 1)`.
+#[test]
+fn snapshots_create_no_object_for_a_commit_and_never_share_a_checkout() {
+    let fixture = Fixture::created("snapshot-clauses");
+    let common = PathBuf::from(git(
+        &fixture.base,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+
+    // (1) The integration case: an existing commit, and no object created.
+    let before = loose_objects(&common);
+    let integration = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::integration(1),
+            &SnapshotInput::Commit(oid(&fixture.head)),
+        )
+        .expect("Snapshot.WriteIntent + Snapshot.Add");
+    assert_eq!(
+        integration.head().as_str(),
+        fixture.head,
+        "an integration snapshot checks out the commit it was given"
+    );
+    assert_eq!(
+        integration.ephemeral(),
+        None,
+        "…and records no ephemeral commit, because it created none"
+    );
+    assert_eq!(
+        loose_objects(&common),
+        before,
+        "an integration snapshot created an object; `workspace_candidates` says it \
+             checks out the proposal or head commit and **creates no object**"
+    );
+    assert_eq!(
+        git(integration.path(), &["rev-parse", "HEAD"]),
+        fixture.head,
+        "and the checkout really is at that commit"
+    );
+
+    // (2) Two names, one fixture, both alive at once — the shape no fixture
+    // in the tree built, and the whole reason the name could be ignored.
+    let tree = git(&fixture.base, &["rev-parse", "HEAD^{tree}"]);
+    let gates = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 1),
+            &SnapshotInput::Tree {
+                tree: oid(&tree),
+                parent: oid(&fixture.head),
+            },
+        )
+        .expect("the gate snapshot");
+    let reviewer = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::review(0, 1, 1, 0),
+            &SnapshotInput::Tree {
+                tree: oid(&tree),
+                parent: oid(&fixture.head),
+            },
+        )
+        .expect("a reviewer's snapshot on the same judged tree");
+
+    assert_ne!(
+        gates.slot(),
+        reviewer.slot(),
+        "the gate set and a reviewer are different roles and must not share a slot"
+    );
+    assert_ne!(
+        gates.path(),
+        reviewer.path(),
+        "…and therefore not a checkout either: {} vs {}",
+        gates.path().display(),
+        reviewer.path().display()
+    );
+    assert!(
+        gates.path().is_dir() && reviewer.path().is_dir(),
+        "both snapshots are live at once; that is what 'never reused across roles \
+             or attempts' means and what no fixture built"
+    );
+    // Not merely different names for one directory: each is separately
+    // registered, and the kernel agrees they are two.
+    assert_ne!(
+        git(gates.path(), &["rev-parse", "--absolute-git-dir"]),
+        git(reviewer.path(), &["rev-parse", "--absolute-git-dir"]),
+        "two registered worktrees, not one directory under two names"
+    );
+
+    // The same role at a later attempt is a third, again without reuse.
+    let retry = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 2),
+            &SnapshotInput::Tree {
+                tree: oid(&tree),
+                parent: oid(&fixture.head),
+            },
+        )
+        .expect("the gate snapshot of the next attempt");
+    assert_ne!(
+        retry.path(),
+        gates.path(),
+        "attempt 2's gate snapshot must not be attempt 1's checkout"
+    );
+
+    for snapshot in [&integration, &gates, &reviewer, &retry] {
+        fixture
+            .manager
+            .remove_snapshot(&mut NoHooks, snapshot)
+            .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+    }
+}
+
+/// A snapshot input the repository does not resolve to itself is refused by
+/// name, before the ephemeral commit and before the intent (PR #130, pass 1).
+///
+/// `ObjectId` is a spelling, and a ref spelt as hexadecimal of the *other*
+/// object format's length is one: measured on git 2.43, in a SHA-256
+/// repository `git worktree add --detach <forty hex characters>` follows a
+/// branch of that name to wherever it points, and the inverse in a SHA-1
+/// repository. The branch here is created at the seed and moved to the head,
+/// so that a checkout that followed it would be observable as one at the head.
+/// The funnel resolves each id to the object type its role requires and
+/// accepts only an answer equal to the input; the refusal carries what Git
+/// answered. Witnessed failing with the resolution removed from
+/// `add_snapshot` (the head's lexical-only check) in both repositories.
+#[test]
+fn a_snapshot_input_spelt_as_hexadecimal_of_the_other_formats_length_is_refused_by_name() {
+    for (fixture, other_len, own_len) in [
+        (Fixture::created("resolve-sha1"), 64, 40),
+        (Fixture::created_sha256("resolve-sha256"), 40, 64),
+    ] {
+        assert_eq!(
+            fixture.head.len(),
+            own_len,
+            "the fixture's object format is pinned"
+        );
+        let name: String = "0123456789abcdef".chars().cycle().take(other_len).collect();
+        git(&fixture.base, &["branch", &name, &fixture.seed]);
+        git(&fixture.base, &["branch", "-f", &name, &fixture.head]);
+        assert_eq!(
+            git(
+                &fixture.base,
+                &["rev-parse", "--verify", &format!("{name}^{{commit}}")]
+            ),
+            fixture.head,
+            "Git resolves the hexadecimal name to the head the branch was moved to"
+        );
+        let tree = git(&fixture.base, &["rev-parse", "HEAD^{tree}"]);
+        let common = PathBuf::from(git(
+            &fixture.base,
+            &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        ));
+        let objects_before = loose_objects(&common);
+        let worktrees_before = git(&fixture.base, &["worktree", "list", "--porcelain"]);
+        let missing: String = "f".repeat(own_len);
+
+        let cases = [
+            (
+                1,
+                SnapshotInput::Commit(oid(&name)),
+                SnapshotObject::Commit,
+                Some(fixture.head.clone()),
+                name.clone(),
+            ),
+            (
+                2,
+                SnapshotInput::Tree {
+                    tree: oid(&name),
+                    parent: oid(&fixture.head),
+                },
+                SnapshotObject::Tree,
+                Some(tree.clone()),
+                name.clone(),
+            ),
+            (
+                3,
+                SnapshotInput::Tree {
+                    tree: oid(&tree),
+                    parent: oid(&name),
+                },
+                SnapshotObject::Parent,
+                Some(fixture.head.clone()),
+                name.clone(),
+            ),
+            (
+                4,
+                SnapshotInput::Commit(oid(&missing)),
+                SnapshotObject::Commit,
+                None,
+                missing.clone(),
+            ),
+        ];
+        for (attempt, input, role, resolved, value) in cases {
+            let slot_name = SnapshotName::gates(0, 1, attempt);
+            let error = fixture
+                .manager
+                .add_snapshot(&mut NoHooks, &slot_name, &input)
+                .expect_err("an input the repository does not resolve to itself is refused");
+            let expected = Refusal::SnapshotInputResolvesElsewhere {
+                role,
+                value,
+                resolved,
+                found_type: None,
+            };
+            assert!(
+                matches!(&error, UpstrokeError::Refused { message } if *message == expected.to_string()),
+                "{role} at {own_len}: expected `{expected}`, got `{error}`"
+            );
+            let slot = Slot::Snapshot { name: slot_name };
+            assert!(
+                !fixture.manager.intent_path(&slot).exists(),
+                "{role} at {own_len}: the refusal precedes the intent"
+            );
+        }
+        assert_eq!(
+            git(&fixture.base, &["worktree", "list", "--porcelain"]),
+            worktrees_before,
+            "at {own_len}: nothing was checked out, so nothing followed the branch"
+        );
+        assert_eq!(
+            loose_objects(&common),
+            objects_before,
+            "at {own_len}: the refusal precedes the ephemeral commit"
+        );
+    }
+}
+
+/// A full id of the repository's own format is accepted, and the snapshot's
+/// HEAD is what Git reports for the checkout, in a repository of each object
+/// format (PR #130, pass 1). The branch spelt as the head's own id points at
+/// the seed: Git resolves the full id to the object, not to the ref, so the
+/// snapshot is at the head and not where the branch points.
+#[test]
+fn a_full_id_of_the_repositorys_own_format_is_accepted_and_the_head_is_what_git_reports() {
+    for (fixture, own_len) in [
+        (Fixture::created("own-format-sha1"), 40),
+        (Fixture::created_sha256("own-format-sha256"), 64),
+    ] {
+        assert_eq!(
+            fixture.head.len(),
+            own_len,
+            "the fixture's object format is pinned"
+        );
+        git(&fixture.base, &["branch", &fixture.head, &fixture.seed]);
+
+        let integration = fixture
+            .manager
+            .add_snapshot(
+                &mut NoHooks,
+                &SnapshotName::integration(1),
+                &SnapshotInput::Commit(oid(&fixture.head)),
+            )
+            .expect("a full id of the repository's own format is accepted");
+        assert_eq!(integration.head().as_str(), fixture.head);
+        assert_eq!(
+            git(integration.path(), &["rev-parse", "HEAD"]),
+            fixture.head,
+            "at {own_len}: the checkout is at the object, not where the same-named branch points"
+        );
+        assert_ne!(fixture.seed, fixture.head, "the branch points elsewhere");
+
+        let tree = git(&fixture.base, &["rev-parse", "HEAD^{tree}"]);
+        let gates = fixture
+            .manager
+            .add_snapshot(
+                &mut NoHooks,
+                &SnapshotName::gates(0, 1, 1),
+                &SnapshotInput::Tree {
+                    tree: oid(&tree),
+                    parent: oid(&fixture.head),
+                },
+            )
+            .expect("a tree and parent of the repository's own format are accepted");
+        assert_eq!(
+            gates.head().as_str().len(),
+            own_len,
+            "the ephemeral commit is of the repository's format"
+        );
+        assert_eq!(
+            git(gates.path(), &["rev-parse", "HEAD"]),
+            gates.head().as_str(),
+            "at {own_len}: the snapshot's HEAD is what Git reports for the checkout"
+        );
+        assert_eq!(gates.ephemeral(), Some(gates.head()));
+
+        for snapshot in [&integration, &gates] {
+            fixture
+                .manager
+                .remove_snapshot(&mut NoHooks, snapshot)
+                .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+        }
+    }
+}
+
+/// A snapshot of a tree with a replacement object in place materialises the
+/// tree that was judged, not its replacement (PR #130, pass 2's P1).
+///
+/// `git replace A B` makes Git read `B` wherever `A` is named while
+/// `rev-parse` still prints `A`, so `add_snapshot`'s resolve-once check
+/// cannot see it: measured on git 2.43, `commit-tree A -p P` records the raw
+/// tree `A` and `worktree add --detach` on that commit writes the *contents
+/// of `B`*, so gates and reviewers would run over another tree entirely,
+/// against `DESIGN.md` §15's exact snapshot. The manager sets
+/// `GIT_NO_REPLACE_OBJECTS=1` on every command it runs, so the mechanism is
+/// gone rather than detected.
+///
+/// The assertion is on the materialised bytes and on the recorded commit's
+/// raw tree, since the head is unchanged under a tree replacement and a test
+/// that read only the head could not see this. Witnessed failing with the
+/// environment variable removed from `command`: the checkout holds `B`.
+///
+/// **The work is in a neutralised child** (PR #271, round 4), for the reason
+/// [`quiescence_holds_when_the_recorded_tree_carries_a_replacement`] is: the
+/// manager's own `git` children inherit this process's environment, less the
+/// work-tree context they shed in a work tree the engine made, the four
+/// selectors, and with a relative `GIT_COMMON_DIR` given as the absolute path it
+/// names at the started checkout, so an
+/// operator's `GIT_NO_REPLACE_OBJECTS=1` -- which is what this pull request
+/// makes upstroke's own gates supply -- would hand this witness the very
+/// protection it exists to prove the manager installs, and the checkout would
+/// hold `A` with the repair removed. The child is where
+/// [`assert_replacement_controls_pinned`] can be stated, and it is stated there
+/// before anything is measured.
+#[test]
+fn a_snapshot_ignores_a_replacement_object_and_materialises_the_judged_tree() {
+    let status =
+        run_replacement_witness_child("workspace_manager::tests::snapshot_replacement_helper");
+    assert!(
+        status.success(),
+        "the child witnesses an exact snapshot over a replaced tree with every \
+         ambient control over `refs/replace/*` taken away from it, and ended \
+         {status:?}"
+    );
+}
+
+/// A **role process** inside a snapshot reads the judged tree too (PR #130,
+/// pass 3's P1, `PR130-REVIEW3-REPLACEMENT-ISOLATION-STOPS-AT-THE-MANAGER`).
+///
+/// `a_snapshot_ignores_a_replacement_object_and_materialises_the_judged_tree`
+/// pins the snapshot's *filesystem*, and that was the whole of the guarantee:
+/// it asserts bytes and the raw commit and never runs a role process, so it
+/// could not see that a gate or a reviewer inside the snapshot got the
+/// environment its runner composes -- which clears the ambient one -- and read
+/// the replacement through Git. Measured on git 2.43 before the repair: `git
+/// show HEAD:replaced.txt` printed `B` and `git status --porcelain` reported
+/// `M  replaced.txt` against a checkout nothing had touched, so a gate reading
+/// the tree through Git judged one tree and a gate reading the filesystem
+/// judged another.
+///
+/// The witness is the production [`HostRunner`] over the production
+/// [`WorkspaceManager`] snapshot, because the composition is exactly what was
+/// missing: a unit assertion on `compose` alone would not have caught a runner
+/// that composed the pair and then dropped it. The base deliberately carries no
+/// `GIT_NO_REPLACE_OBJECTS`, so nothing here can pass by inheritance.
+///
+/// Witnessed failing with the pair removed from `HostEnvironment::compose`:
+/// `git show` printed `B`, and `git status --porcelain` printed `M
+/// replaced.txt`.
+///
+/// **The work is in a neutralised child, and it states two preconditions**
+/// (PR #271, round 4). Round 3's blocking finding was that this witness -- *the
+/// role-process path, which is the core of the finding* -- was the one the
+/// round-3 neutraliser was never given: mutating `HostRunner::run` to discard
+/// the pair from the composed environment exited `101` normally and **`0`**
+/// under `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.useReplaceRefs
+/// GIT_CONFIG_VALUE_0=false`. The child closes the enumerated mechanisms and
+/// [`assert_replacement_controls_pinned`] states that by name and by
+/// measurement; [`assert_a_role_process_sees_replacements`] then measures the
+/// one thing a list of names cannot reach, through this witness's own runner.
+#[test]
+fn a_role_process_in_a_snapshot_reads_the_judged_tree_not_a_replacement() {
+    let status =
+        run_replacement_witness_child("workspace_manager::tests::role_process_replacement_helper");
+    assert!(
+        status.success(),
+        "the child witnesses a role process reading the judged tree with every \
+         ambient control over `refs/replace/*` taken away from it, and ended \
+         {status:?}"
+    );
+}
+
+/// Quiescence answers about the tree the worktree holds, not about whatever
+/// `git replace` points that tree at (PR #130, pass 3's P1).
+///
+/// **The work is in a child process, and the child is why this test exists in
+/// this shape** (PR #271, round 1's blocking finding). `quiescence` reaches Git
+/// through the free [`read_only_git`], whose child inherits this process's
+/// environment; run in-process, `quiescence_replacement_helper` in `tests.rs`
+/// passes with the `.env` call
+/// removed from [`read_only_git`] whenever the suite itself was started under
+/// `GIT_NO_REPLACE_OBJECTS=1` -- measured, exit `0` and all six
+/// replacement-focused tests green against unrepaired code. That is the
+/// environment this pull request makes both runners supply to gates, so the
+/// witness would have false-greened in upstroke's own CI from here on. The child
+/// is spawned with the variable *removed*, so its verdict is about what
+/// `read_only_git` installs and never about what the machine exported.
+///
+/// `Quiescence::HoldsTree` is answered by `diff-index --cached --quiet <tree>`,
+/// and Git resolves `<tree>` through `refs/replace/*` like any other name:
+/// measured on git 2.43, that exit code moves from 0 to 1 the moment a
+/// replacement of the recorded tree is installed, and an untouched worktree
+/// becomes a `TreeMismatch` that routes to forced removal and a fresh add.
+///
+/// Witnessed failing with the pair removed from `read_only_git`, once under
+/// **each** ambient control the parent neutralises, every one of them exported
+/// into that parent: a clean environment; `GIT_NO_REPLACE_OBJECTS=1`;
+/// `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_0`/`VALUE_0`; those two with no
+/// count; `GIT_CONFIG_PARAMETERS`; `GIT_CONFIG_GLOBAL`; `GIT_CONFIG_SYSTEM`; a
+/// `GIT_CONFIG_GLOBAL` reaching the same value through `include.path`;
+/// `GIT_CONFIG`; a `HOME` carrying `~/.gitconfig`; an `XDG_CONFIG_HOME`
+/// carrying `git/config`; and `GIT_REPLACE_REF_BASE`. All twelve exited `101`
+/// on `Err(TreeMismatch { expected: "6640fb01...", difference: "1 path(s)
+/// differ: b.txt" })` over a worktree nothing had written to -- `b.txt` being
+/// what the seed tree the replacement points at does not carry. The same twelve
+/// exit `0` against the repaired code.
+#[test]
+fn quiescence_holds_when_the_recorded_tree_carries_a_replacement() {
+    let status =
+        run_replacement_witness_child("workspace_manager::tests::quiescence_replacement_helper");
+    assert!(
+        status.success(),
+        "the child witnesses quiescence over a replaced tree with every ambient \
+         control over `refs/replace/*` taken away from it, and ended {status:?}"
+    );
+}
+
+/// A full object id of the wrong type for its role is refused as what it is:
+/// the message names the role's object type and what the repository peeled the
+/// value to, and never says a full object id is not one (PR #130, pass 2).
+///
+/// A commit id offered as the `tree` peels to that commit's tree, so the
+/// resolve-once check refuses it; the diagnostic at the reviewed head said it
+/// "is not a full object id of this repository", which is false of a commit
+/// id. Witnessed failing with the message's `{role.object_type()}` replaced by
+/// the role's own name, which spells the parent's required type `parent`.
+#[test]
+fn a_full_id_of_the_wrong_object_type_is_refused_naming_the_type_its_role_requires() {
+    let fixture = Fixture::created("wrong-object-type");
+    let tree = git(&fixture.base, &["rev-parse", "HEAD^{tree}"]);
+    let commit = fixture.head.clone();
+
+    // A commit where a tree is required: it peels to that commit's tree.
+    let error = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 2, 1),
+            &SnapshotInput::Tree {
+                tree: oid(&commit),
+                parent: oid(&commit),
+            },
+        )
+        .expect_err("a commit is not a tree");
+    let expected = Refusal::SnapshotInputResolvesElsewhere {
+        role: SnapshotObject::Tree,
+        value: commit.clone(),
+        resolved: Some(tree.clone()),
+        found_type: None,
+    };
+    assert!(
+        matches!(&error, UpstrokeError::Refused { message } if *message == expected.to_string()),
+        "expected `{expected}`, got `{error}`"
+    );
+    let message = expected.to_string();
+    assert!(
+        message.contains("does not name a tree of this repository"),
+        "the message names the object type the role requires: {message}"
+    );
+    assert!(
+        !message.contains("is not a full object id"),
+        "and never calls a full object id something other than one: {message}"
+    );
+
+    // A tree where a commit is required cannot be peeled at all: Git exits
+    // non-zero with "expected commit type" on stderr rather than the silent
+    // exit 1 the lookup reads as absence (measured, git 2.43). That is still
+    // the caller offering the wrong kind of object, so it is the same refusal
+    // and not a Git error, and it names the type the value does name.
+    let error = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 2, 2),
+            &SnapshotInput::Tree {
+                tree: oid(&tree),
+                parent: oid(&tree),
+            },
+        )
+        .expect_err("a tree is not a commit");
+    let expected = Refusal::SnapshotInputResolvesElsewhere {
+        role: SnapshotObject::Parent,
+        value: tree.clone(),
+        resolved: None,
+        found_type: Some("tree".to_owned()),
+    };
+    assert!(
+        matches!(&error, UpstrokeError::Refused { message } if *message == expected.to_string()),
+        "an unpeelable type is this refusal, not a Git error: expected `{expected}`, got \
+         `{error}`"
+    );
+    let message = expected.to_string();
+    assert!(
+        message.contains("does not name a commit of this repository")
+            && message.contains("(it names a tree)"),
+        "the parent role requires a commit, and the message says what the value is: {message}"
+    );
+
+    // An id of the repository's own format naming no object at all keeps the
+    // refusal too, with nothing to say about its type: the repository will not
+    // name one.
+    let absent = "f".repeat(fixture.head.len());
+    let error = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 2, 3),
+            &SnapshotInput::Commit(oid(&absent)),
+        )
+        .expect_err("no such object");
+    let expected = Refusal::SnapshotInputResolvesElsewhere {
+        role: SnapshotObject::Commit,
+        value: absent,
+        resolved: None,
+        found_type: None,
+    };
+    assert!(
+        matches!(&error, UpstrokeError::Refused { message } if *message == expected.to_string()),
+        "expected `{expected}`, got `{error}`"
+    );
+    assert!(
+        !expected.to_string().contains("it names a"),
+        "and claims no type for an object the repository does not have: {expected}"
+    );
+}
+
+#[test]
+fn changed_paths_decode_byte_wise_and_one_undecodable_path_is_repo_wide() {
+    // Hostile, and hostile in independent directions: order, case,
+    // separators inside a name, a multi-byte name, a name that is longer
+    // than any plausible buffer, and a leading-dot name. The status letters
+    // vary independently of the paths, so a decoder that ignored the status
+    // field and one that mis-read it are different observations.
+    let hostile: &[(&[u8], &[u8])] = &[
+        (b"M", b"src/Zebra/UBER.rs"),
+        (b"A", b"a b/c\td.rs"),
+        (b"D", b".hidden"),
+        (b"T", "docs/\u{fc}nicode.md".as_bytes()),
+        (
+            b"M",
+            b"a/very/deep/directory/chain/that/keeps/going/well/past/any/plausible/buffer/size/f.rs",
+        ),
+        (b"A", b"build.rs"),
+    ];
+    let mut bytes = Vec::new();
+    for (status, path) in hostile {
+        bytes.extend_from_slice(&status_record(status, &[path]));
+    }
+    let decoded = decode_changed_paths(&bytes);
+    let paths = decoded.prefixes().expect("every path decoded").to_vec();
+    assert_eq!(
+        paths.len(),
+        hostile.len(),
+        "one entry per path, and the count is what says so"
+    );
+    assert_eq!(
+        paths.iter().map(GitPath::as_str).collect::<Vec<_>>().len(),
+        paths
+            .iter()
+            .map(GitPath::as_str)
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        "and they are distinct"
+    );
+    for (_, path) in hostile {
+        let expected = std::str::from_utf8(path).expect("fixture is UTF-8");
+        assert!(
+            paths.iter().any(|seen| seen.as_str() == expected),
+            "`{expected}` survived the round trip"
+        );
+    }
+
+    // One undecodable path makes the whole answer repo-wide, not a
+    // silently shorter list.
+    let mut poisoned = bytes.clone();
+    poisoned.extend_from_slice(&status_record(b"M", &[b"bad/\xff\xfe.rs"]));
+    assert!(
+        decode_changed_paths(&poisoned).is_repo_wide(),
+        "an undecodable path is never dropped: the region becomes repo-wide"
+    );
+    assert!(
+        decode_changed_paths(b"")
+            .prefixes()
+            .expect("empty")
+            .is_empty()
+    );
+}
+
+/// **Both** endpoints of a detected rename reach the region.
+///
+/// `path_policy.actual` is "`--name-status` … both rename endpoints", and
+/// the old endpoint is the one another owner may hold a lease on: an answer
+/// that carries only the destination lets two overlapping edits be admitted
+/// at once (`PR5-CORRECTNESS-005`). Copies carry two endpoints for the same
+/// reason and are decoded the same way.
+///
+/// The expected paths are written here, not derived from the record, and
+/// the record is written to the grammar in Git's own documentation rather
+/// than produced by this decoder's inverse.
+#[test]
+fn both_endpoints_of_a_rename_or_copy_record_reach_the_region() {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&status_record(
+        b"R100",
+        &[b"src/auth.rs", b"archive/auth.rs"],
+    ));
+    bytes.extend_from_slice(&status_record(b"C75", &[b"src/lib.rs", b"src/copy.rs"]));
+    bytes.extend_from_slice(&status_record(b"A", &[b"src/added.rs"]));
+    bytes.extend_from_slice(&status_record(b"D", &[b"src/gone.rs"]));
+
+    let decoded = decode_changed_paths(&bytes);
+    let paths: Vec<&str> = decoded
+        .prefixes()
+        .expect("decoded")
+        .iter()
+        .map(GitPath::as_str)
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "archive/auth.rs",
+            "src/added.rs",
+            "src/auth.rs",
+            "src/copy.rs",
+            "src/gone.rs",
+            "src/lib.rs",
+        ],
+        "six endpoints from four records: a rename and a copy carry two each"
+    );
+}
+
+/// A status field this grammar does not recognise makes the region
+/// repo-wide rather than shorter.
+///
+/// `prediction` classifies "unsafe or unparsable forms" as repo-wide, and
+/// repo-wide overlaps everything — so the unparsable direction refuses
+/// rather than admits. The most important cell is the first: it is exactly
+/// what this decoder sees if the invocation ever reverts to `--name-only`,
+/// so that regression cannot produce a plausible short answer.
+#[test]
+fn an_unparsable_status_record_is_repo_wide_and_never_shorter() {
+    let cases: &[(&str, Vec<u8>)] = &[
+        ("--name-only output, where a path arrives as a status", {
+            let mut bytes = Vec::new();
+            for path in [b"archive/auth.rs".as_slice(), b"src/added.rs".as_slice()] {
+                bytes.extend_from_slice(path);
+                bytes.push(0);
+            }
+            bytes
+        }),
+        (
+            "a rename record with only one endpoint",
+            status_record(b"R100", &[b"src/auth.rs"]),
+        ),
+        (
+            "a status letter that is not one of Git's",
+            status_record(b"Z", &[b"src/auth.rs"]),
+        ),
+        (
+            "a single-endpoint letter carrying a score",
+            status_record(b"M50", &[b"src/auth.rs"]),
+        ),
+        (
+            "a rename letter carrying no score",
+            status_record(b"R", &[b"src/auth.rs", b"archive/auth.rs"]),
+        ),
+        (
+            "a rename score that is not a number",
+            status_record(b"Rxx", &[b"src/auth.rs", b"archive/auth.rs"]),
+        ),
+        (
+            "a status field that does not decode",
+            status_record(b"\xff", &[b"src/auth.rs"]),
+        ),
+    ];
+    for (name, bytes) in cases {
+        assert!(
+            decode_changed_paths(bytes).is_repo_wide(),
+            "{name}: an unparsable record must be repo-wide, not a shorter list"
+        );
+    }
+    assert_eq!(cases.len(), 7, "seven independent unparsable shapes");
+}
+
+/// A Git child that **fails** inside a funnel body records `Before` only
+/// (`PR5-WORKSPACE-047`).
+///
+/// `effect_site_inventory.identity`: "each Object site has exactly the
+/// parent-executed hook phases `Before` (no object) and `After` (object
+/// present and referenced as `row()` states…)". Every failure path the
+/// suite drove refused *before* the funnel was entered — slot-name
+/// refusals, `AddWithoutIntent`, symbolic-ref, malformed-oid, containment —
+/// so no hooks fired at all, and the harness's own `Injection::Error` is
+/// applied at a phase rather than to the primitive. The state the sentence
+/// is about was therefore never built: `Before` recorded, the primitive
+/// failed, `After` not claimed. A funnel that claimed `After` from an
+/// unconditional cleanup guard would say an object is present and
+/// referenced when the child that would have written it exited non-zero.
+///
+/// Both funnel shapes are driven: the shared `funnel()` helper, and the
+/// hand-rolled `commit_tree` sequence that also carries `IdUnread`.
+#[test]
+fn a_git_child_that_fails_inside_a_funnel_records_before_and_never_claims_after() {
+    /// One failing drive: it runs a Git child that exits non-zero inside a
+    /// funnel body and answers whether the call really failed.
+    type FailingDrive = Box<dyn Fn(&mut dyn EffectHooks) -> bool>;
+    let cases: Vec<(&str, EffectSiteId, FailingDrive)> = vec![
+        (
+            "the shared funnel (Object.ProposalCherryPick)",
+            EffectSiteId::Object(ObjectSite::ProposalCherryPick),
+            Box::new(|hooks: &mut dyn EffectHooks| {
+                let fixture = Fixture::created("funnel-failure-cherry");
+                let slot = fixture.add_task(&mut NoHooks, "alpha", 1);
+                fixture
+                    .manager
+                    .proposal_cherry_pick(hooks, &slot, ABSENT_COMMIT)
+                    .is_err()
+            }),
+        ),
+        (
+            "the commit-tree sequence (Object.CandidateCommitTree)",
+            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+            Box::new(|hooks: &mut dyn EffectHooks| {
+                let fixture = Fixture::created("funnel-failure-commit");
+                fixture
+                    .manager
+                    .candidate_commit_tree(
+                        hooks,
+                        ABSENT_COMMIT,
+                        &fixture.head,
+                        "upstroke: candidate",
+                    )
+                    .is_err()
+            }),
+        ),
+    ];
+
+    for (what, site, drive) in cases {
+        let (mut hooks, shared) = harness();
+        assert!(
+            drive(&mut hooks),
+            "{what}: the child was supposed to fail and did not"
+        );
+        let harness = shared.lock().expect("harness");
+        assert_eq!(
+            harness.count(site, HookPhase::Before),
+            1,
+            "{what}: the funnel was entered, so Before fired once"
+        );
+        assert_eq!(
+            harness.count(site, HookPhase::After),
+            0,
+            "{what}: the primitive failed, so there is no object present and referenced                  for After to be claiming"
+        );
+    }
+}
+
+/// Two generations of one task key are two different worktrees
+/// (`PR5-WORKSPACE-010`).
+///
+/// `manager`: "detached linked worktrees with durable synced intents
+/// (`tasks/k<key>-g<gen>`, `merge/s<seq>`)". Every Task slot in this file
+/// is built at a single generation, so the two paths that would collide
+/// were never both constructed and dropping `-g<generation>` from
+/// `relative()` was invisible. `intent_name` still carried the generation,
+/// and it is `intent_name` the round-trip tests exercise — so the
+/// injectivity they prove is the file name's, not the worktree path's.
+#[test]
+fn two_generations_of_one_task_key_are_two_worktrees() {
+    let fixture = Fixture::created("generations");
+    let first = fixture.task("alpha", 0);
+    let second = fixture.task("alpha", 1);
+
+    assert_ne!(
+        fixture.manager.slot_path(&first),
+        fixture.manager.slot_path(&second),
+        "one key at two generations must not name one directory"
+    );
+    assert!(
+        first.relative().ends_with("tasks/kalpha-g0"),
+        "the packet spells it tasks/k<key>-g<gen>: {}",
+        first.relative().display()
+    );
+    assert!(
+        second.relative().ends_with("tasks/kalpha-g1"),
+        "{}",
+        second.relative().display()
+    );
+
+    // And both really exist at once, which is the state a collision
+    // destroys: the second add would land in the first's checkout.
+    fixture.add_task(&mut NoHooks, "alpha", 0);
+    fixture.add_task(&mut NoHooks, "alpha", 1);
+    for slot in [&first, &second] {
+        assert_eq!(
+            fixture
+                .manager
+                .quiescence(
+                    &fixture.manager.slot_path(slot),
+                    &Quiescence::AtBase(fixture.head.clone())
+                )
+                .expect("verify"),
+            Ok(()),
+            "{slot:?} is its own quiescent worktree"
+        );
+    }
+    assert_eq!(
+        fixture
+            .manager
+            .worktree_records()
+            .expect("records")
+            .iter()
+            .filter(|record| record.path().starts_with(fixture.manager.execution_root()))
+            .count(),
+        2,
+        "two registrations, not one directory registered twice"
+    );
+}
+
+/// A task worktree is **detached** even when the commit-ish is a branch
+/// name (`PR5-WORKSPACE-012`).
+///
+/// `git worktree add <path> <sha>` detaches HEAD with or without
+/// `--detach`, and every fixture in this file passes a raw 40-hex id — so
+/// the flag was behaviour-neutral on everything the suite built, and
+/// nothing ever read HEAD's attachment state after an add or enumerated the
+/// refs an add created. A branch name is the one commit-ish where the flag
+/// decides, and without it `git worktree add` checks the branch out **and
+/// locks it to that worktree**, which is the state `integration_ref`'s
+/// "never checked out" forbids for the run namespace.
+#[test]
+fn a_task_worktree_is_detached_even_when_the_base_names_a_branch() {
+    let fixture = Fixture::created("detached");
+    let slot = fixture.task("alpha", 1);
+    let before: BTreeSet<String> = fixture
+        .manager
+        .refs_under("refs/heads")
+        .expect("refs")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+
+    fixture
+        .manager
+        .write_intent(&mut NoHooks, &slot)
+        .expect("intent");
+    fixture
+        .manager
+        .add_worktree(&mut NoHooks, &slot, "side")
+        .expect("add at a branch NAME, not a sha");
+
+    let path = fixture.manager.slot_path(&slot);
+    assert_eq!(
+        git(&path, &["rev-parse", "HEAD"]),
+        fixture.side,
+        "the worktree is at the branch's commit"
+    );
+    assert_eq!(
+        git(&path, &["rev-parse", "--symbolic-full-name", "HEAD"]),
+        "HEAD",
+        "and its HEAD is detached rather than pointing at refs/heads/side"
+    );
+    let after: BTreeSet<String> = fixture
+        .manager
+        .refs_under("refs/heads")
+        .expect("refs")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(after, before, "the add created and moved no branch ref");
+}
+
+/// The one rule that picks the manifest's entry out of the index's records
+/// and out of the directory's ([`name_spelling`]): the exact spelling when it
+/// is listed, else the one that differs by ASCII case alone, else nothing —
+/// and never an entry under the name. Pinned on every platform, because only a
+/// checkout that folds case exercises the variant arm through a capture.
+#[test]
+fn the_manifests_spelling_is_the_exact_one_when_listed_and_the_case_variant_otherwise() {
+    let name = RESOLUTION_MANIFEST.as_bytes();
+    let exact: &[u8] = b".upstroke-resolved";
+    let variant: &[u8] = b".Upstroke-Resolved";
+    let upper: &[u8] = b".UPSTROKE-RESOLVED";
+    let under: &[u8] = b".upstroke-resolved/data.txt";
+    let under_variant: &[u8] = b".UPSTROKE-RESOLVED/data.txt";
+    assert_eq!(name_spelling(&[], name), None);
+    assert_eq!(name_spelling(&[under, under_variant], name), None);
+    assert_eq!(name_spelling(&[variant], name), Some(variant));
+    assert_eq!(name_spelling(&[under_variant, upper], name), Some(upper));
+    assert_eq!(
+        name_spelling(&[variant, exact], name),
+        Some(exact),
+        "exact first, whatever the order"
+    );
+    assert_eq!(name_spelling(&[exact, variant], name), Some(exact));
+    assert_eq!(
+        name_spelling(&[b".upstroke-resolved.bak", b".upstroke-resolve"], name),
+        None
+    );
+}
+
+/// Each commit-tree site commits onto the **recorded** parent after HEAD
+/// has moved (`PR5-WORKSPACE-023`, `PR5-WORKSPACE-042`).
+///
+/// `snapshots` says "the snapshot funnel first creates an ephemeral commit
+/// of that tree on **the recorded parent**", and `candidate` says
+/// `parent_sha == base_sha`. Both were asserted against a base the
+/// repository's HEAD already equalled, so `commit-tree <tree> -p <recorded>`
+/// and a body that had re-read the world produced the same commit. The
+/// manipulation is one line — move HEAD — and it is the only one that
+/// separates a primitive that honours its argument from one that does not.
+#[test]
+fn the_commit_tree_sites_use_the_recorded_parent_and_not_current_head() {
+    let fixture = Fixture::created("recorded-parent");
+    let tree = git(&fixture.base, &["rev-parse", "HEAD^{tree}"]);
+    let recorded = fixture.head.clone();
+
+    git(
+        &fixture.base,
+        &["checkout", "-q", "--detach", &fixture.side],
+    );
+    assert_eq!(
+        git(&fixture.base, &["rev-parse", "HEAD"]),
+        fixture.side,
+        "HEAD moved off the recorded parent"
+    );
+    assert_ne!(fixture.side, recorded);
+
+    for (what, commit) in [
+        (
+            "snapshot",
+            fixture
+                .manager
+                .snapshot_commit_tree(&mut NoHooks, &tree, &recorded)
+                .expect("the ephemeral snapshot commit"),
+        ),
+        (
+            "candidate",
+            fixture
+                .manager
+                .candidate_commit_tree(&mut NoHooks, &tree, &recorded, "upstroke: candidate")
+                .expect("the candidate commit"),
+        ),
+    ] {
+        let parents = git(
+            &fixture.base,
+            &["rev-list", "--parents", "-n", "1", &commit],
+        );
+        let parents: Vec<&str> = parents.split_whitespace().skip(1).collect();
+        assert_eq!(
+            parents,
+            vec![recorded.as_str()],
+            "{what}: the sole parent is the recorded one, not current HEAD ({})",
+            fixture.side
+        );
+        assert_eq!(
+            git(&fixture.base, &["rev-parse", &format!("{commit}^{{tree}}")]),
+            tree,
+            "{what}: the tree is the supplied one"
+        );
+    }
+}
+
+/// An undecodable byte in a rename **source** makes the region repo-wide
+/// (`PR5-WORKSPACE-036`).
+///
+/// `path_policy.actual`: "both rename endpoints; NUL-delimited bytes;
+/// GitPath byte-safe; **undecodable -> repo-wide**". The lane had solid
+/// coverage on each axis separately and never their intersection: every
+/// rename fixture's four endpoints are valid UTF-8, and every undecodable
+/// fixture plants its bad byte in a single-endpoint record. So the one
+/// field a source-dropping decoder treats differently was never hostile,
+/// and "both endpoints or repo-wide" could not be told from "the
+/// destination, plus the source when it happens to decode" — which loses a
+/// path another owner may hold a lease on, silently.
+#[test]
+fn an_undecodable_rename_source_makes_the_region_repo_wide() {
+    // A rename whose DESTINATION is perfectly ordinary, so a decoder that
+    // returns what it could read returns something plausible.
+    let source_bad = status_record(b"R100", &[b"src/\xff\xfe.rs", b"archive/auth.rs"]);
+    assert!(
+        decode_changed_paths(&source_bad).is_repo_wide(),
+        "an undecodable rename source is not a path that may be quietly dropped"
+    );
+
+    // The other endpoint, and a copy record, so this is the field rather
+    // than the record kind.
+    let destination_bad = status_record(b"R100", &[b"src/auth.rs", b"archive/\xff.rs"]);
+    assert!(decode_changed_paths(&destination_bad).is_repo_wide());
+    let copy_source_bad = status_record(b"C75", &[b"src/\xff.rs", b"copy/auth.rs"]);
+    assert!(decode_changed_paths(&copy_source_bad).is_repo_wide());
+
+    // And the same record with both endpoints decodable is NOT repo-wide,
+    // so the assertions above are about the undecodable byte rather than
+    // about rename records in general.
+    let both_fine = status_record(b"R100", &[b"src/auth.rs", b"archive/auth.rs"]);
+    let decoded = decode_changed_paths(&both_fine);
+    assert!(!decoded.is_repo_wide());
+    let paths: Vec<&str> = decoded
+        .prefixes()
+        .expect("decoded")
+        .iter()
+        .map(GitPath::as_str)
+        .collect();
+    assert_eq!(paths, vec!["archive/auth.rs", "src/auth.rs"]);
+}

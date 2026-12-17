@@ -1,0 +1,42 @@
+{
+  "name": "upstroke",
+  "version": "0.0.0-dev",
+  "private": true,
+  "description": "Headless orchestration engine for AI coding agents — the conductor, not an instrument",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/sourcemaps/upstroke",
+  "bugs": {
+    "url": "https://github.com/sourcemaps/upstroke/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sourcemaps/upstroke.git",
+    "directory": "npm/upstroke"
+  },
+  "bin": {
+    "upstroke": "bin/upstroke.js"
+  },
+  "files": [
+    "bin",
+    "LICENSE",
+    "NOTICE",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "ai",
+    "agents",
+    "orchestration",
+    "automation",
+    "cli"
+  ],
+  "optionalDependencies": {
+    "@upstroke/cli-linux-x64": "0.0.0-dev",
+    "@upstroke/cli-linux-arm64": "0.0.0-dev",
+    "@upstroke/cli-darwin-arm64": "0.0.0-dev",
+    "@upstroke/cli-darwin-x64": "0.0.0-dev",
+    "@upstroke/cli-win32-x64": "0.0.0-dev"
+  }
+}
