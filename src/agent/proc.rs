@@ -688,11 +688,57 @@ pub(crate) fn child_leads_its_own_group(pid: u32) -> bool {
     observe_child_group(pid).leads_own_group()
 }
 
+/// `PROC_FLAG_INEXIT` from Darwin's `<sys/proc_info.h>` (`0x4`).
+///
+/// XNU sets `p->p_lflag |= P_LEXIT` in `exit_with_reason()` / `proc_exit()`
+/// before `proc_prepareexit()` sets `P_REF_DEAD` on `p->p_refcount`
+/// (`bsd/kern/kern_exit.c`), and `proc_pidshortbsdinfo()` exposes `P_LEXIT` in
+/// `pbsi_flags` as `PROC_FLAG_INEXIT` (`bsd/kern/proc_info.c`). Between
+/// `proc_prepareexit()` and the end of `proc_exit()`, `proc_find()` /
+/// `getpgid()` already returns `ESRCH` while `p_stat` is still `SRUN` (and
+/// `waitid(WNOHANG | WNOWAIT)` still reports not yet exited) until `proc_exit()`
+/// finally sets `p->p_stat = SZOMB`.
+#[cfg(all(unix, test))]
+pub(crate) const DARWIN_PROC_FLAG_INEXIT: u32 = 0x4;
+
+#[cfg(all(unix, test))]
+pub(crate) fn darwin_exited_record_leads_own_group(
+    pid: libc::pid_t,
+    exited_before: Result<bool, i32>,
+    exited_after: Result<bool, i32>,
+    record_pgid: u32,
+    record_is_zombie: bool,
+    record_flags: u32,
+) -> bool {
+    // `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` answers `Ok(_)` only
+    // for this process's own direct, unreaped child: `Ok(false)` while running
+    // or mid-teardown in `proc_exit()`, `Ok(true)` once `p_stat == SZOMB`, and
+    // `Err(ECHILD)` once reaped or for a stranger. Requiring both brackets to
+    // succeed and rejecting the non-monotonic `(Ok(true), Ok(false))` transition
+    // pins `pid` to the same unreaped child across `getpgid` and `proc_pidinfo`.
+    let owned_throughout = matches!(
+        (exited_before, exited_after),
+        (Ok(false), Ok(_)) | (Ok(true), Ok(true))
+    );
+    if !owned_throughout {
+        return false;
+    }
+    let Ok(expected_pgid) = u32::try_from(pid) else {
+        return false;
+    };
+    if expected_pgid == 0 {
+        return false;
+    }
+    record_pgid == expected_pgid
+        && (record_is_zombie || (record_flags & DARWIN_PROC_FLAG_INEXIT) != 0)
+}
+
 #[cfg(all(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZombieGroupAnswer {
     pub(crate) pgid: u32,
     pub(crate) status: u32,
+    pub(crate) flags: u32,
 }
 
 #[cfg(all(unix, test))]
@@ -717,13 +763,17 @@ impl GroupObservation {
 
     #[cfg(target_os = "macos")]
     fn exited_record_names_its_own_group(&self) -> bool {
-        if self.exited_before != Ok(true) {
+        let Ok(answer) = self.zombie_group else {
             return false;
-        }
-        match (u32::try_from(self.pid), self.zombie_group) {
-            (Ok(pid), Ok(answer)) => answer.pgid == pid && answer.status == libc::SZOMB,
-            _ => false,
-        }
+        };
+        darwin_exited_record_leads_own_group(
+            self.pid,
+            self.exited_before,
+            self.exited_after,
+            answer.pgid,
+            answer.status == libc::SZOMB,
+            answer.flags,
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -763,8 +813,8 @@ impl std::fmt::Display for GroupObservation {
         match self.zombie_group {
             Ok(answer) => write!(
                 f,
-                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {}",
-                answer.pgid, answer.status
+                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {} flags {:#x}",
+                answer.pgid, answer.status, answer.flags
             )?,
             Err(errno) => write!(
                 f,
@@ -846,6 +896,7 @@ fn zombie_group_answer(pid: libc::pid_t) -> Result<ZombieGroupAnswer, i32> {
     Ok(ZombieGroupAnswer {
         pgid: info.pbsi_pgid,
         status: info.pbsi_status,
+        flags: info.pbsi_flags,
     })
 }
 
