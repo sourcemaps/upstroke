@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 7
 reviewed_sha: 
-location: src/workspace_manager.rs:5206, src/engine/topology/attempt/tests/kills.rs:226
+location: src/workspace_manager/worktree_ops.rs:571, src/engine/topology/attempt/tests/kills.rs:226
 provenance: pre_existing
 first_bad: 
 guard: the project owner — this needs a packet decision, not an implementer's repair

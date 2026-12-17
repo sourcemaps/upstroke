@@ -404,10 +404,12 @@ fn remove_tree_once_handles_close(path: &Path) -> std::io::Result<()> {
 /// In a production build this is the no-op below and the call compiles away. The
 /// `#[cfg(test)]` twin is declared at the **bottom** of this file, beside the
 /// other test-only declarations: `effects::production_region` truncates a source
-/// at its first `#[cfg(test)]`, so putting the twin here would take every funnel
-/// below it out of the census that proves this group has them
-/// (`PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN`). `#[cfg(not(test))]` carries no such
-/// cut, which is why this half can sit where it is read.
+/// at its first `#[cfg(test)]`, so putting the twin here would hide `update_ref`
+/// and the Git subprocess runners below it from every census that reads this
+/// file's production half (`the_one_update_ref_spawn_gives_its_child_the_cleanup_lease`,
+/// `no_production_argv_of_the_manager_names_prune`, and the `effects::tests::`
+/// censuses — `PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN`). `#[cfg(not(test))]` carries
+/// no such cut, which is why this half can sit where it is read.
 ///
 /// The shape — a `#[cfg(test)]` item and a `#[cfg(not(test))]` twin of the same
 /// name — is `engine::coordinator::legacy_append_hooks`'s, already in the tree.

@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use crate::topology::effects::EffectSiteId;
+use crate::topology::effects::{EffectSiteId, SnapshotSite, WorktreeSite};
 
 pub(super) fn artifact_content(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -43,7 +43,12 @@ pub(super) fn funnel_module_record() -> String {
                      report.json as `RunDir.WriteReport`, and ST-07's full-inventory \
                      bijection executes both names around the one write in \
                      src/rundir.rs (rundir::write_report); its inventory module, \
-                     src/util.rs, still holds the write primitive and no funnel.",
+                     src/util.rs, still holds the write primitive and no funnel. \
+                     PR #624 (workspace_manager split): the 29 Worktree, Snapshot, \
+                     Ref, and Object funnel bodies moved from the declared facade \
+                     src/workspace_manager.rs into five allowlisted [[funnel]] \
+                     children (root.rs, intents.rs, worktree_ops.rs, refs.rs, \
+                     objects.rs); each site's actual funnel file is recorded here.",
             "sites_checked": EffectSiteId::all().len(),
             "disagreements": disagreements,
         }))
@@ -52,8 +57,32 @@ pub(super) fn funnel_module_record() -> String {
 }
 
 pub(super) fn funnel_module(site: EffectSiteId) -> &'static str {
-    match site.group().name() {
-        "Answer" | "Report" => "src/rundir.rs",
+    match site {
+        EffectSiteId::Worktree(
+            WorktreeSite::CreateExecutionRoot | WorktreeSite::RemoveExecutionRoot,
+        ) => "src/workspace_manager/root.rs",
+        EffectSiteId::Worktree(
+            WorktreeSite::WriteIntent
+            | WorktreeSite::RemoveIntent
+            | WorktreeSite::WriteStagingIntent
+            | WorktreeSite::RemoveStagingIntent,
+        )
+        | EffectSiteId::Snapshot(SnapshotSite::WriteIntent | SnapshotSite::RemoveIntent) => {
+            "src/workspace_manager/intents.rs"
+        }
+        EffectSiteId::Worktree(
+            WorktreeSite::Add
+            | WorktreeSite::Verify
+            | WorktreeSite::Remove
+            | WorktreeSite::AddStaging
+            | WorktreeSite::RemoveStaging,
+        )
+        | EffectSiteId::Snapshot(SnapshotSite::Add | SnapshotSite::Remove) => {
+            "src/workspace_manager/worktree_ops.rs"
+        }
+        EffectSiteId::Ref(_) => "src/workspace_manager/refs.rs",
+        EffectSiteId::Object(_) => "src/workspace_manager/objects.rs",
+        EffectSiteId::Answer(_) | EffectSiteId::Report(_) => "src/rundir.rs",
         _ => site.module(),
     }
 }

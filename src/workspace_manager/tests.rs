@@ -3582,7 +3582,7 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
 /// return a `PathBuf` infallibly and are path arithmetic, which is why the
 /// predicate is "returns a `Result`" rather than "mentions a `Slot`".
 /// Associated constructors that do not take `&self` (such as
-/// `SlotInstance::new`, which validates its own `Slot`) are likewise excluded
+/// `IntentRecord::new`, which validates its own `Slot`) are likewise excluded
 /// so the grid remains the set of `WorkspaceManager` primitives.
 fn slot_taking_fallible_primitives() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
