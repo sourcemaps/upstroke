@@ -357,15 +357,16 @@ fn every_production_process_start_is_classified() {
     }
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let sources = production_sources();
     let mut found: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
-    for (relative, production) in production_sources() {
+    for (relative, production) in &sources {
         let counts = (
-            count(&production, "Command::new("),
-            count(&production, ".spawn()"),
-            count(&production, "run_with_timeout"),
+            count(production, "Command::new("),
+            count(production, ".spawn()"),
+            count(production, "run_with_timeout"),
         );
         if counts != (0, 0, 0) {
-            found.insert(relative, counts);
+            found.insert(relative.clone(), counts);
         }
     }
 
@@ -399,6 +400,16 @@ fn every_production_process_start_is_classified() {
         );
     }
 
+    const EVENT_FORBIDDEN_TOKENS: &[&str] = &[
+        "Command::new(",
+        ".spawn()",
+        "run_with_timeout",
+        "HostRunner",
+        "dyn Runner",
+        "RunnerRequest",
+        "CommandSpec",
+    ];
+
     for (file, why) in [
         (
             "src/events/mod.rs",
@@ -411,26 +422,47 @@ fn every_production_process_start_is_classified() {
             "the event log writer: DESIGN.md:612 puts it, with authoritative \
              Git, among the things that never cross the boundary",
         ),
-        (
-            "src/topology/events.rs",
-            "the event vocabulary: data, and it stays data",
-        ),
     ] {
         let source = std::fs::read_to_string(root.join(file)).expect("read the event log");
         let code = crate::effects::production_code(&source);
-        for token in [
-            "Command::new(",
-            ".spawn()",
-            "run_with_timeout",
-            "HostRunner",
-            "dyn Runner",
-            "RunnerRequest",
-            "CommandSpec",
-        ] {
+        for token in EVENT_FORBIDDEN_TOKENS {
             assert_eq!(
                 count(&code, token),
                 0,
                 "{file} names `{token}`, so it can start a process. {why}"
+            );
+        }
+    }
+
+    let topology_event_sources: Vec<(&str, &str)> = sources
+        .iter()
+        .filter(|(relative, _)| {
+            relative == "src/topology/events.rs" || relative.starts_with("src/topology/events/")
+        })
+        .map(|(relative, code)| (relative.as_str(), code.as_str()))
+        .collect();
+    assert!(
+        topology_event_sources
+            .iter()
+            .any(|(relative, _)| *relative == "src/topology/events.rs"),
+        "the production walk did not find `src/topology/events.rs`"
+    );
+    let topology_event_children = topology_event_sources
+        .iter()
+        .filter(|(relative, _)| relative.starts_with("src/topology/events/"))
+        .count();
+    assert!(
+        topology_event_children >= 6,
+        "the production walk found only {topology_event_children} child modules under \
+         `src/topology/events/`; expected at least 6"
+    );
+    for (file, code) in topology_event_sources {
+        for token in EVENT_FORBIDDEN_TOKENS {
+            assert_eq!(
+                count(code, token),
+                0,
+                "{file} names `{token}`, so it can start a process. \
+                 the event vocabulary: data, and it stays data"
             );
         }
     }

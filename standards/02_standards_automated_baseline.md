@@ -37,7 +37,7 @@ finding records, or policy/shell-gate scripts (`classify` emits `findings_only`)
 runs every native job (`MAINTAINING.md`, Repository rules). `upstroke-ci` aggregates every leg and
 is the required context. The
 `--locked` MSRV check is what proves the floor against the dependency set a release ships.
-`test-release-record.sh` needs `jq`. `test-pr-policy.sh` only works from the root.
+`test-release-record.sh` needs `jq` and `python3`. `test-pr-policy.sh` only works from the root.
 
 Edition 2024, MSRV 1.85.0; code and dependencies stay compatible with both the MSRV and current
 stable. A green baseline is necessary, not sufficient: nothing past this section is checked by a
