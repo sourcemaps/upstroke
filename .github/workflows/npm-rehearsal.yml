@@ -60,9 +60,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "node --version failed (exit $LASTEXITCODE)" }
           npm --version
           if ($LASTEXITCODE -ne 0) { throw "npm --version failed (exit $LASTEXITCODE)" }
-          $tarSource = (Get-Command tar -CommandType Application -ErrorAction Stop).Source
+          [string]$tarSource = (Get-Command tar -CommandType Application -TotalCount 1 -ErrorAction Stop).Source
           Write-Output "Resolved tar: $tarSource"
-          if ($tarSource -notmatch '(?i)[\\/]System32[\\/]tar\.exe$') {
+          if (-not ($tarSource -match '(?i)\\System32\\tar\.exe$') -or ($tarSource -match '(?i)\\(?:Git|msys2?)\\')) {
             throw "Expected tar to resolve to Windows built-in System32\tar.exe, got: $tarSource"
           }
           node --test npm/test/shim.test.mjs npm/test/stage.test.mjs
