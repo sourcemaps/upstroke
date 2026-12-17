@@ -813,21 +813,81 @@ digests for all four Unix archives (`aarch64-apple-darwin`, `x86_64-apple-darwin
 `aarch64-unknown-linux-musl`, and `x86_64-unknown-linux-musl`), renders `Formula/upstroke.rb` via
 `packaging/homebrew/render-formula.py` (including `bin.install "upstroke"` and
 `doc.install "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"`), and validates Ruby syntax via
-`ruby -c`. The job keeps `permissions: { attestations: read, contents: read }` and runs inside the protected `homebrew`
-environment (`v*` tags + owner required reviewer), using only an environment-scoped fine-grained PAT
-(`HOMEBREW_TAP_TOKEN`) restricted to `sourcemaps/homebrew-tap` to open an idempotent
+`ruby -c`. The job keeps read-only `permissions: { attestations: read, contents: read }` (using the
+read-only minted `github.token` for `gh release verify` and `gh release verify-asset`) alongside the
+environment-scoped fine-grained PAT (`HOMEBREW_TAP_TOKEN`, restricted solely to
+`sourcemaps/homebrew-tap`) inside the protected `homebrew` environment (which must be bootstrapped
+and verified in the mandatory order below — never assumed to exist) to open an idempotent
 `release/v<version>` PR (updating an existing open PR or no-oping when `Formula/upstroke.rb` is
 already current).
 
+Do not assume the `homebrew` environment is already protected: GitHub auto-creates an unprotected
+`homebrew` environment on first workflow reference if it does not yet exist. Before enabling
+`UPSTROKE_HOMEBREW_PUBLISH=true`, complete this mandatory 4-step bootstrap in order (mirroring the
+API bootstrap and readback pattern for release immutability above, and re-reading the live
+protection rules before releases):
+
+1. Create and protect the `homebrew` deployment environment (`v*` tag deployment policy + owner
+   required reviewer) through the API:
+
+   ```bash
+   owner_id="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' user --jq '.id')"
+
+   gh api --method PUT \
+     repos/sourcemaps/upstroke/environments/homebrew \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     --input - <<JSON
+   {
+     "reviewers": [{"type": "User", "id": ${owner_id}}],
+     "deployment_branch_policy": {
+       "protected_branches": false,
+       "custom_branch_policies": true
+     }
+   }
+   JSON
+
+   gh api --method POST \
+     repos/sourcemaps/upstroke/environments/homebrew/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     -f name='v*' -f type='tag'
+   ```
+
+2. Read back and verify the live environment protection rules (owner in `protection_rules` as
+   required reviewer, `custom_branch_policies: true`, `protected_branches: false`) and the `v*` tag
+   deployment policy:
+
+   ```bash
+   gh api repos/sourcemaps/upstroke/environments/homebrew \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   gh api repos/sourcemaps/upstroke/environments/homebrew/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   ```
+
+3. Create a fine-grained PAT restricted solely to `sourcemaps/homebrew-tap` with
+   `Contents: Read and write` and `Pull requests: Read and write` (no other repositories or write
+   scopes), and store it as environment secret `HOMEBREW_TAP_TOKEN` in the verified protected
+   `homebrew` environment:
+
+   ```bash
+   gh secret set HOMEBREW_TAP_TOKEN --repo sourcemaps/upstroke --env homebrew
+   ```
+
+4. Only after steps 1–3 verify clean, set repository variable `UPSTROKE_HOMEBREW_PUBLISH=true`:
+
+   ```bash
+   gh variable set UPSTROKE_HOMEBREW_PUBLISH --repo sourcemaps/upstroke --body true
+   ```
+
 The `winget-manifests` job runs in parallel after `github-release` only on stable (non-prerelease)
 `v*` tag pushes when `UPSTROKE_WINGET_PUBLISH == 'true'`. As an explicit security boundary,
-`winget-manifests` is **100% secretless** (`permissions: { attestations: read, contents: read }`, no deployment
-environment, and never storing a classic `public_repo` PAT in GitHub Actions): it verifies the
-immutable release record and the attested `upstroke-x86_64-pc-windows-msvc.zip` digest, renders and
-YAML-validates the three `sourcemaps.upstroke` portable-zip manifests via
-`packaging/winget/render-manifests.py`, uploads the `winget-manifests-v<version>` artifact, and
-prints exact local `winget validate` and `microsoft/winget-pkgs` fork PR steps to the workflow
-summary.
+`winget-manifests` holds **zero repository or environment secrets** (no deployment environment,
+never storing a classic `public_repo` PAT in GitHub Actions; using only the read-only minted
+`github.token` with `permissions: { attestations: read, contents: read }` for `gh release verify`
+and `gh release verify-asset`): it verifies the immutable release record and the attested
+`upstroke-x86_64-pc-windows-msvc.zip` digest, renders and YAML-validates the three
+`sourcemaps.upstroke` portable-zip manifests via `packaging/winget/render-manifests.py`, uploads the
+`winget-manifests-v<version>` artifact, and prints ready-to-adapt local `winget validate` and
+`microsoft/winget-pkgs` fork PR submission steps to `$GITHUB_STEP_SUMMARY`.
 
 Release `v0.1.0` predates release immutability and is the sole legacy exception. Do not rerun,
 replace or delete its assets. Its preserved GitHub asset digests are:
