@@ -3,200 +3,40 @@
 
 #![allow(clippy::disallowed_methods)]
 
+mod interpret;
+mod layers;
+mod load;
+mod parse;
+mod raw;
+mod read;
+mod types;
+
+pub use self::types::{
+    AskBefore, Budgets, CapturedConfig, CompiledOverride, Config, DEFAULT_ATTEMPTS_PER,
+    DEFAULT_GATE_TIMEOUT, DEFAULT_MAX_MERGE_REPAIRS, DEFAULT_MAX_PARALLEL,
+    DEFAULT_REVIEW_PASS_TIMEOUT, DEFAULT_WAIT_ON_BLOCK, EngineLimits, FileSnapshot, GateConfig,
+    KindChain, LAST_SEQUENTIAL_SCHEMA, MACHINE_SETTINGS, OnTaskFailure, Pin, RunnerMount,
+    RunnerSelection, SecondOpinion, Strategy,
+};
+
 use std::collections::BTreeMap;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use globset::{Glob, GlobSet, GlobSetBuilder};
-use serde::Deserialize;
-
+use self::load::{
+    Keys, Shown, Warnings, load_pools_from_location, pools_location, repo_config_location,
+};
+use self::raw::{RawEngine, RawGate, RawInteraction, RawPool, RawPools, RawRepoConfig, RawRunner};
+use self::read::{bounded_name, toml_error_message};
+use self::types::{EngineSettings, InteractionSettings, RUNNER_KEYS};
 use crate::capacity::{self, Allowance, Pool, PoolKind, Source};
-use crate::catalog;
 use crate::error::UpstrokeError;
 use crate::gates::ShellKind;
 use crate::interaction::InteractionMode;
 use crate::ir::{Effort, ResolvedEffortPolicy, TaskKind, Tier};
 use crate::topology::events::RunnerKind;
-use crate::util;
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRepoConfig {
-    routing: Option<RawRouting>,
-    pins: Option<Vec<RawPin>>,
-
-    gates: Option<toml::Value>,
-    engine: Option<toml::Value>,
-    interaction: Option<toml::Value>,
-    budgets: Option<toml::Value>,
-    runner: Option<toml::Value>,
-    capacity: Option<toml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawRunner {
-    kind: Option<String>,
-
-    image: Option<String>,
-
-    credential_volumes: Option<BTreeMap<String, String>>,
-
-    mounts: Option<Vec<RawRunnerMount>>,
-
-    #[serde(flatten)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRunnerMount {
-    source: PathBuf,
-    target: String,
-    read_only: Option<bool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawGate {
-    name: Option<String>,
-
-    cmd: Option<String>,
-    timeout_secs: Option<u64>,
-
-    #[serde(flatten)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawEngine {
-    shell: Option<String>,
-    on_task_failure: Option<String>,
-
-    max_parallel: Option<u32>,
-
-    max_merge_repairs: Option<u32>,
-
-    max_per_agent: Option<u32>,
-    max_per_pool: Option<u32>,
-
-    #[serde(flatten)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawInteraction {
-    mode: Option<String>,
-    notify: Option<Vec<String>>,
-
-    wait_on_block_secs: Option<u64>,
-
-    ask_before: Option<toml::Value>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AskBefore {
-    pub frontier_escalation_over_usd: Option<f64>,
-}
-
-impl AskBefore {
-    const ACCEPTED: [&'static str; 1] = ["frontier_escalation_over_usd"];
-}
-
-#[derive(Debug, Deserialize)]
-struct RawRouting {
-    strategy: Option<RawStrategy>,
-    overrides: Option<Vec<RawOverride>>,
-
-    effort: Option<toml::Value>,
-
-    #[serde(flatten)]
-    kinds: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRoleEffort {
-    implementation: Option<String>,
-    review: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawStrategy {
-    mode: Option<String>,
-    spend_down_after: Option<f64>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawOverride {
-    paths: Vec<String>,
-
-    start_at: Option<Tier>,
-    second_opinion: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawPin {
-    tier: Tier,
-    agent: String,
-    model: String,
-
-    effort: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawKindRouting {
-    chain: Option<Vec<Tier>>,
-    tier: Option<Tier>,
-    attempts_per: Option<u32>,
-
-    timeout_secs: Option<u64>,
-
-    enabled: Option<bool>,
-
-    cross_family: Option<bool>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawPools {
-    pools: Option<BTreeMap<String, toml::Spanned<toml::Value>>>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct RawPool {
-    kind: Option<String>,
-    agent: Option<String>,
-    window: Option<String>,
-    weekly: Option<bool>,
-    sources: Option<Vec<String>>,
-    safety_margin: Option<f64>,
-    reserve: Option<f64>,
-    monthly_allowance: Option<toml::Value>,
-    endpoint: Option<String>,
-
-    profile: Option<String>,
-
-    usage_provider: Option<String>,
-    usage_token_env: Option<String>,
-    usage_account: Option<String>,
-
-    #[serde(flatten)]
-    unknown: BTreeMap<String, toml::Value>,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Budgets {
-    pub run_usd: Option<f64>,
-    pub task_usd: Option<f64>,
-}
 
 impl Budgets {
     pub fn any(self) -> bool {
@@ -214,97 +54,6 @@ pub fn check_budget(name: &str, limit: f64) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Debug, Clone)]
-pub struct KindChain {
-    pub chain: Vec<Tier>,
-    pub attempts_per: u32,
-    pub from_config: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SecondOpinion {
-    DifferentVendor,
-}
-
-impl SecondOpinion {
-    const ACCEPTED: [&'static str; 1] = ["different-vendor"];
-
-    fn parse(s: &str) -> Option<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "different-vendor" => Some(Self::DifferentVendor),
-            _ => None,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct CompiledOverride {
-    pub raw_paths: Vec<String>,
-
-    pub start_at: Option<Tier>,
-    pub second_opinion: Option<SecondOpinion>,
-    pub globs: GlobSet,
-}
-
-#[derive(Debug, Clone)]
-pub struct Strategy {
-    pub mode: String,
-    pub spend_down_after: Option<f64>,
-    pub from_config: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct Pin {
-    pub tier: Tier,
-    pub agent: String,
-    pub model: String,
-    pub effort: Option<Effort>,
-}
-
-#[derive(Debug, Clone)]
-pub struct GateConfig {
-    pub name: String,
-    pub cmd: String,
-    pub timeout: Duration,
-}
-
-pub const DEFAULT_GATE_TIMEOUT: Duration = Duration::from_secs(600);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnTaskFailure {
-    Halt,
-    Continue,
-}
-
-impl OnTaskFailure {
-    fn parse(s: &str) -> Option<Self> {
-        match s.to_ascii_lowercase().as_str() {
-            "halt" => Some(Self::Halt),
-            "continue" => Some(Self::Continue),
-            _ => None,
-        }
-    }
-}
-
-pub const DEFAULT_MAX_PARALLEL: u32 = 1;
-
-pub const DEFAULT_MAX_MERGE_REPAIRS: u32 = 2;
-
-pub const LAST_SEQUENTIAL_SCHEMA: u32 = 3;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EngineLimits {
-    Fresh,
-
-    Topology,
-
-    TopologyResume,
-
-    SequentialResume,
-
-    SequentialResumeWithRecordedGates,
-}
-
 impl EngineLimits {
     #[must_use]
     pub fn for_resume(effective_schema: u32, gates_recorded: bool) -> Self {
@@ -316,27 +65,6 @@ impl EngineLimits {
             Self::SequentialResume
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunnerMount {
-    pub source: PathBuf,
-
-    pub target: String,
-    pub read_only: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunnerSelection {
-    pub kind: RunnerKind,
-
-    pub image: Option<String>,
-
-    pub credential_volumes: BTreeMap<String, String>,
-
-    pub mounts: Vec<RunnerMount>,
-
-    pub from_config: bool,
 }
 
 impl RunnerSelection {
@@ -351,82 +79,6 @@ impl RunnerSelection {
         }
     }
 }
-
-#[derive(Debug)]
-pub struct Config {
-    pub chains: BTreeMap<TaskKind, KindChain>,
-    pub overrides: Vec<CompiledOverride>,
-    pub pins: Vec<Pin>,
-    pub strategy: Strategy,
-
-    pub pools: Vec<Pool>,
-
-    pub budgets: Budgets,
-
-    pub ask_before: AskBefore,
-
-    pub gates: Option<Vec<GateConfig>>,
-    pub shell: ShellKind,
-
-    pub review_tier: Option<Tier>,
-
-    pub review_enabled: bool,
-
-    pub review_cross_family: bool,
-
-    pub review_pass_timeout: Duration,
-
-    implementation_effort_override: Option<Effort>,
-    review_effort_override: Option<Effort>,
-
-    pub on_task_failure: OnTaskFailure,
-
-    pub max_parallel: u32,
-
-    pub max_merge_repairs: u32,
-
-    pub max_per_agent: u32,
-
-    pub max_per_pool: u32,
-
-    pub explicit_max_per_agent: Option<u32>,
-
-    pub explicit_max_per_pool: Option<u32>,
-
-    pub interaction_mode: InteractionMode,
-
-    pub notify: Vec<String>,
-
-    pub wait_on_block: Duration,
-
-    pub runner: RunnerSelection,
-
-    pub capacity_scope: capacity::Scope,
-
-    pub machine_dir: Option<PathBuf>,
-
-    pub machine_settings: Option<PathBuf>,
-}
-
-struct EngineSettings {
-    shell: ShellKind,
-    on_task_failure: OnTaskFailure,
-    max_parallel: u32,
-    max_merge_repairs: u32,
-    max_per_agent: u32,
-    max_per_pool: u32,
-    explicit_max_per_agent: Option<u32>,
-    explicit_max_per_pool: Option<u32>,
-}
-
-struct InteractionSettings {
-    mode: InteractionMode,
-    notify: Vec<String>,
-    wait_on_block: Duration,
-    ask_before: AskBefore,
-}
-
-pub const DEFAULT_WAIT_ON_BLOCK: Duration = Duration::from_secs(30 * 60);
 
 impl Config {
     pub fn chain_for(&self, kind: TaskKind) -> KindChain {
@@ -468,10 +120,6 @@ impl Config {
     }
 }
 
-pub const DEFAULT_ATTEMPTS_PER: u32 = 2;
-
-pub const DEFAULT_REVIEW_PASS_TIMEOUT: Duration = Duration::from_secs(90 * 60);
-
 pub fn default_chain(kind: TaskKind) -> Vec<Tier> {
     match kind {
         TaskKind::Design => vec![Tier::Frontier],
@@ -502,53 +150,7 @@ pub fn load_for_report(
     pools_file: Option<&Path>,
     warnings: &mut Vec<String>,
 ) -> Result<Config, UpstrokeError> {
-    let captured = CapturedConfig::capture(repo_config, discover_in, pools_file);
-    let has_adapter = |agent: &str| crate::agent::by_id(agent).is_some();
-    let mut full_warnings = Vec::new();
-    let refusal = match load_captured_with(
-        &captured,
-        &has_adapter,
-        EngineLimits::Topology,
-        &mut full_warnings,
-    ) {
-        Ok(config) => {
-            warnings.append(&mut full_warnings);
-            return Ok(config);
-        }
-        Err(refusal) => refusal,
-    };
-    let repo_path = captured.repo.path();
-    let machine_path = captured
-        .machine
-        .as_ref()
-        .filter(|machine| matches!(machine.content, Ok(Some(_))))
-        .map(FileSnapshot::path);
-    let files = match machine_path {
-        Some(machine_path) => format!(
-            "the settings in {} and the machine-level settings in {}",
-            repo_path.display(),
-            machine_path.display()
-        ),
-        None => format!("the settings in {}", repo_path.display()),
-    };
-    let mut narrowed_warnings = Vec::new();
-    match load_captured_with(
-        &captured.narrowed_to_report(),
-        &has_adapter,
-        EngineLimits::Topology,
-        &mut narrowed_warnings,
-    ) {
-        Ok(config) => {
-            warnings.push(format!(
-                "{refusal} — `upstroke capacity` reads only `[routing.strategy]` and \
-                 `[capacity]` from {files} (with the pools file), so it reports from those; \
-                 a run created now would refuse the file"
-            ));
-            warnings.append(&mut narrowed_warnings);
-            Ok(config)
-        }
-        Err(_) => Err(refusal),
-    }
+    self::load::load_for_report(repo_config, discover_in, pools_file, warnings)
 }
 
 pub fn load_limits(
@@ -587,15 +189,6 @@ pub fn load_pools(
     load_pools_from_location(pools_location(pools_file), warnings)
 }
 
-fn load_pools_from_location(
-    location: Option<(PathBuf, bool)>,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<Pool>, UpstrokeError> {
-    let snapshot = location.map(|(path, required)| snapshot_file(&path, required));
-    let has_adapter = |agent: &str| crate::agent::by_id(agent).is_some();
-    read_pools(snapshot.as_ref(), &has_adapter, warnings)
-}
-
 pub fn load_with(
     repo_config: Option<&Path>,
     discover_in: &Path,
@@ -631,534 +224,7 @@ pub fn load_captured_with(
     limits: EngineLimits,
     warnings: &mut Vec<String>,
 ) -> Result<Config, UpstrokeError> {
-    let (raw, repo_path) = read_repo_config(&captured.repo)?;
-    let machine = match &captured.machine {
-        Some(snapshot) => read_machine_settings(snapshot)?,
-        None => None,
-    };
-    let mut config = match machine {
-        None => interpret(raw, repo_path, limits, &mut Warnings::Alone(warnings))?,
-        Some(machine) => {
-            let mut machine_warnings = Vec::new();
-            interpret(
-                machine.raw,
-                machine.path.clone(),
-                limits,
-                &mut Warnings::Layered(&mut machine_warnings),
-            )?;
-            let repo_table = settings_table(&captured.repo)?;
-            let supplied = layers::supplied(&machine.table, &repo_table);
-            let merged = layers::merge(machine.table, repo_table);
-            let layered = |error: UpstrokeError| layers::beneath(error, &machine.path);
-            let raw: RawRepoConfig = merged
-                .try_into()
-                .map_err(|error: toml::de::Error| UpstrokeError::Config {
-                    path: repo_path.clone(),
-                    message: toml_error_message(&error, None),
-                })
-                .map_err(layered)?;
-            let mut merged_alone = Vec::new();
-            let mut merged_warnings = Vec::new();
-            let mut merged_sink = if machine_warnings.is_empty() {
-                Warnings::Alone(&mut merged_alone)
-            } else {
-                Warnings::Layered(&mut merged_warnings)
-            };
-            let mut config =
-                interpret(raw, repo_path.clone(), limits, &mut merged_sink).map_err(layered)?;
-            if !supplied.is_empty() {
-                warnings.push(format!(
-                    "machine-level settings from {} apply beneath {}: {}",
-                    machine.path.display(),
-                    repo_path.display(),
-                    supplied.join(", ")
-                ));
-                config.machine_settings = Some(machine.path.clone());
-            }
-            if !machine_warnings.is_empty() && !merged_warnings.is_empty() {
-                note_comparison();
-                note_whole_keys(&machine_warnings, &merged_warnings);
-                let machine_file = machine.path.display().to_string();
-                let repo_file = repo_path.display().to_string();
-                merged_warnings.retain(|merged| {
-                    !machine_warnings
-                        .iter()
-                        .any(|shown| restates(shown, &machine_file, merged, &repo_file))
-                });
-            }
-            warnings.extend(machine_warnings.into_iter().map(|warning| warning.text));
-            warnings.extend(merged_alone);
-            warnings.extend(merged_warnings.into_iter().map(|warning| warning.text));
-            config
-        }
-    };
-    config.pools = read_pools(captured.pools.as_ref(), has_adapter, warnings)?;
-    config.machine_dir = captured.machine_dir();
-    Ok(config)
-}
-
-enum Warnings<'a> {
-    Alone(&'a mut Vec<String>),
-    Layered(&'a mut Vec<Shown>),
-}
-
-struct Shown {
-    text: String,
-    file_at: Option<usize>,
-    keys: Keys,
-}
-
-enum Keys {
-    None,
-    Kind(String),
-    Gate(BTreeMap<String, toml::Value>),
-}
-
-impl Warnings<'_> {
-    fn warn(&mut self, text: String, before_file: fmt::Arguments<'_>, keys: Keys) {
-        match self {
-            Warnings::Alone(warnings) => warnings.push(text),
-            Warnings::Layered(warnings) => {
-                let mut before = parse::Measured(0);
-                let file_at = fmt::write(&mut before, before_file).ok().map(|()| before.0);
-                warnings.push(Shown {
-                    text,
-                    file_at,
-                    keys,
-                });
-            }
-        }
-    }
-}
-
-impl Keys {
-    fn names(&self) -> impl Iterator<Item = &str> {
-        let (kind, gate) = match self {
-            Keys::None => (None, None),
-            Keys::Kind(key) => (Some(key.as_str()), None),
-            Keys::Gate(keys) => (None, Some(keys.keys())),
-        };
-        kind.into_iter()
-            .chain(gate.into_iter().flatten().map(String::as_str))
-    }
-}
-
-#[inline]
-fn restates(machine: &Shown, machine_file: &str, merged: &Shown, repo_file: &str) -> bool {
-    let (Some(at), Some(merged_at)) = (machine.file_at, merged.file_at) else {
-        return false;
-    };
-    let after = at.saturating_add(machine_file.len());
-    let merged_after = merged_at.saturating_add(repo_file.len());
-    machine.keys.names().next() == merged.keys.names().next()
-        && machine.text.get(..at) == merged.text.get(..merged_at)
-        && machine.text.get(after..) == merged.text.get(merged_after..)
-        && machine.keys.names().eq(merged.keys.names())
-        && machine.text.get(at..after) == Some(machine_file)
-        && merged.text.get(merged_at..merged_after) == Some(repo_file)
-}
-
-#[cfg(not(test))]
-#[inline]
-fn note_interpretation() {}
-
-#[cfg(not(test))]
-#[inline]
-fn note_whole_keys(_machine: &[Shown], _merged: &[Shown]) {}
-
-#[cfg(not(test))]
-#[inline]
-fn note_comparison() {}
-
-fn interpret(
-    raw: RawRepoConfig,
-    repo_path: PathBuf,
-    limits: EngineLimits,
-    warnings: &mut Warnings<'_>,
-) -> Result<Config, UpstrokeError> {
-    note_interpretation();
-    let mut chains: BTreeMap<TaskKind, KindChain> = TaskKind::ALL
-        .iter()
-        .map(|k| {
-            (
-                *k,
-                KindChain {
-                    chain: default_chain(*k),
-                    attempts_per: DEFAULT_ATTEMPTS_PER,
-                    from_config: false,
-                },
-            )
-        })
-        .collect();
-    let mut overrides = Vec::new();
-    let mut review_tier: Option<Tier> = None;
-    let mut review_enabled = true;
-    let mut review_cross_family = true;
-    let mut review_pass_timeout = DEFAULT_REVIEW_PASS_TIMEOUT;
-    let mut implementation_effort_override = None;
-    let mut review_effort_override = None;
-    let mut strategy = Strategy {
-        mode: "conserve".to_owned(),
-        spend_down_after: None,
-        from_config: false,
-    };
-
-    if let Some(routing) = raw.routing {
-        if let Some(value) = routing.effort {
-            let policy: RawRoleEffort = match value.try_into() {
-                Ok(policy) => policy,
-                Err(e) => {
-                    let e = toml_error_message(&e, None);
-                    return Err(UpstrokeError::Config {
-                        path: repo_path,
-                        message: format!(
-                            "[routing.effort]: {e} (expected optional `implementation` and `review` effort strings)"
-                        ),
-                    });
-                }
-            };
-            implementation_effort_override = parse_role_effort(
-                policy.implementation.as_deref(),
-                "implementation",
-                &repo_path,
-            )?;
-            review_effort_override =
-                parse_role_effort(policy.review.as_deref(), "review", &repo_path)?;
-        }
-        for (key, value) in routing.kinds {
-            let Some(kind) = TaskKind::parse(&key) else {
-                if key == "review" {
-                    let rr: RawKindRouting = match value.try_into() {
-                        Ok(rr) => rr,
-                        Err(e) => {
-                            let e = toml_error_message(&e, None);
-                            return Err(UpstrokeError::Config {
-                                path: repo_path,
-                                message: format!(
-                                    "routing entry `review`: {e} (expected `tier`, `timeout_secs`, \
-                             `cross_family = false` to drop the opportunistic other-family \
-                             alternative reviewer (explicit second opinions are unaffected), or \
-                             `enabled = false` to run without review)"
-                                ),
-                            });
-                        }
-                    };
-                    if rr.attempts_per.is_some() {
-                        return Err(UpstrokeError::Config {
-                            path: repo_path,
-                            message:
-                                "[routing] `review`: attempts_per applies only to task-kind roles"
-                                    .to_owned(),
-                        });
-                    }
-                    review_enabled = rr.enabled.unwrap_or(true);
-                    review_cross_family = rr.cross_family.unwrap_or(true);
-                    review_tier = rr
-                        .tier
-                        .or_else(|| rr.chain.and_then(|c| c.first().copied()));
-                    if rr.timeout_secs == Some(0) {
-                        return Err(UpstrokeError::Config {
-                            path: repo_path,
-                            message: "[routing] `review`: timeout_secs must be at least 1; omit it for the default of 5400 seconds".to_owned(),
-                        });
-                    }
-                    review_pass_timeout = rr
-                        .timeout_secs
-                        .map(Duration::from_secs)
-                        .unwrap_or(DEFAULT_REVIEW_PASS_TIMEOUT);
-                    continue;
-                }
-                let unknown = |name: &str| {
-                    format!(
-                        "unknown routing kind `{}` in {} (ignored)",
-                        name,
-                        repo_path.display()
-                    )
-                };
-                let shown = bounded_name(&key);
-                warnings.warn(
-                    unknown(&shown),
-                    format_args!("unknown routing kind `{shown}` in "),
-                    Keys::Kind(key),
-                );
-                continue;
-            };
-            let kr: RawKindRouting = match value.try_into() {
-                Ok(kr) => kr,
-                Err(e) => {
-                    let e = toml_error_message(&e, None);
-                    return Err(UpstrokeError::Config {
-                        path: repo_path,
-                        message: format!("routing entry `{key}`: {e}"),
-                    });
-                }
-            };
-            if kr.attempts_per == Some(0) {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "[routing] `{key}`: attempts_per must be at least 1 — omit it for the \
-                         default of {DEFAULT_ATTEMPTS_PER}"
-                    ),
-                });
-            }
-            if kr.timeout_secs.is_some() {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "[routing] `{key}`: timeout_secs applies only to the `review` role"
-                    ),
-                });
-            }
-            if kr.enabled.is_some() {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "[routing] `{key}`: enabled applies only to the `review` role"
-                    ),
-                });
-            }
-            if kr.cross_family.is_some() {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "[routing] `{key}`: cross_family applies only to the `review` role"
-                    ),
-                });
-            }
-            let chain = match (kr.chain, kr.tier) {
-                (Some(chain), _) if !chain.is_empty() => chain,
-                (_, Some(tier)) => vec![tier],
-                _ => default_chain(kind),
-            };
-            chains.insert(
-                kind,
-                KindChain {
-                    chain,
-                    attempts_per: kr.attempts_per.unwrap_or(DEFAULT_ATTEMPTS_PER),
-                    from_config: true,
-                },
-            );
-        }
-        for (index, ov) in routing
-            .overrides
-            .unwrap_or_default()
-            .into_iter()
-            .enumerate()
-        {
-            let n = index + 1;
-
-            let second_opinion = match ov.second_opinion.as_deref() {
-                None => None,
-                Some(raw) => match SecondOpinion::parse(raw) {
-                    Some(parsed) => Some(parsed),
-                    None => {
-                        return Err(UpstrokeError::Config {
-                            path: repo_path,
-                            message: format!(
-                                "[[routing.overrides]] entry {n}: `second_opinion = \"{raw}\"` is not \
-                         recognized (accepted: {})",
-                                SecondOpinion::ACCEPTED.join(", ")
-                            ),
-                        });
-                    }
-                },
-            };
-
-            if ov.start_at.is_none() && second_opinion.is_none() {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "[[routing.overrides]] entry {n} has neither `start_at` nor \
-                         `second_opinion`, so it would have no effect — give it a tier floor, a \
-                         second opinion, or remove it"
-                    ),
-                });
-            }
-            let mut builder = GlobSetBuilder::new();
-            for pattern in &ov.paths {
-                let glob = match Glob::new(pattern) {
-                    Ok(glob) => glob,
-                    Err(e) => {
-                        return Err(UpstrokeError::Config {
-                            path: repo_path,
-                            message: format!(
-                                "invalid glob `{pattern}` in [[routing.overrides]]: {e}"
-                            ),
-                        });
-                    }
-                };
-                builder.add(glob);
-            }
-            let globs = match builder.build() {
-                Ok(globs) => globs,
-                Err(e) => {
-                    return Err(UpstrokeError::Config {
-                        path: repo_path,
-                        message: format!("building glob set for [[routing.overrides]]: {e}"),
-                    });
-                }
-            };
-            overrides.push(CompiledOverride {
-                raw_paths: ov.paths,
-                start_at: ov.start_at,
-                second_opinion,
-                globs,
-            });
-        }
-        if let Some(s) = routing.strategy {
-            let mode = s.mode.unwrap_or_else(|| "conserve".to_owned());
-            if !matches!(mode.as_str(), "conserve" | "value-max" | "deadline") {
-                warnings.warn(
-                    format!(
-                        "unknown routing strategy mode `{mode}` in {} (echoed, never acted on in \
-                         validate)",
-                        repo_path.display()
-                    ),
-                    format_args!("unknown routing strategy mode `{mode}` in "),
-                    Keys::None,
-                );
-            }
-            strategy = Strategy {
-                mode,
-                spend_down_after: s.spend_down_after,
-                from_config: true,
-            };
-        }
-    }
-
-    let mut pins: Vec<Pin> = Vec::new();
-    for pin in raw.pins.unwrap_or_default() {
-        if catalog::lookup(&pin.agent, &pin.model).is_none() {
-            let known = catalog::known_models(&pin.agent);
-            let known = if known.is_empty() {
-                format!("none (unknown agent `{}`)", pin.agent)
-            } else {
-                known.join(", ")
-            };
-            return Err(UpstrokeError::UnknownPinnedModel {
-                agent: pin.agent,
-                model: pin.model,
-                known,
-            });
-        }
-        if pins.iter().any(|p: &Pin| p.tier == pin.tier) {
-            warnings.warn(
-                format!(
-                    "duplicate pin for tier `{}` in {} (first pin wins)",
-                    pin.tier,
-                    repo_path.display()
-                ),
-                format_args!("duplicate pin for tier `{}` in ", pin.tier),
-                Keys::None,
-            );
-            continue;
-        }
-
-        let effort = match pin.effort.as_deref().map(Effort::parse) {
-            Some(None) => {
-                return Err(UpstrokeError::Config {
-                    path: repo_path,
-                    message: format!(
-                        "pin for tier `{}` sets effort `{}`, which is not one of: {}",
-                        pin.tier,
-                        pin.effort.unwrap_or_default(),
-                        Effort::KNOWN
-                    ),
-                });
-            }
-            Some(effort) => effort,
-            None => None,
-        };
-        pins.push(Pin {
-            tier: pin.tier,
-            agent: pin.agent,
-            model: pin.model,
-            effort,
-        });
-    }
-
-    let gates = parse_gates(raw.gates, &repo_path, limits, warnings)?;
-    let runner = parse_runner(raw.runner, &repo_path, limits)?;
-    let engine = parse_engine(raw.engine, &repo_path, limits, warnings)?;
-    let interaction = parse_interaction(raw.interaction, &repo_path)?;
-    let budgets = parse_budgets(raw.budgets, &repo_path)?;
-    let capacity_scope = parse_capacity(raw.capacity, &repo_path)?;
-
-    Ok(Config {
-        chains,
-        overrides,
-        pins,
-        strategy,
-        pools: Vec::new(),
-        budgets,
-        ask_before: interaction.ask_before,
-        gates,
-        shell: engine.shell,
-        review_tier,
-        review_enabled,
-        review_cross_family,
-        review_pass_timeout,
-        implementation_effort_override,
-        review_effort_override,
-        on_task_failure: engine.on_task_failure,
-        max_parallel: engine.max_parallel,
-        max_merge_repairs: engine.max_merge_repairs,
-        max_per_agent: engine.max_per_agent,
-        max_per_pool: engine.max_per_pool,
-        explicit_max_per_agent: engine.explicit_max_per_agent,
-        explicit_max_per_pool: engine.explicit_max_per_pool,
-        interaction_mode: interaction.mode,
-        notify: interaction.notify,
-        wait_on_block: interaction.wait_on_block,
-        runner,
-        capacity_scope,
-        machine_dir: None,
-        machine_settings: None,
-    })
-}
-
-const RUNNER_KEYS: &str = "`kind`, `image`, `credential_volumes`, `mounts`";
-
-fn parse_runner(
-    raw: Option<toml::Value>,
-    repo_path: &Path,
-    limits: EngineLimits,
-) -> Result<RunnerSelection, UpstrokeError> {
-    let selection = read_runner(raw, repo_path)?;
-    refuse_legacy_container_selection(&selection, repo_path, limits)?;
-    Ok(selection)
-}
-
-mod parse;
-use self::parse::{
-    parse_budgets, parse_capacity, parse_engine, parse_gates, parse_interaction, parse_role_effort,
-    read_runner, refuse_legacy_container_selection,
-};
-
-mod layers;
-
-fn repo_config_location(repo_config: Option<&Path>, discover_in: &Path) -> (PathBuf, bool) {
-    match repo_config {
-        Some(p) => (p.to_path_buf(), true),
-        None => (discover_in.join("upstroke.toml"), false),
-    }
-}
-
-fn pools_location(pools_file: Option<&Path>) -> Option<(PathBuf, bool)> {
-    match pools_file {
-        Some(p) => Some((p.to_path_buf(), true)),
-        None => discovered_pools_path().map(|p| (p, false)),
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FileSnapshot {
-    path: PathBuf,
-
-    required: bool,
-
-    content: Result<Option<Vec<u8>>, (io::ErrorKind, String)>,
+    self::load::load_captured_with(captured, has_adapter, limits, warnings)
 }
 
 impl FileSnapshot {
@@ -1199,15 +265,6 @@ pub fn snapshot_file(path: &Path, required: bool) -> FileSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CapturedConfig {
-    repo: FileSnapshot,
-
-    machine: Option<FileSnapshot>,
-
-    pools: Option<FileSnapshot>,
-}
-
 impl CapturedConfig {
     #[must_use]
     pub fn capture(
@@ -1235,71 +292,19 @@ impl CapturedConfig {
             .chain(self.machine.as_ref())
             .chain(self.pools.as_ref())
     }
-
-    fn machine_dir(&self) -> Option<PathBuf> {
-        self.pools
-            .as_ref()
-            .and_then(|pools| pools.path().parent())
-            .map(Path::to_path_buf)
-    }
-
-    fn narrowed_to_report(self) -> Self {
-        Self {
-            repo: narrowed_to_report(self.repo),
-            machine: self.machine.map(narrowed_to_report),
-            pools: self.pools,
-        }
-    }
 }
 
-fn narrowed_to_report(snapshot: FileSnapshot) -> FileSnapshot {
-    let Ok(Some(bytes)) = &snapshot.content else {
-        return snapshot;
-    };
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return snapshot;
-    };
-    let Ok(mut table) = text.parse::<toml::Table>() else {
-        return snapshot;
-    };
-    let mut narrowed = toml::Table::new();
-    if let Some(capacity) = table.remove("capacity") {
-        narrowed.insert("capacity".to_owned(), capacity);
-    }
-    match table.remove("routing") {
-        Some(toml::Value::Table(mut routing)) => {
-            if let Some(strategy) = routing.remove("strategy") {
-                let mut kept = toml::Table::new();
-                kept.insert("strategy".to_owned(), strategy);
-                narrowed.insert("routing".to_owned(), toml::Value::Table(kept));
-            }
-        }
-        Some(malformed) => {
-            narrowed.insert("routing".to_owned(), malformed);
-        }
-        None => {}
-    }
-    match toml::to_string(&narrowed) {
-        Ok(serialised) => FileSnapshot {
-            path: snapshot.path,
-            required: snapshot.required,
-            content: Ok(Some(serialised.into_bytes())),
-        },
-        Err(_) => snapshot,
-    }
-}
+#[cfg(not(test))]
+#[inline]
+fn note_interpretation() {}
 
-pub const MACHINE_SETTINGS: &str = "upstroke.toml";
+#[cfg(not(test))]
+#[inline]
+fn note_whole_keys(_machine: &[Shown], _merged: &[Shown]) {}
 
-mod read;
-use self::read::{
-    bounded_name, read_machine_settings, read_pools, read_repo_config, settings_table,
-    toml_error_message,
-};
-
-fn discovered_pools_path() -> Option<PathBuf> {
-    Some(util::user_upstroke_dir()?.join("pools.toml"))
-}
+#[cfg(not(test))]
+#[inline]
+fn note_comparison() {}
 
 #[cfg(test)]
 mod interpretations {
@@ -1358,6 +363,13 @@ fn note_whole_keys(machine: &[Shown], merged: &[Shown]) {
 fn note_comparison() {
     interpretations::note_comparison();
 }
+
+#[cfg(test)]
+use self::load::discovered_pools_path;
+#[cfg(test)]
+use self::parse::{read_runner, refuse_legacy_container_selection};
+#[cfg(test)]
+use crate::catalog;
 
 #[cfg(test)]
 mod tests {
