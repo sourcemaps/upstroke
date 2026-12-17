@@ -1462,7 +1462,7 @@ jobs:
             : >"$view_err_file"
             : >"$view_action_file"
             view_rc=0
-            npm view "${pkg_name}@${pkg_ver}" --json --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" >"$view_out_file" 2>"$view_err_file" || view_rc=$?
+            npm view "${pkg_name}@${pkg_ver}" --json --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" </dev/null >"$view_out_file" 2>"$view_err_file" || view_rc=$?
             node - "$view_rc" "$view_out_file" "$view_err_file" "$pkg_name" "$pkg_ver" "$expected_integrity" >"$view_action_file" <<'JS'
           const fs = require('node:fs');
 
@@ -1570,7 +1570,7 @@ jobs:
               echo "Skipping ${pkg_name}@${pkg_ver}: already published with matching integrity and provenance"
             elif [[ "$action" == "PUBLISH" ]]; then
               echo "Publishing ${pkg_name}@${pkg_ver} via OIDC Trusted Publishing"
-              npm publish "$tgz" --provenance --access public --ignore-scripts --tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc"
+              npm publish "$tgz" --provenance --access public --ignore-scripts --tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" </dev/null
             else
               echo "Unexpected publish decision '${action}' for ${pkg_name}@${pkg_ver}" >&2
               exit 1

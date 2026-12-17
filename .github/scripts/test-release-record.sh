@@ -3398,6 +3398,32 @@ def check_d2c_release_invariants(rel_dict, rel_raw_text):
                     required_flag in pub_ln,
                     f"npm job 'npm publish' invocation missing {required_flag!r}: {pub_ln!r}",
                 )
+            d2c_check(
+                re.search(
+                    r"(?:^|\s)--registry\s+https://registry\.npmjs\.org/(?:\s|$)",
+                    pub_ln,
+                )
+                is not None,
+                f"npm job 'npm publish' invocation missing '--registry https://registry.npmjs.org/': {pub_ln!r}",
+            )
+            d2c_check(
+                re.search(r"(?:^|\s)</dev/null(?:\s|$)", pub_ln) is not None,
+                f"npm job 'npm publish' invocation missing '</dev/null': {pub_ln!r}",
+            )
+
+        npm_view_lines = [
+            ln.strip() for ln in npm_code_lines
+            if re.match(r"^\s*npm\s+view\b", ln)
+        ]
+        d2c_check(
+            len(npm_view_lines) == 1,
+            f"npm job must have exactly 1 uncommented 'npm view' invocation, found {len(npm_view_lines)}",
+        )
+        for view_ln in npm_view_lines:
+            d2c_check(
+                re.search(r"(?:^|\s)</dev/null(?:\s|$)", view_ln) is not None,
+                f"npm job 'npm view' invocation missing '</dev/null': {view_ln!r}",
+            )
 
         validate_npm_lines = [
             ln.strip() for ln in npm_code_lines
@@ -3486,7 +3512,12 @@ def run_d2c_negative_controls(rel_dict, rel_raw_text):
     )
     npm_publish_line_anchor = (
         '              npm publish "$tgz" --provenance --access public --ignore-scripts '
-        '--tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc"\n'
+        '--tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" </dev/null\n'
+    )
+    npm_view_line_anchor = (
+        '            npm view "${pkg_name}@${pkg_ver}" --json '
+        '--registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" '
+        '</dev/null >"$view_out_file" 2>"$view_err_file" || view_rc=$?\n'
     )
     npm_validate_line_anchor = (
         '          bash .github/scripts/validate-npm-record.sh --version "$RELEASE_VERSION" '
@@ -3760,6 +3791,58 @@ def run_d2c_negative_controls(rel_dict, rel_raw_text):
         "--assets",
     )
 
+    # 15a. npm-missing-registry
+    assert_d2c_rejects(
+        "npm-missing-registry",
+        replace_once(
+            rel_raw_text,
+            npm_publish_line_anchor,
+            npm_publish_line_anchor.replace(" --registry https://registry.npmjs.org/", "", 1),
+            "npm-missing-registry",
+        ),
+        "--registry https://registry.npmjs.org/",
+    )
+
+    # 15b. npm-wrong-registry
+    assert_d2c_rejects(
+        "npm-wrong-registry",
+        replace_once(
+            rel_raw_text,
+            npm_publish_line_anchor,
+            npm_publish_line_anchor.replace(
+                "https://registry.npmjs.org/",
+                "https://registry.npmjs.org/evil",
+                1,
+            ),
+            "npm-wrong-registry",
+        ),
+        "--registry https://registry.npmjs.org/",
+    )
+
+    # 15c. npm-publish-missing-devnull
+    assert_d2c_rejects(
+        "npm-publish-missing-devnull",
+        replace_once(
+            rel_raw_text,
+            npm_publish_line_anchor,
+            npm_publish_line_anchor.replace(" </dev/null", "", 1),
+            "npm-publish-missing-devnull",
+        ),
+        "</dev/null",
+    )
+
+    # 15d. npm-view-missing-devnull
+    assert_d2c_rejects(
+        "npm-view-missing-devnull",
+        replace_once(
+            rel_raw_text,
+            npm_view_line_anchor,
+            npm_view_line_anchor.replace(" </dev/null", "", 1),
+            "npm-view-missing-devnull",
+        ),
+        "</dev/null",
+    )
+
     return nc_errors
 
 
@@ -3991,6 +4074,8 @@ def run_case(
     retries=1,
     retry_delay="0",
     extra_env=None,
+    use_default_path_npm=False,
+    npm_bin_override=None,
 ):
     case_dir = work_root / case_name
     if case_dir.exists():
@@ -4016,15 +4101,24 @@ def run_case(
         "--retry-delay",
         str(retry_delay),
     ]
-    env = {k: v for k, v in os.environ.items() if k != "UPSTROKE_NPM_BIN"}
+    env = {k: v for k, v in os.environ.items() if k.upper() != "UPSTROKE_NPM_BIN"}
     env["STUB_CONFIG_JSON"] = str(cfg_path)
     env["STUB_STATE_DIR"] = str(state_dir)
-    if use_env_npm_bin:
+    if npm_bin_override is not None:
+        cmd.extend(["--npm-bin", str(npm_bin_override)])
+    elif use_default_path_npm:
+        pass
+    elif use_env_npm_bin:
         env["UPSTROKE_NPM_BIN"] = str(stub_npm)
     else:
         cmd.extend(["--npm-bin", str(stub_npm)])
     if extra_env:
+        if sys.platform == "win32":
+            extra_upper = {k.upper() for k in extra_env}
+            env = {k: v for k, v in env.items() if k.upper() not in extra_upper}
         env.update(extra_env)
+    if use_default_path_npm:
+        env = {k: v for k, v in env.items() if k.upper() != "UPSTROKE_NPM_BIN"}
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
     calls = []
@@ -4232,6 +4326,142 @@ assert_npm_fail(
     to_ok_responses(base_records),
     "must be a list of length 6",
 )
+
+# 11a. Bare default 'npm' resolved from PATH (including Windows PATHEXT .cmd over extensionless POSIX shim).
+bare_case_dir = work_root / "case11a_bare_npm_path_resolution_env"
+if bare_case_dir.exists():
+    shutil.rmtree(bare_case_dir)
+bare_bin_dir = bare_case_dir / "bare-bin"
+bare_bin_dir.mkdir(parents=True, exist_ok=True)
+if sys.platform == "win32":
+    decoy_npm = bare_bin_dir / "npm"
+    decoy_npm.write_bytes(b"#!/bin/sh\nexit 88\n")
+    win_npm_cmd = bare_bin_dir / "npm.cmd"
+    win_npm_cmd.write_bytes(
+        f'@echo off\r\n"{sys.executable}" "{stub_py}" %*\r\n'.encode("utf-8")
+    )
+else:
+    posix_npm = bare_bin_dir / "npm"
+    posix_npm.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(stub_py))} "$@"\n',
+        encoding="utf-8",
+    )
+    posix_npm.chmod(0o755)
+ambient_path = os.environ.get("PATH", "")
+bare_path = f"{bare_bin_dir}{os.pathsep}{ambient_path}" if ambient_path else str(bare_bin_dir)
+proc, calls = run_case(
+    "case11a_bare_npm_path_resolution",
+    base_manifest,
+    to_ok_responses(base_records),
+    use_default_path_npm=True,
+    extra_env={"PATH": bare_path},
+)
+if proc.returncode != 0:
+    raise SystemExit(
+        f"Suite 6 (case11a_bare_npm_path_resolution) failed (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+if f"PASS (6/6 packages verified for {TEST_VERSION})" not in proc.stdout:
+    raise SystemExit(
+        f"Suite 6 (case11a_bare_npm_path_resolution) unexpected stdout: {proc.stdout!r}"
+    )
+if len(calls) != 6:
+    raise SystemExit(
+        f"Suite 6 (case11a_bare_npm_path_resolution) expected 6 npm view calls, got {len(calls)}"
+    )
+
+# 11b. Missing bare npm binary fails closed before running npm view.
+proc, calls = run_case(
+    "case11b_missing_bare_npm_fails_closed",
+    base_manifest,
+    to_ok_responses(base_records),
+    npm_bin_override="nonexistent-upstroke-npm-binary-d2c",
+)
+if proc.returncode != 1:
+    raise SystemExit(
+        f"Suite 6 (case11b_missing_bare_npm_fails_closed) exited {proc.returncode}, expected 1: "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+if "failed to resolve npm binary" not in proc.stderr:
+    raise SystemExit(
+        f"Suite 6 (case11b_missing_bare_npm_fails_closed) stderr missing 'failed to resolve npm binary': {proc.stderr!r}"
+    )
+if len(calls) != 0:
+    raise SystemExit(
+        f"Suite 6 (case11b_missing_bare_npm_fails_closed) expected 0 npm view calls, got {len(calls)}"
+    )
+
+# 12a. Minimal manifest omitting 'os' and 'cpu' on all 5 platform entries still passes valid records.
+minimal_manifest = copy.deepcopy(base_manifest)
+for entry in minimal_manifest["packages"][:5]:
+    entry.pop("os", None)
+    entry.pop("cpu", None)
+proc, calls = run_case(
+    "case12a_minimal_manifest_without_os_cpu_passes",
+    minimal_manifest,
+    to_ok_responses(base_records),
+)
+if proc.returncode != 0:
+    raise SystemExit(
+        f"Suite 6 (case12a_minimal_manifest_without_os_cpu_passes) failed (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+if f"PASS (6/6 packages verified for {TEST_VERSION})" not in proc.stdout:
+    raise SystemExit(
+        f"Suite 6 (case12a_minimal_manifest_without_os_cpu_passes) unexpected stdout: {proc.stdout!r}"
+    )
+if len(calls) != 6:
+    raise SystemExit(
+        f"Suite 6 (case12a_minimal_manifest_without_os_cpu_passes) expected 6 npm view calls, got {len(calls)}"
+    )
+
+# 12b. Minimal manifest still rejects mismatched registry 'os' via canonical table.
+bad_min_os = copy.deepcopy(base_records)
+bad_min_os[f"@upstroke/cli-darwin-arm64@{TEST_VERSION}"]["os"] = ["linux"]
+assert_npm_fail(
+    "case12b_minimal_manifest_wrong_registry_os_fails",
+    minimal_manifest,
+    to_ok_responses(bad_min_os),
+    "os mismatch",
+)
+
+# 12c. Minimal manifest still rejects mismatched registry 'cpu' via canonical table.
+bad_min_cpu = copy.deepcopy(base_records)
+bad_min_cpu[f"@upstroke/cli-win32-x64@{TEST_VERSION}"]["cpu"] = ["arm64"]
+assert_npm_fail(
+    "case12c_minimal_manifest_wrong_registry_cpu_fails",
+    minimal_manifest,
+    to_ok_responses(bad_min_cpu),
+    "cpu mismatch",
+)
+
+# 12d. Manifest with mismatched 'os' fails closed before invoking npm view.
+bad_manifest_os = copy.deepcopy(base_manifest)
+bad_manifest_os["packages"][0]["os"] = "darwin"
+proc, calls = run_case(
+    "case12d_manifest_wrong_os_fails",
+    bad_manifest_os,
+    to_ok_responses(base_records),
+)
+if proc.returncode != 1 or "os mismatch" not in proc.stderr or len(calls) != 0:
+    raise SystemExit(
+        f"Suite 6 (case12d_manifest_wrong_os_fails) unexpected result "
+        f"(rc={proc.returncode}, calls={len(calls)}): stderr={proc.stderr!r}"
+    )
+
+# 12e. Manifest with mismatched 'cpu' fails closed before invoking npm view.
+bad_manifest_cpu = copy.deepcopy(base_manifest)
+bad_manifest_cpu["packages"][4]["cpu"] = "arm64"
+proc, calls = run_case(
+    "case12e_manifest_wrong_cpu_fails",
+    bad_manifest_cpu,
+    to_ok_responses(base_records),
+)
+if proc.returncode != 1 or "cpu mismatch" not in proc.stderr or len(calls) != 0:
+    raise SystemExit(
+        f"Suite 6 (case12e_manifest_wrong_cpu_fails) unexpected result "
+        f"(rc={proc.returncode}, calls={len(calls)}): stderr={proc.stderr!r}"
+    )
 PY
 
 echo "release record fixtures: PASS"

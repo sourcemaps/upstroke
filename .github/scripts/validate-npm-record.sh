@@ -56,18 +56,20 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
 
-EXPECTED_PLATFORM_PACKAGES = (
-    "@upstroke/cli-linux-x64",
-    "@upstroke/cli-linux-arm64",
-    "@upstroke/cli-darwin-arm64",
-    "@upstroke/cli-darwin-x64",
-    "@upstroke/cli-win32-x64",
-)
+EXPECTED_PLATFORM_OS_CPU = {
+    "@upstroke/cli-linux-x64": ("linux", "x64"),
+    "@upstroke/cli-linux-arm64": ("linux", "arm64"),
+    "@upstroke/cli-darwin-arm64": ("darwin", "arm64"),
+    "@upstroke/cli-darwin-x64": ("darwin", "x64"),
+    "@upstroke/cli-win32-x64": ("win32", "x64"),
+}
+EXPECTED_PLATFORM_PACKAGES = tuple(EXPECTED_PLATFORM_OS_CPU.keys())
 EXPECTED_PLATFORM_SET = frozenset(EXPECTED_PLATFORM_PACKAGES)
 EXPECTED_MAIN_PACKAGE = "upstroke"
 EXPECTED_REPOSITORY_URL = "git+https://github.com/sourcemaps/upstroke.git"
@@ -346,6 +348,17 @@ def load_and_validate_manifest(manifest_path, version):
             raise ValidationError(f"{ctx} duplicates platform package {name!r}")
         if name not in EXPECTED_PLATFORM_SET:
             raise ValidationError(f"{ctx} has unexpected platform package {name!r}")
+        expected_os, expected_cpu = EXPECTED_PLATFORM_OS_CPU[name]
+        entry_os = entry.get("os")
+        if entry_os is not None and entry_os != expected_os:
+            raise ValidationError(
+                f"{ctx} ({name}): os mismatch: expected {expected_os!r}, got {entry_os!r}"
+            )
+        entry_cpu = entry.get("cpu")
+        if entry_cpu is not None and entry_cpu != expected_cpu:
+            raise ValidationError(
+                f"{ctx} ({name}): cpu mismatch: expected {expected_cpu!r}, got {entry_cpu!r}"
+            )
         seen_platform_names.add(name)
 
     if seen_platform_names != EXPECTED_PLATFORM_SET:
@@ -431,10 +444,61 @@ def _summarize_output(stdout, stderr):
     return ", ".join(parts) if parts else "no output"
 
 
+def _is_bare_command(cmd):
+    if os.sep in cmd:
+        return False
+    if os.altsep is not None and os.altsep in cmd:
+        return False
+    if os.path.splitdrive(cmd)[0]:
+        return False
+    return True
+
+
+def resolve_npm_bin(npm_bin, child_env):
+    if not _is_bare_command(npm_bin):
+        return npm_bin
+
+    if sys.platform == "win32":
+        search_path = next(
+            (v for k, v in child_env.items() if k.upper() == "PATH"),
+            None,
+        )
+    else:
+        search_path = child_env.get("PATH")
+
+    resolved = shutil.which(npm_bin, path=search_path)
+    if sys.platform == "win32" and resolved:
+        pathext_raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        pathext_list = [
+            ext if ext.startswith(".") else f".{ext}"
+            for raw_ext in pathext_raw.split(os.pathsep)
+            for ext in (raw_ext.strip().upper(),)
+            if ext
+        ]
+        if not pathext_list:
+            pathext_list = [".COM", ".EXE", ".BAT", ".CMD"]
+        pathext_set = frozenset(pathext_list)
+        if os.path.splitext(resolved)[1].upper() not in pathext_set:
+            resolved_dir = os.path.dirname(resolved)
+            for candidate_path in (resolved_dir, search_path):
+                if not candidate_path:
+                    continue
+                for ext in pathext_list:
+                    candidate = shutil.which(f"{npm_bin}{ext}", path=candidate_path)
+                    if candidate:
+                        return candidate
+    if not resolved:
+        raise ValidationError(
+            f"failed to resolve npm binary {npm_bin!r} on PATH"
+        )
+    return resolved
+
+
 def fetch_npm_view_json(npm_bin, pkg_name, version, registry, empty_npmrc, child_env, retries, retry_delay):
+    resolved_npm_bin = resolve_npm_bin(npm_bin, child_env)
     pkg_spec = f"{pkg_name}@{version}"
     cmd = [
-        npm_bin,
+        resolved_npm_bin,
         "view",
         pkg_spec,
         "--json",
@@ -456,6 +520,7 @@ def fetch_npm_view_json(npm_bin, pkg_name, version, registry, empty_npmrc, child
                 env=child_env,
                 timeout=NPM_VIEW_TIMEOUT_SECONDS,
                 check=False,
+                shell=False,
             )
         except subprocess.TimeoutExpired as exc:
             if attempt < retries:
@@ -472,7 +537,7 @@ def fetch_npm_view_json(npm_bin, pkg_name, version, registry, empty_npmrc, child
             ) from exc
         except OSError as exc:
             raise ValidationError(
-                f"{pkg_spec}: failed to execute npm binary {npm_bin!r}: {exc}"
+                f"{pkg_spec}: failed to execute npm binary {resolved_npm_bin!r}: {exc}"
             ) from exc
 
         if proc.returncode == 0:
@@ -612,24 +677,21 @@ def verify_registry_record(entry, version, raw_stdout):
                 f"got {opt_deps!r}"
             )
 
-    # 10. For platform packages: verify os/cpu arrays when present as non-empty strings in manifest.
+    # 10. For platform packages: unconditionally verify canonical os/cpu arrays.
     if entry["role"] == "platform":
-        expected_os = entry.get("os")
-        expected_cpu = entry.get("cpu")
-        if (
-            isinstance(expected_os, str)
-            and expected_os != ""
-            and isinstance(expected_cpu, str)
-            and expected_cpu != ""
-        ):
-            if rec.get("os") != [expected_os]:
-                raise ValidationError(
-                    f"{pkg_spec}: os mismatch: expected {[expected_os]!r}, got {rec.get('os')!r}"
-                )
-            if rec.get("cpu") != [expected_cpu]:
-                raise ValidationError(
-                    f"{pkg_spec}: cpu mismatch: expected {[expected_cpu]!r}, got {rec.get('cpu')!r}"
-                )
+        if pkg_name not in EXPECTED_PLATFORM_OS_CPU:
+            raise ValidationError(
+                f"{pkg_spec}: unexpected platform package {pkg_name!r}"
+            )
+        expected_os, expected_cpu = EXPECTED_PLATFORM_OS_CPU[pkg_name]
+        if rec.get("os") != [expected_os]:
+            raise ValidationError(
+                f"{pkg_spec}: os mismatch: expected {[expected_os]!r}, got {rec.get('os')!r}"
+            )
+        if rec.get("cpu") != [expected_cpu]:
+            raise ValidationError(
+                f"{pkg_spec}: cpu mismatch: expected {[expected_cpu]!r}, got {rec.get('cpu')!r}"
+            )
 
 
 def main(argv):
@@ -637,6 +699,7 @@ def main(argv):
     version = cfg["version"]
     packages = load_and_validate_manifest(cfg["manifest"], version)
     child_env = build_clean_child_env()
+    resolved_npm_bin = resolve_npm_bin(cfg["npm_bin"], child_env)
 
     empty_npmrc = None
     try:
@@ -655,7 +718,7 @@ def main(argv):
 
         for entry in packages:
             raw_stdout = fetch_npm_view_json(
-                npm_bin=cfg["npm_bin"],
+                npm_bin=resolved_npm_bin,
                 pkg_name=entry["name"],
                 version=version,
                 registry=cfg["registry"],
