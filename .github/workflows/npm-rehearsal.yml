@@ -1156,27 +1156,30 @@ jobs:
               );
               console.log('Verified npm global install, validate, and exit code 2 passthrough.');
 
-              // 2) npm global install with --omit=optional diagnostic check
-              const omitPrefix = path.join(RUNNER_TEMP, 'e2e-npm-omit-prefix');
+              // 2) npm isolated local project install with --omit=optional diagnostic check
+              const omitProject = path.join(RUNNER_TEMP, 'e2e-npm-omit-project');
               const omitCache = path.join(RUNNER_TEMP, 'e2e-npm-omit-cache');
-              fs.rmSync(omitPrefix, { recursive: true, force: true });
-              fs.mkdirSync(omitPrefix, { recursive: true });
+              fs.rmSync(omitProject, { recursive: true, force: true });
+              fs.rmSync(omitCache, { recursive: true, force: true });
+              fs.mkdirSync(omitProject, { recursive: true });
               fs.mkdirSync(omitCache, { recursive: true });
+              fs.writeFileSync(
+                path.join(omitProject, 'package.json'),
+                `${JSON.stringify({ name: 'rehearsal-omit', version: '1.0.0', private: true }, null, 2)}\n`,
+                'utf8'
+              );
 
               const omitInstallRes = runNpm(
                 [
                   'install',
-                  '-g',
                   'upstroke',
                   '--omit=optional',
                   '--ignore-scripts',
                   '--registry',
                   REGISTRY_URL,
-                  '--prefix',
-                  omitPrefix,
                 ],
                 {
-                  cwd: omitPrefix,
+                  cwd: omitProject,
                   env: buildIsolatedEnv({
                     npm_config_cache: omitCache,
                     npm_config_userconfig: emptyNpmrc,
@@ -1186,10 +1189,10 @@ jobs:
                   }),
                 }
               );
-              assertSuccess('npm install -g upstroke --omit=optional', omitInstallRes);
+              assertSuccess('npm install upstroke --omit=optional', omitInstallRes);
 
               const omitBin = findInstalledUpstroke(
-                IS_WIN32 ? [omitPrefix, path.join(omitPrefix, 'bin')] : [path.join(omitPrefix, 'bin'), omitPrefix],
+                [path.join(omitProject, 'node_modules', '.bin')],
                 'npm (--omit=optional)'
               );
               const omitRunRes = runExecutable(omitBin, ['--version'], {
