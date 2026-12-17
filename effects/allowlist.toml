@@ -47,7 +47,92 @@ packet = "effect_site_inventory.mechanism (2): named first in the funnel-module 
 review = """
 Every effect is issued inside a `funnel` call taking an `EffectSiteId` by value \
 (Worktree/Snapshot/Ref/Object groups, `FunnelGroup::module()`), and no public \
-function returns a `File`, an `OpenOptions` or a `Command`."""
+function returns a `File`, an `OpenOptions` or a `Command`. This file holds \
+the Git subprocess builders (`command`, `read_only_command`, `update_ref`), \
+the shared private removal/destination/directory-sync helpers, and the module \
+facade; the domain funnel bodies live in the five reviewed production child \
+modules listed directly below, while the pure/read-only production children \
+carry `#![forbid(...)]` and take no allowlist row."""
+
+[[funnel]]
+path = "src/workspace_manager/root.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Worktree.CreateExecutionRoot` and `Worktree.RemoveExecutionRoot` funnel bodies declared by src/workspace_manager.rs"
+review = """
+R18 execution-root creation and removal funnels extracted mechanically from \
+`src/workspace_manager.rs` with attributes of their own in the same commit \
+(never inheriting the parent's allow). THE ALLOWANCE IS STRICTLY NARROWER THAN \
+THE PARENT: only `clippy::disallowed_methods` is allowed, covering the six \
+filesystem directory calls (`fs::create_dir_all` 3, `fs::create_dir` 1, \
+`fs::remove_dir` 2) inside `funnel(hooks, WorktreeSite::{CreateExecutionRoot, \
+RemoveExecutionRoot}, ...)`. Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle \
+is returned."""
+
+[[funnel]]
+path = "src/workspace_manager/intents.rs"
+allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the durable slot-intent funnel bodies declared by src/workspace_manager.rs"
+review = """
+Durable intent write, removal, staging-leftover removal, and intent \
+enumeration/reclaim extracted mechanically from `src/workspace_manager.rs` \
+with attributes of their own in the same commit. THE ALLOWANCE IS NOT WIDER \
+THAN THE PARENT: `clippy::disallowed_methods` covers the private staged-write \
+and removal primitives (`fs::create_dir_all` 1, `Write::write_all` 1, \
+`util::fsync_file` 1, `fs::rename` 1, `fs::remove_file` 3), and \
+`clippy::disallowed_types` covers the single `fs::OpenOptions` inside private \
+`write_synced` (which creates an exclusive staging file and closes it before \
+rename). Every write and removal runs inside `funnel(hooks, site, ...)` taking \
+a Worktree or Snapshot intent site by value. `clippy::disallowed_macros` is \
+forbidden at file scope, no `Command` or socket is constructed here, and no \
+writable handle is returned."""
+
+[[funnel]]
+path = "src/workspace_manager/worktree_ops.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the detached worktree and snapshot funnel bodies declared by src/workspace_manager.rs"
+review = """
+Detached linked-worktree add/verify/remove and exact-snapshot add/remove \
+funnels extracted mechanically from `src/workspace_manager.rs` with attributes \
+of their own in the same commit. THE ALLOWANCE IS STRICTLY NARROWER THAN THE \
+PARENT: only `clippy::disallowed_methods` is allowed, covering \
+`fs::create_dir_all` (1 in `add_worktree`), `fs::remove_file` (1 in \
+`remove_bound`), `fs::remove_dir` (1 in `remove_bound`), and `util::fsync_dir` \
+(2 in private `sync_checkout_removed` and `sync_slot_directory_absent`), every \
+one issued inside a `funnel`/`funnel_lending` call taking a Worktree or \
+Snapshot site by value. Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle \
+is returned."""
+
+[[funnel]]
+path = "src/workspace_manager/refs.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the Ref.* funnel bodies declared by src/workspace_manager.rs"
+review = """
+INV-17 engine ref transition funnels (`create_ref_zero_old`, \
+`compare_and_swap_ref`, `delete_ref_expected_old`) and read-only ref checks \
+extracted mechanically from `src/workspace_manager.rs` with attributes of \
+their own in the same commit. THE ALLOWANCE IS STRICTLY NARROWER THAN THE \
+PARENT: only `clippy::disallowed_methods` is allowed, covering the single \
+`fs::remove_file` in private `reclaim_own_ref_lock`, called solely inside \
+`funnel(hooks, EffectSiteId::Ref(site), ...)` taking `RefSite` by value. \
+Both `clippy::disallowed_types` and `clippy::disallowed_macros` are forbidden \
+at file scope. No writable handle is returned."""
+
+[[funnel]]
+path = "src/workspace_manager/objects.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the Object.* funnel bodies declared by src/workspace_manager.rs"
+review = """
+Object-group creation funnels (`candidate_stage`, `candidate_write_tree`, \
+`snapshot_commit_tree`, `candidate_commit_tree`, `proposal_cherry_pick`, \
+`repair_materialize`) extracted mechanically from `src/workspace_manager.rs` \
+with attributes of their own in the same commit. THE ALLOWANCE IS STRICTLY \
+NARROWER THAN THE PARENT: only `clippy::disallowed_methods` is allowed, \
+covering the single `fs::remove_file` in private `clear_pick_state`, called \
+solely inside `funnel(hooks, EffectSiteId::Object(ObjectSite::RepairMaterialize), \
+...)`. Both `clippy::disallowed_types` and `clippy::disallowed_macros` are \
+forbidden at file scope. No writable handle is returned."""
 
 [[funnel]]
 path = "src/workspace_manager/fixture.rs"

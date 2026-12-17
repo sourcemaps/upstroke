@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 258
 reviewed_sha: 2b048a672a51ff681d19ec7bcc369c07e252b6cd
-location: src/workspace_manager.rs:4634
+location: src/workspace_manager/inspect.rs:1045
 provenance: introduced_by_feature
 first_bad: G4-TEMP-OBJECT-FANOUT-UNSCANNED — the widening that closes it is what makes the predicate see a sibling's ordinary fan-out write; the root-and-pack scan already saw a sibling's streamed root write and its pack writes, and the class it joins is `unreachable_objects`'s, which has read the whole shared store since it was written
 guard: `temporary_object_files`' doc states the property and its precedent; no test constructs a sibling's in-flight write, because the property is a design question (row 10 / R27), not a defect a test can close

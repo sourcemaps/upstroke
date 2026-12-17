@@ -5,7 +5,7 @@ disposition: deferred
 category: docs-contract
 pr: 120
 reviewed_sha: 62816dd4f3263e8dd252b009d3b0a6c999e5e9cc
-location: src/workspace_manager.rs:1836
+location: src/workspace_manager/refs.rs:35
 provenance: introduced_by_feature
 first_bad: be57a33 (the runner's walk); e4bf5dc and 61398c6 (the two named before)
 guard: deferred by owner direction (P3 and lower recorded): every parent # Errors list is rewritten in the parent's sweep, standards/SWEEP.md queue row…

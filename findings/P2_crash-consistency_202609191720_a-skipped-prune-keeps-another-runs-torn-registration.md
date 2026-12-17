@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 308
 reviewed_sha: b3a8dbfe408478aaab3f7d192ad95be46a9a18c0
-location: src/workspace_manager.rs:2821
+location: src/workspace_manager/worktree_ops.rs:411
 provenance: fix_regression
 first_bad: PR5-RD-002
 guard: the owner's policy for a registration no run of this process can attribute (`RESIDUE-UNBINDABLE-TASK-REGISTRATION-HAS-NO-DESIGN-SENTENCE`), taken up with it; until then the operator's removal `design/15` documents

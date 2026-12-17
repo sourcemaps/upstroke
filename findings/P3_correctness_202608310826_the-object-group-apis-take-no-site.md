@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 5
 reviewed_sha:
-location: src/workspace_manager.rs:3256, src/rundir/tests.rs:3763, src/engine/topology/attempt.rs:496
+location: src/workspace_manager/objects.rs:261, src/rundir/tests.rs:3763, src/engine/topology/attempt.rs:496
 provenance: undetermined
 first_bad:
 guard: project owner

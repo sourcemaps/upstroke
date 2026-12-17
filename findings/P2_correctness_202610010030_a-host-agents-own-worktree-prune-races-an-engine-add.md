@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 327
 reviewed_sha: 1fe988cd140dab27731206db4812ab2a927618b7
-location: src/workspace_manager.rs:1596
+location: src/workspace_manager/registry.rs:78
 provenance: introduced_by_feature
 first_bad: 1e0cd0fe9af7f440f0abcb5005694ba20e33114d
 guard: PR12, the slice that lets a production run go above max_parallel = 1 — before a host-runner agent runs beside another pipeline of its run

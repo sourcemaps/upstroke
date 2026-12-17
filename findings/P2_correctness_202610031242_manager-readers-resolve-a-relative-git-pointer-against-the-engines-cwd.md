@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 329
 reviewed_sha: 8df424364809c99fe1b8098ac71918815133d8e7
-location: src/workspace_manager.rs:5096
+location: src/workspace_manager/registration.rs:124
 provenance: pre_existing
 first_bad:
 guard: the change that implements closure 1's resolution rule (#329's record §8.4, item 1: a relative `gitdir:` line resolved against the checkout), applied to every existing reader of a checkout's `.git` pointer as well

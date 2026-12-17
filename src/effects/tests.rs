@@ -2250,21 +2250,56 @@ fn the_checked_in_funnel_module_record_states_where_the_bodies_are() {
     assert_eq!(
         disagreements,
         [
+            "Worktree.CreateExecutionRoot",
+            "Worktree.RemoveExecutionRoot",
+            "Worktree.WriteIntent",
+            "Worktree.Add",
+            "Worktree.Verify",
+            "Worktree.Remove",
+            "Worktree.RemoveIntent",
+            "Worktree.WriteStagingIntent",
+            "Worktree.AddStaging",
+            "Worktree.RemoveStaging",
+            "Worktree.RemoveStagingIntent",
+            "Snapshot.WriteIntent",
+            "Snapshot.Add",
+            "Snapshot.Remove",
+            "Snapshot.RemoveIntent",
+            "Ref.CreateIntegration",
+            "Ref.CompareAndSwapIntegration",
+            "Ref.CreateCandidates",
+            "Ref.DeleteCandidatesRef",
+            "Ref.PinCandidatePrepared",
+            "Ref.DeleteCandidatePin",
+            "Ref.PinPrepared",
+            "Ref.DeletePreparedPin",
+            "Object.CandidateStage",
+            "Object.CandidateWriteTree",
+            "Object.SnapshotCommitTree",
+            "Object.CandidateCommitTree",
+            "Object.ProposalCherryPick",
+            "Object.RepairMaterialize",
             "Answer.StageWrite",
             "Answer.PublishRename",
             "Answer.Ingest",
-            "Report.Write"
+            "Report.Write",
         ],
-        "the set of sites whose funnel bodies are not where the inventory says          moved. Each one is a claim a gate report carries about this tree."
+        "the set of sites whose funnel bodies are not where the inventory says \
+         moved. Each one is a claim a gate report carries about this tree."
     );
+    let sites_by_name: BTreeMap<String, EffectSiteId> = EffectSiteId::all()
+        .into_iter()
+        .map(|site| (site.name(), site))
+        .collect();
     for entry in parsed["disagreements"].as_array().expect("an array") {
-        let inventory_module = if entry["group"] == "Report" {
-            "src/util.rs"
-        } else {
-            "src/interaction.rs"
-        };
-        assert_eq!(entry["inventory_module"], inventory_module);
-        assert_eq!(entry["funnel_module"], "src/rundir.rs");
+        let name = entry["site"].as_str().expect("a site name");
+        let site = sites_by_name[name];
+        assert_eq!(entry["inventory_module"], site.module());
+        assert_eq!(entry["funnel_module"], artifacts::funnel_module(site));
+        assert_ne!(
+            entry["inventory_module"], entry["funnel_module"],
+            "disagreement entry {name} must record a genuine module difference"
+        );
     }
 }
 

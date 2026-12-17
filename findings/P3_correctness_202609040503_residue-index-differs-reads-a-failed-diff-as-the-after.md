@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 128
 reviewed_sha: 80843302a8367e607e54f181ef592c02ca5a089f
-location: src/workspace_manager.rs:3051
+location: src/workspace_manager/inspect.rs:1121
 provenance: pre_existing
 first_bad: 7a83e69
 guard: the repair is reverted at 59f2bd99c95c80f1a2a011a78ebe34b43fbf4555 on the coordinator's final instruction of 2026-09-04 15:35Z, after pass 3 found…
