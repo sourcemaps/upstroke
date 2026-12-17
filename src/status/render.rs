@@ -12,7 +12,9 @@ use crate::events::{
     LadderRetry, QuestionAttribution, ReviewPassOutcome, RunOutcome, TaskDeferred, TaskFailed,
 };
 use crate::ir::Answer;
-use crate::util::terminal::{TerminalLines, one_line};
+use crate::util::terminal::{
+    TerminalLines, display_run_id, non_shell_safe_resume_note, one_line, resume_command,
+};
 
 pub(super) fn render(status: &RunStatus) -> String {
     let report = status.report();
@@ -25,18 +27,31 @@ pub(super) fn render(status: &RunStatus) -> String {
             "state: running now (another process holds this run)"
         ));
     } else if status.interrupted_run() {
-        out.push(format_args!(
-            "state: interrupted — this run stopped without finishing{}. Continue it with:",
-            if status.interrupted > 0 {
-                format!(
-                    ", with {} attempt(s) cut off mid-flight",
-                    status.interrupted
-                )
-            } else {
-                String::new()
+        let cutoff = if status.interrupted > 0 {
+            format!(
+                ", with {} attempt(s) cut off mid-flight",
+                status.interrupted
+            )
+        } else {
+            String::new()
+        };
+        match resume_command(&status.run_id, "") {
+            Some(command) => {
+                out.push(format_args!(
+                    "state: interrupted — this run stopped without finishing{cutoff}. Continue it with:"
+                ));
+                out.push(format_args!("    {command}"));
             }
-        ));
-        out.push(format_args!("    upstroke resume {}", status.run_id));
+            None => {
+                out.push(format_args!(
+                    "state: interrupted — this run stopped without finishing{cutoff}."
+                ));
+                out.push(format_args!(
+                    "{}",
+                    non_shell_safe_resume_note(&status.run_id)
+                ));
+            }
+        }
     } else if status.held {
         out.push(format_args!(
             "state: another process holds this run (a resume, most likely)"
@@ -52,7 +67,7 @@ pub(super) fn render(status: &RunStatus) -> String {
     }
     out.push(format_args!(
         "transcripts: {}",
-        status.paths.private.display()
+        display_run_id(&status.paths.private.display().to_string())
     ));
     rendered.push_str(&out.into_string());
     rendered
@@ -62,7 +77,11 @@ pub(super) fn describe(event: &Event) -> String {
     let (at, zone) = clock_of(&event.ts).unwrap_or((event.ts.as_str(), ""));
     let body = match &event.body {
         EventBody::RunStarted { data } => {
-            format!("run {} started on {}", data.run_id, data.branch)
+            format!(
+                "run {} started on {}",
+                display_run_id(&data.run_id),
+                data.branch
+            )
         }
         EventBody::RunResumed { data } => {
             let mut line = format!(

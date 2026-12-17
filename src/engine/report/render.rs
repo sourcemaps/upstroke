@@ -11,17 +11,17 @@ impl RunReport {
         !self.questions_in_log
     }
 
-    pub(crate) fn budget_resume_command(run_id: &str) -> String {
-        format!("upstroke resume {run_id} --budget <usd>")
+    pub(crate) fn budget_resume_command(run_id: &str) -> Option<String> {
+        util::terminal::resume_command(run_id, " --budget <usd>")
     }
 
     pub(crate) fn budget_stop_resume_command(
         run_id: &str,
         stopped_at: Option<events::BudgetKind>,
-    ) -> String {
+    ) -> Option<String> {
         match stopped_at {
             Some(events::BudgetKind::Run) => Self::budget_resume_command(run_id),
-            Some(events::BudgetKind::Task) | None => format!("upstroke resume {run_id}"),
+            Some(events::BudgetKind::Task) | None => util::terminal::resume_command(run_id, ""),
         }
     }
 
@@ -43,7 +43,10 @@ impl RunReport {
 
     pub fn render(&self) -> String {
         let mut out = util::terminal::TerminalLines::default();
-        out.push(format_args!("run: {}", self.run_id));
+        out.push(format_args!(
+            "run: {}",
+            util::terminal::display_run_id(&self.run_id)
+        ));
         if self.switched_the_checkout() {
             out.push(format_args!(
                 "branch: {} (return with: git switch -)",
@@ -164,13 +167,15 @@ impl RunReport {
                      answers it"
                 ));
             } else {
+                let payloads = std::path::Path::new(".upstroke")
+                    .join("runs")
+                    .join(&self.run_id)
+                    .join("questions")
+                    .display()
+                    .to_string();
                 out.push(format_args!(
                     "  payloads: {}",
-                    std::path::Path::new(".upstroke")
-                        .join("runs")
-                        .join(&self.run_id)
-                        .join("questions")
-                        .display()
+                    util::terminal::display_run_id(&payloads)
                 ));
             }
         }
@@ -215,18 +220,32 @@ impl RunReport {
                         )
                     },
                 );
-                out.push(format_args!(
-                    "{stopped}. Committed tasks are on {}; raise the ceiling and continue with:",
-                    self.branch
-                ));
                 let kind = self.budget_stop.as_ref().map(|stop| stop.budget);
-                out.push(format_args!(
-                    "    {}",
-                    Self::budget_stop_resume_command(&self.run_id, kind)
-                ));
-                let note = Self::budget_stop_resume_note(kind);
-                if let Some(note) = note {
-                    out.push(format_args!("{note}"));
+                match Self::budget_stop_resume_command(&self.run_id, kind) {
+                    Some(command) => {
+                        out.push(format_args!(
+                            "{stopped}. Committed tasks are on {}; raise the ceiling and continue \
+                             with:",
+                            self.branch
+                        ));
+                        out.push(format_args!("    {command}"));
+                        if let Some(note) = Self::budget_stop_resume_note(kind) {
+                            out.push(format_args!("{note}"));
+                        }
+                    }
+                    None => {
+                        out.push(format_args!(
+                            "{stopped}. Committed tasks are on {}; raise the ceiling before \
+                             resuming.",
+                            self.branch
+                        ));
+                        let refusal = if self.questions_in_log {
+                            util::terminal::schema_4_non_shell_safe_resume_note(&self.run_id)
+                        } else {
+                            util::terminal::non_shell_safe_resume_note(&self.run_id)
+                        };
+                        out.push(format_args!("{refusal}"));
+                    }
                 }
             }
             RunOutcome::Parked => {

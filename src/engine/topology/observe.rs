@@ -251,17 +251,30 @@ impl Observed {
         out.push(format_args!(
             "log: schema 4, {} committed line(s) in {}",
             self.events.len(),
-            self.log.display()
+            crate::util::terminal::display_run_id(&self.log.display().to_string())
         ));
         if self.running {
             out.push(format_args!(
                 "state: running now (another process holds this run)"
             ));
         } else if report.outcome.is_none() {
-            out.push(format_args!(
-                "state: interrupted — this run stopped without finishing. Continue it with:"
-            ));
-            out.push(format_args!("    upstroke resume {}", self.run_id));
+            match crate::util::terminal::resume_command(&self.run_id, "") {
+                Some(command) => {
+                    out.push(format_args!(
+                        "state: interrupted — this run stopped without finishing. Continue it with:"
+                    ));
+                    out.push(format_args!("    {command}"));
+                }
+                None => {
+                    out.push(format_args!(
+                        "state: interrupted — this run stopped without finishing."
+                    ));
+                    out.push(format_args!(
+                        "{}",
+                        crate::util::terminal::schema_4_non_shell_safe_resume_note(&self.run_id)
+                    ));
+                }
+            }
         }
         if self.torn_tail > 0 {
             out.push(format_args!(
@@ -280,7 +293,7 @@ impl Observed {
         }
         out.push(format_args!(
             "transcripts: {}",
-            self.paths.private.display()
+            crate::util::terminal::display_run_id(&self.paths.private.display().to_string())
         ));
         rendered.push_str(&out.into_string());
         Ok(rendered)
@@ -319,7 +332,7 @@ impl Observed {
         let detail = match &event.body {
             TopologyEventBody::RunStarted { data } => format!(
                 " run {} (schema {}, {} runner)",
-                data.run_id,
+                crate::util::terminal::display_run_id(&data.run_id),
                 data.schema,
                 runner_kind(data.runner.kind)
             ),
