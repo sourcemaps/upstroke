@@ -1169,3 +1169,419 @@ jobs:
           # Fallback if you use a classic API token instead of Trusted
           # Publishing: drop the auth step above and set this from a secret —
           # CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  homebrew:
+    name: Release / Homebrew tap PR
+    needs: [verify, github-release]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' &&
+      !contains(needs.verify.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    environment: homebrew
+    steps:
+      - name: Checkout sourcemaps/upstroke
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify Homebrew tap token presence
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if ! [ -n "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "missing required secret HOMEBREW_TAP_TOKEN in homebrew environment" >&2
+            exit 1
+          fi
+
+      - id: verify-digests
+        name: Verify immutable release and Unix archive digests
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF_NAME" != "v${RELEASE_VERSION}" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match verified version v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+
+          gh release verify "$GITHUB_REF_NAME"
+          release_json="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"
+          printf '%s' "$release_json" | \
+            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"
+
+          rm -rf "$RUNNER_TEMP/hb-assets"
+          mkdir -p "$RUNNER_TEMP/hb-assets"
+          gh release download "$GITHUB_REF_NAME" \
+            --dir "$RUNNER_TEMP/hb-assets" \
+            --pattern 'upstroke-aarch64-apple-darwin.tar.gz' \
+            --pattern 'upstroke-x86_64-apple-darwin.tar.gz' \
+            --pattern 'upstroke-aarch64-unknown-linux-musl.tar.gz' \
+            --pattern 'upstroke-x86_64-unknown-linux-musl.tar.gz'
+
+          for entry in \
+            "darwin_arm64:upstroke-aarch64-apple-darwin.tar.gz" \
+            "darwin_x64:upstroke-x86_64-apple-darwin.tar.gz" \
+            "linux_arm64:upstroke-aarch64-unknown-linux-musl.tar.gz" \
+            "linux_x64:upstroke-x86_64-unknown-linux-musl.tar.gz"; do
+            key="${entry%%:*}"
+            asset="${entry#*:}"
+            if [[ ! -f "$RUNNER_TEMP/hb-assets/$asset" ]]; then
+              echo "missing downloaded release asset: $RUNNER_TEMP/hb-assets/$asset" >&2
+              exit 1
+            fi
+            gh release verify-asset "$GITHUB_REF_NAME" "$RUNNER_TEMP/hb-assets/$asset"
+            local_sha="$(sha256sum "$RUNNER_TEMP/hb-assets/$asset" | awk '{print $1}')"
+            matches="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
+            if [[ "$matches" != "1" ]]; then
+              echo "expected exactly 1 release asset named $asset, found $matches" >&2
+              exit 1
+            fi
+            rest_digest="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // ""')"
+            if [[ "$rest_digest" != sha256:* ]]; then
+              echo "release asset $asset REST digest missing sha256: prefix: $rest_digest" >&2
+              exit 1
+            fi
+            expected_sha="${rest_digest#sha256:}"
+            if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset REST digest is not 64 lowercase hex characters: $expected_sha" >&2
+              exit 1
+            fi
+            if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset local sha256sum is not 64 lowercase hex characters: $local_sha" >&2
+              exit 1
+            fi
+            if [[ "$local_sha" != "$expected_sha" ]]; then
+              echo "release asset $asset SHA-256 mismatch: local=$local_sha rest=$expected_sha" >&2
+              exit 1
+            fi
+            echo "${key}=${local_sha}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Render and syntax-check Formula/upstroke.rb
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          SHA256_DARWIN_ARM64: ${{ steps.verify-digests.outputs.darwin_arm64 }}
+          SHA256_DARWIN_X64: ${{ steps.verify-digests.outputs.darwin_x64 }}
+          SHA256_LINUX_ARM64: ${{ steps.verify-digests.outputs.linux_arm64 }}
+          SHA256_LINUX_X64: ${{ steps.verify-digests.outputs.linux_x64 }}
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/upstroke.rb"
+          python3 packaging/homebrew/render-formula.py \
+            --version "$RELEASE_VERSION" \
+            --sha256-darwin-arm64 "$SHA256_DARWIN_ARM64" \
+            --sha256-darwin-x64 "$SHA256_DARWIN_X64" \
+            --sha256-linux-arm64 "$SHA256_LINUX_ARM64" \
+            --sha256-linux-x64 "$SHA256_LINUX_X64" \
+            --output "$RUNNER_TEMP/upstroke.rb"
+          ruby -c "$RUNNER_TEMP/upstroke.rb"
+
+      - name: Checkout sourcemaps/homebrew-tap
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: sourcemaps/homebrew-tap
+          path: .homebrew-tap-work
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          persist-credentials: false
+
+      - name: Open or update Homebrew tap release PR
+        working-directory: .homebrew-tap-work
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p Formula
+          if [[ -L Formula/upstroke.rb ]]; then
+            echo "refusing to overwrite symlink Formula/upstroke.rb" >&2
+            exit 1
+          fi
+          cp "$RUNNER_TEMP/upstroke.rb" Formula/upstroke.rb
+          chmod 0644 Formula/upstroke.rb
+
+          if git ls-files --error-unmatch Formula/upstroke.rb >/dev/null 2>&1 \
+            && git diff --quiet -- Formula/upstroke.rb; then
+            {
+              echo "### Homebrew tap update (no-op)"
+              echo ""
+              echo "\`Formula/upstroke.rb\` on \`sourcemaps/homebrew-tap\` is already up to date for \`v${RELEASE_VERSION}\`."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "release/v${RELEASE_VERSION}"
+          git add Formula/upstroke.rb
+          git commit -m "upstroke v${RELEASE_VERSION}"
+
+          auth_header="$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth_header}" \
+            git push --force origin "HEAD:refs/heads/release/v${RELEASE_VERSION}"
+          unset auth_header
+
+          existing_pr="$(gh pr list \
+            --repo sourcemaps/homebrew-tap \
+            --head "release/v${RELEASE_VERSION}" \
+            --state open \
+            --json url \
+            --jq '.[0].url // ""')"
+          if [[ -n "$existing_pr" ]]; then
+            pr_url="$existing_pr"
+            pr_action="Updated existing PR"
+          else
+            pr_url="$(gh pr create \
+              --repo sourcemaps/homebrew-tap \
+              --head "release/v${RELEASE_VERSION}" \
+              --title "upstroke v${RELEASE_VERSION}" \
+              --body "Automated Homebrew formula update for upstroke v${RELEASE_VERSION} (verified against immutable GitHub Release \`v${RELEASE_VERSION}\`).")"
+            pr_action="Opened PR"
+          fi
+
+          {
+            echo "### Homebrew tap update"
+            echo ""
+            echo "${pr_action}: ${pr_url}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  winget-manifests:
+    name: Release / winget manifests
+    needs: [verify, github-release]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.UPSTROKE_WINGET_PUBLISH == 'true' &&
+      !contains(needs.verify.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout sourcemaps/upstroke
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - id: verify-digest
+        name: Verify immutable release and Windows archive digest
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF_NAME" != "v${RELEASE_VERSION}" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match verified version v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+
+          gh release verify "$GITHUB_REF_NAME"
+          release_json="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"
+          printf '%s' "$release_json" | \
+            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"
+
+          rm -rf "$RUNNER_TEMP/wg-assets"
+          mkdir -p "$RUNNER_TEMP/wg-assets"
+          asset="upstroke-x86_64-pc-windows-msvc.zip"
+          gh release download "$GITHUB_REF_NAME" \
+            --dir "$RUNNER_TEMP/wg-assets" \
+            --pattern "$asset"
+
+          if [[ ! -f "$RUNNER_TEMP/wg-assets/$asset" ]]; then
+            echo "missing downloaded release asset: $RUNNER_TEMP/wg-assets/$asset" >&2
+            exit 1
+          fi
+          gh release verify-asset "$GITHUB_REF_NAME" "$RUNNER_TEMP/wg-assets/$asset"
+          local_sha="$(sha256sum "$RUNNER_TEMP/wg-assets/$asset" | awk '{print $1}')"
+          matches="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
+          if [[ "$matches" != "1" ]]; then
+            echo "expected exactly 1 release asset named $asset, found $matches" >&2
+            exit 1
+          fi
+          rest_digest="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // ""')"
+          if [[ "$rest_digest" != sha256:* ]]; then
+            echo "release asset $asset REST digest missing sha256: prefix: $rest_digest" >&2
+            exit 1
+          fi
+          expected_sha="${rest_digest#sha256:}"
+          if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "release asset $asset REST digest is not 64 lowercase hex characters: $expected_sha" >&2
+            exit 1
+          fi
+          if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "release asset $asset local sha256sum is not 64 lowercase hex characters: $local_sha" >&2
+            exit 1
+          fi
+          if [[ "$local_sha" != "$expected_sha" ]]; then
+            echo "release asset $asset SHA-256 mismatch: local=$local_sha rest=$expected_sha" >&2
+            exit 1
+          fi
+          echo "windows_x64=${local_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Render winget manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          WIN_SHA: ${{ steps.verify-digest.outputs.windows_x64 }}
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/winget-out"
+          python3 packaging/winget/render-manifests.py \
+            --version "$RELEASE_VERSION" \
+            --sha256-windows-x64 "$WIN_SHA" \
+            --output-dir "$RUNNER_TEMP/winget-out/manifests/s/sourcemaps/upstroke/$RELEASE_VERSION"
+
+      - name: Validate rendered winget manifests
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          WIN_SHA: ${{ steps.verify-digest.outputs.windows_x64 }}
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/winget-out/manifests/s/sourcemaps/upstroke/$RELEASE_VERSION" "$RELEASE_VERSION" "$WIN_SHA" <<'PY'
+          import pathlib
+          import re
+          import sys
+          import yaml
+
+          manifest_dir = pathlib.Path(sys.argv[1])
+          release_version = sys.argv[2]
+          expected_sha_upper = sys.argv[3].upper()
+
+          expected_files = (
+              "sourcemaps.upstroke.yaml",
+              "sourcemaps.upstroke.locale.en-US.yaml",
+              "sourcemaps.upstroke.installer.yaml",
+          )
+          actual_files = sorted(p.name for p in manifest_dir.iterdir())
+          if actual_files != sorted(expected_files):
+              raise SystemExit(f"unexpected manifest files: {actual_files!r}")
+
+          docs = {}
+          for name in expected_files:
+              raw = (manifest_dir / name).read_bytes()
+              if b"\r" in raw:
+                  raise SystemExit(f"{name}: contains CR byte")
+              doc = yaml.safe_load(raw.decode("utf-8"))
+              if not isinstance(doc, dict):
+                  raise SystemExit(f"{name}: expected YAML mapping, got {type(doc).__name__}")
+              if doc.get("PackageIdentifier") != "sourcemaps.upstroke":
+                  raise SystemExit(f"{name}: bad PackageIdentifier {doc.get('PackageIdentifier')!r}")
+              if doc.get("PackageVersion") != release_version:
+                  raise SystemExit(f"{name}: bad PackageVersion {doc.get('PackageVersion')!r}")
+              if doc.get("ManifestVersion") != "1.9.0":
+                  raise SystemExit(f"{name}: bad ManifestVersion {doc.get('ManifestVersion')!r}")
+              docs[name] = doc
+
+          version_doc = docs["sourcemaps.upstroke.yaml"]
+          if version_doc.get("DefaultLocale") != "en-US" or version_doc.get("ManifestType") != "version":
+              raise SystemExit(f"sourcemaps.upstroke.yaml: unexpected metadata {version_doc!r}")
+
+          locale_doc = docs["sourcemaps.upstroke.locale.en-US.yaml"]
+          if (
+              locale_doc.get("PackageLocale") != "en-US"
+              or locale_doc.get("ManifestType") != "defaultLocale"
+              or locale_doc.get("License") != "Apache-2.0"
+          ):
+              raise SystemExit(f"sourcemaps.upstroke.locale.en-US.yaml: unexpected metadata {locale_doc!r}")
+
+          installer_doc = docs["sourcemaps.upstroke.installer.yaml"]
+          if installer_doc.get("ManifestType") != "installer":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad ManifestType {installer_doc.get('ManifestType')!r}"
+              )
+          if installer_doc.get("InstallerType") != "zip":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad InstallerType {installer_doc.get('InstallerType')!r}"
+              )
+          if installer_doc.get("NestedInstallerType") != "portable":
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: bad NestedInstallerType {installer_doc.get('NestedInstallerType')!r}"
+              )
+          nested = installer_doc.get("NestedInstallerFiles")
+          if nested != [{"RelativeFilePath": "upstroke.exe", "PortableCommandAlias": "upstroke"}]:
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad NestedInstallerFiles {nested!r}")
+          installers = installer_doc.get("Installers")
+          if not isinstance(installers, list) or len(installers) != 1 or not isinstance(installers[0], dict):
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad Installers {installers!r}")
+          entry = installers[0]
+          sha_val = entry.get("InstallerSha256")
+          if not isinstance(sha_val, str) or not re.fullmatch(r"[0-9A-F]{64}", sha_val):
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: InstallerSha256 must be 64 uppercase hex, got {sha_val!r}"
+              )
+          if sha_val != expected_sha_upper:
+              raise SystemExit(
+                  f"sourcemaps.upstroke.installer.yaml: InstallerSha256 {sha_val!r} != {expected_sha_upper!r}"
+              )
+          expected_url = (
+              f"https://github.com/sourcemaps/upstroke/releases/download/"
+              f"v{release_version}/upstroke-x86_64-pc-windows-msvc.zip"
+          )
+          if entry.get("Architecture") != "x64" or entry.get("InstallerUrl") != expected_url:
+              raise SystemExit(f"sourcemaps.upstroke.installer.yaml: bad installer entry {entry!r}")
+          PY
+
+      - name: Upload winget manifests artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: winget-manifests-v${{ needs.verify.outputs.version }}
+          path: ${{ runner.temp }}/winget-out
+          if-no-files-found: error
+
+      - name: Write local winget submission instructions
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### winget manifests for v${RELEASE_VERSION}"
+            echo ""
+            echo "Artifact: \`winget-manifests-v${RELEASE_VERSION}\`"
+            echo ""
+            echo "This job is 100% secretless. Submit the verified manifests to \`microsoft/winget-pkgs\` from your local Windows machine:"
+            echo ""
+            echo '```powershell'
+            echo "# 1. Download the workflow artifact"
+            echo "gh run download ${RUN_ID} --repo sourcemaps/upstroke --name winget-manifests-v${RELEASE_VERSION} --dir winget-manifests"
+            echo ""
+            echo "# 2. Validate locally on Windows with winget"
+            echo "winget validate --manifest winget-manifests/manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo ""
+            echo "# 3. Copy manifests into your local microsoft/winget-pkgs fork"
+            echo "cd path\\to\\winget-pkgs"
+            echo "git checkout master"
+            echo "git pull upstream master"
+            echo "git checkout -b sourcemaps-upstroke-${RELEASE_VERSION}"
+            echo "New-Item -ItemType Directory -Force -Path manifests/s/sourcemaps/upstroke/${RELEASE_VERSION} | Out-Null"
+            echo "Copy-Item -Path path\\to\\winget-manifests/manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}/* -Destination manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}/"
+            echo "winget validate --manifest manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo "git add manifests/s/sourcemaps/upstroke/${RELEASE_VERSION}"
+            echo "git commit -m \"New version: sourcemaps.upstroke version ${RELEASE_VERSION}\""
+            echo "git push -u origin sourcemaps-upstroke-${RELEASE_VERSION}"
+            echo ""
+            echo "# 4. Open PR against microsoft/winget-pkgs"
+            echo "gh pr create --repo microsoft/winget-pkgs --title \"New version: sourcemaps.upstroke version ${RELEASE_VERSION}\" --body \"Manifests generated and SHA-256 verified from immutable GitHub Release v${RELEASE_VERSION}.\""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
