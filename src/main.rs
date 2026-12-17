@@ -2585,4 +2585,689 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn capacity_serve_unix_subprocess_streams_warnings_enforces_cross_process_lock_and_handles_signals()
+     {
+        use std::ffi::OsString;
+        use std::io::BufReader;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::net::UnixStream;
+        use std::path::Path;
+        use std::process::{Child, Command as ProcessCommand, ExitStatus, Stdio};
+        use std::sync::mpsc::{self, RecvTimeoutError};
+        use std::time::Instant;
+
+        use upstroke::capacity::protocol;
+
+        const CHILD_MODE: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_MODE";
+        const CHILD_POOLS: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_POOLS";
+        const CHILD_DIR: &str = "UPSTROKE_CAPACITY_SERVE_SUBPROC_DIR";
+        const MODE_SERVE: &str = "serve";
+        const MODE_DOT_DIR: &str = "dot-dir";
+        const TEST_EXACT_NAME: &str = "tests::capacity_serve_unix_subprocess_streams_warnings_enforces_cross_process_lock_and_handles_signals";
+        const TORN_LOG_TAIL: &[u8] = br#"{"log_version":1,"kind":"asked","torn""#;
+
+        fn query_sigaction(sig: libc::c_int) -> libc::sigaction {
+            // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization is valid
+            // before passing it as the output buffer to `libc::sigaction`.
+            let mut current: libc::sigaction = unsafe { std::mem::zeroed() };
+            // SAFETY: passing a null new-action pointer queries the current disposition
+            // without modifying it, writing into the aligned stack `current` struct.
+            let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut current) };
+            assert_eq!(
+                rc,
+                0,
+                "querying sigaction for signal {sig} failed: {}",
+                std::io::Error::last_os_error()
+            );
+            current
+        }
+
+        fn install_sig_ign(sig: libc::c_int) {
+            // SAFETY: `libc::sigaction` is a C POD struct; zero-initialization is valid
+            // before initializing `sa_sigaction` and `sa_mask`.
+            let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+            action.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: `action.sa_mask` is a valid aligned stack-owned `libc::sigset_t`.
+            let empty_rc = unsafe { libc::sigemptyset(std::ptr::from_mut(&mut action.sa_mask)) };
+            assert_eq!(
+                empty_rc,
+                0,
+                "sigemptyset failed: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: `action` carries `SIG_IGN` with an initialized empty signal mask.
+            let rc = unsafe { libc::sigaction(sig, &action, std::ptr::null_mut()) };
+            assert_eq!(
+                rc,
+                0,
+                "installing SIG_IGN on signal {sig} failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        if let Some(mode) = std::env::var_os(CHILD_MODE) {
+            if mode == MODE_SERVE {
+                install_sig_ign(libc::SIGINT);
+                install_sig_ign(libc::SIGTERM);
+                let before_int = query_sigaction(libc::SIGINT);
+                let before_term = query_sigaction(libc::SIGTERM);
+                assert_eq!(before_int.sa_sigaction, libc::SIG_IGN);
+                assert_eq!(before_term.sa_sigaction, libc::SIG_IGN);
+
+                let pools = std::env::var_os(CHILD_POOLS).expect("child pools env");
+                let serve_dir = std::env::var_os(CHILD_DIR).expect("child dir env");
+                let cli = Cli::try_parse_from([
+                    OsString::from("upstroke"),
+                    OsString::from("capacity"),
+                    OsString::from("serve"),
+                    OsString::from("--pools"),
+                    pools,
+                    OsString::from("--dir"),
+                    serve_dir,
+                ])
+                .expect("parse capacity serve cli");
+                let code = dispatch(cli.command, || Ok(()))
+                    .expect("production capacity serve dispatch must exit cleanly on signal");
+                assert_eq!(code, ExitCode::SUCCESS);
+
+                let after_int = query_sigaction(libc::SIGINT);
+                let after_term = query_sigaction(libc::SIGTERM);
+                assert_eq!(
+                    after_int.sa_sigaction, before_int.sa_sigaction,
+                    "capacity serve must restore prior SIGINT handler on exit"
+                );
+                assert_eq!(
+                    after_term.sa_sigaction, before_term.sa_sigaction,
+                    "capacity serve must restore prior SIGTERM handler on exit"
+                );
+                std::process::exit(0);
+            }
+            if mode == MODE_DOT_DIR {
+                let pools = std::env::var_os(CHILD_POOLS).expect("child pools env");
+                let cli = Cli::try_parse_from([
+                    OsString::from("upstroke"),
+                    OsString::from("capacity"),
+                    OsString::from("serve"),
+                    OsString::from("--pools"),
+                    pools,
+                    OsString::from("--dir"),
+                    OsString::from("."),
+                ])
+                .expect("parse capacity serve dot-dir cli");
+                let code = report_exit(dispatch(cli.command, || Ok(())));
+                std::process::exit(i32::from(code.code()));
+            }
+            panic!("unexpected {CHILD_MODE} value: {mode:?}");
+        }
+
+        fn lock_type(kind: impl Into<libc::c_int>) -> libc::c_short {
+            kind.into() as libc::c_short
+        }
+
+        fn open_owned_dir(path: &Path) -> std::io::Result<std::fs::File> {
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+        }
+
+        struct OwnedTempDir {
+            path: PathBuf,
+            handle: std::fs::File,
+        }
+
+        impl OwnedTempDir {
+            fn create_short_private() -> Self {
+                let pid = std::process::id();
+                let candidates = [PathBuf::from("/tmp"), std::env::temp_dir()];
+                let mut last_error: Option<std::io::Error> = None;
+                for base in candidates {
+                    for _ in 0..8 {
+                        let id = upstroke::ulid::ulid();
+                        let suffix = id.get(id.len().saturating_sub(8)..).unwrap_or(id.as_str());
+                        let path = base.join(format!("cs-{pid}-{suffix}"));
+                        let mut builder = std::fs::DirBuilder::new();
+                        builder.mode(0o700);
+                        match builder.create(&path) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                                last_error = Some(err);
+                                continue;
+                            }
+                            Err(err) => {
+                                last_error = Some(err);
+                                break;
+                            }
+                        }
+                        let handle = match open_owned_dir(&path) {
+                            Ok(handle) => handle,
+                            Err(err) => {
+                                let _ = std::fs::remove_dir(&path);
+                                last_error = Some(err);
+                                break;
+                            }
+                        };
+                        if let Err(err) =
+                            handle.set_permissions(std::fs::Permissions::from_mode(0o700))
+                        {
+                            drop(handle);
+                            let _ = std::fs::remove_dir(&path);
+                            last_error = Some(err);
+                            break;
+                        }
+                        let mode = handle
+                            .metadata()
+                            .expect("stat newly created scratch root")
+                            .mode()
+                            & 0o7777;
+                        assert_eq!(
+                            mode,
+                            0o700,
+                            "scratch root {} must have exact mode 0700 after chmod",
+                            path.display()
+                        );
+                        return Self { path, handle };
+                    }
+                }
+                panic!("failed to create short private scratch directory: {last_error:?}");
+            }
+        }
+
+        impl Drop for OwnedTempDir {
+            fn drop(&mut self) {
+                let Ok(orig) = self.handle.metadata() else {
+                    return;
+                };
+                let Ok(current) = open_owned_dir(&self.path) else {
+                    return;
+                };
+                let Ok(cur) = current.metadata() else {
+                    return;
+                };
+                if orig.dev() == cur.dev() && orig.ino() == cur.ino() {
+                    let _ = std::fs::remove_dir_all(&self.path);
+                }
+            }
+        }
+
+        struct ChildGuard(Option<Child>);
+
+        impl ChildGuard {
+            fn new(child: Child) -> Self {
+                Self(Some(child))
+            }
+
+            fn id(&self) -> u32 {
+                self.0.as_ref().expect("live child guard").id()
+            }
+
+            fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
+                self.0.as_mut().expect("live child guard").try_wait()
+            }
+
+            fn kill_and_wait(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+
+            fn mark_exited(&mut self) {
+                let _ = self.0.take();
+            }
+        }
+
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                self.kill_and_wait();
+            }
+        }
+
+        fn drain_lines(rx: &mpsc::Receiver<String>, into: &mut Vec<String>) {
+            while let Ok(line) = rx.try_recv() {
+                into.push(line);
+            }
+        }
+
+        fn wait_for_exit(
+            child: &mut ChildGuard,
+            timeout: Duration,
+            label: &str,
+            rx: &mpsc::Receiver<String>,
+            observed: &mut Vec<String>,
+        ) -> ExitStatus {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    child.mark_exited();
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    child.kill_and_wait();
+                    drain_lines(rx, observed);
+                    panic!(
+                        "child timed out waiting to exit ({label}); stderr:\n{}",
+                        observed.concat()
+                    );
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn write_torn_log(log_path: &Path) {
+            let mut file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(log_path)
+                .expect("open torn serve.log");
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 0600 on serve.log");
+            file.write_all(TORN_LOG_TAIL)
+                .expect("write torn trailing line");
+            file.flush().expect("flush torn serve.log");
+        }
+
+        let scratch = OwnedTempDir::create_short_private();
+        let pools_path = scratch.path.join("p.toml");
+        std::fs::write(
+            &pools_path,
+            "[pools.main]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n",
+        )
+        .expect("write pools.toml");
+
+        let serve_dir = scratch.path.join("s");
+        let mut serve_dir_builder = std::fs::DirBuilder::new();
+        serve_dir_builder.mode(0o700);
+        serve_dir_builder
+            .create(&serve_dir)
+            .expect("create serve_dir");
+        std::fs::set_permissions(&serve_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 on serve_dir");
+        assert_eq!(
+            std::fs::metadata(&serve_dir)
+                .expect("stat serve_dir")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        let socket_path = serve_dir.join(capacity_serve::SOCKET_FILE_NAME);
+        assert!(
+            socket_path.as_os_str().as_encoded_bytes().len() <= 103,
+            "socket path `{}` ({} bytes) must fit macOS sun_path <= 103 bytes",
+            socket_path.display(),
+            socket_path.as_os_str().as_encoded_bytes().len()
+        );
+        let log_path = serve_dir.join("serve.log");
+        let test_exe = std::env::current_exe().expect("test binary path");
+
+        for (label, sig, work_id) in [
+            ("SIGTERM", libc::SIGTERM, "probe-term"),
+            ("SIGINT", libc::SIGINT, "probe-int"),
+        ] {
+            write_torn_log(&log_path);
+
+            let mut spawned = ProcessCommand::new(&test_exe)
+                .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+                .env(CHILD_MODE, MODE_SERVE)
+                .env(CHILD_POOLS, &pools_path)
+                .env(CHILD_DIR, &serve_dir)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn capacity serve child");
+            let stderr = spawned.stderr.take().expect("piped child stderr");
+            let mut child = ChildGuard::new(spawned);
+            let child_pid_u32 = child.id();
+            assert_ne!(
+                child_pid_u32,
+                std::process::id(),
+                "child must run in a distinct OS process"
+            );
+
+            let (stderr_tx, stderr_rx) = mpsc::channel::<String>();
+            let stderr_reader = std::thread::spawn(move || {
+                let mut reader = BufReader::new(stderr);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if stderr_tx.send(line).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut observed_stderr = Vec::new();
+            let connect_deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                if let Some(status) = child.try_wait().expect("try_wait") {
+                    child.mark_exited();
+                    let _ = stderr_reader.join();
+                    drain_lines(&stderr_rx, &mut observed_stderr);
+                    panic!(
+                        "capacity serve child exited early before socket became ready ({label}, \
+                         status={status}):\n{}",
+                        observed_stderr.concat()
+                    );
+                }
+                match UnixStream::connect(&socket_path) {
+                    Ok(stream) => break stream,
+                    Err(_) if Instant::now() < connect_deadline => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => {
+                        child.kill_and_wait();
+                        let _ = stderr_reader.join();
+                        drain_lines(&stderr_rx, &mut observed_stderr);
+                        panic!(
+                            "timed out waiting for capacity serve socket {} ({label}): {err}\n{}",
+                            socket_path.display(),
+                            observed_stderr.concat()
+                        );
+                    }
+                }
+            };
+
+            // Completing one protocol round-trip proves `serve.sock` is live and
+            // actively serving inside the poll loop, strictly after
+            // `install_signal_handlers` has armed SIGINT and SIGTERM.
+            let probe_req = protocol::Request::new(
+                protocol::Token::new(work_id).expect("valid work token"),
+                protocol::Token::new("implement").expect("valid class token"),
+                protocol::Candidates::new(vec![protocol::Candidate {
+                    agent: protocol::Token::new("claude-code").expect("valid agent token"),
+                    model: protocol::Name::of("claude-sonnet-5"),
+                }])
+                .expect("valid candidates"),
+                None,
+                None,
+            )
+            .expect("valid probe request");
+            let mut wire = probe_req.render();
+            wire.push('\n');
+            stream
+                .set_write_timeout(Some(Duration::from_secs(5)))
+                .expect("set probe write timeout");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("set probe read timeout");
+            if let Err(err) = stream
+                .write_all(wire.as_bytes())
+                .and_then(|()| stream.flush())
+            {
+                child.kill_and_wait();
+                let _ = stderr_reader.join();
+                drain_lines(&stderr_rx, &mut observed_stderr);
+                panic!(
+                    "failed writing probe request on {label}: {err}\n{}",
+                    observed_stderr.concat()
+                );
+            }
+            let mut reply = String::new();
+            let read_res = BufReader::new(&stream).read_line(&mut reply);
+            drop(stream);
+            let bytes_read = match read_res {
+                Ok(n) => n,
+                Err(err) => {
+                    child.kill_and_wait();
+                    let _ = stderr_reader.join();
+                    drain_lines(&stderr_rx, &mut observed_stderr);
+                    panic!(
+                        "failed reading probe reply on {label}: {err}\n{}",
+                        observed_stderr.concat()
+                    );
+                }
+            };
+            assert!(
+                bytes_read > 0 && reply.ends_with('\n'),
+                "expected newline-terminated reply from live server ({label}), got {reply:?}"
+            );
+            let answer = protocol::parse_answer(reply.trim_end_matches('\n').as_bytes())
+                .expect("parse probe answer");
+            assert!(
+                matches!(answer, protocol::Answer::Grant(_)),
+                "expected Grant reply from live server ({label}), got {answer:?}"
+            );
+
+            // End-to-end Finding #3 witness: live stderr warning arrives BEFORE any signal.
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "child must still be running before warning check ({label})"
+            );
+            let warning_deadline = Instant::now() + Duration::from_secs(5);
+            let mut saw_torn_warning = false;
+            while !saw_torn_warning {
+                let remaining = warning_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match stderr_rx.recv_timeout(remaining) {
+                    Ok(line) => {
+                        if line.contains("warning:")
+                            && line.contains("truncated torn trailing line")
+                        {
+                            saw_torn_warning = true;
+                        }
+                        observed_stderr.push(line);
+                    }
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            assert!(
+                child.try_wait().expect("try_wait").is_none(),
+                "child must still be running when torn-tail warning is observed ({label}); stderr:\n{}",
+                observed_stderr.concat()
+            );
+            assert!(
+                saw_torn_warning,
+                "expected live stderr warning for truncated torn trailing line before sending \
+                 {label}; captured:\n{}",
+                observed_stderr.concat()
+            );
+
+            // Cross-process fcntl(F_SETLK) + query_lock_holder_pid (F_GETLK) witness.
+            let contention = capacity_serve::serve(
+                &ServeOptions {
+                    pools_path: Some(pools_path.clone()),
+                    dir: Some(serve_dir.clone()),
+                },
+                |_| {},
+            )
+            .expect_err("second OS process must be refused while child holds serve.lock");
+            let expected_holder = format!("(held by pid {child_pid_u32})");
+            match contention {
+                UpstrokeError::Refused { message } => {
+                    assert!(
+                        message.contains(&expected_holder),
+                        "expected cross-process lock refusal naming `{expected_holder}` ({label}), \
+                         got: {message}"
+                    );
+                }
+                other => {
+                    panic!(
+                        "expected UpstrokeError::Refused naming `{expected_holder}` ({label}), \
+                         got: {other:?}"
+                    );
+                }
+            }
+
+            // Deliver real OS signal and verify clean exit + socket removal.
+            let child_pid = libc::pid_t::try_from(child_pid_u32).expect("child pid fits pid_t");
+            // SAFETY: `child_pid` is the live PID of our unreaped child process and `sig`
+            // is a valid POSIX termination signal (`SIGTERM` or `SIGINT`).
+            let rc = unsafe { libc::kill(child_pid, sig) };
+            assert_eq!(
+                rc,
+                0,
+                "libc::kill({child_pid}, {label}) failed: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let status = wait_for_exit(
+                &mut child,
+                Duration::from_secs(10),
+                label,
+                &stderr_rx,
+                &mut observed_stderr,
+            );
+            let _ = stderr_reader.join();
+            drain_lines(&stderr_rx, &mut observed_stderr);
+            assert!(
+                status.success(),
+                "capacity serve child must exit 0 on {label} (got {status}); stderr:\n{}",
+                observed_stderr.concat()
+            );
+            assert!(
+                !socket_path.exists(),
+                "serve.sock must be removed on clean {label} shutdown"
+            );
+        }
+
+        // After Pass 2 (SIGINT), verify serve.lock is released in the kernel.
+        let lock_path = serve_dir.join("serve.lock");
+        let lock_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&lock_path)
+            .expect("open serve.lock after SIGINT shutdown");
+        let mut getlk = libc::flock {
+            l_type: lock_type(libc::F_WRLCK),
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: `lock_file` owns a live file descriptor and `getlk` is an initialized
+        // `libc::flock` passed by mutable pointer to query lock state via `F_GETLK`.
+        let get_rc = unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_GETLK, &mut getlk) };
+        assert_eq!(
+            get_rc,
+            0,
+            "fcntl(F_GETLK) on serve.lock failed: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(
+            getlk.l_type,
+            lock_type(libc::F_UNLCK),
+            "serve.lock must report F_UNLCK after SIGINT shutdown"
+        );
+        let setlk = libc::flock {
+            l_type: lock_type(libc::F_WRLCK),
+            l_whence: libc::SEEK_SET as libc::c_short,
+            l_start: 0,
+            l_len: 0,
+            l_pid: 0,
+        };
+        // SAFETY: `lock_file` owns a live file descriptor and `setlk` is an initialized
+        // `libc::flock` passed by pointer for non-blocking `F_SETLK`.
+        let set_rc = unsafe { libc::fcntl(lock_file.as_raw_fd(), libc::F_SETLK, &setlk) };
+        assert_eq!(
+            set_rc,
+            0,
+            "non-blocking F_SETLK write lock on serve.lock must succeed after SIGINT shutdown: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(lock_file);
+
+        // Subprocess child mode 2: end-to-end `--dir .` inside 0777 non-sticky parent.
+        let world_dir = scratch.path.join("w");
+        std::fs::create_dir(&world_dir).expect("create world_dir");
+        std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777))
+            .expect("chmod 0777 on world_dir");
+        assert_eq!(
+            std::fs::metadata(&world_dir)
+                .expect("stat world_dir")
+                .mode()
+                & 0o7777,
+            0o777,
+            "world_dir must be 0777 non-sticky"
+        );
+        let world_serve_dir = world_dir.join("s");
+        let mut world_serve_builder = std::fs::DirBuilder::new();
+        world_serve_builder.mode(0o700);
+        world_serve_builder
+            .create(&world_serve_dir)
+            .expect("create world_dir/s");
+        std::fs::set_permissions(&world_serve_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0700 on world_dir/s");
+        assert_eq!(
+            std::fs::metadata(&world_serve_dir)
+                .expect("stat world_dir/s")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        let mut dot_spawned = ProcessCommand::new(&test_exe)
+            .args(["--exact", TEST_EXACT_NAME, "--nocapture"])
+            .current_dir(&world_serve_dir)
+            .env(CHILD_MODE, MODE_DOT_DIR)
+            .env(CHILD_POOLS, &pools_path)
+            .env_remove(CHILD_DIR)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn dot-dir refusal child");
+        let dot_stderr = dot_spawned.stderr.take().expect("piped dot-dir stderr");
+        let mut dot_child = ChildGuard::new(dot_spawned);
+        let (dot_tx, dot_rx) = mpsc::channel::<String>();
+        let dot_reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(dot_stderr);
+            loop {
+                let mut line = String::new();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if dot_tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let mut dot_observed = Vec::new();
+        let dot_status = wait_for_exit(
+            &mut dot_child,
+            Duration::from_secs(10),
+            "dot-dir refusal",
+            &dot_rx,
+            &mut dot_observed,
+        );
+        let _ = dot_reader.join();
+        drain_lines(&dot_rx, &mut dot_observed);
+        let dot_stderr_text = dot_observed.concat();
+        assert!(
+            !dot_status.success(),
+            "`capacity serve --dir .` inside 0777 non-sticky parent must exit non-zero; stderr:\n{dot_stderr_text}"
+        );
+        assert!(
+            dot_stderr_text.contains("error:") && dot_stderr_text.contains("Nothing was started"),
+            "expected refusal diagnostic on stderr for `--dir .`, got:\n{dot_stderr_text}"
+        );
+        assert!(
+            dot_stderr_text.contains("`.` or `..`")
+                || dot_stderr_text.contains("unsafe permissions"),
+            "expected dot-component or unsafe-parent refusal reason on stderr, got:\n{dot_stderr_text}"
+        );
+        assert!(
+            !world_serve_dir
+                .join(capacity_serve::SOCKET_FILE_NAME)
+                .exists(),
+            "refused `--dir .` invocation must not create serve.sock"
+        );
+    }
 }
