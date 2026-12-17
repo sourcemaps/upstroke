@@ -81,7 +81,9 @@ tears down the scratch repositories the suites measure against \
 `fs::remove_file` 1) and runs real children (`Command::output` 1, \
 `Command::status` 1, `Command::spawn` 1), because no funnel owns `git init` and \
 a fixture that never runs `git` builds no repository to measure; \
-`clippy::disallowed_types`, 3 sites, every one `std::process::Command`. \
+`clippy::disallowed_types`, covering `std::process::Command` (3 sites at \
+extraction) alongside its pre-existing Unix-socket (`UnixListener`/`UnixStream`) \
+test calls. \
 `clippy::disallowed_macros` is RE-DENIED here rather than inherited -- measured \
 at zero sites, and the two `#[cfg(windows)]` bodies a Unix host cannot measure \
 are `ExitStatus` arithmetic naming no macro -- so a `println!` here is still a \
@@ -197,9 +199,11 @@ counting the errors: `clippy::disallowed_methods`, 82 sites -- the fixtures \
 build and tear down scratch trees (`fs::remove_dir_all` 43, `fs::create_dir_\
 all` 20, `fs::write` 7, `fs::set_permissions` 5, `fs::File::create` 2, \
 `fs::remove_file` 1) and run real child processes (`Command::output` 3, \
-`Command::status` 1); `clippy::disallowed_types`, 5 sites, every one \
-`std::process::Command`, because a host-runner suite that never spawns \
-establishes nothing -- availability cannot be established by inspection; \
+`Command::status` 1); `clippy::disallowed_types`, covering \
+`std::process::Command` (5 sites at extraction, because a host-runner suite \
+that never spawns establishes nothing -- availability cannot be established \
+by inspection) alongside its pre-existing Unix-socket \
+(`UnixListener`/`UnixStream`) test calls; \
 `clippy::disallowed_macros`, 4 sites, `println!` in a diagnostic. It performs \
 no effect outside a scratch directory of its own making. \
 Recorded here rather than left inherited, so the scope is a reviewed artifact \
@@ -474,6 +478,7 @@ THE RESIDUAL, STATED RATHER THAN IMPLIED: this is the one child of \
 `src/runner/container/` that allows `clippy::disallowed_types` as well as \
 `clippy::disallowed_methods`, because its fixtures build real temporary Git \
 repositories with `std::process::Command` running `git` — three call sites — \
+and include pre-existing Unix-socket (`UnixListener`/`UnixStream`) test calls \
 alongside `fs::write`, `fs::create_dir_all` and `fs::remove_dir_all`, and its \
 wrapper runtime delegates the seam's four effectful methods. So a \
 `std::process::Command` in THIS file is not the build error it is in \
@@ -699,8 +704,10 @@ reaches libc directly for the two contracts no safe wrapper expresses -- \
 `libc::fork` 2, `libc::waitpid` 2 and `libc::_exit` 2 for a SECOND PROCESS \
 holding a lock, `libc::flock` 1 for the advisory lock itself, and \
 `libc::mkfifo` 1 for a path that blocks on open, which is how the lock funnel's \
-contention and refusal paths are reached at all; `clippy::disallowed_types`, 7 \
-sites, every one `std::process::Command`; `clippy::disallowed_macros`, 3 sites, \
+contention and refusal paths are reached at all; `clippy::disallowed_types`, \
+covering `std::process::Command` (7 sites at extraction) alongside its \
+pre-existing Unix-socket (`UnixListener`/`UnixStream`) test calls; \
+`clippy::disallowed_macros`, 3 sites, \
 every one `std::println` in a diagnostic. \
 CONTAINMENT, STATED AS IT IS. The filesystem effects are under a root from this \
 file's own `scratch`, which is `std::env::temp_dir()` joined with a tag and the \
@@ -847,6 +854,109 @@ module that states no allowance cannot call them; \
 `tracker::tests::only_the_cli_reaches_the_tracker` covers the frozen legacy \
 modules, which do state one, by reading every production source file for the \
 module's name."""
+
+[[funnel]]
+path = "src/capacity_serve.rs"
+allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
+packet = "none: not a module the retired packet names. Added with the capacity serve handler foundation (DESIGN.md §13, §18, §20, §27; r252/r319/r319 c1), as CODING_STANDARDS.md §2 requires of a new effect: reviewed into this file in the change that introduces it"
+review = """
+The capacity handler (`upstroke capacity serve`): private serve-directory \
+permission verification, single-instance advisory locking, the durable \
+`log_version: 1` JSONL replay log, the `0600` Unix domain socket listener with \
+bounded framing and serialized write-before-send persistence, and the \
+`SIGINT`/`SIGTERM` self-pipe shutdown loop. It is not an engine path: `run` \
+and `resume` never call it. Its entry point `upstroke::capacity_serve::serve` \
+is an effectful row of `effects/wrappers.toml` and an entry of `clippy.toml`, \
+so a module that states no allowance cannot call it; \
+`capacity_serve::tests::only_the_cli_reaches_capacity_serve` covers frozen \
+legacy engine modules such as `src/engine/coordinator.rs` and \
+`src/engine/resume.rs`, which allow `clippy::disallowed_methods`, by scanning \
+every production source file for `capacity_serve`. \
+WHAT IT NEEDS EACH ALLOWANCE FOR, measured on Linux via `--force-warn \
+clippy::disallowed_types --force-warn clippy::disallowed_methods` and counting \
+every Clippy diagnostic in `src/capacity_serve.rs` (45 production sites on \
+`--lib`, plus 118 test-only sites for 163 total under `--all-targets`): \
+PRODUCTION `clippy::disallowed_types` (16 sites) -- `std::fs::OpenOptions` 7 \
+(import plus parent, serve_dir, lock, log create_new, log reopen, log append), \
+`std::fs::DirBuilder` 1 (race-free `0700` serve_dir creation), \
+`std::os::unix::net::UnixListener` 4 (import, `bind_serve_socket` return and \
+`bind`, `accept_pending_connections` parameter), and \
+`std::os::unix::net::UnixStream` 4 (import, `accept_pending_connections_with`, \
+`read_bounded_line`, and `handle_connection` parameters). \
+PRODUCTION `clippy::disallowed_methods` (29 sites) -- `std::fs::create_dir_all` \
+1 (missing parent creation), `std::fs::remove_file` 2 (stale socket cleanup \
+under `serve.lock` and `CleanupGuard::SocketFile` unlink), \
+`std::fs::set_permissions` 1 (`0600` on bound `serve.sock`), \
+`std::fs::File::set_len` 1 (torn-tail log truncation), \
+`std::fs::File::sync_data` 1 (write-before-send durability in \
+`ServeLog::append_and_sync`), `std::io::Write::write_all` 2 and \
+`std::io::Write::flush` 2 (one pair each for durable log append and Unix \
+socket reply), `upstroke::util::fsync_file` 2 and `upstroke::util::fsync_dir` 3 \
+(new serve_dir, new log, and torn-tail truncation barriers), `libc::openat` 1 \
+(opening `dir_file`'s actual kernel `..` parent directory with \
+`O_RDONLY | O_DIRECTORY | O_CLOEXEC`, wrapped immediately in \
+`std::os::fd::OwnedFd` -> `File` so no raw `libc::close` is called), \
+`libc::pipe` 1 (self-pipe creation, wrapped immediately in \
+`std::os::fd::OwnedFd` so no raw `libc::close` is called), `libc::fcntl` 6 \
+(`F_GETFD`, `F_SETFD`/`FD_CLOEXEC`, `F_GETFL`, `F_SETFL`/`O_NONBLOCK` on the \
+self-pipe plus `F_GETLK`/`F_SETLK` advisory locking), `libc::sigaction` 4 \
+(installing and restoring `SIGINT` and `SIGTERM` handlers in the single \
+consolidated `CleanupGuard`), and `libc::write` 2 (async-signal-safe 1-byte \
+self-pipe wakeup in `write_signal_wake_preserving_errno`, called by \
+`handle_shutdown_signal`, and `WakePipe::wake`). Read-only / non-effect `libc` \
+queries and thread-local `errno` accessors (`geteuid`, `getegid`, `poll` \
+including wake-interruptible accept-error backoff in `wait_accept_backoff`, \
+`read`, `sigemptyset`, `__errno_location` on Linux and `__error` on macOS for \
+async-signal-safe `errno` save/restore in `handle_shutdown_signal`) are \
+classified under `effects/wrappers.toml` `[libc].not_an_effect`. \
+TEST REGION additions (118 sites) -- `clippy::disallowed_types` (16 sites: \
+`UnixStream` 12, `UnixListener` 3, `OpenOptions` 1) and \
+`clippy::disallowed_methods` (102 sites: `std::fs::write` 25, \
+`upstroke::capacity_serve::serve` 21, `std::fs::set_permissions` 14, \
+`std::fs::create_dir` 14, `std::io::Write::write_all` 12, \
+`std::io::Write::flush` 8, `std::os::unix::fs::symlink` 4, `libc::write` 3, \
+`std::fs::rename` 1), \
+all confined to short-tagged scratch trees acquired via \
+`rundir::scratch_tree::acquire` under `std::env::temp_dir()`. \
+`clippy::disallowed_macros` is FORBIDDEN at file level \
+(`#![forbid(clippy::disallowed_macros)]`): this module never prints to stdout or \
+stderr. \
+ZERO PROCESSES ARE SPAWNED HERE: it names no `std::process::Command` and starts \
+no child processes. \
+CHILD MODULE FENCING: its pure JSONL codec `src/capacity_serve/log_codec.rs` is \
+unclassified and states `#![forbid(clippy::disallowed_methods, \
+clippy::disallowed_types, clippy::disallowed_macros)]` at file level, so it \
+inherits no allowance from this file. \
+CONTAINMENT: every filesystem effect is confined to the resolved serve directory \
+(`~/.upstroke/capacity/serve` by default or explicit `--dir`) and missing \
+ancestors created above it; `normalize_serve_dir` validates the raw Unix path \
+bytes before any filesystem touch (refusing empty/NUL/root-only inputs, \
+stripping trailing `/` bytes so `O_NOFOLLOW` applies to the leaf component, \
+and rejecting any `.` or `..` segment before `Path::components()` can elide \
+`.` or traverse out of a checked parent); existing parent directories and \
+existing serve directories are never chmodded, the immediate parent is verified \
+via `O_DIRECTORY | O_CLOEXEC` + `fstat` against `parent_mode_is_safe` (requiring \
+parent owner `parent_uid == euid || parent_uid == 0` as well as safe mode bits), \
+the serve directory is verified via `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + \
+`fstat` for effective uid and exact mode `0700`, and `dir_file`'s actual kernel \
+parent is opened via `libc::openat(dir_file, "..", O_RDONLY | O_DIRECTORY | \
+O_CLOEXEC)` (wrapped in `OwnedFd` -> `File`) and verified via `fstat` to match \
+the checked parent's `(dev, ino)` and pass `parent_mode_is_safe`; lock/log \
+files are opened `0600` with `O_NOFOLLOW | O_CLOEXEC` and verified via `fstat`, \
+and `serve.sock` is inspected via `symlink_metadata` (refusing non-sockets \
+without unlinking), bound and chmodded `0600` strictly under `serve.lock`, and \
+unlinked by `CleanupGuard::SocketFile` strictly before `serve.lock` is released \
+only when `symlink_metadata` still reports a Unix socket matching the bound \
+`(dev, ino)` captured at bind time. Transient `accept` errors emit a throttled \
+warning and back off via read-only `libc::poll` on the shutdown self-pipe \
+(`wait_accept_backoff`) so `SIGINT`/`SIGTERM` or fatal-error wakeups interrupt \
+backoff immediately. Worker thread-spawn failures emit a throttled warning on \
+a dedicated latch (cleared on successful worker thread start) while dropping \
+the accepted stream and connection slot guard cleanly. \
+HANDLES: no public function returns a `File`, an `OpenOptions`, a `DirBuilder`, \
+a `Command`, or a socket handle; the public surface exports only plain data/const \
+items (`SOCKET_FILE_NAME`, `ServeOptions`) and lowercase free functions \
+(`default_serve_dir`, `default_socket_path`, `serve`)."""
 
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5

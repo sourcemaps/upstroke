@@ -1438,6 +1438,7 @@ pub const CLASSIFIED_MODULES: &[&str] = &[
     "src/events/mod.rs",
     "src/events/log/premove.rs",
     "src/tracker.rs",
+    "src/capacity_serve.rs",
 ];
 
 #[must_use]

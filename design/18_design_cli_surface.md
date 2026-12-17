@@ -11,6 +11,7 @@ upstroke answer <question-id> [--option N | --text "..."]
 upstroke amend <run-id> <file> --dry-run              # whether the run would admit an edit to its tasks' text; appends and writes nothing
 upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, resets, active strategy effect
 upstroke capacity --windows [--config <path>] [--pools <path>]
+upstroke capacity serve [--pools <path>] [--dir <path>] # Unix, stage 1 built: local capacity handler over a Unix socket
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
 ```
 
@@ -148,15 +149,55 @@ configuration warning there can mean a pool was asked under another account than
 A reading whose `as_of` is `null` carried no time. Upstroke knows when it received those figures
 and not how old they were.
 
-**`capacity serve`, decided 2026-11-25 (not built).** The capacity handler (§13) will be a
-subcommand of the one binary, `upstroke capacity serve`, started explicitly by the operator, under
-the machine's own service manager if they choose; a run does not start it. It runs until the
-operator stops it, keeps the handler's own state under `~/.upstroke/capacity/` and listens on a
-local connection for runs; so, unlike the rest of `capacity`, which is classed read-only, it is
-classed with `run` and `resume`. That class governs how a command's process and its children are
-contained, not whether it writes files: `capacity --refresh` already stores reports under
-`~/.upstroke/capacity/usage/`. Until it exists, the
-sentence above stands: there is no daemon.
+**`capacity serve`, decided 2026-11-25 (Unix, stage 1 built).** The capacity handler (§13) is a
+subcommand of the one binary, `upstroke capacity serve [--pools <path>] [--dir <path>]`, started
+explicitly by the operator, under the machine's own service manager if they choose; a run does not
+start it (and `capacity --refresh` above still has no daemon). It runs until the operator stops it,
+keeps its private state under `--dir` (`<serve_dir>`, default `~/.upstroke/capacity/serve`, holding
+`serve.lock`, `serve.log`, and `serve.sock`), and listens on a local Unix domain socket
+(`serve.sock`) for the version-1 protocol (§27); unlike the rest of `capacity`, which is classed
+`CommandClass::ReadOnly`, it is classed `CommandClass::Write` alongside `run` and `resume` (a class
+that governs how a command's process and its children are contained, not whether it writes files:
+`capacity --refresh` already stores reports under `~/.upstroke/capacity/usage/`). On Unix, startup
+loads pools once from `--pools` (default `~/.upstroke/pools.toml`, starting with an empty list if
+the default file is absent; it reads no `./upstroke.toml` or machine-level `upstroke.toml` and
+reads no subscription windows yet), validates `--dir`'s raw Unix path before any filesystem touch
+(refusing empty paths, interior NUL bytes, root-only paths such as `/`, and any `.` or `..` path
+component, so `--dir .` and `--dir ./serve` are refused; trailing `/` bytes are stripped so
+`O_NOFOLLOW` applies to the leaf component), verifies that the immediate parent of `<serve_dir>` is
+safe (requiring `parent_uid == euid || parent_uid == 0` — refusing parents owned by another
+unprivileged user even at `0755` or sticky `1777` — in addition to refusing world-writable
+non-sticky parents unconditionally and group-writable non-sticky parents when
+`parent_uid != euid || parent_gid != egid`, permitting Linux UPG `umask 0002` `0775` parents owned
+by the same effective user and group), ensures `<serve_dir>` is a real non-symlink directory owned
+by the effective user with exact mode `0700` (creating it atomically at `0700` when absent and
+never chmodding an existing directory), and re-verifies `<serve_dir>`'s actual kernel parent via
+`openat("..")` against both `(dev, ino)` equality and the same parent owner/mode rule (stage 1
+verifies only the immediate parent directory, not higher ancestors above it; §20). Permitting a
+group-writable `0775` non-sticky parent owned by `(euid, egid)` assumes `egid` is a private user
+group; on hosts with a shared primary group (such as macOS `staff` with `umask 0002`), other members
+of `egid` who can traverse to `<parent>` could rename `<serve_dir>`, so operators on shared-group
+hosts should keep `<parent>` mode `0755`/`0700` or sticky. It then acquires
+the single-instance advisory lock on `serve.lock`, replays the append-only `serve.log` (truncating
+an unterminated torn trailing line with a warning on stderr), and binds `serve.sock` (`0600`). At
+runtime it serves up to 64 concurrent connections (excess connections arriving while 64 are active
+are closed immediately with no reply), enforces a 5-second line read deadline (measured from the
+first byte of an incomplete line until its LF) and a 5-second reply write timeout (closing
+connections silently with no reply on timeout or EOF before LF, which clients treat as `Unreached`,
+§27), handles persistent non-`WouldBlock` `accept` errors (such as `EMFILE`/`ENFILE`) by emitting
+one throttled `warning:` line on stderr per error episode and backing off briefly (`50ms`,
+interruptible by `SIGINT`/`SIGTERM`) rather than busy-spinning, and if spawning a connection worker
+thread fails (for example under task/process limit exhaustion), releases the connection slot, closes
+the accepted connection silently with no reply (observed by clients as `Unreached`, §27), and emits
+one throttled `warning:` line on stderr per failure episode (cleared once a worker thread starts
+successfully). It exits `0` on clean `SIGINT` or
+`SIGTERM` shutdown (stopping accept, draining active connections, unlinking `serve.sock` while
+still holding `serve.lock` only if `lstat` still matches the socket's bound `(dev, ino)`, and
+releasing the lock). Any startup failure (invalid `--pools`, invalid `--dir`, unsafe parent or
+serve directory, held `serve.lock`, overlong socket path, missing home directory without `--dir`),
+corrupt or unfollowable `serve.log` replay, or fatal runtime append/sync error refuses with an
+`error:` line on stderr and exits `1`. On Windows (and other non-Unix targets), it refuses with a
+one-line `error:` message on stderr stating that Unix-only support is built and exits `1`.
 
 `upstroke run --dry-run` executes everything except agents: parse, route, and print task → kind → chain (with source of each decision: config/annotation/override) → gates → pool + strategy effect, at zero spend. It exists from day one; it is both the config-iteration loop and the sales demo.
 

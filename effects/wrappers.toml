@@ -1908,6 +1908,28 @@ effect_free = [
 ]
 
 [[module]]
+path = "src/capacity_serve.rs"
+crate_path = "upstroke::capacity_serve"
+funnel = []
+# Capacity handler startup storage and listener entry point; denied by path in
+# `clippy.toml` for modules without an allowance, and fenced for frozen legacy
+# modules that allow `clippy::disallowed_methods` by
+# `capacity_serve::tests::only_the_cli_reaches_capacity_serve`, so only
+# `upstroke capacity serve` (or allowlisted tests) may invoke it.
+effectful = [
+    "serve",
+]
+# `CleanupGuard::drop` consolidates RAII teardown for `LockClaim`, `SocketFile`,
+# `SignalHandlers`, `ConnectionSlot`, and `WorkerPool` (multiplicity 1).
+effectful_unnameable = [
+    "drop",
+]
+effect_free = [
+    "default_serve_dir",
+    "default_socket_path",
+]
+
+[[module]]
 path = "src/export.rs"
 crate_path = "upstroke::export"
 funnel = []
@@ -1965,6 +1987,7 @@ effect_free = [
     "load_captured_with",
     "load_for_report",
     "load_limits",
+    "load_pools",
     "load_with",
     "path",
     "resolved_effort_policy",
