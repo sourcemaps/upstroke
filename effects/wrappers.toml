@@ -2229,9 +2229,13 @@ not_an_effect = [
     # policy so that every rest an owner takes answers `EINTR`
     # (`PR320-R5-MAIN-006`); the effect is `syscall`.
     "SYS_clock_nanosleep",
+    # The number of `clone`, which Linux thread-exhaustion tests pass alongside
+    # `SYS_clone3` for musl compatibility; the effect is `syscall`.
+    "SYS_clone",
     "SYS_clone3",
-    # The number of `close`, which the parked-fork isolation witness hands a seccomp
-    # policy so that one descriptor's close answers `EIO`; the effect is `syscall`.
+    # The number of `close`, which both the parked-fork isolation seccomp witness
+    # and the Linux forked-child descriptor sweep pass to `syscall`; the effect is
+    # `syscall`.
     "SYS_close",
     "SYS_close_range",
     "SYS_fcntl",
@@ -2324,7 +2328,6 @@ not_an_effect = [
     "stat",
     "suseconds_t",
     "sysconf",
-    "time_t",
     "timespec",
     "timeval",
 ]
