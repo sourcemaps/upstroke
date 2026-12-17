@@ -6431,6 +6431,57 @@ fn production_control() {
          resolution per attempt and DESIGN.md:612 is open again"
     );
 
+    // Dynamically walk every non-test child module under `src/engine/topology/entry/` so no
+    // extracted submodule can introduce a second `HostRunner` construction unseen by the table.
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let source_root = manifest_root.join("src");
+    let mut all_src = Vec::new();
+    let mut stack = vec![source_root.clone()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("src is readable") {
+            let path = entry.expect("a directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                all_src.push(path);
+            }
+        }
+    }
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&source_root, &all_src, 13);
+    let entry_dir = source_root.join("engine/topology/entry");
+    let mut entry_children = Vec::new();
+    for path in &all_src {
+        if path.starts_with(&entry_dir) && !test_modules.contains(path) {
+            entry_children.push(path.clone());
+        }
+    }
+    entry_children.sort();
+    assert!(
+        entry_children.len() >= 3,
+        "expected at least 3 production child modules under `src/engine/topology/entry/`, found {}",
+        entry_children.len()
+    );
+    for child in entry_children {
+        let name = child
+            .strip_prefix(manifest_root)
+            .unwrap_or(&child)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let source = std::fs::read_to_string(&child).expect("entry child source");
+        let count = count_constructions(&source);
+        let with_control = format!("{source}\n{CONTROL}");
+        assert_eq!(
+            count_constructions(&with_control),
+            count + CONSTRUCTORS.len(),
+            "{name}: the census must ignore prose and test items and count an appended production construction"
+        );
+        assert_eq!(
+            count, 0,
+            "{name}: extracted `engine/topology/entry/` submodules must not construct a `HostRunner`"
+        );
+    }
+
     let conductors = [
         (
             include_str!("../../engine/coordinator.rs"),
