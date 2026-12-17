@@ -782,19 +782,21 @@ four build-once `cargo-nextest` sharded release test matrices (Linux musl x86_64
 musl aarch64 4 shards, macOS 8 shards, and Windows 16 shards with the 107-test floor), the 5-target
 `binaries` builds (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` from
-`.github/scripts/release-assets.sh`), and archive verification without touching GitHub Releases or
-crates.io. On a tag `push` to `refs/tags/v*`, `verify` also requires that the tagged commit is
-reachable from `origin/master` and that the tag matches `Cargo.toml` before those test matrices and
-builds run. The publishing jobs (`github-release` and `crates-io`) are strictly gated on `push` to
-`refs/tags/v*`. `github-release` refuses an existing mutable or incomplete release, discards only
-an unpublished same-tag draft created by `github-actions[bot]` after a failed attempt, and skips
-rather than overwrites a complete immutable release. Uploads must contain all five expected digested
-assets, and no others; the workflow verifies GitHub's signed release attestation and each
-downloaded archive (and each local archive on first publication) against its attested digest. The
-GitHub release is created before the irreversible crates.io publish; `crates-io` additionally
-refuses pre-release versions (`-`) unless `UPSTROKE_CRATES_ALLOW_PRERELEASE=true` and runs
-`cargo publish --locked`. Create releases from an already merged mainline commit. Complete a green
-publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*` tag.
+`.github/scripts/release-assets.sh`), and archive verification without touching GitHub Releases,
+crates.io, Homebrew, or winget. On a tag `push` to `refs/tags/v*`, `verify` also requires that the
+tagged commit is reachable from `origin/master` and that the tag matches `Cargo.toml` before those
+test matrices and builds run. The publishing jobs (`github-release`, `crates-io`, `homebrew`, and
+`winget-manifests`) are strictly gated on `push` to `refs/tags/v*` and never fire on
+`workflow_dispatch` dry runs. `github-release` refuses an existing mutable or incomplete release,
+discards only an unpublished same-tag draft created by `github-actions[bot]` after a failed attempt,
+and skips rather than overwrites a complete immutable release. Uploads must contain all five
+expected digested assets, and no others; the workflow verifies GitHub's signed release attestation
+and each downloaded archive (and each local archive on first publication) against its attested
+digest. The GitHub release is created before the irreversible crates.io publish; `crates-io`
+additionally refuses pre-release versions (`-`) unless `UPSTROKE_CRATES_ALLOW_PRERELEASE=true` and
+runs `cargo publish --locked`. Create releases from an already merged mainline commit. Complete a
+green publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*`
+tag.
 
 The 2026-09-01 relicensing requires each archive to carry `LICENSE`, `NOTICE`, and generated
 third-party attributions. The automated archive-attribution gate is now enforced in `release.yml`:
@@ -803,6 +805,29 @@ LF `LICENSE` and `NOTICE` are staged from `git show HEAD:*`, and
 `.github/scripts/verify-release-archive.sh` inspects every archive in `binaries` and in
 `github-release` both before creating the immutable GitHub release and after
 `gh release verify-asset`.
+
+The `homebrew` job runs in parallel after `github-release` (alongside `crates-io` and
+`winget-manifests`) only on stable (non-prerelease) `v*` tag pushes when
+`UPSTROKE_HOMEBREW_PUBLISH == 'true'`. It verifies the immutable release record and attested archive
+digests for all four Unix archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`aarch64-unknown-linux-musl`, and `x86_64-unknown-linux-musl`), renders `Formula/upstroke.rb` via
+`packaging/homebrew/render-formula.py` (including `bin.install "upstroke"` and
+`doc.install "LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"`), and validates Ruby syntax via
+`ruby -c`. The job keeps `permissions: { contents: read }` and runs inside the protected `homebrew`
+environment (`v*` tags + owner required reviewer), using only an environment-scoped fine-grained PAT
+(`HOMEBREW_TAP_TOKEN`) restricted to `sourcemaps/homebrew-tap` to open an idempotent
+`release/v<version>` PR (updating an existing open PR or no-oping when `Formula/upstroke.rb` is
+already current).
+
+The `winget-manifests` job runs in parallel after `github-release` only on stable (non-prerelease)
+`v*` tag pushes when `UPSTROKE_WINGET_PUBLISH == 'true'`. As an explicit security boundary,
+`winget-manifests` is **100% secretless** (`permissions: { contents: read }`, no deployment
+environment, and never storing a classic `public_repo` PAT in GitHub Actions): it verifies the
+immutable release record and the attested `upstroke-x86_64-pc-windows-msvc.zip` digest, renders and
+YAML-validates the three `sourcemaps.upstroke` portable-zip manifests via
+`packaging/winget/render-manifests.py`, uploads the `winget-manifests-v<version>` artifact, and
+prints exact local `winget validate` and `microsoft/winget-pkgs` fork PR steps to the workflow
+summary.
 
 Release `v0.1.0` predates release immutability and is the sole legacy exception. Do not rerun,
 replace or delete its assets. Its preserved GitHub asset digests are:
