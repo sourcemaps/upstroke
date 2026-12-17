@@ -23,15 +23,12 @@ use crate::capacity::protocol::{
 use crate::capacity::usage::unix_from_rfc3339;
 use crate::util::rfc3339_utc;
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) const LOG_VERSION: u32 = 1;
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) const MAX_LOG_LINE_BYTES: usize = 2 * protocol::MAX_LINE_BYTES + 4_096;
 
 /// Structured decoding error for a `capacity serve` JSONL log.
 /// Never carries raw refused input bytes.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub(super) enum LogCodecError {
     #[error("capacity serve log line is empty")]
@@ -64,7 +61,6 @@ pub(super) enum LogCodecError {
 
 /// Encodes one [`Record`] as a single printable-ASCII JSON line with no trailing
 /// LF, zero CR/LF bytes, and zero raw refused input bytes.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) fn encode_record(record: &Record) -> String {
     match record {
         Record::Asked { request, answer } => format!(
@@ -103,7 +99,6 @@ pub(super) fn encode_record(record: &Record) -> String {
 /// Returns [`LogCodecError`] if the line is empty, overlong, non-UTF-8, contains
 /// CR/LF, is not strict duplicate-free JSON, carries an unsupported version or
 /// unknown kind, or fails protocol validation.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) fn decode_record(line: &[u8]) -> Result<Record, LogCodecError> {
     if line.is_empty() {
         return Err(LogCodecError::EmptyLine);
@@ -140,7 +135,6 @@ pub(super) fn decode_record(line: &[u8]) -> Result<Record, LogCodecError> {
 ///
 /// Returns [`LogCodecError`] if `bytes` is non-empty without a trailing LF or if
 /// any line fails [`decode_record`].
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) fn decode_log_lines(bytes: &[u8]) -> Result<Vec<Record>, LogCodecError> {
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -159,7 +153,6 @@ pub(super) fn decode_log_lines(bytes: &[u8]) -> Result<Vec<Record>, LogCodecErro
     Ok(records)
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn decode_asked(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     let (
         Presence::Present(request_json),
@@ -178,7 +171,6 @@ fn decode_asked(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     Ok(Record::Asked { request, answer })
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn decode_closed(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     let (
         Presence::Absent,
@@ -197,7 +189,6 @@ fn decode_closed(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     Ok(Record::Closed { close, answer })
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn decode_refused(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     let (
         Presence::Absent,
@@ -232,7 +223,6 @@ fn decode_refused(raw: RawLogRecord) -> Result<Record, LogCodecError> {
     Ok(record)
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 fn encode_nested_object(value: &StrictJson) -> Result<Vec<u8>, LogCodecError> {
     if !matches!(value.0, Value::Object(_)) {
         return Err(LogCodecError::MalformedRecord);
@@ -256,7 +246,6 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Presence<T> {
 /// Outer log record envelope. `#[serde(deny_unknown_fields)]` rejects unknown
 /// and duplicate outer keys while [`StrictJson`] rejects duplicate nested keys
 /// at every depth.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawLogRecord {

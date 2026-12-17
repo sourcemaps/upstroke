@@ -11,15 +11,21 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
+#[cfg(any(unix, test))]
 mod log_codec;
 
 use std::path::PathBuf;
 
-use crate::capacity::Pool;
-use crate::capacity::handler::Listed;
-use crate::capacity::protocol::{self, Binding, Name, Profile, Token};
 use crate::error::UpstrokeError;
 use crate::util;
+
+#[cfg(any(unix, test))]
+use crate::capacity::Pool;
+#[cfg(any(unix, test))]
+use crate::capacity::handler::Listed;
+#[cfg(any(unix, test))]
+use crate::capacity::protocol::{self, Binding, Name, Profile, Token};
+#[cfg(any(unix, test))]
 use crate::util::terminal::one_line;
 
 #[cfg(unix)]
@@ -147,7 +153,7 @@ pub fn serve(options: &ServeOptions, warnings: &mut Vec<String>) -> Result<(), U
     }
 }
 
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg(any(unix, test))]
 fn pools_to_listed(pools: &[Pool]) -> Result<Vec<Listed>, UpstrokeError> {
     let mut listed = Vec::with_capacity(pools.len());
     for pool in pools {
