@@ -5,6 +5,7 @@ import argparse
 import os
 import pathlib
 import re
+import stat
 import sys
 import tempfile
 
@@ -168,8 +169,21 @@ def _write_atomic_utf8_lf(output_arg: str, content: str) -> None:
     parent = output_path.parent
     if not parent.is_dir():
         raise FileNotFoundError(f"output parent directory does not exist: {parent}")
-    if output_path.exists() and output_path.is_dir():
-        raise IsADirectoryError(f"output path is a directory: {output_path}")
+    if hasattr(output_path, "is_junction") and output_path.is_junction():
+        raise ValueError(f"output path must not be a symlink: {output_path}")
+    try:
+        st = os.lstat(output_path)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISLNK(st.st_mode):
+            raise ValueError(f"output path must not be a symlink: {output_path}")
+        if stat.S_ISDIR(st.st_mode):
+            raise IsADirectoryError(f"output path is a directory: {output_path}")
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(
+                f"output path exists and is not a regular file: {output_path}"
+            )
 
     payload = content.encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(

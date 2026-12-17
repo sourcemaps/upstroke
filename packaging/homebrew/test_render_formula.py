@@ -391,6 +391,120 @@ class TestRenderFormula(unittest.TestCase):
             )
             self.assertEqual(stat.S_IMODE(existing.stat().st_mode), 0o644)
 
+    def test_output_refuses_symlinks_directories_and_non_regular_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            existing_dir = tmp_root / "existing-dir"
+            existing_dir.mkdir()
+
+            with self.assertRaises(IsADirectoryError):
+                renderer._write_atomic_utf8_lf(str(existing_dir), GOLDEN_FORMULA_0_2_0)
+
+            proc = _run_cli([*_base_cli_args(), "--output", str(existing_dir)])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, b"")
+            self.assertNotEqual(proc.stderr, b"")
+            self.assertTrue(existing_dir.is_dir())
+            self.assertEqual(list(existing_dir.iterdir()), [])
+            self.assertEqual([p.name for p in tmp_root.iterdir()], ["existing-dir"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_root = pathlib.Path(tmpdir)
+            real_file = tmp_root / "real-formula.rb"
+            sentinel = b"# old tap formula\n"
+            real_file.write_bytes(sentinel)
+            real_dir = tmp_root / "real-dir"
+            real_dir.mkdir()
+            missing_target = tmp_root / "missing-target"
+
+            file_link = tmp_root / "file-link.rb"
+            dir_link = tmp_root / "dir-link"
+            dangling_link = tmp_root / "dangling-link.rb"
+
+            symlinks_supported = True
+            try:
+                file_link.symlink_to(real_file)
+                dir_link.symlink_to(real_dir, target_is_directory=True)
+                dangling_link.symlink_to(missing_target)
+            except OSError:
+                symlinks_supported = False
+
+            if symlinks_supported:
+                for label, link in (
+                    ("file-symlink", file_link),
+                    ("dir-symlink", dir_link),
+                    ("dangling-symlink", dangling_link),
+                ):
+                    with self.subTest(kind=label):
+                        with self.assertRaises(ValueError) as ctx:
+                            renderer._write_atomic_utf8_lf(
+                                str(link), GOLDEN_FORMULA_0_2_0
+                            )
+                        self.assertIn("symlink", str(ctx.exception))
+
+                        proc = _run_cli([*_base_cli_args(), "--output", str(link)])
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(proc.stdout, b"")
+                        self.assertNotEqual(proc.stderr, b"")
+                        self.assertTrue(link.is_symlink())
+
+                self.assertEqual(real_file.read_bytes(), sentinel)
+                self.assertEqual(list(real_dir.iterdir()), [])
+                self.assertFalse(missing_target.exists())
+                self.assertEqual(
+                    sorted(p.name for p in tmp_root.iterdir()),
+                    sorted(
+                        [
+                            "real-formula.rb",
+                            "real-dir",
+                            "file-link.rb",
+                            "dir-link",
+                            "dangling-link.rb",
+                        ]
+                    ),
+                )
+
+        if os.name == "posix":
+            if os.path.exists(os.devnull) and not stat.S_ISREG(
+                os.lstat(os.devnull).st_mode
+            ):
+                with self.subTest(kind="devnull"):
+                    with self.assertRaises(ValueError) as ctx:
+                        renderer._write_atomic_utf8_lf(
+                            os.devnull, GOLDEN_FORMULA_0_2_0
+                        )
+                    self.assertIn("regular file", str(ctx.exception))
+
+                    proc = _run_cli([*_base_cli_args(), "--output", os.devnull])
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertEqual(proc.stdout, b"")
+                    self.assertNotEqual(proc.stderr, b"")
+                    self.assertFalse(stat.S_ISREG(os.lstat(os.devnull).st_mode))
+
+            if hasattr(os, "mkfifo"):
+                with self.subTest(kind="fifo"):
+                    with tempfile.TemporaryDirectory() as tmpdir:
+                        tmp_root = pathlib.Path(tmpdir)
+                        fifo_path = tmp_root / "out.fifo"
+                        os.mkfifo(fifo_path)
+
+                        with self.assertRaises(ValueError) as ctx:
+                            renderer._write_atomic_utf8_lf(
+                                str(fifo_path), GOLDEN_FORMULA_0_2_0
+                            )
+                        self.assertIn("regular file", str(ctx.exception))
+
+                        proc = _run_cli(
+                            [*_base_cli_args(), "--output", str(fifo_path)]
+                        )
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertEqual(proc.stdout, b"")
+                        self.assertNotEqual(proc.stderr, b"")
+                        self.assertTrue(stat.S_ISFIFO(os.lstat(fifo_path).st_mode))
+                        self.assertEqual(
+                            [p.name for p in tmp_root.iterdir()], ["out.fifo"]
+                        )
+
     def test_ruby_syntax_check(self) -> None:
         rendered = renderer.render_formula(
             version="0.2.0",
@@ -409,7 +523,7 @@ class TestRenderFormula(unittest.TestCase):
                     "CI=true requires ruby on PATH to verify formula syntax via `ruby -c`",
                 )
             elif ruby is None:
-                self.skipTest("ruby not installed locally; CI enforces ruby -c")
+                self.skipTest("ruby not installed locally; set CI=true (or run under CI once wired in D3b) to require ruby -c")
 
             result = subprocess.run(
                 [ruby, "-c", str(formula_path)],
