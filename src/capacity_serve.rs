@@ -483,10 +483,7 @@ fn parent_mode_is_safe(
         return false;
     }
     let group_writable = parent_mode & 0o020 != 0;
-    if group_writable && !sticky && (parent_uid != euid || parent_gid != egid) {
-        return false;
-    }
-    true
+    !(group_writable && !sticky && (parent_uid != euid || parent_gid != egid))
 }
 
 #[cfg(unix)]
