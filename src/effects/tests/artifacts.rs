@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use crate::topology::effects::{EffectSiteId, SnapshotSite, WorktreeSite};
+use crate::topology::effects::{EffectSiteId, RunDirSite, SnapshotSite, WorktreeSite};
 
 pub(super) fn artifact_content(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -42,13 +42,18 @@ pub(super) fn funnel_module_record() -> String {
                      PR10 (PR3-REPORT-DOUBLE-NAME): `Report.Write` names the same \
                      report.json as `RunDir.WriteReport`, and ST-07's full-inventory \
                      bijection executes both names around the one write in \
-                     src/rundir.rs (rundir::write_report); its inventory module, \
-                     src/util.rs, still holds the write primitive and no funnel. \
+                     rundir::write_report; its inventory module, src/util.rs, still \
+                     holds the write primitive and no funnel. \
                      PR #624 (workspace_manager split): the 29 Worktree, Snapshot, \
                      Ref, and Object funnel bodies moved from the declared facade \
                      src/workspace_manager.rs into five allowlisted [[funnel]] \
                      children (root.rs, intents.rs, worktree_ops.rs, refs.rs, \
-                     objects.rs); each site's actual funnel file is recorded here.",
+                     objects.rs); each site's actual funnel file is recorded here. \
+                     rundir split: the 24 RunDir, Answer, Lock, and Report funnel \
+                     bodies moved from the declared facade src/rundir.rs into five \
+                     allowlisted [[funnel]] children (publication.rs, report.rs, \
+                     husks.rs, answers.rs, locks.rs); each site's actual funnel \
+                     file is recorded here.",
             "sites_checked": EffectSiteId::all().len(),
             "disagreements": disagreements,
         }))
@@ -82,7 +87,15 @@ pub(super) fn funnel_module(site: EffectSiteId) -> &'static str {
         }
         EffectSiteId::Ref(_) => "src/workspace_manager/refs.rs",
         EffectSiteId::Object(_) => "src/workspace_manager/objects.rs",
-        EffectSiteId::Answer(_) | EffectSiteId::Report(_) => "src/rundir.rs",
+        EffectSiteId::RunDir(RunDirSite::WriteReport) | EffectSiteId::Report(_) => {
+            "src/rundir/report.rs"
+        }
+        EffectSiteId::RunDir(RunDirSite::RemovePrivateHusk | RunDirSite::RemovePublicHusk) => {
+            "src/rundir/husks.rs"
+        }
+        EffectSiteId::RunDir(_) => "src/rundir/publication.rs",
+        EffectSiteId::Answer(_) => "src/rundir/answers.rs",
+        EffectSiteId::Lock(_) => "src/rundir/locks.rs",
         _ => site.module(),
     }
 }

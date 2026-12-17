@@ -5,7 +5,7 @@ disposition: deferred
 category: security-trust
 pr: 7
 reviewed_sha:
-location: src/rundir.rs
+location: src/rundir/publication.rs:317
 provenance: undetermined
 first_bad:
 guard: project owner

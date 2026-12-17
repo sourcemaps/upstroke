@@ -11,7 +11,8 @@
 //! created at one name and read at another.
 //!
 //! **Who writes each, exactly.** Of the marker, the records, the log and the
-//! plan, seven are published by a funnel in `src/rundir.rs`: `stage_marker` and
+//! plan, seven are published by a funnel in `src/rundir/publication.rs`
+//! (re-exported by `src/rundir.rs`): `stage_marker` and
 //! `publish_marker`, the owner and commit-record pairs, and `write_plan` for
 //! [`PLAN`]. [`EVENT_LOG`] is the exception and is worth knowing about —
 //! `src/rundir.rs` only *names* it, in `RunPaths::events` and in the re-export;

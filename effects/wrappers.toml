@@ -763,37 +763,8 @@ effect_free = [
 [[module]]
 path = "src/rundir.rs"
 crate_path = "upstroke::rundir"
-shared = { acquire = 2, drop = 4, durability_ledger = 2, enter = 2, hold_cleanup_lease_for_child = 2, holder = 2, hook = 3, is_held = 2, lock_file = 2, new = 2, take = 4 }
-funnel = [
-    "acquire_hooked",
-    "acquire_in_hooked",
-    "create_private_dir",
-    "create_private_skeleton",
-    "create_public_dir",
-    "ingest_answer",
-    "observe_cleanup_hold",
-    "publish_answer",
-    "publish_commit_record",
-    "publish_marker",
-    "publish_owner_record",
-    "release",
-    "remove_marker",
-    "remove_private_husk",
-    "remove_public_husk",
-    "remove_unbound_husk",
-    "stage_answer",
-    "stage_commit_record",
-    "stage_marker",
-    "stage_owner_record",
-    # The directory barrier of `Report.Write` alone, for a finalization that
-    # finds the report current: consults the report's two sites around the
-    # barrier exactly as `write_report` does around the write (PR10's round 5;
-    # until then it took the hooks for their ledger and reached no site).
-    "sync_report_dir",
-    "write_plan",
-    "write_question_payload",
-    "write_report",
-]
+shared = { hold_cleanup_lease_for_child = 2 }
+funnel = []
 effectful = [
     # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
     # for the next child the `Command` spawns to inherit that hold (R28). Takes
@@ -803,60 +774,118 @@ effectful = [
     # child, and denied to every other caller in clippy.toml.
     "hold_cleanup_lease_for_child",
 ]
-effectful_unnameable = [
-    "is_held",
-    "take",
-]
+effectful_unnameable = []
 effect_free = [
-    "acquire",
-    "acquire_in",
     "active_cleanup_lease_paths",
-    "active_paths",
     "answers",
     "artifacts",
+    "default_private_root",
+    "events",
+    "from_parts",
+    "gate_worktrees",
+    "gates",
+    "lock_file",
+    "new",
+    "plan_json",
+    "public_dir",
+    "questions",
+    "report_json",
+    "reviews",
+    "runs_root",
+    "settings",
+    "transcripts",
+    "with_private_root",
+]
+
+# Observer seam and funnel protocol (`RunDirHooks`, `NoHooks`, `HarnessHooks`,
+# `apply`, `funnel`). Performs no governed effect of its own and forbids all
+# three governed lints.
+[[module]]
+path = "src/rundir/hooks.rs"
+crate_path = "upstroke::rundir::hooks"
+shared = { durability_ledger = 2, hook = 3 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "apply",
+    "durability_ledger",
+    "funnel",
+    "harness",
+    "hook",
+    "ledger",
+    "new",
+    "recording_durability",
+]
+
+# Run-creation record types, `RepoKey` derivation, and read-only post-error
+# commit-record stat. Performs no governed effect and forbids all three
+# governed lints.
+[[module]]
+path = "src/rundir/records.rs"
+crate_path = "upstroke::rundir::records"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "as_str",
     "commit_record_after_error",
+    "fmt",
+    "for_repo",
+    "for_worktree_git_dir",
+    "from_recorded",
+    "permits_deletion",
+    "v1",
+]
+
+# Run-directory creation, atomic marker/owner/commit record publication, plan
+# writing, and question-payload funnels (`RunDir.*` excluding `WriteReport`,
+# `RemovePublicHusk`, `RemovePrivateHusk`). Every externally reachable item
+# either issues its effect inside a `RunDirSite`-taking funnel or delegates
+# solely to one (`create`, `create_fresh`, `create_hooked`).
+[[module]]
+path = "src/rundir/publication.rs"
+crate_path = "upstroke::rundir::publication"
+funnel = [
+    "create_private_dir",
+    "create_private_skeleton",
+    "create_public_dir",
+    "publish_commit_record",
+    "publish_marker",
+    "publish_owner_record",
+    "remove_marker",
+    "stage_commit_record",
+    "stage_marker",
+    "stage_owner_record",
+    "write_plan",
+    "write_question_payload",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "create",
     # Delegates to the private site-taking fresh-creation implementation.
     "create_fresh",
     "create_hooked",
-    "default_private_root",
-    "drop",
-    "durability_ledger",
-    "enter",
-    # Enters, on the calling thread and for as long as the returned guards live,
-    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
-    # boundary, so every reaper `spawn_reaper` forks there holds them
-    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
-    # only; no file, lock or process.
-    "enter_carried_cleanup_scope",
-    "enter_cleanup_scope",
-    "entries",
-    "events",
-    "fmt",
-    "for_repo",
-    "for_worktree_git_dir",
-    "from_parts",
-    "from_recorded",
-    "gate_worktrees",
-    "gates",
-    "harness",
-    "holder",
-    "hook",
-    "is_running",
-    "ledger",
-    "lock_file",
-    "new",
-    # `StagedAnswer::path`: the staged answer file's path, for a caller that
-    # inspects the residue. A path; nothing is opened.
-    "path",
-    "permits_deletion",
-    "plan_json",
-    "public_dir",
-    "questions",
+]
+
+# Report publication funnels (`RunDir.WriteReport` / `Report.Write`) and
+# read-only staging-record / leftover inspection helpers.
+[[module]]
+path = "src/rundir/report.rs"
+crate_path = "upstroke::rundir::report"
+funnel = [
+    # The directory barrier of `Report.Write` alone, for a finalization that
+    # finds the report current: consults the report's two sites around the
+    # barrier exactly as `write_report` does around the write (PR10's round 5;
+    # until then it took the hooks for their ledger and reached no site).
+    "sync_report_dir",
+    "write_report",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "recorded_report_staging",
-    "recording_durability",
-    "report_json",
     # Lists what the report's protocol has left staged under the public
     # directory — the staging directory and its entries: `symlink_metadata`
     # and `read_dir`, nothing created, renamed or removed. The tests' witness
@@ -864,18 +893,105 @@ effect_free = [
     # and 9).
     "report_staging_leftovers",
     "report_staging_record",
-    "reviews",
-    "runs_root",
-    "settings",
-    "transcripts",
     "unrecorded_report_staging",
-    "v1",
-    "with_private_root",
+]
+
+# Husk-removal funnels (`RunDir.RemovePublicHusk`, `RunDir.RemovePrivateHusk`)
+# and read-only directory-listing helpers shared with `ownership.rs`.
+[[module]]
+path = "src/rundir/husks.rs"
+crate_path = "upstroke::rundir::husks"
+funnel = [
+    "remove_private_husk",
+    "remove_public_husk",
+    "remove_unbound_husk",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "collect_entry_names",
+    "entries",
+    "read_dir_names",
+    "staged_marker_is_a_regular_file",
+]
+
+# Answer-group funnels (`Answer.StageWrite`, `Answer.PublishRename`,
+# `Answer.Ingest`).
+[[module]]
+path = "src/rundir/answers.rs"
+crate_path = "upstroke::rundir::answers"
+funnel = [
+    "ingest_answer",
+    "publish_answer",
+    "stage_answer",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `StagedAnswer::path`: the staged answer file's path, for a caller that
+    # inspects the residue. A path; nothing is opened.
+    "path",
+]
+
+# Lock-group funnels (`Lock.*`), liveness probe (`is_running`), and platform
+# lock primitives (`imp`). Private `imp::take` runs solely inside `Lock.AcquireRun`
+# and `Lock.AcquireWorktree`.
+[[module]]
+path = "src/rundir/locks.rs"
+crate_path = "upstroke::rundir::locks"
+shared = { acquire = 2, drop = 2, holder = 2, take = 2 }
+funnel = [
+    "acquire_hooked",
+    "acquire_in_hooked",
+    "observe_cleanup_hold",
+    "release",
+]
+effectful = []
+effectful_unnameable = [
+    "take",
+]
+effect_free = [
+    "acquire",
+    "acquire_in",
+    "drop",
+    "enter_cleanup_scope",
+    "holder",
+    "is_running",
+    "lock_file",
+    "refused",
+    "release_claim_after_file",
+    "release_file_then",
     # The physical worktree's lock-file path, joined from the worktree git dir:
     # what `WorktreeLock` takes, and what a container runner's dormant backstop
     # takes itself before it may act (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE).
     # A path; nothing is opened.
     "worktree_lock_file",
+]
+
+# Private R28 crash-cleanup lease probes (`take`, `is_held`, called solely
+# inside `locks.rs`'s `Lock.ProbeCleanupExclusive` and `Lock.ObserveCleanupHold`
+# funnels) and per-thread cleanup scope guards.
+[[module]]
+path = "src/rundir/cleanup.rs"
+crate_path = "upstroke::rundir::cleanup"
+shared = { drop = 2, enter = 2, is_held = 2, take = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = [
+    "is_held",
+    "take",
+]
+effect_free = [
+    "active_paths",
+    "cleanup_lock_file",
+    "drop",
+    "enter",
+    # Enters, on the calling thread and for as long as the returned guards live,
+    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
+    # boundary, so every reaper `spawn_reaper` forks there holds them
+    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
+    # only; no file, lock or process.
+    "enter_carried_cleanup_scope",
 ]
 
 [[module]]
