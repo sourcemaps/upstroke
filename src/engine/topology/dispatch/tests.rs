@@ -12,8 +12,8 @@ use crate::topology::effects::{
 };
 use crate::topology::events::{CandidateRef, GitRef};
 use crate::topology::fold::{GenerationClass, TaskState};
-use crate::workspace_manager::WorkspaceManager;
 use crate::workspace_manager::fixture::{fan_out_directory, git, remove_file, write_file};
+use crate::workspace_manager::{ComposedCommonDir, WorkspaceManager};
 
 const APPEND: EffectSiteId = EffectSiteId::Event(crate::topology::effects::EventSite::Append);
 const INTENT: EffectSiteId = EffectSiteId::Worktree(WorktreeSite::WriteIntent);
