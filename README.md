@@ -55,6 +55,7 @@ On Windows, Codex can review but not implement.
 | `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
 | `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
 | `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code, Codex and Antigravity subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |
+| `upstroke capacity serve [--pools <path>] [--dir <path>]` | On Unix, runs the local Unix-socket capacity handler (`serve.sock`) with a durable append-only decision log (`serve.log`) under `~/.upstroke/capacity/serve` (or `--dir`), loading pools from `~/.upstroke/pools.toml` (or `--pools`). |
 | `upstroke run plan.md --budget 15` | Runs for real on a `upstroke/run-<id>` branch; needs a clean working tree. |
 | `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
 | `upstroke answer <question-id>` | Answers a question that parked a task. |

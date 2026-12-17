@@ -25,12 +25,19 @@ The durable run artifacts are **split in two**, by who is allowed to read each h
     pools.toml                      # machine-level pools, written by `connect` (§17)
     upstroke.toml                   # machine-level settings, read beneath every repository's own (§17)
     capacity/usage/<pool>-<tag>.json    # the capacity tracker's stored provider reports (§13)
+    capacity/serve/                 # the local capacity handler's private 0700 directory (§13, §18, §20)
+        serve.lock                  # single-instance advisory lock (0600)
+        serve.log                   # append-only durable decision log (0600)
+        serve.sock                  # Unix domain socket listener (0600)
 upstroke.toml                       # repo-root config, checked in
 ```
 
 **The machine directory holds no run state.** `pools.toml`, the machine-level `upstroke.toml` and
-`capacity/usage/` are configuration and a cache of what providers reported; a run's state is its
-event log and nothing here. The capacity views read `runs/<run-id>/owner.json` under it to find
+`capacity/usage/` are configuration and a cache of what providers reported, and `capacity/serve/`
+holds the local capacity handler's durable decision log (`serve.log`), single-instance lock
+(`serve.lock`), and Unix socket (`serve.sock`) (§13, §18, §20); the machine directory still holds
+no per-run event-log state — a run's state is its event log and nothing here. The capacity views
+read `runs/<run-id>/owner.json` under it to find
 every schema-4 run's public directory (§13), which makes the private halves an index as well as a
 store, and changes nothing about who writes them. A usage report is one JSON file per pool,
 written whole by the capacity tracker and by nothing else: staged beside its destination under a
