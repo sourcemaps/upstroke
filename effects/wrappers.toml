@@ -1865,8 +1865,8 @@ funnel = []
 effectful = [
     "serve",
 ]
-# `CleanupGuard::drop` releases the held serve lock descriptor and its
-# in-process claim (multiplicity 1).
+# `CleanupGuard::drop` consolidates RAII teardown for `LockClaim`, `SocketFile`,
+# `SignalHandlers`, `ConnectionSlot`, and `WorkerPool` (multiplicity 1).
 effectful_unnameable = [
     "drop",
 ]

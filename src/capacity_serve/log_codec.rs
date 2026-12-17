@@ -64,8 +64,7 @@ pub(super) enum LogCodecError {
 
 /// Encodes one [`Record`] as a single printable-ASCII JSON line with no trailing
 /// LF, zero CR/LF bytes, and zero raw refused input bytes.
-// Wired into the accept loop in Task 2.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
 pub(super) fn encode_record(record: &Record) -> String {
     match record {
         Record::Asked { request, answer } => format!(
