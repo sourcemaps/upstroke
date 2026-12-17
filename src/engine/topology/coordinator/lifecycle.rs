@@ -1,0 +1,462 @@
+use super::*;
+
+impl Coordinator<'_> {
+    pub(super) fn retire(&mut self, pipeline: PipelineId) -> Option<Live> {
+        self.gate.release(pipeline);
+        let live = self.live.remove(&pipeline)?;
+        if let Some(invocation) = live.running.as_ref() {
+            self.hold_unresolved(
+                invocation,
+                format!(
+                    "pipeline {} ended without reporting the end of `{invocation}`, so the \
+                     Runner never established that its process ended",
+                    pipeline.0
+                ),
+            );
+        }
+        Some(live)
+    }
+
+    pub(super) fn reconcile(&mut self) {
+        let closed: Vec<PipelineId> = self
+            .live
+            .iter()
+            .filter(|(_, live)| !live.cancelled && !live.identity.open_in(self.run))
+            .map(|(pipeline, _)| *pipeline)
+            .collect();
+        for pipeline in closed {
+            self.stop(pipeline);
+        }
+    }
+
+    pub(super) fn stop(&mut self, pipeline: PipelineId) {
+        let Some(live) = self.live.get_mut(&pipeline) else {
+            return;
+        };
+        live.cancelled = true;
+        live.cancel.cancel();
+        if matches!(live.busy, Busy::Invoking(_)) {
+            live.busy = Busy::Running;
+        }
+        let identity = live.identity.clone();
+        let waiting: Vec<InvocationId> = self
+            .replies
+            .iter()
+            .filter(|(_, (owner, _))| *owner == pipeline)
+            .map(|(invocation, _)| invocation.clone())
+            .collect();
+        for invocation in waiting {
+            if let Some((_, reply)) = self.replies.remove(&invocation) {
+                let _ = reply.send(Err(cancelled(&invocation)));
+                self.set_busy(pipeline, Busy::Running);
+            }
+            match self.run.broker_mut().cancel(&invocation) {
+                Ok(granted) => self.reply_granted(granted),
+                Err(error) => self.run.warn(format!(
+                    "withdrawing `{invocation}` of stopped pipeline {} failed: {error}",
+                    pipeline.0
+                )),
+            }
+        }
+        let (refused, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.gate.waiting)
+            .into_iter()
+            .partition(|(waiting, _)| *waiting == pipeline);
+        self.gate.waiting = kept.into_iter().collect();
+        for (_, reply) in refused {
+            let _ = reply.send(Err(UpstrokeError::Refused {
+                message: format!(
+                    "pipeline {} was stopped while it waited for a snapshot",
+                    pipeline.0
+                ),
+            }));
+            self.set_busy(pipeline, Busy::Running);
+        }
+        self.run.warn(format!(
+            "pipeline {} serves {identity:?}, which the fold no longer holds open; it was \
+             cancelled and its late result will be discarded",
+            pipeline.0
+        ));
+    }
+
+    pub(super) fn judged(
+        &mut self,
+        origin: Origin,
+        pipeline: PipelineId,
+        identity: &Identity,
+        outcome: Result<Box<Judged>, UpstrokeError>,
+    ) -> Result<(), UpstrokeError> {
+        if !self.accepts(origin, pipeline, identity) {
+            return Ok(());
+        }
+        let judged = match outcome {
+            Ok(judged) => judged,
+            Err(error) => {
+                self.fail(error);
+                self.retire(pipeline);
+                return Ok(());
+            }
+        };
+        let Some(live) = self.retire(pipeline) else {
+            return Ok(());
+        };
+        let Some(job) = live.job else {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "pipeline {} returned an attempt's completion and holds no attempt",
+                    pipeline.0
+                ),
+            });
+        };
+        let manager = self.seams.manager;
+        super::super::run::settle_judged(self, manager, &job, &judged).map(drop)
+    }
+
+    pub(super) fn verified_arrived(
+        &mut self,
+        origin: Origin,
+        pipeline: PipelineId,
+        identity: &Identity,
+        outcome: Result<Judgement, JudgeError>,
+        charged: Vec<ReviewRecord>,
+    ) {
+        let reported = match identity {
+            Identity::Verification {
+                sequence,
+                candidate,
+            } if origin == Origin::Pipeline
+                && self
+                    .live
+                    .get(&pipeline)
+                    .is_some_and(|live| live.identity == *identity) =>
+            {
+                Some((*sequence, candidate.key))
+            }
+            _ => None,
+        };
+        if self.in_verify.as_ref().map(|(verifying, _)| *verifying) != Some(pipeline)
+            || self.arrived.is_some()
+        {
+            if origin == Origin::Pipeline
+                && self.live.get(&pipeline).is_some_and(|live| live.cancelled)
+            {
+                self.keep_discarded(reported, charged);
+                self.retire(pipeline);
+                self.run.record_discard(None);
+                return;
+            }
+            self.run.record_discard(Some(format!(
+                "a verification completion for {identity:?} came from pipeline {}, which no \
+                 open verification awaits; it was discarded",
+                pipeline.0
+            )));
+            return;
+        }
+        if !self.accepts(origin, pipeline, identity) {
+            self.keep_discarded(reported, charged);
+            return;
+        }
+        let Identity::Verification {
+            sequence,
+            candidate,
+        } = identity
+        else {
+            self.retire(pipeline);
+            return;
+        };
+        self.run.charge_reviews(candidate.key, &charged);
+        self.charged = Some(Charged {
+            sequence: *sequence,
+            reviews: charged.clone(),
+        });
+        match verified(outcome, charged, *sequence) {
+            Ok(verified) => {
+                self.retire(pipeline);
+                self.arrived = Some(verified);
+            }
+            Err(error) => {
+                self.fail(error);
+                self.retire(pipeline);
+            }
+        }
+    }
+
+    pub(super) fn halt(&mut self) {
+        if self.interrupt.is_none() {
+            self.interrupt = Some(Interrupt::Halt);
+        }
+        self.cancel_all();
+    }
+
+    pub(super) fn keep_discarded(
+        &mut self,
+        reported: Option<(SequenceId, TaskKey)>,
+        charged: Vec<ReviewRecord>,
+    ) {
+        if let Some((sequence, key)) = reported {
+            self.run.charge_reviews(key, &charged);
+            self.charged = Some(Charged {
+                sequence,
+                reviews: charged,
+            });
+        }
+    }
+
+    pub(super) fn fail(&mut self, error: UpstrokeError) {
+        if self.interrupt.is_none() {
+            self.interrupt = Some(Interrupt::Failed(error));
+        } else {
+            self.run.warn(format!(
+                "after the command had begun to end, a further error: {error}"
+            ));
+        }
+        self.cancel_all();
+    }
+
+    pub(super) fn supersede(&mut self, append: UpstrokeError, ended: Option<&UpstrokeError>) {
+        let cause = match self.interrupt.take() {
+            Some(Interrupt::Failed(error)) => error.to_string(),
+            Some(interrupt) => interrupt.describe().to_owned(),
+            None => ended.map_or_else(|| "no recorded cause".to_owned(), ToString::to_string),
+        };
+        self.run.warn(super::super::run::superseded(&cause));
+        self.interrupt = Some(Interrupt::Failed(append));
+        self.cancel_all();
+    }
+
+    pub(super) fn cancel_all(&mut self) {
+        for live in self.live.values_mut() {
+            if !live.cancelled {
+                live.cancelled = true;
+                live.cancel.cancel();
+                match &live.identity {
+                    Identity::Attempt {
+                        key,
+                        generation,
+                        attempt,
+                    } => self.cancelled_work.attempt(*key, *generation, *attempt),
+                    Identity::Verification { sequence, .. } => {
+                        self.cancelled_work.sequence(*sequence);
+                    }
+                }
+            }
+            if matches!(live.busy, Busy::Invoking(_)) {
+                live.busy = Busy::Running;
+            }
+        }
+        let (_, invocations) = self.run.broker_mut().halves();
+        invocations.withdraw_pending();
+        for (invocation, (pipeline, reply)) in std::mem::take(&mut self.replies) {
+            let _ = reply.send(Err(cancelled(&invocation)));
+            self.set_busy(pipeline, Busy::Running);
+        }
+        for (pipeline, reply) in std::mem::take(&mut self.gate.waiting) {
+            let _ = reply.send(Err(UpstrokeError::Refused {
+                message: format!(
+                    "pipeline {} was cancelled while it waited for a snapshot",
+                    pipeline.0
+                ),
+            }));
+            self.set_busy(pipeline, Busy::Running);
+        }
+    }
+
+    pub(super) fn finish(&mut self) -> Result<Progress, UpstrokeError> {
+        self.cancel_all();
+        while !self.live.is_empty() {
+            self.receive_one();
+        }
+        if let Some(charged) = self.charged.take() {
+            if let Err(append) = self
+                .run
+                .record_charged_past_the_stop(charged, self.seams, self.hooks)
+            {
+                self.supersede(append, None);
+            }
+        }
+        let unresolved = std::mem::take(&mut self.unresolved);
+        match self.interrupt.take() {
+            Some(Interrupt::Halt) if unresolved.is_empty() => {
+                let cancelled = std::mem::take(&mut self.cancelled_work);
+                let seams = self.seams;
+                super::super::run::close_run(self, seams, &cancelled)
+            }
+            Some(Interrupt::Halt) => Err(UpstrokeError::Refused {
+                message: format!(
+                    "the run halted, and the Runner did not establish that the process of {} \
+                     ended; closure appends nothing and scrubs nothing over a process that may \
+                     still run, so the command ends and the run is resumable: the next \
+                     process's census reclaims what is left before its recovery settles the \
+                     rest",
+                    unresolved.join(", ")
+                ),
+            }),
+            Some(Interrupt::Shutdown) => {
+                let reserved = self.run.cancel_provisional();
+                Err(UpstrokeError::Refused {
+                    message: format!(
+                        "the coordinator was shut down: every pending request was withdrawn, \
+                         every live pipeline was cancelled and its completion discarded, \
+                         {}nothing was settled, nothing was appended but the record of the review \
+                         passes a verification had charged, and the run is resumable{}",
+                        if reserved {
+                            "a provisional reservation still held was cancelled, "
+                        } else {
+                            ""
+                        },
+                        if unresolved.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                "; the Runner did not establish that the process of {} ended, \
+                                 and the next process's census reclaims it",
+                                unresolved.join(", ")
+                            )
+                        }
+                    ),
+                })
+            }
+            Some(Interrupt::Failed(error)) => {
+                if !unresolved.is_empty() {
+                    self.run.warn(format!(
+                        "the Runner did not establish that the process of {} ended; its \
+                         registration and slot pair stay held for the rest of this process",
+                        unresolved.join(", ")
+                    ));
+                }
+                Err(error)
+            }
+            None => Err(UpstrokeError::Refused {
+                message: "the coordinator ended with no interrupt recorded".to_owned(),
+            }),
+        }
+    }
+
+    pub(super) fn join(&mut self) {
+        for handle in std::mem::take(&mut self.handles) {
+            if let Err(error) = self.runtime.block_on(handle) {
+                self.run
+                    .warn(format!("a pipeline's thread ended abnormally: {error}"));
+            }
+        }
+        if let Some(panicked) = self.timer.stop() {
+            self.run.warn(panicked);
+        }
+    }
+}
+
+impl Drop for Coordinator<'_> {
+    fn drop(&mut self) {
+        for live in self.live.values() {
+            live.cancel.cancel();
+        }
+        self.replies.clear();
+        self.gate.waiting.clear();
+    }
+}
+
+impl Operator for Coordinator<'_> {
+    fn parts(&mut self) -> (&mut TopologyRun, &RunSeams<'_>, &mut dyn TopologyHooks) {
+        (&mut *self.run, self.seams, &mut *self.hooks)
+    }
+
+    fn driven(&self) -> &TopologyRun {
+        self.run
+    }
+
+    fn registry(&mut self) -> &mut dyn TopologyHooks {
+        self
+    }
+}
+
+impl TopologyHooks for Coordinator<'_> {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        self
+    }
+
+    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
+        self.hooks.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.hooks.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.hooks.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        TopologyHooks::spawn(&mut *self.hooks)
+    }
+}
+
+impl crate::workspace_manager::EffectHooks for Coordinator<'_> {
+    fn phase(
+        &mut self,
+        site: crate::topology::effects::EffectSiteId,
+        phase: crate::topology::effects::HookPhase,
+    ) -> crate::topology::effects::Injection {
+        if let Some(why) = self.run.stopped().map(str::to_owned) {
+            if let crate::topology::effects::HookPhase::Point {
+                mode: crate::topology::effects::InjectionMode::Kill,
+                ..
+            } = phase
+            {
+                return crate::topology::effects::Injection::Proceed;
+            }
+            self.refusal = Some(format!("nothing further is done in this process: {why}"));
+            return crate::topology::effects::Injection::Error;
+        }
+        let effects = self.hooks.effects();
+        let answer = effects.phase(site, phase);
+        let cause = if answer == crate::topology::effects::Injection::Proceed {
+            None
+        } else {
+            effects.refusal_cause()
+        };
+        self.refusal = cause;
+        answer
+    }
+
+    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
+        self.ledger.clone()
+    }
+
+    fn refusal_cause(&self) -> Option<String> {
+        self.refusal.clone()
+    }
+
+    fn registry_pause(&mut self, pause: std::time::Duration) -> Result<(), UpstrokeError> {
+        if self.interrupt.is_none() {
+            self.wakes = self.wakes.wrapping_add(1);
+            let token = self.wakes;
+            let waited = match self.timer.wake(token, pause) {
+                Ok(()) => self.answer_until_woken(token),
+                Err(refusal) => Err(refusal),
+            };
+            if let Err(error) = waited {
+                self.fail(error);
+            }
+        }
+        let Some(interrupt) = &self.interrupt else {
+            return Ok(());
+        };
+        let stopped = format!(
+            "a registry access's wait inside a transition met {}, so the access stopped there \
+             and its transition appends, publishes and spawns nothing further",
+            interrupt.describe()
+        );
+        self.run.stop(stopped.clone());
+        Err(UpstrokeError::Refused { message: stopped })
+    }
+}
+
+impl Driver for Coordinator<'_> {
+    fn seams(&self) -> &RunSeams<'_> {
+        self.seams
+    }
+
+    fn verify(&mut self, request: &VerifyRequest<'_>) -> Result<Verified, UpstrokeError> {
+        self.verify_concurrently(request)
+    }
+}
