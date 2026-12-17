@@ -816,23 +816,25 @@ attested release archives (`gh release verify`, `.github/scripts/validate-releas
 `gh release verify-asset`, SHA-256 digest match against the release record, and
 `.github/scripts/verify-release-archive.sh`), stages and packs all six packages via
 `node npm/stage.mjs --pack`, publishes idempotently in `manifest.json` order (the five
-`@upstroke/cli-*` platform packages first, unscoped `upstroke` last, using
-`--provenance --access public --ignore-scripts --tag latest` and an isolated empty `--userconfig`),
-and verifies live registry readback across all six packages via
-`.github/scripts/validate-npm-record.sh`. Release `v0.1.0` predates the five-target attribution
-contract and is not backfilled to npm.
+`@upstroke/cli-*` platform packages first, unscoped `upstroke` last, checking `dist-tags.latest`
+before publishing any unpublished package so a late run refuses to downgrade a newer live release,
+and publishing with `--provenance --access public --ignore-scripts --tag latest` and an isolated
+empty `--userconfig`), and verifies live registry readback (including `dist-tags.latest`) across
+all six packages via `.github/scripts/validate-npm-record.sh`. Release `v0.1.0` predates the
+five-target attribution contract and is not backfilled to npm.
 
 Do not assume the `npm` environment is already protected: GitHub auto-creates an unprotected `npm`
 environment on first workflow reference if it does not yet exist. Before enabling
-`UPSTROKE_NPM_PUBLISH=true`, complete this mandatory 4-step bootstrap in order (mirroring the API
+`UPSTROKE_NPM_PUBLISH=true`, complete this mandatory 5-step bootstrap in order (mirroring the API
 bootstrap and readback pattern for release immutability above, and re-reading the live protection
 rules before releases):
 
 1. Reserve all 6 npm package names (`@upstroke/cli-linux-x64`, `@upstroke/cli-linux-arm64`,
    `@upstroke/cli-darwin-arm64`, `@upstroke/cli-darwin-x64`, `@upstroke/cli-win32-x64`, `upstroke`)
-   under the 2FA-protected `upstroke` npm org (with tokens disallowed on each package) and configure
-   npmjs.org Trusted Publishers on all six packages (`sourcemaps/upstroke`, workflow `release.yml`,
-   environment `npm`, zero `NPM_TOKEN` created).
+   under the 2FA-protected `upstroke` npm org (with tokens disallowed on each package). **Do not
+   configure npmjs.org Trusted Publishers yet** — opening npm OIDC trust before the `npm` GitHub
+   deployment environment is created, protected, and read back allows an unreviewed branch or tag
+   naming `environment: npm` to auto-create an unprotected environment and publish.
 
 2. Create and protect the `npm` GitHub deployment environment (`v*` tag deployment policy + owner
    required reviewer) via the API:
@@ -870,7 +872,11 @@ rules before releases):
      -H 'X-GitHub-Api-Version: 2026-03-10'
    ```
 
-4. Only after steps 1–3 verify clean, set repository variable `UPSTROKE_NPM_PUBLISH=true`:
+4. Only after step 3 readback confirms both protections are active, configure npmjs.org Trusted
+   Publishers on all six packages (`sourcemaps/upstroke`, workflow `release.yml`, environment `npm`,
+   zero `NPM_TOKEN` created).
+
+5. Only after steps 1–4 verify clean, set repository variable `UPSTROKE_NPM_PUBLISH=true`:
 
    ```bash
    gh variable set UPSTROKE_NPM_PUBLISH --repo sourcemaps/upstroke --body true

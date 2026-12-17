@@ -1328,7 +1328,8 @@ PY
 # Pure Python 3 standard library ONLY — zero PyYAML/yaml import.
 # =============================================================================
 
-release_run_python3 - "$release_workflow" "$ci_workflow" "$release_assets_script" <<'PY'
+maintaining_doc="$repo_root/MAINTAINING.md"
+release_run_python3 - "$release_workflow" "$ci_workflow" "$release_assets_script" "$maintaining_doc" <<'PY'
 import json
 from pathlib import Path
 import re
@@ -1338,6 +1339,7 @@ import sys
 release_yml_path = Path(sys.argv[1])
 ci_yml_path = Path(sys.argv[2])
 release_assets_script = sys.argv[3]
+maintaining_path = Path(sys.argv[4])
 
 KEY_VAL_RE = re.compile(r'^(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_.-]+)):(?:[ \t]+(.*)|[ \t]*)$')
 BLOCK_SCALAR_RE = re.compile(r'^[|>][+-]?$')
@@ -3342,12 +3344,12 @@ def check_d2c_release_invariants(rel_dict, rel_raw_text):
         d2c_check(
             len(npm_ver_steps) == 1
             and all(
-                re.search(r"\b11\b", body)
-                and re.search(r"\b5\b", body)
-                and re.search(r"\b1\b", body)
+                re.search(r"\bconst\s+minMajor\s*=\s*11\s*;", body)
+                and re.search(r"\bconst\s+minMinor\s*=\s*5\s*;", body)
+                and re.search(r"\bconst\s+minPatch\s*=\s*1\s*;", body)
                 for body in npm_ver_steps
             ),
-            "npm job must verify 'npm --version' against SemVer floor 11.5.1",
+            "npm job must verify 'npm --version' against SemVer floor 11.5.1 (minMajor=11, minMinor=5, minPatch=1)",
         )
 
         stage_step_matches = []
@@ -3416,14 +3418,86 @@ def check_d2c_release_invariants(rel_dict, rel_raw_text):
             if re.match(r"^\s*npm\s+view\b", ln)
         ]
         d2c_check(
-            len(npm_view_lines) == 1,
-            f"npm job must have exactly 1 uncommented 'npm view' invocation, found {len(npm_view_lines)}",
+            len(npm_view_lines) == 2,
+            f"npm job must have exactly 2 uncommented 'npm view' invocations (version idempotency + dist-tags guard), found {len(npm_view_lines)}",
+        )
+        per_version_view_lines = [
+            ln for ln in npm_view_lines
+            if "${pkg_name}@${pkg_ver}" in ln and "--json" in ln
+        ]
+        dist_tags_view_lines = [
+            ln for ln in npm_view_lines
+            if "dist-tags" in ln and "--json" in ln
+        ]
+        d2c_check(
+            len(per_version_view_lines) == 1,
+            f"npm job must have exactly 1 per-version 'npm view' lookup (${{pkg_name}}@${{pkg_ver}} --json), found {len(per_version_view_lines)}",
+        )
+        d2c_check(
+            len(dist_tags_view_lines) == 1,
+            f"npm job must have exactly 1 pre-publish 'npm view ... dist-tags --json' guard, found {len(dist_tags_view_lines)}",
         )
         for view_ln in npm_view_lines:
+            d2c_check(
+                re.search(r"(?:^|\s)--json(?:\s|$)", view_ln) is not None,
+                f"npm job 'npm view' invocation missing '--json': {view_ln!r}",
+            )
+            d2c_check(
+                re.search(
+                    r"(?:^|\s)--registry\s+https://registry\.npmjs\.org/(?:\s|$)",
+                    view_ln,
+                )
+                is not None,
+                f"npm job 'npm view' invocation missing '--registry https://registry.npmjs.org/': {view_ln!r}",
+            )
+            d2c_check(
+                re.search(r"(?:^|\s)--userconfig(?:\s|$)", view_ln) is not None,
+                f"npm job 'npm view' invocation missing '--userconfig': {view_ln!r}",
+            )
             d2c_check(
                 re.search(r"(?:^|\s)</dev/null(?:\s|$)", view_ln) is not None,
                 f"npm job 'npm view' invocation missing '</dev/null': {view_ln!r}",
             )
+
+        publish_steps = [
+            s for s in npm_steps
+            if isinstance(s.get("run"), str)
+            and any(re.search(r"\bnpm\s+publish\b", ln.split("#", 1)[0]) for ln in s["run"].splitlines())
+        ]
+        d2c_check(
+            len(publish_steps) == 1,
+            f"npm job must have exactly 1 step invoking 'npm publish', found {len(publish_steps)}",
+        )
+        if len(publish_steps) == 1:
+            pub_step_code_lines = [
+                ln.split("#", 1)[0] for ln in publish_steps[0]["run"].splitlines()
+            ]
+            dist_tags_idxs = [
+                idx for idx, ln in enumerate(pub_step_code_lines)
+                if re.match(r"^\s*npm\s+view\b", ln) and "dist-tags" in ln
+            ]
+            publish_idxs = [
+                idx for idx, ln in enumerate(pub_step_code_lines)
+                if re.search(r"\bnpm\s+publish\b", ln)
+            ]
+            d2c_check(
+                len(dist_tags_idxs) == 1 and len(publish_idxs) == 1,
+                "npm publish step must contain both the 'npm view ... dist-tags' guard and 'npm publish'",
+            )
+            if len(dist_tags_idxs) == 1 and len(publish_idxs) == 1:
+                dist_tags_idx = dist_tags_idxs[0]
+                publish_idx = publish_idxs[0]
+                d2c_check(
+                    dist_tags_idx < publish_idx,
+                    "npm publish step must run 'npm view ... dist-tags' guard strictly BEFORE 'npm publish'",
+                )
+                if dist_tags_idx < publish_idx:
+                    guard_block = "\n".join(pub_step_code_lines[dist_tags_idx + 1 : publish_idx])
+                    for guard_tok in ("dist-tags", "latest", "parseStrictCoreSemver", "process.exit(1)"):
+                        d2c_check(
+                            guard_tok in guard_block,
+                            f"npm pre-publish dist-tags guard between 'npm view dist-tags' and 'npm publish' missing {guard_tok!r}",
+                        )
 
         validate_npm_lines = [
             ln.strip() for ln in npm_code_lines
@@ -3518,6 +3592,11 @@ def run_d2c_negative_controls(rel_dict, rel_raw_text):
         '            npm view "${pkg_name}@${pkg_ver}" --json '
         '--registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" '
         '</dev/null >"$view_out_file" 2>"$view_err_file" || view_rc=$?\n'
+    )
+    npm_dist_tags_line_anchor = (
+        '              npm view "${pkg_name}" dist-tags --json '
+        '--registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" '
+        '</dev/null >"$dist_tags_out_file" 2>"$dist_tags_err_file" || dist_tags_rc=$?\n'
     )
     npm_validate_line_anchor = (
         '          bash .github/scripts/validate-npm-record.sh --version "$RELEASE_VERSION" '
@@ -3843,6 +3922,330 @@ def run_d2c_negative_controls(rel_dict, rel_raw_text):
         "</dev/null",
     )
 
+    # 15e. npm-view-missing-registry
+    assert_d2c_rejects(
+        "npm-view-missing-registry",
+        replace_once(
+            rel_raw_text,
+            npm_view_line_anchor,
+            npm_view_line_anchor.replace(" --registry https://registry.npmjs.org/", "", 1),
+            "npm-view-missing-registry",
+        ),
+        "--registry https://registry.npmjs.org/",
+    )
+
+    # 15f. npm-dist-tags-guard-commented-out
+    assert_d2c_rejects(
+        "npm-dist-tags-guard-commented-out",
+        replace_once(
+            rel_raw_text,
+            npm_dist_tags_line_anchor,
+            "              # " + npm_dist_tags_line_anchor.lstrip(" "),
+            "npm-dist-tags-guard-commented-out",
+        ),
+        "dist-tags",
+        "npm view",
+    )
+
+    # 15g. npm-dist-tags-missing-devnull
+    assert_d2c_rejects(
+        "npm-dist-tags-missing-devnull",
+        replace_once(
+            rel_raw_text,
+            npm_dist_tags_line_anchor,
+            npm_dist_tags_line_anchor.replace(" </dev/null", "", 1),
+            "npm-dist-tags-missing-devnull",
+        ),
+        "</dev/null",
+    )
+
+    # 15h. npm-dist-tags-missing-registry
+    assert_d2c_rejects(
+        "npm-dist-tags-missing-registry",
+        replace_once(
+            rel_raw_text,
+            npm_dist_tags_line_anchor,
+            npm_dist_tags_line_anchor.replace(" --registry https://registry.npmjs.org/", "", 1),
+            "npm-dist-tags-missing-registry",
+        ),
+        "--registry https://registry.npmjs.org/",
+    )
+
+    # 15i. npm-dist-tags-after-publish
+    mut_dist_tags_after_pub = replace_once(
+        rel_raw_text,
+        npm_dist_tags_line_anchor,
+        "",
+        "npm-dist-tags-after-publish-remove",
+    )
+    if mut_dist_tags_after_pub is not None:
+        mut_dist_tags_after_pub = replace_once(
+            mut_dist_tags_after_pub,
+            npm_publish_line_anchor,
+            npm_publish_line_anchor + npm_dist_tags_line_anchor,
+            "npm-dist-tags-after-publish-insert",
+        )
+    assert_d2c_rejects(
+        "npm-dist-tags-after-publish",
+        mut_dist_tags_after_pub,
+        "strictly BEFORE 'npm publish'",
+    )
+
+    # 15j. npm-version-floor-lowered
+    assert_d2c_rejects(
+        "npm-version-floor-lowered",
+        replace_once(
+            rel_raw_text,
+            "          const minPatch = 1;\n",
+            "          const minPatch = 0;\n",
+            "npm-version-floor-lowered",
+        ),
+        "11.5.1",
+    )
+
+    return nc_errors
+
+
+def _parse_npm_bootstrap_steps(maint_text):
+    start_marker = "Do not assume the `npm` environment is already protected:"
+    end_marker = "The `homebrew` job"
+    start_idx = maint_text.find(start_marker)
+    if start_idx == -1:
+        return None, f"MAINTAINING.md missing npm bootstrap start marker {start_marker!r}"
+    end_idx = maint_text.find(end_marker, start_idx + len(start_marker))
+    if end_idx == -1:
+        return None, f"MAINTAINING.md missing npm bootstrap end marker {end_marker!r}"
+    section = maint_text[start_idx:end_idx]
+
+    steps = []
+    current_num = None
+    current_lines = []
+    in_fence = False
+    for raw_ln in section.splitlines():
+        if re.match(r"^\s*```", raw_ln):
+            in_fence = not in_fence
+            if current_num is not None:
+                current_lines.append(raw_ln)
+            continue
+        if not in_fence:
+            m_step = re.match(r"^(\d+)\.\s+(.*)$", raw_ln)
+            if m_step:
+                if current_num is not None:
+                    steps.append((current_num, "\n".join(current_lines)))
+                current_num = int(m_step.group(1))
+                current_lines = [m_step.group(2)]
+                continue
+        if current_num is not None:
+            current_lines.append(raw_ln)
+    if current_num is not None:
+        steps.append((current_num, "\n".join(current_lines)))
+    return steps, None
+
+
+def check_d2c_maintaining_bootstrap_order(maint_text):
+    m_errors = []
+
+    def m_check(cond, msg):
+        if not cond:
+            m_errors.append(msg)
+
+    steps, parse_err = _parse_npm_bootstrap_steps(maint_text)
+    if parse_err is not None:
+        return [parse_err]
+
+    nums = [num for num, _body in steps]
+    m_check(
+        len(steps) >= 4 and nums == list(range(1, len(steps) + 1)),
+        f"MAINTAINING.md npm bootstrap must have contiguous numbered steps starting at 1, got {nums!r}",
+    )
+
+    env_create_steps = []
+    env_readback_steps = []
+    affirmative_trust_steps = []
+    enable_steps = []
+    bodies_by_num = {}
+
+    for step_num, body in steps:
+        bodies_by_num[step_num] = body
+        has_put_env = (
+            "--method PUT" in body
+            and "repos/sourcemaps/upstroke/environments/npm" in body
+        )
+        has_post_policy = (
+            "--method POST" in body
+            and "repos/sourcemaps/upstroke/environments/npm/deployment-branch-policies" in body
+        )
+        if has_put_env and has_post_policy:
+            env_create_steps.append(step_num)
+
+        has_readback_env = (
+            "gh api repos/sourcemaps/upstroke/environments/npm" in body
+            and "gh api repos/sourcemaps/upstroke/environments/npm/deployment-branch-policies" in body
+            and "--method PUT" not in body
+            and "--method POST" not in body
+        )
+        if has_readback_env:
+            env_readback_steps.append(step_num)
+
+        plain_body = re.sub(r"[*_`]", "", re.sub(r"\s+", " ", body))
+        has_affirmative_trust = False
+        for clause in re.split(r"(?:\.(?=\s|$)|[!?;—–])", plain_body):
+            if not re.search(r"\bTrusted\s+Publishers\b", clause, re.IGNORECASE):
+                continue
+            for m in re.finditer(r"\bconfigure\b", clause, re.IGNORECASE):
+                tail = clause[m.end() :]
+                if not re.search(r"\bTrusted\s+Publishers\b", tail, re.IGNORECASE):
+                    continue
+                prefix = clause[: m.start()]
+                if not re.search(r"\b(?:do\s+not|don't|never)\b", prefix, re.IGNORECASE):
+                    has_affirmative_trust = True
+                    break
+            if has_affirmative_trust:
+                break
+        if has_affirmative_trust:
+            affirmative_trust_steps.append(step_num)
+
+        if "gh variable set UPSTROKE_NPM_PUBLISH" in body:
+            enable_steps.append(step_num)
+
+    m_check(
+        len(env_create_steps) == 1,
+        f"MAINTAINING.md npm bootstrap must have exactly 1 environment creation/protection step, found {env_create_steps!r}",
+    )
+    m_check(
+        len(env_readback_steps) == 1,
+        f"MAINTAINING.md npm bootstrap must have exactly 1 environment readback step, found {env_readback_steps!r}",
+    )
+    m_check(
+        len(affirmative_trust_steps) == 1,
+        f"MAINTAINING.md npm bootstrap must have exactly 1 affirmative Trusted Publishers configuration step, found {affirmative_trust_steps!r}",
+    )
+    m_check(
+        len(enable_steps) == 1,
+        f"MAINTAINING.md npm bootstrap must have exactly 1 UPSTROKE_NPM_PUBLISH enable step, found {enable_steps!r}",
+    )
+
+    if len(env_create_steps) == 1 and len(env_readback_steps) == 1:
+        env_create_step = env_create_steps[0]
+        env_readback_step = env_readback_steps[0]
+        m_check(
+            env_readback_step > env_create_step,
+            f"MAINTAINING.md npm bootstrap: environment readback (step {env_readback_step}) must come strictly AFTER environment creation/protection (step {env_create_step})",
+        )
+        if affirmative_trust_steps:
+            for trust_step in affirmative_trust_steps:
+                m_check(
+                    trust_step > env_readback_step,
+                    f"MAINTAINING.md npm bootstrap: configuring Trusted Publishers (step {trust_step}) must come strictly AFTER npm environment protection and readback (step {env_readback_step})",
+                )
+
+    if len(affirmative_trust_steps) == 1:
+        trusted_pub_step = affirmative_trust_steps[0]
+        trust_body = bodies_by_num[trusted_pub_step]
+        for req_tok in ("sourcemaps/upstroke", "release.yml", "npm"):
+            m_check(
+                req_tok in trust_body,
+                f"MAINTAINING.md npm bootstrap: Trusted Publishers step {trusted_pub_step} missing required token {req_tok!r}",
+            )
+        if len(enable_steps) == 1:
+            enable_step = enable_steps[0]
+            m_check(
+                enable_step > trusted_pub_step,
+                f"MAINTAINING.md npm bootstrap: enabling UPSTROKE_NPM_PUBLISH (step {enable_step}) must come strictly AFTER configuring Trusted Publishers (step {trusted_pub_step})",
+            )
+
+    return m_errors
+
+
+def run_d2c_maintaining_negative_controls(maint_text):
+    """Deterministic in-memory mutation tests for MAINTAINING.md npm bootstrap order."""
+    nc_errors = []
+
+    def assert_maint_rejects(case_name, mut_text, *expected_substrings):
+        if mut_text is None:
+            return
+        if mut_text == maint_text:
+            nc_errors.append(f"MAINTAINING negative control {case_name!r}: mutation was a no-op")
+            return
+        got_errors = check_d2c_maintaining_bootstrap_order(mut_text)
+        if not got_errors:
+            nc_errors.append(
+                f"MAINTAINING negative control {case_name!r}: expected bootstrap-order failure, but check passed"
+            )
+            return
+        joined = "\n".join(got_errors)
+        for needle in expected_substrings:
+            if needle not in joined:
+                nc_errors.append(
+                    f"MAINTAINING negative control {case_name!r}: expected diagnostic containing {needle!r}, got {got_errors!r}"
+                )
+
+    def swap_bootstrap_steps(text, step_a, step_b, case_name):
+        start_marker = "Do not assume the `npm` environment is already protected:"
+        end_marker = "The `homebrew` job"
+        s_idx = text.find(start_marker)
+        e_idx = text.find(end_marker, s_idx + len(start_marker)) if s_idx != -1 else -1
+        if s_idx == -1 or e_idx == -1:
+            nc_errors.append(f"MAINTAINING negative control {case_name!r}: bootstrap section markers missing")
+            return None
+        section = text[s_idx:e_idx]
+        m_a = re.search(rf"(?m)^{step_a}\. ", section)
+        m_b = re.search(rf"(?m)^{step_b}\. ", section)
+        if not m_a or not m_b or m_a.start() >= m_b.start():
+            nc_errors.append(
+                f"MAINTAINING negative control {case_name!r}: failed to locate steps {step_a} and {step_b}"
+            )
+            return None
+        m_next = re.search(rf"(?m)^{step_b + 1}\. ", section[m_b.end():])
+        b_end = m_b.end() + m_next.start() if m_next else len(section)
+        body_a = section[m_a.end():m_b.start()]
+        body_b = section[m_b.end():b_end]
+        mut_section = (
+            section[:m_a.start()]
+            + f"{step_a}. "
+            + body_b
+            + f"{step_b}. "
+            + body_a
+            + section[b_end:]
+        )
+        return text[:s_idx] + mut_section + text[e_idx:]
+
+    # 1. maintaining-npm-trust-before-env-protection
+    step1_anchor = "under the 2FA-protected `upstroke` npm org (with tokens disallowed on each package)."
+    if maint_text.count(step1_anchor) != 1:
+        nc_errors.append(
+            f"MAINTAINING negative control 'maintaining-npm-trust-before-env-protection': expected 1 occurrence of step1_anchor, found {maint_text.count(step1_anchor)}"
+        )
+    else:
+        mut_early_trust = maint_text.replace(
+            step1_anchor,
+            "under the 2FA-protected `upstroke` npm org (with tokens disallowed on each package) "
+            "and configure npmjs.org Trusted Publishers on all six packages.",
+            1,
+        )
+        assert_maint_rejects(
+            "maintaining-npm-trust-before-env-protection",
+            mut_early_trust,
+            "Trusted Publishers",
+            "strictly AFTER",
+        )
+
+    # 2. maintaining-npm-trust-before-env-readback
+    assert_maint_rejects(
+        "maintaining-npm-trust-before-env-readback",
+        swap_bootstrap_steps(maint_text, 3, 4, "maintaining-npm-trust-before-env-readback"),
+        "Trusted Publishers",
+        "strictly AFTER",
+    )
+
+    # 3. maintaining-npm-enable-before-trust
+    assert_maint_rejects(
+        "maintaining-npm-enable-before-trust",
+        swap_bootstrap_steps(maint_text, 4, 5, "maintaining-npm-enable-before-trust"),
+        "UPSTROKE_NPM_PUBLISH",
+        "strictly AFTER",
+    )
+
     return nc_errors
 
 
@@ -3850,6 +4253,9 @@ errors.extend(check_d3b_release_invariants(rel, rel_raw))
 errors.extend(run_d3b_negative_controls(rel, rel_raw))
 errors.extend(check_d2c_release_invariants(rel, rel_raw))
 errors.extend(run_d2c_negative_controls(rel, rel_raw))
+maint_text = maintaining_path.read_text(encoding="utf-8")
+errors.extend(check_d2c_maintaining_bootstrap_order(maint_text))
+errors.extend(run_d2c_maintaining_negative_controls(maint_text))
 
 if errors:
     for err in errors:
@@ -3961,6 +4367,9 @@ def make_valid_records(manifest):
         rec = {
             "name": pkg_name,
             "version": version,
+            "dist-tags": {
+                "latest": version,
+            },
             "dist": {
                 "integrity": entry["integrity"],
                 "attestations": {
@@ -4461,6 +4870,233 @@ if proc.returncode != 1 or "cpu mismatch" not in proc.stderr or len(calls) != 0:
     raise SystemExit(
         f"Suite 6 (case12e_manifest_wrong_cpu_fails) unexpected result "
         f"(rc={proc.returncode}, calls={len(calls)}): stderr={proc.stderr!r}"
+    )
+
+# 13a. dist-tags.latest strictly newer than validated version passes (numeric 1.10.0 > 1.2.3).
+newer_latest_records = copy.deepcopy(base_records)
+for rec in newer_latest_records.values():
+    rec["dist-tags"] = {"latest": "1.10.0"}
+proc, calls = run_case(
+    "case13a_dist_tags_latest_newer_semver_passes",
+    base_manifest,
+    to_ok_responses(newer_latest_records),
+)
+if proc.returncode != 0:
+    raise SystemExit(
+        f"Suite 6 (case13a_dist_tags_latest_newer_semver_passes) failed (rc={proc.returncode}): "
+        f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    )
+if f"PASS (6/6 packages verified for {TEST_VERSION})" not in proc.stdout:
+    raise SystemExit(
+        f"Suite 6 (case13a_dist_tags_latest_newer_semver_passes) unexpected stdout: {proc.stdout!r}"
+    )
+if len(calls) != 6:
+    raise SystemExit(
+        f"Suite 6 (case13a_dist_tags_latest_newer_semver_passes) expected 6 npm view calls, got {len(calls)}"
+    )
+
+# 13b. dist-tags.latest older than expected version fails closed.
+older_latest = copy.deepcopy(base_records)
+older_latest[f"@upstroke/cli-linux-x64@{TEST_VERSION}"]["dist-tags"] = {"latest": "1.2.2"}
+assert_npm_fail(
+    "case13b_dist_tags_latest_older_fails",
+    base_manifest,
+    to_ok_responses(older_latest),
+    "dist-tags.latest",
+)
+
+# 13c. dist-tags.latest older numerically (1.2.9 < 1.10.0 despite lexicographic '1.2.9' > '1.10.0') fails closed.
+ver_1_10 = "1.10.0"
+manifest_1_10 = make_manifest(ver_1_10)
+records_1_10 = make_valid_records(manifest_1_10)
+records_1_10[f"upstroke@{ver_1_10}"]["dist-tags"] = {"latest": "1.2.9"}
+assert_npm_fail(
+    "case13c_dist_tags_latest_older_numeric_fails",
+    manifest_1_10,
+    to_ok_responses(records_1_10),
+    "dist-tags.latest",
+    version=ver_1_10,
+)
+
+# 13d. Missing dist-tags object fails closed.
+missing_dist_tags = copy.deepcopy(base_records)
+del missing_dist_tags[f"upstroke@{TEST_VERSION}"]["dist-tags"]
+assert_npm_fail(
+    "case13d_missing_dist_tags_object_fails",
+    base_manifest,
+    to_ok_responses(missing_dist_tags),
+    "dist-tags",
+)
+
+# 13e. Missing dist-tags.latest key fails closed.
+empty_dist_tags = copy.deepcopy(base_records)
+empty_dist_tags[f"@upstroke/cli-darwin-arm64@{TEST_VERSION}"]["dist-tags"] = {}
+assert_npm_fail(
+    "case13e_missing_dist_tags_latest_key_fails",
+    base_manifest,
+    to_ok_responses(empty_dist_tags),
+    "dist-tags.latest",
+)
+
+# 13f. Unparseable / prerelease dist-tags.latest fails closed.
+bad_latest = copy.deepcopy(base_records)
+bad_latest[f"@upstroke/cli-win32-x64@{TEST_VERSION}"]["dist-tags"] = {"latest": "1.2.3-rc.1"}
+assert_npm_fail(
+    "case13f_unparseable_dist_tags_latest_fails",
+    base_manifest,
+    to_ok_responses(bad_latest),
+    "dist-tags.latest",
+)
+
+# 14a-14e. Linux-runnable Windows resolve_npm_bin regression tests against the real embedded Python.
+validator_text = Path(npm_validator).read_text(encoding="utf-8")
+py_start_marker = "release_run_python3 \"${py_args[@]}\" <<'PY'\n"
+py_start_idx = validator_text.find(py_start_marker)
+if py_start_idx == -1:
+    raise SystemExit(
+        f"Suite 6 (case14): missing embedded Python start marker in {npm_validator}"
+    )
+py_body_start = py_start_idx + len(py_start_marker)
+py_end_marker = "\nPY"
+py_end_idx = validator_text.rfind(py_end_marker)
+if (
+    py_end_idx == -1
+    or py_end_idx <= py_body_start
+    or validator_text[py_end_idx + len(py_end_marker) :].strip() != ""
+):
+    raise SystemExit(
+        f"Suite 6 (case14): missing embedded Python end marker in {npm_validator}"
+    )
+py_src = validator_text[py_body_start : py_end_idx + 1]
+val_ns = {"__name__": "validate_npm_record_under_test"}
+exec(compile(py_src, str(npm_validator), "exec"), val_ns)
+resolve_npm_bin = val_ns["resolve_npm_bin"]
+ValidationError = val_ns["ValidationError"]
+
+case14_root = work_root / "case14_win32_resolve_npm_bin"
+if case14_root.exists():
+    shutil.rmtree(case14_root)
+case14_root.mkdir(parents=True, exist_ok=True)
+
+# 14a. win32 prefers npm.cmd over extensionless executable POSIX shim npm.
+win_dir = case14_root / "win_dir"
+win_dir.mkdir(parents=True, exist_ok=True)
+win_posix_shim = win_dir / "npm"
+win_posix_shim.write_bytes(b"#!/bin/sh\nexit 88\n")
+win_posix_shim.chmod(0o755)
+win_cmd_shim = win_dir / "npm.cmd"
+win_cmd_shim.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+win_cmd_shim.chmod(0o644)
+got_14a = resolve_npm_bin(
+    "npm",
+    {"PATH": str(win_dir)},
+    platform="win32",
+    pathext=".COM;.EXE;.BAT;.CMD",
+)
+if got_14a != str(win_cmd_shim):
+    raise SystemExit(
+        f"Suite 6 (case14a_win32_prefers_npm_cmd_over_posix_shim): expected {str(win_cmd_shim)!r}, got {got_14a!r}"
+    )
+
+# 14b. win32 rejects directory containing only an extensionless POSIX shim.
+posix_only_dir = case14_root / "posix_only_dir"
+posix_only_dir.mkdir(parents=True, exist_ok=True)
+posix_only_shim = posix_only_dir / "npm"
+posix_only_shim.write_bytes(b"#!/bin/sh\nexit 88\n")
+posix_only_shim.chmod(0o755)
+try:
+    got_14b = resolve_npm_bin(
+        "npm",
+        {"PATH": str(posix_only_dir)},
+        platform="win32",
+        pathext=".COM;.EXE;.BAT;.CMD",
+    )
+except ValidationError as exc:
+    if "failed to resolve npm binary" not in str(exc):
+        raise SystemExit(
+            f"Suite 6 (case14b_win32_rejects_posix_shim_only): unexpected error message {str(exc)!r}"
+        )
+else:
+    raise SystemExit(
+        f"Suite 6 (case14b_win32_rejects_posix_shim_only): expected ValidationError, got {got_14b!r}"
+    )
+
+# 14c. win32 skips earlier POSIX-only dir and resolves later dir's npm.cmd via case-insensitive 'path' and ';'.
+dir1 = case14_root / "dir1"
+dir1.mkdir(parents=True, exist_ok=True)
+dir1_shim = dir1 / "npm"
+dir1_shim.write_bytes(b"#!/bin/sh\nexit 88\n")
+dir1_shim.chmod(0o755)
+dir2 = case14_root / "dir2"
+dir2.mkdir(parents=True, exist_ok=True)
+dir2_cmd = dir2 / "npm.cmd"
+dir2_cmd.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+dir2_cmd.chmod(0o644)
+got_14c = resolve_npm_bin(
+    "npm",
+    {"path": f"{dir1};{dir2}"},
+    platform="win32",
+    pathext=".COM;.EXE;.BAT;.CMD",
+)
+if got_14c != str(dir2_cmd):
+    raise SystemExit(
+        f"Suite 6 (case14c_win32_skips_posix_dir_finds_later_cmd_case_insensitive_path): expected {str(dir2_cmd)!r}, got {got_14c!r}"
+    )
+
+# 14d. win32 honors PATHEXT precedence order (.EXE before .CMD vs .CMD before .EXE).
+order_dir = case14_root / "order_dir"
+order_dir.mkdir(parents=True, exist_ok=True)
+order_posix = order_dir / "npm"
+order_posix.write_bytes(b"#!/bin/sh\nexit 88\n")
+order_posix.chmod(0o755)
+order_cmd = order_dir / "npm.cmd"
+order_cmd.write_bytes(b"@echo off\r\nexit /b 0\r\n")
+order_cmd.chmod(0o644)
+order_exe = order_dir / "npm.exe"
+order_exe.write_bytes(b"MZfake\n")
+order_exe.chmod(0o644)
+got_14d_exe = resolve_npm_bin(
+    "npm",
+    {"PATH": str(order_dir)},
+    platform="win32",
+    pathext=".COM;.EXE;.BAT;.CMD",
+)
+if got_14d_exe != str(order_exe):
+    raise SystemExit(
+        f"Suite 6 (case14d_win32_respects_pathext_precedence exe-first): expected {str(order_exe)!r}, got {got_14d_exe!r}"
+    )
+got_14d_cmd = resolve_npm_bin(
+    "npm",
+    {"PATH": str(order_dir)},
+    platform="win32",
+    pathext=".CMD;.EXE",
+)
+if got_14d_cmd != str(order_cmd):
+    raise SystemExit(
+        f"Suite 6 (case14d_win32_respects_pathext_precedence cmd-first): expected {str(order_cmd)!r}, got {got_14d_cmd!r}"
+    )
+
+# 14e. win32 explicit .cmd suffix and absolute Windows drive path.
+got_14e_suffix = resolve_npm_bin(
+    "npm.cmd",
+    {"PATH": str(win_dir)},
+    platform="win32",
+    pathext=".COM;.EXE;.BAT;.CMD",
+)
+if got_14e_suffix != str(win_cmd_shim):
+    raise SystemExit(
+        f"Suite 6 (case14e_win32_explicit_cmd_suffix_and_drive_path suffix): expected {str(win_cmd_shim)!r}, got {got_14e_suffix!r}"
+    )
+win_drive_path = r"C:\Program Files\nodejs\npm.cmd"
+got_14e_drive = resolve_npm_bin(
+    win_drive_path,
+    {},
+    platform="win32",
+    pathext=".COM;.EXE;.BAT;.CMD",
+)
+if got_14e_drive != win_drive_path:
+    raise SystemExit(
+        f"Suite 6 (case14e_win32_explicit_cmd_suffix_and_drive_path drive): expected {win_drive_path!r}, got {got_14e_drive!r}"
     )
 PY
 

@@ -104,6 +104,7 @@ SEMVER_RE = re.compile(
     rf"\A{_CORE_RE}(?:-(?:{_PRERELEASE_ID_RE}(?:\.{_PRERELEASE_ID_RE})*))?\Z",
     re.ASCII,
 )
+CORE_SEMVER_RE = re.compile(rf"\A{_CORE_RE}\Z", re.ASCII)
 POSITIVE_INT_RE = re.compile(r"\A[0-9]+\Z", re.ASCII)
 BASE64_RE = re.compile(r"\A[A-Za-z0-9+/]+={0,2}\Z", re.ASCII)
 
@@ -444,49 +445,84 @@ def _summarize_output(stdout, stderr):
     return ", ".join(parts) if parts else "no output"
 
 
-def _is_bare_command(cmd):
+def _is_bare_command(cmd, *, platform=None):
+    effective_platform = sys.platform if platform is None else platform
     if os.sep in cmd:
         return False
     if os.altsep is not None and os.altsep in cmd:
         return False
     if os.path.splitdrive(cmd)[0]:
         return False
+    if effective_platform == "win32":
+        if "\\" in cmd or "/" in cmd:
+            return False
+        if len(cmd) >= 2 and cmd[1] == ":" and cmd[0].isalpha():
+            return False
     return True
 
 
-def resolve_npm_bin(npm_bin, child_env):
-    if not _is_bare_command(npm_bin):
+def resolve_npm_bin(npm_bin, child_env, *, platform=None, pathext=None):
+    effective_platform = sys.platform if platform is None else platform
+    if not _is_bare_command(npm_bin, platform=effective_platform):
         return npm_bin
 
-    if sys.platform == "win32":
+    if effective_platform == "win32":
         search_path = next(
             (v for k, v in child_env.items() if k.upper() == "PATH"),
             None,
         )
-    else:
-        search_path = child_env.get("PATH")
-
-    resolved = shutil.which(npm_bin, path=search_path)
-    if sys.platform == "win32" and resolved:
-        pathext_raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+        if pathext is not None:
+            pathext_raw = pathext
+        else:
+            pathext_raw = (
+                next(
+                    (v for k, v in child_env.items() if k.upper() == "PATHEXT"),
+                    None,
+                )
+                or os.environ.get("PATHEXT")
+                or ".COM;.EXE;.BAT;.CMD"
+            )
         pathext_list = [
             ext if ext.startswith(".") else f".{ext}"
-            for raw_ext in pathext_raw.split(os.pathsep)
+            for raw_ext in pathext_raw.split(";")
             for ext in (raw_ext.strip().upper(),)
             if ext
         ]
         if not pathext_list:
             pathext_list = [".COM", ".EXE", ".BAT", ".CMD"]
         pathext_set = frozenset(pathext_list)
-        if os.path.splitext(resolved)[1].upper() not in pathext_set:
-            resolved_dir = os.path.dirname(resolved)
-            for candidate_path in (resolved_dir, search_path):
-                if not candidate_path:
+        has_pathext = os.path.splitext(npm_bin)[1].upper() in pathext_set
+
+        if search_path:
+            path_sep = ";" if (os.name == "nt" or ";" in search_path) else os.pathsep
+            candidate_names = (
+                [npm_bin]
+                if has_pathext
+                else [f"{npm_bin}{ext}" for ext in pathext_list]
+            )
+            for raw_dir in search_path.split(path_sep):
+                search_dir = raw_dir.strip().strip('"')
+                if not search_dir or not os.path.isdir(search_dir):
                     continue
-                for ext in pathext_list:
-                    candidate = shutil.which(f"{npm_bin}{ext}", path=candidate_path)
-                    if candidate:
-                        return candidate
+                try:
+                    dir_entries = sorted(os.listdir(search_dir))
+                except OSError:
+                    continue
+                entries_by_lower = {}
+                for entry_name in dir_entries:
+                    entries_by_lower.setdefault(entry_name.lower(), entry_name)
+                for cand_name in candidate_names:
+                    matched = entries_by_lower.get(cand_name.lower())
+                    if matched is not None:
+                        candidate_path = os.path.join(search_dir, matched)
+                        if os.path.isfile(candidate_path):
+                            return candidate_path
+        raise ValidationError(
+            f"failed to resolve npm binary {npm_bin!r} on PATH"
+        )
+
+    search_path = child_env.get("PATH")
+    resolved = shutil.which(npm_bin, path=search_path)
     if not resolved:
         raise ValidationError(
             f"failed to resolve npm binary {npm_bin!r} on PATH"
@@ -692,6 +728,27 @@ def verify_registry_record(entry, version, raw_stdout):
             raise ValidationError(
                 f"{pkg_spec}: cpu mismatch: expected {[expected_cpu]!r}, got {rec.get('cpu')!r}"
             )
+
+    # 11. dist-tags must be a JSON object with a strict X.Y.Z SemVer 'latest' >= expected version.
+    dist_tags = rec.get("dist-tags")
+    if not isinstance(dist_tags, dict):
+        raise ValidationError(
+            f"{pkg_spec}: registry record 'dist-tags' must be a JSON object, "
+            f"got {type(dist_tags).__name__}"
+        )
+    latest_tag = dist_tags.get("latest")
+    if not isinstance(latest_tag, str) or CORE_SEMVER_RE.fullmatch(latest_tag) is None:
+        raise ValidationError(
+            f"{pkg_spec}: dist-tags.latest must be a strict X.Y.Z SemVer string, "
+            f"got {latest_tag!r}"
+        )
+    latest_tuple = tuple(int(p) for p in latest_tag.split("."))
+    expected_core = tuple(int(p) for p in version.split("-", 1)[0].split("."))
+    if latest_tuple < expected_core:
+        raise ValidationError(
+            f"{pkg_spec}: dist-tags.latest {latest_tag!r} is older than "
+            f"expected version {version!r}"
+        )
 
 
 def main(argv):

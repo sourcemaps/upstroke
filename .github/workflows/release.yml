@@ -1330,8 +1330,10 @@ jobs:
           view_out_file="$(mktemp "$RUNNER_TEMP/npm-view-out.XXXXXX")"
           view_err_file="$(mktemp "$RUNNER_TEMP/npm-view-err.XXXXXX")"
           view_action_file="$(mktemp "$RUNNER_TEMP/npm-view-action.XXXXXX")"
+          dist_tags_out_file="$(mktemp "$RUNNER_TEMP/npm-dist-tags-out.XXXXXX")"
+          dist_tags_err_file="$(mktemp "$RUNNER_TEMP/npm-dist-tags-err.XXXXXX")"
           publish_list_file="$(mktemp "$RUNNER_TEMP/npm-publish-list.XXXXXX")"
-          trap 'rm -f "$empty_npmrc" "$view_out_file" "$view_err_file" "$view_action_file" "$publish_list_file"' EXIT
+          trap 'rm -f "$empty_npmrc" "$view_out_file" "$view_err_file" "$view_action_file" "$dist_tags_out_file" "$dist_tags_err_file" "$publish_list_file"' EXIT
 
           node - "$staged_dir" "$RELEASE_VERSION" >"$publish_list_file" <<'JS'
           const crypto = require('node:crypto');
@@ -1569,6 +1571,98 @@ jobs:
             if [[ "$action" == "SKIP" ]]; then
               echo "Skipping ${pkg_name}@${pkg_ver}: already published with matching integrity and provenance"
             elif [[ "$action" == "PUBLISH" ]]; then
+              : >"$dist_tags_out_file"
+              : >"$dist_tags_err_file"
+              dist_tags_rc=0
+              npm view "${pkg_name}" dist-tags --json --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" </dev/null >"$dist_tags_out_file" 2>"$dist_tags_err_file" || dist_tags_rc=$?
+              node - "$dist_tags_rc" "$dist_tags_out_file" "$dist_tags_err_file" "$pkg_name" "$pkg_ver" <<'JS'
+          const fs = require('node:fs');
+
+          const distTagsRc = Number(process.argv[2]);
+          const outText = fs.readFileSync(process.argv[3], 'utf8');
+          const errText = fs.readFileSync(process.argv[4], 'utf8');
+          const pkgName = process.argv[5];
+          const pkgVer = process.argv[6];
+
+          function fail(msg) {
+            console.error(`dist-tags check failed for ${pkgName}@${pkgVer}: ${msg}`);
+            process.exit(1);
+          }
+
+          function isPlainObject(val) {
+            return val !== null && typeof val === 'object' && !Array.isArray(val);
+          }
+
+          function parseStrictCoreSemver(val) {
+            if (typeof val !== 'string') {
+              return null;
+            }
+            const m = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(val);
+            if (!m) {
+              return null;
+            }
+            return [BigInt(m[1]), BigInt(m[2]), BigInt(m[3])];
+          }
+
+          function compareCoreSemver(a, b) {
+            for (let i = 0; i < 3; i += 1) {
+              if (a[i] < b[i]) return -1;
+              if (a[i] > b[i]) return 1;
+            }
+            return 0;
+          }
+
+          const pkgVerTuple = parseStrictCoreSemver(pkgVer);
+          if (pkgVerTuple === null) {
+            fail(`release version must be a strict X.Y.Z SemVer string, got ${JSON.stringify(pkgVer)}`);
+          }
+
+          const trimmedOut = outText.trim();
+          if (distTagsRc === 0) {
+            if (trimmedOut.length === 0) {
+              process.exit(0);
+            }
+            let distTags;
+            try {
+              distTags = JSON.parse(trimmedOut);
+            } catch (err) {
+              fail(`npm view dist-tags returned corrupt JSON: ${err.message}`);
+            }
+            if (!isPlainObject(distTags)) {
+              fail(`npm view dist-tags returned non-object JSON (${Array.isArray(distTags) ? 'array' : typeof distTags})`);
+            }
+            if (Object.prototype.hasOwnProperty.call(distTags, 'latest')) {
+              const latestTuple = parseStrictCoreSemver(distTags.latest);
+              if (latestTuple === null) {
+                fail(`dist-tags.latest must be a strict X.Y.Z SemVer string, got ${JSON.stringify(distTags.latest)}`);
+              }
+              if (compareCoreSemver(latestTuple, pkgVerTuple) > 0) {
+                console.error(`refusing to downgrade npm dist-tags.latest for ${pkgName}: registry latest ${distTags.latest} > release ${pkgVer}`);
+                process.exit(1);
+              }
+            }
+            process.exit(0);
+          }
+
+          if (trimmedOut.length > 0) {
+            let parsedErr = null;
+            try {
+              parsedErr = JSON.parse(trimmedOut);
+            } catch {
+              parsedErr = null;
+            }
+            if (isPlainObject(parsedErr) && isPlainObject(parsedErr.error) && typeof parsedErr.error.code === 'string') {
+              if (parsedErr.error.code.trim().toUpperCase() === 'E404') {
+                process.exit(0);
+              }
+              fail(`npm view dist-tags exited ${distTagsRc} with error.code=${JSON.stringify(parsedErr.error.code)}`);
+            }
+          }
+          if (/\bE404\b/i.test(`${outText}\n${errText}`)) {
+            process.exit(0);
+          }
+          fail(`npm view dist-tags exited ${distTagsRc} without E404 (stderr=${JSON.stringify(errText.trim().slice(0, 400))}, stdout=${JSON.stringify(trimmedOut.slice(0, 400))})`);
+          JS
               echo "Publishing ${pkg_name}@${pkg_ver} via OIDC Trusted Publishing"
               npm publish "$tgz" --provenance --access public --ignore-scripts --tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" </dev/null
             else
