@@ -9,7 +9,7 @@ use std::fmt;
 use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value};
 
-use super::{Model, ModelWindows, Reason, Window, WindowState, Windows};
+use super::{Model, ModelWindows, Reason, Window, WindowPeriod, WindowState, Windows};
 
 pub(crate) const REQUEST_ID: &str = "usage-only";
 pub(crate) const MAX_ANSWER_AGE: u64 = 120;
@@ -188,6 +188,7 @@ pub(crate) fn judge(stdout: &str, received: u64) -> Result<Judged, Reason> {
                 .iter()
                 .take(MAX_MODEL_WINDOWS)
                 .map(|entry| Window {
+                    period: WindowPeriod::Week,
                     model: model_of(entry),
                     state: judge_window(Some(entry), after),
                 })
@@ -807,6 +808,7 @@ mod tests {
         assert_eq!(judged.windows.five_hour, WindowState::Unreadable);
         assert_eq!(judged.windows.week, read_at("74", Some(WEEK_RESET)));
         let fable = Window {
+            period: WindowPeriod::Week,
             model: Model::Fable,
             state: read_at("37", Some(WEEK_RESET)),
         };
@@ -820,10 +822,12 @@ mod tests {
         let list = format!("[{}]", entries.join(","));
         let judged = judged_with("model_scoped", &list);
         let opus = Window {
+            period: WindowPeriod::Week,
             model: Model::Opus,
             state: WindowState::Unreadable,
         };
         let sonnet = Window {
+            period: WindowPeriod::Week,
             model: Model::Sonnet,
             state: read_at("12", Some(WEEK_RESET)),
         };
@@ -844,6 +848,7 @@ mod tests {
         assert_eq!(judged.windows.five_hour, camlclaude_five_hour());
         let judged = judged_with("model_scoped", "[null]");
         let unknown = Window {
+            period: WindowPeriod::Week,
             model: Model::Unknown,
             state: WindowState::Absent,
         };
@@ -966,6 +971,7 @@ mod tests {
         for (name, model) in named {
             entries.push(model_entry(name, "1"));
             expected.push(Window {
+                period: WindowPeriod::Week,
                 model,
                 state: read_at("1", Some(WEEK_RESET)),
             });
@@ -973,6 +979,7 @@ mod tests {
         let unnamed = model_entry("null", "1");
         entries.push(swap_once(&unnamed, r#""display_name":null,"#, ""));
         expected.push(Window {
+            period: WindowPeriod::Week,
             model: Model::Unknown,
             state: read_at("1", Some(WEEK_RESET)),
         });
@@ -1007,6 +1014,7 @@ mod tests {
             .collect();
         let expected: Vec<Window> = (0..16)
             .map(|used| Window {
+                period: WindowPeriod::Week,
                 model: Model::Fable,
                 state: read_at(&used.to_string(), Some(WEEK_RESET)),
             })
@@ -1024,6 +1032,7 @@ mod tests {
         let caml = answer(&camlclaude());
         let judged = judge(&caml, CAMLCLAUDE_RECEIVED).expect("camlclaude's answer is read");
         let fable = Window {
+            period: WindowPeriod::Week,
             model: Model::Fable,
             state: read_at("37", Some(WEEK_RESET)),
         };
@@ -1048,6 +1057,7 @@ mod tests {
         let cl84 = answer(&cl84claude());
         let judged = judge(&cl84, CL84CLAUDE_RECEIVED).expect("cl84claude's answer is read");
         let fable = Window {
+            period: WindowPeriod::Week,
             model: Model::Fable,
             state: read_at("100", Some(1_796_461_199)),
         };

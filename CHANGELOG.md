@@ -30,9 +30,10 @@
   `upstroke capacity serve`, its connection transport, Upstroke's own client, live window readings,
   and cost or token ranking are not built yet, and no run asks for capacity.
 - `upstroke capacity --windows` now also asks each eligible Antigravity subscription pool's own CLI
-  (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows on the
-  host runner; upstroke itself calls no model, stores nothing, reads no credential store, and
-  nothing routes on the readings (though `agy usage --json` itself may refresh and save an expired
+  (`agy usage --json`) for its five-hour (`5h`) and weekly (`weekly`) Gemini quota windows plus the
+  optional sibling shared third-party Claude/GPT quota group on the host runner; upstroke itself
+  calls no model, stores nothing, reads no credential store, and nothing routes on the readings
+  (though `agy usage --json` itself may refresh and save an expired
   token). Only the default login is asked (multiple default-account Antigravity pools deduplicate to
   one call); an Antigravity pool naming a `profile` reads `not-asked`
   (`profile-not-supported-for-agent`). Under the container runner, each Antigravity subscription
@@ -40,9 +41,15 @@
   `GOOGLE_API_KEY` (any value, empty included) stops default-account Antigravity pools
   (`override-variable-set`), and the window reader strips `GEMINI*` and `GOOGLE*` variables
   alongside `CLAUDE*`, `ANTHROPIC*`, `CODEX*`, and `OPENAI*` from every CLI subprocess it starts.
-  The reader parses stdout as one strict JSON object, selects the unique Gemini group, ignores
-  non-Gemini groups, and reports `model_windows` as `absent`, with `as_of` and `age_seconds` set to
-  `null`. Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
+  The reader parses stdout as one strict JSON object, selects the unique Gemini group into the
+  leading `"model": null` `"five_hour"` and `"week"` rows, and parses the optional sibling
+  third-party group (`"Claude and GPT models"` / `3p-*`) into `model_windows` as `"five_hour"` and
+  `"week"` rows with `"model": "third_party"` (reporting `model_windows` as `absent` when no
+  third-party group is present, or `unreadable` when multiple third-party groups appear or its
+  `buckets` are malformed, without voiding valid primary Gemini `windows`, while failing closed as
+  `cli-answer-unrecognised` if a group matches both Gemini and third-party predicates; other
+  unrelated groups are ignored, and `as_of` and `age_seconds` stay `null`).
+  Unlike Claude Code and Codex (whose reported used percentages pass through verbatim),
   Antigravity reports `remaining_fraction` in `0.0..=1.0`, which is inverted and rounded to
   hundredths of a percent (`1` to `0`, `0` to `100`, emitted as an integer when whole and as a
   decimal to at most two places otherwise); an invalid, out-of-range, or negative-zero
@@ -69,8 +76,10 @@
   the operator's proxy and certificate settings still apply, and its first argument is still `-q`,
   so it reads no `.curlrc`.
 - `upstroke` can run Google's Antigravity CLI (`agy`) as the `antigravity` agent, and the catalog
-  holds `gemini-4-neon`, `gemini-4-carbon` and `gemini-4-hydrogen` for it at the frontier, mid and
-  small tiers. No existing default selection changes. The prompt goes on stdin, and the permissions
+  holds five base models for it: `gemini-4-neon` (frontier), `gemini-4-carbon` (mid), and
+  `gemini-4-hydrogen` (small), plus hosted Anthropic models `claude-opus-5-5` (frontier) and
+  `claude-sonnet-5-5` (mid) with `low`/`medium`/`high` effort ceilings (`xhigh` and `max` refused).
+  No existing default selection changes. The prompt goes on stdin, and the permissions
   go inline, as settings for that session only. The answer is read only from the last non-blank line
   of stdout, which must be a `result` event with a JSON object payload and the only such event in
   the stream. Any other ending, such as text or an event after the `result`, or a second `result`,
@@ -81,7 +90,8 @@
   lacks is refused before the run starts, naming the levels it has and the settings that choose one.
   `upstroke validate` and a fresh schema-4 run check the workers and the planned reviewers, and the
   run does so before it takes a lease; a cross-family alternative is checked only when a task
-  without a second opinion can run on the primary reviewer. A resume does not check the workers
+  without a second opinion can run on the primary reviewer's underlying model (including catalogued
+  cross-adapter aliases). A resume does not check the workers
   again: it keeps the bindings its run recorded, or takes today's when an old log recorded none, and
   an effort the model lacks is refused when the command is built, before its process starts. Limits:
   the session settings cannot turn off the CLI's built-in web search, in either a read-only or an
@@ -93,6 +103,17 @@
   pool's `profile` is refused for this agent; and in a container, a credential volume alone does not
   sign the CLI in. `.gemini` under the home directory joins the host credential locations a
   configured container mount may not expose.
+- Self-review detection (`ReviewPlan::passes_for`, `self_review_risk`, and `self_review_warning` /
+  `cross_family = false` warnings) now compares canonical underlying model identity across adapters
+  rather than requiring exact `(agent, model)` equality: for example, a worker running
+  `antigravity/claude-opus-5-5` (including effort-suffixed names such as
+  `antigravity/claude-opus-5-5-high`) or `copilot/claude-opus-5` with primary reviewer
+  `claude-code/claude-opus-5-5` or `claude-code/claude-opus-5`, respectively (and symmetrically in
+  the reverse direction) now rebinds to the cross-family alternative reviewer (such as
+  `codex/gpt-6-astra` when `cross_family` is enabled and available), or emits a self-review warning
+  naming the task's matching binding(s) and the primary reviewer when `cross_family = false` or no
+  alternative family is usable; distinct or uncatalogued aliases under a different model name
+  through another CLI are not matched.
 - `upstroke connect --force` no longer carries a pool's settings, such as its `profile`, to a pool
   of the same name that belongs to another agent; a warning names the agent they belong to and says
   they were not carried. A saved pool whose `agent` is missing or empty still keeps its settings. A
