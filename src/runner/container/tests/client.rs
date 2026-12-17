@@ -977,3 +977,21 @@ fn an_unresolved_observation_is_reported_as_itself_at_a_deadline_or_a_cancellati
         "an ordinary failed observation at the deadline is the deadline: {waited:?}"
     );
 }
+
+/// An attached client whose supervisor ended cleanly, as a synthetic result.
+fn an_attached_client_that_ended() -> super::super::AttachedClient {
+    let supervisor = std::thread::spawn(|| {
+        Ok::<_, crate::agent::proc::ProcessFailure>(crate::agent::ProcessOutput {
+            code: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+            duration: Duration::from_millis(1),
+            timed_out: false,
+            output_limited: false,
+        })
+    });
+    super::super::AttachedClient {
+        stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        supervisor: Some(supervisor),
+    }
+}

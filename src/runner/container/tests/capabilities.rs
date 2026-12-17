@@ -870,3 +870,533 @@ fn an_unanswered_docker_question_names_its_cancellation_even_when_its_output_was
         })
     );
 }
+
+/// The observer's entries and the facts its questions established.
+#[derive(Default)]
+pub(super) struct CapabilityObserver {
+    commands: Vec<serde_json::Value>,
+    asked: usize,
+    endpoint_transport: Option<&'static str>,
+    metadata: Option<serde_json::Map<String, serde_json::Value>>,
+    metadata_complete: Option<bool>,
+    images: Vec<serde_json::Value>,
+}
+
+impl CapabilityObserver {
+    /// One question through the product's bounded, contained and settled process path, the
+    /// one `DockerCli::question` takes: `docker_command`, the Spawn/Terminate sites, no
+    /// stdin, no leases, no stop predicate, no hooks.
+    fn ask(&mut self, question: &CapabilityQuestion) -> CapabilityAsked {
+        self.asked += 1;
+        let began = Instant::now();
+        let outcome = crate::agent::proc::run_with_timeout_classified(
+            crate::topology::effects::ProcessSite::Spawn,
+            crate::topology::effects::ProcessSite::Terminate,
+            super::super::docker_command(&question.args),
+            &[],
+            None,
+            question.bound,
+            &[],
+            &|| false,
+            &mut crate::agent::proc::NoHooks,
+        );
+        let wall = began.elapsed();
+        CapabilityAsked {
+            answer: capability_settled(question.id, outcome),
+            wall,
+        }
+    }
+
+    fn gate(&mut self, questions: &[CapabilityQuestion], from: usize, gated_by: &str) {
+        for question in &questions[from..] {
+            self.commands
+                .push(capability_not_run_json(question, gated_by));
+        }
+    }
+}
+/// E0, then P1-P5 under their gates. Returns the reduced selectors and the row: the first
+/// terminal class, in order E0, P1, P2, P3, with its reason.
+pub(super) fn capability_observe(
+    observer: &mut CapabilityObserver,
+) -> (serde_json::Value, &'static str, Option<&'static str>) {
+    let questions = capability_questions();
+
+    // E0, by name only. DOCKER_HOST's value is classified here and dropped with this scope.
+    let [host_name, context_name, config_name] = CAPABILITY_SELECTORS;
+    let host =
+        std::env::var_os(host_name).map(|value| capability_endpoint(&value.to_string_lossy()));
+    let context = std::env::var_os(context_name).is_some();
+    let config = std::env::var_os(config_name).is_some();
+    let presence = |present: bool| if present { "present" } else { "absent" };
+    let selectors = serde_json::json!({
+        "DOCKER_HOST": presence(host.is_some()),
+        "DOCKER_HOST_reduced_class": host.map(CapabilityEndpoint::class),
+        "DOCKER_CONTEXT": presence(context),
+        "DOCKER_CONFIG": presence(config),
+    });
+    let both = host.is_some() && context;
+    observer.commands.push(capability_e0_json(both));
+    if both {
+        observer.commands.push(capability_p1_json(None));
+        observer.gate(&questions, 0, "E0");
+        return (
+            selectors,
+            "ENDPOINT_UNKNOWN",
+            Some("both-selectors-present"),
+        );
+    }
+
+    // P1, in process, as DockerCli::available asks it. The path is not kept.
+    let present = crate::util::find_program(super::super::DOCKER_PROGRAM).is_some();
+    observer.commands.push(capability_p1_json(Some(present)));
+    if !present {
+        observer.gate(&questions, 0, "P1");
+        return (selectors, "EXECUTABLE_ABSENT", None);
+    }
+
+    // P2: the endpoint the CLI resolved, reduced in memory and cross-checked.
+    let p2 = observer.ask(&questions[0]);
+    let endpoint = match &p2.answer {
+        Ok(output) if capability_outcome(&p2.answer) == "EXITED_0" => {
+            capability_endpoint(&output.stdout)
+        }
+        _ => CapabilityEndpoint::Unknown(capability_outcome(&p2.answer)),
+    };
+    let agreement = host.map(|host| host.class() == endpoint.class());
+    observer.endpoint_transport = Some(endpoint.class());
+    observer.commands.push(capability_asked_json(
+        &questions[0],
+        &p2,
+        CapabilityVerdict {
+            class: endpoint.class(),
+            reason: endpoint.reason(),
+            fields: serde_json::json!({
+                "endpoint_transport": endpoint.class(),
+                "selector_agreement": agreement,
+            }),
+        },
+    ));
+    if let CapabilityEndpoint::Unknown(reason) = endpoint {
+        observer.gate(&questions, 1, "P2");
+        return (selectors, "ENDPOINT_UNKNOWN", Some(reason));
+    }
+    if agreement == Some(false) {
+        observer.gate(&questions, 1, "P2");
+        return (selectors, "ENDPOINT_UNKNOWN", Some("selector-disagreement"));
+    }
+    if let CapabilityEndpoint::Rejected(class) = endpoint {
+        observer.gate(&questions, 1, "P2");
+        return (selectors, "ENDPOINT_REJECTED", Some(class));
+    }
+
+    // P3: the daemon's answer, through the product's own probe and classifier.
+    let p3 = observer.ask(&questions[1]);
+    let verdict = capability_p3(&p3.answer);
+    let (class, reason) = (verdict.class, verdict.reason);
+    observer
+        .commands
+        .push(capability_asked_json(&questions[1], &p3, verdict));
+    if class != "DAEMON_ANSWERED" {
+        observer.gate(&questions, 2, "P3");
+        return (selectors, class, reason);
+    }
+
+    // P4: selected client and daemon fields; their completeness is reported apart.
+    let p4 = observer.ask(&questions[2]);
+    let (verdict, metadata) = capability_p4(&p4.answer);
+    observer.metadata_complete = Some(verdict.class == "METADATA_COMPLETE");
+    observer.metadata = metadata;
+    observer
+        .commands
+        .push(capability_asked_json(&questions[2], &p4, verdict));
+
+    // P5: three literal references, inspected and never pulled.
+    for question in &questions[3..] {
+        let asked = observer.ask(question);
+        let reference = question.reference.unwrap_or_default();
+        let verdict = capability_p5(reference, &asked.answer);
+        observer
+            .images
+            .push(serde_json::json!({"reference": reference, "class": verdict.class}));
+        observer
+            .commands
+            .push(capability_asked_json(question, &asked, verdict));
+    }
+    (selectors, "DAEMON_ANSWERED", None)
+}
+
+/// The whole record: the binding, the reduced selectors, every command in order, the row, the
+/// image sub-rows, and the platform facts kept apart.
+pub(super) fn capability_record(
+    binding: serde_json::Value,
+    selectors: serde_json::Value,
+    observer: &CapabilityObserver,
+    class: &str,
+    reason: Option<&str>,
+) -> serde_json::Value {
+    let fact = |name: &str| {
+        observer
+            .metadata
+            .as_ref()
+            .and_then(|fields| fields.get(name))
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("NOT_OBSERVED"))
+    };
+    let images: Vec<serde_json::Value> = if observer.images.is_empty() {
+        CAPABILITY_P5_REFERENCES
+            .iter()
+            .map(|reference| serde_json::json!({"reference": reference, "class": "NOT_OBSERVED"}))
+            .collect()
+    } else {
+        observer.images.clone()
+    };
+    let role = if std::env::consts::OS == "linux" {
+        "CONTROL"
+    } else {
+        "OBSERVATION"
+    };
+    let metadata = match observer.metadata_complete {
+        Some(true) => "COMPLETE",
+        Some(false) => "INCOMPLETE",
+        None => "NOT_OBSERVED",
+    };
+    serde_json::json!({
+        "record_kind": CAPABILITY_RECORD_KIND,
+        "protocol_version": CAPABILITY_PROTOCOL_VERSION,
+        "test": CAPABILITY_TEST,
+        "binding": binding,
+        "selectors": selectors,
+        "commands": observer.commands,
+        "docker_commands_asked": observer.asked,
+        "row": {"class": class, "reason": reason, "role": role},
+        "daemon_metadata": metadata,
+        "images": images,
+        "platform": {
+            "coordinator_os": std::env::consts::OS,
+            "coordinator_arch": std::env::consts::ARCH,
+            "client_os": fact("client_os"),
+            "client_arch": fact("client_arch"),
+            "daemon_os": fact("daemon_os"),
+            "daemon_arch": fact("daemon_arch"),
+            "daemon_platform_name": fact("daemon_platform_name"),
+            "endpoint_transport": observer.endpoint_transport.unwrap_or("NOT_OBSERVED"),
+            "execution_location": "NOT_ESTABLISHED",
+        },
+        "m2_effect": "NONE",
+        "scope": {
+            "questions": "read-only questions to the container CLI and, through it, its daemon: \
+                          E0 and P1-P5 of the version-2 contract, each through the product's \
+                          bounded process path; no pull, create, start or configuration",
+            "reduction": "endpoint-sensitive output is classified in memory; the record keeps \
+                          classes, grammar-checked fields, and UTF-8 text lengths and SHA-256 \
+                          digests (capture_representation utf8_lossy), never an endpoint, a \
+                          path, a context name or diagnostic text",
+            "limits": "a capability class is an observation, not M2 acceptance, N/A or a \
+                       waiver; endpoint_transport is syntax, not proof of a physical machine; \
+                       execution_location is NOT_ESTABLISHED; a Linux row is an observer \
+                       CONTROL",
+        },
+    })
+}
+/// The record's shape: its constants, binding, selectors, every command, the row, the images
+/// and the platform facts, each field a value its grammar admits.
+pub(super) fn capability_validate(record: &serde_json::Value) -> Result<(), CapabilityRefusal> {
+    let top = capability_object(
+        record,
+        &[
+            "binding",
+            "commands",
+            "daemon_metadata",
+            "docker_commands_asked",
+            "images",
+            "m2_effect",
+            "platform",
+            "protocol_version",
+            "record_kind",
+            "row",
+            "scope",
+            "selectors",
+            "test",
+        ],
+        "the record",
+    )?;
+    capability_require(
+        top["record_kind"] == CAPABILITY_RECORD_KIND
+            && top["protocol_version"] == CAPABILITY_PROTOCOL_VERSION
+            && top["test"] == CAPABILITY_TEST
+            && top["m2_effect"] == "NONE",
+        "the record's kind, protocol version, test or M2 effect",
+    )?;
+
+    let binding = capability_object(
+        &top["binding"],
+        &[
+            "ci",
+            "crate_version",
+            "github_sha_equals_source_head",
+            "runner_os_agrees",
+            "source_head",
+            "source_tracked_changes",
+            "source_tree",
+            "test_exe_bytes",
+            "test_exe_sha256",
+        ],
+        "the binding",
+    )?;
+    capability_require(
+        binding["source_head"]
+            .as_str()
+            .is_some_and(capability_object_id)
+            && binding["source_tree"]
+                .as_str()
+                .is_some_and(capability_object_id)
+            && binding["source_tracked_changes"].is_boolean()
+            && binding["test_exe_sha256"]
+                .as_str()
+                .is_some_and(|digest| capability_lower_hex(digest, 64))
+            && binding["test_exe_bytes"]
+                .as_u64()
+                .is_some_and(|bytes| bytes > 0)
+            && binding["crate_version"]
+                .as_str()
+                .is_some_and(|version| CapabilityGrammar::Version.admits(version))
+            && (binding["runner_os_agrees"].is_null() || binding["runner_os_agrees"] == true)
+            && (binding["github_sha_equals_source_head"].is_null()
+                || binding["github_sha_equals_source_head"].is_boolean()),
+        "the binding's head, tree, executable, crate version or provenance flags",
+    )?;
+    let ci = capability_object(&binding["ci"], &["state", "variables"], "the CI provenance")?;
+    let variables = capability_object(&ci["variables"], &CAPABILITY_CI_VARIABLES, "the CI fields")?;
+    let set = variables.values().filter(|value| !value.is_null()).count();
+    capability_require(
+        variables
+            .values()
+            .all(|value| value.is_null() || value.is_string())
+            && ci["state"] == if set > 0 { "present" } else { "absent" },
+        "the CI provenance's state or fields",
+    )?;
+
+    let selectors = capability_object(
+        &top["selectors"],
+        &[
+            "DOCKER_CONFIG",
+            "DOCKER_CONTEXT",
+            "DOCKER_HOST",
+            "DOCKER_HOST_reduced_class",
+        ],
+        "the selectors",
+    )?;
+    let presence = |value: &serde_json::Value| value == "present" || value == "absent";
+    let reduced = &selectors["DOCKER_HOST_reduced_class"];
+    capability_require(
+        presence(&selectors["DOCKER_HOST"])
+            && presence(&selectors["DOCKER_CONTEXT"])
+            && presence(&selectors["DOCKER_CONFIG"])
+            && if selectors["DOCKER_HOST"] == "present" {
+                reduced
+                    .as_str()
+                    .is_some_and(|class| CAPABILITY_ENDPOINT_CLASSES.contains(&class))
+            } else {
+                reduced.is_null()
+            },
+        "the selectors' presence or DOCKER_HOST's reduced class",
+    )?;
+
+    let questions = capability_questions();
+    let Some(commands) = top["commands"]
+        .as_array()
+        .filter(|commands| commands.len() == 2 + questions.len())
+    else {
+        return capability_refused("the record does not list E0, P1 and six questions");
+    };
+    let e0 = capability_object(
+        &commands[0],
+        &["class", "id", "kind", "ran", "reason"],
+        "E0",
+    )?;
+    capability_require(
+        e0["id"] == "E0"
+            && e0["kind"] == "in-process"
+            && e0["ran"] == true
+            && ((e0["class"] == "PROCEEDS" && e0["reason"].is_null())
+                || (e0["class"] == "ENDPOINT_UNKNOWN" && e0["reason"] == "both-selectors-present")),
+        "E0",
+    )?;
+    let p1 = capability_object(
+        &commands[1],
+        &["class", "id", "kind", "present", "ran", "reason"],
+        "P1",
+    )?;
+    capability_require(
+        p1["id"] == "P1"
+            && p1["kind"] == "in-process"
+            && match (p1["ran"].as_bool(), p1["class"].as_str()) {
+                (Some(true), Some("PRESENT")) => p1["present"] == true && p1["reason"].is_null(),
+                (Some(true), Some("EXECUTABLE_ABSENT")) => {
+                    p1["present"] == false && p1["reason"].is_null()
+                }
+                (Some(false), Some("NOT_OBSERVED")) => {
+                    p1["present"].is_null() && p1["reason"] == "gated-by-E0"
+                }
+                _ => false,
+            },
+        "P1",
+    )?;
+    for (question, entry) in questions.iter().zip(&commands[2..]) {
+        capability_command_ok(question, entry)?;
+    }
+
+    let row = capability_object(&top["row"], &["class", "reason", "role"], "the row")?;
+    capability_require(
+        row["class"]
+            .as_str()
+            .is_some_and(|class| CAPABILITY_ROWS.contains(&class))
+            && (row["role"] == "CONTROL" || row["role"] == "OBSERVATION")
+            && (row["reason"].is_null() || row["reason"].is_string()),
+        "the row",
+    )?;
+    capability_require(
+        top["daemon_metadata"]
+            .as_str()
+            .is_some_and(|metadata| ["COMPLETE", "INCOMPLETE", "NOT_OBSERVED"].contains(&metadata))
+            && top["docker_commands_asked"]
+                .as_u64()
+                .is_some_and(|asked| asked <= 6),
+        "the daemon metadata status or the count of questions asked",
+    )?;
+    let Some(images) = top["images"].as_array().filter(|images| images.len() == 3) else {
+        return capability_refused("the record does not list the three image references");
+    };
+    for (image, reference) in images.iter().zip(CAPABILITY_P5_REFERENCES) {
+        let image = capability_object(image, &["class", "reference"], "an image sub-row")?;
+        capability_require(
+            image["reference"] == reference
+                && image["class"].as_str().is_some_and(|class| {
+                    [
+                        "IMAGE_PRESENT",
+                        "IMAGE_ABSENT",
+                        "IMAGE_ERROR",
+                        "NOT_OBSERVED",
+                    ]
+                    .contains(&class)
+                        || CAPABILITY_OUTCOMES.contains(&class)
+                }),
+            "an image sub-row",
+        )?;
+    }
+
+    let platform = capability_object(
+        &top["platform"],
+        &[
+            "client_arch",
+            "client_os",
+            "coordinator_arch",
+            "coordinator_os",
+            "daemon_arch",
+            "daemon_os",
+            "daemon_platform_name",
+            "endpoint_transport",
+            "execution_location",
+        ],
+        "the platform facts",
+    )?;
+    capability_require(
+        platform["execution_location"] == "NOT_ESTABLISHED"
+            && platform["coordinator_os"] == std::env::consts::OS
+            && platform["coordinator_arch"]
+                .as_str()
+                .is_some_and(|arch| CapabilityGrammar::Arch.admits(arch))
+            && (platform["endpoint_transport"] == "NOT_OBSERVED"
+                || platform["endpoint_transport"]
+                    .as_str()
+                    .is_some_and(|class| CAPABILITY_ENDPOINT_CLASSES.contains(&class))),
+        "the platform facts",
+    )?;
+    for (name, grammar) in [
+        ("client_os", CapabilityGrammar::Os),
+        ("client_arch", CapabilityGrammar::Arch),
+        ("daemon_os", CapabilityGrammar::Os),
+        ("daemon_arch", CapabilityGrammar::Arch),
+        ("daemon_platform_name", CapabilityGrammar::PlatformName),
+    ] {
+        capability_require(
+            platform[name] == "NOT_OBSERVED" || capability_field_ok(&platform[name], grammar),
+            "a platform fact read from P4",
+        )?;
+    }
+    capability_require(
+        top["scope"]
+            .as_object()
+            .is_some_and(|scope| scope.values().all(serde_json::Value::is_string)),
+        "the scope statements",
+    )
+}
+/// A record the decoder accepts, made without a daemon or a binding: the executable-absent
+/// row with fixed provenance.
+pub(super) fn capability_sample_record() -> serde_json::Value {
+    let questions = capability_questions();
+    let mut observer = CapabilityObserver::default();
+    observer.commands.push(capability_e0_json(false));
+    observer.commands.push(capability_p1_json(Some(false)));
+    observer.gate(&questions, 0, "P1");
+    let variables: serde_json::Map<String, serde_json::Value> = CAPABILITY_CI_VARIABLES
+        .iter()
+        .map(|name| ((*name).to_owned(), serde_json::Value::Null))
+        .collect();
+    let binding = serde_json::json!({
+        "source_head": "a".repeat(40),
+        "source_tree": "b".repeat(40),
+        "source_tracked_changes": false,
+        "test_exe_sha256": "c".repeat(64),
+        "test_exe_bytes": 1024,
+        "crate_version": env!("CARGO_PKG_VERSION"),
+        "ci": {"state": "absent", "variables": variables},
+        "runner_os_agrees": null,
+        "github_sha_equals_source_head": null,
+    });
+    let selectors = serde_json::json!({
+        "DOCKER_HOST": "absent",
+        "DOCKER_HOST_reduced_class": null,
+        "DOCKER_CONTEXT": "absent",
+        "DOCKER_CONFIG": "absent",
+    });
+    capability_record(binding, selectors, &observer, "EXECUTABLE_ABSENT", None)
+}
+#[cfg(unix)]
+#[test]
+fn the_capability_observer_rejects_an_ssh_endpoint_and_keeps_its_parts_out_of_the_record() {
+    let fake = capability_fake(
+        "printf '%s\\n' 'ssh://user@host:22'",
+        CAPABILITY_FAKE_UNASKED,
+        CAPABILITY_FAKE_UNASKED,
+        CAPABILITY_FAKE_UNASKED,
+    );
+    let control = capability_control("capability-ssh", Some(&fake), &[]);
+    assert_eq!(control.row(), ("ENDPOINT_REJECTED", Some("REJECTED ssh")));
+    assert_eq!(
+        control.record["platform"]["endpoint_transport"],
+        "REJECTED ssh"
+    );
+    assert_eq!(
+        control.ran(),
+        [true, true, true, false, false, false, false, false]
+    );
+    assert_eq!(control.asked(), [capability_asked_line(0)]);
+    assert_eq!(control.record["docker_commands_asked"], 1);
+    control.assert_absent("ssh", &["user", "host:22"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_capability_observer_spawns_nothing_without_a_docker_executable() {
+    let control = capability_control("capability-no-executable", None, &[]);
+    assert_eq!(control.row(), ("EXECUTABLE_ABSENT", None));
+    assert!(control.invocations.is_none(), "{:?}", control.invocations);
+    assert_eq!(control.record["docker_commands_asked"], 0);
+    assert_eq!(control.command(1)["present"], false);
+    assert_eq!(
+        control.ran(),
+        [true, true, false, false, false, false, false, false]
+    );
+    assert_eq!(control.record["daemon_metadata"], "NOT_OBSERVED");
+}

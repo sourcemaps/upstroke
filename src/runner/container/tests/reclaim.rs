@@ -969,3 +969,6 @@ fn the_image_environment_is_read_strictly_from_the_inspection_of_the_recorded_id
         );
     }
 }
+
+const DAEMON_REMOVAL_IN_PROGRESS: &str =
+    "Error response from daemon: removal of container upstroke-c is already in progress";
