@@ -8660,15 +8660,20 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
     (
         "src/agent/proc.rs",
         &[
-            "run_isolated",
-            "a_container_reaper_is_armed_only_at_the_terminate_site",
             "container_reaper_whose_cancellation_fails_child",
-            "a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor",
             "container_reaper_stopped_before_its_cancellation_child",
             "a_stopped_container_reaper_ends_its_caller_rather_than_releasing_it",
             "container_reaper_lease_child",
-            "an_armed_container_reaper_holds_no_cleanup_lease",
             "container_reaper_stopped_after_its_acknowledgement_child",
+        ],
+    ),
+    (
+        "src/agent/proc/tests/container_reaper.rs",
+        &[
+            "run_isolated",
+            "a_container_reaper_is_armed_only_at_the_terminate_site",
+            "a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor",
+            "an_armed_container_reaper_holds_no_cleanup_lease",
             "a_container_reaper_stopped_after_acknowledging_its_cancel_does_not_wedge_its_caller",
         ],
     ),
