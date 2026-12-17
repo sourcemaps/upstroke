@@ -3,7 +3,7 @@ name: Release
 # Tag-driven, like a NuGet release: `git tag v0.1.0 && git push origin v0.1.0`.
 # Manual `workflow_dispatch` runs the full verify, test, and binary packaging
 # pipeline in publish-disabled dry-run mode without publishing to GitHub
-# Releases or crates.io.
+# Releases, crates.io, Homebrew, or winget.
 on:
   push:
     tags: ["v*"]
@@ -1181,6 +1181,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      attestations: read
       contents: read
     environment: homebrew
     steps:
@@ -1337,18 +1338,25 @@ jobs:
             git push --force origin "HEAD:refs/heads/release/v${RELEASE_VERSION}"
           unset auth_header
 
-          existing_pr="$(gh pr list \
-            --repo sourcemaps/homebrew-tap \
-            --head "release/v${RELEASE_VERSION}" \
-            --state open \
-            --json url \
-            --jq '.[0].url // ""')"
+          default_branch="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            repos/sourcemaps/homebrew-tap --jq '.default_branch // ""')"
+          if [[ -z "$default_branch" || "$default_branch" == "null" ]]; then
+            echo "homebrew: empty default_branch" >&2
+            exit 1
+          fi
+
+          existing_pr="$(gh api --paginate --slurp \
+            -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/sourcemaps/homebrew-tap/pulls?state=open&head=sourcemaps:release/v${RELEASE_VERSION}&base=${default_branch}&per_page=100" | \
+            jq -r --arg ref "release/v${RELEASE_VERSION}" --arg base "$default_branch" \
+              '[(add // [])[] | select(.head.repo.full_name == "sourcemaps/homebrew-tap" and .head.ref == $ref and .base.ref == $base)] | .[0].html_url // ""')"
           if [[ -n "$existing_pr" ]]; then
             pr_url="$existing_pr"
             pr_action="Updated existing PR"
           else
             pr_url="$(gh pr create \
               --repo sourcemaps/homebrew-tap \
+              --base "$default_branch" \
               --head "release/v${RELEASE_VERSION}" \
               --title "upstroke v${RELEASE_VERSION}" \
               --body "Automated Homebrew formula update for upstroke v${RELEASE_VERSION} (verified against immutable GitHub Release \`v${RELEASE_VERSION}\`).")"
@@ -1372,6 +1380,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      attestations: read
       contents: read
     steps:
       - name: Checkout sourcemaps/upstroke

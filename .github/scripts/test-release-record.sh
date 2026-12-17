@@ -2437,32 +2437,35 @@ if isinstance(hb_job, dict):
         f"homebrew job must run in parallel with crates-io and winget-manifests, got needs={as_list(hb_job.get('needs'))!r}",
     )
     check(
-        hb_job.get("permissions") == {"contents": "read"},
-        f"homebrew job permissions must equal {{'contents': 'read'}}, got {hb_job.get('permissions')!r}",
+        hb_job.get("permissions") == {"attestations": "read", "contents": "read"},
+        f"homebrew job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {hb_job.get('permissions')!r}",
     )
     hb_timeout = hb_job.get("timeout-minutes")
     check(
         hb_timeout is not None and str(hb_timeout).isdigit() and int(str(hb_timeout)) > 0,
         f"homebrew job must set positive timeout-minutes, got {hb_timeout!r}",
     )
-    hb_if = str(hb_job.get("if") or "")
-    for required_if_tok in (
-        "github.event_name == 'push'",
-        "startsWith(github.ref, 'refs/tags/v')",
-        "vars.UPSTROKE_HOMEBREW_PUBLISH == 'true'",
-        "!contains(needs.verify.outputs.version, '-')",
-    ):
-        check(
-            required_if_tok in hb_if,
-            f"homebrew job 'if' gate missing {required_if_tok!r}, got {hb_if!r}",
-        )
+    hb_if = " ".join(str(hb_job.get("if") or "").split())
+    expected_hb_if = (
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+        "vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
+    )
+    check(
+        hb_if == expected_hb_if,
+        f"homebrew job 'if' gate must equal {expected_hb_if!r}, got {hb_if!r}",
+    )
     check(
         hb_job.get("environment") == "homebrew",
         f"homebrew job environment must equal 'homebrew', got {hb_job.get('environment')!r}",
     )
     hb_steps = [s for s in (hb_job.get("steps") or []) if isinstance(s, dict)]
     hb_all_text = "\n".join(flatten_job_strings(hb_job))
-    hb_runs = "\n".join(s.get("run", "") for s in hb_steps if isinstance(s.get("run"), str))
+    hb_code_runs = "\n".join(
+        ln.split("#", 1)[0]
+        for s in hb_steps
+        if isinstance(s.get("run"), str)
+        for ln in s["run"].splitlines()
+    )
     for required_tok in ("HOMEBREW_TAP_TOKEN", "sourcemaps/homebrew-tap"):
         check(
             required_tok in hb_all_text,
@@ -2474,14 +2477,23 @@ if isinstance(hb_job, dict):
         "gh release verify-asset",
         ".github/scripts/validate-release-record.sh",
         "http.https://github.com/.extraheader",
+        "repos/sourcemaps/homebrew-tap",
+        ".default_branch",
+        "head=sourcemaps:release/v",
+        '.head.repo.full_name == "sourcemaps/homebrew-tap"',
+        '--base "$default_branch"',
     ):
         check(
-            required_run_tok in hb_runs,
+            required_run_tok in hb_code_runs,
             f"homebrew job run steps must reference {required_run_tok!r}",
         )
     check(
-        re.search(r"\bgh release verify\s", hb_runs) is not None,
+        re.search(r"\bgh release verify\s", hb_code_runs) is not None,
         "homebrew job run steps must invoke 'gh release verify'",
+    )
+    check(
+        re.search(r"\bgh\s+pr\s+list\b", hb_code_runs) is None,
+        "homebrew job run steps must not invoke 'gh pr list' (use owner-qualified same-repo pulls REST query)",
     )
     tap_checkouts = [
         s for s in hb_steps
@@ -2514,51 +2526,61 @@ if isinstance(wg_job, dict):
         f"winget-manifests job must run in parallel with crates-io and homebrew, got needs={as_list(wg_job.get('needs'))!r}",
     )
     check(
-        wg_job.get("permissions") == {"contents": "read"},
-        f"winget-manifests job permissions must equal {{'contents': 'read'}}, got {wg_job.get('permissions')!r}",
+        wg_job.get("permissions") == {"attestations": "read", "contents": "read"},
+        f"winget-manifests job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {wg_job.get('permissions')!r}",
     )
     wg_timeout = wg_job.get("timeout-minutes")
     check(
         wg_timeout is not None and str(wg_timeout).isdigit() and int(str(wg_timeout)) > 0,
         f"winget-manifests job must set positive timeout-minutes, got {wg_timeout!r}",
     )
-    wg_if = str(wg_job.get("if") or "")
-    for required_if_tok in (
-        "github.event_name == 'push'",
-        "startsWith(github.ref, 'refs/tags/v')",
-        "vars.UPSTROKE_WINGET_PUBLISH == 'true'",
-        "!contains(needs.verify.outputs.version, '-')",
-    ):
-        check(
-            required_if_tok in wg_if,
-            f"winget-manifests job 'if' gate missing {required_if_tok!r}, got {wg_if!r}",
-        )
+    wg_if = " ".join(str(wg_job.get("if") or "").split())
+    expected_wg_if = (
+        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+        "vars.UPSTROKE_WINGET_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
+    )
+    check(
+        wg_if == expected_wg_if,
+        f"winget-manifests job 'if' gate must equal {expected_wg_if!r}, got {wg_if!r}",
+    )
     check(
         "environment" not in wg_job,
         f"winget-manifests job must not declare an 'environment' key, got {wg_job.get('environment')!r}",
     )
     wg_all_text = "\n".join(flatten_job_strings(wg_job))
     check(
-        "secrets." not in wg_all_text.lower(),
-        "winget-manifests job must contain zero 'secrets.' references",
+        re.search(r"\bsecrets\b", wg_all_text, re.IGNORECASE) is None,
+        "winget-manifests job must contain zero 'secrets' references",
     )
     wg_raw_lines = []
     in_wg_raw = False
     for raw_ln in rel_raw.splitlines():
-        if raw_ln == "  winget-manifests:":
-            in_wg_raw = True
-            wg_raw_lines.append(raw_ln)
+        if not in_wg_raw:
+            if re.match(r"^  winget-manifests:\s*(?:#.*)?$", raw_ln):
+                in_wg_raw = True
+                wg_raw_lines.append(raw_ln)
             continue
-        if in_wg_raw:
-            if raw_ln and not raw_ln.startswith("    "):
+        stripped = raw_ln.lstrip(" ")
+        if stripped and not stripped.startswith("#"):
+            if len(raw_ln) - len(stripped) < 4:
                 break
-            wg_raw_lines.append(raw_ln)
+        wg_raw_lines.append(raw_ln)
+    wg_raw_text = "\n".join(wg_raw_lines)
     check(
-        bool(wg_raw_lines) and "secrets." not in "\n".join(wg_raw_lines).lower(),
-        "winget-manifests raw YAML block must contain zero 'secrets.' references",
+        bool(wg_raw_lines) and "actions/upload-artifact@" in wg_raw_text,
+        "winget-manifests raw YAML block extraction must cover 'actions/upload-artifact@'",
+    )
+    check(
+        bool(wg_raw_lines) and re.search(r"\bsecrets\b", wg_raw_text, re.IGNORECASE) is None,
+        "winget-manifests raw YAML block must contain zero 'secrets' references",
     )
     wg_steps = [s for s in (wg_job.get("steps") or []) if isinstance(s, dict)]
-    wg_runs = "\n".join(s.get("run", "") for s in wg_steps if isinstance(s.get("run"), str))
+    wg_code_runs = "\n".join(
+        ln.split("#", 1)[0]
+        for s in wg_steps
+        if isinstance(s.get("run"), str)
+        for ln in s["run"].splitlines()
+    )
     check(
         "winget-manifests-v" in wg_all_text,
         "winget-manifests job must reference 'winget-manifests-v' artifact name",
@@ -2571,13 +2593,20 @@ if isinstance(wg_job, dict):
         ".github/scripts/validate-release-record.sh",
     ):
         check(
-            required_run_tok in wg_runs,
+            required_run_tok in wg_code_runs,
             f"winget-manifests job run steps must reference {required_run_tok!r}",
         )
     check(
-        re.search(r"\bgh release verify\s", wg_runs) is not None,
+        re.search(r"\bgh release verify\s", wg_code_runs) is not None,
         "winget-manifests job run steps must invoke 'gh release verify'",
     )
+    for s in wg_steps:
+        if "uses" in s:
+            wg_uses = str(s["uses"])
+            check(
+                wg_uses.startswith(("actions/checkout@", "actions/upload-artifact@")),
+                f"winget-manifests job must only use actions/checkout@ or actions/upload-artifact@, found {s['uses']!r}",
+            )
     wg_uploads = [
         s for s in wg_steps
         if str(s.get("uses", "")).startswith("actions/upload-artifact@")
@@ -2607,7 +2636,18 @@ PY
 # Suite 5: Offline packaging unit test suites (r316 Q4 / SPEC-10)
 # =============================================================================
 
-release_run_python3 -m unittest discover -s "$repo_root/packaging/homebrew" -p 'test_*.py' -v
-release_run_python3 -m unittest discover -s "$repo_root/packaging/winget" -p 'test_*.py' -v
+for suite_dir in "$repo_root/packaging/homebrew" "$repo_root/packaging/winget"; do
+  suite_status=0
+  suite_out="$(release_run_python3 -B -m unittest discover -s "$suite_dir" -p 'test_*.py' -v 2>&1)" || suite_status=$?
+  printf '%s\n' "$suite_out"
+  if [[ "$suite_status" -ne 0 ]]; then
+    echo "Suite 5 packaging unit tests failed for '$suite_dir' (exit $suite_status)" >&2
+    exit "$suite_status"
+  fi
+  if ! grep -Eq '^Ran [1-9][0-9]* tests? in ' <<< "$suite_out"; then
+    echo "Suite 5 packaging unit tests discovered zero tests in '$suite_dir'" >&2
+    exit 1
+  fi
+done
 
 echo "release record fixtures: PASS"
