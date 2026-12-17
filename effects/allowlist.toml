@@ -968,25 +968,33 @@ installs, inspects, and removes the binary's embedded `skills/upstroke/SKILL.md`
 at canonical user- or project-scoped agent skill paths for Claude Code, Codex, \
 and Antigravity, outside any engine run. \
 WHAT IT NEEDS THE ALLOWANCE FOR, measured by denying `clippy::disallowed_methods` \
-under `cargo clippy --all-targets`: 7 production sites and 76 test sites on Unix \
-(83 in all; 68 cross-platform test sites plus 8 inside `#[cfg(unix)]`, so 75 in \
+under `cargo clippy --all-targets`: 7 production sites and 104 test sites on Unix \
+(111 in all; 84 cross-platform test sites plus 20 inside `#[cfg(unix)]`, so 91 in \
 all on Windows). The 7 production sites are `std::fs::create_dir` 1 \
 (component-by-component parent creation in `ensure_parent_dirs`), \
 `std::fs::File::create_new` 1 (exclusive staging file creation in \
 `write_skill_file_with`), `std::io::Write::write_all` 1 (writing canonical LF \
 bytes into the staged file), `std::fs::rename` 1 (atomic publication onto \
-`SKILL.md`), `std::fs::remove_file` 2 (removing only the staged file on error \
-cleanup in `write_skill_file_with`, and removing `SKILL.md` in \
-`remove_skill_file`), and `std::fs::remove_dir` 1 (removing the immediate empty \
-`<root>/upstroke` directory in `remove_skill_file`). The 76 test sites (all \
-contained within `ScratchTree` scratch directories acquired under `temp_dir()`) \
-are 48 calls to this module's own denied entry points (`upstroke::skill::install` \
-31 including 1 under `#[cfg(unix)]`, `upstroke::skill::uninstall` 17 including 1 \
-under `#[cfg(unix)]`) and 28 fixture setup/race-simulation primitives \
-(`std::fs::write` 17 including 1 under `#[cfg(unix)]`, `std::fs::create_dir_all` \
-5 including 1 under `#[cfg(unix)]`, `std::fs::create_dir` 3 including 2 under \
-`#[cfg(unix)]`, `std::os::unix::fs::symlink` 2 under `#[cfg(unix)]`, and \
-`std::fs::remove_file` 1 to force a rename error in the staging-cleanup test). \
+`SKILL.md`), `std::fs::remove_file` 2 (removing only the staged `.tmp` file on \
+error cleanup in `write_skill_file_with` after re-verifying the parent directory \
+chain and anchor containment via `verify_existing_parent_dir_chain`, and removing \
+`SKILL.md` in `remove_skill_file_with`), and `std::fs::remove_dir` 1 (removing \
+the immediate empty `<root>/upstroke` directory in `remove_skill_file_with` after \
+re-verifying the full parent directory chain and anchor containment via \
+`verify_existing_parent_dir_chain`). On-disk file comparison in \
+`file_matches_canonical` uses a `meta.len()` fast-path followed by bounded \
+`std::fs::File::open` + `std::io::Read::take(max_matching_raw_len + 1)`, adding 0 \
+disallowed-method sites. The 104 test sites (all contained within `ScratchTree` \
+scratch directories acquired under `temp_dir()`) are 58 calls to this module's \
+own denied entry points (`upstroke::skill::install` 37: 34 cross-platform + 3 \
+under `#[cfg(unix)]`; `upstroke::skill::uninstall` 21: 20 cross-platform + 1 \
+under `#[cfg(unix)]`) and 46 fixture setup/race-simulation primitives \
+(`std::fs::write` 25: 23 cross-platform + 2 under `#[cfg(unix)]`; \
+`std::fs::create_dir_all` 8: 5 cross-platform + 3 under `#[cfg(unix)]`; \
+`std::fs::create_dir` 3: 1 cross-platform + 2 under `#[cfg(unix)]`; \
+`std::os::unix::fs::symlink` 4 under `#[cfg(unix)]`; `std::fs::remove_file` 2: 1 \
+cross-platform + 1 under `#[cfg(unix)]`; `std::fs::rename` 2 under `#[cfg(unix)]`; \
+and `std::fs::remove_dir` 2 under `#[cfg(unix)]`). \
 Read-only source-census tests in this module use only `std::fs::read_dir` and \
 `std::fs::read_to_string`, adding 0 disallowed-method sites. \
 `clippy::disallowed_types` and `clippy::disallowed_macros` are FORBIDDEN at \
@@ -1000,14 +1008,19 @@ below a caller-supplied canonicalized directory anchor (`fs::canonicalize` + \
 symlinks, junctions, Windows reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`, \
 `0x0400`), and unexpected file types (`--force` never overrides unsafe \
 refusals), and verified via `fs::canonicalize(&dir)?.starts_with(&canonical_anchor)` \
-before any write or removal. Uninstall never calls `fs::remove_dir_all` and \
-never removes parent directories above `<root>/upstroke`. \
+before any write or removal; `remove_skill_file_with` re-verifies the full parent \
+directory chain and anchor containment via `verify_existing_parent_dir_chain` \
+between removing `SKILL.md` and calling `fs::remove_dir`. Uninstall never calls \
+`fs::remove_dir_all` and never removes parent directories above `<root>/upstroke`. \
 WHAT THE WRITE GUARANTEES: atomic replacement by rename, not durability. Each \
 write stages canonical LF bytes to `.upstroke-skill-staged-<ULID>.tmp` via \
-`File::create_new`, drops the handle, re-checks parent containment and leaf \
-safety immediately before `fs::rename`, and calls no fsync barrier; on any \
-error after `File::create_new`, cleanup removes only that staged file (ignoring \
-`NotFound` and attaching any cleanup error via `UpstrokeError::with_cleanup`). \
+`File::create_new`, drops the handle, re-checks parent chain containment and leaf \
+safety immediately before `fs::rename`, and calls no fsync barrier; on any error \
+after `File::create_new`, cleanup re-verifies the parent directory chain and \
+anchor containment via `verify_existing_parent_dir_chain` before removing only \
+that staged `.tmp` file (ignoring `NotFound` or a disappeared parent chain and \
+attaching any parent-chain refusal or unlink error via \
+`UpstrokeError::with_cleanup`). \
 HANDLES: zero returned handles -- no item returns a `File`, an `OpenOptions`, \
 or a `Command`; all public entry points return pure `SkillReport` data or \
 plain values. \
