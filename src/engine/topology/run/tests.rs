@@ -167,7 +167,11 @@ fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
     bypasses
 }
 
-fn run_production_sources() -> Vec<(String, String, String)> {
+fn module_production_sources(
+    rel_file: &str,
+    rel_dir: &str,
+    min_children: usize,
+) -> Vec<(String, String, String)> {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let source_root = root.join("src");
     let mut all = Vec::new();
@@ -184,14 +188,16 @@ fn run_production_sources() -> Vec<(String, String, String)> {
     }
     let test_modules =
         crate::effects::census_domain::whole_file_test_modules(&source_root, &all, 13);
-    let run_root = source_root.join("engine/topology/run.rs");
-    let run_dir = source_root.join("engine/topology/run");
+    let mod_root = source_root.join(rel_file);
+    let mod_dir = source_root.join(rel_dir);
+    let expected_root = format!("src/{rel_file}");
+    let expected_prefix = format!("src/{rel_dir}/");
     let mut files: Vec<(String, String, String)> = Vec::new();
     for path in &all {
         if test_modules.contains(path) {
             continue;
         }
-        if path != &run_root && !path.starts_with(&run_dir) {
+        if path != &mod_root && !path.starts_with(&mod_dir) {
             continue;
         }
         let relative = path
@@ -200,42 +206,51 @@ fn run_production_sources() -> Vec<(String, String, String)> {
             .to_string_lossy()
             .replace('\\', "/");
         let source = std::fs::read_to_string(path)
-            .expect("a run production source file")
+            .expect("a driver production source file")
             .replace("\r\n", "\n");
         let code = crate::effects::production_code(&source);
         files.push((relative, source, code));
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     assert!(
-        files
-            .iter()
-            .any(|(path, _, _)| path == "src/engine/topology/run.rs"),
-        "the walk did not find `src/engine/topology/run.rs`"
+        files.iter().any(|(path, _, _)| path == &expected_root),
+        "the walk did not find `{expected_root}`"
     );
     let children = files
         .iter()
-        .filter(|(path, _, _)| path.starts_with("src/engine/topology/run/"))
+        .filter(|(path, _, _)| path.starts_with(&expected_prefix))
         .count();
     assert!(
-        children >= 5,
-        "the walk found only {children} production children under `src/engine/topology/run/`, \
+        children >= min_children,
+        "the walk found only {children} production children under `{expected_prefix}`, \
          so driver censuses would cover only a fraction of the module"
     );
     files
 }
 
+fn run_production_sources() -> Vec<(String, String, String)> {
+    module_production_sources("engine/topology/run.rs", "engine/topology/run", 5)
+}
+
+fn coordinator_production_sources() -> Vec<(String, String, String)> {
+    module_production_sources(
+        "engine/topology/coordinator.rs",
+        "engine/topology/coordinator",
+        3,
+    )
+}
+
 fn driver_sources() -> (String, String) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let run = run_production_sources()
         .into_iter()
         .map(|(_, _, code)| code)
         .collect::<Vec<_>>()
         .join("\n");
-    let coordinator = crate::effects::production_code(
-        &std::fs::read_to_string(root.join("src/engine/topology/coordinator.rs"))
-            .expect("coordinator.rs")
-            .replace("\r\n", "\n"),
-    );
+    let coordinator = coordinator_production_sources()
+        .into_iter()
+        .map(|(_, _, code)| code)
+        .collect::<Vec<_>>()
+        .join("\n");
     (run, coordinator)
 }
 

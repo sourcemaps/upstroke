@@ -398,6 +398,30 @@ fn run_production_sources_covers_all_production_submodules_and_catches_submodule
 }
 
 #[test]
+fn coordinator_production_sources_covers_all_production_submodules_and_catches_submodule_bypasses()
+{
+    let walked = coordinator_production_sources();
+    let paths: Vec<&str> = walked.iter().map(|(path, _, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "src/engine/topology/coordinator.rs",
+            "src/engine/topology/coordinator/gate.rs",
+            "src/engine/topology/coordinator/protocol.rs",
+            "src/engine/topology/coordinator/runtime.rs",
+        ],
+        "driver censuses must walk coordinator.rs and every non-test child submodule, excluding test files"
+    );
+
+    let (run, mut coordinator) = driver_sources();
+    coordinator.push_str("\nfn bypass() { settle_judged(&mut cx, manager, &job, &judged); }\n");
+    assert!(
+        !transition_bypasses(&run, &coordinator).is_empty(),
+        "a foreign transition call in a coordinator child submodule must be reported by transition_bypasses"
+    );
+}
+
+#[test]
 fn both_drivers_run_each_transition_through_the_one_generic_function() {
     let (run, coordinator) = driver_sources();
     for (file, code, anchors) in [
