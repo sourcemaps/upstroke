@@ -7,7 +7,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use super::super::*;
 use super::*;
 use crate::engine::topology::identity::{AttemptIdentities, SequenceIdentities};
 use crate::engine::topology::scaffold::Ran;

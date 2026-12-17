@@ -7,7 +7,6 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use super::super::*;
 use super::aliasing_and_duplicates::aliases;
 use super::tracing::{Killer, Trace, Tracing};
 use super::*;

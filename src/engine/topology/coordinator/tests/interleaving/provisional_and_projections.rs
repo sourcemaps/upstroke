@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::super::*;
 use super::tracing::{Killer, Trace, Tracing, ledger_problems};
 use super::*;
 use crate::topology::effects::{EffectSiteId, ObjectSite, RefSite, WorktreeSite};
