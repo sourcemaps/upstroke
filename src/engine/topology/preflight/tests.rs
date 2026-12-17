@@ -1,17 +1,23 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
+use super::sign_in::CLAUDE_CODE_OAUTH_TOKEN;
 use super::*;
-use crate::agent::AgentAdapter;
+use crate::agent::{AgentAdapter, ProcessOutput};
 use crate::capacity::PoolKind;
+use crate::engine::topology::identity::is_slotted;
 use crate::gates::ShellKind;
 use crate::ir::Outcome;
 use crate::runner::invocation::AttemptRole;
-use crate::runner::{AgentId, CommandSpec, InvocationId, ProbeTarget};
+use crate::runner::{
+    AgentId, Cancellation, CommandSpec, InvocationId, ProbeTarget, RunFuture, RunnerCall,
+    RunnerRequest,
+};
 use crate::topology::events::{
     AttemptNumber, GenerationId, ImageIdentity, RunnerContract, RunnerKind,
 };
 use crate::topology::registry::TaskKey;
+use crate::workspace_manager::ComposedCommonDir;
 
 #[cfg(test)]
 mod limits;
