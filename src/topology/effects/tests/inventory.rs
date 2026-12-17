@@ -366,7 +366,7 @@ fn every_row_a_run_can_act_on_has_at_least_one_claimed_site() {
     // stated over `ResourceRow::ALL`, the fifteen rows a run can act on.
     // R20, the external-physical credential-volume row, is
     // `operator_owned` and never created or pruned by a run
-    // (`src/runner/container.rs:299`), so it has no effect site and is
+    // (`src/runner/container/ops.rs:38`), so it has no effect site and is
     // excluded from the enum rather than from this loop.
     let claimed: BTreeSet<ResourceRow> = EffectSiteId::claimed()
         .into_iter()

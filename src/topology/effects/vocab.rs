@@ -118,7 +118,7 @@ impl fmt::Display for FunnelGroup {
 /// external-physical and is still absent: credential volumes are
 /// `operator_owned`, "never created or pruned by a run"
 /// (`resource_accounting.rows[R20]`, quoted at the guard in
-/// `src/runner/container.rs` that refuses an invocation rather than let
+/// `src/runner/container/ops.rs` that refuses an invocation rather than let
 /// `docker create` conjure one), so a run performs no effect on the row and no
 /// site can name it. Their absence from this enum is those two rules expressed
 /// as a type.

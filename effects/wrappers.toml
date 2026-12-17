@@ -1339,31 +1339,8 @@ effect_free = [
 [[module]]
 path = "src/runner/container.rs"
 crate_path = "upstroke::runner::container"
-shared = { discard = 2, materialize = 2, new = 3, phase = 3, trace = 2 }
-funnel = [
-    "write_intent",
-    "create_container",
-    "start_container",
-    "mount_git_view",
-    "stop_container",
-    "remove_container",
-    "unmount_git_view",
-    "remove_intent",
-    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
-    # published half never landed. The frozen `ContainerSite` has eight
-    # variants and this is that same site, not a ninth.
-    "remove_staged_intent",
-    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`): `#[cfg(test)] mod uncovered`.
-    "release",
-    # `release` keeping whether the container itself was stopped and removed,
-    # for the runner's process-fate classification (the reviews of `916852c9`,
-    # regression 1); the same four sites in the same order.
-    "release_classified",
-    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
-    # public since the runner reads its `container_released` fact.
-    "cancel_reached",
-    "reclaim",
-]
+shared = { discard = 2, materialize = 2, new = 2 }
+funnel = []
 effectful = [
     "runtime::ContainerRuntime::create",
     "runtime::ContainerRuntime::start",
@@ -1374,43 +1351,198 @@ effectful = [
 ]
 effectful_unnameable = []
 effect_free = [
-    # `ContainerHooks::trace`'s default body -- `ContainerTrace::off()`, what
-    # production passes. In the domain since `PR6-LANEF-007`.
-    "trace",
     "available",
-    # `PR6-RECOV-005`: the two halves of "could not be reached" vs "reached and
-    # refused". Both read a string and return a value; neither touches the
-    # machine, which is the point -- the classification is reachable, and
-    # testable, without a daemon.
-    "classify_docker_failure",
-    "is_unreachable_diagnostic",
-    # `CancelResidue::is_empty`: whether a cancel or a release had anything
-    # to report; a read of the value it is asked about.
-    "is_empty",
     "closed_by_a_reaper",
     "collect",
     "containers_with_label",
+    "image_by_id",
+    "image_by_reference",
+    "image_environment",
+    "new",
+    "observe",
+    "orphan_window",
+    "probe",
+    "volume_present",
+]
+
+# Observer seam and funnel dispatch protocol (`ContainerHooks`, `NoHooks`,
+# `HarnessHooks`, `funnel`, `funnel_reporting_attempt`, `expect_site`). Performs
+# no governed effect of its own and forbids all three governed lints.
+[[module]]
+path = "src/runner/container/hooks.rs"
+crate_path = "upstroke::runner::container::hooks"
+shared = { phase = 3, trace = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "expect_site",
+    "funnel",
+    "funnel_reporting_attempt",
     # `HarnessHooks`'s two accessors, the pair `src/rundir/hooks.rs`'s own
     # `HarnessHooks` already classifies here by the same names. Both hand back a
     # handle the caller already owns -- the shared `HookHarness`, and the
     # `ContainerTrace` the funnel writes into. Neither reaches the daemon.
     "harness",
-    "image_by_id",
-    "image_by_reference",
-    "image_environment",
+    "new",
+    "phase",
+    "recording_trace",
+    # `ContainerHooks::trace`'s default body -- `ContainerTrace::off()`, what
+    # production passes. In the domain since `PR6-LANEF-007`.
+    "trace",
+]
+
+# Durable R26 container intent persistence funnels (`Container.WriteIntent`,
+# `Container.RemoveIntent`) and read-only intent directory scanners. Carries
+# `#![allow(clippy::disallowed_methods)]` and forbids `disallowed_types` and
+# `disallowed_macros`.
+[[module]]
+path = "src/runner/container/intent_store.rs"
+crate_path = "upstroke::runner::container::intent_store"
+funnel = [
+    "remove_intent",
+    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
+    # published half never landed. The frozen `ContainerSite` has eight
+    # variants and this is that same site, not a ninth.
+    "remove_staged_intent",
+    "write_intent",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "list_intents",
     # `PR6-ACCT-007`: the staged half of the same namespace scan. A directory
     # read and a parse, like `list_intents` beside it.
     "list_staged_intents",
-    "new",
-    "observe",
-    "observe_terminated",
-    "orphan_window",
-    "phase",
-    "probe",
     "read_intent",
-    "recording_trace",
-    "volume_present",
+]
+
+# The six runtime- and view-primitive Container funnels (`Container.Create`,
+# `Container.Start`, `Container.MountGitView`, `Container.Stop`,
+# `Container.Remove`, `Container.UnmountGitView`); `create_container` also
+# checks R20 credential volumes via read-only `runtime.volume_present` before
+# entering `Container.Create`. Carries `#![allow(clippy::disallowed_methods)]`
+# and forbids `disallowed_types` and `disallowed_macros`.
+[[module]]
+path = "src/runner/container/ops.rs"
+crate_path = "upstroke::runner::container::ops"
+funnel = [
+    "create_container",
+    "mount_git_view",
+    "remove_container",
+    "start_container",
+    "stop_container",
+    "unmount_git_view",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# Container cancel, release, and reclaim orchestration over the Container
+# funnels (`cancel_reached`, `release`, `release_classified`, `reclaim`) plus
+# `CancelResidue::is_empty` and read-only `observe_terminated` (which calls
+# `ContainerRuntime::observe`, classified `effect_free` on `src/runner/container.rs`).
+# Forbids all three governed lints.
+[[module]]
+path = "src/runner/container/lifecycle.rs"
+crate_path = "upstroke::runner::container::lifecycle"
+funnel = [
+    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
+    # public since the runner reads its `container_released` fact.
+    "cancel_reached",
+    "reclaim",
+    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`):
+    # `#[cfg(test)] mod uncovered` in `src/runner/container.rs`.
+    "release",
+    # `release` keeping whether the container itself was stopped and removed,
+    # for the runner's process-fate classification (the reviews of `916852c9`,
+    # regression 1); the same four sites in the same order.
+    "release_classified",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `CancelResidue::is_empty`: whether a cancel or a release had anything
+    # to report; a read of the value it is asked about.
+    "is_empty",
+    "observe_terminated",
+]
+
+# Pure Docker CLI argument builders, `--mount` option validation/formatting,
+# and stdout/inspect/ps output parsers. Forbids all three governed lints and
+# starts no subprocesses.
+[[module]]
+path = "src/runner/container/codec.rs"
+crate_path = "upstroke::runner::container::codec"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "docker_create_arguments",
+    "exit_status_of",
+    "exit_text",
+    "image_environment_of",
+    "into_inspection",
+    "listed_state",
+    "liveness_of",
+    "mount_argument",
+    "mount_option_refusal",
+    "parse_image_inspection",
+    "parse_ps_output",
+    "spelled",
+    "unfinished",
+]
+
+# Pure daemon diagnostic classification and stop/remove settlement logic.
+# Forbids all three governed lints and starts no subprocesses.
+[[module]]
+path = "src/runner/container/diagnostics.rs"
+crate_path = "upstroke::runner::container::diagnostics"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `PR6-RECOV-005`: the two halves of "could not be reached" vs "reached and
+    # refused". Both read a string and return a value; neither touches the
+    # machine, which is the point -- the classification is reachable, and
+    # testable, without a daemon.
+    "classify_docker_failure",
+    "establishes",
+    "is_absent",
+    "is_unreachable_diagnostic",
+    "refused",
+    "removal_answer",
+    "settle_remove",
+    "settle_stop",
+    "stop_answer",
+]
+
+# Pure in-memory attached-client settlement ledger, outcome classifiers, and
+# polling/verdict helpers (`impl DockerCli` non-subprocess methods over
+# `deliveries` and `unresolved_questions`; `await_started` and
+# `answer_recording_stop` invoke caller-supplied closures). Forbids all three
+# governed lints and starts no subprocesses itself.
+[[module]]
+path = "src/runner/container/client.rs"
+crate_path = "upstroke::runner::container::client"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "answer_recording_stop",
+    "answer_within",
+    "await_started",
+    "client_record",
+    "combined_removal",
+    "delivery_verdict",
+    "describe",
+    "has_ended",
+    "keep_client_record",
+    "own_client",
+    "settle_client",
+    "settle_client_of",
+    "settle_removed_client",
+    "unanswered",
 ]
 
 [[module]]
@@ -1462,8 +1594,8 @@ effectful_unnameable = [
 # `<workspace>/.git` and `commondir`; `detached_head` reads `HEAD` and the loose
 # ref it may name. Both return values and write nothing, and a read is not an
 # effect on this denylist -- which governs creation, writing, removal, rename
-# and process start. The same answer `src/runner/container.rs` gives
-# `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
+# and process start. The same answer `src/runner/container/intent_store.rs`
+# gives `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
 # no path at all: they build and read back a `RoleGitView`'s reader projection.
 effect_free = [
     "detached_head",
