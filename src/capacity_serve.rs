@@ -503,8 +503,13 @@ fn verify_sun_path(socket_path: &Path) -> Result<(), UpstrokeError> {
 /// refuses world-writable non-sticky parents, and refuses group-writable
 /// non-sticky parents when owned by a different user or group than the
 /// effective process credentials (permitting Linux UPG `umask 0002` `0775`
-/// directories owned by the operator). Stage 1 checks only the immediate parent
-/// directory (not higher ancestors).
+/// directories owned by the operator). Accepting a group-writable `0775`
+/// non-sticky parent owned by `(euid, egid)` assumes `egid` is a private user
+/// group (on hosts with a shared primary group such as macOS `staff` and
+/// `umask 0002`, other members of `egid` who can traverse to `<parent>` could
+/// rename `<serve_dir>`, so operators on shared-group hosts should keep
+/// `<parent>` mode `0755`/`0700` or sticky). Stage 1 checks only the immediate
+/// parent directory (not higher ancestors).
 #[cfg(unix)]
 fn parent_mode_is_safe(
     parent_mode: u32,
@@ -1313,8 +1318,8 @@ fn wait_accept_backoff(wake_read_raw: libc::c_int, backoff_ms: libc::c_int) -> b
 }
 
 #[cfg(unix)]
-fn accept_pending_connections(
-    listener: &UnixListener,
+fn accept_pending_connections_with(
+    mut accept_next: impl FnMut() -> std::io::Result<UnixStream>,
     shared: &Arc<ServeShared>,
     active_connections: &Arc<AtomicUsize>,
     workers: &mut Vec<thread::JoinHandle<()>>,
@@ -1326,8 +1331,8 @@ fn accept_pending_connections(
         if shared.shutting_down.load(Ordering::Acquire) {
             return AcceptOutcome::Drained;
         }
-        match listener.accept() {
-            Ok((stream, _addr)) => {
+        match accept_next() {
+            Ok(stream) => {
                 *accept_error_warned = false;
                 *worker_panicked |= reap_finished_workers(workers);
                 if let Some(slot_guard) = try_reserve_connection_slot(active_connections) {
@@ -1355,6 +1360,27 @@ fn accept_pending_connections(
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn accept_pending_connections(
+    listener: &UnixListener,
+    shared: &Arc<ServeShared>,
+    active_connections: &Arc<AtomicUsize>,
+    workers: &mut Vec<thread::JoinHandle<()>>,
+    worker_panicked: &mut bool,
+    accept_error_warned: &mut bool,
+    on_warning: &mut dyn FnMut(&str),
+) -> AcceptOutcome {
+    accept_pending_connections_with(
+        || listener.accept().map(|(stream, _addr)| stream),
+        shared,
+        active_connections,
+        workers,
+        worker_panicked,
+        accept_error_warned,
+        on_warning,
+    )
 }
 
 #[cfg(unix)]
@@ -2170,10 +2196,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn spawn_server_with(
+    fn spawn_server_with_timeouts(
         options: ServeOptions,
         read_line_timeout: Duration,
         idle_poll_slice: Duration,
+        write_timeout: Duration,
         write_fault: Option<WriteFaultHook>,
     ) -> RunningServer {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<(PathBuf, Arc<WakePipe>)>(1);
@@ -2188,7 +2215,7 @@ mod tests {
                     install_signals: false,
                     read_line_timeout,
                     idle_poll_slice,
-                    write_timeout: DEFAULT_WRITE_TIMEOUT,
+                    write_timeout,
                     on_ready: Some(Box::new(move |sock, wake| {
                         let _ = ready_tx.send((sock.to_path_buf(), wake));
                     })),
@@ -2207,6 +2234,22 @@ mod tests {
             warning_rx,
             handle,
         }
+    }
+
+    #[cfg(unix)]
+    fn spawn_server_with(
+        options: ServeOptions,
+        read_line_timeout: Duration,
+        idle_poll_slice: Duration,
+        write_fault: Option<WriteFaultHook>,
+    ) -> RunningServer {
+        spawn_server_with_timeouts(
+            options,
+            read_line_timeout,
+            idle_poll_slice,
+            DEFAULT_WRITE_TIMEOUT,
+            write_fault,
+        )
     }
 
     #[cfg(unix)]
@@ -4058,49 +4101,171 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn accept_error_helper_throttles_warnings_resets_after_success_and_backs_off_interruptibly() {
-        let mut warned = false;
+    fn accept_loop_throttles_warnings_resets_after_success_and_backs_off_interruptibly() {
+        let tree = scratch("cs-acc");
+        let serve_dir = tree.path().join("s");
+        create_private_serve_dir(&serve_dir).expect("create private serve dir");
+        let log_path = serve_dir.join(LOG_FILE_NAME);
+        let mut replay_warnings = Vec::new();
+        let (ledger, log) = open_and_replay_log(&serve_dir, &log_path, &mut |msg| {
+            replay_warnings.push(msg.to_owned());
+        })
+        .expect("open and replay fresh serve log");
+        assert!(replay_warnings.is_empty(), "{replay_warnings:?}");
+
+        let (wake_read, wake_write) = create_self_pipe(&serve_dir).expect("create self-pipe");
+        // Shared between `ServeShared` and this test's backoff wakeup check.
+        let wake_pipe = Arc::new(WakePipe {
+            write_fd: wake_write,
+        });
+        // Shared between the test driver and the worker spawned by `accept_pending_connections_with`.
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        // Shared between the test driver and the worker's `ConnectionSlot` guard.
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        // Shared between `accept_pending_connections_with` and its spawned connection worker.
+        let shared = Arc::new(ServeShared {
+            pools: Vec::new(),
+            state: Mutex::new(HandlerState {
+                ledger,
+                log,
+                poisoned: false,
+                fatal_error: None,
+            }),
+            shutting_down: Arc::clone(&shutting_down),
+            wake_pipe: Arc::clone(&wake_pipe),
+            read_line_timeout: DEFAULT_READ_LINE_TIMEOUT,
+            idle_poll_slice: DEFAULT_IDLE_POLL_SLICE,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        });
+
+        let mut workers = Vec::new();
+        let mut worker_panicked = false;
+        let mut accept_error_warned = false;
         let mut warnings = Vec::new();
 
-        let emfile = std::io::Error::from_raw_os_error(libc::EMFILE);
-        record_accept_error(&emfile, &mut warned, &mut |msg| {
-            warnings.push(msg.to_owned());
-        });
-        assert!(warned, "first accept error must latch warned = true");
-        record_accept_error(&emfile, &mut warned, &mut |msg| {
-            warnings.push(msg.to_owned());
-        });
-        assert!(warned, "consecutive accept error must keep warned = true");
+        // 1. First EMFILE emits one warning and latches `accept_error_warned`.
+        let outcome = accept_pending_connections_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+            &shared,
+            &active_connections,
+            &mut workers,
+            &mut worker_panicked,
+            &mut accept_error_warned,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::TransientError),
+            "first EMFILE must return TransientError"
+        );
+        assert!(
+            accept_error_warned,
+            "first accept error must latch accept_error_warned = true"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "first accept error must emit one warning: {warnings:?}"
+        );
+        let first_warning = warnings.first().expect("first accept error warning");
+        assert!(
+            first_warning.contains("capacity serve accept failed")
+                && first_warning.contains(&format!("{ACCEPT_ERROR_BACKOFF_MS}ms")),
+            "unexpected accept error warning: {first_warning:?}"
+        );
+
+        // 2. Second EMFILE within the same episode stays throttled.
+        let outcome = accept_pending_connections_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+            &shared,
+            &active_connections,
+            &mut workers,
+            &mut worker_panicked,
+            &mut accept_error_warned,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::TransientError),
+            "second EMFILE must return TransientError"
+        );
+        assert!(
+            accept_error_warned,
+            "consecutive accept error must keep accept_error_warned = true"
+        );
         assert_eq!(
             warnings.len(),
             1,
             "consecutive accept errors must emit only one warning: {warnings:?}"
         );
-        assert!(
-            warnings[0].contains("capacity serve accept failed")
-                && warnings[0].contains(&format!("{ACCEPT_ERROR_BACKOFF_MS}ms")),
-            "unexpected accept error warning: {:?}",
-            warnings[0]
-        );
 
-        // Resetting `warned` (as on a subsequent successful accept) re-arms warnings.
-        warned = false;
-        record_accept_error(&emfile, &mut warned, &mut |msg| {
-            warnings.push(msg.to_owned());
-        });
-        assert!(warned);
+        // 3. A real accepted connection resets `accept_error_warned` in production code
+        //    and spawns a working connection handler.
+        let (mut client_stream, server_stream) = UnixStream::pair().expect("unix stream pair");
+        client_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set client read timeout");
+        client_stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set client write timeout");
+        let mut pending_stream = Some(server_stream);
+        let outcome = accept_pending_connections_with(
+            || {
+                pending_stream
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            &shared,
+            &active_connections,
+            &mut workers,
+            &mut worker_panicked,
+            &mut accept_error_warned,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "accepted stream followed by WouldBlock must return Drained"
+        );
+        assert!(
+            !accept_error_warned,
+            "successful accept in accept_pending_connections_with must clear accept_error_warned"
+        );
+        assert_eq!(
+            workers.len(),
+            1,
+            "successful accept must spawn one worker thread"
+        );
+        let req = make_request("w-acc-1", &[("claude-code", "claude-opus-5-5")], None, None);
+        let reply = send_and_read_line(&mut client_stream, &req.render());
+        match protocol::parse_answer(reply.as_bytes()).expect("parse accept-loop grant reply") {
+            protocol::Answer::Grant(grant) => assert_eq!(grant.work.as_str(), "w-acc-1"),
+            other => panic!("expected Grant reply from spawned worker, got {other:?}"),
+        }
+        drop(client_stream);
+
+        // 4. A subsequent EMFILE starts a new episode and emits a second warning.
+        let outcome = accept_pending_connections_with(
+            || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+            &shared,
+            &active_connections,
+            &mut workers,
+            &mut worker_panicked,
+            &mut accept_error_warned,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::TransientError),
+            "post-recovery EMFILE must return TransientError"
+        );
+        assert!(
+            accept_error_warned,
+            "new accept error episode must re-latch accept_error_warned = true"
+        );
         assert_eq!(
             warnings.len(),
             2,
-            "a new error episode after reset must emit a second warning: {warnings:?}"
+            "a new error episode after successful accept must emit a second warning: {warnings:?}"
         );
 
         // Idle self-pipe backs off for the configured timeout and returns false.
-        let tree = scratch("cs-bkf");
-        let (wake_read, wake_write) = create_self_pipe(tree.path()).expect("create self-pipe");
-        let wake_pipe = WakePipe {
-            write_fd: wake_write,
-        };
         let idle_start = Instant::now();
         let woken_idle = wait_accept_backoff(wake_read.as_raw_fd(), ACCEPT_ERROR_BACKOFF_MS);
         let idle_elapsed = idle_start.elapsed();
@@ -4124,6 +4289,313 @@ mod tests {
             "woken backoff took too long to return: {wake_elapsed:?}"
         );
         drain_wake_pipe(wake_read.as_raw_fd());
+
+        // Shut down cleanly and confirm every worker joined and released its slot.
+        shared.shutting_down.store(true, Ordering::Release);
+        for handle in workers.drain(..) {
+            if handle.join().is_err() {
+                worker_panicked = true;
+            }
+        }
+        assert!(!worker_panicked, "accept-loop worker thread must not panic");
+        assert_eq!(
+            active_connections.load(Ordering::Acquire),
+            0,
+            "all connection slots must be released after workers join"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn connection_ceiling_closes_excess_silently_and_releases_slots_on_close() {
+        let tree = scratch("cs-lim");
+        let pools_path = tree.path().join("p.toml");
+        std::fs::write(&pools_path, "").expect("write empty pools file");
+        let serve_dir = checked_serve_dir(&tree, "s");
+        let server = spawn_server(ServeOptions {
+            pools_path: Some(pools_path),
+            dir: Some(serve_dir),
+        });
+
+        let mut live_clients = Vec::with_capacity(MAX_CONCURRENT_CONNECTIONS);
+        for i in 0..MAX_CONCURRENT_CONNECTIONS {
+            let mut client = connect_client(&server.socket_path);
+            let req = make_request(
+                &format!("w-ceil-{i}"),
+                &[("claude-code", "claude-opus-5-5")],
+                None,
+                None,
+            );
+            let reply = send_and_read_line(&mut client, &req.render());
+            assert!(
+                matches!(
+                    protocol::parse_answer(reply.as_bytes()).expect("parse live ceiling grant"),
+                    protocol::Answer::Grant(_)
+                ),
+                "expected Grant on live connection {i}, got: {reply}"
+            );
+            live_clients.push(client);
+        }
+        assert_eq!(live_clients.len(), MAX_CONCURRENT_CONNECTIONS);
+
+        // 65th connection arriving while all 64 slots are occupied is closed silently.
+        let mut excess = connect_client(&server.socket_path);
+        let excess_bytes = read_until_closed(&mut excess);
+        assert!(
+            excess_bytes.is_empty(),
+            "65th excess connection must be closed silently with 0 bytes, got {} bytes",
+            excess_bytes.len()
+        );
+        drop(excess);
+
+        // Dropping 1 live connection releases its `ConnectionSlot` for a 66th client.
+        drop(live_clients.pop().expect("64 live clients"));
+
+        let req_66 = make_request(
+            "w-ceil-66",
+            &[("claude-code", "claude-opus-5-5")],
+            None,
+            None,
+        );
+        let wire_66 = format!("{}\n", req_66.render());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut granted_66: Option<(UnixStream, protocol::Grant)> = None;
+        while Instant::now() < deadline {
+            let mut client = match UnixStream::connect(&server.socket_path) {
+                Ok(stream) => stream,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(err) => panic!("unexpected connect error on 66th connection: {err}"),
+            };
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set 66th client read timeout");
+            client
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .expect("set 66th client write timeout");
+            match client
+                .write_all(wire_66.as_bytes())
+                .and_then(|()| client.flush())
+            {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                Err(err) => panic!("unexpected write error on 66th connection: {err}"),
+            }
+
+            let mut raw = Vec::new();
+            let mut byte = [0_u8; 1];
+            let mut retry = false;
+            loop {
+                match client.read(&mut byte) {
+                    Ok(0) => {
+                        assert!(
+                            raw.is_empty(),
+                            "unexpected partial reply before EOF on 66th connection: {raw:?}"
+                        );
+                        retry = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        let [b] = byte;
+                        if b == b'\n' {
+                            break;
+                        }
+                        raw.push(b);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        assert!(
+                            raw.is_empty(),
+                            "unexpected partial reply before reset on 66th connection: {raw:?}"
+                        );
+                        retry = true;
+                        break;
+                    }
+                    Err(err) => panic!("unexpected read error on 66th connection: {err}"),
+                }
+            }
+            if retry {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            let reply = String::from_utf8(raw).expect("66th reply is valid UTF-8");
+            match protocol::parse_answer(reply.as_bytes()).expect("parse 66th reply") {
+                protocol::Answer::Grant(grant) => {
+                    assert_eq!(grant.work.as_str(), "w-ceil-66");
+                    granted_66 = Some((client, grant));
+                    break;
+                }
+                other => panic!("expected Grant on 66th connection, got {other:?}"),
+            }
+        }
+
+        drop(live_clients);
+        let (client_66, _grant_66) = granted_66.expect(
+            "66th connection must receive a Grant after dropping one of the 64 live connections",
+        );
+        drop(client_66);
+
+        let (result, warnings) = server.stop_and_join();
+        result.expect("server shuts down cleanly after connection ceiling test");
+        assert!(
+            warnings.is_empty(),
+            "connection ceiling test must emit no warnings: {warnings:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stalled_client_write_timeout_closes_silently_without_blocking_other_clients() {
+        let tree = scratch("cs-wto");
+        let pools_path = tree.path().join("p.toml");
+        let big_profile = format!("/p/{}", "a".repeat(59_997));
+        assert_eq!(big_profile.len(), 60_000);
+        std::fs::write(
+            &pools_path,
+            format!(
+                "[pools.big]\nkind = \"subscription-window\"\nagent = \"claude-code\"\n\
+                 profile = \"{big_profile}\"\n"
+            ),
+        )
+        .expect("write big-profile pools file");
+        let serve_dir = checked_serve_dir(&tree, "s");
+        let server = spawn_server_with_timeouts(
+            ServeOptions {
+                pools_path: Some(pools_path),
+                dir: Some(serve_dir),
+            },
+            Duration::from_secs(30),
+            DEFAULT_IDLE_POLL_SLICE,
+            Duration::from_millis(100),
+            None,
+        );
+
+        let mut stalled = connect_client(&server.socket_path);
+        stalled
+            .set_write_timeout(Some(Duration::from_millis(50)))
+            .expect("set stalled client write timeout");
+
+        let stall_wire = format!(
+            "{}\n",
+            make_request("w-stall", &[("claude-code", "claude-opus-5-5")], None, None).render()
+        );
+        let mut server_closed = false;
+        for _ in 0..64 {
+            match stalled.write_all(stall_wire.as_bytes()) {
+                Ok(()) => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    server_closed = true;
+                    break;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    break;
+                }
+                Err(err) => panic!("unexpected write error while bursting stalled client: {err}"),
+            }
+        }
+
+        // While `stalled` remains unread, a separate client gets an immediate grant reply.
+        let mut healthy = connect_client(&server.socket_path);
+        let req_healthy_1 = make_request("w-hlth-1", &[("codex", "gpt-5")], None, None);
+        let reply_healthy_1 = send_and_read_line(&mut healthy, &req_healthy_1.render());
+        assert!(
+            matches!(
+                protocol::parse_answer(reply_healthy_1.as_bytes())
+                    .expect("parse first healthy grant"),
+                protocol::Answer::Grant(_)
+            ),
+            "expected Grant for first healthy ask, got: {reply_healthy_1}"
+        );
+
+        if !server_closed {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                match stalled.write_all(stall_wire.as_bytes()) {
+                    Ok(()) => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        server_closed = true;
+                        break;
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(err) => {
+                        panic!("unexpected write error while probing stalled client: {err}")
+                    }
+                }
+            }
+        }
+
+        drop(stalled);
+        assert!(
+            server_closed,
+            "stalled client must be closed by write_timeout"
+        );
+
+        let req_healthy_2 = make_request("w-hlth-2", &[("codex", "gpt-5")], None, None);
+        let reply_healthy_2 = send_and_read_line(&mut healthy, &req_healthy_2.render());
+        assert!(
+            matches!(
+                protocol::parse_answer(reply_healthy_2.as_bytes())
+                    .expect("parse second healthy grant"),
+                protocol::Answer::Grant(_)
+            ),
+            "expected Grant for second healthy ask, got: {reply_healthy_2}"
+        );
+        drop(healthy);
+
+        let (result, warnings) = server.stop_and_join();
+        result.expect("server shuts down cleanly after write timeout test");
+        assert!(
+            warnings.is_empty(),
+            "write timeout test must emit no warnings: {warnings:?}"
+        );
     }
 
     /// Production source files, by repository-relative path.

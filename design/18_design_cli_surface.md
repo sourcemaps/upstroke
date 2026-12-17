@@ -173,7 +173,11 @@ by the same effective user and group), ensures `<serve_dir>` is a real non-symli
 by the effective user with exact mode `0700` (creating it atomically at `0700` when absent and
 never chmodding an existing directory), and re-verifies `<serve_dir>`'s actual kernel parent via
 `openat("..")` against both `(dev, ino)` equality and the same parent owner/mode rule (stage 1
-verifies only the immediate parent directory, not higher ancestors above it; §20). It then acquires
+verifies only the immediate parent directory, not higher ancestors above it; §20). Permitting a
+group-writable `0775` non-sticky parent owned by `(euid, egid)` assumes `egid` is a private user
+group; on hosts with a shared primary group (such as macOS `staff` with `umask 0002`), other members
+of `egid` who can traverse to `<parent>` could rename `<serve_dir>`, so operators on shared-group
+hosts should keep `<parent>` mode `0755`/`0700` or sticky. It then acquires
 the single-instance advisory lock on `serve.lock`, replays the append-only `serve.log` (truncating
 an unterminated torn trailing line with a warning on stderr), and binds `serve.sock` (`0600`). At
 runtime it serves up to 64 concurrent connections (excess connections arriving while 64 are active
