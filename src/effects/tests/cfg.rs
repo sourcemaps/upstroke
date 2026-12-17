@@ -991,6 +991,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "engine/topology/ledger/tests.rs",
         "engine/topology/ledger/tests/equations.rs",
         "engine/topology/ledger/tests/late_instances.rs",
+        "engine/topology/permits/tests.rs",
         "engine/topology/preflight/tests.rs",
         "engine/topology/preflight/tests/limits.rs",
         "engine/topology/preflight/tests/probes.rs",
