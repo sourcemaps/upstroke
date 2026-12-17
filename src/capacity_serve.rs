@@ -93,9 +93,6 @@ const DEFAULT_IDLE_POLL_SLICE: Duration = Duration::from_millis(200);
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(unix)]
-static RECEIVED_SIGNAL: AtomicI32 = AtomicI32::new(0);
-
-#[cfg(unix)]
 const fn max_sun_path_bytes() -> usize {
     if cfg!(target_os = "macos") { 103 } else { 107 }
 }
@@ -134,22 +131,26 @@ pub fn default_socket_path() -> Result<PathBuf, UpstrokeError> {
     Ok(default_serve_dir()?.join(SOCKET_FILE_NAME))
 }
 
-/// Runs the local capacity handler using `options`, pushing any startup warnings
-/// into `warnings`.
+/// Runs the local capacity handler using `options`, streaming each startup
+/// warning to `on_warning` as soon as it is produced (before binding the
+/// socket or entering the serve loop).
 ///
 /// # Errors
 ///
 /// Returns [`UpstrokeError`] if pool loading fails, the serve directory or its
 /// parent fails safety verification, another instance holds the serve lock, the
 /// replay log is corrupt or inconsistent, or the platform is unsupported.
-pub fn serve(options: &ServeOptions, warnings: &mut Vec<String>) -> Result<(), UpstrokeError> {
+pub fn serve(
+    options: &ServeOptions,
+    mut on_warning: impl FnMut(&str),
+) -> Result<(), UpstrokeError> {
     #[cfg(unix)]
     {
-        serve_unix(options, warnings)
+        serve_unix(options, &mut on_warning)
     }
     #[cfg(not(unix))]
     {
-        serve_non_unix(options, warnings)
+        serve_non_unix(options, &mut on_warning)
     }
 }
 
@@ -218,25 +219,33 @@ impl ServeHooks<'_> {
 }
 
 #[cfg(unix)]
-fn serve_unix(options: &ServeOptions, warnings: &mut Vec<String>) -> Result<(), UpstrokeError> {
-    serve_unix_with_hooks(options, warnings, ServeHooks::production())
+fn serve_unix(
+    options: &ServeOptions,
+    on_warning: &mut dyn FnMut(&str),
+) -> Result<(), UpstrokeError> {
+    serve_unix_with_hooks(options, on_warning, ServeHooks::production())
 }
 
 #[cfg(unix)]
 fn serve_unix_with_hooks(
     options: &ServeOptions,
-    warnings: &mut Vec<String>,
+    on_warning: &mut dyn FnMut(&str),
     hooks: ServeHooks<'_>,
 ) -> Result<(), UpstrokeError> {
-    let pools = config::load_pools(options.pools_path.as_deref(), warnings)?;
+    let mut pool_warnings = Vec::new();
+    let pools = config::load_pools(options.pools_path.as_deref(), &mut pool_warnings)?;
+    for warning in &pool_warnings {
+        on_warning(warning);
+    }
     let listed = pools_to_listed(&pools)?;
-    let serve_dir = match &options.dir {
+    let raw_serve_dir = match &options.dir {
         Some(dir) => dir.clone(),
         None => default_serve_dir()?,
     };
+    let serve_dir = normalize_serve_dir(&raw_serve_dir)?;
     let socket_path = serve_dir.join(SOCKET_FILE_NAME);
     verify_sun_path(&socket_path)?;
-    verify_serve_dir(&serve_dir)?;
+    let serve_dir = verify_serve_dir(&serve_dir)?;
 
     // Declared first so reverse-declaration unwind order restores signal
     // handlers and closes the self-pipe strictly after `lock_guard` drops.
@@ -251,7 +260,7 @@ fn serve_unix_with_hooks(
 
     let lock_guard = acquire_serve_lock(&serve_dir)?;
     let log_path = serve_dir.join(LOG_FILE_NAME);
-    let (ledger, mut log) = open_and_replay_log(&serve_dir, &log_path, warnings)?;
+    let (ledger, mut log) = open_and_replay_log(&serve_dir, &log_path, on_warning)?;
     log.write_fault = hooks.write_fault;
 
     let (listener, socket_guard) = bind_serve_socket(&socket_path)?;
@@ -328,6 +337,7 @@ fn serve_unix_with_hooks(
     ];
 
     let mut poll_error: Option<UpstrokeError> = None;
+    let mut worker_panicked = false;
     loop {
         if shutting_down.load(Ordering::Acquire) {
             break;
@@ -372,7 +382,13 @@ fn serve_unix_with_hooks(
         }
         if listener_pfd.revents & libc::POLLIN != 0 {
             if let CleanupGuard::WorkerPool { workers, .. } = &mut worker_pool {
-                accept_pending_connections(&listener, &shared, &active_connections, workers);
+                accept_pending_connections(
+                    &listener,
+                    &shared,
+                    &active_connections,
+                    workers,
+                    &mut worker_panicked,
+                );
             }
         }
     }
@@ -380,7 +396,6 @@ fn serve_unix_with_hooks(
     shutting_down.store(true, Ordering::Release);
     drop(listener);
 
-    let mut worker_panicked = false;
     if let CleanupGuard::WorkerPool { workers, .. } = &mut worker_pool {
         for handle in workers.drain(..) {
             if handle.join().is_err() {
@@ -426,7 +441,7 @@ fn serve_unix_with_hooks(
 #[cfg(not(unix))]
 fn serve_non_unix(
     _options: &ServeOptions,
-    _warnings: &mut Vec<String>,
+    _on_warning: &mut dyn FnMut(&str),
 ) -> Result<(), UpstrokeError> {
     Err(UpstrokeError::Refused {
         message: "capacity serve is supported on Unix (Linux and macOS) only; Windows named-pipe \
@@ -494,7 +509,47 @@ fn create_private_serve_dir(serve_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn verify_serve_dir(serve_dir: &Path) -> Result<(), UpstrokeError> {
+fn normalize_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
+    let raw = serve_dir.as_os_str().as_bytes();
+    if raw.is_empty() || raw.contains(&0) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "capacity serve directory `{}` is empty or contains an interior NUL byte. Nothing \
+                 was started",
+                one_line(serve_dir.display().to_string()),
+            ),
+        });
+    }
+    let mut trimmed = raw;
+    while let Some(prefix) = trimmed.strip_suffix(b"/") {
+        trimmed = prefix;
+    }
+    if trimmed.is_empty() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "capacity serve directory `{}` has no parent directory. Nothing was started",
+                one_line(serve_dir.display().to_string()),
+            ),
+        });
+    }
+    if trimmed
+        .split(|&b| b == b'/')
+        .any(|segment| segment == b"." || segment == b"..")
+    {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "capacity serve directory `{}` contains a `.` or `..` path component; pass a \
+                 normalized path instead. Nothing was started",
+                one_line(serve_dir.display().to_string()),
+            ),
+        });
+    }
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(trimmed)))
+}
+
+#[cfg(unix)]
+fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
+    let serve_dir = normalize_serve_dir(serve_dir)?;
     let parent = match serve_dir.parent() {
         Some(path) if path.as_os_str().is_empty() => Path::new("."),
         Some(path) => path,
@@ -556,13 +611,13 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<(), UpstrokeError> {
         });
     }
 
-    let made_dir = match create_private_serve_dir(serve_dir) {
+    let made_dir = match create_private_serve_dir(&serve_dir) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => false,
         Err(source) => {
             return Err(UpstrokeError::Filesystem {
                 operation: "create private capacity serve directory",
-                path: serve_dir.to_path_buf(),
+                path: serve_dir.clone(),
                 source,
             });
         }
@@ -578,7 +633,7 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<(), UpstrokeError> {
     let dir_file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(serve_dir)
+        .open(&serve_dir)
         .map_err(|source| UpstrokeError::Refused {
             message: format!(
                 "capacity serve directory `{}` could not be opened as a real non-symlink \
@@ -590,7 +645,7 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<(), UpstrokeError> {
         .metadata()
         .map_err(|source| UpstrokeError::Filesystem {
             operation: "stat capacity serve directory",
-            path: serve_dir.to_path_buf(),
+            path: serve_dir.clone(),
             source,
         })?;
     if !dir_meta.file_type().is_dir() {
@@ -644,7 +699,65 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<(), UpstrokeError> {
             ),
         });
     }
-    Ok(())
+
+    // SAFETY: `dir_file` owns a live directory descriptor (`O_DIRECTORY`), and
+    // `c".."` is a valid NUL-terminated static C string.
+    let real_parent_fd = unsafe {
+        libc::openat(
+            dir_file.as_raw_fd(),
+            c"..".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if real_parent_fd < 0 {
+        return Err(UpstrokeError::Filesystem {
+            operation: "open kernel parent of capacity serve directory",
+            path: serve_dir.clone(),
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `libc::openat` returned a non-negative owned file descriptor;
+    // wrapping it immediately in `OwnedFd` -> `File` guarantees it closes on
+    // every exit path without calling raw `libc::close`.
+    let real_parent_file = File::from(unsafe { OwnedFd::from_raw_fd(real_parent_fd) });
+    let real_parent_meta =
+        real_parent_file
+            .metadata()
+            .map_err(|source| UpstrokeError::Filesystem {
+                operation: "stat kernel parent of capacity serve directory",
+                path: serve_dir.clone(),
+                source,
+            })?;
+    if (real_parent_meta.dev(), real_parent_meta.ino()) != (parent_meta.dev(), parent_meta.ino()) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "capacity serve directory `{}` resolved to a different parent directory than \
+                 verified `{}`. Nothing was started",
+                one_line(serve_dir.display().to_string()),
+                one_line(parent.display().to_string()),
+            ),
+        });
+    }
+    let real_parent_mode = real_parent_meta.mode() & 0o7777;
+    if !parent_mode_is_safe(
+        real_parent_mode,
+        real_parent_meta.uid(),
+        real_parent_meta.gid(),
+        euid,
+        egid,
+    ) {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "kernel parent directory of capacity serve directory `{}` has unsafe permissions \
+                 {:04o} (writable by other users without the sticky bit); tighten its permissions \
+                 or choose another --dir. Nothing was started",
+                one_line(serve_dir.display().to_string()),
+                real_parent_mode,
+            ),
+        });
+    }
+
+    Ok(serve_dir)
 }
 
 #[cfg(unix)]
@@ -774,19 +887,74 @@ impl Drop for CleanupGuard {
     }
 }
 
-/// Async-signal-safe `SIGINT`/`SIGTERM` handler: records the signal number and
-/// writes one byte to the non-blocking self-pipe.
 #[cfg(unix)]
-unsafe extern "C" fn handle_shutdown_signal(signum: libc::c_int) {
-    RECEIVED_SIGNAL.store(signum, Ordering::Relaxed);
+unsafe fn save_errno() -> libc::c_int {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `__errno_location` returns a valid pointer to this thread's
+        // `errno` storage and is async-signal-safe.
+        unsafe { *libc::__errno_location() }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `__error` returns a valid pointer to this thread's `errno`
+        // storage and is async-signal-safe.
+        unsafe { *libc::__error() }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+    }
+}
+
+#[cfg(unix)]
+unsafe fn restore_errno(saved: libc::c_int) {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `__errno_location` returns a valid writable pointer to this
+        // thread's `errno` storage and is async-signal-safe.
+        unsafe {
+            *libc::__errno_location() = saved;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `__error` returns a valid writable pointer to this thread's
+        // `errno` storage and is async-signal-safe.
+        unsafe {
+            *libc::__error() = saved;
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = saved;
+    }
+}
+
+#[cfg(unix)]
+unsafe fn write_signal_wake_preserving_errno(fd: libc::c_int) {
+    // SAFETY: reading and restoring thread-local `errno` is async-signal-safe.
+    let saved_errno = unsafe { save_errno() };
+    let byte: u8 = 1;
+    // SAFETY: `libc::write` is async-signal-safe (POSIX.1-2008). Caller
+    // guarantees `fd` is an open non-blocking self-pipe write descriptor and
+    // `&byte` is 1 valid stack byte.
+    let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast::<libc::c_void>(), 1) };
+    // SAFETY: restoring the thread-local `errno` captured on entry keeps
+    // interrupted code from observing a clobbered `errno`.
+    unsafe { restore_errno(saved_errno) };
+}
+
+/// Async-signal-safe `SIGINT`/`SIGTERM` handler: writes one byte to the
+/// non-blocking self-pipe while preserving thread-local `errno`.
+#[cfg(unix)]
+unsafe extern "C" fn handle_shutdown_signal(_signum: libc::c_int) {
     let fd = WAKE_WRITE_FD.load(Ordering::Acquire);
     if fd >= 0 {
-        let byte: u8 = 1;
-        // SAFETY: `libc::write` is async-signal-safe (POSIX.1-2008). `fd` is
-        // the open non-blocking self-pipe write descriptor registered before
-        // `sigaction` installed this handler and cleared to `-1` strictly
-        // before the pipe descriptor is closed. `&byte` is 1 valid stack byte.
-        let _ = unsafe { libc::write(fd, std::ptr::from_ref(&byte).cast::<libc::c_void>(), 1) };
+        // SAFETY: `fd` is the open non-blocking self-pipe write descriptor
+        // registered before `sigaction` installed this handler and cleared to
+        // `-1` strictly before the pipe descriptor is closed.
+        unsafe { write_signal_wake_preserving_errno(fd) };
     }
 }
 
@@ -871,7 +1039,6 @@ fn install_signal_handlers(
                 .to_owned(),
         });
     }
-    RECEIVED_SIGNAL.store(0, Ordering::Relaxed);
     *guard = CleanupGuard::SignalHandlers(Box::new(SignalHandlerState {
         prev_sigint: None,
         prev_sigterm: None,
@@ -1027,16 +1194,20 @@ struct ServeShared {
 }
 
 #[cfg(unix)]
-fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) {
+fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) -> bool {
+    let mut panicked = false;
     let mut i = 0;
     while i < workers.len() {
         if workers.get(i).is_some_and(thread::JoinHandle::is_finished) {
             let handle = workers.swap_remove(i);
-            let _ = handle.join();
+            if handle.join().is_err() {
+                panicked = true;
+            }
         } else {
             i += 1;
         }
     }
+    panicked
 }
 
 #[cfg(unix)]
@@ -1068,6 +1239,7 @@ fn accept_pending_connections(
     shared: &Arc<ServeShared>,
     active_connections: &Arc<AtomicUsize>,
     workers: &mut Vec<thread::JoinHandle<()>>,
+    worker_panicked: &mut bool,
 ) {
     loop {
         if shared.shutting_down.load(Ordering::Acquire) {
@@ -1075,7 +1247,7 @@ fn accept_pending_connections(
         }
         match listener.accept() {
             Ok((stream, _addr)) => {
-                reap_finished_workers(workers);
+                *worker_panicked |= reap_finished_workers(workers);
                 if let Some(slot_guard) = try_reserve_connection_slot(active_connections) {
                     let conn_shared = Arc::clone(shared);
                     let spawned = thread::Builder::new()
@@ -1566,7 +1738,7 @@ impl ServeLog {
 fn open_and_replay_log(
     serve_dir: &Path,
     log_path: &Path,
-    warnings: &mut Vec<String>,
+    on_warning: &mut dyn FnMut(&str),
 ) -> Result<(Ledger, ServeLog), UpstrokeError> {
     // SAFETY: `geteuid` is a thread-safe read-only process query that cannot fail.
     let euid = unsafe { libc::geteuid() };
@@ -1679,7 +1851,7 @@ fn open_and_replay_log(
             path: serve_dir.to_path_buf(),
             source,
         })?;
-        warnings.push(one_line(format!(
+        on_warning(&one_line(format!(
             "truncated torn trailing line ({discarded} byte(s)) from capacity serve log {}",
             log_path.display(),
         )));
@@ -1872,14 +2044,34 @@ mod tests {
     struct RunningServer {
         socket_path: PathBuf,
         wake: Arc<WakePipe>,
-        handle: thread::JoinHandle<(Result<(), UpstrokeError>, Vec<String>)>,
+        warning_rx: std::sync::mpsc::Receiver<String>,
+        handle: thread::JoinHandle<Result<(), UpstrokeError>>,
     }
 
     #[cfg(unix)]
     impl RunningServer {
+        fn drain_live_warnings(&self) -> Vec<String> {
+            let mut drained = Vec::new();
+            while let Ok(warning) = self.warning_rx.try_recv() {
+                drained.push(warning);
+            }
+            drained
+        }
+
         fn stop_and_join(self) -> (Result<(), UpstrokeError>, Vec<String>) {
-            self.wake.wake();
-            self.handle.join().expect("server thread must not panic")
+            let Self {
+                wake,
+                warning_rx,
+                handle,
+                ..
+            } = self;
+            wake.wake();
+            let result = handle.join().expect("server thread must not panic");
+            let mut warnings = Vec::new();
+            while let Ok(warning) = warning_rx.try_recv() {
+                warnings.push(warning);
+            }
+            (result, warnings)
         }
     }
 
@@ -1891,10 +2083,13 @@ mod tests {
         write_fault: Option<WriteFaultHook>,
     ) -> RunningServer {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<(PathBuf, Arc<WakePipe>)>(1);
+        let (warning_tx, warning_rx) = std::sync::mpsc::channel::<String>();
         let handle = thread::Builder::new()
             .name("capacity-serve-test".to_owned())
             .spawn(move || {
-                let mut warnings = Vec::new();
+                let mut on_warning = |warning: &str| {
+                    let _ = warning_tx.send(warning.to_owned());
+                };
                 let hooks = ServeHooks {
                     install_signals: false,
                     read_line_timeout,
@@ -1905,8 +2100,7 @@ mod tests {
                     })),
                     write_fault,
                 };
-                let result = serve_unix_with_hooks(&options, &mut warnings, hooks);
-                (result, warnings)
+                serve_unix_with_hooks(&options, &mut on_warning, hooks)
             })
             .expect("spawn server test thread");
         let (socket_path, wake) = ready_rx
@@ -1916,6 +2110,7 @@ mod tests {
         RunningServer {
             socket_path,
             wake,
+            warning_rx,
             handle,
         }
     }
@@ -2037,13 +2232,12 @@ mod tests {
 
         // Missing explicit pools.toml fails before creating serve_dir.
         let missing_pools = tree.path().join("missing.toml");
-        let mut warnings = Vec::new();
         let missing_err = serve(
             &ServeOptions {
                 pools_path: Some(missing_pools),
                 dir: Some(serve_dir.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("missing explicit pools.toml must fail");
         match &missing_err {
@@ -2067,13 +2261,12 @@ mod tests {
             "[pools.p1]\nkind = \"subscription-window\"\nagent = \"bad agent!\"\n",
         )
         .expect("write bad-agent pools");
-        let mut warnings = Vec::new();
         let agent_err = serve(
             &ServeOptions {
                 pools_path: Some(bad_agent_pools),
                 dir: Some(serve_dir.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("invalid agent token must be refused");
         assert_refused_contains(
@@ -2092,13 +2285,12 @@ mod tests {
             "[pools.p1]\nkind = \"subscription-window\"\nagent = \"claude-code\"\nprofile = \"\"\n",
         )
         .expect("write bad-profile pools");
-        let mut warnings = Vec::new();
         let prof_err = serve(
             &ServeOptions {
                 pools_path: Some(bad_profile_pools),
                 dir: Some(serve_dir.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("empty pool profile must be refused");
         assert_refused_contains(&prof_err, "profile path that cannot be represented");
@@ -2131,13 +2323,12 @@ mod tests {
         let dir_755 = checked_serve_dir(&tree, "a");
         std::fs::create_dir(&dir_755).expect("create 0755 dir");
         std::fs::set_permissions(&dir_755, Permissions::from_mode(0o755)).expect("chmod 0755");
-        let mut warnings = Vec::new();
         let err_755 = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_755.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("0755 serve_dir must be refused");
         assert_refused_contains(&err_755, "0755");
@@ -2152,13 +2343,12 @@ mod tests {
         let dir_770 = checked_serve_dir(&tree, "b");
         std::fs::create_dir(&dir_770).expect("create 0770 dir");
         std::fs::set_permissions(&dir_770, Permissions::from_mode(0o770)).expect("chmod 0770");
-        let mut warnings = Vec::new();
         let err_770 = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_770.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("0770 serve_dir must be refused");
         assert_refused_contains(&err_770, "0770");
@@ -2178,13 +2368,12 @@ mod tests {
             0o2700,
             "setgid bit must be active before refusal check"
         );
-        let mut warnings = Vec::new();
         let err_sgid = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_sgid.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("setgid serve_dir must be refused");
         assert_refused_contains(&err_sgid, "special mode bits");
@@ -2201,13 +2390,12 @@ mod tests {
         // Symlink at serve_dir is refused.
         let link_dir = checked_serve_dir(&tree, "l");
         std::os::unix::fs::symlink(&good_dir, &link_dir).expect("create serve_dir symlink");
-        let mut warnings = Vec::new();
         let err_link = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(link_dir),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("symlink serve_dir must be refused");
         assert_refused_contains(&err_link, "non-symlink directory");
@@ -2218,13 +2406,12 @@ mod tests {
         std::fs::set_permissions(&world_parent, Permissions::from_mode(0o777)).expect("chmod 0777");
         let under_world = world_parent.join("s");
         assert_short_socket_path(&under_world.join(SOCKET_FILE_NAME));
-        let mut warnings = Vec::new();
         let err_world = serve(
             &ServeOptions {
                 pools_path: Some(pools_path),
                 dir: Some(under_world.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("0777 non-sticky parent must be refused");
         assert_refused_contains(&err_world, "unsafe permissions");
@@ -2261,13 +2448,12 @@ mod tests {
 
         // Overlong sun_path is refused before touching the directory.
         let overlong_dir = tree.path().join("x".repeat(max_sun_path_bytes()));
-        let mut warnings = Vec::new();
         let err = serve(
             &ServeOptions {
                 pools_path: Some(pools_path),
                 dir: Some(overlong_dir.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("overlong sun_path must be refused");
         assert_refused_contains(&err, "Unix domain socket path limit");
@@ -2307,8 +2493,7 @@ mod tests {
         assert!(!log_before.is_empty());
 
         // Second instance must fail closed on lock without touching socket or log.
-        let mut warnings2 = Vec::new();
-        let err = serve(&options, &mut warnings2).expect_err("second serve instance must fail");
+        let err = serve(&options, |_| {}).expect_err("second serve instance must fail");
         assert_refused_contains(&err, "already running");
 
         let sock_meta_after =
@@ -2350,13 +2535,12 @@ mod tests {
         std::fs::write(&target, b"").expect("create target");
         std::os::unix::fs::symlink(&target, dir_a.join(LOCK_FILE_NAME))
             .expect("create lock symlink");
-        let mut warnings = Vec::new();
         let err_a = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_a.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("symlink lock file must be refused");
         assert_refused_contains(&err_a, "capacity serve lock");
@@ -2370,13 +2554,12 @@ mod tests {
         let lock_b = dir_b.join(LOCK_FILE_NAME);
         std::fs::write(&lock_b, b"").expect("create lock file");
         std::fs::set_permissions(&lock_b, Permissions::from_mode(0o644)).expect("chmod 0644");
-        let mut warnings = Vec::new();
         let err_b = serve(
             &ServeOptions {
                 pools_path: Some(pools_path),
                 dir: Some(dir_b.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("0644 lock file must be refused");
         assert_refused_contains(&err_b, "capacity serve lock");
@@ -2402,13 +2585,12 @@ mod tests {
         verify_serve_dir(&dir_f).expect("create dir_f");
         let sock_f = dir_f.join(SOCKET_FILE_NAME);
         std::fs::write(&sock_f, b"sentinel").expect("write regular file at serve.sock");
-        let mut warnings = Vec::new();
         let err_f = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_f),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("regular file at serve.sock must be refused");
         assert_refused_contains(&err_f, "not a Unix domain socket");
@@ -2427,13 +2609,12 @@ mod tests {
         verify_serve_dir(&dir_l).expect("create dir_l");
         let sock_l = dir_l.join(SOCKET_FILE_NAME);
         std::os::unix::fs::symlink(&other_sock, &sock_l).expect("symlink serve.sock -> o.sock");
-        let mut warnings = Vec::new();
         let err_l = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_l),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("symlink at serve.sock must be refused");
         assert_refused_contains(&err_l, "not a Unix domain socket");
@@ -2455,13 +2636,12 @@ mod tests {
         verify_serve_dir(&dir_d).expect("create dir_d");
         let sock_d = dir_d.join(SOCKET_FILE_NAME);
         std::fs::create_dir(&sock_d).expect("create dir at serve.sock");
-        let mut warnings = Vec::new();
         let err_d = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_d),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("directory at serve.sock must be refused");
         assert_refused_contains(&err_d, "not a Unix domain socket");
@@ -2868,7 +3048,7 @@ mod tests {
         std::fs::write(&pools_path, "").expect("empty pools");
         let serve_dir = checked_serve_dir(&tree, "s");
         let options = ServeOptions {
-            pools_path: Some(pools_path),
+            pools_path: Some(pools_path.clone()),
             dir: Some(serve_dir.clone()),
         };
 
@@ -2886,7 +3066,13 @@ mod tests {
         res1.expect("server1 shuts down cleanly");
         assert!(warn1.is_empty(), "{warn1:?}");
 
-        // Append torn trailing bytes without LF.
+        // Add an unknown key in pools.toml (config warning) and append torn trailing bytes
+        // without LF (log replay warning) before restarting.
+        std::fs::write(
+            &pools_path,
+            "[pools.extra]\nkind = \"subscription-window\"\nagent = \"codex\"\nprofiel = \"typo\"\n",
+        )
+        .expect("write pools with unknown key");
         let log_path = serve_dir.join(LOG_FILE_NAME);
         let mut raw = OpenOptions::new()
             .append(true)
@@ -2896,8 +3082,23 @@ mod tests {
             .expect("append torn tail");
         drop(raw);
 
-        // Restart truncates torn tail with warning and replays clean prefix.
+        // Restart streams both startup warnings immediately BEFORE serving / stop_and_join,
+        // truncates the torn tail, and replays the clean prefix.
         let server2 = spawn_server(options);
+        let live_warnings = server2.drain_live_warnings();
+        assert_eq!(
+            live_warnings.len(),
+            2,
+            "expected config and torn-tail startup warnings while server is live: {live_warnings:?}"
+        );
+        assert!(
+            live_warnings[0].contains("unknown key") && live_warnings[0].contains("profiel"),
+            "expected config warning first: {live_warnings:?}"
+        );
+        assert!(
+            live_warnings[1].contains("truncated torn trailing line"),
+            "expected torn-tail warning second: {live_warnings:?}"
+        );
         {
             let mut client = connect_client(&server2.socket_path);
             // Repeating w-1 returns exact replayed g-0001.
@@ -2916,10 +3117,9 @@ mod tests {
         }
         let (res2, warn2) = server2.stop_and_join();
         res2.expect("server2 shuts down cleanly");
-        assert_eq!(warn2.len(), 1, "{warn2:?}");
         assert!(
-            warn2[0].contains("truncated torn trailing line"),
-            "{warn2:?}"
+            warn2.is_empty(),
+            "all startup warnings must have been drained while server2 was live: {warn2:?}"
         );
 
         let records = log_codec::decode_log_lines(&std::fs::read(&log_path).expect("read log"))
@@ -2940,13 +3140,12 @@ mod tests {
         let log_a = dir_a.join(LOG_FILE_NAME);
         std::fs::write(&log_a, b"{\"log_version\":99}\n").expect("write corrupt log");
         std::fs::set_permissions(&log_a, Permissions::from_mode(0o600)).expect("chmod 0600");
-        let mut warnings = Vec::new();
         let err_a = serve(
             &ServeOptions {
                 pools_path: Some(pools_path.clone()),
                 dir: Some(dir_a.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("corrupt complete line must refuse startup");
         match &err_a {
@@ -2980,13 +3179,12 @@ mod tests {
         line.push('\n');
         std::fs::write(&log_b, line.as_bytes()).expect("write unfollowed log");
         std::fs::set_permissions(&log_b, Permissions::from_mode(0o600)).expect("chmod 0600");
-        let mut warnings = Vec::new();
         let err_b = serve(
             &ServeOptions {
                 pools_path: Some(pools_path),
                 dir: Some(dir_b.clone()),
             },
-            &mut warnings,
+            |_| {},
         )
         .expect_err("unfollowed replay record must refuse startup");
         match &err_b {
@@ -3241,7 +3439,7 @@ mod tests {
             String::from_utf8_lossy(&resp_b)
         );
 
-        let (res1, _warn1) = server1.handle.join().expect("server1 joins");
+        let res1 = server1.handle.join().expect("server1 joins");
         let err = res1.expect_err("persist failure must exit nonzero");
         match &err {
             UpstrokeError::Filesystem {
@@ -3430,5 +3628,279 @@ mod tests {
         assert!(!sock_path.exists());
         let reacquired = acquire_serve_lock(&serve_dir).expect("lock released after shutdown");
         drop(reacquired);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_serve_dir_refuses_trailing_slash_dot_and_dotdot_bypasses_and_allows_real_trailing_slash()
+     {
+        let with_suffix = |base: &Path, suffix: &str| -> PathBuf {
+            let mut raw = base.as_os_str().to_os_string();
+            raw.push(suffix);
+            PathBuf::from(raw)
+        };
+
+        let tree = scratch("cs-nrm");
+        let pools_path = tree.path().join("p.toml");
+        std::fs::write(&pools_path, "").expect("empty pools");
+
+        // Unsafe 0777 non-sticky parent containing a 0700 target dir and 0700 sub dir.
+        let world_parent = tree.path().join("w");
+        std::fs::create_dir(&world_parent).expect("create world parent");
+        std::fs::set_permissions(&world_parent, Permissions::from_mode(0o777)).expect("chmod 0777");
+        let target_dir = world_parent.join("t");
+        std::fs::create_dir(&target_dir).expect("create target dir");
+        std::fs::set_permissions(&target_dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+        let sub_dir = target_dir.join("c");
+        std::fs::create_dir(&sub_dir).expect("create sub dir");
+        std::fs::set_permissions(&sub_dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+
+        // Safe 0700 parent containing a symlink to `target_dir` and a real 0700 serve dir.
+        let safe_parent = tree.path().join("p");
+        std::fs::create_dir(&safe_parent).expect("create safe parent");
+        std::fs::set_permissions(&safe_parent, Permissions::from_mode(0o700)).expect("chmod 0700");
+        let symlink_path = safe_parent.join("l");
+        std::os::unix::fs::symlink(&target_dir, &symlink_path).expect("create symlink");
+        let real_dir = safe_parent.join("r");
+        std::fs::create_dir(&real_dir).expect("create real dir");
+        std::fs::set_permissions(&real_dir, Permissions::from_mode(0o700)).expect("chmod 0700");
+        assert_short_socket_path(&real_dir.join(SOCKET_FILE_NAME));
+
+        // 1. `--dir <safe>/<symlink>/` (trailing slash on symlink) is refused.
+        let symlink_slash = with_suffix(&symlink_path, "/");
+        let err = serve(
+            &ServeOptions {
+                pools_path: Some(pools_path.clone()),
+                dir: Some(symlink_slash.clone()),
+            },
+            |_| {},
+        )
+        .expect_err("trailing slash on symlink must be refused");
+        assert_refused_contains(&err, "non-symlink directory");
+        let direct_err = verify_serve_dir(&symlink_slash)
+            .expect_err("verify_serve_dir must refuse trailing slash on symlink");
+        assert_refused_contains(&direct_err, "non-symlink directory");
+
+        // 2. `--dir <safe>/<symlink>/.` and `<safe>/<symlink>/./` are refused.
+        for suffix in ["/.", "/./"] {
+            let candidate = with_suffix(&symlink_path, suffix);
+            let err = serve(
+                &ServeOptions {
+                    pools_path: Some(pools_path.clone()),
+                    dir: Some(candidate.clone()),
+                },
+                |_| {},
+            )
+            .expect_err("trailing dot segment on symlink must be refused");
+            assert_refused_contains(&err, "`.` or `..`");
+            let direct_err = verify_serve_dir(&candidate)
+                .expect_err("verify_serve_dir must refuse trailing dot segment on symlink");
+            assert_refused_contains(&direct_err, "`.` or `..`");
+        }
+
+        // 3. Raw `.` / `..` / `./s` / root-only / empty / NUL paths are refused without touching CWD.
+        for raw in [".", "..", "./s"] {
+            let candidate = PathBuf::from(raw);
+            let err = serve(
+                &ServeOptions {
+                    pools_path: Some(pools_path.clone()),
+                    dir: Some(candidate.clone()),
+                },
+                |_| {},
+            )
+            .expect_err("dot/dotdot serve_dir must be refused");
+            assert_refused_contains(&err, "`.` or `..`");
+            let direct_err = verify_serve_dir(&candidate)
+                .expect_err("verify_serve_dir must refuse dot/dotdot path");
+            assert_refused_contains(&direct_err, "`.` or `..`");
+        }
+        for root_only in ["/", "///"] {
+            let err = verify_serve_dir(Path::new(root_only))
+                .expect_err("root-only path has no parent directory");
+            assert_refused_contains(&err, "has no parent directory. Nothing was started");
+        }
+        let empty_err =
+            normalize_serve_dir(Path::new("")).expect_err("empty serve_dir must be refused");
+        assert_refused_contains(&empty_err, "empty or contains an interior NUL");
+        let nul_path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\0b"));
+        let nul_err = normalize_serve_dir(nul_path).expect_err("NUL serve_dir must be refused");
+        assert_refused_contains(&nul_err, "empty or contains an interior NUL");
+
+        // 4. `--dir <0777>/serve/sub/..` and `<0777>/serve/sub/../` are refused.
+        for suffix in ["/..", "/../"] {
+            let candidate = with_suffix(&sub_dir, suffix);
+            let err = serve(
+                &ServeOptions {
+                    pools_path: Some(pools_path.clone()),
+                    dir: Some(candidate.clone()),
+                },
+                |_| {},
+            )
+            .expect_err("dotdot traversal out of 0777 parent must be refused");
+            assert_refused_contains(&err, "`.` or `..`");
+            let direct_err = verify_serve_dir(&candidate)
+                .expect_err("verify_serve_dir must refuse dotdot traversal");
+            assert_refused_contains(&direct_err, "`.` or `..`");
+        }
+        assert!(!target_dir.join(LOCK_FILE_NAME).exists());
+        assert!(!target_dir.join(SOCKET_FILE_NAME).exists());
+
+        // 5. Positive check: a real 0700 serve directory passed with a trailing slash succeeds.
+        let real_slash = with_suffix(&real_dir, "/");
+        let normalized = verify_serve_dir(&real_slash)
+            .expect("real 0700 serve directory with trailing slash must succeed");
+        assert_eq!(normalized, real_dir);
+
+        let server = spawn_server(ServeOptions {
+            pools_path: Some(pools_path),
+            dir: Some(real_slash),
+        });
+        assert_eq!(server.socket_path, real_dir.join(SOCKET_FILE_NAME));
+        {
+            let mut client = connect_client(&server.socket_path);
+            let req = make_request("w-slash", &[("claude-code", "claude-opus-5-5")], None, None);
+            let reply = send_and_read_line(&mut client, &req.render());
+            assert!(matches!(
+                protocol::parse_answer(reply.as_bytes()),
+                Ok(protocol::Answer::Grant(_))
+            ));
+        }
+        let (res, warnings) = server.stop_and_join();
+        res.expect("server started with trailing-slash real dir must stop cleanly");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_finished_workers_latches_panicked_worker_handles() {
+        fn wait_finished(handle: &thread::JoinHandle<()>) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !handle.is_finished() {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker thread did not finish before deadline"
+                );
+                thread::yield_now();
+            }
+        }
+
+        let normal = thread::spawn(|| {});
+        wait_finished(&normal);
+        let mut workers = vec![normal];
+        assert!(
+            !reap_finished_workers(&mut workers),
+            "finished normal worker must not latch panic"
+        );
+        assert!(workers.is_empty(), "normal worker handle must be reaped");
+
+        let panicked = thread::spawn(|| {
+            panic!("intentional worker panic for reap_finished_workers test");
+        });
+        let normal_after = thread::spawn(|| {});
+        wait_finished(&panicked);
+        wait_finished(&normal_after);
+        workers.push(panicked);
+        workers.push(normal_after);
+        assert!(
+            reap_finished_workers(&mut workers),
+            "finished panicked worker must return true even with another normal worker"
+        );
+        assert!(
+            workers.is_empty(),
+            "all finished worker handles must be reaped"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_wake_helper_preserves_thread_errno_when_pipe_is_full() {
+        let tree = scratch("cs-err");
+        let (_read_fd, write_fd) = create_self_pipe(tree.path()).expect("create self-pipe");
+        let raw_write = write_fd.as_raw_fd();
+
+        // Fill the non-blocking pipe buffer in chunks, then 1 byte at a time so
+        // a 1-byte write is guaranteed to fail with EAGAIN/EWOULDBLOCK.
+        let chunk = [b'x'; 4_096];
+        let mut chunk_blocked = false;
+        for _ in 0..8_192 {
+            // SAFETY: `raw_write` is a live non-blocking pipe write fd and
+            // `chunk` is a valid 4096-byte buffer.
+            let written = unsafe {
+                libc::write(
+                    raw_write,
+                    chunk.as_ptr().cast::<libc::c_void>(),
+                    chunk.len(),
+                )
+            };
+            if written < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                assert!(
+                    err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK),
+                    "expected EAGAIN/EWOULDBLOCK while filling pipe chunks, got {err:?}"
+                );
+                chunk_blocked = true;
+                break;
+            }
+        }
+        assert!(chunk_blocked, "pipe buffer did not fill with chunks");
+
+        let byte: u8 = 1;
+        let mut single_blocked = false;
+        for _ in 0..8_192 {
+            // SAFETY: `raw_write` is a live non-blocking pipe write fd and
+            // `&byte` is 1 valid stack byte.
+            let written = unsafe {
+                libc::write(
+                    raw_write,
+                    std::ptr::from_ref(&byte).cast::<libc::c_void>(),
+                    1,
+                )
+            };
+            if written < 0 {
+                let err = std::io::Error::last_os_error().raw_os_error();
+                if err == Some(libc::EINTR) {
+                    continue;
+                }
+                assert!(
+                    err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK),
+                    "expected EAGAIN/EWOULDBLOCK on 1-byte pipe write, got {err:?}"
+                );
+                single_blocked = true;
+                break;
+            }
+        }
+        assert!(single_blocked, "1-byte write to full pipe did not block");
+
+        // Control: verify a raw 1-byte write actually clobbers ENOENT to EAGAIN/EWOULDBLOCK.
+        // SAFETY: sets and reads thread-local `errno` on this test thread; `raw_write` is live.
+        unsafe {
+            restore_errno(libc::ENOENT);
+            let res = libc::write(
+                raw_write,
+                std::ptr::from_ref(&byte).cast::<libc::c_void>(),
+                1,
+            );
+            assert!(res < 0, "control 1-byte write to full pipe must fail");
+            let clobbered = save_errno();
+            assert!(
+                clobbered == libc::EAGAIN || clobbered == libc::EWOULDBLOCK,
+                "control write must clobber errno to EAGAIN/EWOULDBLOCK, got {clobbered}"
+            );
+        }
+
+        // Verify `write_signal_wake_preserving_errno` leaves `ENOENT` intact.
+        // SAFETY: sets, preserves across the wake write, and reads thread-local `errno`.
+        unsafe {
+            restore_errno(libc::ENOENT);
+            write_signal_wake_preserving_errno(raw_write);
+            assert_eq!(
+                save_errno(),
+                libc::ENOENT,
+                "signal wake helper must preserve thread errno when pipe write fails with EAGAIN"
+            );
+        }
     }
 }

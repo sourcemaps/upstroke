@@ -349,10 +349,9 @@ fn print_windows(
     out.flush().context("printing the window document")
 }
 
-fn write_serve_warnings(err: &mut dyn std::io::Write, warnings: &[String]) {
-    for warning in warnings {
-        let _ = writeln!(err, "{}", one_line(format!("warning: {warning}")));
-    }
+fn write_serve_warning(err: &mut dyn std::io::Write, warning: &str) {
+    let _ = writeln!(err, "{}", one_line(format!("warning: {warning}")));
+    let _ = err.flush();
 }
 
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
@@ -404,16 +403,13 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             ..
         } => match action {
             CapacityCommand::Serve { pools, dir } => {
-                let mut warnings = Vec::new();
-                let outcome = capacity_serve::serve(
+                capacity_serve::serve(
                     &ServeOptions {
                         pools_path: pools,
                         dir,
                     },
-                    &mut warnings,
-                );
-                write_serve_warnings(&mut std::io::stderr(), &warnings);
-                outcome?;
+                    |warning| write_serve_warning(&mut std::io::stderr(), warning),
+                )?;
                 Ok(ExitCode::SUCCESS)
             }
         },
@@ -1893,19 +1889,57 @@ mod tests {
         }
     }
 
+    fn write_serve_warnings(err: &mut dyn std::io::Write, warnings: &[String]) {
+        for warning in warnings {
+            write_serve_warning(err, warning);
+        }
+    }
+
     #[test]
     fn write_serve_warnings_sanitizes_control_characters_and_newlines() {
-        struct BrokenPipe;
-        impl std::io::Write for BrokenPipe {
-            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::BrokenPipe,
-                    "closed stderr",
-                ))
+        struct RecordingWriter {
+            bytes: Vec<u8>,
+            flush_offsets: Vec<usize>,
+        }
+
+        impl std::io::Write for RecordingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
             }
 
             fn flush(&mut self) -> std::io::Result<()> {
+                self.flush_offsets.push(self.bytes.len());
                 Ok(())
+            }
+        }
+
+        struct BrokenPipe {
+            fail_write: bool,
+            fail_flush: bool,
+        }
+
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.fail_write {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed stderr on write",
+                    ))
+                } else {
+                    Ok(buf.len())
+                }
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.fail_flush {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "closed stderr on flush",
+                    ))
+                } else {
+                    Ok(())
+                }
             }
         }
 
@@ -1913,15 +1947,30 @@ mod tests {
             "unknown key `profiel` in [pools.a]".to_owned(),
             "line one\nwarning: forged\r\t\u{1b}[31m".to_owned(),
         ];
-        let mut out = Vec::new();
+        let mut out = RecordingWriter {
+            bytes: Vec::new(),
+            flush_offsets: Vec::new(),
+        };
         write_serve_warnings(&mut out, &warnings);
+        let first_line = "warning: unknown key `profiel` in [pools.a]\n";
+        let second_line = "warning: line one warning: forged  \\u{1b}[31m\n";
+        let expected = format!("{first_line}{second_line}");
+        assert_eq!(String::from_utf8(out.bytes).expect("utf8"), expected);
         assert_eq!(
-            String::from_utf8(out).expect("utf8"),
-            "warning: unknown key `profiel` in [pools.a]\n\
-             warning: line one warning: forged  \\u{1b}[31m\n"
+            out.flush_offsets,
+            vec![first_line.len(), expected.len()],
+            "each emitted warning must flush immediately"
         );
-        // Writing warnings to a closed stderr pipe must not panic.
-        write_serve_warnings(&mut BrokenPipe, &warnings);
+        // Writing or flushing warnings to a closed stderr pipe must not panic.
+        for (fail_write, fail_flush) in [(true, true), (true, false), (false, true)] {
+            write_serve_warnings(
+                &mut BrokenPipe {
+                    fail_write,
+                    fail_flush,
+                },
+                &warnings,
+            );
+        }
     }
 
     #[test]
