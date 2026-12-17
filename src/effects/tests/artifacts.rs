@@ -49,11 +49,13 @@ pub(super) fn funnel_module_record() -> String {
                      src/workspace_manager.rs into five allowlisted [[funnel]] \
                      children (root.rs, intents.rs, worktree_ops.rs, refs.rs, \
                      objects.rs); each site's actual funnel file is recorded here. \
-                     rundir split: the 24 RunDir, Answer, Lock, and Report funnel \
-                     bodies moved from the declared facade src/rundir.rs into five \
-                     allowlisted [[funnel]] children (publication.rs, report.rs, \
-                     husks.rs, answers.rs, locks.rs); each site's actual funnel \
-                     file is recorded here.",
+                     rundir split: the 20 RunDir and Lock funnel bodies (declared \
+                     at src/rundir.rs), the 3 Answer funnel bodies (declared at \
+                     src/interaction.rs), and Report.Write (declared at \
+                     src/util.rs) now live in five allowlisted [[funnel]] children \
+                     of src/rundir/ (publication.rs, report.rs, husks.rs, \
+                     answers.rs, locks.rs); each site's actual funnel file is \
+                     recorded here.",
             "sites_checked": EffectSiteId::all().len(),
             "disagreements": disagreements,
         }))

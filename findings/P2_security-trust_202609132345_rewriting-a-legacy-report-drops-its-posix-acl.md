@@ -5,7 +5,7 @@ disposition: deferred
 category: security-trust
 pr: 279
 reviewed_sha: bab5a4b7067f4d7a6b7e9a7a59f5cc3aa7517ccb
-location: src/rundir.rs:241
+location: src/rundir.rs:260
 provenance: introduced_by_feature
 first_bad: 763c5c9b
 guard: the rustdoc of `rundir::Preserved` and `rundir::write_report` state that a POSIX ACL is not carried; the reproduction recipe `rewriting_report_keeps_its_posix_acl` (below) is unexecuted; the change that takes this up carries the ACL across the staged publication or refuses to rewrite an ACL'd report

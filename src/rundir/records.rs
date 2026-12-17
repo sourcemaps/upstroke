@@ -6,10 +6,12 @@
 // level is scoped by the module tree rather than by the file, so an out-of-line
 // child of `src/rundir.rs` would otherwise inherit that file's inner
 // `#![allow(clippy::disallowed_methods, clippy::disallowed_types)]` silently
-// (`PR6-LANEF-004`). Every operation here is pure data, hashing, or read-only
-// filesystem inspection (`fs::canonicalize`, `fs::symlink_metadata`,
-// `Workspace::open`), so all three governed lints are forbidden and this module
-// takes no `effects/allowlist.toml` row.
+// (`PR6-LANEF-004`). Every operation here is pure data, hashing, read-only
+// path/metadata inspection (`fs::canonicalize`, `fs::symlink_metadata`), or a
+// delegation to `Workspace::open` (which runs read-only `git rev-parse` in
+// `src/workspace.rs`), so no governed primitive is reached directly here; all
+// three governed lints are forbidden and this module takes no
+// `effects/allowlist.toml` row.
 #![forbid(
     clippy::disallowed_methods,
     clippy::disallowed_types,

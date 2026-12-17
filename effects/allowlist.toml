@@ -669,11 +669,16 @@ path = "src/rundir.rs"
 allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
 packet = "effect_site_inventory.mechanism (2): the lock and run-directory funnels in src/rundir.rs"
 review = """
-Every run-directory, answer, report and lock effect is issued inside a `funnel` \
-call naming one `EffectSiteId` (RunDir, Answer, Report, Lock groups). The \
-private-half deletion funnel takes a `PrivateHalfProof` by value and no other \
-constructor exists. No public function returns a writable handle; \
-`WorktreeLock`/`RunLock` own their descriptors and release them on drop. \
+Run-directory, answer, and lock funnels issue their effects inside `funnel` \
+calls naming an `EffectSiteId` (RunDir, Answer, Lock groups; `RunPaths::create_hooked` \
+also creates the eight skeleton directories via bare `create_dir` as on base, \
+reached by sequential resume at `src/engine/resume.rs:436`), while the report \
+funnels (`write_report` and `sync_report_dir` in `src/rundir/report.rs`) \
+consult both `RunDir.WriteReport` and `Report.Write` hooks directly around the \
+primitive rather than via `funnel`. The private-half deletion funnel takes a \
+`PrivateHalfProof` by value and no other constructor exists. No public \
+function returns a writable handle; `WorktreeLock`/`RunLock` own their \
+descriptors and release them on drop. \
 This file holds the `RunPaths` layout facade, the shared private atomic-staging \
 and directory-sync helpers (`stage_json`, `create_staged`, `publish`, `sync_dir`, \
 `create_dir`, `remove_file_if_present`), and `hold_cleanup_lease_for_child` \
@@ -725,7 +730,9 @@ inheriting the parent's allow). THE ALLOWANCE IS STRICTLY NARROWER THAN THE \
 PARENT: only `clippy::disallowed_methods` is allowed, covering six direct \
 sites (`fs::create_dir_all` 2, `fs::create_dir` 1, `fs::remove_dir` 1, \
 `fs::write` 1, `util::write_json` 1), every one issued inside `funnel` taking \
-a `RunDirSite` by value. Both `clippy::disallowed_types` and \
+a `RunDirSite` by value (`RunPaths::create_hooked` also creates the eight \
+skeleton directories via `super::create_dir` in `src/rundir.rs` outside any \
+site, as on base). Both `clippy::disallowed_types` and \
 `clippy::disallowed_macros` are forbidden at file scope. No writable handle is \
 returned."""
 

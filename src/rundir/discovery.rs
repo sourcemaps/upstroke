@@ -4,8 +4,8 @@
 //! `resolve_run_id`, `find_question`, `status`) returns Committed directories
 //! only, **whether or not a marker is present**". Every function here is one of
 //! those readers or the census surface `upstroke status` renders, and every one
-//! of them is read-only: the census *decides* here and *acts* in the parent,
-//! where the deletion sites are.
+//! of them is read-only: the census *decides* here and *acts* through
+//! `src/rundir/husks.rs`, where the deletion sites are.
 //!
 //! # What a reader here must preserve
 //!

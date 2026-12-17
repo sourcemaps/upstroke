@@ -8,7 +8,7 @@
 //! and the proof never reaches (`SWEEP-CLASSIFY-001`). Nothing in this module
 //! decides anything — it is the vocabulary [`super::ownership`]'s proof answers
 //! in, and the report surface renders. The proof itself is next door, and the
-//! deletion it authorises is in the parent, behind a site.
+//! deletion it authorises is in `src/rundir/husks.rs`, behind a site.
 
 // **This child states its own lint level and inherits nothing.** A Rust lint
 // level is scoped by the module tree and not by the file, so an out-of-line

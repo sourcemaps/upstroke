@@ -159,12 +159,16 @@ effect_free = [
 #
 # Both are widenings. No name that was classified before is unclassified now.
 #
-# Every one of the five is `effect_free`, and that is what the split was arranged
-# to make true: no funnel and no effect site moved. Each child DENIES all three
-# governed lints at file scope and takes no `effects/allowlist.toml` row -- the
-# whole run-directory, answer and lock funnel surface, its atomic publication
-# primitives and its platform locking stayed in the parent, which keeps the
-# allowlist identity.
+# Every one of the five is `effect_free`, and that is what the `m3-rundir` split
+# was arranged to make true: no funnel and no effect site moved in that split.
+# Each child forbids all three governed lints at file scope and takes no
+# `effects/allowlist.toml` row. (A subsequent split moved the domain funnel
+# bodies and R28 cleanup-lease probes out of `src/rundir.rs` into six reviewed
+# allowlisted children -- `publication.rs`, `report.rs`, `husks.rs`,
+# `answers.rs`, `locks.rs`, and `cleanup.rs` -- alongside two more
+# `#![forbid(...)]` pure children, `hooks.rs` and `records.rs`; `src/rundir.rs`
+# retains the shared private atomic-publication/directory helpers and
+# `hold_cleanup_lease_for_child`.)
 [[module]]
 path = "src/rundir/classify.rs"
 crate_path = "upstroke::rundir::classify"
@@ -840,9 +844,13 @@ effect_free = [
 
 # Run-directory creation, atomic marker/owner/commit record publication, plan
 # writing, and question-payload funnels (`RunDir.*` excluding `WriteReport`,
-# `RemovePublicHusk`, `RemovePrivateHusk`). Every externally reachable item
-# either issues its effect inside a `RunDirSite`-taking funnel or delegates
-# solely to one (`create`, `create_fresh`, `create_hooked`).
+# `RemovePublicHusk`, `RemovePrivateHusk`). The twelve `funnel` items issue
+# their effects inside `RunDirSite`-taking funnels; `create_fresh` delegates to
+# private `create_fresh_hooked` (which hooks every creation), while `create`
+# delegates to `create_hooked`, which hooks `create_public_dir` and
+# `create_private_dir` and also creates the eight skeleton directories through
+# the bare `create_dir` helper in `src/rundir.rs` outside any site (reached by
+# sequential resume at `src/engine/resume.rs:436`).
 [[module]]
 path = "src/rundir/publication.rs"
 crate_path = "upstroke::rundir::publication"
@@ -1382,7 +1390,7 @@ effect_free = [
     "closed_by_a_reaper",
     "collect",
     "containers_with_label",
-    # `HarnessHooks`'s two accessors, the pair `src/rundir.rs`'s own
+    # `HarnessHooks`'s two accessors, the pair `src/rundir/hooks.rs`'s own
     # `HarnessHooks` already classifies here by the same names. Both hand back a
     # handle the caller already owns -- the shared `HookHarness`, and the
     # `ContainerTrace` the funnel writes into. Neither reaches the daemon.

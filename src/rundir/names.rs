@@ -4,8 +4,9 @@
 //! log, the frozen plan, the report and the three names its staging takes, and
 //! the eight directories of the run's skeleton. They are consts rather than a
 //! literal at each call site because the sites that have to agree on the byte
-//! string sit in different files — or, for the report and the skeleton, in
-//! different functions of one file. Until `SWEEP-NAMES-004` moved them here,
+//! string sit in different files (for example, `src/rundir/report.rs`,
+//! `src/rundir/publication.rs`, and the `RunPaths` accessors in
+//! `src/rundir.rs`). Until `SWEEP-NAMES-004` moved them here,
 //! each of those nine was spelt once by what makes it and again by the
 //! `RunPaths` accessor that returns it, so a skeleton directory could be
 //! created at one name and read at another.

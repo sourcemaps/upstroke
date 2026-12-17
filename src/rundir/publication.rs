@@ -26,8 +26,8 @@ use super::{
 };
 
 impl RunPaths {
-    /// Create both trees. Callers do this once at run start; every accessor
-    /// below assumes it has happened.
+    /// Create both trees. Callers do this once at run start; every `RunPaths`
+    /// accessor in `src/rundir.rs` assumes it has happened.
     ///
     /// Behaviour-neutral relative to the `create_dir_all` loop this replaced —
     /// the same directories, in the same order — but now through the two sites

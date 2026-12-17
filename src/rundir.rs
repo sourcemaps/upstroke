@@ -18,8 +18,12 @@
 //! `run_started` event records where that directory is, so the record stays
 //! self-describing rather than depending on this function's defaults.
 // Allowlist placement: the **funnel section** of `effects/allowlist.toml`, which
-// carries this module's review clause -- effects only inside site-taking APIs,
-// no writable handle returned. `decisions.effect_site_inventory.mechanism` (2).
+// carries this module's review clause -- shared private staging/directory
+// primitives and `hold_cleanup_lease_for_child` live here (no public function
+// returns a writable handle), while the site-taking funnel bodies live in the
+// allowlisted child modules (`publication.rs`, `report.rs`, `husks.rs`,
+// `answers.rs`, `locks.rs`) and private R28 probes in `cleanup.rs`.
+// `decisions.effect_site_inventory.mechanism` (2).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![cfg_attr(not(test), forbid(clippy::disallowed_macros))]
 
