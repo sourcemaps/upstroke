@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use super::*;
 use crate::observations::OBSERVATIONS_ENV;
 use crate::topology::effects::{
-    ClassHistogram, ObjectResidue, ResidueClass, SamplingRecord, SyntheticRecord, check_bijection,
+    ClassHistogram, EventSite, InjectionMode, ObjectResidue, ProcessSite, ResidueClass, RunDirSite,
+    SamplingRecord, SnapshotSite, SubEffectPoint, SyntheticRecord, WorktreeSite, check_bijection,
 };
 
 fn repo_root() -> PathBuf {
