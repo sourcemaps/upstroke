@@ -411,8 +411,11 @@ fn coordinator_production_sources_covers_all_production_submodules_and_catches_s
         vec![
             "src/engine/topology/coordinator.rs",
             "src/engine/topology/coordinator/gate.rs",
+            "src/engine/topology/coordinator/lifecycle.rs",
+            "src/engine/topology/coordinator/messages.rs",
             "src/engine/topology/coordinator/protocol.rs",
             "src/engine/topology/coordinator/runtime.rs",
+            "src/engine/topology/coordinator/spawn.rs",
         ],
         "driver censuses must walk coordinator.rs and every non-test child submodule, excluding test files"
     );
