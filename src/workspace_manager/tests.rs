@@ -3573,7 +3573,7 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     );
 }
 
-/// The names of this module's `pub fn`s **spelt** `slot: &Slot` and
+/// The names of this module's `pub fn`s **spelt** `&self`, `slot: &Slot`, and
 /// `-> Result<` — matched in the source rather than listed, and matched by
 /// spelling rather than derived, which is the limit
 /// `every_slot_taking_primitive_refuses_a_hostile_slot_name` states in full.
@@ -3581,12 +3581,17 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
 /// `slot_path` and `intent_path` are deliberately not in this set: they
 /// return a `PathBuf` infallibly and are path arithmetic, which is why the
 /// predicate is "returns a `Result`" rather than "mentions a `Slot`".
+/// Associated constructors that do not take `&self` (such as
+/// `IntentRecord::new`, which validates its own `Slot`) are likewise excluded
+/// so the grid remains the set of `WorkspaceManager` primitives.
 fn slot_taking_fallible_primitives() -> BTreeSet<String> {
-    let source = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"),
-    )
-    .expect("read this module's source");
-    let (names, seen_fns) = slot_taking_fallible_primitives_in(&source);
+    let mut names = BTreeSet::new();
+    let mut seen_fns = 0_usize;
+    for (_, source) in this_modules_sources() {
+        let (file_names, file_seen) = slot_taking_fallible_primitives_in(&source);
+        names.extend(file_names);
+        seen_fns += file_seen;
+    }
     // The domain, asserted rather than assumed: the scan read this module's
     // signatures and not nothing.
     assert!(
@@ -3620,7 +3625,10 @@ fn slot_taking_fallible_primitives_in(source: &str) -> (BTreeSet<String>, usize)
         let Some(name) = signature.split(['(', '<']).next() else {
             continue;
         };
-        if signature.contains("slot: &Slot") && signature.contains("-> Result<") {
+        if signature.contains("&self")
+            && signature.contains("slot: &Slot")
+            && signature.contains("-> Result<")
+        {
             names.insert(name.to_owned());
         }
     }
@@ -3947,7 +3955,8 @@ fn this_modules_sources() -> Vec<(PathBuf, String)> {
         .chain(children.into_iter().map(|child| {
             let file = child_module_path(&child);
             let text = fs::read_to_string(root.join(&file))
-                .unwrap_or_else(|error| panic!("the declared child {}: {error}", file.display()));
+                .unwrap_or_else(|error| panic!("the declared child {}: {error}", file.display()))
+                .replace("\r\n", "\n");
             (file, text)
         }))
         .collect()
@@ -9922,11 +9931,12 @@ fn tally(observed: &[Option<ObjectResidue>]) -> (ClassHistogram, u32) {
 /// parent's argv construction and is a deferred row.
 #[test]
 fn no_sampled_funnel_builds_its_argv_from_a_literal() {
-    // (function, how many `OsString::from(<expression>)` arguments it adds
+    // (file, function, how many `OsString::from(<expression>)` arguments it adds
     // beyond its shared list, how many string literals its body holds at all,
     // and what those literals are).
-    const SAMPLED: &[(&str, usize, usize, &str)] = &[
+    const SAMPLED: &[(&str, &str, usize, usize, &str)] = &[
         (
+            "src/workspace_manager/worktree_ops.rs",
             "pub fn add_worktree(",
             1,
             1,
@@ -9934,6 +9944,7 @@ fn no_sampled_funnel_builds_its_argv_from_a_literal() {
              the `operation: \"create\"` field of a Filesystem error, not a Git argument",
         ),
         (
+            "src/workspace_manager/objects.rs",
             "pub fn candidate_stage(",
             2,
             0,
@@ -9948,6 +9959,7 @@ fn no_sampled_funnel_builds_its_argv_from_a_literal() {
              words are `RESOLUTION_ADD_ARGV` and `RESOLUTION_RM_ARGV`",
         ),
         (
+            "src/workspace_manager/objects.rs",
             "pub fn candidate_write_tree(",
             0,
             1,
@@ -9956,6 +9968,7 @@ fn no_sampled_funnel_builds_its_argv_from_a_literal() {
              follow-up), not a Git argument",
         ),
         (
+            "src/workspace_manager/objects.rs",
             "pub fn proposal_cherry_pick(",
             1,
             2,
@@ -9967,11 +9980,11 @@ fn no_sampled_funnel_builds_its_argv_from_a_literal() {
     // CRLF normalized first: the Windows legs check this tree out with it,
     // and `find("\n    }\n")` does not match `\r\n    }\r\n`. Measured — this
     // census passed on Linux and panicked "the function ends" on the guest.
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for (file, signature, dynamic, literal, what) in SAMPLED {
+        let source = fs::read_to_string(manifest_dir.join(file))
             .expect("the funnel module's source")
             .replace("\r\n", "\n");
-    for (signature, dynamic, literal, what) in SAMPLED {
         let counts = sampled_argv_counts(&source, signature);
         assert_eq!(
             counts.from_literal, 0,
@@ -13643,16 +13656,17 @@ fn no_removal_prunes_another_processs_registration_and_the_store_goes_only_when_
 /// behaviour.
 #[test]
 fn no_production_argv_of_the_manager_names_prune() {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
-            .expect("this module's source")
-            .replace("\r\n", "\n");
-    let region = crate::effects::production_region(&source);
-    let named: Vec<&str> = region
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .filter(|line| line.contains("\"prune\""))
-        .collect();
+    let mut named: Vec<String> = Vec::new();
+    for (file, source) in this_modules_sources() {
+        let region = crate::effects::production_region(&source);
+        for line in region
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .filter(|line| line.contains("\"prune\""))
+        {
+            named.push(format!("{}: {line}", file.display()));
+        }
+    }
     assert!(named.is_empty(), "{named:#?}");
 }
 

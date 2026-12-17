@@ -4,13 +4,16 @@
 //! takes its group's site by value, and the funnel itself calls
 //! `hook(Before, site) -> primitive -> hook(After, site)`, so hooks exist for
 //! every site by construction". [`funnel`] is that sentence, written once, and
-//! every primitive in the parent goes through it.
+//! every primitive in `workspace_manager`'s effectful funnel modules goes
+//! through it.
 //!
 //! **The protocol, not the effects.** Nothing here opens a file, starts a
 //! process, or touches a path: [`funnel`] takes the primitive as a closure and
-//! the parent supplies it, so every effect site in this module tree stays in
-//! `src/workspace_manager.rs` where the allowlist row and the reviewed
-//! prologue are. [`apply`] can end the process -- `Injection::Kill` aborts --
+//! the effectful funnel modules supply it, so every effect site in this module
+//! tree stays in `src/workspace_manager.rs` and its five reviewed effectful
+//! funnel children (`intents.rs`, `objects.rs`, `refs.rs`, `root.rs`,
+//! `worktree_ops.rs`) where the allowlist rows and reviewed prologues are.
+//! [`apply`] can end the process -- `Injection::Kill` aborts --
 //! and `std::process::abort` is not a governed primitive: it is what
 //! [`crate::agent::proc`] already uses for the same reason.
 

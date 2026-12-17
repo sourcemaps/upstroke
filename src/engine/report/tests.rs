@@ -259,16 +259,104 @@ fn a_task_ceiling_stop_is_continued_without_the_run_ceiling_flag() {
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Run)),
-        "upstroke resume run-1 --budget <usd>"
+        Some("upstroke resume run-1 --budget <usd>".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", Some(events::BudgetKind::Task)),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
     assert_eq!(
         RunReport::budget_stop_resume_command("run-1", None),
-        "upstroke resume run-1"
+        Some("upstroke resume run-1".to_owned())
     );
+}
+
+#[test]
+fn budget_report_omits_copyable_resume_command_for_non_shell_safe_run_ids() {
+    let asked = QuestionRecord::open(Question {
+        id: QuestionId::from("q-1"),
+        kind: QuestionKind::Unblock,
+        affected_tasks: vec![TaskId::from("t1")],
+        context: "which widget format".to_owned(),
+        options: Vec::new(),
+    });
+    for bad_id in [
+        "review copy",
+        "01ABCZT'JR'",
+        "trial*",
+        "x\u{2028}FORGED\u{2029}y",
+    ] {
+        assert_eq!(RunReport::budget_resume_command(bad_id), None, "{bad_id:?}");
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Run)),
+            None,
+            "{bad_id:?}"
+        );
+        assert_eq!(
+            RunReport::budget_stop_resume_command(bad_id, Some(events::BudgetKind::Task)),
+            None,
+            "{bad_id:?}"
+        );
+        for budget_kind in [events::BudgetKind::Run, events::BudgetKind::Task] {
+            let report = RunReport {
+                run_id: bad_id.to_owned(),
+                questions: vec![asked.clone()],
+                budget_stop: Some(events::BudgetExceeded {
+                    budget: budget_kind,
+                    limit_usd: 0.05,
+                    spent_usd: 0.06,
+                    task: "t1".to_owned(),
+                }),
+                ..report()
+            };
+            let rendered = report.render();
+            assert!(
+                !rendered.contains('\u{2028}') && !rendered.contains('\u{2029}'),
+                "legacy report must escape Unicode line/paragraph separators for {bad_id:?}:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains(&format!("upstroke resume {bad_id}")),
+                "{bad_id:?} must not print an unquoted resume command:\n{rendered}"
+            );
+            assert!(
+                !rendered.contains("on this command"),
+                "legacy report must not emit a command note when the command is suppressed for {bad_id:?}:\n{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )),
+                "{bad_id:?} should explain why no copyable command was printed:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("before `--`") && rendered.contains("non-cmd.exe"),
+                "legacy report should give safe guidance for {bad_id:?}:\n{rendered}"
+            );
+
+            let schema_4_rendered = RunReport {
+                questions_in_log: true,
+                ..report
+            }
+            .render();
+            assert!(
+                !schema_4_rendered.contains('\u{2028}') && !schema_4_rendered.contains('\u{2029}'),
+                "schema-4 report must escape Unicode line/paragraph separators for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                !schema_4_rendered.contains(&format!("upstroke resume {bad_id}")),
+                "schema-4 report must not print an unquoted resume command for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                !schema_4_rendered.contains("on this command"),
+                "schema-4 report must not emit a command note when the command is suppressed for {bad_id:?}:\n{schema_4_rendered}"
+            );
+            assert!(
+                schema_4_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !schema_4_rendered.contains("quote it for your shell"),
+                "schema-4 report should explain the ULID restriction for {bad_id:?}:\n{schema_4_rendered}"
+            );
+        }
+    }
 }
 
 #[test]

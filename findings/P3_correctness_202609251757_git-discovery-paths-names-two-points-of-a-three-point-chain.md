@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 313
 reviewed_sha: f00e342b18a13348c7bf103e92bf611af964f975
-location: src/workspace_manager.rs:1818
+location: src/workspace_manager/revalidation.rs:297
 provenance: pre_existing   # found by #313's adversarial lens (claude-opus-5-5, owner waiver 2026-09-25) at f00e342b
 first_bad:
 guard: the change that takes up PR313-GIT-DISCOVERY-REDIRECT-INSIDE-THE-STATED-BOUNDARY, which would pin the paths this table names

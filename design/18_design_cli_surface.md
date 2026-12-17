@@ -46,7 +46,23 @@ and giving them again on the command keeps them; for a stop at the run ceiling i
 report's note that a config given to an earlier resume is not kept and to give `--config` again on
 the command. No path is put into the command: a path is not
 shell text, and an edit read from
-a pipe cannot be read again, so the operator names the file, or supplies the edit again. Control
+a pipe cannot be read again, so the operator names the file, or supplies the edit again. Likewise,
+every printed `upstroke resume` command (`status`, run-end budget reports, `amend --dry-run`, and
+`answer` on a stopped run) emits a copyable command only when the run id is shell-safe across POSIX
+and Windows shells (ASCII alphanumeric first byte, remaining bytes ASCII alphanumeric or `-`, `_`,
+`.`); otherwise it omits the copyable command, prints the id with injective Rust debug escaping so
+control characters and whitespace variants stay distinguishable, explains that schema-4 resume
+refuses non-ULID run ids, and for legacy runs directs the operator to the exact directory name under
+`.upstroke/runs/`, checking that it is unique ignoring ASCII case, with options placed before `--`
+and passed as one literal argument without shell expansion (or a shell-safe, unambiguous prefix /
+direct non-`cmd.exe` invocation on Windows), omitting any command-specific follow-up note when the
+command itself is suppressed. Status, report, and `amend` run-id headers and run-path lines
+debug-quote values containing Unicode line or paragraph separators (`\u{2028}`, `\u{2029}`) so a
+rejected run id cannot split a row before the refusal, and `upstroke answer` formats each
+identifier in its receipt line injectively (debug-quoting empty identifiers or any identifier
+holding whitespace, controls, Unicode line separators, backslashes, or quotes) so distinct answers
+never collide and a run or question id cannot split the receipt into extra lines or forge a
+following command. Control
 characters in the file's or the log's text are printed visibly. The exit code is 0 when the fold
 would admit the edit and 1 otherwise.
 

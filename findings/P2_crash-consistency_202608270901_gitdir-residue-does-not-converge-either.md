@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 5
 reviewed_sha: 327cce3
-location: src/workspace_manager.rs
+location: src/workspace_manager/worktree_ops.rs, src/workspace_manager/registration.rs
 provenance: pre_existing
 first_bad: PR5-RD-002
 guard: the slice that next changes the worktree removal or residue-recovery path in `src/workspace_manager.rs`

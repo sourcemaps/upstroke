@@ -56,7 +56,7 @@ enum Answer {
     },
     Stopped {
         reason: &'static str,
-        resume: String,
+        resume: Option<String>,
         note: Option<&'static str>,
     },
 }
@@ -138,16 +138,16 @@ fn resume_hint(
     id: &str,
     outcome: &RunOutcome,
     stopped_at: Option<crate::events::BudgetKind>,
-) -> String {
+) -> Option<String> {
     let command = match outcome {
         RunOutcome::BudgetExceeded => {
-            crate::engine::RunReport::budget_stop_resume_command(id, stopped_at)
+            crate::engine::RunReport::budget_stop_resume_command(id, stopped_at)?
         }
         RunOutcome::Parked | RunOutcome::Complete | RunOutcome::Halted => {
-            format!("upstroke resume {id}")
+            crate::util::terminal::resume_command(id, "")?
         }
     };
-    format!("{command} --amend <file>")
+    Some(format!("{command} --amend <file>"))
 }
 
 impl DryRun {
@@ -161,9 +161,9 @@ impl DryRun {
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "amend --dry-run: run {}, {} committed line(s) of {}",
-            self.run,
+            crate::util::terminal::display_run_id(&self.run),
             self.committed,
-            self.log.display()
+            crate::util::terminal::display_run_id(&self.log.display().to_string())
         ));
         if self.running {
             out.push(format_args!(
@@ -205,13 +205,30 @@ impl DryRun {
                 note,
             } => {
                 let run = &self.run;
-                out.push(format_args!(
-                    "not checked: run {run} is stopped ({reason}) and takes no record until it \
-                     is resumed. The resume that takes an edit file asks the fold itself, after \
-                     its recovery and before it dispatches anything: {resume}"
-                ));
-                if let Some(note) = note {
-                    out.push(format_args!("{note}"));
+                let shown_run = crate::util::terminal::display_run_id(run);
+                match resume {
+                    Some(command) => {
+                        out.push(format_args!(
+                            "not checked: run {shown_run} is stopped ({reason}) and takes no record \
+                             until it is resumed. The resume that takes an edit file asks the fold \
+                             itself, after its recovery and before it dispatches anything: \
+                             {command}"
+                        ));
+                        if let Some(note) = note {
+                            out.push(format_args!("{note}"));
+                        }
+                    }
+                    None => {
+                        out.push(format_args!(
+                            "not checked: run {shown_run} is stopped ({reason}) and takes no record \
+                             until it is resumed. The resume that takes an edit file asks the fold \
+                             itself, after its recovery and before it dispatches anything."
+                        ));
+                        out.push(format_args!(
+                            "{}",
+                            crate::util::terminal::schema_4_non_shell_safe_resume_note(run)
+                        ));
+                    }
                 }
             }
         }
@@ -266,9 +283,9 @@ impl Offer {
         let mut out = TerminalLines::default();
         out.push(format_args!(
             "resume --amend: run {}, {} committed line(s) of {}",
-            self.run,
+            crate::util::terminal::display_run_id(&self.run),
             self.committed,
-            self.log.display()
+            crate::util::terminal::display_run_id(&self.log.display().to_string())
         ));
         match &self.composed {
             Err(problems) => {
@@ -1172,7 +1189,8 @@ mod tests {
             render,
             expected_for(BUDGET, &budget, &[line.as_str(), note])
         );
-        let command = crate::engine::RunReport::budget_resume_command(BUDGET);
+        let command = crate::engine::RunReport::budget_resume_command(BUDGET)
+            .expect("canonical run id gets a resume command");
         assert!(render.contains(&command), "{command}: {render}");
         assert!(!stopped.admitted());
     }
@@ -1208,7 +1226,8 @@ mod tests {
         let command = crate::engine::RunReport::budget_stop_resume_command(
             TASK_BUDGET,
             Some(BudgetKind::Task),
-        );
+        )
+        .expect("canonical run id gets a resume command");
         assert!(render.contains(&command), "{command}: {render}");
         let mut lines = render.lines();
         let not_checked_line = lines
@@ -1873,6 +1892,79 @@ mod tests {
             assert_eq!(hex.len(), 32, "{id:?}");
             assert!(hex.bytes().all(|byte| byte.is_ascii_hexdigit()), "{id:?}");
             assert_eq!(hex, hex.to_ascii_lowercase(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn dry_run_and_schema_4_status_omit_copyable_resume_command_for_non_shell_safe_run_ids() {
+        #[cfg(unix)]
+        const BAD_IDS: &[&str] = &[
+            "review copy",
+            "01ABCZT'JR'",
+            "trial*",
+            "x\u{2028}FORGED\u{2029}y",
+        ];
+        #[cfg(not(unix))]
+        const BAD_IDS: &[&str] = &["review copy", "01ABCZT'JR'", "x\u{2028}FORGED\u{2029}y"];
+        for &bad_id in BAD_IDS {
+            let tree = crate::workspace_manager::fixture::scratch("amend-non-canonical");
+            let repo = tree.path();
+            let _interrupted = Schema4Run::started(repo, bad_id);
+            let status = crate::status::load(repo, Some(bad_id)).expect("schema-4 status");
+            let status_rendered = crate::status::render(&status);
+            assert!(
+                !status_rendered.contains('\u{2028}') && !status_rendered.contains('\u{2029}'),
+                "schema-4 status must escape Unicode line/paragraph separators for {bad_id:?}:\n{status_rendered}"
+            );
+            assert!(
+                !status_rendered.contains(&format!("upstroke resume {bad_id}")),
+                "schema-4 status must not print unquoted resume for {bad_id:?}:\n{status_rendered}"
+            );
+            assert!(
+                status_rendered.contains(&format!(
+                    "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                )) && status_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                    && !status_rendered.contains("quote it for your shell"),
+                "schema-4 status should explain ULID refusal for {bad_id:?}:\n{status_rendered}"
+            );
+
+            for budget_kind in [BudgetKind::Run, BudgetKind::Task] {
+                let stopped_tree =
+                    crate::workspace_manager::fixture::scratch("amend-non-canonical-budget");
+                let stopped_repo = stopped_tree.path();
+                let _budget = Schema4Run::budget_stopped(stopped_repo, bad_id, budget_kind);
+                let file = stopped_repo.join("edit.md");
+                crate::workspace_manager::fixture::write_file(&file, RETITLED_PARSER.as_bytes());
+                let stopped = dry_run(stopped_repo, bad_id, &file).expect("amend dry_run");
+                let amend_rendered = stopped.render();
+                assert!(
+                    !amend_rendered.contains('\u{2028}') && !amend_rendered.contains('\u{2029}'),
+                    "amend --dry-run must escape Unicode line/paragraph separators for {bad_id:?}:\n{amend_rendered}"
+                );
+                let refusal = crate::workspace_manager::WorkspaceManager::derive(
+                    stopped_repo,
+                    stopped_repo,
+                    bad_id,
+                    "review",
+                )
+                .expect_err("schema-4 workspace rejects this run id");
+                assert!(refusal.to_string().contains("ULID"), "{refusal}");
+                assert!(
+                    !amend_rendered.contains(&format!("upstroke resume {bad_id}")),
+                    "amend --dry-run must not print unquoted resume for {bad_id:?}:\n{amend_rendered}"
+                );
+                assert!(
+                    !amend_rendered.contains("on this command"),
+                    "amend --dry-run must not emit a command note when the command is suppressed for {bad_id:?}:\n{amend_rendered}"
+                );
+                assert!(
+                    amend_rendered.contains(&format!(
+                        "no copyable resume command printed: run id {bad_id:?} is not shell-safe"
+                    )) && amend_rendered.contains("schema-4 resume refuses non-ULID run ids")
+                        && !amend_rendered.contains("quote it for your shell"),
+                    "amend --dry-run should explain ULID refusal for {bad_id:?}:\n{amend_rendered}"
+                );
+            }
         }
     }
 }

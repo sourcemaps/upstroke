@@ -50,8 +50,9 @@ type AttemptObserver = Box<dyn FnMut(u32)>;
 // `PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN` is why the parent's half of this seam
 // is declared at the bottom of `src/workspace_manager.rs` rather than beside
 // the primitive: `effects::production_region` truncates a source at its first
-// `#[cfg(test)]`, so a `#[cfg(test)]` item above the funnels would take every
-// one of them out of the census that proves the Worktree group has them.
+// `#[cfg(test)]`, so a `#[cfg(test)]` item above `update_ref` and the Git
+// runners would hide them from every census that reads that file's production
+// half.
 //
 // `//` rather than `///`: rustdoc does not document a macro invocation, and
 // `-D unused-doc-comments` says so.

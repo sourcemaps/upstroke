@@ -1012,24 +1012,40 @@ fn a_swap_that_reclaimed_a_lock_refuses_when_packed_refs_then_holds_the_ref_else
 /// function that makes the write.
 #[test]
 fn the_one_update_ref_spawn_gives_its_child_the_cleanup_lease() {
-    let source =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/workspace_manager.rs"))
-            .expect("this module's source")
-            // Normalised, so a checkout with Windows line endings reads the same
-            // source as one without: the body search below ends on a newline.
-            .replace("\r\n", "\n");
-    let code = crate::effects::production_code(&source);
-    assert_eq!(
-        code.matches("hold_cleanup_lease_for_child(").count(),
-        1,
-        "the lease is handed to exactly one child"
+    let sources = this_modules_sources();
+    assert!(
+        sources
+            .iter()
+            .any(|(file, _)| file == Path::new("workspace_manager/refs.rs")),
+        "the census covers the Ref funnel child module"
     );
-    let start = source
-        .find("    fn update_ref(&self, args: &[&str])")
-        .expect("the update-ref runner");
-    let body = &source[start..];
-    let end = body.find("\n    }\n").expect("the end of its body");
-    let body = &body[..end];
+    let lease_calls: usize = sources
+        .iter()
+        .map(|(_, source)| {
+            crate::effects::production_code(source)
+                .matches("hold_cleanup_lease_for_child(")
+                .count()
+        })
+        .sum();
+    assert_eq!(
+        lease_calls, 1,
+        "the lease is handed to exactly one child across this module"
+    );
+    let update_ref_runners: Vec<&str> = sources
+        .iter()
+        .filter_map(|(_, source)| {
+            let start = source.find("    fn update_ref(&self, args: &[&str])")?;
+            let body = &source[start..];
+            let end = body.find("\n    }\n").expect("the end of its body");
+            Some(&body[..end])
+        })
+        .collect();
+    assert_eq!(
+        update_ref_runners.len(),
+        1,
+        "exactly one update-ref runner in this module"
+    );
+    let body = update_ref_runners[0];
     assert!(
         body.contains("hold_cleanup_lease_for_child("),
         "and that child is the update-ref"
@@ -1038,10 +1054,22 @@ fn the_one_update_ref_spawn_gives_its_child_the_cleanup_lease() {
         body.contains("OsString::from(\"update-ref\")"),
         "which this function spells"
     );
+    let update_ref_literals: Vec<String> = sources
+        .iter()
+        .flat_map(|(file, source)| {
+            let region = crate::effects::production_region(source);
+            region
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .filter(|line| line.contains("\"update-ref\""))
+                .map(move |line| format!("{}: {line}", file.display()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     assert_eq!(
-        source.matches("OsString::from(\"update-ref\")").count(),
+        update_ref_literals.len(),
         1,
-        "and nothing else in the module does"
+        "and nothing else in the module spells \"update-ref\": {update_ref_literals:#?}"
     );
 }
 

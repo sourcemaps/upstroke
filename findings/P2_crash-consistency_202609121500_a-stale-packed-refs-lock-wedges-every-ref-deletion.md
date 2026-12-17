@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 8
 reviewed_sha: 3eea2ea04e0230beb3bec33d1fd70ce918273352
-location: src/workspace_manager.rs:2766
+location: src/workspace_manager/refs.rs:107
 provenance: pre_existing
 first_bad: PR8-CRASH-002
 guard: the project owner — a change to the ref protocol, not a reclaim rule

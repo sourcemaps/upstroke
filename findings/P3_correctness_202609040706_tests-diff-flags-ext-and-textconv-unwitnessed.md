@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha: 95c5bd336986a620f1b36c2e17496717c0edae6c
-location: src/workspace_manager.rs:2622
+location: src/workspace_manager/inspect.rs:529
 provenance: pre_existing
 first_bad: SWEEP-TESTS-CANDIDATE-DIFF-HAS-NO-TEST-IN-THIS-SUITE
 guard: deferred to this file: both need a program on disk or a .gitattributes filter, which is a fixture shape this suite does not have and a half-test…

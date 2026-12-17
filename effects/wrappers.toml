@@ -108,79 +108,27 @@
 [[module]]
 path = "src/workspace_manager.rs"
 crate_path = "upstroke::workspace_manager"
-shared = { common_git_dir = 2, create_execution_root = 2, object_exists = 2 }
 funnel = [
     "add_site",
-    "add_worktree",
-    "candidate_commit_tree",
-    "candidate_stage",
-    "candidate_write_tree",
-    "compare_and_swap_ref",
-    "create_execution_root",
-    "create_ref_zero_old",
-    "delete_ref_expected_old",
-    "proposal_cherry_pick",
-    "remove_execution_root",
     "remove_intent_site",
     "remove_site",
-    "remove_staging_leftovers",
-    "repair_materialize",
-    "snapshot_commit_tree",
-    "verify_worktree",
     "write_intent_site",
 ]
 effectful = []
 effectful_unnameable = []
 effect_free = [
-    "acted_through_paths",
-    "add_snapshot",
-    "assert_publishable",
-    "assert_publishable_pausing",
     "base",
-    "candidate_diff",
-    "changed_paths",
-    "changed_paths_pausing",
-    "commit_parent",
-    "commit_parent_pausing",
-    "commit_tree_sha",
-    "commit_tree_sha_pausing",
     "common_git_dir",
     "composed_common_dir",
-    "core_ignorecase",
     "derive",
-    "direct_ref_target",
     "execution_root",
     "instance_tag",
     "intent_path",
-    "intents",
-    "intents_pausing",
-    "kept_instances",
-    "object_directory",
-    "object_exists",
     "private_root",
-    "proposal_state",
-    "proposal_state_pausing",
-    "quiescence",
-    "reclaim_intents",
-    "refs_under",
     "refuse_unexpected_refs",
-    "remove_intent",
-    "remove_snapshot",
-    "remove_worktree",
-    "remove_worktree_proving",
     "repo_key",
-    "resolution_manifest",
-    "resolved_conflicts",
-    "revalidate",
-    "revalidate_pausing",
     "row",
     "slot_path",
-    "temporary_object_files",
-    "tolerant_registry_access",
-    "unreachable_objects",
-    "unresolved_conflicts",
-    "worktree_records",
-    "write_intent",
 ]
 
 # The five production children the `m3-rundir` split gave `src/rundir.rs`, added
@@ -335,7 +283,7 @@ effect_free = [
     "refuse_relative_repository_wide_values",
 ]
 
-# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the parent supplies it, so the effect and its allowlist row stay in `src/workspace_manager.rs`. `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
+# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the effectful funnel modules supply it, so the effects and their allowlist rows stay in `src/workspace_manager.rs` and its five reviewed effectful funnel children (`intents.rs`, `objects.rs`, `refs.rs`, `root.rs`, `worktree_ops.rs`). `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
 [[module]]
 path = "src/workspace_manager/hooks.rs"
 crate_path = "upstroke::workspace_manager::hooks"
@@ -593,6 +541,225 @@ effect_free = [
     "prunable_reason",
 ]
 
+# Read-only proposal-state, conflict, and resolution-manifest inspection. Forbids all three governed lints; reads index/worktree via the parent's Git runners and `fs::read`/`fs::symlink_metadata`.
+[[module]]
+path = "src/workspace_manager/conflicts.rs"
+crate_path = "upstroke::workspace_manager::conflicts"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "manifest_name",
+    "proposal_state",
+    "proposal_state_pausing",
+    "resolution_manifest",
+    "resolved_conflicts",
+    "staged_against_head",
+    "unmerged_records",
+    "unresolved_conflicts",
+]
+
+# Read-only repository, object, worktree, quiescence, changed-path, and diff inspections. Forbids all three governed lints; invokes only read-only Git inspections and metadata/directory reads.
+[[module]]
+path = "src/workspace_manager/inspect.rs"
+crate_path = "upstroke::workspace_manager::inspect"
+shared = { object_exists = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "candidate_diff",
+    "changed_paths",
+    "changed_paths_pausing",
+    "commit_parent",
+    "commit_parent_pausing",
+    "commit_tree_sha",
+    "commit_tree_sha_pausing",
+    "common_git_dir",
+    "head_commit",
+    "holds_name_prefixed",
+    "index_differs_from_head",
+    "instance_tags_of",
+    "kept_instances",
+    "object_directory",
+    "object_exists",
+    "quiescence",
+    "quiescence_with",
+    "quiet_object_lookup",
+    "refuse_unless_resolves_to_itself",
+    "temporary_object_files",
+    "unreachable_objects",
+    "visit_resolved_records",
+    "worktree_has_unstaged_changes",
+    "worktree_record",
+    "worktree_records",
+    "worktree_records_with",
+]
+
+# Durable slot-intent funnels (`write_intent`, `remove_intent`, `remove_staging_leftovers`) and read-only intent enumeration / reclaim delegation (`intents`, `intents_pausing`, `reclaim_intents`, and internal enumeration helpers). Private `write_synced`/`sync_file_recorded` stay non-reachable and run only inside `write_intent`'s funnel.
+[[module]]
+path = "src/workspace_manager/intents.rs"
+crate_path = "upstroke::workspace_manager::intents"
+funnel = [
+    "remove_intent",
+    "remove_staging_leftovers",
+    "write_intent",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "earlier_instances",
+    "intent_file_names",
+    "intents",
+    "intents_pausing",
+    "logical_slots",
+    "namespace_instances",
+    "reclaim_intents",
+    "registered_instances",
+    "registered_instances_once",
+]
+
+# Git object-creation funnels (`Object.*`). Every externally reachable item takes its `ObjectSite` through `funnel` or `consult`/`point`; private `clear_pick_state` runs only inside `repair_materialize`'s funnel.
+[[module]]
+path = "src/workspace_manager/objects.rs"
+crate_path = "upstroke::workspace_manager::objects"
+funnel = [
+    "candidate_commit_tree",
+    "candidate_stage",
+    "candidate_write_tree",
+    "proposal_cherry_pick",
+    "repair_materialize",
+    "snapshot_commit_tree",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# INV-17 ref transition funnels (`create_ref_zero_old`, `compare_and_swap_ref`, `delete_ref_expected_old`) and read-only ref inspection/packed-ref helpers. Private `reclaim_own_ref_lock` runs only inside those three `RefSite`-taking funnels.
+[[module]]
+path = "src/workspace_manager/refs.rs"
+crate_path = "upstroke::workspace_manager::refs"
+funnel = [
+    "compare_and_swap_ref",
+    "create_ref_zero_old",
+    "delete_ref_expected_old",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "assert_publishable",
+    "assert_publishable_pausing",
+    "core_ignorecase",
+    "direct_ref_target",
+    "packed_ref_value",
+    "refs_under",
+    "refuse_if_repacked_elsewhere",
+]
+
+# Read-only registration store inspection, closure-1 wholeness checks, staging-name grammar, and torn-registration planning (`repair_torn_registrations` delegates exclusively to the site-taking `remove_instance_proving` funnel). Forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/registration.rs"
+crate_path = "upstroke::workspace_manager::registration"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "directory_is_empty",
+    "git_dir_of",
+    "holds_anything",
+    "instance_under",
+    "is_canonical_ulid",
+    "note_marker_read_attempt",
+    "of",
+    "read",
+    "read_prefix",
+    "read_refused",
+    "refuse_git_dir_over_budget",
+    "registration_anchor",
+    "registration_for",
+    "registration_spelled",
+    "registration_still_names",
+    "registration_whole",
+    "repair_torn_registrations",
+    "revalidate_removal_proving",
+    "staging_kind",
+    "staging_name",
+    "worktree_git_dir",
+]
+
+# In-process per-repository registry RwLock and tolerant retry/backoff combinator. Pure process-local synchronisation; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/registry.rs"
+crate_path = "upstroke::workspace_manager::registry"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "note_access_start",
+    "note_contended",
+    "note_slept_pause",
+    "registry_access_deadline",
+    "registry_lock_of",
+    "registry_now",
+    "sleep_for",
+    "tolerant_registry_access",
+]
+
+# Containment revalidation, acted-through path table resolution, and registration-wholeness guards. Read-only metadata/directory walks; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/revalidation.rs"
+crate_path = "upstroke::workspace_manager::revalidation"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "acted_through_paths",
+    "answered_whole",
+    "contained",
+    "git_discovery_paths",
+    "is_manager_slot_path",
+    "refuse_hooks_entries",
+    "refused_if_pruned",
+    "revalidate",
+    "revalidate_acted_through",
+    "revalidate_acted_through_instance",
+    "revalidate_chain",
+    "revalidate_pausing",
+    "revalidate_with",
+    "slot_target",
+]
+
+# R18 execution-root creation and removal funnels (`Worktree.CreateExecutionRoot`, `Worktree.RemoveExecutionRoot`). Both `WorkspaceManager::create_execution_root` and `FreshExecutionRoot::create_execution_root` route through `WorktreeSite::CreateExecutionRoot`.
+[[module]]
+path = "src/workspace_manager/root.rs"
+crate_path = "upstroke::workspace_manager::root"
+shared = { create_execution_root = 2 }
+funnel = [
+    "create_execution_root",
+    "remove_execution_root",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# Detached linked-worktree and exact-snapshot funnels (`Worktree.{Add,AddStaging,Verify,Remove,RemoveStaging}`, `Snapshot.{Add,Remove}`). `add_snapshot`/`remove_snapshot` delegate solely to site-taking funnels; private `sync_checkout_removed`/`sync_slot_directory_absent` run only inside `remove_bound` under `slot.remove_site()`.
+[[module]]
+path = "src/workspace_manager/worktree_ops.rs"
+crate_path = "upstroke::workspace_manager::worktree_ops"
+funnel = [
+    "add_worktree",
+    "remove_instance_proving",
+    "remove_worktree",
+    "remove_worktree_proving",
+    "verify_worktree",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "add_snapshot",
+    "remove_snapshot",
+]
+
 [[module]]
 path = "src/rundir.rs"
 crate_path = "upstroke::rundir"
@@ -630,9 +797,10 @@ funnel = [
 effectful = [
     # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
     # for the next child the `Command` spawns to inherit that hold (R28). Takes
-    # no site of its own: it is called inside the Ref funnel's site-taking
-    # primitives in src/workspace_manager.rs, for the lifetime of each
-    # `git update-ref` child, and denied to every other caller in clippy.toml.
+    # no site of its own: it is called by `WorkspaceManager::update_ref` in
+    # `src/workspace_manager.rs` for the Ref funnel's site-taking primitives in
+    # `src/workspace_manager/refs.rs`, for the lifetime of each `git update-ref`
+    # child, and denied to every other caller in clippy.toml.
     "hold_cleanup_lease_for_child",
 ]
 effectful_unnameable = [

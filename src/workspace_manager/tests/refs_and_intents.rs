@@ -589,7 +589,7 @@ fn the_hooks_routing_census_reports_a_swap_that_drops_its_hooks() {
     let texts: Vec<String> = sources
         .iter()
         .map(|(file, text)| {
-            if file == Path::new("workspace_manager.rs") {
+            if file == Path::new("workspace_manager/refs.rs") {
                 assert_eq!(
                     text.matches(routed).count(),
                     1,
