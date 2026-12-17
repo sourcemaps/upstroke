@@ -453,6 +453,7 @@ fn the_adapters_hold_no_process_wide_resolution_state() {
         crate::effects::census_domain::whole_file_test_modules(&src_dir, &all_files, 13);
 
     let stems = ["antigravity", "bin", "claude", "codex", "copilot"];
+    assert_eq!(stems.len(), ADAPTERS.len() + 1, "each adapter and bin.rs");
     let mut sources: Vec<(String, String)> = Vec::new();
     for path in &all_files {
         if test_modules.contains(path) {
@@ -468,27 +469,37 @@ fn the_adapters_hold_no_process_wide_resolution_state() {
         }) {
             let source = std::fs::read_to_string(path).expect("read adapter source");
             sources.push((rel, source));
+        } else if rel.starts_with("src/agent/")
+            && rel != "src/agent/mod.rs"
+            && rel != "src/agent/adapter.rs"
+            && !rel.starts_with("src/agent/adapter/")
+            && rel != "src/agent/proc.rs"
+            && !rel.starts_with("src/agent/proc/")
+        {
+            panic!("unlisted production file under src/agent/: {rel}");
         }
     }
 
+    for stem in stems {
+        let root_file = format!("src/agent/{stem}.rs");
+        let dir_prefix = format!("src/agent/{stem}/");
+        assert!(
+            sources
+                .iter()
+                .any(|(path, _)| path == &root_file || path.starts_with(&dir_prefix)),
+            "adapter state census stem `{stem}` matched no files"
+        );
+    }
     for required in [
         "src/agent/antigravity.rs",
         "src/agent/antigravity/output.rs",
         "src/agent/antigravity/probe.rs",
-        "src/agent/bin.rs",
-        "src/agent/claude.rs",
-        "src/agent/codex.rs",
-        "src/agent/copilot.rs",
     ] {
         assert!(
             sources.iter().any(|(path, _)| path == required),
             "adapter state census missed `{required}`"
         );
     }
-    assert!(
-        sources.len() > ADAPTERS.len(),
-        "each adapter (including submodules) and bin.rs"
-    );
     let holders_in = |source: &str| {
         let code = crate::effects::production_code(source);
         HOLDERS
