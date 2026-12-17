@@ -136,8 +136,8 @@ pub fn default_socket_path() -> Result<PathBuf, UpstrokeError> {
 
 /// Runs the local capacity handler using `options`, streaming startup and
 /// runtime warnings (such as pool config notices, torn-tail log recovery, and
-/// throttled transient `accept` errors) to `on_warning` as soon as they are
-/// produced.
+/// throttled transient `accept` or worker thread-spawn errors) to `on_warning`
+/// as soon as they are produced.
 ///
 /// # Errors
 ///
@@ -343,6 +343,7 @@ fn serve_unix_with_hooks(
     let mut poll_error: Option<UpstrokeError> = None;
     let mut worker_panicked = false;
     let mut accept_error_warned = false;
+    let mut spawn_error_warned = false;
     loop {
         if shutting_down.load(Ordering::Acquire) {
             break;
@@ -387,15 +388,15 @@ fn serve_unix_with_hooks(
         }
         if listener_pfd.revents & libc::POLLIN != 0 {
             if let CleanupGuard::WorkerPool { workers, .. } = &mut worker_pool {
-                match accept_pending_connections(
-                    &listener,
-                    &shared,
-                    &active_connections,
+                let mut accept_ctx = AcceptLoopContext {
+                    shared: &shared,
+                    active_connections: &active_connections,
                     workers,
-                    &mut worker_panicked,
-                    &mut accept_error_warned,
-                    on_warning,
-                ) {
+                    worker_panicked: &mut worker_panicked,
+                    accept_error_warned: &mut accept_error_warned,
+                    spawn_error_warned: &mut spawn_error_warned,
+                };
+                match accept_pending_connections(&listener, &mut accept_ctx, on_warning) {
                     AcceptOutcome::Drained => {}
                     AcceptOutcome::TransientError => {
                         if wait_accept_backoff(wake_read_raw, ACCEPT_ERROR_BACKOFF_MS) {
@@ -1302,6 +1303,26 @@ fn record_accept_error(err: &std::io::Error, warned: &mut bool, on_warning: &mut
 }
 
 #[cfg(unix)]
+fn record_spawn_error(err: &std::io::Error, warned: &mut bool, on_warning: &mut dyn FnMut(&str)) {
+    if !*warned {
+        *warned = true;
+        on_warning(&one_line(format!(
+            "capacity serve worker thread spawn failed ({err}); closing accepted connection"
+        )));
+    }
+}
+
+#[cfg(unix)]
+struct AcceptLoopContext<'a> {
+    shared: &'a Arc<ServeShared>,
+    active_connections: &'a Arc<AtomicUsize>,
+    workers: &'a mut Vec<thread::JoinHandle<()>>,
+    worker_panicked: &'a mut bool,
+    accept_error_warned: &'a mut bool,
+    spawn_error_warned: &'a mut bool,
+}
+
+#[cfg(unix)]
 fn wait_accept_backoff(wake_read_raw: libc::c_int, backoff_ms: libc::c_int) -> bool {
     let mut wake_only = [libc::pollfd {
         fd: wake_read_raw,
@@ -1320,31 +1341,32 @@ fn wait_accept_backoff(wake_read_raw: libc::c_int, backoff_ms: libc::c_int) -> b
 #[cfg(unix)]
 fn accept_pending_connections_with(
     mut accept_next: impl FnMut() -> std::io::Result<UnixStream>,
-    shared: &Arc<ServeShared>,
-    active_connections: &Arc<AtomicUsize>,
-    workers: &mut Vec<thread::JoinHandle<()>>,
-    worker_panicked: &mut bool,
-    accept_error_warned: &mut bool,
+    mut spawn_worker: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
+    ctx: &mut AcceptLoopContext<'_>,
     on_warning: &mut dyn FnMut(&str),
 ) -> AcceptOutcome {
     loop {
-        if shared.shutting_down.load(Ordering::Acquire) {
+        if ctx.shared.shutting_down.load(Ordering::Acquire) {
             return AcceptOutcome::Drained;
         }
         match accept_next() {
             Ok(stream) => {
-                *accept_error_warned = false;
-                *worker_panicked |= reap_finished_workers(workers);
-                if let Some(slot_guard) = try_reserve_connection_slot(active_connections) {
-                    let conn_shared = Arc::clone(shared);
-                    let spawned = thread::Builder::new()
-                        .name("capacity-serve-conn".to_owned())
-                        .spawn(move || {
-                            let _slot = slot_guard;
-                            handle_connection(stream, &conn_shared);
-                        });
-                    if let Ok(handle) = spawned {
-                        workers.push(handle);
+                *ctx.accept_error_warned = false;
+                *ctx.worker_panicked |= reap_finished_workers(ctx.workers);
+                if let Some(slot_guard) = try_reserve_connection_slot(ctx.active_connections) {
+                    let conn_shared = Arc::clone(ctx.shared);
+                    let spawned = spawn_worker(Box::new(move || {
+                        let _slot = slot_guard;
+                        handle_connection(stream, &conn_shared);
+                    }));
+                    match spawned {
+                        Ok(handle) => {
+                            *ctx.spawn_error_warned = false;
+                            ctx.workers.push(handle);
+                        }
+                        Err(err) => {
+                            record_spawn_error(&err, ctx.spawn_error_warned, on_warning);
+                        }
                     }
                 } else {
                     drop(stream);
@@ -1355,7 +1377,7 @@ fn accept_pending_connections_with(
             }
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
-                record_accept_error(&err, accept_error_warned, on_warning);
+                record_accept_error(&err, ctx.accept_error_warned, on_warning);
                 return AcceptOutcome::TransientError;
             }
         }
@@ -1365,20 +1387,17 @@ fn accept_pending_connections_with(
 #[cfg(unix)]
 fn accept_pending_connections(
     listener: &UnixListener,
-    shared: &Arc<ServeShared>,
-    active_connections: &Arc<AtomicUsize>,
-    workers: &mut Vec<thread::JoinHandle<()>>,
-    worker_panicked: &mut bool,
-    accept_error_warned: &mut bool,
+    ctx: &mut AcceptLoopContext<'_>,
     on_warning: &mut dyn FnMut(&str),
 ) -> AcceptOutcome {
     accept_pending_connections_with(
         || listener.accept().map(|(stream, _addr)| stream),
-        shared,
-        active_connections,
-        workers,
-        worker_panicked,
-        accept_error_warned,
+        |task| {
+            thread::Builder::new()
+                .name("capacity-serve-conn".to_owned())
+                .spawn(task)
+        },
+        ctx,
         on_warning,
     )
 }
@@ -3012,15 +3031,10 @@ mod tests {
         let pools_path = tree.path().join("p.toml");
         std::fs::write(&pools_path, "").expect("empty pools");
         let serve_dir = checked_serve_dir(&tree, "s");
-        let server = spawn_server_with(
-            ServeOptions {
-                pools_path: Some(pools_path),
-                dir: Some(serve_dir.clone()),
-            },
-            Duration::from_millis(250),
-            Duration::from_millis(40),
-            None,
-        );
+        let server = spawn_server(ServeOptions {
+            pools_path: Some(pools_path.clone()),
+            dir: Some(serve_dir.clone()),
+        });
 
         // A. Clean EOF sends nothing and logs nothing.
         {
@@ -3130,10 +3144,23 @@ mod tests {
             }
         }
 
+        let (res, warnings) = server.stop_and_join();
+        res.expect("framing server shuts down cleanly");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
         // E. Slowloris client dripping 1 byte every 60ms (well below the 250ms per-line
         // deadline) is still closed by the overall monotonic per-line deadline with 0 bytes.
+        let slow_server = spawn_server_with(
+            ServeOptions {
+                pools_path: Some(pools_path),
+                dir: Some(serve_dir.clone()),
+            },
+            Duration::from_millis(250),
+            Duration::from_millis(40),
+            None,
+        );
         {
-            let mut reader_stream = connect_client(&server.socket_path);
+            let mut reader_stream = connect_client(&slow_server.socket_path);
             let mut writer_stream = reader_stream.try_clone().expect("clone stream");
             let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
             let dripper = thread::spawn(move || {
@@ -3164,9 +3191,9 @@ mod tests {
             );
         }
 
-        let (res, warnings) = server.stop_and_join();
-        res.expect("framing server shuts down cleanly");
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let (slow_res, slow_warnings) = slow_server.stop_and_join();
+        slow_res.expect("slowloris framing server shuts down cleanly");
+        assert!(slow_warnings.is_empty(), "{slow_warnings:?}");
 
         // Only the 4 real records (g-0001, close g-0001, line-too-long, g-0002) were persisted;
         // EOF, EOF-without-LF, ignored post-overlong line, and slowloris timeout logged nothing.
@@ -4141,16 +4168,27 @@ mod tests {
         let mut workers = Vec::new();
         let mut worker_panicked = false;
         let mut accept_error_warned = false;
+        let mut spawn_error_warned = false;
         let mut warnings = Vec::new();
+        let spawn_real = |task: Box<dyn FnOnce() + Send>| {
+            thread::Builder::new()
+                .name("capacity-serve-conn".to_owned())
+                .spawn(task)
+        };
 
         // 1. First EMFILE emits one warning and latches `accept_error_warned`.
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
         let outcome = accept_pending_connections_with(
             || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
-            &shared,
-            &active_connections,
-            &mut workers,
-            &mut worker_panicked,
-            &mut accept_error_warned,
+            spawn_real,
+            &mut accept_ctx,
             &mut |msg| warnings.push(msg.to_owned()),
         );
         assert!(
@@ -4174,13 +4212,18 @@ mod tests {
         );
 
         // 2. Second EMFILE within the same episode stays throttled.
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
         let outcome = accept_pending_connections_with(
             || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
-            &shared,
-            &active_connections,
-            &mut workers,
-            &mut worker_panicked,
-            &mut accept_error_warned,
+            spawn_real,
+            &mut accept_ctx,
             &mut |msg| warnings.push(msg.to_owned()),
         );
         assert!(
@@ -4207,17 +4250,22 @@ mod tests {
             .set_write_timeout(Some(Duration::from_secs(5)))
             .expect("set client write timeout");
         let mut pending_stream = Some(server_stream);
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
         let outcome = accept_pending_connections_with(
             || {
                 pending_stream
                     .take()
                     .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
             },
-            &shared,
-            &active_connections,
-            &mut workers,
-            &mut worker_panicked,
-            &mut accept_error_warned,
+            spawn_real,
+            &mut accept_ctx,
             &mut |msg| warnings.push(msg.to_owned()),
         );
         assert!(
@@ -4242,13 +4290,18 @@ mod tests {
         drop(client_stream);
 
         // 4. A subsequent EMFILE starts a new episode and emits a second warning.
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
         let outcome = accept_pending_connections_with(
             || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
-            &shared,
-            &active_connections,
-            &mut workers,
-            &mut worker_panicked,
-            &mut accept_error_warned,
+            spawn_real,
+            &mut accept_ctx,
             &mut |msg| warnings.push(msg.to_owned()),
         );
         assert!(
@@ -4298,6 +4351,280 @@ mod tests {
             }
         }
         assert!(!worker_panicked, "accept-loop worker thread must not panic");
+        assert!(
+            !spawn_error_warned,
+            "healthy worker spawn must leave spawn_error_warned = false"
+        );
+        assert_eq!(
+            active_connections.load(Ordering::Acquire),
+            0,
+            "all connection slots must be released after workers join"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_error_throttles_warnings_closes_client_releases_slot_and_resets_after_success() {
+        let tree = scratch("cs-spn");
+        let serve_dir = tree.path().join("s");
+        create_private_serve_dir(&serve_dir).expect("create private serve dir");
+        let log_path = serve_dir.join(LOG_FILE_NAME);
+        let mut replay_warnings = Vec::new();
+        let (ledger, log) = open_and_replay_log(&serve_dir, &log_path, &mut |msg| {
+            replay_warnings.push(msg.to_owned());
+        })
+        .expect("open and replay fresh serve log");
+        assert!(replay_warnings.is_empty(), "{replay_warnings:?}");
+
+        let (_wake_read, wake_write) = create_self_pipe(&serve_dir).expect("create self-pipe");
+        // Shared between `ServeShared` and the worker spawned on recovery.
+        let wake_pipe = Arc::new(WakePipe {
+            write_fd: wake_write,
+        });
+        // Shared between the test driver and the worker spawned by `accept_pending_connections_with`.
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        // Shared between the test driver and connection slot guards.
+        let active_connections = Arc::new(AtomicUsize::new(0));
+        // Shared between `accept_pending_connections_with` and its spawned connection worker.
+        let shared = Arc::new(ServeShared {
+            pools: Vec::new(),
+            state: Mutex::new(HandlerState {
+                ledger,
+                log,
+                poisoned: false,
+                fatal_error: None,
+            }),
+            shutting_down: Arc::clone(&shutting_down),
+            wake_pipe: Arc::clone(&wake_pipe),
+            read_line_timeout: DEFAULT_READ_LINE_TIMEOUT,
+            idle_poll_slice: DEFAULT_IDLE_POLL_SLICE,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        });
+
+        let mut workers = Vec::new();
+        let mut worker_panicked = false;
+        let mut accept_error_warned = false;
+        let mut spawn_error_warned = false;
+        let mut warnings = Vec::new();
+
+        // 1. First spawn error (EAGAIN): warns once, closes client silently, releases slot.
+        let (mut client1, server1) = UnixStream::pair().expect("unix stream pair 1");
+        client1
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set client1 read timeout");
+        let mut pending1 = Some(server1);
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let outcome = accept_pending_connections_with(
+            || {
+                pending1
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            |_task| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "spawn error followed by WouldBlock must return Drained"
+        );
+        assert!(
+            spawn_error_warned,
+            "first spawn error must latch spawn_error_warned = true"
+        );
+        assert!(
+            !accept_error_warned,
+            "spawn error must not latch accept_error_warned"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "first spawn error must emit one warning: {warnings:?}"
+        );
+        let first_warning = warnings.first().expect("first spawn error warning");
+        assert!(
+            first_warning.contains("capacity serve worker thread spawn failed"),
+            "unexpected spawn error warning: {first_warning:?}"
+        );
+        assert!(workers.is_empty(), "failed spawn must not push a worker");
+        assert_eq!(
+            active_connections.load(Ordering::Acquire),
+            0,
+            "failed spawn must release its connection slot immediately"
+        );
+        assert!(
+            read_until_closed(&mut client1).is_empty(),
+            "client1 must observe silent EOF with 0 bytes on spawn failure"
+        );
+
+        // 2. Second spawn error (EAGAIN): throttled warning, closes client silently, releases slot.
+        let (mut client2, server2) = UnixStream::pair().expect("unix stream pair 2");
+        client2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set client2 read timeout");
+        let mut pending2 = Some(server2);
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let outcome = accept_pending_connections_with(
+            || {
+                pending2
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            |_task| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "second spawn error followed by WouldBlock must return Drained"
+        );
+        assert!(
+            spawn_error_warned,
+            "consecutive spawn error must keep spawn_error_warned = true"
+        );
+        assert_eq!(
+            warnings.len(),
+            1,
+            "consecutive spawn errors must emit only one warning: {warnings:?}"
+        );
+        assert!(
+            workers.is_empty(),
+            "second failed spawn must not push worker"
+        );
+        assert_eq!(
+            active_connections.load(Ordering::Acquire),
+            0,
+            "second failed spawn must release its connection slot immediately"
+        );
+        assert!(
+            read_until_closed(&mut client2).is_empty(),
+            "client2 must observe silent EOF with 0 bytes on spawn failure"
+        );
+
+        // 3. Recovery: a successful worker spawn resets `spawn_error_warned` in production code.
+        let (mut client3, server3) = UnixStream::pair().expect("unix stream pair 3");
+        client3
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set client3 read timeout");
+        client3
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set client3 write timeout");
+        let mut pending3 = Some(server3);
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let outcome = accept_pending_connections_with(
+            || {
+                pending3
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            |task| {
+                thread::Builder::new()
+                    .name("capacity-serve-conn".to_owned())
+                    .spawn(task)
+            },
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "successful spawn followed by WouldBlock must return Drained"
+        );
+        assert!(
+            !spawn_error_warned,
+            "successful worker spawn in accept_pending_connections_with must clear spawn_error_warned"
+        );
+        assert_eq!(
+            workers.len(),
+            1,
+            "successful recovery must spawn one worker thread"
+        );
+        let req = make_request(
+            "w-spn-ok",
+            &[("claude-code", "claude-opus-5-5")],
+            None,
+            None,
+        );
+        let reply = send_and_read_line(&mut client3, &req.render());
+        match protocol::parse_answer(reply.as_bytes()).expect("parse spawn-recovery grant reply") {
+            protocol::Answer::Grant(g) => assert_eq!(g.work.as_str(), "w-spn-ok"),
+            other => panic!("expected Grant reply from recovered worker, got {other:?}"),
+        }
+        drop(client3);
+
+        // 4. Third spawn error (EAGAIN) after recovery starts a new episode and emits a 2nd warning.
+        let (mut client4, server4) = UnixStream::pair().expect("unix stream pair 4");
+        client4
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set client4 read timeout");
+        let mut pending4 = Some(server4);
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let outcome = accept_pending_connections_with(
+            || {
+                pending4
+                    .take()
+                    .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            },
+            |_task| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "post-recovery spawn error followed by WouldBlock must return Drained"
+        );
+        assert!(
+            spawn_error_warned,
+            "new spawn error episode must re-latch spawn_error_warned = true"
+        );
+        assert_eq!(
+            warnings.len(),
+            2,
+            "a new spawn error episode after recovery must emit a second warning: {warnings:?}"
+        );
+        assert!(
+            read_until_closed(&mut client4).is_empty(),
+            "client4 must observe silent EOF with 0 bytes on post-recovery spawn failure"
+        );
+
+        // Shut down cleanly and confirm every worker joined and released its slot.
+        shared.shutting_down.store(true, Ordering::Release);
+        for handle in workers.drain(..) {
+            if handle.join().is_err() {
+                worker_panicked = true;
+            }
+        }
+        assert!(
+            !worker_panicked,
+            "spawn-recovery worker thread must not panic"
+        );
         assert_eq!(
             active_connections.load(Ordering::Acquire),
             0,

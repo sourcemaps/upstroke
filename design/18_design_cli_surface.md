@@ -184,9 +184,13 @@ runtime it serves up to 64 concurrent connections (excess connections arriving w
 are closed immediately with no reply), enforces a 5-second line read deadline (measured from the
 first byte of an incomplete line until its LF) and a 5-second reply write timeout (closing
 connections silently with no reply on timeout or EOF before LF, which clients treat as `Unreached`,
-§27), and handles persistent non-`WouldBlock` `accept` errors (such as `EMFILE`/`ENFILE`) by
-emitting one throttled `warning:` line on stderr per error episode and backing off briefly (`50ms`,
-interruptible by `SIGINT`/`SIGTERM`) rather than busy-spinning. It exits `0` on clean `SIGINT` or
+§27), handles persistent non-`WouldBlock` `accept` errors (such as `EMFILE`/`ENFILE`) by emitting
+one throttled `warning:` line on stderr per error episode and backing off briefly (`50ms`,
+interruptible by `SIGINT`/`SIGTERM`) rather than busy-spinning, and if spawning a connection worker
+thread fails (for example under task/process limit exhaustion), releases the connection slot, closes
+the accepted connection silently with no reply (observed by clients as `Unreached`, §27), and emits
+one throttled `warning:` line on stderr per failure episode (cleared once a worker thread starts
+successfully). It exits `0` on clean `SIGINT` or
 `SIGTERM` shutdown (stopping accept, draining active connections, unlinking `serve.sock` while
 still holding `serve.lock` only if `lstat` still matches the socket's bound `(dev, ino)`, and
 releasing the lock). Any startup failure (invalid `--pools`, invalid `--dir`, unsafe parent or
