@@ -318,6 +318,38 @@ pub(crate) fn refuse_syscall_on_this_thread(number: libc::c_long, errno: libc::c
     );
 }
 
+/// Probe raw `SYS_clone` with an invalid flag combination (`CLONE_SIGHAND`
+/// without `CLONE_VM`, `newsp = 0`, and all remaining pointer arguments zero).
+///
+/// Linux `s390x` uses `CONFIG_CLONE_BACKWARDS2` (`sys_clone(newsp,
+/// clone_flags, parent_tidptr, child_tidptr, tls)`), whereas all other Linux
+/// architectures take `(clone_flags, newsp, ...)` in the first two register
+/// arguments; this helper selects the argument order via runtime `cfg!` so the
+/// kernel always reads `CLONE_SIGHAND` without `CLONE_VM` as `clone_flags`.
+/// Without a seccomp filter, the kernel rejects the call with `EINVAL` before
+/// touching memory or creating a child or thread; under a seccomp filter
+/// intercepting `SYS_clone`, seccomp answers `-1` with its configured `errno`.
+#[cfg(target_os = "linux")]
+pub(crate) fn probe_invalid_clone_syscall() -> libc::c_long {
+    // Linux UAPI `CLONE_SIGHAND` without `CLONE_VM`.
+    const CLONE_SIGHAND_WITHOUT_VM: usize = 0x0800;
+
+    let (arg1, arg2) = if cfg!(target_arch = "s390x") {
+        (0_usize, CLONE_SIGHAND_WITHOUT_VM)
+    } else {
+        (CLONE_SIGHAND_WITHOUT_VM, 0_usize)
+    };
+    // SAFETY: Linux `sys_clone` takes `(newsp, clone_flags, parent_tidptr,
+    // child_tidptr, tls)` on `s390x` (`CONFIG_CLONE_BACKWARDS2`) and
+    // `(clone_flags, newsp, ...)` on all other Linux architectures. With
+    // `clone_flags = CLONE_SIGHAND` (without `CLONE_VM`), `newsp = 0`, and all
+    // pointer arguments zero, the kernel rejects the call with `EINVAL` before
+    // touching memory or creating a child or thread; under a seccomp filter
+    // intercepting `SYS_clone`, seccomp answers `-1` with its configured
+    // `errno`.
+    unsafe { libc::syscall(libc::SYS_clone, arg1, arg2, 0_usize, 0_usize, 0_usize) }
+}
+
 /// Refuse thread creation for this thread and every process it forks,
 /// answering `errno` instead: five seccomp instructions refusing both
 /// `SYS_clone3` (glibc) and `SYS_clone` (musl), installed through
@@ -330,10 +362,6 @@ pub(crate) fn refuse_syscall_on_this_thread(number: libc::c_long, errno: libc::c
 pub(crate) fn refuse_thread_creation_on_this_thread(errno: libc::c_int) {
     const NONE: libc::c_long = 0;
     const NO_NEW_PRIVS: libc::c_long = 1;
-    // Linux UAPI `CLONE_SIGHAND` without `CLONE_VM`: arch-independently
-    // rejected by the kernel with `EINVAL` before touching memory or spawning
-    // a child or thread.
-    const CLONE_SIGHAND_WITHOUT_VM: libc::c_long = 0x0800;
 
     assert_ne!(
         errno,
@@ -427,20 +455,7 @@ pub(crate) fn refuse_thread_creation_on_this_thread(errno: libc::c_int) {
         (-1, Some(errno)),
         "SYS_clone3 probe was not refused by seccomp with errno {errno}: answered {clone3_answered} ({clone3_error})"
     );
-    // SAFETY: `CLONE_SIGHAND` without `CLONE_VM` (with all pointer arguments
-    // zero) is rejected by the kernel with `EINVAL` without spawning anything;
-    // under the filter above, seccomp intercepts `SYS_clone` and answers
-    // `errno`.
-    let clone_answered = unsafe {
-        libc::syscall(
-            libc::SYS_clone,
-            CLONE_SIGHAND_WITHOUT_VM,
-            0_usize,
-            0_usize,
-            0_usize,
-            0_usize,
-        )
-    };
+    let clone_answered = probe_invalid_clone_syscall();
     let clone_error = std::io::Error::last_os_error();
     assert_eq!(
         (clone_answered, clone_error.raw_os_error()),
@@ -2837,8 +2852,17 @@ struct CloseFailed {
 ///
 /// # Safety
 ///
-/// For the forked child's descriptor sweep before it does anything else, and
-/// nowhere else: closes a numeric descriptor the caller does not own.
+/// Callers must satisfy one of the following contracts so no live descriptor
+/// owned elsewhere in the process is closed out from under its owner:
+///
+/// 1. The forked child's descriptor sweep ([`close_above_stdio_except`])
+///    before the child does anything else, closing numeric descriptors it does
+///    not own in its isolated descriptor table.
+/// 2. Direct test calls passing a solely owned raw descriptor transferred out
+///    of its owner (for example via `into_raw_fd()`), a descriptor whose close
+///    is intercepted and refused by a thread-local seccomp policy while its
+///    owner keeps it alive until after the calling thread joins, or an invalid
+///    descriptor such as `-1`.
 #[cfg(target_os = "linux")]
 pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
     // SAFETY: raw `SYS_close` takes one numeric descriptor by value and
@@ -2856,8 +2880,17 @@ pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc
 ///
 /// # Safety
 ///
-/// For the forked child's descriptor sweep before it does anything else, and
-/// nowhere else: closes a numeric descriptor the caller does not own.
+/// Callers must satisfy one of the following contracts so no live descriptor
+/// owned elsewhere in the process is closed out from under its owner:
+///
+/// 1. The forked child's descriptor sweep ([`close_above_stdio_except`])
+///    before the child does anything else, closing numeric descriptors it does
+///    not own in its isolated descriptor table.
+/// 2. Direct test calls passing a solely owned raw descriptor transferred out
+///    of its owner (for example via `into_raw_fd()`), a descriptor whose close
+///    is intercepted and refused by a thread-local seccomp policy while its
+///    owner keeps it alive until after the calling thread joins, or an invalid
+///    descriptor such as `-1`.
 #[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) unsafe fn close_descriptor_for_sweep(descriptor: libc::c_int) -> libc::c_int {
     // SAFETY: `close` takes one numeric descriptor by value and touches no

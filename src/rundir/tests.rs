@@ -8412,11 +8412,6 @@ fn rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes() {
 #[test]
 fn thread_creation_refusal_enforces_both_clone3_and_clone_probes() {
     let outcome = std::thread::spawn(|| -> Result<(), String> {
-        // Linux UAPI `CLONE_SIGHAND` without `CLONE_VM`: arch-independently
-        // rejected by the kernel with `EINVAL` before touching memory or
-        // spawning a child or thread.
-        const CLONE_SIGHAND_WITHOUT_VM: libc::c_long = 0x0800;
-
         // Pre-policy negative controls: without the filter, the kernel rejects
         // both invalid probes with `EINVAL` (not `EAGAIN`), and spawning a real
         // thread succeeds.
@@ -8431,19 +8426,7 @@ fn thread_creation_refusal_enforces_both_clone3_and_clone_probes() {
                 "pre-policy SYS_clone3 probe answered {pre_clone3} ({pre_clone3_error}), not EINVAL"
             ));
         }
-        // SAFETY: `CLONE_SIGHAND` without `CLONE_VM` (with zero pointer
-        // arguments) is rejected by the kernel with `EINVAL` without touching
-        // memory or spawning anything.
-        let pre_clone = unsafe {
-            libc::syscall(
-                libc::SYS_clone,
-                CLONE_SIGHAND_WITHOUT_VM,
-                0_usize,
-                0_usize,
-                0_usize,
-                0_usize,
-            )
-        };
+        let pre_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
         let pre_clone_error = std::io::Error::last_os_error();
         if pre_clone != -1 || pre_clone_error.raw_os_error() != Some(libc::EINVAL) {
             return Err(format!(
@@ -8472,19 +8455,7 @@ fn thread_creation_refusal_enforces_both_clone3_and_clone_probes() {
         let post_clone3 =
             unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
         refused_with(post_clone3 == -1, libc::EAGAIN, "post-policy SYS_clone3")?;
-        // SAFETY: `CLONE_SIGHAND` without `CLONE_VM` (with zero pointer
-        // arguments) never spawns anything; under the filter, seccomp
-        // intercepts `SYS_clone` and answers `EAGAIN`.
-        let post_clone = unsafe {
-            libc::syscall(
-                libc::SYS_clone,
-                CLONE_SIGHAND_WITHOUT_VM,
-                0_usize,
-                0_usize,
-                0_usize,
-                0_usize,
-            )
-        };
+        let post_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
         refused_with(post_clone == -1, libc::EAGAIN, "post-policy SYS_clone")?;
         match std::thread::Builder::new().spawn(|| ()) {
             Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {}
