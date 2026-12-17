@@ -159,8 +159,9 @@ mod seams {
     /// Record that a registry access decided to attempt again, so that a test
     /// can finish the tear it planted only after the access has failed once on
     /// it (the helper contract's `CONTENDED_ATTEMPTS`, the record's §6.4). A
-    /// no-op in a production build; the `#[cfg(test)]` twin sits beside
-    /// [`super::super::note_removal_attempt`]'s, for the same reason.
+    /// no-op in a production build; the `#[cfg(test)]` twin sits at the bottom
+    /// of this file for the same reason [`super::super::note_removal_attempt`]'s
+    /// twin sits at the bottom of `src/workspace_manager.rs`.
     #[inline]
     pub(super) fn note_contended(_common_git_dir: &Path) {}
 

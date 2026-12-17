@@ -137,12 +137,13 @@ pub use self::naming::{
 /// because these five methods are the only place eleven of the inventory's
 /// sites are named as literals, and
 /// `effects::tests::every_site_the_inventory_declares_has_a_funnel_that_names_it_or_is_recorded_absent`
-/// reads `src/workspace_manager.rs` **by path** to check that a funnel module
-/// names every site it owns. A split that moved them into a child would leave
-/// that census reading a file the names had left, so it would report eleven
-/// sites as having no funnel at all — while the funnels themselves had not
-/// moved an inch. The child keeps the pure name arithmetic; the site mapping
-/// belongs to the funnels, and the funnels are here.
+/// reads `src/workspace_manager.rs` together with its non-test allowlisted
+/// `[[funnel]]` children (`intents.rs`, `objects.rs`, `refs.rs`, `root.rs`,
+/// `worktree_ops.rs`) — not `#![forbid(...)]` `naming.rs`. Moving these
+/// methods into `naming` would take those eleven site literals out of the
+/// funnel modules that census scans. `naming` keeps the pure name arithmetic;
+/// the shared site mapping stays here in the facade for the `intents` and
+/// `worktree_ops` funnel children.
 impl Slot {
     /// The row that accounts for this slot.
     ///
@@ -415,7 +416,8 @@ fn remove_tree_once_handles_close(path: &Path) -> std::io::Result<()> {
 fn note_removal_attempt(_attempt: u32) {}
 
 /// An add's destination, which the access makes before Git's add runs and
-/// reads after each failed attempt (the record's §5.3, §7.2 and §8.2).
+/// reads after each failed attempt
+/// (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §5.3, §7.2 and §8.2).
 ///
 /// **Why it is made first.** Git's add scans its siblings, makes its entry and
 /// that entry's `locked`, and only then takes the destination over

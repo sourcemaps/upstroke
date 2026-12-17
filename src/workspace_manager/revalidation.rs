@@ -47,7 +47,7 @@ impl WorkspaceManager {
     /// The worktree list and the resolution of each path it names are one
     /// registry access ([`Self::visit_resolved_records`]), so a sibling whose
     /// checkout another removal is deleting while this reads it does not fail
-    /// the gate (the record's §9.14, R7).
+    /// the gate (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.14, R7).
     ///
     /// # Errors
     ///

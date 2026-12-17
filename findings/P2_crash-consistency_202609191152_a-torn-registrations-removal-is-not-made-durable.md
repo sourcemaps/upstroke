@@ -5,7 +5,7 @@ disposition: deferred
 category: crash-consistency
 pr: 308
 reviewed_sha: 99fd1f2ebf58febc566bc1b00336181414bff50a
-location: src/workspace_manager.rs:2807
+location: src/workspace_manager/worktree_ops.rs:411
 provenance: pre_existing
 first_bad: PR5-RD-002
 guard: the change that makes a registration's removal durable (a directory barrier on `<common git dir>/worktrees`, measured first as below), or the next change to how `remove_bound` deletes a registration after #329

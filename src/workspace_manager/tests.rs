@@ -3573,7 +3573,7 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
     );
 }
 
-/// The names of this module's `pub fn`s **spelt** `slot: &Slot` and
+/// The names of this module's `pub fn`s **spelt** `&self`, `slot: &Slot`, and
 /// `-> Result<` — matched in the source rather than listed, and matched by
 /// spelling rather than derived, which is the limit
 /// `every_slot_taking_primitive_refuses_a_hostile_slot_name` states in full.
@@ -3581,6 +3581,9 @@ fn every_slot_taking_primitive_refuses_a_hostile_slot_name() {
 /// `slot_path` and `intent_path` are deliberately not in this set: they
 /// return a `PathBuf` infallibly and are path arithmetic, which is why the
 /// predicate is "returns a `Result`" rather than "mentions a `Slot`".
+/// Associated constructors that do not take `&self` (such as
+/// `SlotInstance::new`, which validates its own `Slot`) are likewise excluded
+/// so the grid remains the set of `WorkspaceManager` primitives.
 fn slot_taking_fallible_primitives() -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     let mut seen_fns = 0_usize;

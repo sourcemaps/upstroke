@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 128
 reviewed_sha: 80843302a8367e607e54f181ef592c02ca5a089f
-location: src/workspace_manager.rs:1613
+location: src/workspace_manager/inspect.rs:39
 provenance: pre_existing
 first_bad: 7a83e69
 guard: deferred to the parent's sweep of src/workspace_manager.rs, the queue's last row of this family;…

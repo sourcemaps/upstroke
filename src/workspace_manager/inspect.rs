@@ -465,7 +465,7 @@ impl WorkspaceManager {
 
     /// [`Self::changed_paths`], its revalidation's registry list waiting out its pauses through `hooks`
     /// ([`EffectHooks::registry_pause`]): the form the topology coordinator's
-    /// own calls take (the record's §9.13).
+    /// own calls take (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.13).
     ///
     /// # Errors
     ///

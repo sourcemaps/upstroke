@@ -2381,7 +2381,7 @@ fn create_snapshot_intent(path: &Path) -> Result<(), UpstrokeError> {
 /// Kept as a single expression so `write_copy` passes the exact path into
 /// `crate::util::fsync_file_at` and drops the temporary handle before renaming.
 /// Residual boundary (as with `src/rundir.rs`'s `sync_file_recorded` and
-/// `src/workspace_manager.rs`'s `write_synced`): a mutation inside this helper's
+/// `src/workspace_manager/intents.rs`'s `write_synced`): a mutation inside this helper's
 /// own expression or inside `crate::util::fsync_file_at` sits outside the
 /// path-keyed fault-injection seam and is not detectable without power loss.
 fn sync_file_at(path: &Path) -> Result<(), UpstrokeError> {

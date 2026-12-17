@@ -549,8 +549,9 @@ impl WorkspaceManager {
     /// the generation, which `ST-15` (repair) forbids. The after phase of this
     /// site is therefore the index holding the pick and no state file, which is
     /// why the residue classifier reads the *index* for it. A kill before the
-    /// removal leaves one of five states (the record's §8, measured on the
-    /// kill sampler): nothing; `index.lock`; the merged index with no state
+    /// removal leaves one of five states
+    /// (`48f2af7a:reviews/2026-09-08-pr9-record.md`, §8, measured on the kill
+    /// sampler): nothing; `index.lock`; the merged index with no state
     /// file; the merged index with `MERGE_MSG.lock` held; the merged index
     /// with `MERGE_MSG`. The two lock forms and `MERGE_MSG` fail the
     /// quiescence check and the worktree is recreated; the merged index with

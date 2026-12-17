@@ -283,7 +283,7 @@ effect_free = [
     "refuse_relative_repository_wide_values",
 ]
 
-# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the parent supplies it, so the effect and its allowlist row stay in `src/workspace_manager.rs`. `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
+# The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the effectful funnel modules supply it, so the effects and their allowlist rows stay in `src/workspace_manager.rs` and its five reviewed effectful funnel children (`intents.rs`, `objects.rs`, `refs.rs`, `root.rs`, `worktree_ops.rs`). `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
 [[module]]
 path = "src/workspace_manager/hooks.rs"
 crate_path = "upstroke::workspace_manager::hooks"
@@ -797,9 +797,10 @@ funnel = [
 effectful = [
     # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
     # for the next child the `Command` spawns to inherit that hold (R28). Takes
-    # no site of its own: it is called inside the Ref funnel's site-taking
-    # primitives in src/workspace_manager.rs, for the lifetime of each
-    # `git update-ref` child, and denied to every other caller in clippy.toml.
+    # no site of its own: it is called by `WorkspaceManager::update_ref` in
+    # `src/workspace_manager.rs` for the Ref funnel's site-taking primitives in
+    # `src/workspace_manager/refs.rs`, for the lifetime of each `git update-ref`
+    # child, and denied to every other caller in clippy.toml.
     "hold_cleanup_lease_for_child",
 ]
 effectful_unnameable = [

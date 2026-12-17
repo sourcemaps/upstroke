@@ -63,8 +63,8 @@ impl WorkspaceManager {
     /// list's pauses through `hooks` ([`Self::assert_publishable_pausing`]), as
     /// every other access of a call that takes hooks does: the topology
     /// coordinator's publication hands the swap its own hooks, so that wait
-    /// answers the coordinator's messages and never sleeps on its thread (the
-    /// record's §9.21, CAS-1).
+    /// answers the coordinator's messages and never sleeps on its thread
+    /// (`48f2af7a:reviews/2026-10-01-pr11-follow-up-b-record.md`, §9.21, CAS-1).
     ///
     /// # Errors
     ///

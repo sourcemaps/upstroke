@@ -809,8 +809,9 @@ fn read_marker_once_handles_close(path: &Path) -> std::io::Result<MarkerRead> {
 }
 
 /// The production half of the marker-read seam; the `#[cfg(test)]` twin is
-/// at the bottom of this file beside the removal seam's, for the reason
-/// [`super::note_removal_attempt`]'s doc gives.
+/// at the bottom of this file for the same reason
+/// [`super::note_removal_attempt`]'s twin sits at the bottom of
+/// `src/workspace_manager.rs`.
 #[cfg(not(test))]
 mod seams {
     #[inline]
