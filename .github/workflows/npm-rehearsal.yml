@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - 'npm/**'
+      - '.github/rehearsal-tools/**'
       - '.github/workflows/npm-rehearsal.yml'
 
 permissions:
@@ -80,17 +81,14 @@ jobs:
             target: x86_64-unknown-linux-musl
             archive: upstroke-x86_64-unknown-linux-musl.tar.gz
             binary: upstroke
-            format: tar.gz
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: upstroke-aarch64-apple-darwin.tar.gz
             binary: upstroke
-            format: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: upstroke-x86_64-pc-windows-msvc.zip
             binary: upstroke.exe
-            format: zip
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -383,7 +381,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          CARGO_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          CARGO_VERSION="$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
           if [[ -z "$CARGO_VERSION" ]]; then
             echo "Failed to extract [package].version from Cargo.toml" >&2
             exit 1
@@ -578,13 +576,124 @@ jobs:
           name: npm-rehearsal-staged
           path: ${{ runner.temp }}/staged
 
-      - name: Install isolated rehearsal toolchain
+      - name: Install locked npm rehearsal toolchain
         shell: bash
         run: |
           set -euo pipefail
           rm -rf "$RUNNER_TEMP/rehearsal-tools"
           mkdir -p "$RUNNER_TEMP/rehearsal-tools"
-          npm install --prefix "$RUNNER_TEMP/rehearsal-tools" --no-save verdaccio@6 pnpm@10 yarn@1 bun
+          cp .github/rehearsal-tools/package.json .github/rehearsal-tools/package-lock.json "$RUNNER_TEMP/rehearsal-tools/"
+          (cd "$RUNNER_TEMP/rehearsal-tools" && npm ci --ignore-scripts --audit=false --fund=false)
+
+      - name: Install SHA-256-verified bun v1.4.5
+        shell: bash
+        env:
+          MATRIX_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          case "$MATRIX_OS" in
+            ubuntu-latest)
+              BUN_ASSET="bun-linux-x64.zip"
+              EXPECTED_SHA256="94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb"
+              BUN_MEMBER="bun-linux-x64/bun"
+              BUN_BIN_NAME="bun"
+              ;;
+            macos-latest)
+              BUN_ASSET="bun-darwin-aarch64.zip"
+              EXPECTED_SHA256="b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10"
+              BUN_MEMBER="bun-darwin-aarch64/bun"
+              BUN_BIN_NAME="bun"
+              ;;
+            windows-latest)
+              BUN_ASSET="bun-windows-x64.zip"
+              EXPECTED_SHA256="815ab45ec7f549abf87e6869584b506eab088e24225683957b7e150b47d6de30"
+              BUN_MEMBER="bun-windows-x64/bun.exe"
+              BUN_BIN_NAME="bun.exe"
+              ;;
+            *)
+              echo "Unsupported MATRIX_OS for bun installation: ${MATRIX_OS}" >&2
+              exit 1
+              ;;
+          esac
+
+          mkdir -p "$RUNNER_TEMP/rehearsal-tools"
+          curl -fsSL --retry 3 --retry-delay 2 --proto '=https' --tlsv1.2 -o "$RUNNER_TEMP/rehearsal-tools/${BUN_ASSET}" "https://github.com/oven-sh/bun/releases/download/bun-v1.4.5/${BUN_ASSET}"
+
+          export BUN_ASSET EXPECTED_SHA256 BUN_MEMBER BUN_BIN_NAME
+          if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+            PYTHON_BIN="python"
+          else
+            PYTHON_BIN="python3"
+          fi
+
+          "$PYTHON_BIN" -I - <<'PY'
+          import hashlib
+          import os
+          from pathlib import Path
+          import stat
+          import zipfile
+
+          tools_dir = Path(os.environ["RUNNER_TEMP"]) / "rehearsal-tools"
+          archive_path = tools_dir / os.environ["BUN_ASSET"]
+          expected_sha256 = os.environ["EXPECTED_SHA256"].strip().lower()
+          expected_member = os.environ["BUN_MEMBER"]
+          bun_bin_name = os.environ["BUN_BIN_NAME"]
+
+          hasher = hashlib.sha256()
+          with open(archive_path, "rb") as fh:
+              for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                  hasher.update(chunk)
+          actual_sha256 = hasher.hexdigest().lower()
+          if actual_sha256 != expected_sha256:
+              raise SystemExit(
+                  f"SHA-256 mismatch for {archive_path.name}: "
+                  f"expected {expected_sha256}, got {actual_sha256}"
+              )
+
+          with zipfile.ZipFile(archive_path, "r") as zf:
+              matches = []
+              for info in zf.infolist():
+                  name = info.filename
+                  if (
+                      not name
+                      or name.startswith("/")
+                      or "\\" in name
+                      or ":" in name
+                      or ".." in name.split("/")
+                  ):
+                      raise SystemExit(f"Unsafe zip archive member path: {name!r}")
+                  mode = info.external_attr >> 16
+                  if stat.S_ISLNK(mode):
+                      raise SystemExit(f"Refusing symlink member in zip archive: {name!r}")
+                  if name == expected_member:
+                      matches.append(info)
+
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"Expected exactly 1 entry for {expected_member!r}, found {len(matches)}"
+                  )
+              target_info = matches[0]
+              if target_info.is_dir():
+                  raise SystemExit(f"Expected regular file for {expected_member!r}, got directory")
+              target_mode = target_info.external_attr >> 16
+              if stat.S_IFMT(target_mode) != 0 and not stat.S_ISREG(target_mode):
+                  raise SystemExit(
+                      f"Expected regular file mode for {expected_member!r}, got {oct(target_mode)}"
+                  )
+
+              payload = zf.read(expected_member)
+              if not payload:
+                  raise SystemExit(f"Extracted bun binary {expected_member!r} is empty")
+
+          bun_bin_dir = tools_dir / "bun-bin"
+          bun_bin_dir.mkdir(parents=True, exist_ok=True)
+          dest = bun_bin_dir / bun_bin_name
+          with open(dest, "wb") as fh:
+              fh.write(payload)
+          if os.name != "nt":
+              os.chmod(dest, 0o755)
+          archive_path.unlink()
+          PY
 
       - name: Run local Verdaccio E2E rehearsal
         shell: bash
@@ -738,20 +847,11 @@ jobs:
           }
 
           function resolveBunExecutable() {
-            const binDir = path.join(toolsDir, 'node_modules', '.bin');
-            const candidates = IS_WIN32
-              ? [
-                  path.join(toolsDir, 'node_modules', 'bun', 'bin', 'bun.exe'),
-                  path.join(binDir, 'bun.exe'),
-                  path.join(binDir, 'bun.cmd'),
-                ]
-              : [path.join(binDir, 'bun')];
-            for (const candidate of candidates) {
-              if (fs.existsSync(candidate)) {
-                return candidate;
-              }
+            const candidate = path.join(toolsDir, 'bun-bin', IS_WIN32 ? 'bun.exe' : 'bun');
+            if (fs.existsSync(candidate)) {
+              return candidate;
             }
-            throw new Error(`Could not locate isolated bun executable under ${toolsDir}`);
+            throw new Error(`Could not locate SHA-256-verified bun executable at ${candidate}`);
           }
 
           function findInstalledUpstroke(candidateDirs, label) {
