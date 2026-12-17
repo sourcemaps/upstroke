@@ -88,31 +88,56 @@ fn use_sites(source: &str) -> Vec<String> {
 
 #[test]
 fn every_probe_call_site_passes_its_own_ordinal_constant() {
+    fn walk_rs(dir: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read src")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk_rs(&path, into);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                into.push(path);
+            }
+        }
+    }
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = root.join("src");
+    let mut all_files = Vec::new();
+    walk_rs(&src_dir, &mut all_files);
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&src_dir, &all_files, 13);
+
     struct Adapter {
         name: &'static str,
-        source: &'static str,
+        stem: &'static str,
         declared: &'static [&'static str],
         block_parts: &'static [&'static str],
         call_sites: usize,
+        min_files: usize,
     }
     let adapters = [
         Adapter {
             name: "claude-code",
-            source: include_str!("../claude.rs"),
+            stem: "claude",
             declared: &["VERSION", "HELP", "AUTH_STATUS"],
             block_parts: &[],
             call_sites: 3,
+            min_files: 1,
         },
         Adapter {
             name: "copilot",
-            source: include_str!("../copilot.rs"),
+            stem: "copilot",
             declared: &["VERSION", "HELP"],
             block_parts: &[],
             call_sites: 2,
+            min_files: 1,
         },
         Adapter {
             name: "codex",
-            source: include_str!("../codex.rs"),
+            stem: "codex",
             declared: &[
                 "VERSION",
                 "EXEC_HELP",
@@ -125,19 +150,51 @@ fn every_probe_call_site_passes_its_own_ordinal_constant() {
             ],
             block_parts: &["CONFIG_BASE", "CONFIG_PER_SURFACE"],
             call_sites: 7,
+            min_files: 1,
         },
         Adapter {
             name: "antigravity",
-            source: include_str!("../antigravity.rs"),
+            stem: "antigravity",
             declared: &["VERSION", "HELP"],
             block_parts: &[],
             call_sites: 2,
+            min_files: 3,
         },
     ];
 
     let mut total_sites = 0_usize;
     for adapter in adapters {
-        let sites = use_sites(adapter.source);
+        let module_sources: Vec<(String, String)> = all_files
+            .iter()
+            .filter(|path| !test_modules.contains(*path))
+            .filter_map(|path| {
+                let rel = path
+                    .strip_prefix(&root)
+                    .expect("under repo root")
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                if rel == format!("src/agent/{}.rs", adapter.stem)
+                    || rel.starts_with(&format!("src/agent/{}/", adapter.stem))
+                {
+                    let source = std::fs::read_to_string(path).expect("read adapter source");
+                    Some((rel, source))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            module_sources.len() >= adapter.min_files,
+            "{}: expected at least {} production source file(s), found {:?}",
+            adapter.name,
+            adapter.min_files,
+            module_sources.iter().map(|(p, _)| p).collect::<Vec<_>>()
+        );
+
+        let sites: Vec<String> = module_sources
+            .iter()
+            .flat_map(|(_, source)| use_sites(source))
+            .collect();
         assert!(
             !sites.is_empty(),
             "{}: no ordinal use site was found, so this test measures nothing",
@@ -193,14 +250,14 @@ fn every_probe_call_site_passes_its_own_ordinal_constant() {
             adapter.name
         );
 
-        let calls = adapter
-            .source
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim_start();
-                !trimmed.starts_with("///") && trimmed.contains("probe_request(")
+        let calls: usize = module_sources
+            .iter()
+            .map(|(_, source)| {
+                crate::effects::production_code(source)
+                    .matches("probe_request(")
+                    .count()
             })
-            .count();
+            .sum();
         assert_eq!(
             calls, adapter.call_sites,
             "{}: probe call sites moved",

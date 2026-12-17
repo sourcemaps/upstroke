@@ -430,18 +430,76 @@ fn two_boundaries_in_one_process_each_certify_their_own_cli() {
 fn the_adapters_hold_no_process_wide_resolution_state() {
     const HOLDERS: [&str; 4] = ["static ", "thread_local!", "OnceLock", "LazyLock"];
 
-    let sources = [
-        (
-            "src/agent/antigravity.rs",
-            include_str!("../antigravity.rs"),
-        ),
-        ("src/agent/bin.rs", include_str!("../bin.rs")),
-        ("src/agent/claude.rs", include_str!("../claude.rs")),
-        ("src/agent/codex.rs", include_str!("../codex.rs")),
-        ("src/agent/copilot.rs", include_str!("../copilot.rs")),
-    ];
+    fn walk_rs(dir: &std::path::Path, into: &mut Vec<std::path::PathBuf>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("read src")
+            .map(|entry| entry.expect("entry").path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                walk_rs(&path, into);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                into.push(path);
+            }
+        }
+    }
 
-    assert_eq!(sources.len(), ADAPTERS.len() + 1, "each adapter and bin.rs");
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = root.join("src");
+    let mut all_files = Vec::new();
+    walk_rs(&src_dir, &mut all_files);
+    let test_modules =
+        crate::effects::census_domain::whole_file_test_modules(&src_dir, &all_files, 13);
+
+    let stems = ["antigravity", "bin", "claude", "codex", "copilot"];
+    assert_eq!(stems.len(), ADAPTERS.len() + 1, "each adapter and bin.rs");
+    let mut sources: Vec<(String, String)> = Vec::new();
+    for path in &all_files {
+        if test_modules.contains(path) {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(&root)
+            .expect("under repo root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        if stems.iter().any(|stem| {
+            rel == format!("src/agent/{stem}.rs") || rel.starts_with(&format!("src/agent/{stem}/"))
+        }) {
+            let source = std::fs::read_to_string(path).expect("read adapter source");
+            sources.push((rel, source));
+        } else if rel.starts_with("src/agent/")
+            && rel != "src/agent/mod.rs"
+            && rel != "src/agent/adapter.rs"
+            && !rel.starts_with("src/agent/adapter/")
+            && rel != "src/agent/proc.rs"
+            && !rel.starts_with("src/agent/proc/")
+        {
+            panic!("unlisted production file under src/agent/: {rel}");
+        }
+    }
+
+    for stem in stems {
+        let root_file = format!("src/agent/{stem}.rs");
+        let dir_prefix = format!("src/agent/{stem}/");
+        assert!(
+            sources
+                .iter()
+                .any(|(path, _)| path == &root_file || path.starts_with(&dir_prefix)),
+            "adapter state census stem `{stem}` matched no files"
+        );
+    }
+    for required in [
+        "src/agent/antigravity.rs",
+        "src/agent/antigravity/output.rs",
+        "src/agent/antigravity/probe.rs",
+    ] {
+        assert!(
+            sources.iter().any(|(path, _)| path == required),
+            "adapter state census missed `{required}`"
+        );
+    }
     let holders_in = |source: &str| {
         let code = crate::effects::production_code(source);
         HOLDERS
@@ -498,7 +556,7 @@ mod tests {
     }
 
     let mut offenders: Vec<String> = Vec::new();
-    for (name, source) in sources {
+    for (name, source) in &sources {
         for holder in holders_in(source) {
             offenders.push(format!("{name}: {holder}"));
         }

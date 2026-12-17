@@ -483,6 +483,31 @@ fn every_production_process_start_is_classified() {
             "{adapter} names a concrete boundary; an adapter receives one"
         );
     }
+
+    let adapter_submodules: Vec<(String, String)> = production_sources()
+        .into_iter()
+        .filter(|(path, _)| {
+            path.starts_with("src/agent/")
+                && path != "src/agent/proc.rs"
+                && !path.starts_with("src/agent/proc/")
+        })
+        .collect();
+    for required in [
+        "src/agent/antigravity/output.rs",
+        "src/agent/antigravity/probe.rs",
+    ] {
+        assert!(
+            adapter_submodules.iter().any(|(path, _)| path == required),
+            "adapter HostRunner census missed expected production submodule `{required}`"
+        );
+    }
+    for (adapter, code) in adapter_submodules {
+        assert_eq!(
+            count(&code, "HostRunner"),
+            0,
+            "{adapter} names a concrete boundary; an adapter receives one"
+        );
+    }
 }
 
 #[test]
