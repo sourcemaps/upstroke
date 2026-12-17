@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 262
 reviewed_sha: a05612688843651a6d77f1db883f6b4d56f82345
-location: src/runner/container/tests.rs:4104, src/runner/container.rs:640
+location: src/runner/container/tests.rs:4104, src/runner/container.rs:1332
 provenance: pre_existing
 first_bad:
 guard: project owner — the slice that next opens the container runtime's liveness read
