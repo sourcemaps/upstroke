@@ -29,7 +29,8 @@ pub(super) fn review_echo(plan: &ReviewPlan, cross_family: bool) -> String {
     let demanded = plan.second_opinion.iter().flatten().count();
     match &plan.alternative {
         Some(alt) => line.push_str(&format!(
-            " (tasks it implements itself would be reviewed by {} instead, if installed)",
+            " (tasks its own model implements, through any CLI, would be reviewed by {} instead, \
+             if installed)",
             alt.describe()
         )),
         None if !cross_family && demanded > 0 => {

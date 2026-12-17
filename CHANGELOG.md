@@ -108,12 +108,12 @@
   rather than requiring exact `(agent, model)` equality: for example, a worker running
   `antigravity/claude-opus-5-5` (including effort-suffixed names such as
   `antigravity/claude-opus-5-5-high`) or `copilot/claude-opus-5` with primary reviewer
-  `claude-code/claude-opus-5-5` or `claude-code/claude-opus-5` (and symmetrically in the reverse
-  direction) now rebinds to the cross-family alternative reviewer (such as `codex/gpt-6-astra` when
-  `cross_family` is enabled and available), or emits a self-review warning naming the task's
-  matching binding(s) and the primary reviewer when `cross_family = false` or no alternative family
-  is usable; distinct or uncatalogued aliases under a different model name through another CLI are
-  not matched.
+  `claude-code/claude-opus-5-5` or `claude-code/claude-opus-5`, respectively (and symmetrically in
+  the reverse direction) now rebinds to the cross-family alternative reviewer (such as
+  `codex/gpt-6-astra` when `cross_family` is enabled and available), or emits a self-review warning
+  naming the task's matching binding(s) and the primary reviewer when `cross_family = false` or no
+  alternative family is usable; distinct or uncatalogued aliases under a different model name
+  through another CLI are not matched.
 - `upstroke connect --force` no longer carries a pool's settings, such as its `profile`, to a pool
   of the same name that belongs to another agent; a warning names the agent they belong to and says
   they were not carried. A saved pool whose `agent` is missing or empty still keeps its settings. A
