@@ -11,22 +11,31 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
+#[cfg(unix)]
+mod dispatch;
+#[cfg(unix)]
+mod framing;
 #[cfg(any(unix, test))]
 mod log_codec;
+#[cfg(any(unix, test))]
+mod validation;
+#[cfg(unix)]
+mod workers;
 
 use std::path::PathBuf;
 
 use crate::error::UpstrokeError;
 use crate::util;
 
-#[cfg(any(unix, test))]
-use crate::capacity::Pool;
-#[cfg(any(unix, test))]
-use crate::capacity::handler::Listed;
-#[cfg(any(unix, test))]
-use crate::capacity::protocol::{self, Binding, Name, Profile, Token};
-#[cfg(any(unix, test))]
-use crate::util::terminal::one_line;
+#[cfg(unix)]
+use framing::{
+    DEFAULT_IDLE_POLL_SLICE, DEFAULT_READ_LINE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, LineRead,
+    ReadTimeouts,
+};
+#[cfg(unix)]
+use validation::{normalize_serve_dir, verify_private_regular_file, verify_sun_path};
+#[cfg(unix)]
+use workers::{ACCEPT_ERROR_BACKOFF_MS, AcceptOutcome};
 
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -38,8 +47,6 @@ use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt as _;
 #[cfg(unix)]
 use std::os::unix::fs::{
     DirBuilderExt as _, FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _,
@@ -56,14 +63,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(unix)]
-use crate::capacity::handler::{Ledger, Record};
-#[cfg(unix)]
-use crate::capacity::protocol::Time;
+use crate::capacity::handler::{Ledger, Listed, Record};
 #[cfg(unix)]
 use crate::config;
+#[cfg(unix)]
+use crate::util::terminal::one_line;
 
 /// Canonical socket filename inside the capacity serve directory.
 pub const SOCKET_FILE_NAME: &str = "serve.sock";
@@ -75,30 +82,7 @@ const LOCK_FILE_NAME: &str = "serve.lock";
 const LOG_FILE_NAME: &str = "serve.log";
 
 #[cfg(unix)]
-const MAX_CONCURRENT_CONNECTIONS: usize = 64;
-
-#[cfg(unix)]
-const MAX_FRAME_BYTES: usize = protocol::MAX_LINE_BYTES + 1;
-
-#[cfg(unix)]
-const DEFAULT_READ_LINE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[cfg(unix)]
-const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-
-#[cfg(unix)]
-const DEFAULT_IDLE_POLL_SLICE: Duration = Duration::from_millis(200);
-
-#[cfg(unix)]
-const ACCEPT_ERROR_BACKOFF_MS: libc::c_int = 50;
-
-#[cfg(unix)]
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
-
-#[cfg(unix)]
-const fn max_sun_path_bytes() -> usize {
-    if cfg!(target_os = "macos") { 103 } else { 107 }
-}
 
 /// Options for running `upstroke capacity serve`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -158,40 +142,6 @@ pub fn serve(
     }
 }
 
-#[cfg(any(unix, test))]
-fn pools_to_listed(pools: &[Pool]) -> Result<Vec<Listed>, UpstrokeError> {
-    let mut listed = Vec::with_capacity(pools.len());
-    for pool in pools {
-        let agent = Token::new(&pool.agent).ok_or_else(|| UpstrokeError::Refused {
-            message: format!(
-                "pool `{}` names agent `{}` which cannot be represented as a capacity protocol \
-                 token. Nothing was started",
-                one_line(pool.name.clone()),
-                one_line(pool.agent.clone()),
-            ),
-        })?;
-        let profile = match pool.profile.as_deref() {
-            Some(text) => Some(Profile::new(text).ok_or_else(|| UpstrokeError::Refused {
-                message: format!(
-                    "pool `{}` has a profile path that cannot be represented by the capacity \
-                     protocol (empty or exceeds {} bytes). Nothing was started",
-                    one_line(pool.name.clone()),
-                    protocol::MAX_PROFILE_BYTES,
-                ),
-            })?),
-            None => None,
-        };
-        listed.push(Listed {
-            agent,
-            binding: Binding {
-                pool: Name::of(&pool.name),
-                profile,
-            },
-        });
-    }
-    Ok(listed)
-}
-
 #[cfg(unix)]
 type WriteFaultHook = Box<dyn FnMut(&Record) -> std::io::Result<()> + Send>;
 
@@ -241,7 +191,7 @@ fn serve_unix_with_hooks(
     for warning in &pool_warnings {
         on_warning(warning);
     }
-    let listed = pools_to_listed(&pools)?;
+    let listed = validation::pools_to_listed(&pools)?;
     let raw_serve_dir = match &options.dir {
         Some(dir) => dir.clone(),
         None => default_serve_dir()?,
@@ -440,19 +390,7 @@ fn serve_unix_with_hooks(
     // Restore signal handlers and close the self-pipe.
     drop(signal_guard);
 
-    if let Some(err) = fatal_error {
-        return Err(err);
-    }
-    if let Some(err) = poll_error {
-        return Err(err);
-    }
-    if worker_panicked {
-        return Err(UpstrokeError::EventLog {
-            path: log_path,
-            message: "a capacity serve connection worker panicked".to_owned(),
-        });
-    }
-    Ok(())
+    dispatch::finalize_serve_outcome(log_path, fatal_error, poll_error, worker_panicked)
 }
 
 #[cfg(not(unix))]
@@ -468,70 +406,6 @@ fn serve_non_unix(
 }
 
 #[cfg(unix)]
-fn verify_sun_path(socket_path: &Path) -> Result<(), UpstrokeError> {
-    let bytes = socket_path.as_os_str().as_bytes();
-    if bytes.is_empty() || bytes.contains(&0) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve socket path `{}` is empty or contains an interior NUL byte. \
-                 Nothing was started",
-                one_line(socket_path.display().to_string()),
-            ),
-        });
-    }
-    let max_bytes = max_sun_path_bytes();
-    if bytes.len() > max_bytes {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve socket path `{}` is {} bytes, exceeding the {}-byte Unix domain \
-                 socket path limit; choose a shorter --dir. Nothing was started",
-                one_line(socket_path.display().to_string()),
-                bytes.len(),
-                max_bytes,
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// Checks whether the immediate parent directory of `<serve_dir>` has safe
-/// ownership and permissions against symlink/rename substitution by other users.
-///
-/// The immediate parent must be owned by either the effective user or `root`
-/// (`parent_uid == euid || parent_uid == 0`), refusing foreign-owned parents
-/// even at `0755` or sticky `1777` (because POSIX allows a directory's own
-/// owner to rename entries regardless of the sticky bit). Unconditionally
-/// refuses world-writable non-sticky parents, and refuses group-writable
-/// non-sticky parents when owned by a different user or group than the
-/// effective process credentials (permitting Linux UPG `umask 0002` `0775`
-/// directories owned by the operator). Accepting a group-writable `0775`
-/// non-sticky parent owned by `(euid, egid)` assumes `egid` is a private user
-/// group (on hosts with a shared primary group such as macOS `staff` and
-/// `umask 0002`, other members of `egid` who can traverse to `<parent>` could
-/// rename `<serve_dir>`, so operators on shared-group hosts should keep
-/// `<parent>` mode `0755`/`0700` or sticky). Stage 1 checks only the immediate
-/// parent directory (not higher ancestors).
-#[cfg(unix)]
-fn parent_mode_is_safe(
-    parent_mode: u32,
-    parent_uid: u32,
-    parent_gid: u32,
-    euid: u32,
-    egid: u32,
-) -> bool {
-    if parent_uid != euid && parent_uid != 0 {
-        return false;
-    }
-    let sticky = parent_mode & 0o1000 != 0;
-    let world_writable = parent_mode & 0o002 != 0;
-    if world_writable && !sticky {
-        return false;
-    }
-    let group_writable = parent_mode & 0o020 != 0;
-    !(group_writable && !sticky && (parent_uid != euid || parent_gid != egid))
-}
-
-#[cfg(unix)]
 fn create_private_serve_dir(serve_dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.mode(0o700);
@@ -539,59 +413,9 @@ fn create_private_serve_dir(serve_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(unix)]
-fn normalize_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
-    let raw = serve_dir.as_os_str().as_bytes();
-    if raw.is_empty() || raw.contains(&0) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` is empty or contains an interior NUL byte. Nothing \
-                 was started",
-                one_line(serve_dir.display().to_string()),
-            ),
-        });
-    }
-    let mut trimmed = raw;
-    while let Some(prefix) = trimmed.strip_suffix(b"/") {
-        trimmed = prefix;
-    }
-    if trimmed.is_empty() {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` has no parent directory. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-            ),
-        });
-    }
-    if trimmed
-        .split(|&b| b == b'/')
-        .any(|segment| segment == b"." || segment == b"..")
-    {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` contains a `.` or `..` path component; pass a \
-                 normalized path instead. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-            ),
-        });
-    }
-    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(trimmed)))
-}
-
-#[cfg(unix)]
 fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
     let serve_dir = normalize_serve_dir(serve_dir)?;
-    let parent = match serve_dir.parent() {
-        Some(path) if path.as_os_str().is_empty() => Path::new("."),
-        Some(path) => path,
-        None => {
-            return Err(UpstrokeError::Refused {
-                message: format!(
-                    "capacity serve directory `{}` has no parent directory. Nothing was started",
-                    one_line(serve_dir.display().to_string()),
-                ),
-            });
-        }
-    };
+    let parent = validation::resolve_serve_dir_parent(&serve_dir)?;
 
     if parent != Path::new(".") {
         std::fs::create_dir_all(parent).map_err(|source| UpstrokeError::Filesystem {
@@ -621,27 +445,7 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
             path: parent.to_path_buf(),
             source,
         })?;
-    let parent_mode = parent_meta.mode() & 0o7777;
-    if !parent_mode_is_safe(
-        parent_mode,
-        parent_meta.uid(),
-        parent_meta.gid(),
-        euid,
-        egid,
-    ) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "parent directory `{}` of capacity serve directory `{}` has unsafe permissions or \
-                 owner (mode {:04o}, uid {}, expected uid {} or 0); tighten its permissions or \
-                 ownership, or choose another --dir. Nothing was started",
-                one_line(parent.display().to_string()),
-                one_line(serve_dir.display().to_string()),
-                parent_mode,
-                parent_meta.uid(),
-                euid,
-            ),
-        });
-    }
+    validation::verify_parent_metadata(parent, &serve_dir, &parent_meta, euid, egid)?;
 
     let made_dir = match create_private_serve_dir(&serve_dir) {
         Ok(()) => true,
@@ -680,57 +484,7 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
             path: serve_dir.clone(),
             source,
         })?;
-    if !dir_meta.file_type().is_dir() {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve path `{}` is not a directory. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-            ),
-        });
-    }
-    if dir_meta.uid() != euid {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` is owned by uid {}, not effective uid {}. Nothing \
-                 was started",
-                one_line(serve_dir.display().to_string()),
-                dir_meta.uid(),
-                euid,
-            ),
-        });
-    }
-    let dir_mode = dir_meta.mode() & 0o7777;
-    if dir_mode & 0o077 != 0 {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` has mode {:04o}, granting group or other access; \
-                 refusing to start and will not chmod an existing directory. Run `chmod 0700` on \
-                 it or choose another --dir. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-                dir_mode,
-            ),
-        });
-    }
-    if dir_mode & 0o7000 != 0 {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` has special mode bits set ({:04o}); capacity \
-                 serve requires exact mode 0700. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-                dir_mode,
-            ),
-        });
-    }
-    if dir_mode & 0o700 != 0o700 {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` has mode {:04o} (owner lacks rwx); capacity serve \
-                 requires exact mode 0700. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-                dir_mode,
-            ),
-        });
-    }
+    validation::verify_serve_dir_metadata(&serve_dir, &dir_meta, euid)?;
 
     // SAFETY: `dir_file` owns a live directory descriptor (`O_DIRECTORY`), and
     // `c".."` is a valid NUL-terminated static C string.
@@ -760,36 +514,14 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
                 path: serve_dir.clone(),
                 source,
             })?;
-    if (real_parent_meta.dev(), real_parent_meta.ino()) != (parent_meta.dev(), parent_meta.ino()) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve directory `{}` resolved to a different parent directory than \
-                 verified `{}`. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-                one_line(parent.display().to_string()),
-            ),
-        });
-    }
-    let real_parent_mode = real_parent_meta.mode() & 0o7777;
-    if !parent_mode_is_safe(
-        real_parent_mode,
-        real_parent_meta.uid(),
-        real_parent_meta.gid(),
+    validation::verify_kernel_parent_metadata(
+        &serve_dir,
+        parent,
+        &parent_meta,
+        &real_parent_meta,
         euid,
         egid,
-    ) {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "kernel parent directory of capacity serve directory `{}` has unsafe permissions \
-                 or owner (mode {:04o}, uid {}, expected uid {} or 0); tighten its permissions or \
-                 ownership, or choose another --dir. Nothing was started",
-                one_line(serve_dir.display().to_string()),
-                real_parent_mode,
-                real_parent_meta.uid(),
-                euid,
-            ),
-        });
-    }
+    )?;
 
     Ok(serve_dir)
 }
@@ -1152,15 +884,7 @@ fn drain_wake_pipe(fd: libc::c_int) {
 fn bind_serve_socket(socket_path: &Path) -> Result<(UnixListener, CleanupGuard), UpstrokeError> {
     match std::fs::symlink_metadata(socket_path) {
         Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(UpstrokeError::Refused {
-                    message: format!(
-                        "capacity serve socket path `{}` already exists and is not a Unix domain \
-                         socket; refusing to unlink or overwrite it. Nothing was started",
-                        one_line(socket_path.display().to_string()),
-                    ),
-                });
-            }
+            validation::verify_existing_socket_path(socket_path, &meta)?;
             // Safe because `serve.lock` is exclusively held by this process.
             std::fs::remove_file(socket_path).map_err(|source| UpstrokeError::Filesystem {
                 operation: "remove stale capacity serve socket",
@@ -1189,15 +913,7 @@ fn bind_serve_socket(socket_path: &Path) -> Result<(UnixListener, CleanupGuard),
             path: socket_path.to_path_buf(),
             source,
         })?;
-    if !bound_meta.file_type().is_socket() {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "bound capacity serve socket path `{}` is not a Unix domain socket. Nothing was \
-                 started",
-                one_line(socket_path.display().to_string()),
-            ),
-        });
-    }
+    validation::verify_bound_socket_metadata(socket_path, &bound_meta)?;
     let socket_guard = CleanupGuard::SocketFile {
         path: Some(socket_path.to_path_buf()),
         dev_ino: Some((bound_meta.dev(), bound_meta.ino())),
@@ -1246,70 +962,10 @@ struct ServeShared {
 }
 
 #[cfg(unix)]
-fn reap_finished_workers(workers: &mut Vec<thread::JoinHandle<()>>) -> bool {
-    let mut panicked = false;
-    let mut i = 0;
-    while i < workers.len() {
-        if workers.get(i).is_some_and(thread::JoinHandle::is_finished) {
-            let handle = workers.swap_remove(i);
-            if handle.join().is_err() {
-                panicked = true;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    panicked
-}
-
-#[cfg(unix)]
 fn try_reserve_connection_slot(active: &Arc<AtomicUsize>) -> Option<CleanupGuard> {
-    let mut current = active.load(Ordering::Acquire);
-    loop {
-        if current >= MAX_CONCURRENT_CONNECTIONS {
-            return None;
-        }
-        match active.compare_exchange_weak(
-            current,
-            current + 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => {
-                return Some(CleanupGuard::ConnectionSlot {
-                    active: Arc::clone(active),
-                });
-            }
-            Err(observed) => current = observed,
-        }
-    }
-}
-
-#[cfg(unix)]
-enum AcceptOutcome {
-    Drained,
-    TransientError,
-}
-
-#[cfg(unix)]
-fn record_accept_error(err: &std::io::Error, warned: &mut bool, on_warning: &mut dyn FnMut(&str)) {
-    if !*warned {
-        *warned = true;
-        on_warning(&one_line(format!(
-            "capacity serve accept failed ({err}); backing off {ACCEPT_ERROR_BACKOFF_MS}ms before \
-             retrying"
-        )));
-    }
-}
-
-#[cfg(unix)]
-fn record_spawn_error(err: &std::io::Error, warned: &mut bool, on_warning: &mut dyn FnMut(&str)) {
-    if !*warned {
-        *warned = true;
-        on_warning(&one_line(format!(
-            "capacity serve worker thread spawn failed ({err}); closing accepted connection"
-        )));
-    }
+    workers::try_reserve_slot(active).then(|| CleanupGuard::ConnectionSlot {
+        active: Arc::clone(active),
+    })
 }
 
 #[cfg(unix)]
@@ -1340,48 +996,31 @@ fn wait_accept_backoff(wake_read_raw: libc::c_int, backoff_ms: libc::c_int) -> b
 
 #[cfg(unix)]
 fn accept_pending_connections_with(
-    mut accept_next: impl FnMut() -> std::io::Result<UnixStream>,
+    accept_next: impl FnMut() -> std::io::Result<UnixStream>,
     mut spawn_worker: impl FnMut(Box<dyn FnOnce() + Send>) -> std::io::Result<thread::JoinHandle<()>>,
     ctx: &mut AcceptLoopContext<'_>,
     on_warning: &mut dyn FnMut(&str),
 ) -> AcceptOutcome {
-    loop {
-        if ctx.shared.shutting_down.load(Ordering::Acquire) {
-            return AcceptOutcome::Drained;
-        }
-        match accept_next() {
-            Ok(stream) => {
-                *ctx.accept_error_warned = false;
-                *ctx.worker_panicked |= reap_finished_workers(ctx.workers);
-                if let Some(slot_guard) = try_reserve_connection_slot(ctx.active_connections) {
-                    let conn_shared = Arc::clone(ctx.shared);
-                    let spawned = spawn_worker(Box::new(move || {
-                        let _slot = slot_guard;
-                        handle_connection(stream, &conn_shared);
-                    }));
-                    match spawned {
-                        Ok(handle) => {
-                            *ctx.spawn_error_warned = false;
-                            ctx.workers.push(handle);
-                        }
-                        Err(err) => {
-                            record_spawn_error(&err, ctx.spawn_error_warned, on_warning);
-                        }
-                    }
-                } else {
-                    drop(stream);
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                return AcceptOutcome::Drained;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                record_accept_error(&err, ctx.accept_error_warned, on_warning);
-                return AcceptOutcome::TransientError;
-            }
-        }
-    }
+    let mut state = workers::DrainState {
+        shutting_down: &ctx.shared.shutting_down,
+        workers: ctx.workers,
+        worker_panicked: ctx.worker_panicked,
+        accept_error_warned: ctx.accept_error_warned,
+        spawn_error_warned: ctx.spawn_error_warned,
+    };
+    workers::drain_pending_connections(
+        accept_next,
+        || try_reserve_connection_slot(ctx.active_connections),
+        |stream, slot_guard| {
+            let conn_shared = Arc::clone(ctx.shared);
+            spawn_worker(Box::new(move || {
+                let _slot = slot_guard;
+                handle_connection(stream, &conn_shared);
+            }))
+        },
+        &mut state,
+        on_warning,
+    )
 }
 
 #[cfg(unix)]
@@ -1403,43 +1042,6 @@ fn accept_pending_connections(
 }
 
 #[cfg(unix)]
-enum LineRead {
-    Line(Vec<u8>),
-    Overlong(Vec<u8>),
-    CloseSilently,
-}
-
-#[cfg(unix)]
-enum ConsumeState {
-    NeedMore,
-    Complete,
-    Overlong,
-}
-
-#[cfg(unix)]
-fn consume_into_line(src: &[u8], buf: &mut Vec<u8>, leftover: &mut Vec<u8>) -> ConsumeState {
-    let remaining = MAX_FRAME_BYTES.saturating_sub(buf.len());
-    if remaining == 0 {
-        return ConsumeState::Overlong;
-    }
-    let take_max = src.len().min(remaining);
-    let window = src.get(..take_max).unwrap_or_default();
-    if let Some(lf_pos) = window.iter().position(|&byte| byte == b'\n') {
-        let upto_lf = window.get(..=lf_pos).unwrap_or_default();
-        buf.extend_from_slice(upto_lf);
-        if let Some(rest) = src.get(lf_pos + 1..) {
-            leftover.extend_from_slice(rest);
-        }
-        return ConsumeState::Complete;
-    }
-    buf.extend_from_slice(window);
-    if buf.len() >= MAX_FRAME_BYTES {
-        return ConsumeState::Overlong;
-    }
-    ConsumeState::NeedMore
-}
-
-#[cfg(unix)]
 fn read_bounded_line(
     stream: &mut UnixStream,
     pending: &mut Vec<u8>,
@@ -1447,93 +1049,17 @@ fn read_bounded_line(
     read_line_timeout: Duration,
     idle_poll_slice: Duration,
 ) -> LineRead {
-    let mut buf = Vec::new();
-    if !pending.is_empty() {
-        let carried = std::mem::take(pending);
-        match consume_into_line(&carried, &mut buf, pending) {
-            ConsumeState::Complete => {
-                buf.pop();
-                return LineRead::Line(buf);
-            }
-            ConsumeState::Overlong => return LineRead::Overlong(buf),
-            ConsumeState::NeedMore => {}
-        }
-    }
-
-    let mut deadline = if buf.is_empty() {
-        None
-    } else {
-        Some(Instant::now() + read_line_timeout)
-    };
-    let mut chunk = [0_u8; 8_192];
-    let mut applied_timeout: Option<Duration> = None;
-
-    loop {
-        let desired_timeout = match deadline {
-            None => {
-                if shutting_down.load(Ordering::Acquire) {
-                    return LineRead::CloseSilently;
-                }
-                idle_poll_slice
-            }
-            Some(end) => {
-                let now = Instant::now();
-                if now >= end {
-                    return LineRead::CloseSilently;
-                }
-                let remaining = end.saturating_duration_since(now);
-                remaining.min(idle_poll_slice).max(Duration::from_millis(1))
-            }
-        };
-        if applied_timeout != Some(desired_timeout) {
-            if stream.set_read_timeout(Some(desired_timeout)).is_err() {
-                return LineRead::CloseSilently;
-            }
-            applied_timeout = Some(desired_timeout);
-        }
-
-        match stream.read(&mut chunk) {
-            Ok(0) => {
-                // Clean EOF (`buf.is_empty()`) or EOF without LF (`buf.len() <= MAX_LINE_BYTES`):
-                // close silently, log nothing, send nothing (DESIGN.md §27).
-                return LineRead::CloseSilently;
-            }
-            Ok(n) => {
-                if deadline.is_none() {
-                    deadline = Some(Instant::now() + read_line_timeout);
-                }
-                let received = chunk.get(..n).unwrap_or_default();
-                match consume_into_line(received, &mut buf, pending) {
-                    ConsumeState::Complete => {
-                        buf.pop();
-                        return LineRead::Line(buf);
-                    }
-                    ConsumeState::Overlong => return LineRead::Overlong(buf),
-                    ConsumeState::NeedMore => {
-                        if deadline.is_some_and(|end| Instant::now() >= end) {
-                            return LineRead::CloseSilently;
-                        }
-                    }
-                }
-            }
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) =>
-            {
-                if deadline.is_some_and(|end| Instant::now() >= end) {
-                    return LineRead::CloseSilently;
-                }
-                if shutting_down.load(Ordering::Acquire) {
-                    return LineRead::CloseSilently;
-                }
-            }
-            Err(_) => return LineRead::CloseSilently,
-        }
-    }
+    framing::read_bounded_line_with(
+        stream,
+        |s, timeout| s.set_read_timeout(Some(timeout)),
+        |s, buf| s.read(buf),
+        pending,
+        shutting_down,
+        ReadTimeouts {
+            line: read_line_timeout,
+            idle_poll_slice,
+        },
+    )
 }
 
 #[cfg(unix)]
@@ -1547,45 +1073,27 @@ fn process_line(line: &[u8], shared: &ServeShared) -> Option<String> {
         if state.poisoned {
             return None;
         }
-        let Some(now) = Time::from_unix(util::unix_seconds_now()) else {
-            state.poisoned = true;
-            if state.fatal_error.is_none() {
-                state.fatal_error = Some(UpstrokeError::Refused {
-                    message: "system clock is outside the capacity protocol representable range \
-                              (1970-01-01T00:00:00Z..=9999-12-31T23:59:59Z)"
-                        .to_owned(),
-                });
+        let HandlerState { ledger, log, .. } = &mut *state;
+        match dispatch::step_ledger(
+            line,
+            util::unix_seconds_now(),
+            &shared.pools,
+            ledger,
+            |record| log.append_and_sync(record),
+        ) {
+            Ok(reply) => reply,
+            Err(step_err) => {
+                let err = step_err.into_upstroke_error(&state.log.path);
+                state.poisoned = true;
+                if state.fatal_error.is_none() {
+                    state.fatal_error = Some(err);
+                }
+                drop(state);
+                shared.shutting_down.store(true, Ordering::Release);
+                shared.wake_pipe.wake();
+                return None;
             }
-            drop(state);
-            shared.shutting_down.store(true, Ordering::Release);
-            shared.wake_pipe.wake();
-            return None;
-        };
-        let record = state.ledger.decide(line, now, &shared.pools);
-        if state.ledger.apply(&record).is_err() {
-            state.poisoned = true;
-            if state.fatal_error.is_none() {
-                state.fatal_error = Some(UpstrokeError::EventLog {
-                    path: state.log.path.clone(),
-                    message: "capacity serve ledger refused to apply its own decision".to_owned(),
-                });
-            }
-            drop(state);
-            shared.shutting_down.store(true, Ordering::Release);
-            shared.wake_pipe.wake();
-            return None;
         }
-        if let Err(err) = state.log.append_and_sync(&record) {
-            state.poisoned = true;
-            if state.fatal_error.is_none() {
-                state.fatal_error = Some(err);
-            }
-            drop(state);
-            shared.shutting_down.store(true, Ordering::Release);
-            shared.wake_pipe.wake();
-            return None;
-        }
-        record.line()
     };
     Some(reply)
 }
@@ -1668,45 +1176,6 @@ fn query_lock_holder_pid(file: &File) -> Option<u32> {
 }
 
 #[cfg(unix)]
-fn verify_private_regular_file(
-    path: &Path,
-    meta: &std::fs::Metadata,
-    euid: u32,
-    label: &str,
-) -> Result<(), UpstrokeError> {
-    if !meta.file_type().is_file() {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "{label} `{}` is not a regular file. Nothing was started",
-                one_line(path.display().to_string()),
-            ),
-        });
-    }
-    if meta.uid() != euid {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "{label} `{}` is owned by uid {}, not effective uid {}. Nothing was started",
-                one_line(path.display().to_string()),
-                meta.uid(),
-                euid,
-            ),
-        });
-    }
-    let mode = meta.mode() & 0o7777;
-    if mode & 0o077 != 0 {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "{label} `{}` has mode {:04o} (group or other permissions are set); expected 0600. \
-                 Nothing was started",
-                one_line(path.display().to_string()),
-                mode,
-            ),
-        });
-    }
-    Ok(())
-}
-
-#[cfg(unix)]
 fn acquire_serve_lock(serve_dir: &Path) -> Result<CleanupGuard, UpstrokeError> {
     let lock_path = serve_dir.join(LOCK_FILE_NAME);
     // SAFETY: `geteuid` is a thread-safe read-only process query that cannot fail.
@@ -1721,14 +1190,7 @@ fn acquire_serve_lock(serve_dir: &Path) -> Result<CleanupGuard, UpstrokeError> {
     // releases every lock this process holds on that inode.
     match std::fs::symlink_metadata(&lock_path) {
         Ok(lstat_meta) => {
-            if !lstat_meta.file_type().is_file() {
-                return Err(UpstrokeError::Refused {
-                    message: format!(
-                        "capacity serve lock `{}` is not a regular file. Nothing was started",
-                        one_line(lock_path.display().to_string()),
-                    ),
-                });
-            }
+            validation::verify_lock_lstat_file_type(&lock_path, &lstat_meta)?;
             let key = (lstat_meta.dev(), lstat_meta.ino());
             if claims.contains(&key) {
                 return Err(UpstrokeError::Refused {
@@ -1937,36 +1399,11 @@ fn open_and_replay_log(
             source,
         })?;
 
-    let torn_keep = if !bytes.is_empty() && bytes.last() != Some(&b'\n') {
-        let keep = bytes
-            .iter()
-            .rposition(|&byte| byte == b'\n')
-            .map_or(0, |index| index + 1);
-        Some(keep)
-    } else {
-        None
-    };
+    let (complete_prefix, torn_tail) = dispatch::split_torn_tail(&bytes);
+    let ledger = dispatch::replay_complete_prefix(log_path, complete_prefix)?;
 
-    let complete_prefix = match torn_keep {
-        Some(keep) => bytes.get(..keep).unwrap_or_default(),
-        None => bytes.as_slice(),
-    };
-    let records =
-        log_codec::decode_log_lines(complete_prefix).map_err(|error| UpstrokeError::EventLog {
-            path: log_path.to_path_buf(),
-            message: format!("corrupt capacity serve log: {error}"),
-        })?;
-    let ledger = Ledger::replay(&records).map_err(|error| UpstrokeError::EventLog {
-        path: log_path.to_path_buf(),
-        message: format!("capacity serve log replay refused: {error}"),
-    })?;
-
-    if let Some(keep) = torn_keep {
-        let discarded = bytes.len().saturating_sub(keep);
-        let keep_u64 = u64::try_from(keep).map_err(|_| UpstrokeError::EventLog {
-            path: log_path.to_path_buf(),
-            message: "capacity serve log length overflows u64".to_owned(),
-        })?;
+    if let Some(torn) = torn_tail {
+        let keep_u64 = dispatch::keep_bytes_u64(log_path, torn.keep_bytes)?;
         file.set_len(keep_u64)
             .map_err(|source| UpstrokeError::Filesystem {
                 operation: "truncate torn trailing line from capacity serve log",
@@ -1983,10 +1420,10 @@ fn open_and_replay_log(
             path: serve_dir.to_path_buf(),
             source,
         })?;
-        on_warning(&one_line(format!(
-            "truncated torn trailing line ({discarded} byte(s)) from capacity serve log {}",
-            log_path.display(),
-        )));
+        on_warning(&dispatch::format_torn_tail_warning(
+            log_path,
+            torn.discarded_bytes,
+        ));
     }
 
     let append_file = OpenOptions::new()
@@ -2008,15 +1445,7 @@ fn open_and_replay_log(
             source,
         })?;
     verify_private_regular_file(log_path, &append_meta, euid, "capacity serve log")?;
-    if append_meta.dev() != initial_meta.dev() || append_meta.ino() != initial_meta.ino() {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "capacity serve log `{}` was replaced between replay and append open. Nothing was \
-                 started",
-                one_line(log_path.display().to_string()),
-            ),
-        });
-    }
+    validation::verify_log_inode_unchanged(log_path, &initial_meta, &append_meta)?;
 
     Ok((
         ledger,
@@ -2030,8 +1459,22 @@ fn open_and_replay_log(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
+    #[cfg(unix)]
+    use std::time::Instant;
 
+    use crate::capacity::Pool;
+    use crate::capacity::protocol::Profile;
+    #[cfg(unix)]
+    use crate::capacity::protocol::{self, Name, Time, Token};
+
+    use super::validation::pools_to_listed;
+    #[cfg(unix)]
+    use super::validation::{max_sun_path_bytes, parent_mode_is_safe};
+    #[cfg(unix)]
+    use super::workers::{MAX_CONCURRENT_CONNECTIONS, reap_finished_workers};
     use super::*;
 
     #[cfg(unix)]
