@@ -872,16 +872,17 @@ so a module that states no allowance cannot call it; \
 legacy engine modules such as `src/engine/coordinator.rs` and \
 `src/engine/resume.rs`, which allow `clippy::disallowed_methods`, by scanning \
 every production source file for `capacity_serve`. \
-WHAT IT NEEDS EACH ALLOWANCE FOR, measured on Linux by denying both lints and \
-counting every Clippy diagnostic (44 production sites on `--lib`, plus 105 \
-test-only sites for 149 total under `--all-targets`): \
-PRODUCTION `clippy::disallowed_types` (15 sites) -- `std::fs::OpenOptions` 7 \
+WHAT IT NEEDS EACH ALLOWANCE FOR, measured on Linux via `--force-warn \
+clippy::disallowed_types --force-warn clippy::disallowed_methods` and counting \
+every Clippy diagnostic in `src/capacity_serve.rs` (45 production sites on \
+`--lib`, plus 118 test-only sites for 163 total under `--all-targets`): \
+PRODUCTION `clippy::disallowed_types` (16 sites) -- `std::fs::OpenOptions` 7 \
 (import plus parent, serve_dir, lock, log create_new, log reopen, log append), \
 `std::fs::DirBuilder` 1 (race-free `0700` serve_dir creation), \
 `std::os::unix::net::UnixListener` 4 (import, `bind_serve_socket` return and \
 `bind`, `accept_pending_connections` parameter), and \
-`std::os::unix::net::UnixStream` 3 (import, `read_bounded_line` and \
-`handle_connection` parameters). \
+`std::os::unix::net::UnixStream` 4 (import, `accept_pending_connections_with`, \
+`read_bounded_line`, and `handle_connection` parameters). \
 PRODUCTION `clippy::disallowed_methods` (29 sites) -- `std::fs::create_dir_all` \
 1 (missing parent creation), `std::fs::remove_file` 2 (stale socket cleanup \
 under `serve.lock` and `CleanupGuard::SocketFile` unlink), \
@@ -908,12 +909,12 @@ including wake-interruptible accept-error backoff in `wait_accept_backoff`, \
 `read`, `sigemptyset`, `__errno_location` on Linux and `__error` on macOS for \
 async-signal-safe `errno` save/restore in `handle_shutdown_signal`) are \
 classified under `effects/wrappers.toml` `[libc].not_an_effect`. \
-TEST REGION additions (105 sites) -- `clippy::disallowed_types` (9 sites: \
-`UnixStream` 5, `UnixListener` 3, `OpenOptions` 1) and \
-`clippy::disallowed_methods` (96 sites: `std::fs::write` 23, \
+TEST REGION additions (118 sites) -- `clippy::disallowed_types` (16 sites: \
+`UnixStream` 12, `UnixListener` 3, `OpenOptions` 1) and \
+`clippy::disallowed_methods` (102 sites: `std::fs::write` 25, \
 `upstroke::capacity_serve::serve` 21, `std::fs::set_permissions` 14, \
-`std::fs::create_dir` 14, `std::io::Write::write_all` 9, \
-`std::io::Write::flush` 7, `std::os::unix::fs::symlink` 4, `libc::write` 3, \
+`std::fs::create_dir` 14, `std::io::Write::write_all` 12, \
+`std::io::Write::flush` 8, `std::os::unix::fs::symlink` 4, `libc::write` 3, \
 `std::fs::rename` 1), \
 all confined to short-tagged scratch trees acquired via \
 `rundir::scratch_tree::acquire` under `std::env::temp_dir()`. \
@@ -949,7 +950,9 @@ only when `symlink_metadata` still reports a Unix socket matching the bound \
 `(dev, ino)` captured at bind time. Transient `accept` errors emit a throttled \
 warning and back off via read-only `libc::poll` on the shutdown self-pipe \
 (`wait_accept_backoff`) so `SIGINT`/`SIGTERM` or fatal-error wakeups interrupt \
-backoff immediately. \
+backoff immediately. Worker thread-spawn failures emit a throttled warning on \
+a dedicated latch (cleared on successful worker thread start) while dropping \
+the accepted stream and connection slot guard cleanly. \
 HANDLES: no public function returns a `File`, an `OpenOptions`, a `DirBuilder`, \
 a `Command`, or a socket handle; the public surface exports only plain data/const \
 items (`SOCKET_FILE_NAME`, `ServeOptions`) and lowercase free functions \
