@@ -3,7 +3,7 @@ name: Release
 # Tag-driven, like a NuGet release: `git tag v0.1.0 && git push origin v0.1.0`.
 # Manual `workflow_dispatch` runs the full verify, test, and binary packaging
 # pipeline in publish-disabled dry-run mode without publishing to GitHub
-# Releases, crates.io, Homebrew, or winget.
+# Releases, crates.io, npm, Homebrew, or winget.
 on:
   push:
     tags: ["v*"]
@@ -1169,6 +1169,444 @@ jobs:
           # Fallback if you use a classic API token instead of Trusted
           # Publishing: drop the auth step above and set this from a secret —
           # CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+
+  npm:
+    name: Release / npm
+    needs: [verify, github-release]
+    if: >-
+      github.event_name == 'push' &&
+      startsWith(github.ref, 'refs/tags/v') &&
+      vars.UPSTROKE_NPM_PUBLISH == 'true' &&
+      !contains(needs.verify.outputs.version, '-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      attestations: read
+      contents: read
+      id-token: write
+    environment: npm
+    steps:
+      - name: Checkout sourcemaps/upstroke
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Verify npm CLI version for OIDC Trusted Publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_ver="$(npm --version)"
+          echo "Detected npm CLI version: ${npm_ver}"
+          node - "$npm_ver" <<'JS'
+          const raw = (process.argv[2] || '').trim();
+          const m = /^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(raw);
+          if (!m) {
+            console.error(`Invalid npm --version SemVer: ${JSON.stringify(raw)}`);
+            process.exit(1);
+          }
+          const major = Number(m[1]);
+          const minor = Number(m[2]);
+          const patch = Number(m[3]);
+          const prerelease = m[4] || null;
+          if (prerelease !== null) {
+            for (const id of prerelease.split('.')) {
+              if (/^[0-9]+$/.test(id) && id.length > 1 && id.startsWith('0')) {
+                console.error(`Invalid npm --version SemVer prerelease identifier: ${JSON.stringify(raw)}`);
+                process.exit(1);
+              }
+            }
+          }
+          const minMajor = 11;
+          const minMinor = 5;
+          const minPatch = 1;
+          let cmp = major - minMajor;
+          if (cmp === 0) cmp = minor - minMinor;
+          if (cmp === 0) cmp = patch - minPatch;
+          if (cmp === 0 && prerelease !== null) {
+            cmp = -1;
+          }
+          if (cmp < 0) {
+            console.error(`npm CLI ${raw} is below required 11.5.1 for OIDC Trusted Publishing`);
+            process.exit(1);
+          }
+          JS
+
+      - name: Verify immutable release and download attested archives
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF_NAME" != "v${RELEASE_VERSION}" ]]; then
+            echo "release tag $GITHUB_REF_NAME does not match verified version v${RELEASE_VERSION}" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_VERSION" == *-* ]]; then
+            echo "refusing prerelease version for npm latest channel: $RELEASE_VERSION" >&2
+            exit 1
+          fi
+
+          gh release verify "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY"
+          release_json="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' \
+            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"
+          printf '%s' "$release_json" | \
+            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"
+
+          assets_dir="$RUNNER_TEMP/npm-assets"
+          rm -rf "$assets_dir"
+          mkdir -p "$assets_dir"
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir "$assets_dir"
+
+          # shellcheck source=.github/scripts/release-assets.sh
+          source .github/scripts/release-assets.sh
+          if (( ${#RELEASE_TARGETS[@]} != 5 || ${#RELEASE_ASSETS[@]} != 5 )); then
+            echo "release-assets.sh metadata must define exactly 5 targets and 5 assets" >&2
+            exit 1
+          fi
+          for (( i = 0; i < 5; i++ )); do
+            target="${RELEASE_TARGETS[i]}"
+            asset="${RELEASE_ASSETS[i]}"
+            if [[ ! -f "$assets_dir/$asset" ]]; then
+              echo "missing downloaded release asset: $assets_dir/$asset" >&2
+              exit 1
+            fi
+            gh release verify-asset "$GITHUB_REF_NAME" "$assets_dir/$asset" --repo "$GITHUB_REPOSITORY"
+            local_sha="$(sha256sum "$assets_dir/$asset" | awk '{print $1}')"
+            matches="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '[.assets[] | select(.name == $name)] | length')"
+            if [[ "$matches" != "1" ]]; then
+              echo "expected exactly 1 release asset named $asset, found $matches" >&2
+              exit 1
+            fi
+            rest_digest="$(printf '%s' "$release_json" | jq -r --arg name "$asset" '.assets[] | select(.name == $name) | .digest // ""')"
+            if [[ "$rest_digest" != sha256:* ]]; then
+              echo "release asset $asset REST digest missing sha256: prefix: $rest_digest" >&2
+              exit 1
+            fi
+            expected_sha="${rest_digest#sha256:}"
+            if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset REST digest is not 64 lowercase hex characters: $expected_sha" >&2
+              exit 1
+            fi
+            if [[ ! "$local_sha" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "release asset $asset local sha256sum is not 64 lowercase hex characters: $local_sha" >&2
+              exit 1
+            fi
+            if [[ "$local_sha" != "$expected_sha" ]]; then
+              echo "release asset $asset SHA-256 mismatch: local=$local_sha rest=$expected_sha" >&2
+              exit 1
+            fi
+            bash .github/scripts/verify-release-archive.sh "$assets_dir/$asset" "$target" --git-head
+          done
+
+      - name: Stage and pack npm packages
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets_dir="$RUNNER_TEMP/npm-assets"
+          staged_dir="$RUNNER_TEMP/npm-staged"
+          rm -rf "$staged_dir"
+          node npm/stage.mjs --version "$RELEASE_VERSION" --archives "$assets_dir" --out "$staged_dir" --pack
+
+      - name: Publish npm packages idempotently via OIDC Trusted Publishing
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          unset NODE_AUTH_TOKEN
+          staged_dir="$RUNNER_TEMP/npm-staged"
+          empty_npmrc="$(mktemp "$RUNNER_TEMP/empty-npmrc.XXXXXX")"
+          chmod 0600 "$empty_npmrc"
+          view_out_file="$(mktemp "$RUNNER_TEMP/npm-view-out.XXXXXX")"
+          view_err_file="$(mktemp "$RUNNER_TEMP/npm-view-err.XXXXXX")"
+          view_action_file="$(mktemp "$RUNNER_TEMP/npm-view-action.XXXXXX")"
+          publish_list_file="$(mktemp "$RUNNER_TEMP/npm-publish-list.XXXXXX")"
+          trap 'rm -f "$empty_npmrc" "$view_out_file" "$view_err_file" "$view_action_file" "$publish_list_file"' EXIT
+
+          node - "$staged_dir" "$RELEASE_VERSION" >"$publish_list_file" <<'JS'
+          const crypto = require('node:crypto');
+          const fs = require('node:fs');
+          const path = require('node:path');
+
+          const stagedDir = process.argv[2];
+          const releaseVersion = process.argv[3];
+
+          function fail(msg) {
+            console.error(`npm manifest validation failed: ${msg}`);
+            process.exit(1);
+          }
+
+          function isPlainObject(val) {
+            return val !== null && typeof val === 'object' && !Array.isArray(val);
+          }
+
+          const platforms = JSON.parse(fs.readFileSync('npm/platforms.json', 'utf8'));
+          if (!Array.isArray(platforms) || platforms.length !== 5) {
+            fail('npm/platforms.json must contain exactly 5 platform entries');
+          }
+          const expectedPlatformNames = platforms.map((p) => {
+            if (!isPlainObject(p) || typeof p.packageName !== 'string' || p.packageName.length === 0) {
+              fail('npm/platforms.json contains invalid packageName');
+            }
+            return p.packageName;
+          });
+          const expectedPlatformSet = new Set(expectedPlatformNames);
+          if (expectedPlatformSet.size !== 5) {
+            fail('npm/platforms.json contains duplicate packageName entries');
+          }
+
+          const manifestPath = path.join(stagedDir, 'manifest.json');
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          if (!isPlainObject(manifest)) {
+            fail('manifest.json root must be a JSON object');
+          }
+          if (manifest.version !== releaseVersion) {
+            fail(`manifest.version ${JSON.stringify(manifest.version)} !== ${JSON.stringify(releaseVersion)}`);
+          }
+          if (manifest.distTag !== 'latest') {
+            fail(`manifest.distTag ${JSON.stringify(manifest.distTag)} !== "latest"`);
+          }
+          if (!Array.isArray(manifest.packages) || manifest.packages.length !== 6) {
+            fail(`manifest.packages must be an array of length 6`);
+          }
+
+          const seenPlatforms = new Set();
+          for (let i = 0; i < 5; i += 1) {
+            const entry = manifest.packages[i];
+            if (!isPlainObject(entry)) {
+              fail(`manifest.packages[${i}] must be a JSON object`);
+            }
+            if (entry.role !== 'platform') {
+              fail(`manifest.packages[${i}].role must be "platform", got ${JSON.stringify(entry.role)}`);
+            }
+            if (typeof entry.name !== 'string' || !expectedPlatformSet.has(entry.name)) {
+              fail(`manifest.packages[${i}].name ${JSON.stringify(entry.name)} is not in npm/platforms.json`);
+            }
+            if (seenPlatforms.has(entry.name)) {
+              fail(`duplicate platform package in manifest.json: ${entry.name}`);
+            }
+            seenPlatforms.add(entry.name);
+          }
+          if (seenPlatforms.size !== 5) {
+            fail('manifest.json must list all 5 platform packages first');
+          }
+
+          const mainEntry = manifest.packages[5];
+          if (!isPlainObject(mainEntry) || mainEntry.role !== 'main' || mainEntry.name !== 'upstroke') {
+            fail('manifest.packages[5] must be the main "upstroke" package');
+          }
+
+          const lines = [];
+          for (let i = 0; i < manifest.packages.length; i += 1) {
+            const entry = manifest.packages[i];
+            if (entry.version !== releaseVersion) {
+              fail(`manifest.packages[${i}] (${entry.name}) version ${JSON.stringify(entry.version)} !== ${JSON.stringify(releaseVersion)}`);
+            }
+            if (typeof entry.tarball !== 'string' || !entry.tarball.startsWith('tarballs/')) {
+              fail(`manifest.packages[${i}] (${entry.name}) tarball must start with "tarballs/", got ${JSON.stringify(entry.tarball)}`);
+            }
+            const relBase = entry.tarball.slice('tarballs/'.length);
+            if (
+              relBase.length === 0 ||
+              relBase.includes('/') ||
+              relBase.includes('\\') ||
+              relBase.includes('..') ||
+              relBase.includes('\0') ||
+              relBase.startsWith('.') ||
+              !relBase.endsWith('.tgz')
+            ) {
+              fail(`manifest.packages[${i}] (${entry.name}) has unsafe tarball path ${JSON.stringify(entry.tarball)}`);
+            }
+            const tarballPath = path.join(stagedDir, 'tarballs', relBase);
+            let stat;
+            try {
+              stat = fs.lstatSync(tarballPath);
+            } catch (err) {
+              fail(`missing tarball ${tarballPath}: ${err.message}`);
+            }
+            if (!stat.isFile()) {
+              fail(`tarball path is not a regular file: ${tarballPath}`);
+            }
+            if (typeof entry.integrity !== 'string' || !entry.integrity.startsWith('sha512-') || entry.integrity.length <= 'sha512-'.length) {
+              fail(`manifest.packages[${i}] (${entry.name}) has invalid integrity ${JSON.stringify(entry.integrity)}`);
+            }
+            const computedIntegrity = `sha512-${crypto.createHash('sha512').update(fs.readFileSync(tarballPath)).digest('base64')}`;
+            if (computedIntegrity !== entry.integrity) {
+              fail(`tarball integrity mismatch for ${entry.name}: expected ${entry.integrity}, computed ${computedIntegrity}`);
+            }
+            for (const fieldVal of [entry.name, entry.version, entry.tarball, entry.integrity]) {
+              if (/[\t\r\n\0]/.test(fieldVal)) {
+                fail(`manifest.packages[${i}] (${entry.name}) contains disallowed delimiter or control char`);
+              }
+            }
+            lines.push(`${entry.name}\t${entry.version}\t${entry.tarball}\t${entry.integrity}`);
+          }
+          process.stdout.write(`${lines.join('\n')}\n`);
+          JS
+
+          pkg_count=0
+          while IFS=$'\t' read -r pkg_name pkg_ver pkg_tarball expected_integrity; do
+            pkg_count=$((pkg_count + 1))
+            tgz="$staged_dir/$pkg_tarball"
+            : >"$view_out_file"
+            : >"$view_err_file"
+            : >"$view_action_file"
+            view_rc=0
+            npm view "${pkg_name}@${pkg_ver}" --json --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc" >"$view_out_file" 2>"$view_err_file" || view_rc=$?
+            node - "$view_rc" "$view_out_file" "$view_err_file" "$pkg_name" "$pkg_ver" "$expected_integrity" >"$view_action_file" <<'JS'
+          const fs = require('node:fs');
+
+          const viewRc = Number(process.argv[2]);
+          const outText = fs.readFileSync(process.argv[3], 'utf8');
+          const errText = fs.readFileSync(process.argv[4], 'utf8');
+          const pkgName = process.argv[5];
+          const pkgVer = process.argv[6];
+          const expectedIntegrity = process.argv[7];
+          const expectedRepoUrl = 'git+https://github.com/sourcemaps/upstroke.git';
+
+          function fail(msg) {
+            console.error(`idempotency check failed for ${pkgName}@${pkgVer}: ${msg}`);
+            process.exit(1);
+          }
+
+          function isPlainObject(val) {
+            return val !== null && typeof val === 'object' && !Array.isArray(val);
+          }
+
+          function hasOwn(obj, key) {
+            return Object.prototype.hasOwnProperty.call(obj, key);
+          }
+
+          const trimmedOut = outText.trim();
+          if (viewRc === 0) {
+            if (trimmedOut.length === 0) {
+              process.stdout.write('PUBLISH\n');
+              process.exit(0);
+            }
+            let rec;
+            try {
+              rec = JSON.parse(trimmedOut);
+            } catch (err) {
+              fail(`npm view returned corrupt JSON: ${err.message}`);
+            }
+            if (!isPlainObject(rec)) {
+              fail(`npm view returned non-object JSON (${Array.isArray(rec) ? 'array' : typeof rec})`);
+            }
+            if (rec.name !== pkgName) {
+              fail(`name mismatch: expected ${JSON.stringify(pkgName)}, got ${JSON.stringify(rec.name)}`);
+            }
+            if (rec.version !== pkgVer) {
+              fail(`version mismatch: expected ${JSON.stringify(pkgVer)}, got ${JSON.stringify(rec.version)}`);
+            }
+            if (!isPlainObject(rec.dist) || rec.dist.integrity !== expectedIntegrity) {
+              fail(`dist.integrity mismatch: expected ${JSON.stringify(expectedIntegrity)}, got ${JSON.stringify(rec.dist && rec.dist.integrity)}`);
+            }
+            const prov = isPlainObject(rec.dist.attestations) ? rec.dist.attestations.provenance : null;
+            if (!isPlainObject(prov) || Object.keys(prov).length === 0) {
+              fail(`dist.attestations.provenance must be a non-empty plain object, got ${JSON.stringify(prov)}`);
+            }
+            if (!isPlainObject(rec.repository) || rec.repository.url !== expectedRepoUrl) {
+              fail(`repository.url mismatch: expected ${JSON.stringify(expectedRepoUrl)}, got ${JSON.stringify(rec.repository && rec.repository.url)}`);
+            }
+            if (hasOwn(rec, 'scripts')) {
+              if (!isPlainObject(rec.scripts) || Object.keys(rec.scripts).length !== 0) {
+                fail(`lifecycle scripts are forbidden, got ${JSON.stringify(rec.scripts)}`);
+              }
+            }
+            if (hasOwn(rec, 'dependencies')) {
+              if (!isPlainObject(rec.dependencies) || Object.keys(rec.dependencies).length !== 0) {
+                fail(`runtime dependencies are forbidden, got ${JSON.stringify(rec.dependencies)}`);
+              }
+            }
+            if (pkgName === 'upstroke') {
+              const platforms = JSON.parse(fs.readFileSync('npm/platforms.json', 'utf8'));
+              const optDeps = rec.optionalDependencies;
+              if (!isPlainObject(optDeps) || Object.keys(optDeps).length !== platforms.length) {
+                fail(`optionalDependencies count mismatch: got ${JSON.stringify(optDeps)}`);
+              }
+              for (const p of platforms) {
+                if (!hasOwn(optDeps, p.packageName) || optDeps[p.packageName] !== pkgVer) {
+                  fail(`optionalDependencies[${JSON.stringify(p.packageName)}] mismatch: expected ${JSON.stringify(pkgVer)}, got ${JSON.stringify(optDeps[p.packageName])}`);
+                }
+              }
+            }
+            process.stdout.write('SKIP\n');
+            process.exit(0);
+          }
+
+          if (trimmedOut.length > 0) {
+            let parsedErr = null;
+            try {
+              parsedErr = JSON.parse(trimmedOut);
+            } catch {
+              parsedErr = null;
+            }
+            if (isPlainObject(parsedErr) && isPlainObject(parsedErr.error) && typeof parsedErr.error.code === 'string') {
+              if (parsedErr.error.code.trim().toUpperCase() === 'E404') {
+                process.stdout.write('PUBLISH\n');
+                process.exit(0);
+              }
+              fail(`npm view exited ${viewRc} with error.code=${JSON.stringify(parsedErr.error.code)}`);
+            }
+          }
+          if (/\bE404\b/i.test(`${outText}\n${errText}`)) {
+            process.stdout.write('PUBLISH\n');
+            process.exit(0);
+          }
+          fail(`npm view exited ${viewRc} without E404 (stderr=${JSON.stringify(errText.trim().slice(0, 400))}, stdout=${JSON.stringify(trimmedOut.slice(0, 400))})`);
+          JS
+            action="$(cat "$view_action_file")"
+            if [[ "$action" == "SKIP" ]]; then
+              echo "Skipping ${pkg_name}@${pkg_ver}: already published with matching integrity and provenance"
+            elif [[ "$action" == "PUBLISH" ]]; then
+              echo "Publishing ${pkg_name}@${pkg_ver} via OIDC Trusted Publishing"
+              npm publish "$tgz" --provenance --access public --ignore-scripts --tag latest --registry https://registry.npmjs.org/ --userconfig "$empty_npmrc"
+            else
+              echo "Unexpected publish decision '${action}' for ${pkg_name}@${pkg_ver}" >&2
+              exit 1
+            fi
+          done <"$publish_list_file"
+          if (( pkg_count != 6 )); then
+            echo "expected 6 packages from manifest.json, processed ${pkg_count}" >&2
+            exit 1
+          fi
+
+      - name: Verify published npm packages via registry readback
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/validate-npm-record.sh --version "$RELEASE_VERSION" --manifest "$RUNNER_TEMP/npm-staged/manifest.json" --retries 6 --retry-delay 10
+
+      - name: Write npm publication summary
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          set -euo pipefail
+          {
+            echo "### npm publication for v${RELEASE_VERSION}"
+            echo ""
+            echo "Published and verified all 6 npm packages on \`https://registry.npmjs.org/\` via OIDC Trusted Publishing with Sigstore provenance:"
+            echo ""
+            echo "- \`@upstroke/cli-linux-x64@${RELEASE_VERSION}\`"
+            echo "- \`@upstroke/cli-linux-arm64@${RELEASE_VERSION}\`"
+            echo "- \`@upstroke/cli-darwin-arm64@${RELEASE_VERSION}\`"
+            echo "- \`@upstroke/cli-darwin-x64@${RELEASE_VERSION}\`"
+            echo "- \`@upstroke/cli-win32-x64@${RELEASE_VERSION}\`"
+            echo "- \`upstroke@${RELEASE_VERSION}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
   homebrew:
     name: Release / Homebrew tap PR
