@@ -132,10 +132,8 @@ funnel = [
 effectful = []
 effectful_unnameable = []
 effect_free = [
-    "acted_through",
     "acted_through_paths",
     "add_snapshot",
-    "argv",
     "assert_publishable",
     "assert_publishable_pausing",
     "base",
@@ -152,34 +150,25 @@ effect_free = [
     "derive",
     "direct_ref_target",
     "execution_root",
-    "execution_root_of",
-    "fmt",
-    "from",
     "instance_tag",
     "intent_path",
     "intents",
     "intents_pausing",
-    "keeps_common_dir",
     "kept_instances",
-    "names",
-    "names_in_another_case",
     "object_directory",
     "object_exists",
-    "parse",
     "private_root",
     "proposal_state",
     "proposal_state_pausing",
     "quiescence",
     "reclaim_intents",
     "refs_under",
-    "refuse_relative_repository_wide_names",
     "refuse_unexpected_refs",
     "remove_intent",
     "remove_snapshot",
     "remove_worktree",
     "remove_worktree_proving",
     "repo_key",
-    "repo_key_v1",
     "resolution_manifest",
     "resolved_conflicts",
     "revalidate",
@@ -329,6 +318,23 @@ effect_free = [
     "strip_verbatim",
 ]
 
+# Git environment constants, R5 schema-4 start refusals for ambient repository-wide variables and linked registries, and pure alternates/path parsing. No filesystem writes or process spawns; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/env.rs"
+crate_path = "upstroke::workspace_manager::env"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "alternate_entries",
+    "keeps_common_dir",
+    "not_absolute_alternates",
+    "refuse_linked_registry",
+    "refuse_relative_repository_wide_names",
+    "refuse_relative_repository_wide_values",
+]
+
 # The observer seam and the funnel protocol. `funnel`, `point` and `apply` perform no effect of their own: `funnel` takes the primitive as a closure and the parent supplies it, so the effect and its allowlist row stay in `src/workspace_manager.rs`. `apply` can end the process on `Injection::Kill`, and `std::process::abort` is not a governed primitive.
 [[module]]
 path = "src/workspace_manager/hooks.rs"
@@ -353,6 +359,22 @@ effect_free = [
     "recording_durability",
     "refusal_cause",
     "registry_pause",
+]
+
+# Repair materialization outcomes, conflict-resolution manifest types and parser, and proposal-state enum. Pure data model and string parsing; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/manifest.rs"
+crate_path = "upstroke::workspace_manager::manifest"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "argv",
+    "name_spelling",
+    "names",
+    "names_in_another_case",
+    "parse",
 ]
 
 # Slot and snapshot name arithmetic, the per-incarnation instance names and tags (PR11 follow-up C), and the intent record they are written into. Pure string and path work; not one of these reads or writes the filesystem. `Slot`'s five effect-site accessors are deliberately NOT here -- they stay in the parent, where the site-inventory census reads them by path.
@@ -434,6 +456,35 @@ effect_free = [
     "registration_checkout",
     "stage_record_paths",
     "trim_gitdir",
+]
+
+# Funnel primitive path/working-directory tables (`Primitive`, `ActedThrough`, `GitWorkingDirectory`) and reclaim/writer-proof value types. Pure data tables; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/primitives.rs"
+crate_path = "upstroke::workspace_manager::primitives"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "acted_through",
+    "git_working_dirs",
+]
+
+# Runtime refusal enums (`Refusal`, `NotAbsolute`), error conversions, and R18 repository-key / execution-root derivation. Pure formatting, SHA-256, and path arithmetic; forbids all three governed lints.
+[[module]]
+path = "src/workspace_manager/refusal.rs"
+crate_path = "upstroke::workspace_manager::refusal"
+funnel = [
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "execution_root_of",
+    "fmt",
+    "from",
+    "refuse_unplain_run_id",
+    "repo_key_v1",
 ]
 
 # The read-only residue classifier. `residue_classified_sites` keeps the `funnel` class the parent's row gave it -- it derives its answer from the frozen site enums and is reached as part of that surface -- and every other name here observes: no object is written, no ref moved, no index touched. The Git inspections it reads through are the parent's helpers, and so is every process start.
