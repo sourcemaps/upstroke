@@ -1277,6 +1277,13 @@ jobs:
                 fs.mkdirSync(dir, { recursive: true });
               }
 
+              const yarnRc = path.join(yarnWork, 'rehearsal.yarnrc');
+              fs.writeFileSync(
+                yarnRc,
+                `registry "${REGISTRY_URL}"\nignore-scripts true\n`,
+                'utf8'
+              );
+
               const yarnInstallRes = runExecutable(
                 process.execPath,
                 [
@@ -1290,6 +1297,8 @@ jobs:
                   yarnPrefix,
                   '--cache-folder',
                   yarnCache,
+                  '--use-yarnrc',
+                  yarnRc,
                   '--ignore-scripts',
                   '--registry',
                   REGISTRY_URL,
@@ -1298,6 +1307,8 @@ jobs:
                   cwd: yarnWork,
                   env: buildIsolatedEnv({
                     npm_config_userconfig: emptyNpmrc,
+                    yarn_registry: REGISTRY_URL,
+                    yarn_ignore_scripts: 'true',
                   }),
                 }
               );
@@ -1333,20 +1344,24 @@ jobs:
               fs.writeFileSync(path.join(bunWork, 'bunfig.toml'), bunfigContent, 'utf8');
               fs.writeFileSync(path.join(bunXdgConfig, '.bunfig.toml'), bunfigContent, 'utf8');
 
-              const bunInstallRes = runExecutable(bunExe, ['add', '-g', 'upstroke'], {
-                cwd: bunWork,
-                env: buildIsolatedEnv(
-                  {
-                    BUN_INSTALL: bunInstall,
-                    BUN_INSTALL_BIN: bunBinDir,
-                    BUN_INSTALL_GLOBAL_DIR: bunGlobalDir,
-                    BUN_INSTALL_CACHE_DIR: bunCache,
-                    XDG_CONFIG_HOME: bunXdgConfig,
-                    npm_config_userconfig: emptyNpmrc,
-                  },
-                  [bunBinDir]
-                ),
-              });
+              const bunInstallRes = runExecutable(
+                bunExe,
+                ['add', '-g', 'upstroke', '--registry', `${REGISTRY_URL}/`, '--ignore-scripts'],
+                {
+                  cwd: bunWork,
+                  env: buildIsolatedEnv(
+                    {
+                      BUN_INSTALL: bunInstall,
+                      BUN_INSTALL_BIN: bunBinDir,
+                      BUN_INSTALL_GLOBAL_DIR: bunGlobalDir,
+                      BUN_INSTALL_CACHE_DIR: bunCache,
+                      XDG_CONFIG_HOME: bunXdgConfig,
+                      npm_config_userconfig: emptyNpmrc,
+                    },
+                    [bunBinDir]
+                  ),
+                }
+              );
               assertSuccess('bun add -g upstroke', bunInstallRes);
 
               const bunBinPath = findInstalledUpstroke([bunBinDir, bunInstall], 'bun');
