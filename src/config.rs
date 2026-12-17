@@ -568,6 +568,34 @@ pub fn load_limits(
     )
 }
 
+/// Loads pool definitions from `pools_file` (or the default `~/.upstroke/pools.toml`
+/// when `None`), preserving exact file order without reading `./upstroke.toml` or
+/// machine-level `upstroke.toml`.
+///
+/// Returns an empty list when `pools_file` is `None` and the default pools file (or
+/// user home directory) does not exist.
+///
+/// # Errors
+///
+/// Returns [`UpstrokeError::Config`] or [`UpstrokeError::Io`] when an explicit
+/// `pools_file` is missing, unreadable, or malformed, or when the default pools file
+/// exists and cannot be read or parsed.
+pub fn load_pools(
+    pools_file: Option<&Path>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Pool>, UpstrokeError> {
+    load_pools_from_location(pools_location(pools_file), warnings)
+}
+
+fn load_pools_from_location(
+    location: Option<(PathBuf, bool)>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<Pool>, UpstrokeError> {
+    let snapshot = location.map(|(path, required)| snapshot_file(&path, required));
+    let has_adapter = |agent: &str| crate::agent::by_id(agent).is_some();
+    read_pools(snapshot.as_ref(), &has_adapter, warnings)
+}
+
 pub fn load_with(
     repo_config: Option<&Path>,
     discover_in: &Path,
@@ -1734,6 +1762,99 @@ mod tests {
             assert_eq!(cfg.pools.len(), 1, "one pool in the fixture");
             cfg.pools.remove(0)
         })
+    }
+
+    #[test]
+    fn load_pools_reads_only_pools_file_in_order_and_ignores_repo_config() {
+        let root = tree("config-load-pools");
+        let dir = root.path();
+
+        // Plant an invalid upstroke.toml beside pools.toml; load_pools must ignore
+        // both repository ./upstroke.toml and machine-level upstroke.toml.
+        fs::write(dir.join("upstroke.toml"), "this is = [not valid toml\n")
+            .expect("invalid sibling upstroke.toml");
+
+        let pools_path = dir.join("pools.toml");
+        fs::write(
+            &pools_path,
+            "\
+[pools.zeta]
+kind = \"subscription-window\"
+agent = \"claude-code\"
+profile = \"/profiles/zeta\"
+
+[pools.alpha]
+kind = \"credits\"
+agent = \"copilot\"
+
+[pools.mid]
+kind = \"api-key\"
+agent = \"unknown-agent\"
+",
+        )
+        .expect("pools file");
+
+        let mut warnings = Vec::new();
+        let pools = load_pools(Some(&pools_path), &mut warnings).expect("load_pools succeeds");
+        let names: Vec<&str> = pools.iter().map(|pool| pool.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["zeta", "alpha", "mid"],
+            "pools must stay in exact pools.toml entry order"
+        );
+        assert_eq!(pools[0].profile.as_deref(), Some("/profiles/zeta"));
+        assert!(pools[0].usable);
+        assert!(pools[1].usable);
+        assert!(!pools[2].usable, "unknown agent marks pool unusable");
+
+        // Missing explicit --pools fails closed.
+        let missing_explicit = dir.join("missing-pools.toml");
+        let mut missing_warnings = Vec::new();
+        let err = load_pools(Some(&missing_explicit), &mut missing_warnings)
+            .expect_err("missing explicit --pools must fail closed");
+        assert!(
+            matches!(err, UpstrokeError::Config { .. })
+                && err.to_string().contains("pools file not found"),
+            "unexpected error for missing explicit --pools: {err}"
+        );
+
+        // Malformed explicit --pools fails closed.
+        let malformed_path = dir.join("malformed-pools.toml");
+        fs::write(&malformed_path, "[pools.bad\n").expect("malformed pools file");
+        let mut bad_warnings = Vec::new();
+        let bad = load_pools(Some(&malformed_path), &mut bad_warnings)
+            .expect_err("malformed explicit --pools must fail closed");
+        assert!(
+            matches!(bad, UpstrokeError::Config { .. }),
+            "unexpected error for malformed pools: {bad}"
+        );
+
+        // Default location is optional: missing default file or missing home returns empty.
+        assert!(
+            pools_location(None).is_none_or(|(_, required)| !required),
+            "default pools location must be optional"
+        );
+        let mut absent_default_warnings = Vec::new();
+        let absent_default = load_pools_from_location(
+            Some((dir.join("absent-default-pools.toml"), false)),
+            &mut absent_default_warnings,
+        )
+        .expect("missing default pools.toml must return empty");
+        assert!(absent_default.is_empty());
+        assert!(absent_default_warnings.is_empty());
+
+        let mut no_home_warnings = Vec::new();
+        let no_home = load_pools_from_location(None, &mut no_home_warnings)
+            .expect("absent home directory must return empty");
+        assert!(no_home.is_empty());
+        assert!(no_home_warnings.is_empty());
+
+        if discovered_pools_path().is_none_or(|path| !path.exists()) {
+            let mut default_warnings = Vec::new();
+            let default_pools =
+                load_pools(None, &mut default_warnings).expect("missing default pools returns ok");
+            assert!(default_pools.is_empty());
+        }
     }
 
     const API_POOL: &str = "[pools.api]\nkind = \"api-key\"\nagent = \"claude-code\"\n";

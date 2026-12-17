@@ -8260,6 +8260,11 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
             "PrivateHooksDir::create(",
             "run_git_with_private_hooks",
         ),
+        (
+            "src/capacity_serve.rs",
+            "builder.create(",
+            "create_private_serve_dir",
+        ),
         ("src/workspace.rs", "builder.create(", "create_private_dir"),
     ]
     .into_iter()
