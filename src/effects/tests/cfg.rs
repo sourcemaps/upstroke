@@ -812,7 +812,14 @@ fn scan_file(
                 i = decl.after;
                 continue;
             }
-            if item_has_block(bytes, i) {
+            if starts_with_mod_keyword(&blanked, i) {
+                unreadable.push(format!(
+                    "{path}:{}: `#[cfg({})]` guards a `mod` declaration whose target this census \
+                     cannot resolve, so the guard on that module is unaccounted for",
+                    line_of(at),
+                    effective.render()
+                ));
+            } else if item_has_block(bytes, i) {
                 item_scopes.push((depth, effective));
             }
         } else if let Some(decl) = module_decl {
@@ -1002,6 +1009,37 @@ fn module_at(text: &str, at: usize) -> Option<ModuleDecl> {
             after: terminator + 1,
         }),
         _ => None,
+    }
+}
+
+fn starts_with_mod_keyword(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    loop {
+        cursor = skip_ws(bytes, cursor);
+        if bytes.get(cursor) == Some(&b'$') {
+            if let Some(meta) = word_at(text, cursor + 1) {
+                cursor = meta.end;
+                continue;
+            }
+            return false;
+        }
+        let Some(token) = word_at(text, cursor) else {
+            return false;
+        };
+        if !token.raw && token.text == "pub" {
+            let after_pub = skip_ws(bytes, token.end);
+            cursor = if bytes.get(after_pub) == Some(&b'(') {
+                match balanced(bytes, after_pub, b'(', b')') {
+                    Some(close) => close + 1,
+                    None => return false,
+                }
+            } else {
+                after_pub
+            };
+            continue;
+        }
+        return !token.raw && token.text == "mod";
     }
 }
 

@@ -1089,10 +1089,10 @@ pub(super) fn the_cfg_census_evaluates_effective_predicates_against_the_valuatio
         .iter()
         .filter(|site| site.form == CfgForm::Gate)
         .collect();
+    let written_gates = gates.iter().filter(|site| !site.written.is_empty()).count();
     assert!(
-        real > 30 && gates.len() > CFG_GATE_FLOOR,
-        "the control was scanned inside a truncated domain: {real} files, {} gates",
-        gates.len()
+        real > 30 && written_gates > CFG_GATE_FLOOR,
+        "the control was scanned inside a truncated domain: {real} files, {written_gates} written gates"
     );
 
     let injected: Vec<&CfgSite> = sites.iter().filter(|site| site.path == fixture).collect();
@@ -1167,11 +1167,11 @@ pub(super) fn every_platform_this_crate_configures_for_has_a_clippy_gate_the_agg
         .iter()
         .filter(|site| site.form == CfgForm::Gate)
         .collect();
+    let written_gates = gates.iter().filter(|site| !site.written.is_empty()).count();
     assert!(
-        gates.len() > CFG_GATE_FLOOR,
-        "only {} gating cfg attribute(s) found across {} files; the census is reading the \
-         wrong shape",
-        gates.len(),
+        written_gates > CFG_GATE_FLOOR,
+        "only {written_gates} gating cfg attribute(s) found across {} files; the census is \
+         reading the wrong shape",
         sources.len()
     );
     assert!(
@@ -1298,6 +1298,7 @@ pub(super) fn cfg_regions_propagates_inherited_guards_through_unattributed_child
                 "mod unix_helper;\n",
                 "pub mod plain_child;\n",
                 "pub(super) mod nested_parent;\n",
+                "mod inner_cfg_child;\n",
                 "#[cfg(test)]\n",
                 "mod explicit_child;\n",
                 "pub(crate) mod inline_holder {\n",
@@ -1333,6 +1334,14 @@ pub(super) fn cfg_regions_propagates_inherited_guards_through_unattributed_child
         (
             "fixtures/pkg/tests/nested_parent/leaf.rs".to_owned(),
             "fn two_unattributed_hops_down() {}\n".to_owned(),
+        ),
+        (
+            "fixtures/pkg/tests/inner_cfg_child.rs".to_owned(),
+            "#![cfg(unix)]\nmod inner_cfg_leaf;\n".to_owned(),
+        ),
+        (
+            "fixtures/pkg/tests/inner_cfg_child/inner_cfg_leaf.rs".to_owned(),
+            "fn leaf_under_inner_cfg() {}\n".to_owned(),
         ),
         (
             "fixtures/pkg/tests/explicit_child.rs".to_owned(),
@@ -1393,6 +1402,23 @@ pub(super) fn cfg_regions_propagates_inherited_guards_through_unattributed_child
         .expect("readiness inner #[cfg(unix)] site");
     assert_eq!(readiness_inner.rendered, "all(test, unix)");
 
+    // Inner `#![cfg(unix)]` emits a gate site conjoined with the inherited file guard
+    // and propagates `all(test, unix)` to its own unattributed child module.
+    let inner_cfg_site = gates
+        .iter()
+        .find(|site| site.path == "fixtures/pkg/tests/inner_cfg_child.rs" && site.written == "unix")
+        .expect("inner_cfg_child #![cfg(unix)] site");
+    assert_eq!(inner_cfg_site.line, 1);
+    assert_eq!(inner_cfg_site.rendered, "all(test, unix)");
+    let inner_cfg_leaf_site = gates
+        .iter()
+        .find(|site| {
+            site.path == "fixtures/pkg/tests/inner_cfg_child/inner_cfg_leaf.rs"
+                && site.written.is_empty()
+        })
+        .expect("inner_cfg_leaf file-level gate");
+    assert_eq!(inner_cfg_leaf_site.rendered, "all(test, unix)");
+
     // Every child — including files with ZERO inner `#[cfg(...)]` attributes,
     // multi-hop unattributed children, inline-module children, and all 12 split
     // submodules — gets a file-level `test` gate and enters `under_a_file_guard`.
@@ -1412,6 +1438,8 @@ pub(super) fn cfg_regions_propagates_inherited_guards_through_unattributed_child
         "fixtures/pkg/tests/plain_child.rs".to_owned(),
         "fixtures/pkg/tests/nested_parent.rs".to_owned(),
         "fixtures/pkg/tests/nested_parent/leaf.rs".to_owned(),
+        "fixtures/pkg/tests/inner_cfg_child.rs".to_owned(),
+        "fixtures/pkg/tests/inner_cfg_child/inner_cfg_leaf.rs".to_owned(),
         "fixtures/pkg/tests/explicit_child.rs".to_owned(),
         "fixtures/pkg/tests/inline_holder/inline_child.rs".to_owned(),
         "fixtures/pkg/test_support/readiness.rs".to_owned(),
@@ -1434,55 +1462,119 @@ pub(super) fn cfg_regions_propagates_inherited_guards_through_unattributed_child
         "parent module is not test-only and must not receive a file-level `test` guard"
     );
 
-    // Live-tree regression for PR #622: augment the real scanned sources in memory
-    // with 12 unattributed submodules declared under `src/engine/tests.rs` (zero inner
-    // `#[cfg(...)]` attributes) and verify all 12 receive file-level `test` guards and
-    // raise `under_a_file_guard` past `WHOLE_FILE_TEST_MODULES.len() + 12`.
-    let mut live_plus_12 = scanned_sources();
-    let (_, engine_tests) = live_plus_12
+    // Measure the live tree baseline before simulating PR #622 and unattributed child
+    // splits under `src/engine/tests.rs` so delta assertions cannot pass by slack.
+    let base_sources = scanned_sources();
+    let (base_sites, base_unreadable) = cfg_regions(&base_sources);
+    assert!(
+        base_unreadable.is_empty(),
+        "unmodified live tree produced unreadable errors: {base_unreadable:#?}"
+    );
+    let base_file_guarded: BTreeSet<&str> = base_sites
+        .iter()
+        .filter(|site| {
+            site.form == CfgForm::Gate && site.written.is_empty() && site.pred.entails_test()
+        })
+        .map(|site| site.path.as_str())
+        .collect();
+
+    // Live-tree regression matching PR #622's exact shape: 12 `#[cfg(test)] mod ...;`
+    // submodules declared in `src/engine/tests.rs` (8 carrying an inner `#[cfg(unix)]`
+    // and 4 carrying zero inner `#[cfg(...)]` attributes), plus 2 unattributed `mod ...;`
+    // submodules (1 with inner `#[cfg(unix)]`, 1 with zero inner `#[cfg(...)]`).
+    let mut live_augmented = base_sources.clone();
+    let (_, engine_tests) = live_augmented
         .iter_mut()
         .find(|(path, _)| path == "src/engine/tests.rs")
         .expect("src/engine/tests.rs is in the scanned domain");
-    let mut added_paths = Vec::with_capacity(12);
+    let mut pr622_with_inner = Vec::with_capacity(8);
+    let mut pr622_without_inner = Vec::with_capacity(4);
     for index in 1..=12 {
-        let name = format!("sim_unattributed_sub_{index:02}");
-        engine_tests.push_str(&format!("\nmod {name};\n"));
-        added_paths.push(format!("src/engine/tests/{name}.rs"));
+        let name = format!("sim_pr622_sub_{index:02}");
+        engine_tests.push_str(&format!("\n#[cfg(test)]\nmod {name};\n"));
+        let path = format!("src/engine/tests/{name}.rs");
+        if index <= 8 {
+            pr622_with_inner.push(path);
+        } else {
+            pr622_without_inner.push(path);
+        }
     }
-    for path in &added_paths {
-        live_plus_12.push((path.clone(), "fn simulated_test() {}\n".to_owned()));
+    let unattr_with_inner = "src/engine/tests/sim_unattributed_unix.rs".to_owned();
+    let unattr_plain = "src/engine/tests/sim_unattributed_plain.rs".to_owned();
+    engine_tests.push_str("\nmod sim_unattributed_unix;\nmod sim_unattributed_plain;\n");
+    for path in &pr622_with_inner {
+        live_augmented.push((
+            path.clone(),
+            "#[cfg(unix)]\nfn simulated_unix_test() {}\n".to_owned(),
+        ));
     }
-    let (live_sites, live_unreadable) = cfg_regions(&live_plus_12);
+    for path in &pr622_without_inner {
+        live_augmented.push((path.clone(), "fn simulated_plain_test() {}\n".to_owned()));
+    }
+    live_augmented.push((
+        unattr_with_inner.clone(),
+        "#[cfg(unix)]\nfn simulated_unattr_unix_test() {}\n".to_owned(),
+    ));
+    live_augmented.push((
+        unattr_plain.clone(),
+        "fn simulated_unattr_plain_test() {}\n".to_owned(),
+    ));
+
+    let (live_sites, live_unreadable) = cfg_regions(&live_augmented);
     assert!(
         live_unreadable.is_empty(),
-        "live tree plus 12 unattributed engine/tests submodules produced unreadable errors: \
+        "live tree plus simulated engine/tests submodules produced unreadable errors: \
          {live_unreadable:#?}"
     );
     let live_gates: Vec<&CfgSite> = live_sites
         .iter()
         .filter(|site| site.form == CfgForm::Gate)
         .collect();
-    let live_under_guard: BTreeSet<&str> = live_gates
-        .iter()
-        .filter(|site| site.pred.entails_test())
-        .map(|site| site.path.as_str())
-        .collect();
     let live_file_guarded: BTreeSet<&str> = live_gates
         .iter()
         .filter(|site| site.written.is_empty() && site.pred.entails_test())
         .map(|site| site.path.as_str())
         .collect();
-    assert!(
-        live_under_guard.len() >= WHOLE_FILE_TEST_MODULES.len() + added_paths.len(),
-        "expected at least {} test-guarded files with 12 added submodules, got {}",
-        WHOLE_FILE_TEST_MODULES.len() + added_paths.len(),
-        live_under_guard.len()
+    assert_eq!(
+        live_file_guarded.len(),
+        base_file_guarded.len() + 14,
+        "every simulated submodule (12 PR #622-shaped + 2 unattributed) must add an exact \
+         file-level `test` guard"
     );
-    for path in &added_paths {
+    for path in pr622_with_inner
+        .iter()
+        .chain(std::iter::once(&unattr_with_inner))
+    {
         assert!(
             live_file_guarded.contains(path.as_str()),
-            "simulated unattributed submodule `{path}` missed file-level `test` guard"
+            "simulated submodule `{path}` missed file-level `test` guard"
         );
+        let inner = live_gates
+            .iter()
+            .find(|site| site.path == *path && site.written == "unix")
+            .unwrap_or_else(|| panic!("expected inner `#[cfg(unix)]` site in `{path}`"));
+        assert_eq!(
+            inner.rendered, "all(test, unix)",
+            "`{path}` must flatten/inherit `test` onto inner `#[cfg(unix)]` rather than nesting \
+             `all(all(test, test), unix)` or dropping `test`"
+        );
+    }
+    for path in pr622_without_inner
+        .iter()
+        .chain(std::iter::once(&unattr_plain))
+    {
+        let file_sites: Vec<&&CfgSite> = live_gates
+            .iter()
+            .filter(|site| site.path == *path)
+            .collect();
+        assert_eq!(
+            file_sites.len(),
+            1,
+            "zero-inner-cfg submodule `{path}` should carry only its synthesized file-level gate"
+        );
+        assert_eq!(file_sites[0].line, 1);
+        assert_eq!(file_sites[0].written, "");
+        assert_eq!(file_sites[0].rendered, "test");
     }
 }
 
@@ -1502,11 +1594,15 @@ pub(super) fn cfg_regions_catches_uncompilable_platform_conflicts_through_unattr
         ),
         (
             "fixtures/plat/posix.rs".to_owned(),
-            "mod inner;\n".to_owned(),
+            "mod inner;\nmod inner_conflict;\n".to_owned(),
         ),
         (
             "fixtures/plat/posix/inner.rs".to_owned(),
             "#[cfg(windows)]\nfn impossible_under_unix_parent() {}\n".to_owned(),
+        ),
+        (
+            "fixtures/plat/posix/inner_conflict.rs".to_owned(),
+            "#![cfg(windows)]\nfn impossible_inner_cfg_under_unix_parent() {}\n".to_owned(),
         ),
         (
             "fixtures/plat/cleanup/scopes.rs".to_owned(),
@@ -1521,12 +1617,13 @@ pub(super) fn cfg_regions_catches_uncompilable_platform_conflicts_through_unattr
     );
     for path in [
         "fixtures/plat/posix/inner.rs",
+        "fixtures/plat/posix/inner_conflict.rs",
         "fixtures/plat/cleanup/scopes.rs",
     ] {
         let conflict = sites
             .iter()
             .find(|site| site.path == path && site.written == "windows")
-            .unwrap_or_else(|| panic!("expected `#[cfg(windows)]` site in `{path}`"));
+            .unwrap_or_else(|| panic!("expected `windows` gate site in `{path}`"));
         assert_eq!(
             conflict.rendered, "all(unix, windows)",
             "`{path}` must inherit `unix` from its ancestor and resolve `all(unix, windows)`"
@@ -1537,6 +1634,37 @@ pub(super) fn cfg_regions_catches_uncompilable_platform_conflicts_through_unattr
             conflict.rendered
         );
     }
+
+    // A guarded `mod` whose name comes from a macro metavariable cannot be resolved to a
+    // file and must be reported unreadable rather than silently dropping the guard; an
+    // unguarded macro matcher `(mod $n:ident)` remains readable.
+    for macro_source in [
+        "macro_rules! platform { ($name:ident) => { #[cfg(windows)] mod $name; }; }\n\
+         platform!(winonly);\n",
+        "macro_rules! platform { ($vis:vis $name:ident) => { #[cfg(windows)] $vis mod $name; }; }\n",
+    ] {
+        let macro_mod = vec![(
+            "fixtures/macro_mod/mod.rs".to_owned(),
+            macro_source.to_owned(),
+        )];
+        let (_, macro_unreadable) = cfg_regions(&macro_mod);
+        assert!(
+            macro_unreadable
+                .iter()
+                .any(|msg| msg.contains("guards a `mod` declaration")),
+            "macro-named guarded `mod` was dropped silently for {macro_source:?}: \
+             {macro_unreadable:#?}"
+        );
+    }
+    let unguarded_matcher = vec![(
+        "fixtures/macro_matcher/mod.rs".to_owned(),
+        "macro_rules! m { (mod $n:ident) => {}; }\n".to_owned(),
+    )];
+    let (_, matcher_unreadable) = cfg_regions(&unguarded_matcher);
+    assert!(
+        matcher_unreadable.is_empty(),
+        "unguarded macro matcher `(mod $n:ident)` must remain readable: {matcher_unreadable:#?}"
+    );
 
     // Cyclic module declarations (including through an unattributed back-edge) must be refused.
     let cyclic = vec![
