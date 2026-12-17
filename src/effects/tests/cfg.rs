@@ -939,6 +939,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "agent/antigravity/tests.rs",
         "agent/proc/test_support/readiness.rs",
         "agent/proc/tests.rs",
+        "capacity/evidence/tests.rs",
         "config/read/tests.rs",
         "config/tests/engine_and_runner.rs",
         "config/tests/layers.rs",
