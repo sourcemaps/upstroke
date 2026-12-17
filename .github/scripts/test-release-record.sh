@@ -1341,6 +1341,8 @@ release_assets_script = sys.argv[3]
 
 KEY_VAL_RE = re.compile(r'^(?:"([^"]+)"|\'([^\']+)\'|([A-Za-z0-9_.-]+)):(?:[ \t]+(.*)|[ \t]*)$')
 BLOCK_SCALAR_RE = re.compile(r'^[|>][+-]?$')
+YAML_MERGE_KEY_RE = re.compile(r'(?:^|[\s,{]|-\s+)(?:"<<"|\'<<\'|<<)\s*:')
+YAML_ALIAS_RE = re.compile(r"(?:^|[\s,\[:{])\*[A-Za-z0-9_-]+")
 PINNED_ACTION_RE = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}$')
 NEXTEST_ARCHIVE_CMD_RE = re.compile(r'(?:^|[\s"\'])nextest\s+archive\b')
 NEXTEST_RUN_CMD_RE = re.compile(r'(?:^|[\s"\'])nextest\s+run\b')
@@ -1360,43 +1362,31 @@ def strip_yaml_comment(text):
     s = text.strip()
     if not s:
         return ""
-    if s[0] == "'":
-        i = 1
-        while i < len(s):
-            if s[i] == "'":
+    in_single = False
+    in_double = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_single:
+            if ch == "'":
                 if i + 1 < len(s) and s[i + 1] == "'":
                     i += 2
                     continue
-                return s[: i + 1]
-            i += 1
-        return s
-    if s[0] == '"':
-        i = 1
-        while i < len(s):
-            if s[i] == "\\" and i + 1 < len(s):
-                i += 2
-                continue
-            if s[i] == '"':
-                return s[: i + 1]
-            i += 1
-        return s
-
-    in_single = False
-    in_double = False
-    for i, ch in enumerate(s):
-        if in_single:
-            if ch == "'":
                 in_single = False
         elif in_double:
-            if ch == '"' and (i == 0 or s[i - 1] != "\\"):
+            if ch == "\\" and i + 1 < len(s):
+                i += 2
+                continue
+            if ch == '"':
                 in_double = False
         else:
-            if ch == "'" and (i == 0 or s[i - 1] in (" ", "\t", "[", ",", ":", "(", "=")):
+            if ch == "'" and (i == 0 or s[i - 1] in (" ", "\t", "[", "{", ",", ":", "(", "=")):
                 in_single = True
             elif ch == '"':
                 in_double = True
             elif ch == "#" and (i == 0 or s[i - 1] in (" ", "\t")):
                 return s[:i].rstrip()
+        i += 1
     return s
 
 
@@ -1463,9 +1453,8 @@ def parse_inline_value(raw_val):
     return unquote_scalar(cleaned)
 
 
-def parse_workflow_yaml(path):
+def parse_workflow_yaml_text(raw_text, source_name="<memory>"):
     """Fail-closed pure-stdlib indentation/block parser for GitHub Actions YAML."""
-    raw_text = path.read_text(encoding="utf-8")
     raw_lines = raw_text.splitlines()
     n = len(raw_lines)
 
@@ -1473,7 +1462,7 @@ def parse_workflow_yaml(path):
         line = raw_lines[idx]
         stripped = line.lstrip(" ")
         if stripped.startswith("\t"):
-            raise ValueError(f"{path}:{idx + 1}: tab indentation is not permitted")
+            raise ValueError(f"{source_name}:{idx + 1}: tab indentation is not permitted")
         return len(line) - len(stripped)
 
     def next_sig(idx):
@@ -1508,7 +1497,7 @@ def parse_workflow_yaml(path):
     def parse_mapping_entry(entry_text, line_idx, key_indent, block_parent_indent):
         m = KEY_VAL_RE.match(entry_text)
         if not m:
-            raise ValueError(f"{path}:{line_idx + 1}: malformed YAML mapping entry: {entry_text!r}")
+            raise ValueError(f"{source_name}:{line_idx + 1}: malformed YAML mapping entry: {entry_text!r}")
         key = m.group(1) or m.group(2) or m.group(3)
         raw_val = (m.group(4) or "").strip()
         val_clean = strip_yaml_comment(raw_val)
@@ -1564,7 +1553,7 @@ def parse_workflow_yaml(path):
                             break
                         k2, v2, idx = parse_mapping_entry(sib, idx, item_indent, item_indent)
                         if k2 in mapping:
-                            raise ValueError(f"{path}:{idx}: duplicate YAML key {k2!r}")
+                            raise ValueError(f"{source_name}:{idx}: duplicate YAML key {k2!r}")
                         mapping[k2] = v2
                     items.append(mapping)
                 else:
@@ -1582,7 +1571,7 @@ def parse_workflow_yaml(path):
                 break
             k, v, idx = parse_mapping_entry(cur, idx, base, base)
             if k in mapping:
-                raise ValueError(f"{path}:{idx}: duplicate YAML key {k!r}")
+                raise ValueError(f"{source_name}:{idx}: duplicate YAML key {k!r}")
             mapping[k] = v
         return mapping, idx
 
@@ -1590,11 +1579,16 @@ def parse_workflow_yaml(path):
     remaining = next_sig(end_idx)
     if remaining != n:
         raise ValueError(
-            f"{path}:{remaining + 1}: YAML parser stopped before EOF at line {raw_lines[remaining]!r}"
+            f"{source_name}:{remaining + 1}: YAML parser stopped before EOF at line {raw_lines[remaining]!r}"
         )
     if not isinstance(parsed, dict):
-        raise ValueError(f"{path}: workflow root must be a YAML mapping")
+        raise ValueError(f"{source_name}: workflow root must be a YAML mapping")
     return parsed, raw_text
+
+
+def parse_workflow_yaml(path):
+    """Fail-closed pure-stdlib indentation/block parser for GitHub Actions YAML."""
+    return parse_workflow_yaml_text(path.read_text(encoding="utf-8"), str(path))
 
 
 def as_list(val):
@@ -2423,208 +2417,689 @@ def flatten_job_strings(obj):
     return out
 
 
-# 12. homebrew job invariants.
-hb_job = jobs.get("homebrew")
-check(isinstance(hb_job, dict), "release.yml missing 'homebrew' job")
-if isinstance(hb_job, dict):
-    hb_needs = set(as_list(hb_job.get("needs")))
-    check(
-        {"verify", "github-release"}.issubset(hb_needs),
-        f"homebrew job needs must contain 'verify' and 'github-release', got {as_list(hb_job.get('needs'))!r}",
-    )
-    check(
-        "crates-io" not in hb_needs and "winget-manifests" not in hb_needs,
-        f"homebrew job must run in parallel with crates-io and winget-manifests, got needs={as_list(hb_job.get('needs'))!r}",
-    )
-    check(
-        hb_job.get("permissions") == {"attestations": "read", "contents": "read"},
-        f"homebrew job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {hb_job.get('permissions')!r}",
-    )
-    hb_timeout = hb_job.get("timeout-minutes")
-    check(
-        hb_timeout is not None and str(hb_timeout).isdigit() and int(str(hb_timeout)) > 0,
-        f"homebrew job must set positive timeout-minutes, got {hb_timeout!r}",
-    )
-    hb_if = " ".join(str(hb_job.get("if") or "").split())
-    expected_hb_if = (
-        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
-        "vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
-    )
-    check(
-        hb_if == expected_hb_if,
-        f"homebrew job 'if' gate must equal {expected_hb_if!r}, got {hb_if!r}",
-    )
-    check(
-        hb_job.get("environment") == "homebrew",
-        f"homebrew job environment must equal 'homebrew', got {hb_job.get('environment')!r}",
-    )
-    hb_steps = [s for s in (hb_job.get("steps") or []) if isinstance(s, dict)]
-    hb_all_text = "\n".join(flatten_job_strings(hb_job))
-    hb_code_runs = "\n".join(
-        ln.split("#", 1)[0]
-        for s in hb_steps
-        if isinstance(s.get("run"), str)
-        for ln in s["run"].splitlines()
-    )
-    for required_tok in ("HOMEBREW_TAP_TOKEN", "sourcemaps/homebrew-tap"):
-        check(
-            required_tok in hb_all_text,
-            f"homebrew job must reference {required_tok!r}",
-        )
-    for required_run_tok in (
-        "packaging/homebrew/render-formula.py",
-        "ruby -c",
-        "gh release verify-asset",
-        ".github/scripts/validate-release-record.sh",
-        "http.https://github.com/.extraheader",
-        "repos/sourcemaps/homebrew-tap",
-        ".default_branch",
-        "head=sourcemaps:release/v",
-        '.head.repo.full_name == "sourcemaps/homebrew-tap"',
-        '--base "$default_branch"',
-    ):
-        check(
-            required_run_tok in hb_code_runs,
-            f"homebrew job run steps must reference {required_run_tok!r}",
-        )
-    check(
-        re.search(r"\bgh release verify\s", hb_code_runs) is not None,
-        "homebrew job run steps must invoke 'gh release verify'",
-    )
-    check(
-        re.search(r"\bgh\s+pr\s+list\b", hb_code_runs) is None,
-        "homebrew job run steps must not invoke 'gh pr list' (use owner-qualified same-repo pulls REST query)",
-    )
-    tap_checkouts = [
-        s for s in hb_steps
-        if str(s.get("uses", "")).startswith("actions/checkout@")
-        and isinstance(s.get("with"), dict)
-        and s["with"].get("repository") == "sourcemaps/homebrew-tap"
-    ]
-    check(
-        len(tap_checkouts) == 1,
-        f"homebrew job must check out sourcemaps/homebrew-tap via actions/checkout, found {len(tap_checkouts)}",
-    )
-    for s in hb_steps:
-        if "uses" in s:
-            check(
-                str(s["uses"]).startswith("actions/checkout@"),
-                f"homebrew job must not use third-party actions, found {s['uses']!r}",
-            )
+def check_d3b_release_invariants(rel_dict, rel_raw_text):
+    d3b_errors = []
 
-# 13. winget-manifests job invariants.
-wg_job = jobs.get("winget-manifests")
-check(isinstance(wg_job, dict), "release.yml missing 'winget-manifests' job")
-if isinstance(wg_job, dict):
-    wg_needs = set(as_list(wg_job.get("needs")))
-    check(
-        {"verify", "github-release"}.issubset(wg_needs),
-        f"winget-manifests job needs must contain 'verify' and 'github-release', got {as_list(wg_job.get('needs'))!r}",
+    def d3b_check(cond, msg):
+        if not cond:
+            d3b_errors.append(msg)
+
+    # Workflow-level env: strict pin & secretless / alias guard
+    # (PR619-WINGET-SECRETLESS-GATE-MISSES-WORKFLOW-ENV).
+    expected_rel_env = {"CARGO_TERM_COLOR": "always", "RUSTFLAGS": "-D warnings"}
+    d3b_env = rel_dict.get("env") if isinstance(rel_dict, dict) else None
+    d3b_check(
+        d3b_env == expected_rel_env,
+        f"release.yml workflow-level 'env' must equal {expected_rel_env!r}, got {d3b_env!r}",
     )
-    check(
-        "crates-io" not in wg_needs and "homebrew" not in wg_needs,
-        f"winget-manifests job must run in parallel with crates-io and homebrew, got needs={as_list(wg_job.get('needs'))!r}",
+    d3b_check(
+        re.search(r"\bsecrets\b", "\n".join(flatten_job_strings(d3b_env)), re.IGNORECASE) is None,
+        "release.yml workflow-level 'env' must contain zero 'secrets' references",
     )
-    check(
-        wg_job.get("permissions") == {"attestations": "read", "contents": "read"},
-        f"winget-manifests job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {wg_job.get('permissions')!r}",
-    )
-    wg_timeout = wg_job.get("timeout-minutes")
-    check(
-        wg_timeout is not None and str(wg_timeout).isdigit() and int(str(wg_timeout)) > 0,
-        f"winget-manifests job must set positive timeout-minutes, got {wg_timeout!r}",
-    )
-    wg_if = " ".join(str(wg_job.get("if") or "").split())
-    expected_wg_if = (
-        "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
-        "vars.UPSTROKE_WINGET_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
-    )
-    check(
-        wg_if == expected_wg_if,
-        f"winget-manifests job 'if' gate must equal {expected_wg_if!r}, got {wg_if!r}",
-    )
-    check(
-        "environment" not in wg_job,
-        f"winget-manifests job must not declare an 'environment' key, got {wg_job.get('environment')!r}",
-    )
-    wg_all_text = "\n".join(flatten_job_strings(wg_job))
-    check(
-        re.search(r"\bsecrets\b", wg_all_text, re.IGNORECASE) is None,
-        "winget-manifests job must contain zero 'secrets' references",
-    )
-    wg_raw_lines = []
-    in_wg_raw = False
-    for raw_ln in rel_raw.splitlines():
-        if not in_wg_raw:
-            if re.match(r"^  winget-manifests:\s*(?:#.*)?$", raw_ln):
-                in_wg_raw = True
-                wg_raw_lines.append(raw_ln)
+    top_env_raw_lines = []
+    in_top_env = False
+    for raw_ln in rel_raw_text.splitlines():
+        if not in_top_env:
+            if re.match(r"^env:\s*(?:#.*)?$", raw_ln):
+                in_top_env = True
+                top_env_raw_lines.append(raw_ln)
             continue
         stripped = raw_ln.lstrip(" ")
         if stripped and not stripped.startswith("#"):
-            if len(raw_ln) - len(stripped) < 4:
+            if len(raw_ln) - len(stripped) == 0:
                 break
-        wg_raw_lines.append(raw_ln)
-    wg_raw_text = "\n".join(wg_raw_lines)
-    check(
-        bool(wg_raw_lines) and "actions/upload-artifact@" in wg_raw_text,
-        "winget-manifests raw YAML block extraction must cover 'actions/upload-artifact@'",
+        top_env_raw_lines.append(raw_ln)
+    top_env_raw_text = "\n".join(top_env_raw_lines)
+    d3b_check(
+        bool(top_env_raw_lines)
+        and "CARGO_TERM_COLOR" in top_env_raw_text
+        and "RUSTFLAGS" in top_env_raw_text,
+        "release.yml top-level raw 'env' block extraction must cover 'CARGO_TERM_COLOR' and 'RUSTFLAGS'",
     )
-    check(
-        bool(wg_raw_lines) and re.search(r"\bsecrets\b", wg_raw_text, re.IGNORECASE) is None,
+    d3b_check(
+        bool(top_env_raw_lines)
+        and re.search(r"\bsecrets\b", top_env_raw_text, re.IGNORECASE) is None,
+        "release.yml top-level raw 'env' block must contain zero 'secrets' references",
+    )
+    for env_ln in top_env_raw_lines[1:]:
+        env_stripped = env_ln.strip()
+        if not env_stripped or env_stripped.startswith("#"):
+            continue
+        code_ln = strip_yaml_comment(env_stripped)
+        d3b_check(
+            YAML_MERGE_KEY_RE.search(code_ln) is None,
+            f"release.yml top-level raw 'env' block must not use YAML merge keys: {env_ln!r}",
+        )
+        d3b_check(
+            YAML_ALIAS_RE.search(code_ln) is None,
+            f"release.yml top-level raw 'env' block must not use YAML aliases: {env_ln!r}",
+        )
+
+    d3b_jobs = rel_dict.get("jobs") if isinstance(rel_dict, dict) else {}
+    if not isinstance(d3b_jobs, dict):
+        d3b_jobs = {}
+
+    # 12. homebrew job invariants.
+    hb_job = d3b_jobs.get("homebrew")
+    d3b_check(isinstance(hb_job, dict), "release.yml missing 'homebrew' job")
+    if isinstance(hb_job, dict):
+        hb_needs = set(as_list(hb_job.get("needs")))
+        d3b_check(
+            {"verify", "github-release"}.issubset(hb_needs),
+            f"homebrew job needs must contain 'verify' and 'github-release', got {as_list(hb_job.get('needs'))!r}",
+        )
+        d3b_check(
+            "crates-io" not in hb_needs and "winget-manifests" not in hb_needs,
+            f"homebrew job must run in parallel with crates-io and winget-manifests, got needs={as_list(hb_job.get('needs'))!r}",
+        )
+        d3b_check(
+            hb_job.get("permissions") == {"attestations": "read", "contents": "read"},
+            f"homebrew job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {hb_job.get('permissions')!r}",
+        )
+        hb_timeout = hb_job.get("timeout-minutes")
+        d3b_check(
+            hb_timeout is not None and str(hb_timeout).isdigit() and int(str(hb_timeout)) > 0,
+            f"homebrew job must set positive timeout-minutes, got {hb_timeout!r}",
+        )
+        hb_if = " ".join(str(hb_job.get("if") or "").split())
+        expected_hb_if = (
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+            "vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
+        )
+        d3b_check(
+            hb_if == expected_hb_if,
+            f"homebrew job 'if' gate must equal {expected_hb_if!r}, got {hb_if!r}",
+        )
+        d3b_check(
+            hb_job.get("environment") == "homebrew",
+            f"homebrew job environment must equal 'homebrew', got {hb_job.get('environment')!r}",
+        )
+        hb_steps = [s for s in (hb_job.get("steps") or []) if isinstance(s, dict)]
+        hb_all_text = "\n".join(flatten_job_strings(hb_job))
+        hb_code_runs = "\n".join(
+            ln.split("#", 1)[0]
+            for s in hb_steps
+            if isinstance(s.get("run"), str)
+            for ln in s["run"].splitlines()
+        )
+        for required_tok in ("HOMEBREW_TAP_TOKEN", "sourcemaps/homebrew-tap"):
+            d3b_check(
+                required_tok in hb_all_text,
+                f"homebrew job must reference {required_tok!r}",
+            )
+        for required_run_tok in (
+            "packaging/homebrew/render-formula.py",
+            "ruby -c",
+            "gh release verify-asset",
+            ".github/scripts/validate-release-record.sh",
+            "http.https://github.com/.extraheader",
+            "repos/sourcemaps/homebrew-tap",
+            ".default_branch",
+            "head=sourcemaps:release/v",
+            '.head.repo.full_name == "sourcemaps/homebrew-tap"',
+            '--base "$default_branch"',
+        ):
+            d3b_check(
+                required_run_tok in hb_code_runs,
+                f"homebrew job run steps must reference {required_run_tok!r}",
+            )
+        d3b_check(
+            re.search(r"\bgh release verify\s", hb_code_runs) is not None,
+            "homebrew job run steps must invoke 'gh release verify'",
+        )
+        d3b_check(
+            re.search(r"\bgh\s+pr\s+list\b", hb_code_runs) is None,
+            "homebrew job run steps must not invoke 'gh pr list' (use owner-qualified same-repo pulls REST query)",
+        )
+        tap_checkouts = [
+            s for s in hb_steps
+            if str(s.get("uses", "")).startswith("actions/checkout@")
+            and isinstance(s.get("with"), dict)
+            and s["with"].get("repository") == "sourcemaps/homebrew-tap"
+        ]
+        d3b_check(
+            len(tap_checkouts) == 1,
+            f"homebrew job must check out sourcemaps/homebrew-tap via actions/checkout, found {len(tap_checkouts)}",
+        )
+        for s in hb_steps:
+            if "uses" in s:
+                d3b_check(
+                    str(s["uses"]).startswith("actions/checkout@"),
+                    f"homebrew job must not use third-party actions, found {s['uses']!r}",
+                )
+
+    # 13. winget-manifests job invariants.
+    wg_job = d3b_jobs.get("winget-manifests")
+    d3b_check(isinstance(wg_job, dict), "release.yml missing 'winget-manifests' job")
+    if isinstance(wg_job, dict):
+        wg_needs = set(as_list(wg_job.get("needs")))
+        d3b_check(
+            {"verify", "github-release"}.issubset(wg_needs),
+            f"winget-manifests job needs must contain 'verify' and 'github-release', got {as_list(wg_job.get('needs'))!r}",
+        )
+        d3b_check(
+            "crates-io" not in wg_needs and "homebrew" not in wg_needs,
+            f"winget-manifests job must run in parallel with crates-io and homebrew, got needs={as_list(wg_job.get('needs'))!r}",
+        )
+        d3b_check(
+            wg_job.get("permissions") == {"attestations": "read", "contents": "read"},
+            f"winget-manifests job permissions must equal {{'attestations': 'read', 'contents': 'read'}}, got {wg_job.get('permissions')!r}",
+        )
+        wg_timeout = wg_job.get("timeout-minutes")
+        d3b_check(
+            wg_timeout is not None and str(wg_timeout).isdigit() and int(str(wg_timeout)) > 0,
+            f"winget-manifests job must set positive timeout-minutes, got {wg_timeout!r}",
+        )
+        wg_if = " ".join(str(wg_job.get("if") or "").split())
+        expected_wg_if = (
+            "github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && "
+            "vars.UPSTROKE_WINGET_PUBLISH == 'true' && !contains(needs.verify.outputs.version, '-')"
+        )
+        d3b_check(
+            wg_if == expected_wg_if,
+            f"winget-manifests job 'if' gate must equal {expected_wg_if!r}, got {wg_if!r}",
+        )
+        d3b_check(
+            "environment" not in wg_job,
+            f"winget-manifests job must not declare an 'environment' key, got {wg_job.get('environment')!r}",
+        )
+        wg_all_text = "\n".join(flatten_job_strings(wg_job))
+        d3b_check(
+            re.search(r"\bsecrets\b", wg_all_text, re.IGNORECASE) is None,
+            "winget-manifests job must contain zero 'secrets' references",
+        )
+        wg_raw_lines = []
+        in_wg_raw = False
+        for raw_ln in rel_raw_text.splitlines():
+            if not in_wg_raw:
+                if re.match(r"^  winget-manifests:\s*(?:#.*)?$", raw_ln):
+                    in_wg_raw = True
+                    wg_raw_lines.append(raw_ln)
+                continue
+            stripped = raw_ln.lstrip(" ")
+            if stripped and not stripped.startswith("#"):
+                if len(raw_ln) - len(stripped) <= 2:
+                    break
+            wg_raw_lines.append(raw_ln)
+        wg_raw_text = "\n".join(wg_raw_lines)
+        d3b_check(
+            bool(wg_raw_lines) and "actions/upload-artifact@" in wg_raw_text,
+            "winget-manifests raw YAML block extraction must cover 'actions/upload-artifact@'",
+        )
+        d3b_check(
+            bool(wg_raw_lines) and re.search(r"\bsecrets\b", wg_raw_text, re.IGNORECASE) is None,
+            "winget-manifests raw YAML block must contain zero 'secrets' references",
+        )
+        block_scalar_indent = None
+        for wg_ln in wg_raw_lines[1:]:
+            stripped = wg_ln.lstrip(" ")
+            indent = len(wg_ln) - len(stripped)
+            if block_scalar_indent is not None:
+                if stripped == "" or indent > block_scalar_indent:
+                    continue
+                block_scalar_indent = None
+            if stripped == "" or stripped.startswith("#"):
+                continue
+            code_ln = strip_yaml_comment(stripped)
+            d3b_check(
+                YAML_MERGE_KEY_RE.search(code_ln) is None,
+                f"winget-manifests raw YAML block must not use YAML merge keys: {wg_ln!r}",
+            )
+            d3b_check(
+                YAML_ALIAS_RE.search(code_ln) is None,
+                f"winget-manifests raw YAML block must not use YAML aliases: {wg_ln!r}",
+            )
+            kv_candidate = code_ln[2:].lstrip(" ") if code_ln.startswith("- ") else code_ln
+            m_kv = KEY_VAL_RE.match(kv_candidate)
+            if m_kv and BLOCK_SCALAR_RE.fullmatch((m_kv.group(4) or "").strip()):
+                block_scalar_indent = (
+                    indent + (len(code_ln) - len(kv_candidate))
+                    if code_ln.startswith("- ")
+                    else indent
+                )
+        wg_steps = [s for s in (wg_job.get("steps") or []) if isinstance(s, dict)]
+        wg_code_runs = "\n".join(
+            ln.split("#", 1)[0]
+            for s in wg_steps
+            if isinstance(s.get("run"), str)
+            for ln in s["run"].splitlines()
+        )
+        d3b_check(
+            "winget-manifests-v" in wg_all_text,
+            "winget-manifests job must reference 'winget-manifests-v' artifact name",
+        )
+        for required_run_tok in (
+            "packaging/winget/render-manifests.py",
+            "GITHUB_STEP_SUMMARY",
+            "winget validate",
+            "gh release verify-asset",
+            ".github/scripts/validate-release-record.sh",
+        ):
+            d3b_check(
+                required_run_tok in wg_code_runs,
+                f"winget-manifests job run steps must reference {required_run_tok!r}",
+            )
+        d3b_check(
+            re.search(r"\bgh release verify\s", wg_code_runs) is not None,
+            "winget-manifests job run steps must invoke 'gh release verify'",
+        )
+        for s in wg_steps:
+            if "uses" in s:
+                wg_uses = str(s["uses"])
+                d3b_check(
+                    wg_uses.startswith(("actions/checkout@", "actions/upload-artifact@")),
+                    f"winget-manifests job must only use actions/checkout@ or actions/upload-artifact@, found {s['uses']!r}",
+                )
+        wg_uploads = [
+            s for s in wg_steps
+            if str(s.get("uses", "")).startswith("actions/upload-artifact@")
+        ]
+        d3b_check(
+            len(wg_uploads) == 1,
+            f"winget-manifests job must have exactly 1 actions/upload-artifact step, found {len(wg_uploads)}",
+        )
+        if len(wg_uploads) == 1:
+            wg_up_with = wg_uploads[0].get("with") or {}
+            d3b_check(
+                str(wg_up_with.get("name", "")).startswith("winget-manifests-v"),
+                f"winget-manifests upload-artifact name must start with 'winget-manifests-v', got {wg_up_with.get('name')!r}",
+            )
+            d3b_check(
+                str(wg_up_with.get("if-no-files-found", "")) == "error",
+                f"winget-manifests upload-artifact must set if-no-files-found: error, got {wg_up_with.get('if-no-files-found')!r}",
+            )
+
+    return d3b_errors
+
+
+def run_d3b_negative_controls(rel_dict, rel_raw_text):
+    """Deterministic in-memory mutation tests for D3b invariants
+    (PR619-GATE-REPAIRS-HAVE-NO-NEGATIVE-CONTROL).
+    """
+    nc_errors = []
+
+    def replace_once(src, old, new, case_name):
+        count = src.count(old)
+        if count != 1:
+            nc_errors.append(
+                f"negative control {case_name!r}: expected exactly 1 occurrence of target anchor, found {count}"
+            )
+            return None
+        mutated = src.replace(old, new, 1)
+        if mutated == src:
+            nc_errors.append(f"negative control {case_name!r}: mutation was a no-op")
+            return None
+        return mutated
+
+    def assert_d3b_rejects(case_name, mut_raw, *expected_substrings):
+        if mut_raw is None:
+            return
+        if mut_raw == rel_raw_text:
+            nc_errors.append(f"negative control {case_name!r}: mutated text equals original")
+            return
+        try:
+            mut_rel, _ = parse_workflow_yaml_text(mut_raw, f"<negative-control:{case_name}>")
+        except Exception as exc:
+            nc_errors.append(
+                f"negative control {case_name!r}: mutated workflow failed to parse: {exc}"
+            )
+            return
+        got_errors = check_d3b_release_invariants(mut_rel, mut_raw)
+        if not got_errors:
+            nc_errors.append(
+                f"negative control {case_name!r}: expected D3b invariant failure, but check passed"
+            )
+            return
+        joined = "\n".join(got_errors)
+        for needle in expected_substrings:
+            if needle not in joined:
+                nc_errors.append(
+                    f"negative control {case_name!r}: expected diagnostic containing {needle!r}, got {got_errors!r}"
+                )
+
+    wg_render_env_anchor = (
+        "      - name: Render winget manifests\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          RELEASE_VERSION: ${{ needs.verify.outputs.version }}\n"
+    )
+    wg_summary_step_anchor = (
+        "      - name: Write local winget submission instructions\n"
+        "        shell: bash\n"
+        "        env:\n"
+        "          RELEASE_VERSION: ${{ needs.verify.outputs.version }}\n"
+    )
+    top_env_anchor = (
+        "env:\n"
+        "  CARGO_TERM_COLOR: always\n"
+        "  RUSTFLAGS: -D warnings\n"
+    )
+
+    # 1. homebrew missing attestations: read.
+    assert_d3b_rejects(
+        "homebrew-missing-attestations-read",
+        replace_once(
+            rel_raw_text,
+            (
+                "    permissions:\n"
+                "      attestations: read\n"
+                "      contents: read\n"
+                "    environment: homebrew\n"
+            ),
+            (
+                "    permissions:\n"
+                "      contents: read\n"
+                "    environment: homebrew\n"
+            ),
+            "homebrew-missing-attestations-read",
+        ),
+        "homebrew job permissions",
+    )
+
+    # 2. winget-manifests missing attestations: read.
+    assert_d3b_rejects(
+        "winget-missing-attestations-read",
+        replace_once(
+            rel_raw_text,
+            (
+                "    permissions:\n"
+                "      attestations: read\n"
+                "      contents: read\n"
+                "    steps:\n"
+                "      - name: Checkout sourcemaps/upstroke\n"
+            ),
+            (
+                "    permissions:\n"
+                "      contents: read\n"
+                "    steps:\n"
+                "      - name: Checkout sourcemaps/upstroke\n"
+            ),
+            "winget-missing-attestations-read",
+        ),
+        "winget-manifests job permissions",
+    )
+
+    # 3. homebrew fork-PR lookup escapes (3 distinct cases).
+    assert_d3b_rejects(
+        "homebrew-inject-gh-pr-list",
+        replace_once(
+            rel_raw_text,
+            '          existing_pr="$(gh api --paginate --slurp \\\n',
+            (
+                '          gh pr list --repo sourcemaps/homebrew-tap --head "release/v${RELEASE_VERSION}"\n'
+                '          existing_pr="$(gh api --paginate --slurp \\\n'
+            ),
+            "homebrew-inject-gh-pr-list",
+        ),
+        "must not invoke 'gh pr list'",
+    )
+    assert_d3b_rejects(
+        "homebrew-drop-owner-qualified-head",
+        replace_once(
+            rel_raw_text,
+            "head=sourcemaps:release/v",
+            "head=release/v",
+            "homebrew-drop-owner-qualified-head",
+        ),
+        "head=sourcemaps:release/v",
+    )
+    assert_d3b_rejects(
+        "homebrew-drop-pr-create-base",
+        replace_once(
+            rel_raw_text,
+            (
+                '              --repo sourcemaps/homebrew-tap \\\n'
+                '              --base "$default_branch" \\\n'
+            ),
+            '              --repo sourcemaps/homebrew-tap \\\n',
+            "homebrew-drop-pr-create-base",
+        ),
+        '--base "$default_branch"',
+    )
+
+    # 4. winget-manifests secret reference escapes (2 distinct cases).
+    assert_d3b_rejects(
+        "winget-secret-bracket-syntax",
+        replace_once(
+            rel_raw_text,
+            wg_render_env_anchor,
+            wg_render_env_anchor + "          WINGET_TOKEN: ${{ secrets['WINGET_TOKEN'] }}\n",
+            "winget-secret-bracket-syntax",
+        ),
+        "secrets",
+    )
+    assert_d3b_rejects(
+        "winget-secret-tojson",
+        replace_once(
+            rel_raw_text,
+            wg_render_env_anchor,
+            wg_render_env_anchor + "          DUMP: ${{ toJSON(secrets) }}\n",
+            "winget-secret-tojson",
+        ),
+        "secrets",
+    )
+
+    # 5. winget-manifests secret placed after 0-space or 2-space # comment (2 distinct cases).
+    assert_d3b_rejects(
+        "winget-secret-after-0-space-comment",
+        replace_once(
+            rel_raw_text,
+            wg_summary_step_anchor,
+            "# zero-space comment\n"
+            + wg_summary_step_anchor
+            + "          LEAK: ${{ secrets.WINGET_TOKEN }}\n",
+            "winget-secret-after-0-space-comment",
+        ),
         "winget-manifests raw YAML block must contain zero 'secrets' references",
     )
-    wg_steps = [s for s in (wg_job.get("steps") or []) if isinstance(s, dict)]
-    wg_code_runs = "\n".join(
-        ln.split("#", 1)[0]
-        for s in wg_steps
-        if isinstance(s.get("run"), str)
-        for ln in s["run"].splitlines()
+    assert_d3b_rejects(
+        "winget-secret-after-2-space-comment",
+        replace_once(
+            rel_raw_text,
+            wg_summary_step_anchor,
+            "  # two-space comment\n"
+            + wg_summary_step_anchor
+            + "          LEAK: ${{ secrets.WINGET_TOKEN }}\n",
+            "winget-secret-after-2-space-comment",
+        ),
+        "winget-manifests raw YAML block must contain zero 'secrets' references",
     )
-    check(
-        "winget-manifests-v" in wg_all_text,
-        "winget-manifests job must reference 'winget-manifests-v' artifact name",
+
+    # 6. winget-manifests adding disallowed uses: actions/setup-python@... step.
+    assert_d3b_rejects(
+        "winget-disallowed-setup-python",
+        replace_once(
+            rel_raw_text,
+            "      - name: Render winget manifests\n",
+            (
+                "      - name: Setup Python\n"
+                "        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1\n"
+                "        with:\n"
+                '          python-version: "3.12"\n'
+                "\n"
+                "      - name: Render winget manifests\n"
+            ),
+            "winget-disallowed-setup-python",
+        ),
+        "must only use actions/checkout@ or actions/upload-artifact@",
     )
-    for required_run_tok in (
-        "packaging/winget/render-manifests.py",
-        "GITHUB_STEP_SUMMARY",
-        "winget validate",
-        "gh release verify-asset",
-        ".github/scripts/validate-release-record.sh",
-    ):
-        check(
-            required_run_tok in wg_code_runs,
-            f"winget-manifests job run steps must reference {required_run_tok!r}",
-        )
-    check(
-        re.search(r"\bgh release verify\s", wg_code_runs) is not None,
+
+    # 7. Top-level workflow env: mutations.
+    assert_d3b_rejects(
+        "top-level-env-secret-leak",
+        replace_once(
+            rel_raw_text,
+            top_env_anchor,
+            top_env_anchor + "  LEAK: ${{ secrets.FOO }}\n",
+            "top-level-env-secret-leak",
+        ),
+        "release.yml workflow-level 'env' must equal",
+        "release.yml workflow-level 'env' must contain zero 'secrets' references",
+        "release.yml top-level raw 'env' block must contain zero 'secrets' references",
+    )
+    assert_d3b_rejects(
+        "top-level-env-extra-var",
+        replace_once(
+            rel_raw_text,
+            top_env_anchor,
+            top_env_anchor + '  EXTRA_VAR: "1"\n',
+            "top-level-env-extra-var",
+        ),
+        "release.yml workflow-level 'env' must equal",
+    )
+    assert_d3b_rejects(
+        "top-level-env-quoted-merge-alias",
+        replace_once(
+            rel_raw_text,
+            top_env_anchor,
+            top_env_anchor + '  "<<": *anchor\n',
+            "top-level-env-quoted-merge-alias",
+        ),
+        "release.yml workflow-level 'env' must equal",
+        "release.yml top-level raw 'env' block must not use YAML merge keys",
+        "release.yml top-level raw 'env' block must not use YAML aliases",
+    )
+
+    # 8. winget-manifests YAML merge/alias escapes (3 distinct cases).
+    assert_d3b_rejects(
+        "winget-yaml-alias-value",
+        replace_once(
+            rel_raw_text,
+            wg_render_env_anchor,
+            wg_render_env_anchor + "          ALIAS_VAL: *secret_anchor\n",
+            "winget-yaml-alias-value",
+        ),
+        "winget-manifests raw YAML block must not use YAML aliases",
+    )
+    assert_d3b_rejects(
+        "winget-yaml-quoted-merge-alias",
+        replace_once(
+            rel_raw_text,
+            wg_render_env_anchor,
+            wg_render_env_anchor + '          "<<": *anchor\n',
+            "winget-yaml-quoted-merge-alias",
+        ),
+        "winget-manifests raw YAML block must not use YAML merge keys",
+        "winget-manifests raw YAML block must not use YAML aliases",
+    )
+    unquoted_merge_case = "winget-yaml-unquoted-merge-alias"
+    mut_unquoted_merge = replace_once(
+        rel_raw_text,
+        wg_render_env_anchor,
+        wg_render_env_anchor + "          <<: *anchor\n",
+        unquoted_merge_case,
+    )
+    if mut_unquoted_merge is not None:
+        if mut_unquoted_merge == rel_raw_text:
+            nc_errors.append(f"negative control {unquoted_merge_case!r}: mutated text equals original")
+        else:
+            try:
+                parse_workflow_yaml_text(
+                    mut_unquoted_merge,
+                    f"<negative-control:{unquoted_merge_case}>",
+                )
+            except ValueError:
+                pass
+            else:
+                nc_errors.append(
+                    f"negative control {unquoted_merge_case!r}: expected parse_workflow_yaml_text to raise ValueError on unquoted '<<: *anchor'"
+                )
+            raw_scan_errors = check_d3b_release_invariants(rel_dict, mut_unquoted_merge)
+            joined_raw = "\n".join(raw_scan_errors)
+            for needle in (
+                "winget-manifests raw YAML block must not use YAML merge keys",
+                "winget-manifests raw YAML block must not use YAML aliases",
+            ):
+                if needle not in joined_raw:
+                    nc_errors.append(
+                        f"negative control {unquoted_merge_case!r}: raw block scan missing {needle!r}, got {raw_scan_errors!r}"
+                    )
+
+    # 9. Mutating && to || in if: expressions (2 distinct cases).
+    assert_d3b_rejects(
+        "homebrew-if-or-mutation",
+        replace_once(
+            rel_raw_text,
+            "      vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' &&\n",
+            "      vars.UPSTROKE_HOMEBREW_PUBLISH == 'true' ||\n",
+            "homebrew-if-or-mutation",
+        ),
+        "homebrew job 'if' gate must equal",
+    )
+    assert_d3b_rejects(
+        "winget-if-or-mutation",
+        replace_once(
+            rel_raw_text,
+            "      vars.UPSTROKE_WINGET_PUBLISH == 'true' &&\n",
+            "      vars.UPSTROKE_WINGET_PUBLISH == 'true' ||\n",
+            "winget-if-or-mutation",
+        ),
+        "winget-manifests job 'if' gate must equal",
+    )
+
+    # 10. Commenting out verification commands in run: scripts (3 distinct cases).
+    hb_verify_anchor = (
+        '          gh release verify "$GITHUB_REF_NAME"\n'
+        '          release_json="$(gh api -H \'X-GitHub-Api-Version: 2026-03-10\' \\\n'
+        '            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"\n'
+        '          printf \'%s\' "$release_json" | \\\n'
+        '            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"\n'
+        '\n'
+        '          rm -rf "$RUNNER_TEMP/hb-assets"\n'
+    )
+    assert_d3b_rejects(
+        "homebrew-comment-out-gh-release-verify",
+        replace_once(
+            rel_raw_text,
+            hb_verify_anchor,
+            hb_verify_anchor.replace(
+                '          gh release verify "$GITHUB_REF_NAME"\n',
+                '          # gh release verify "$GITHUB_REF_NAME"\n',
+                1,
+            ),
+            "homebrew-comment-out-gh-release-verify",
+        ),
+        "homebrew job run steps must invoke 'gh release verify'",
+    )
+    assert_d3b_rejects(
+        "homebrew-comment-out-ruby-c",
+        replace_once(
+            rel_raw_text,
+            '          ruby -c "$RUNNER_TEMP/upstroke.rb"\n',
+            '          # ruby -c "$RUNNER_TEMP/upstroke.rb"\n',
+            "homebrew-comment-out-ruby-c",
+        ),
+        "homebrew job run steps must reference 'ruby -c'",
+    )
+    wg_verify_anchor = (
+        '          gh release verify "$GITHUB_REF_NAME"\n'
+        '          release_json="$(gh api -H \'X-GitHub-Api-Version: 2026-03-10\' \\\n'
+        '            "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME")"\n'
+        '          printf \'%s\' "$release_json" | \\\n'
+        '            bash .github/scripts/validate-release-record.sh "$GITHUB_REF_NAME"\n'
+        '\n'
+        '          rm -rf "$RUNNER_TEMP/wg-assets"\n'
+    )
+    assert_d3b_rejects(
+        "winget-comment-out-gh-release-verify",
+        replace_once(
+            rel_raw_text,
+            wg_verify_anchor,
+            wg_verify_anchor.replace(
+                '          gh release verify "$GITHUB_REF_NAME"\n',
+                '          # gh release verify "$GITHUB_REF_NAME"\n',
+                1,
+            ),
+            "winget-comment-out-gh-release-verify",
+        ),
         "winget-manifests job run steps must invoke 'gh release verify'",
     )
-    for s in wg_steps:
-        if "uses" in s:
-            wg_uses = str(s["uses"])
-            check(
-                wg_uses.startswith(("actions/checkout@", "actions/upload-artifact@")),
-                f"winget-manifests job must only use actions/checkout@ or actions/upload-artifact@, found {s['uses']!r}",
-            )
-    wg_uploads = [
-        s for s in wg_steps
-        if str(s.get("uses", "")).startswith("actions/upload-artifact@")
-    ]
-    check(
-        len(wg_uploads) == 1,
-        f"winget-manifests job must have exactly 1 actions/upload-artifact step, found {len(wg_uploads)}",
-    )
-    if len(wg_uploads) == 1:
-        wg_up_with = wg_uploads[0].get("with") or {}
-        check(
-            str(wg_up_with.get("name", "")).startswith("winget-manifests-v"),
-            f"winget-manifests upload-artifact name must start with 'winget-manifests-v', got {wg_up_with.get('name')!r}",
-        )
-        check(
-            str(wg_up_with.get("if-no-files-found", "")) == "error",
-            f"winget-manifests upload-artifact must set if-no-files-found: error, got {wg_up_with.get('if-no-files-found')!r}",
-        )
+
+    return nc_errors
+
+
+errors.extend(check_d3b_release_invariants(rel, rel_raw))
+errors.extend(run_d3b_negative_controls(rel, rel_raw))
 
 if errors:
     for err in errors:
