@@ -54,8 +54,25 @@ pub(super) fn every_site_the_inventory_declares_has_a_funnel_that_names_it_or_is
             continue;
         }
         let source = sources.entry(module.to_owned()).or_insert_with(|| {
-            let text = fs::read_to_string(repo_root().join(module)).expect("read funnel module");
-            blank_comments_and_strings(&production_region(&text))
+            let mut combined = String::new();
+            let dir = super::fences::module_directory(Path::new(module));
+            for candidate in std::iter::once(module).chain(
+                list.funnel
+                    .iter()
+                    .filter(|child| {
+                        child.path.as_str() != module
+                            && !child.absent
+                            && Path::new(&child.path).starts_with(&dir)
+                            && !super::fences::is_whole_file_test_module(&child.path)
+                    })
+                    .map(|child| child.path.as_str()),
+            ) {
+                let text =
+                    fs::read_to_string(repo_root().join(candidate)).expect("read funnel module");
+                combined.push_str(&blank_comments_and_strings(&production_region(&text)));
+                combined.push('\n');
+            }
+            combined
         });
         let variant = format!("{group}Site::{}", site.variant());
         let parameter = format!(": {group}Site");
@@ -171,6 +188,11 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
     const FUNNELS: &[&str] = &[
         "src/rundir.rs",
         "src/workspace_manager.rs",
+        "src/workspace_manager/intents.rs",
+        "src/workspace_manager/objects.rs",
+        "src/workspace_manager/refs.rs",
+        "src/workspace_manager/root.rs",
+        "src/workspace_manager/worktree_ops.rs",
         "src/events/log.rs",
         "src/runner/container.rs",
     ];
