@@ -2326,7 +2326,7 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
     const EXCLUDED: &[&str] = &[
         "src/effects/tests/modules.rs",
         "src/engine/topology/coverage/tests.rs",
-        "src/engine/topology/create/tests.rs",
+        "src/engine/topology/create/tests/containers.rs",
         "src/engine/topology/recover/tests.rs",
         "src/engine/topology/recover/tests/publication.rs",
         "src/engine/topology/recover/tests/resume_core.rs",
