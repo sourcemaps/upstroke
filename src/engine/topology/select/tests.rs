@@ -1,9 +1,9 @@
 use super::*;
-use crate::events::RunOutcome;
+use crate::events::{BudgetKind, RunOutcome};
 use crate::ladder::Next;
 use crate::topology::events::{
     CandidateLeaseEffect, CandidatePrepared, GitRef, RunStarted4, TaskCandidateCreated,
-    TopologyLimits,
+    TopologyEvent, TopologyEventBody, TopologyLimits,
 };
 use crate::topology::fold::{TaskState, TopologyFold};
 
