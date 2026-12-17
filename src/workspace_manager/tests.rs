@@ -3952,7 +3952,8 @@ fn this_modules_sources() -> Vec<(PathBuf, String)> {
         .chain(children.into_iter().map(|child| {
             let file = child_module_path(&child);
             let text = fs::read_to_string(root.join(&file))
-                .unwrap_or_else(|error| panic!("the declared child {}: {error}", file.display()));
+                .unwrap_or_else(|error| panic!("the declared child {}: {error}", file.display()))
+                .replace("\r\n", "\n");
             (file, text)
         }))
         .collect()
@@ -13654,8 +13655,7 @@ fn no_removal_prunes_another_processs_registration_and_the_store_goes_only_when_
 fn no_production_argv_of_the_manager_names_prune() {
     let mut named: Vec<String> = Vec::new();
     for (file, source) in this_modules_sources() {
-        let normalized = source.replace("\r\n", "\n");
-        let region = crate::effects::production_region(&normalized);
+        let region = crate::effects::production_region(&source);
         for line in region
             .lines()
             .filter(|line| !line.trim_start().starts_with("//"))
