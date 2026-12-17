@@ -958,6 +958,63 @@ a `Command`, or a socket handle; the public surface exports only plain data/cons
 items (`SOCKET_FILE_NAME`, `ServeOptions`) and lowercase free functions \
 (`default_serve_dir`, `default_socket_path`, `serve`)."""
 
+[[funnel]]
+path = "src/skill.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "none: not a module the retired packet names. Added with the opt-in agent skill funnel (r317; DESIGN.md §18), as CODING_STANDARDS.md §2 requires of a new effect: reviewed into this file in the change that introduces it"
+review = """
+The opt-in agent skill installation funnel (`r317; DESIGN.md §18`). It \
+installs, inspects, and removes the binary's embedded `skills/upstroke/SKILL.md` \
+at canonical user- or project-scoped agent skill paths for Claude Code, Codex, \
+and Antigravity, outside any engine run. \
+WHAT IT NEEDS THE ALLOWANCE FOR, measured by denying `clippy::disallowed_methods` \
+under `cargo clippy --all-targets`: 7 production sites and 76 test sites on Unix \
+(83 in all; 68 cross-platform test sites plus 8 inside `#[cfg(unix)]`, so 75 in \
+all on Windows). The 7 production sites are `std::fs::create_dir` 1 \
+(component-by-component parent creation in `ensure_parent_dirs`), \
+`std::fs::File::create_new` 1 (exclusive staging file creation in \
+`write_skill_file_with`), `std::io::Write::write_all` 1 (writing canonical LF \
+bytes into the staged file), `std::fs::rename` 1 (atomic publication onto \
+`SKILL.md`), `std::fs::remove_file` 2 (removing only the staged file on error \
+cleanup in `write_skill_file_with`, and removing `SKILL.md` in \
+`remove_skill_file`), and `std::fs::remove_dir` 1 (removing the immediate empty \
+`<root>/upstroke` directory in `remove_skill_file`). The 76 test sites (all \
+contained within `ScratchTree` scratch directories acquired under `temp_dir()`) \
+are 48 calls to this module's own denied entry points (`upstroke::skill::install` \
+31 including 1 under `#[cfg(unix)]`, `upstroke::skill::uninstall` 17 including 1 \
+under `#[cfg(unix)]`) and 28 fixture setup/race-simulation primitives \
+(`std::fs::write` 17 including 1 under `#[cfg(unix)]`, `std::fs::create_dir_all` \
+5 including 1 under `#[cfg(unix)]`, `std::fs::create_dir` 3 including 2 under \
+`#[cfg(unix)]`, `std::os::unix::fs::symlink` 2 under `#[cfg(unix)]`, and \
+`std::fs::remove_file` 1 to force a rename error in the staging-cleanup test). \
+Read-only source-census tests in this module use only `std::fs::read_dir` and \
+`std::fs::read_to_string`, adding 0 disallowed-method sites. \
+`clippy::disallowed_types` and `clippy::disallowed_macros` are FORBIDDEN at \
+file scope (`#![forbid(clippy::disallowed_types, clippy::disallowed_macros)]`): \
+zero `OpenOptions`, zero `DirBuilder`, zero `Command`, zero `print*`/`eprint*` \
+macros, and zero `unsafe`. \
+CONTAINMENT. The module performs zero ambient `std::env` reads; callers supply \
+explicit `SkillLocations`. Every path is built from fixed relative components \
+below a caller-supplied canonicalized directory anchor (`fs::canonicalize` + \
+`is_dir`), walked component-by-component with `fs::symlink_metadata` refusing \
+symlinks, junctions, Windows reparse points (`FILE_ATTRIBUTE_REPARSE_POINT`, \
+`0x0400`), and unexpected file types (`--force` never overrides unsafe \
+refusals), and verified via `fs::canonicalize(&dir)?.starts_with(&canonical_anchor)` \
+before any write or removal. Uninstall never calls `fs::remove_dir_all` and \
+never removes parent directories above `<root>/upstroke`. \
+WHAT THE WRITE GUARANTEES: atomic replacement by rename, not durability. Each \
+write stages canonical LF bytes to `.upstroke-skill-staged-<ULID>.tmp` via \
+`File::create_new`, drops the handle, re-checks parent containment and leaf \
+safety immediately before `fs::rename`, and calls no fsync barrier; on any \
+error after `File::create_new`, cleanup removes only that staged file (ignoring \
+`NotFound` and attaching any cleanup error via `UpstrokeError::with_cleanup`). \
+HANDLES: zero returned handles -- no item returns a `File`, an `OpenOptions`, \
+or a `Command`; all public entry points return pure `SkillReport` data or \
+plain values. \
+ITS ENTRY POINTS ARE DENIED: `upstroke::skill::install` and \
+`upstroke::skill::uninstall` are classified `effectful` in `effects/wrappers.toml` \
+and denied in `clippy.toml`, while `status` is strictly read-only."""
+
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5
 #

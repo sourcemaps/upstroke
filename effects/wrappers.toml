@@ -1930,6 +1930,29 @@ effect_free = [
 ]
 
 [[module]]
+path = "src/skill.rs"
+crate_path = "upstroke::skill"
+funnel = []
+# The opt-in agent skill funnel (`r317; DESIGN.md §18`). `install` creates
+# parent directories component-by-component and atomically stages and renames
+# canonical `SKILL.md` bytes; `uninstall` removes `SKILL.md` and its empty
+# `upstroke` directory. Both are denied by path in `clippy.toml`; `status` and
+# the pure helpers perform no writes or deletions.
+effectful = [
+    "install",
+    "uninstall",
+]
+effectful_unnameable = []
+effect_free = [
+    "agent_name",
+    "canonical_skill_bytes",
+    "embedded_skill_markdown",
+    "render_report",
+    "report_refused",
+    "status",
+]
+
+[[module]]
 path = "src/export.rs"
 crate_path = "upstroke::export"
 funnel = []

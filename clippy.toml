@@ -186,6 +186,8 @@ disallowed-methods = [
     { path = "upstroke::tracker::publish", reason = "UPSTROKE-WRAPPER: creates the machine's usage-report directory, stages a report and renames it into place, removing the staged file if either step fails" },
     { path = "upstroke::tracker::read_windows", reason = "UPSTROKE-WRAPPER: the window reader; starts a vendor's own CLI through the Runner and asks it for its account's usage windows. Never an engine path (DESIGN.md §4 invariant 2): no run calls it" },
     { path = "upstroke::capacity_serve::serve", reason = "UPSTROKE-WRAPPER: capacity serve Unix socket listener and durable replay log; invoked only by `upstroke capacity serve` (DESIGN.md §13, §18, §20, §27)" },
+    { path = "upstroke::skill::install", reason = "UPSTROKE-WRAPPER: opt-in agent skill installer; creates skill directories and atomically publishes SKILL.md outside any engine run" },
+    { path = "upstroke::skill::uninstall", reason = "UPSTROKE-WRAPPER: opt-in agent skill uninstaller; removes SKILL.md and its empty upstroke directory outside any engine run" },
     # The legacy engine's own conductors, in the classification domain since
     # #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`): `pub(super)` items of the private
     # modules `engine::{attempt,coordinator,resume}`, which every module under

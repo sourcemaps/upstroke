@@ -23,6 +23,7 @@ pub mod review;
 pub mod route;
 pub mod rundir;
 pub mod runner;
+pub mod skill;
 pub mod status;
 pub mod topology;
 pub mod tracker;

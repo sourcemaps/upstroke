@@ -10,3 +10,6 @@
 # Pin shell and Python scripts to LF so Windows checkouts (core.autocrlf=true) run cleanly in Git Bash and Python.
 *.sh text eol=lf
 *.py text eol=lf
+
+# Skill markdown files are embedded in the binary and compared byte-for-byte; pin LF across checkouts.
+skills/**/*.md text eol=lf
