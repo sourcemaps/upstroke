@@ -8,7 +8,7 @@ reviewed_sha: 4231db052fc20b3e7f758d12336c6bf0c3aa5d19
 location: src/engine/topology/recover/tests.rs:6758
 provenance: pre_existing
 first_bad:
-guard: the change that next takes up the shared candidate plants of `src/engine/topology/recover/tests.rs` (`plant_queued_candidate_events`, `plant_published_beta_editing`, `plant_queued_beta`, `plant_stale_verification_of_a_test_candidate`); until then a witness credited over one of them completes it with `prune_the_planted_candidate_pins` and holds its recovery to `assert_no_repair_of_the_creation_prefix`
+guard: the change that next takes up the shared candidate plants of `src/engine/topology/recover/tests.rs` (`plant_queued_candidate_events`, `plant_published_beta_editing`, `plant_queued_beta`) and `src/engine/topology/recover/tests/verification.rs` (`plant_stale_verification_of_a_test_candidate`); until then a witness credited over one of them completes it with `prune_the_planted_candidate_pins` and holds its recovery to `assert_no_repair_of_the_creation_prefix`
 ---
 
 ## Failure sequence

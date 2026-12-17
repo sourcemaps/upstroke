@@ -4,168 +4,25 @@
     clippy::disallowed_macros
 )]
 
-use std::str::from_utf8;
+mod encode;
+mod parse;
+mod types;
 
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
-use thiserror::Error;
+pub use self::parse::{Refusal, parse_answer, parse_close, parse_close_answer, parse_request};
+pub use self::types::{
+    Candidate, Candidates, MAX_CANDIDATES, MAX_LINE_BYTES, MAX_NAME_TEXT_BYTES, MAX_PROFILE_BYTES,
+    MAX_TOKEN_BYTES, MAX_TOKENS, MAX_USD_MICROS, Name, Profile, Time, Token, TokenCount,
+    TokenUsage, UsdMicros, VERSION,
+};
 
-use crate::topology::events::strict::required;
-use crate::util::rfc3339_utc;
-
-use super::usage::unix_from_rfc3339;
-
-pub const VERSION: u32 = 1;
-pub const MAX_LINE_BYTES: usize = 1_048_576;
-pub const MAX_TOKEN_BYTES: usize = 128;
-pub const MAX_NAME_TEXT_BYTES: usize = 1_024;
-pub const MAX_PROFILE_BYTES: usize = 98_301;
-pub const MAX_USD_MICROS: u64 = 1_000_000_000_000;
-
-const LAST_SECOND: u64 = 253_402_300_799;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Token(String);
-
-impl Token {
-    pub fn new(text: &str) -> Option<Self> {
-        let first = text.chars().next()?;
-        let allowed = |c: char| c.is_ascii_alphanumeric() || "._:/@+-".contains(c);
-        let leads = first.is_ascii_alphanumeric();
-        if text.len() > MAX_TOKEN_BYTES || !leads || !text.chars().all(allowed) {
-            return None;
-        }
-        Some(Self(text.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Name(NameForm);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum NameForm {
-    Text(String),
-    Digest(String),
-}
-
-impl Name {
-    pub fn of(text: &str) -> Self {
-        if text.len() <= MAX_NAME_TEXT_BYTES {
-            Self(NameForm::Text(text.to_owned()))
-        } else {
-            Self(NameForm::Digest(sha256_hex(text)))
-        }
-    }
-
-    pub fn from_sha256(digest: &str) -> Option<Self> {
-        let hex = |c: char| matches!(c, '0'..='9' | 'a'..='f');
-        if digest.len() != 64 || !digest.chars().all(hex) {
-            return None;
-        }
-        Some(Self(NameForm::Digest(digest.to_owned())))
-    }
-
-    pub fn text(&self) -> Option<&str> {
-        match &self.0 {
-            NameForm::Text(text) => Some(text.as_str()),
-            NameForm::Digest(_) => None,
-        }
-    }
-
-    pub fn sha256(&self) -> String {
-        match &self.0 {
-            NameForm::Text(text) => sha256_hex(text),
-            NameForm::Digest(digest) => digest.clone(),
-        }
-    }
-
-    pub fn names(&self, candidate: &str) -> bool {
-        match &self.0 {
-            NameForm::Text(text) => text == candidate,
-            NameForm::Digest(digest) => *digest == sha256_hex(candidate),
-        }
-    }
-}
-
-fn sha256_hex(text: &str) -> String {
-    let mut hex = String::with_capacity(64);
-    for &byte in Sha256::digest(text.as_bytes()).iter() {
-        for half in [byte >> 4, byte & 0x0f] {
-            hex.extend(char::from_digit(u32::from(half), 16));
-        }
-    }
-    hex
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Profile(String);
-
-impl Profile {
-    pub fn new(text: &str) -> Option<Self> {
-        if text.is_empty() || text.len() > MAX_PROFILE_BYTES {
-            return None;
-        }
-        Some(Self(text.to_owned()))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UsdMicros(u64);
-
-impl UsdMicros {
-    pub fn new(micros: u64) -> Option<Self> {
-        (micros <= MAX_USD_MICROS).then_some(Self(micros))
-    }
-
-    pub fn from_usd(usd: f64) -> Option<Self> {
-        if !usd.is_finite() || usd < 0.0 {
-            return None;
-        }
-        let micros = (usd * 1_000_000.0).round();
-        if micros > MAX_USD_MICROS as f64 {
-            return None;
-        }
-        Some(Self(micros as u64))
-    }
-
-    pub fn get(self) -> u64 {
-        self.0
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Time(u64);
-
-impl Time {
-    pub fn from_unix(unix_seconds: u64) -> Option<Self> {
-        (unix_seconds <= LAST_SECOND).then_some(Self(unix_seconds))
-    }
-
-    pub fn unix_seconds(self) -> u64 {
-        self.0
-    }
-
-    fn text(self) -> String {
-        rfc3339_utc(self.0)
-    }
-}
-
+/// Validated version-1 capacity `request` message (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
-    pub work: Token,
-    pub class: Token,
-    pub agent: Token,
-    pub model: Name,
-    pub expected: Option<UsdMicros>,
-    pub session: Option<Name>,
+    work: Token,
+    class: Token,
+    candidates: Candidates,
+    expected: Option<UsdMicros>,
+    session: Option<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +35,9 @@ pub struct Binding {
 pub struct Grant {
     pub work: Token,
     pub grant: Token,
+    /// Granted candidate's agent adapter id; always present, even on an unbound grant
+    /// (design §27).
+    pub agent: Token,
     pub binding: Option<Binding>,
     pub at: Time,
     pub as_of: Option<Time>,
@@ -209,11 +69,14 @@ pub enum Outcome {
     Unknown,
 }
 
+/// Validated version-1 capacity `close` message (design §27).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Close {
-    pub grant: Token,
-    pub outcome: Outcome,
-    pub cost: Option<UsdMicros>,
+    grant: Token,
+    outcome: Outcome,
+    cost: Option<UsdMicros>,
+    tokens: Option<TokenUsage>,
+    session: Option<Name>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,559 +105,14 @@ pub enum CloseAnswer {
     Deny(CloseDeny),
 }
 
-impl Request {
-    pub fn render(&self) -> String {
-        let mut line = Line::open("request");
-        line.text("work", Some(self.work.as_str()));
-        line.text("class", Some(self.class.as_str()));
-        line.text("agent", Some(self.agent.as_str()));
-        line.name("model", "model_sha256", Some(&self.model));
-        line.number("expected_usd_micros", self.expected.map(UsdMicros::get));
-        line.name("session", "session_sha256", self.session.as_ref());
-        line.close()
-    }
-}
-
-impl Answer {
-    pub fn render(&self) -> String {
-        match self {
-            Self::Grant(grant) => grant.line(),
-            Self::Wait(wait) => wait.line(),
-            Self::Deny(deny) => deny.line(),
-        }
-    }
-}
-
-impl Close {
-    pub fn render(&self) -> String {
-        let mut line = Line::open("close");
-        line.text("grant", Some(self.grant.as_str()));
-        line.text("outcome", Some(self.outcome.word()));
-        line.number("cost_usd_micros", self.cost.map(UsdMicros::get));
-        line.time("resets_at", self.outcome.resets_at());
-        line.close()
-    }
-}
-
-impl CloseAnswer {
-    pub fn render(&self) -> String {
-        match self {
-            Self::Closed(closed) => closed.line(),
-            Self::Deny(deny) => deny.line(),
-        }
-    }
-}
-
-impl Grant {
-    fn line(&self) -> String {
-        let (pool, profile) = match &self.binding {
-            Some(binding) => (Some(&binding.pool), binding.profile.as_ref()),
-            None => (None, None),
-        };
-        let mut line = Line::open("grant");
-        line.text("work", Some(self.work.as_str()));
-        line.text("grant", Some(self.grant.as_str()));
-        line.name("pool", "pool_sha256", pool);
-        line.text("profile", profile.map(Profile::as_str));
-        line.time("at", Some(self.at));
-        line.time("as_of", self.as_of);
-        line.close()
-    }
-}
-
-impl Wait {
-    fn line(&self) -> String {
-        let mut line = Line::open("wait");
-        line.text("work", Some(self.work.as_str()));
-        line.time("until", Some(self.until));
-        line.text("reason", Some(self.reason.as_str()));
-        line.time("at", Some(self.at));
-        line.time("as_of", self.as_of);
-        line.close()
-    }
-}
-
-impl Deny {
-    fn line(&self) -> String {
-        deny_line(self.work.as_ref(), &self.reason, self.at, self.as_of)
-    }
-}
-
-impl CloseDeny {
-    fn line(&self) -> String {
-        deny_line(None, &self.reason, self.at, self.as_of)
-    }
-}
-
-fn deny_line(work: Option<&Token>, reason: &Token, at: Time, as_of: Option<Time>) -> String {
-    let mut line = Line::open("deny");
-    line.text("work", work.map(Token::as_str));
-    line.text("reason", Some(reason.as_str()));
-    line.time("at", Some(at));
-    line.time("as_of", as_of);
-    line.close()
-}
-
-impl Closed {
-    fn line(&self) -> String {
-        let mut line = Line::open("closed");
-        line.text("grant", Some(self.grant.as_str()));
-        line.time("at", Some(self.at));
-        line.close()
-    }
-}
-
-impl Outcome {
-    fn word(self) -> &'static str {
-        match self {
-            Self::Held => "held",
-            Self::NotHeld => "not-held",
-            Self::Limited { .. } => "limited",
-            Self::NotStarted => "not-started",
-            Self::Unknown => "unknown",
-        }
-    }
-
-    fn resets_at(self) -> Option<Time> {
-        match self {
-            Self::Limited { resets_at } => resets_at,
-            Self::Held | Self::NotHeld | Self::NotStarted | Self::Unknown => None,
-        }
-    }
-}
-
-struct Line(String);
-
-impl Line {
-    fn open(kind: &str) -> Self {
-        let mut line = Self(String::from("{"));
-        line.number("protocol", Some(u64::from(VERSION)));
-        line.text("type", Some(kind));
-        line
-    }
-
-    fn member(&mut self, name: &str) {
-        if self.0 != "{" {
-            self.0.push(',');
-        }
-        push_string(&mut self.0, name);
-        self.0.push(':');
-    }
-
-    fn text(&mut self, name: &str, value: Option<&str>) {
-        self.member(name);
-        match value {
-            Some(text) => push_string(&mut self.0, text),
-            None => self.0.push_str("null"),
-        }
-    }
-
-    fn number(&mut self, name: &str, value: Option<u64>) {
-        self.member(name);
-        match value {
-            Some(number) => self.0.push_str(&number.to_string()),
-            None => self.0.push_str("null"),
-        }
-    }
-
-    fn time(&mut self, name: &str, value: Option<Time>) {
-        self.text(name, value.map(Time::text).as_deref());
-    }
-
-    fn name(&mut self, member: &str, digest_member: &str, value: Option<&Name>) {
-        let (text, digest) = match value {
-            Some(Name(NameForm::Text(text))) => (Some(text.as_str()), None),
-            Some(Name(NameForm::Digest(digest))) => (None, Some(digest.as_str())),
-            None => (None, None),
-        };
-        self.text(member, text);
-        self.text(digest_member, digest);
-    }
-
-    fn close(mut self) -> String {
-        self.0.push('}');
-        self.0
-    }
-}
-
-fn push_string(line: &mut String, text: &str) {
-    line.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => line.push_str("\\\""),
-            '\\' => line.push_str("\\\\"),
-            ' '..='~' => line.push(character),
-            _ => {
-                let mut units = [0; 2];
-                for &unit in character.encode_utf16(&mut units).iter() {
-                    line.push_str("\\u");
-                    for shift in [12, 8, 4, 0] {
-                        line.extend(char::from_digit((u32::from(unit) >> shift) & 0xf, 16));
-                    }
-                }
-            }
-        }
-    }
-    line.push('"');
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum Refusal {
-    #[error("the line is longer than the protocol allows")]
-    LineTooLong,
-    #[error("the line is not one JSON object whose protocol version can be read")]
-    Unreadable,
-    #[error("the line is in protocol version {found}, and only version 1 is read")]
-    UnsupportedVersion { found: u32 },
-    #[error("the line's type is not one this reader reads")]
-    UnknownType,
-    #[error("the line's members do not make a message of its type")]
-    Malformed,
-}
-
-impl Refusal {
-    pub fn reason(self) -> Token {
-        let code = match self {
-            Self::LineTooLong => "line-too-long",
-            Self::Unreadable => "unreadable",
-            Self::UnsupportedVersion { .. } => "unsupported-version",
-            Self::UnknownType => "unknown-type",
-            Self::Malformed => "malformed",
-        };
-        Token(String::from(code))
-    }
-}
-
-pub fn parse_request(line: &[u8]) -> Result<Request, Refusal> {
-    let text = frame(line)?;
-    if message_type(text)? != "request" {
-        return Err(Refusal::UnknownType);
-    }
-    let raw: RawRequest = read_as(text, Refusal::Malformed)?;
-    raw.checked()
-}
-
-pub fn parse_answer(line: &[u8]) -> Result<Answer, Refusal> {
-    let text = frame(line)?;
-    let kind = message_type(text)?;
-    match kind.as_str() {
-        "grant" => {
-            let raw: RawGrant = read_as(text, Refusal::Malformed)?;
-            raw.checked().map(Answer::Grant)
-        }
-        "wait" => {
-            let raw: RawWait = read_as(text, Refusal::Malformed)?;
-            raw.checked().map(Answer::Wait)
-        }
-        "deny" => {
-            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
-            raw.checked().map(Answer::Deny)
-        }
-        _ => Err(Refusal::UnknownType),
-    }
-}
-
-pub fn parse_close(line: &[u8]) -> Result<Close, Refusal> {
-    let text = frame(line)?;
-    if message_type(text)? != "close" {
-        return Err(Refusal::UnknownType);
-    }
-    let raw: RawClose = read_as(text, Refusal::Malformed)?;
-    raw.checked()
-}
-
-pub fn parse_close_answer(line: &[u8]) -> Result<CloseAnswer, Refusal> {
-    let text = frame(line)?;
-    let kind = message_type(text)?;
-    match kind.as_str() {
-        "closed" => {
-            let raw: RawClosed = read_as(text, Refusal::Malformed)?;
-            raw.checked().map(CloseAnswer::Closed)
-        }
-        "deny" => {
-            let raw: RawDeny = read_as(text, Refusal::Malformed)?;
-            let deny = raw.checked()?;
-            if deny.work.is_some() {
-                return Err(Refusal::Malformed);
-            }
-            Ok(CloseAnswer::Deny(CloseDeny {
-                reason: deny.reason,
-                at: deny.at,
-                as_of: deny.as_of,
-            }))
-        }
-        _ => Err(Refusal::UnknownType),
-    }
-}
-
-fn frame(line: &[u8]) -> Result<&str, Refusal> {
-    if line.len() > MAX_LINE_BYTES {
-        return Err(Refusal::LineTooLong);
-    }
-    let text = from_utf8(line).map_err(|_| Refusal::Unreadable)?;
-    let opening = line.iter().find(|&&byte| byte != b' ' && byte != b'\t');
-    if line.contains(&b'\r') || line.contains(&b'\n') || opening != Some(&b'{') {
-        return Err(Refusal::Unreadable);
-    }
-    let probe: VersionProbe = read_as(text, Refusal::Unreadable)?;
-    match probe.protocol {
-        VERSION => Ok(text),
-        found => Err(Refusal::UnsupportedVersion { found }),
-    }
-}
-
-fn message_type(text: &str) -> Result<String, Refusal> {
-    let probe: TypeProbe = read_as(text, Refusal::Malformed)?;
-    Ok(probe.kind)
-}
-
-fn read_as<'a, T: Deserialize<'a>>(text: &'a str, refusal: Refusal) -> Result<T, Refusal> {
-    serde_json::from_str(text).map_err(|_| refusal)
-}
-
-#[derive(Deserialize)]
-struct VersionProbe {
-    protocol: u32,
-}
-
-#[derive(Deserialize)]
-struct TypeProbe {
-    #[serde(rename = "type")]
-    kind: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawRequest {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    work: String,
-    class: String,
-    agent: String,
-    #[serde(deserialize_with = "required")]
-    model: Option<String>,
-    #[serde(deserialize_with = "required")]
-    model_sha256: Option<String>,
-    #[serde(deserialize_with = "required")]
-    expected_usd_micros: Option<u64>,
-    #[serde(deserialize_with = "required")]
-    session: Option<String>,
-    #[serde(deserialize_with = "required")]
-    session_sha256: Option<String>,
-}
-
-impl RawRequest {
-    fn checked(self) -> Result<Request, Refusal> {
-        header(self.protocol, &self.kind, "request")?;
-        let Some(model) = name(self.model, self.model_sha256)? else {
-            return Err(Refusal::Malformed);
-        };
-        Ok(Request {
-            work: token(&self.work)?,
-            class: token(&self.class)?,
-            agent: token(&self.agent)?,
-            model,
-            expected: dollars(self.expected_usd_micros)?,
-            session: name(self.session, self.session_sha256)?,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawGrant {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    work: String,
-    grant: String,
-    #[serde(deserialize_with = "required")]
-    pool: Option<String>,
-    #[serde(deserialize_with = "required")]
-    pool_sha256: Option<String>,
-    #[serde(deserialize_with = "required")]
-    profile: Option<String>,
-    at: String,
-    #[serde(deserialize_with = "required")]
-    as_of: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawWait {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    work: String,
-    until: String,
-    reason: String,
-    at: String,
-    #[serde(deserialize_with = "required")]
-    as_of: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawDeny {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(deserialize_with = "required")]
-    work: Option<String>,
-    reason: String,
-    at: String,
-    #[serde(deserialize_with = "required")]
-    as_of: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawClose {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    grant: String,
-    outcome: String,
-    #[serde(deserialize_with = "required")]
-    cost_usd_micros: Option<u64>,
-    #[serde(deserialize_with = "required")]
-    resets_at: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawClosed {
-    protocol: u32,
-    #[serde(rename = "type")]
-    kind: String,
-    grant: String,
-    at: String,
-}
-
-impl RawGrant {
-    fn checked(self) -> Result<Grant, Refusal> {
-        header(self.protocol, &self.kind, "grant")?;
-        let pool = name(self.pool, self.pool_sha256)?;
-        let binding = match (pool, profile(self.profile)?) {
-            (Some(pool), profile) => Some(Binding { pool, profile }),
-            (None, None) => None,
-            (None, Some(_)) => return Err(Refusal::Malformed),
-        };
-        Ok(Grant {
-            work: token(&self.work)?,
-            grant: token(&self.grant)?,
-            binding,
-            at: time(&self.at)?,
-            as_of: optional_time(self.as_of)?,
-        })
-    }
-}
-
-impl RawWait {
-    fn checked(self) -> Result<Wait, Refusal> {
-        header(self.protocol, &self.kind, "wait")?;
-        Ok(Wait {
-            work: token(&self.work)?,
-            until: time(&self.until)?,
-            reason: token(&self.reason)?,
-            at: time(&self.at)?,
-            as_of: optional_time(self.as_of)?,
-        })
-    }
-}
-
-impl RawDeny {
-    fn checked(self) -> Result<Deny, Refusal> {
-        header(self.protocol, &self.kind, "deny")?;
-        Ok(Deny {
-            work: self.work.as_deref().map(token).transpose()?,
-            reason: token(&self.reason)?,
-            at: time(&self.at)?,
-            as_of: optional_time(self.as_of)?,
-        })
-    }
-}
-
-impl RawClose {
-    fn checked(self) -> Result<Close, Refusal> {
-        header(self.protocol, &self.kind, "close")?;
-        let resets_at = optional_time(self.resets_at)?;
-        let outcome = match (self.outcome.as_str(), resets_at) {
-            ("limited", resets_at) => Outcome::Limited { resets_at },
-            ("held", None) => Outcome::Held,
-            ("not-held", None) => Outcome::NotHeld,
-            ("not-started", None) => Outcome::NotStarted,
-            ("unknown", None) => Outcome::Unknown,
-            _ => return Err(Refusal::Malformed),
-        };
-        Ok(Close {
-            grant: token(&self.grant)?,
-            outcome,
-            cost: dollars(self.cost_usd_micros)?,
-        })
-    }
-}
-
-impl RawClosed {
-    fn checked(self) -> Result<Closed, Refusal> {
-        header(self.protocol, &self.kind, "closed")?;
-        Ok(Closed {
-            grant: token(&self.grant)?,
-            at: time(&self.at)?,
-        })
-    }
-}
-
-fn header(protocol: u32, kind: &str, wanted: &str) -> Result<(), Refusal> {
-    if protocol == VERSION && kind == wanted {
-        Ok(())
-    } else {
-        Err(Refusal::Malformed)
-    }
-}
-
-fn token(text: &str) -> Result<Token, Refusal> {
-    Token::new(text).ok_or(Refusal::Malformed)
-}
-
-fn dollars(micros: Option<u64>) -> Result<Option<UsdMicros>, Refusal> {
-    match micros {
-        Some(micros) => UsdMicros::new(micros).map(Some).ok_or(Refusal::Malformed),
-        None => Ok(None),
-    }
-}
-
-fn name(text: Option<String>, digest: Option<String>) -> Result<Option<Name>, Refusal> {
-    let found = match (text, digest) {
-        (None, None) => return Ok(None),
-        (Some(text), None) if text.len() <= MAX_NAME_TEXT_BYTES => Some(Name::of(&text)),
-        (None, Some(digest)) => Name::from_sha256(&digest),
-        _ => None,
-    };
-    found.map(Some).ok_or(Refusal::Malformed)
-}
-
-fn time(text: &str) -> Result<Time, Refusal> {
-    match unix_from_rfc3339(text).and_then(Time::from_unix) {
-        Some(read) if read.text() == text => Ok(read),
-        _ => Err(Refusal::Malformed),
-    }
-}
-
-fn optional_time(text: Option<String>) -> Result<Option<Time>, Refusal> {
-    text.as_deref().map(time).transpose()
-}
-
-fn profile(text: Option<String>) -> Result<Option<Profile>, Refusal> {
-    match text {
-        Some(text) => Profile::new(&text).map(Some).ok_or(Refusal::Malformed),
-        None => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use std::str::from_utf8;
+
+    use sha2::{Digest, Sha256};
+
+    use super::parse::{BoundedCandidates, RawRequest};
+    use super::types::LAST_SECOND;
     use super::*;
 
     const PUBLISHED_LINE_BYTES: usize = 1_048_576;
@@ -841,9 +159,10 @@ mod tests {
             ("type", "\"request\""),
             ("work", "\"w-1\""),
             ("class", "\"build\""),
-            ("agent", "\"claude\""),
-            ("model", "\"claude-opus\""),
-            ("model_sha256", "null"),
+            (
+                "candidates",
+                r#"[{"agent":"claude","model":"claude-opus","model_sha256":null}]"#,
+            ),
             ("expected_usd_micros", "null"),
             ("session", "null"),
             ("session_sha256", "null"),
@@ -856,6 +175,7 @@ mod tests {
             ("type", "\"grant\""),
             ("work", "\"w-1\""),
             ("grant", "\"g-1\""),
+            ("agent", "\"claude\""),
             ("pool", "\"claude-max-b\""),
             ("pool_sha256", "null"),
             ("profile", "null"),
@@ -905,6 +225,9 @@ mod tests {
             ("grant", "\"g-1\""),
             ("outcome", "\"held\""),
             ("cost_usd_micros", "null"),
+            ("tokens", "null"),
+            ("session", "null"),
+            ("session_sha256", "null"),
             ("resets_at", "null"),
         ])
     }
@@ -961,15 +284,19 @@ mod tests {
     }
 
     fn listed_request() -> Request {
-        let listed = |text: &str| Token::new(text).expect("a listed token");
-        Request {
-            work: listed("w-1"),
-            class: listed("build"),
-            agent: listed("claude"),
+        let candidates = Candidates::new(vec![Candidate {
+            agent: listed_token("claude"),
             model: Name::of("claude-opus"),
-            expected: None,
-            session: None,
-        }
+        }])
+        .expect("one listed candidate");
+        Request::new(
+            listed_token("w-1"),
+            listed_token("build"),
+            candidates,
+            None,
+            None,
+        )
+        .expect("a listed request")
     }
 
     fn members_of_each_type() -> [Vec<(&'static str, String)>; 7] {
@@ -1024,6 +351,7 @@ mod tests {
         Grant {
             work: listed_token("w-1"),
             grant: listed_token("g-1"),
+            agent: listed_token("claude"),
             binding: Some(Binding { pool, profile }),
             at: listed_time(1_796_706_000),
             as_of: None,
@@ -1107,9 +435,15 @@ mod tests {
         let request = request_members();
         let model_digest = quoted(&Name::of("claude-opus").sha256());
         let past = quoted(&"s".repeat(1_025));
+        let model_both = format!(
+            r#"[{{"agent":"claude","model":"claude-opus","model_sha256":{model_digest}}}]"#
+        );
+        let model_neither = r#"[{"agent":"claude","model":null,"model_sha256":null}]"#;
+        let model_past = format!(r#"[{{"agent":"claude","model":{past},"model_sha256":null}}]"#);
         let refused = [
-            with_member(&request, "model_sha256", &model_digest),
-            with_member(&request, "model", "null"),
+            with_member(&request, "candidates", &model_both),
+            with_member(&request, "candidates", model_neither),
+            with_member(&request, "candidates", &model_past),
             with_member(&request, "session", &past),
         ];
         for members in refused {
@@ -1123,11 +457,11 @@ mod tests {
 
         let line = member_line(&request);
         let read = parse_request(line.as_bytes()).expect("model alone");
-        assert_eq!(read.model, Name::of("claude-opus"));
+        assert_eq!(read.candidates().first().model, Name::of("claude-opus"));
         let fits = quoted(&"s".repeat(1_024));
         let line = member_line(&with_member(&request, "session", &fits));
         let read = parse_request(line.as_bytes()).expect("session fits");
-        assert_eq!(read.session, Some(Name::of(&"s".repeat(1_024))));
+        assert_eq!(read.session(), Some(&Name::of(&"s".repeat(1_024))));
         let line = member_line(&grant_members());
         let Ok(Answer::Grant(grant)) = parse_answer(line.as_bytes()) else {
             panic!("the grant with its pool alone reads");
@@ -1202,7 +536,7 @@ mod tests {
         for (raw, micros) in [("1000000000000", MAX_USD_MICROS), ("0", 0)] {
             let line = member_line(&with_member(&request, "expected_usd_micros", raw));
             let read = parse_request(line.as_bytes()).expect("whole millionths");
-            assert_eq!(read.expected.map(UsdMicros::get), Some(micros), "{raw}");
+            assert_eq!(read.expected().map(UsdMicros::get), Some(micros), "{raw}");
         }
     }
 
@@ -1210,15 +544,18 @@ mod tests {
     fn a_known_zero_cost_is_zero_and_an_unknown_one_is_null() {
         let cases = [(UsdMicros::new(0), "0", Some(0)), (None, "null", None)];
         for (cost, raw, micros) in cases {
-            let close = Close {
-                grant: Token::new("g-1").expect("a token"),
-                outcome: Outcome::Held,
+            let close = Close::new(
+                Token::new("g-1").expect("a token"),
+                Outcome::Held,
                 cost,
-            };
+                None,
+                None,
+            )
+            .expect("a close");
             let line = member_line(&with_member(&close_members(), "cost_usd_micros", raw));
             assert_eq!(close.render(), line);
             let read = parse_close(line.as_bytes()).expect("a close");
-            assert_eq!(read.cost.map(UsdMicros::get), micros, "{raw}");
+            assert_eq!(read.cost().map(UsdMicros::get), micros, "{raw}");
             assert_eq!(read, close);
         }
     }
@@ -1287,7 +624,7 @@ mod tests {
         for (word, outcome) in outcomes {
             let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
             let read = parse_close(line.as_bytes()).expect("one of the five");
-            assert_eq!(read.outcome, outcome, "{word}");
+            assert_eq!(read.outcome(), outcome, "{word}");
         }
         for word in ["Held", "HELD", "not_held", "notheld", "limited "] {
             let line = member_line(&with_member(&close_members(), "outcome", &quoted(word)));
@@ -1538,12 +875,12 @@ mod tests {
     #[test]
     fn a_missing_member_is_malformed_even_where_null_is_allowed() {
         let left_out = [
-            (request_members(), "model"),
-            (request_members(), "model_sha256"),
+            (request_members(), "candidates"),
             (request_members(), "expected_usd_micros"),
             (request_members(), "session"),
             (request_members(), "session_sha256"),
             (request_members(), "work"),
+            (grant_members(), "agent"),
             (grant_members(), "pool"),
             (grant_members(), "pool_sha256"),
             (grant_members(), "profile"),
@@ -1554,6 +891,9 @@ mod tests {
             (close_deny_members(), "work"),
             (close_deny_members(), "as_of"),
             (close_members(), "cost_usd_micros"),
+            (close_members(), "tokens"),
+            (close_members(), "session"),
+            (close_members(), "session_sha256"),
             (close_members(), "resets_at"),
         ];
         for (members, name) in left_out {
@@ -1564,6 +904,34 @@ mod tests {
             let refused = type_refusals(&members, Some(Refusal::Malformed));
             assert_eq!(read, refused, "{name}: {line}");
         }
+        let missing_candidate_fields = [
+            r#"[{"model":"claude-opus","model_sha256":null}]"#,
+            r#"[{"agent":"claude","model_sha256":null}]"#,
+            r#"[{"agent":"claude","model":"claude-opus"}]"#,
+        ];
+        for candidates in missing_candidate_fields {
+            let line = member_line(&with_member(&request_members(), "candidates", candidates));
+            assert_eq!(
+                parse_request(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+        let missing_token_fields = [
+            r#"{"output":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"cache_read_input":null}"#,
+        ];
+        for tokens in missing_token_fields {
+            let line = member_line(&with_member(&close_members(), "tokens", tokens));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -1571,7 +939,7 @@ mod tests {
         let request = with_member(&request_members(), "session", &quoted("sess-1"));
         let line = member_line(&request);
         let read = parse_request(line.as_bytes()).expect("each member once");
-        assert_eq!(read.session, Some(Name::of("sess-1")));
+        assert_eq!(read.session(), Some(&Name::of("sess-1")));
         for name in ["work", "session"] {
             let once = request.iter().find(|(member, _)| *member == name);
             let raw = once.map(|(_, raw)| raw.clone()).expect("listed");
@@ -1587,20 +955,51 @@ mod tests {
     fn a_refusal_holds_no_text_from_the_line() {
         let markers = ["zq-marker-71", "zq-value-93"];
         let request = request_members();
+        let close = close_members();
         let versioned = with_member(&request, "protocol", &quoted("zq-value-93"));
         let numbered = with_member(&request, "type", "7");
         let typed = with_member(&request, "type", &quoted("zq-value-93"));
         let priced = with_member(&request, "expected_usd_micros", &quoted("zq-value-93"));
         let misnamed = with_member(&request, "work", &quoted("zq-marker-71!"));
         let misnamed = with_member(&misnamed, "session", &quoted("zq-value-93"));
-        let malformed = type_refusals(&request, Some(Refusal::Malformed));
+        let bad_candidates = with_member(
+            &request,
+            "candidates",
+            r#"[{"agent":"zq-marker-71!","model":"zq-value-93","model_sha256":null}]"#,
+        );
+        let extra_in_candidate = with_member(
+            &request,
+            "candidates",
+            r#"[{"agent":"claude","model":"zq-value-93","model_sha256":null,"zq-marker-71":1}]"#,
+        );
+        let bad_tokens = with_member(
+            &close,
+            "tokens",
+            r#"{"input":"zq-value-93","output":null,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null,"zq-marker-71":null}"#,
+        );
+        let bad_close_session = with_member(&close, "outcome", &quoted("not-started"));
+        let bad_close_session = with_member(&bad_close_session, "grant", &quoted("zq-marker-71"));
+        let bad_close_session = with_member(&bad_close_session, "session", &quoted("zq-value-93"));
+        let both_close_session = with_member(&close, "session", &quoted("zq-marker-71"));
+        let both_close_session = with_member(
+            &both_close_session,
+            "session_sha256",
+            &quoted("zq-value-93"),
+        );
+        let req_malformed = type_refusals(&request, Some(Refusal::Malformed));
+        let close_malformed = type_refusals(&close, Some(Refusal::Malformed));
         let lines = [
             (with_markers(&versioned), [Some(Refusal::Unreadable); 4]),
             (with_markers(&numbered), [Some(Refusal::Malformed); 4]),
             (with_markers(&typed), [Some(Refusal::UnknownType); 4]),
-            (with_markers(&request), malformed),
-            (with_markers(&priced), malformed),
-            (misnamed, malformed),
+            (with_markers(&request), req_malformed),
+            (with_markers(&priced), req_malformed),
+            (misnamed, req_malformed),
+            (bad_candidates, req_malformed),
+            (extra_in_candidate, req_malformed),
+            (bad_tokens, close_malformed),
+            (bad_close_session, close_malformed),
+            (both_close_session, close_malformed),
         ];
         for (members, refusals) in lines {
             let line = member_line(&members);
@@ -1647,13 +1046,19 @@ mod tests {
     #[test]
     fn text_is_written_in_printable_ascii_one_way() {
         let text = "\"\\\u{7f}\n\u{1b}\u{202e}\u{1f600}\u{e9}";
-        let request = Request {
-            session: Some(Name::of(text)),
-            ..listed_request()
-        };
+        let base = listed_request();
+        let request = Request::new(
+            base.work().clone(),
+            base.class().clone(),
+            base.candidates().clone(),
+            base.expected(),
+            Some(Name::of(text)),
+        )
+        .expect("single-candidate request with session");
         let written = concat!(
-            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","agent":"claude","#,
-            r#""model":"claude-opus","model_sha256":null,"expected_usd_micros":null,"#,
+            r#"{"protocol":1,"type":"request","work":"w-1","class":"build","#,
+            r#""candidates":[{"agent":"claude","model":"claude-opus","model_sha256":null}],"#,
+            r#""expected_usd_micros":null,"#,
             r#""session":"\"\\\u007f\u000a\u001b\u202e\ud83d\ude00\u00e9","#,
             r#""session_sha256":null}"#,
         );
@@ -1676,7 +1081,7 @@ mod tests {
         for (raw, text) in spellings {
             let line = member_line(&with_member(&request, "session", raw));
             let read = parse_request(line.as_bytes()).expect("the session reads");
-            assert_eq!(read.session, Some(Name::of(text)), "{line}");
+            assert_eq!(read.session(), Some(&Name::of(text)), "{line}");
         }
     }
 
@@ -1689,17 +1094,44 @@ mod tests {
         assert!(profile.is_some(), "the longest profile is built");
         let most = UsdMicros::new(MAX_USD_MICROS);
         assert!(most.is_some(), "the most dollars are built");
+        let max_count = TokenCount::new(1_000_000_000_000);
+        let max_usage = TokenUsage::new(max_count, max_count, max_count, max_count, max_count);
+        assert!(max_usage.is_some(), "the largest token usage is built");
         let last = listed_time(LAST_SECOND);
-        let request = Request {
-            work: token.clone(),
-            class: token.clone(),
+        let single_candidate = Candidates::new(vec![Candidate {
             agent: token.clone(),
             model: name.clone(),
-            expected: most,
-            session: Some(name.clone()),
-        };
-        let line = one_line(request.render());
-        assert_eq!(parse_request(line.as_bytes()), Ok(request));
+        }])
+        .expect("one candidate");
+        let resumed_request = Request::new(
+            token.clone(),
+            token.clone(),
+            single_candidate,
+            most,
+            Some(name.clone()),
+        )
+        .expect("resumed request");
+        let line = one_line(resumed_request.render());
+        assert!(line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+        assert!(line.len() <= PUBLISHED_LINE_BYTES);
+        assert_eq!(parse_request(line.as_bytes()), Ok(resumed_request));
+        let sixteen_candidates = Candidates::new(
+            (0..16)
+                .map(|i| Candidate {
+                    agent: listed_token(&format!("{i:02}{}", "a".repeat(MAX_TOKEN_BYTES - 2))),
+                    model: name.clone(),
+                })
+                .collect(),
+        )
+        .expect("16 distinct candidates");
+        assert_eq!(sixteen_candidates.len(), 16);
+        let wide_request =
+            Request::new(token.clone(), token.clone(), sixteen_candidates, most, None)
+                .expect("16-candidate request");
+        let line = one_line(wide_request.render());
+        assert!(line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+        assert!(line.len() <= PUBLISHED_LINE_BYTES);
+        assert_eq!(parse_request(line.as_bytes()), Ok(wide_request));
         let deny = Deny {
             work: Some(token.clone()),
             reason: token.clone(),
@@ -1711,11 +1143,12 @@ mod tests {
             at: last,
             as_of: Some(last),
         };
-        let pool = name;
+        let pool = name.clone();
         let answers = [
             Answer::Grant(Grant {
                 work: token.clone(),
                 grant: token.clone(),
+                agent: token.clone(),
                 binding: Some(Binding { pool, profile }),
                 at: last,
                 as_of: Some(last),
@@ -1731,15 +1164,23 @@ mod tests {
         ];
         for answer in answers {
             let line = one_line(answer.render());
+            assert!(line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+            assert!(line.len() <= PUBLISHED_LINE_BYTES);
             assert_eq!(parse_answer(line.as_bytes()), Ok(answer));
         }
         let resets_at = Some(last);
-        let close = Close {
-            grant: token.clone(),
-            outcome: Outcome::Limited { resets_at },
-            cost: most,
-        };
+        let close = Close::new(
+            token.clone(),
+            Outcome::Limited { resets_at },
+            most,
+            max_usage,
+            Some(name),
+        )
+        .expect("longest close");
         let line = one_line(close.render());
+        assert!(line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+        assert!(line.len() <= PUBLISHED_LINE_BYTES);
+        assert!(line.contains(r#""tokens":{"input":1000000000000,"output":1000000000000,"cache_creation_input":1000000000000,"cache_read_input":1000000000000,"reasoning_output":1000000000000}"#));
         assert_eq!(parse_close(line.as_bytes()), Ok(close));
         let closed = Closed {
             grant: token,
@@ -1747,6 +1188,8 @@ mod tests {
         };
         for answer in [CloseAnswer::Closed(closed), CloseAnswer::Deny(workless)] {
             let line = one_line(answer.render());
+            assert!(line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)));
+            assert!(line.len() <= PUBLISHED_LINE_BYTES);
             assert_eq!(parse_close_answer(line.as_bytes()), Ok(answer));
         }
     }
@@ -1758,17 +1201,45 @@ mod tests {
         for model in [Name::of("claude-opus"), by_digest("m")] {
             for session in &sessions {
                 for expected in [None, UsdMicros::new(2_193_900)] {
-                    let request = Request {
+                    let candidates = Candidates::new(vec![Candidate {
+                        agent: listed_token("claude"),
                         model: model.clone(),
+                    }])
+                    .expect("one candidate");
+                    let request = Request::new(
+                        listed_token("w-1"),
+                        listed_token("build"),
+                        candidates,
                         expected,
-                        session: session.clone(),
-                        ..listed_request()
-                    };
+                        session.clone(),
+                    )
+                    .expect("single-candidate request");
                     let line = one_line(request.render());
                     assert_eq!(parse_request(line.as_bytes()), Ok(request), "{line}");
                 }
             }
         }
+        let multi = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude"),
+                model: Name::of("claude-opus"),
+            },
+            Candidate {
+                agent: listed_token("codex"),
+                model: by_digest("m"),
+            },
+        ])
+        .expect("two candidates");
+        let multi_request = Request::new(
+            listed_token("w-1"),
+            listed_token("build"),
+            multi,
+            UsdMicros::new(2_193_900),
+            None,
+        )
+        .expect("multi-candidate request");
+        let line = one_line(multi_request.render());
+        assert_eq!(parse_request(line.as_bytes()), Ok(multi_request), "{line}");
         let bound = |pool, profile| Some(Binding { pool, profile });
         let profile = Profile::new("/home/u/.claude-b");
         let bindings = [
@@ -1816,15 +1287,37 @@ mod tests {
             Outcome::NotStarted,
             Outcome::Unknown,
         ];
+        let token_variants = [
+            None,
+            TokenUsage::new(
+                TokenCount::new(42_000),
+                TokenCount::new(8_500),
+                TokenCount::new(12_000),
+                TokenCount::new(310_000),
+                None,
+            ),
+            TokenUsage::new(
+                TokenCount::new(10),
+                TokenCount::new(20),
+                TokenCount::new(30),
+                TokenCount::new(40),
+                TokenCount::new(15),
+            ),
+        ];
         for outcome in outcomes {
             for cost in [None, UsdMicros::new(0), UsdMicros::new(2_193_900)] {
-                let close = Close {
-                    grant: listed_token("g-1"),
-                    outcome,
-                    cost,
-                };
-                let line = one_line(close.render());
-                assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+                for &tokens in &token_variants {
+                    for session in &sessions {
+                        if outcome == Outcome::NotStarted && session.is_some() {
+                            continue;
+                        }
+                        let close =
+                            Close::new(listed_token("g-1"), outcome, cost, tokens, session.clone())
+                                .expect("valid close");
+                        let line = one_line(close.render());
+                        assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+                    }
+                }
             }
         }
         let closed = Closed {
@@ -1922,7 +1415,7 @@ mod tests {
         for (raw, resets_at) in [(reset, at), (String::from("null"), None)] {
             let line = member_line(&with_member(&limited, "resets_at", &raw));
             let read = parse_close(line.as_bytes()).expect("a limited close");
-            assert_eq!(read.outcome, Outcome::Limited { resets_at }, "{line}");
+            assert_eq!(read.outcome(), Outcome::Limited { resets_at }, "{line}");
         }
     }
 
@@ -1934,19 +1427,44 @@ mod tests {
             assert!(found, "no line of section 27 is the {what}: {rendered}");
         };
         let work = listed_token("run-01m9:build");
-        let request = Request {
-            work: work.clone(),
-            class: listed_token("implement"),
+        let resumed_candidates = Candidates::new(vec![Candidate {
             agent: listed_token("claude-code"),
             model: Name::of("claude-opus-5-5"),
-            expected: UsdMicros::new(2_500_000),
-            session: Some(Name::of("sess-\u{dc}NI-0042")),
-        };
+        }])
+        .expect("one candidate");
+        let request = Request::new(
+            work.clone(),
+            listed_token("implement"),
+            resumed_candidates,
+            UsdMicros::new(2_500_000),
+            Some(Name::of("sess-\u{dc}NI-0042")),
+        )
+        .expect("resumed request");
+        let fresh_candidates = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude-code"),
+                model: Name::of("claude-opus-5-5"),
+            },
+            Candidate {
+                agent: listed_token("antigravity"),
+                model: Name::of("claude-opus-5-5"),
+            },
+        ])
+        .expect("two candidates");
+        let fresh_request = Request::new(
+            listed_token("run-01m9:implement"),
+            listed_token("implement"),
+            fresh_candidates,
+            UsdMicros::new(2_500_000),
+            None,
+        )
+        .expect("fresh multi-candidate request");
         let pool = Name::of("claude-max-b");
         let profile = Profile::new(r"C:\Users\ci\.claude-b");
         let grant = Answer::Grant(Grant {
             work: work.clone(),
             grant: listed_token("g-0001"),
+            agent: listed_token("claude-code"),
             binding: Some(Binding { pool, profile }),
             at: listed_time(1_796_704_200),
             as_of: Some(listed_time(1_796_703_912)),
@@ -1965,11 +1483,21 @@ mod tests {
             as_of: None,
         });
         let resets_at = Some(listed_time(1_796_720_400));
-        let close = Close {
-            grant: listed_token("g-0001"),
-            outcome: Outcome::Limited { resets_at },
-            cost: UsdMicros::new(2_193_900),
-        };
+        let tokens = TokenUsage::new(
+            TokenCount::new(42_000),
+            TokenCount::new(8_500),
+            TokenCount::new(12_000),
+            TokenCount::new(310_000),
+            None,
+        );
+        let close = Close::new(
+            listed_token("g-0001"),
+            Outcome::Limited { resets_at },
+            UsdMicros::new(2_193_900),
+            tokens,
+            Some(Name::of("sess-\u{dc}NI-0042")),
+        )
+        .expect("close");
         let closed = CloseAnswer::Closed(Closed {
             grant: listed_token("g-0001"),
             at: listed_time(1_796_706_600),
@@ -1977,6 +1505,13 @@ mod tests {
         let line = request.render();
         in_section("request", &line);
         assert_eq!(parse_request(line.as_bytes()), Ok(request), "request");
+        let line = fresh_request.render();
+        in_section("multi-candidate request", &line);
+        assert_eq!(
+            parse_request(line.as_bytes()),
+            Ok(fresh_request),
+            "multi-candidate request"
+        );
         for (what, answer) in [("grant", grant), ("wait", wait), ("deny", deny)] {
             let line = answer.render();
             in_section(what, &line);
@@ -1988,5 +1523,872 @@ mod tests {
         let line = closed.render();
         in_section("closed answer", &line);
         assert_eq!(parse_close_answer(line.as_bytes()), Ok(closed), "closed");
+    }
+
+    #[test]
+    fn candidates_enforce_bounds_and_unique_agents() {
+        let candidate = |agent: &str, model: &str| Candidate {
+            agent: listed_token(agent),
+            model: Name::of(model),
+        };
+
+        assert_eq!(Candidates::new(Vec::new()), None);
+
+        let one = candidate("claude", "claude-opus");
+        let single = Candidates::new(vec![one.clone()]).expect("one candidate is valid");
+        assert_eq!(single.len(), 1);
+        assert!(!single.is_empty());
+        assert_eq!(single.first(), &one);
+        assert!(single.contains_agent(&listed_token("claude")));
+        assert!(!single.contains_agent(&listed_token("codex")));
+
+        let sixteen_vec: Vec<Candidate> = (0..16)
+            .map(|i| candidate(&format!("agent-{i}"), &format!("model-{i}")))
+            .collect();
+        let expected_first = candidate("agent-0", "model-0");
+        let sixteen = Candidates::new(sixteen_vec).expect("16 distinct candidates are valid");
+        assert_eq!(sixteen.len(), 16);
+        assert!(!sixteen.is_empty());
+        assert_eq!(sixteen.first(), &expected_first);
+        for i in 0..16 {
+            assert!(sixteen.contains_agent(&listed_token(&format!("agent-{i}"))));
+        }
+        assert!(!sixteen.contains_agent(&listed_token("agent-16")));
+
+        let seventeen: Vec<Candidate> = (0..17)
+            .map(|i| candidate(&format!("agent-{i}"), &format!("model-{i}")))
+            .collect();
+        assert_eq!(Candidates::new(seventeen), None);
+
+        let adjacent_first = vec![candidate("claude", "m1"), candidate("claude", "m2")];
+        assert_eq!(Candidates::new(adjacent_first), None);
+
+        let adjacent_rest = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m1"),
+            candidate("codex", "m2"),
+        ];
+        assert_eq!(Candidates::new(adjacent_rest), None);
+
+        let non_adjacent_first = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m2"),
+            candidate("claude", "m3"),
+        ];
+        assert_eq!(Candidates::new(non_adjacent_first), None);
+
+        let non_adjacent_rest = vec![
+            candidate("claude", "m1"),
+            candidate("codex", "m2"),
+            candidate("copilot", "m3"),
+            candidate("codex", "m4"),
+        ];
+        assert_eq!(Candidates::new(non_adjacent_rest), None);
+    }
+
+    #[test]
+    fn candidates_preserve_order_and_reject_duplicate_agents() {
+        let a = Candidate {
+            agent: listed_token("claude"),
+            model: Name::of("claude-opus"),
+        };
+        let b = Candidate {
+            agent: listed_token("codex"),
+            model: Name::of("gpt-5.4"),
+        };
+        let c = Candidate {
+            agent: listed_token("copilot"),
+            model: Name::of("claude-opus"),
+        };
+
+        let ab = Candidates::new(vec![a.clone(), b.clone()]).expect("[a, b] is valid");
+        let ba = Candidates::new(vec![b.clone(), a.clone()]).expect("[b, a] is valid");
+        assert_ne!(ab, ba);
+        assert_eq!(ab.first(), &a);
+        assert_eq!(ba.first(), &b);
+
+        let abc = Candidates::new(vec![a.clone(), b.clone(), c.clone()]).expect("[a, b, c]");
+        assert_eq!(abc.first(), &a);
+        assert_eq!(abc.len(), 3);
+        assert!(!abc.is_empty());
+
+        let via_iter: Vec<&Candidate> = abc.iter().collect();
+        assert_eq!(via_iter, vec![&a, &b, &c]);
+
+        let mut via_for = Vec::new();
+        for item in &abc {
+            via_for.push(item);
+        }
+        assert_eq!(via_for, vec![&a, &b, &c]);
+
+        let duplicate = Candidate {
+            agent: listed_token("claude"),
+            model: Name::of("claude-sonnet"),
+        };
+        assert_eq!(Candidates::new(vec![a.clone(), duplicate.clone()]), None);
+        assert_eq!(Candidates::new(vec![a, b, duplicate]), None);
+    }
+
+    #[test]
+    fn token_counts_and_usage_enforce_bounds_and_reasoning_subset() {
+        let count = |n: u64| TokenCount::new(n).expect("count within MAX_TOKENS");
+
+        let zero = count(0);
+        assert_eq!(zero.get(), 0);
+        let max = count(MAX_TOKENS);
+        assert_eq!(max.get(), MAX_TOKENS);
+        assert_eq!(TokenCount::new(MAX_TOKENS + 1), None);
+        assert_eq!(TokenCount::new(u64::MAX), None);
+        assert!(zero < count(1));
+        assert!(count(1) < max);
+
+        assert_eq!(TokenUsage::new(None, None, None, None, None), None);
+
+        let only_input = TokenUsage::new(Some(zero), None, None, None, None)
+            .expect("single input field is valid");
+        assert_eq!(only_input.input(), Some(zero));
+        assert_eq!(only_input.output(), None);
+        assert_eq!(only_input.cache_creation_input(), None);
+        assert_eq!(only_input.cache_read_input(), None);
+        assert_eq!(only_input.reasoning_output(), None);
+
+        let only_output = TokenUsage::new(None, Some(zero), None, None, None)
+            .expect("single output field is valid");
+        assert_eq!(only_output.input(), None);
+        assert_eq!(only_output.output(), Some(zero));
+        assert_eq!(only_output.cache_creation_input(), None);
+        assert_eq!(only_output.cache_read_input(), None);
+        assert_eq!(only_output.reasoning_output(), None);
+
+        let only_cache_create = TokenUsage::new(None, None, Some(zero), None, None)
+            .expect("single cache_creation_input field is valid");
+        assert_eq!(only_cache_create.input(), None);
+        assert_eq!(only_cache_create.output(), None);
+        assert_eq!(only_cache_create.cache_creation_input(), Some(zero));
+        assert_eq!(only_cache_create.cache_read_input(), None);
+        assert_eq!(only_cache_create.reasoning_output(), None);
+
+        let only_cache_read = TokenUsage::new(None, None, None, Some(zero), None)
+            .expect("single cache_read_input field is valid");
+        assert_eq!(only_cache_read.input(), None);
+        assert_eq!(only_cache_read.output(), None);
+        assert_eq!(only_cache_read.cache_creation_input(), None);
+        assert_eq!(only_cache_read.cache_read_input(), Some(zero));
+        assert_eq!(only_cache_read.reasoning_output(), None);
+
+        let only_reasoning_zero = TokenUsage::new(None, None, None, None, Some(zero))
+            .expect("single reasoning_output field with output None is valid");
+        assert_eq!(only_reasoning_zero.input(), None);
+        assert_eq!(only_reasoning_zero.output(), None);
+        assert_eq!(only_reasoning_zero.cache_creation_input(), None);
+        assert_eq!(only_reasoning_zero.cache_read_input(), None);
+        assert_eq!(only_reasoning_zero.reasoning_output(), Some(zero));
+
+        let reasoning_without_output =
+            TokenUsage::new(Some(count(100)), None, None, None, Some(max))
+                .expect("reasoning_output is accepted when output is None");
+        assert_eq!(reasoning_without_output.input(), Some(count(100)));
+        assert_eq!(reasoning_without_output.output(), None);
+        assert_eq!(reasoning_without_output.reasoning_output(), Some(max));
+
+        let equal = TokenUsage::new(None, Some(count(500)), None, None, Some(count(500)))
+            .expect("reasoning_output == output is valid");
+        assert_eq!(equal.output(), Some(count(500)));
+        assert_eq!(equal.reasoning_output(), Some(count(500)));
+
+        let equal_zero =
+            TokenUsage::new(None, Some(zero), None, None, Some(zero)).expect("0 == 0 is valid");
+        assert_eq!(equal_zero.output(), Some(zero));
+        assert_eq!(equal_zero.reasoning_output(), Some(zero));
+
+        let equal_max = TokenUsage::new(None, Some(max), None, None, Some(max))
+            .expect("MAX_TOKENS == MAX_TOKENS is valid");
+        assert_eq!(equal_max.output(), Some(max));
+        assert_eq!(equal_max.reasoning_output(), Some(max));
+
+        assert_eq!(
+            TokenUsage::new(None, Some(zero), None, None, Some(count(1))),
+            None
+        );
+        assert_eq!(
+            TokenUsage::new(None, Some(count(500)), None, None, Some(count(501))),
+            None
+        );
+        assert_eq!(
+            TokenUsage::new(
+                Some(count(1_000)),
+                Some(count(500)),
+                Some(count(10)),
+                Some(count(20)),
+                Some(count(501)),
+            ),
+            None
+        );
+
+        let all_five = TokenUsage::new(
+            Some(count(10)),
+            Some(count(50)),
+            Some(count(20)),
+            Some(count(30)),
+            Some(count(40)),
+        )
+        .expect("all five fields with reasoning_output <= output are valid");
+        assert_eq!(all_five.input(), Some(count(10)));
+        assert_eq!(all_five.output(), Some(count(50)));
+        assert_eq!(all_five.cache_creation_input(), Some(count(20)));
+        assert_eq!(all_five.cache_read_input(), Some(count(30)));
+        assert_eq!(all_five.reasoning_output(), Some(count(40)));
+    }
+
+    #[test]
+    fn a_resumed_request_requires_exactly_one_candidate() {
+        let one = Candidates::new(vec![Candidate {
+            agent: listed_token("claude"),
+            model: Name::of("claude-opus"),
+        }])
+        .expect("one candidate");
+        let two = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude"),
+                model: Name::of("claude-opus"),
+            },
+            Candidate {
+                agent: listed_token("codex"),
+                model: Name::of("gpt-5"),
+            },
+        ])
+        .expect("two candidates");
+        let three = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude"),
+                model: Name::of("claude-opus"),
+            },
+            Candidate {
+                agent: listed_token("codex"),
+                model: Name::of("gpt-5"),
+            },
+            Candidate {
+                agent: listed_token("copilot"),
+                model: Name::of("claude-opus"),
+            },
+        ])
+        .expect("three candidates");
+        let text_session = Name::of("sess-1");
+        let digest_hex = text_session.sha256();
+        let digest_session = Name::from_sha256(&digest_hex).expect("valid digest");
+
+        for candidates in [&two, &three] {
+            for session in [&text_session, &digest_session] {
+                assert_eq!(
+                    Request::new(
+                        listed_token("w-1"),
+                        listed_token("build"),
+                        candidates.clone(),
+                        None,
+                        Some(session.clone()),
+                    ),
+                    None
+                );
+            }
+        }
+
+        for session in [&text_session, &digest_session] {
+            let resumed = Request::new(
+                listed_token("w-1"),
+                listed_token("build"),
+                one.clone(),
+                None,
+                Some(session.clone()),
+            )
+            .expect("single candidate with session succeeds");
+            let line = one_line(resumed.render());
+            assert_eq!(parse_request(line.as_bytes()), Ok(resumed), "{line}");
+        }
+
+        let fresh_two = Request::new(listed_token("w-1"), listed_token("build"), two, None, None)
+            .expect("two candidates with no session succeeds");
+        let line = one_line(fresh_two.render());
+        let parsed = parse_request(line.as_bytes()).expect("fresh multi-candidate parses");
+        assert_eq!(parsed, fresh_two);
+        assert_eq!(parsed.candidates().len(), 2);
+        assert_eq!(parsed.session(), None);
+
+        let two_raw = concat!(
+            r#"[{"agent":"claude","model":"claude-opus","model_sha256":null},"#,
+            r#"{"agent":"codex","model":"gpt-5","model_sha256":null}]"#,
+        );
+        let three_raw = concat!(
+            r#"[{"agent":"claude","model":"claude-opus","model_sha256":null},"#,
+            r#"{"agent":"codex","model":"gpt-5","model_sha256":null},"#,
+            r#"{"agent":"copilot","model":"claude-opus","model_sha256":null}]"#,
+        );
+        for candidates_raw in [two_raw, three_raw] {
+            let base = with_member(&request_members(), "candidates", candidates_raw);
+            let with_text = with_member(&base, "session", &quoted("sess-1"));
+            let with_digest = with_member(&base, "session_sha256", &quoted(&digest_hex));
+            for members in [with_text, with_digest] {
+                let line = member_line(&members);
+                assert_eq!(
+                    parse_request(line.as_bytes()),
+                    Err(Refusal::Malformed),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn nested_candidates_and_tokens_reject_arrays_missing_unknown_and_duplicate_keys() {
+        let candidate_array_lines = [
+            r#"[["claude","opus",null]]"#,
+            r#"[{"agent":"claude","model":"claude-opus","model_sha256":null},["codex","gpt-5",null]]"#,
+        ];
+        for raw in candidate_array_lines {
+            assert!(
+                serde_json::from_str::<BoundedCandidates>(raw).is_err(),
+                "{raw}"
+            );
+            let line = member_line(&with_member(&request_members(), "candidates", raw));
+            assert_eq!(
+                parse_request(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let token_non_objects = [
+            r#"[100,200,null,null,null]"#,
+            "100",
+            r#""tokens""#,
+            "true",
+            "[]",
+        ];
+        for raw in token_non_objects {
+            let line = member_line(&with_member(&close_members(), "tokens", raw));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let bad_candidates_shapes = ["null", "{}", r#""claude""#, "1", "true", "[]"];
+        for raw in bad_candidates_shapes {
+            let line = member_line(&with_member(&request_members(), "candidates", raw));
+            assert_eq!(
+                parse_request(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let make_candidates_raw = |count: usize| -> String {
+            let entries: Vec<String> = (0..count)
+                .map(|i| {
+                    format!(r#"{{"agent":"agent-{i}","model":"model-{i}","model_sha256":null}}"#)
+                })
+                .collect();
+            format!("[{}]", entries.join(","))
+        };
+        let sixteen_raw = make_candidates_raw(16);
+        let seventeen_raw = make_candidates_raw(17);
+
+        let bounded_sixteen =
+            serde_json::from_str::<BoundedCandidates>(&sixteen_raw).expect("16 candidates read");
+        assert_eq!(bounded_sixteen.0.len(), 16);
+        assert!(serde_json::from_str::<BoundedCandidates>(&seventeen_raw).is_err());
+
+        let sixteen_line =
+            member_line(&with_member(&request_members(), "candidates", &sixteen_raw));
+        let seventeen_line = member_line(&with_member(
+            &request_members(),
+            "candidates",
+            &seventeen_raw,
+        ));
+        let raw_sixteen =
+            serde_json::from_str::<RawRequest>(&sixteen_line).expect("16-candidate RawRequest");
+        assert_eq!(raw_sixteen.candidates.0.len(), 16);
+        assert!(serde_json::from_str::<RawRequest>(&seventeen_line).is_err());
+
+        let parsed_sixteen =
+            parse_request(sixteen_line.as_bytes()).expect("16 candidates parse cleanly");
+        assert_eq!(parsed_sixteen.candidates().len(), 16);
+        assert_eq!(
+            parse_request(seventeen_line.as_bytes()),
+            Err(Refusal::Malformed)
+        );
+
+        let same_model_distinct_agents = concat!(
+            r#"[{"agent":"claude","model":"shared-model","model_sha256":null},"#,
+            r#"{"agent":"codex","model":"shared-model","model_sha256":null}]"#,
+        );
+        let line = member_line(&with_member(
+            &request_members(),
+            "candidates",
+            same_model_distinct_agents,
+        ));
+        let parsed = parse_request(line.as_bytes()).expect("distinct agents may share a model");
+        assert_eq!(parsed.candidates().len(), 2);
+
+        let duplicate_agents = [
+            concat!(
+                r#"[{"agent":"claude","model":"m1","model_sha256":null},"#,
+                r#"{"agent":"claude","model":"m2","model_sha256":null}]"#,
+            ),
+            concat!(
+                r#"[{"agent":"claude","model":"m1","model_sha256":null},"#,
+                r#"{"agent":"codex","model":"m2","model_sha256":null},"#,
+                r#"{"agent":"codex","model":"m3","model_sha256":null}]"#,
+            ),
+            concat!(
+                r#"[{"agent":"claude","model":"m1","model_sha256":null},"#,
+                r#"{"agent":"codex","model":"m2","model_sha256":null},"#,
+                r#"{"agent":"claude","model":"m3","model_sha256":null}]"#,
+            ),
+        ];
+        for raw in duplicate_agents {
+            let line = member_line(&with_member(&request_members(), "candidates", raw));
+            assert_eq!(
+                parse_request(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let valid_first = r#"{"agent":"claude","model":"claude-opus","model_sha256":null}"#;
+        let bad_candidate_objects = [
+            r#"{"model":"gpt-5","model_sha256":null}"#,
+            r#"{"agent":"codex","model_sha256":null}"#,
+            r#"{"agent":"codex","model":"gpt-5"}"#,
+            r#"{"agent":"codex","model":"gpt-5","model_sha256":null,"extra":null}"#,
+            r#"{"agent":"codex","agent":"codex","model":"gpt-5","model_sha256":null}"#,
+            r#"{"agent":"codex","model":"gpt-5","model":"gpt-5","model_sha256":null}"#,
+            r#"{"agent":"codex","model":"gpt-5","model_sha256":null,"model_sha256":null}"#,
+            r#"{"agent":null,"model":"gpt-5","model_sha256":null}"#,
+            r#"{"agent":"-codex","model":"gpt-5","model_sha256":null}"#,
+        ];
+        for bad in bad_candidate_objects {
+            let as_first = format!("[{bad}]");
+            let as_second = format!("[{valid_first},{bad}]");
+            for raw in [as_first, as_second] {
+                let line = member_line(&with_member(&request_members(), "candidates", &raw));
+                assert_eq!(
+                    parse_request(line.as_bytes()),
+                    Err(Refusal::Malformed),
+                    "{line}"
+                );
+            }
+        }
+
+        let bad_token_objects = [
+            r#"{"output":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"cache_read_input":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null,"extra":null}"#,
+            r#"{"input":1,"input":1,"output":null,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":2,"output":2,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":3,"cache_creation_input":3,"cache_read_input":null,"reasoning_output":null}"#,
+            r#"{"input":1,"output":null,"cache_creation_input":null,"cache_read_input":4,"cache_read_input":4,"reasoning_output":null}"#,
+            r#"{"input":1,"output":5,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":5,"reasoning_output":5}"#,
+        ];
+        for raw in bad_token_objects {
+            let line = member_line(&with_member(&close_members(), "tokens", raw));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_grant_requires_agent_even_when_unbound() {
+        let bound_profile = Answer::Grant(Grant {
+            work: listed_token("w-1"),
+            grant: listed_token("g-1"),
+            agent: listed_token("codex"),
+            binding: Some(Binding {
+                pool: Name::of("pool-x"),
+                profile: Profile::new("/home/u/.codex-x"),
+            }),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        });
+        let bound_digest = Answer::Grant(Grant {
+            work: listed_token("w-1"),
+            grant: listed_token("g-1"),
+            agent: listed_token("codex"),
+            binding: Some(Binding {
+                pool: Name::of(&"p".repeat(1_025)),
+                profile: None,
+            }),
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        });
+        let unbound = Answer::Grant(Grant {
+            work: listed_token("w-1"),
+            grant: listed_token("g-1"),
+            agent: listed_token("codex"),
+            binding: None,
+            at: listed_time(1_796_706_000),
+            as_of: None,
+        });
+        for answer in [bound_profile, bound_digest, unbound] {
+            let line = one_line(answer.render());
+            assert!(line.contains(r#""agent":"codex""#), "{line}");
+            assert_eq!(parse_answer(line.as_bytes()), Ok(answer), "{line}");
+        }
+
+        let bound_members = grant_members();
+        let unbound_members = with_member(&grant_members(), "pool", "null");
+        let too_long_agent = quoted(&"a".repeat(129));
+        for base in [&bound_members, &unbound_members] {
+            let missing = member_line(&without_member(base, "agent"));
+            assert_eq!(
+                parse_answer(missing.as_bytes()),
+                Err(Refusal::Malformed),
+                "{missing}"
+            );
+            for bad_agent in [
+                "null",
+                "1",
+                r#""""#,
+                r#""-claude""#,
+                r#""claude!""#,
+                r#""claude code""#,
+                too_long_agent.as_str(),
+            ] {
+                let line = member_line(&with_member(base, "agent", bad_agent));
+                assert_eq!(
+                    parse_answer(line.as_bytes()),
+                    Err(Refusal::Malformed),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn token_counts_and_usage_enforce_wire_spelling_and_invariants() {
+        assert_eq!(TokenCount::new(0).map(TokenCount::get), Some(0));
+        assert_eq!(
+            TokenCount::new(1_000_000_000_000).map(TokenCount::get),
+            Some(1_000_000_000_000)
+        );
+        assert_eq!(TokenCount::new(1_000_000_000_001), None);
+
+        let fields = [
+            "input",
+            "output",
+            "cache_creation_input",
+            "cache_read_input",
+            "reasoning_output",
+        ];
+        let single_tokens_json = |target: &str, raw: &str| -> String {
+            let parts: Vec<String> = fields
+                .iter()
+                .map(|&field| {
+                    let value = if field == target { raw } else { "null" };
+                    format!("\"{field}\":{value}")
+                })
+                .collect();
+            format!("{{{}}}", parts.join(","))
+        };
+        let bad_spellings = [
+            "1.0",
+            "1.5",
+            "1e3",
+            "-1",
+            "-0",
+            r#""5""#,
+            "1000000000001",
+            "true",
+            "{}",
+            "[]",
+        ];
+        for field in fields {
+            for raw in bad_spellings {
+                let tokens = single_tokens_json(field, raw);
+                let line = member_line(&with_member(&close_members(), "tokens", &tokens));
+                assert_eq!(
+                    parse_close(line.as_bytes()),
+                    Err(Refusal::Malformed),
+                    "{field}={raw}: {line}"
+                );
+            }
+            for (raw, expected_val) in [("0", 0_u64), ("1000000000000", 1_000_000_000_000_u64)] {
+                let tokens = single_tokens_json(field, raw);
+                let line = member_line(&with_member(&close_members(), "tokens", &tokens));
+                let parsed = parse_close(line.as_bytes()).expect("valid single token field");
+                let usage = parsed.tokens().expect("tokens present");
+                let got = [
+                    usage.input().map(TokenCount::get),
+                    usage.output().map(TokenCount::get),
+                    usage.cache_creation_input().map(TokenCount::get),
+                    usage.cache_read_input().map(TokenCount::get),
+                    usage.reasoning_output().map(TokenCount::get),
+                ];
+                let want = fields.map(|f| (f == field).then_some(expected_val));
+                assert_eq!(got, want, "{field}={raw}");
+                assert_eq!(parsed.render(), line);
+            }
+        }
+
+        let null_line = member_line(&close_members());
+        let parsed_null = parse_close(null_line.as_bytes()).expect("null tokens parses");
+        assert_eq!(parsed_null.tokens(), None);
+
+        let all_null_tokens = r#"{"input":null,"output":null,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":null}"#;
+        let line = member_line(&with_member(&close_members(), "tokens", all_null_tokens));
+        assert_eq!(parse_close(line.as_bytes()), Err(Refusal::Malformed));
+
+        let distinct = TokenUsage::new(
+            TokenCount::new(10),
+            TokenCount::new(50),
+            TokenCount::new(20),
+            TokenCount::new(30),
+            TokenCount::new(40),
+        )
+        .expect("five distinct counts");
+        let close = Close::new(
+            listed_token("g-1"),
+            Outcome::Held,
+            None,
+            Some(distinct),
+            None,
+        )
+        .expect("close with distinct tokens");
+        let rendered = one_line(close.render());
+        assert!(
+            rendered.contains(
+                r#""tokens":{"input":10,"output":50,"cache_creation_input":20,"cache_read_input":30,"reasoning_output":40}"#
+            ),
+            "{rendered}"
+        );
+        let parsed = parse_close(rendered.as_bytes()).expect("distinct tokens roundtrip");
+        assert_eq!(parsed, close);
+        assert_eq!(parsed.tokens(), Some(distinct));
+
+        let invalid_reasoning = [
+            r#"{"input":null,"output":100,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":101}"#,
+            r#"{"input":null,"output":0,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":1}"#,
+        ];
+        for tokens in invalid_reasoning {
+            let line = member_line(&with_member(&close_members(), "tokens", tokens));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let valid_reasoning = [
+            (
+                r#"{"input":null,"output":100,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":100}"#,
+                Some(100),
+                Some(100),
+            ),
+            (
+                r#"{"input":null,"output":0,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":0}"#,
+                Some(0),
+                Some(0),
+            ),
+            (
+                r#"{"input":null,"output":1000000000000,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":1000000000000}"#,
+                Some(1_000_000_000_000),
+                Some(1_000_000_000_000),
+            ),
+            (
+                r#"{"input":null,"output":null,"cache_creation_input":null,"cache_read_input":null,"reasoning_output":50}"#,
+                None,
+                Some(50),
+            ),
+        ];
+        for (tokens, want_out, want_reasoning) in valid_reasoning {
+            let line = member_line(&with_member(&close_members(), "tokens", tokens));
+            let parsed = parse_close(line.as_bytes()).expect("valid reasoning_output");
+            let usage = parsed.tokens().expect("tokens present");
+            assert_eq!(usage.output().map(TokenCount::get), want_out, "{line}");
+            assert_eq!(
+                usage.reasoning_output().map(TokenCount::get),
+                want_reasoning,
+                "{line}"
+            );
+            assert_eq!(parsed.render(), line);
+        }
+    }
+
+    #[test]
+    fn a_not_started_close_refuses_a_session() {
+        let text_session = Name::of("sess-1");
+        let digest_hex = text_session.sha256();
+        let digest_session = Name::from_sha256(&digest_hex).expect("valid digest");
+
+        for session in [&text_session, &digest_session] {
+            assert_eq!(
+                Close::new(
+                    listed_token("g-1"),
+                    Outcome::NotStarted,
+                    None,
+                    None,
+                    Some(session.clone()),
+                ),
+                None
+            );
+        }
+
+        let not_started_none =
+            Close::new(listed_token("g-1"), Outcome::NotStarted, None, None, None)
+                .expect("not-started with no session succeeds");
+        let line = one_line(not_started_none.render());
+        assert_eq!(parse_close(line.as_bytes()), Ok(not_started_none));
+
+        let base = with_member(&close_members(), "outcome", &quoted("not-started"));
+        let with_text = member_line(&with_member(&base, "session", &quoted("sess-1")));
+        let with_digest = member_line(&with_member(&base, "session_sha256", &quoted(&digest_hex)));
+        for line in [with_text, with_digest] {
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{line}"
+            );
+        }
+
+        let allowed_outcomes = [
+            Outcome::Held,
+            Outcome::NotHeld,
+            Outcome::Limited { resets_at: None },
+            Outcome::Limited {
+                resets_at: Some(listed_time(1_796_720_400)),
+            },
+            Outcome::Unknown,
+        ];
+        for outcome in allowed_outcomes {
+            for session in [&text_session, &digest_session] {
+                let close = Close::new(
+                    listed_token("g-1"),
+                    outcome,
+                    None,
+                    None,
+                    Some(session.clone()),
+                )
+                .expect("non-not-started outcome accepts session");
+                assert_eq!(close.session(), Some(session));
+                let line = one_line(close.render());
+                assert_eq!(parse_close(line.as_bytes()), Ok(close), "{line}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_close_session_follows_name_exclusivity_and_bounds() {
+        let digest_hex = Name::of("sess-1").sha256();
+        let both = with_member(&close_members(), "session", &quoted("sess-1"));
+        let both = with_member(&both, "session_sha256", &quoted(&digest_hex));
+        let line = member_line(&both);
+        assert_eq!(parse_close(line.as_bytes()), Err(Refusal::Malformed));
+
+        let too_long = quoted(&"s".repeat(1_025));
+        let line = member_line(&with_member(&close_members(), "session", &too_long));
+        assert_eq!(parse_close(line.as_bytes()), Err(Refusal::Malformed));
+
+        let fits_text = "s".repeat(1_024);
+        let line = member_line(&with_member(
+            &close_members(),
+            "session",
+            &quoted(&fits_text),
+        ));
+        let parsed = parse_close(line.as_bytes()).expect("1024-byte close session succeeds");
+        assert_eq!(parsed.session(), Some(&Name::of(&fits_text)));
+        assert_eq!(parsed.render(), line);
+
+        let short_digest = digest_hex.chars().take(63).collect::<String>();
+        let long_digest = format!("{digest_hex}0");
+        let upper_digest = digest_hex.to_uppercase();
+        let bad_hex_digest = format!("g{}", "0".repeat(63));
+        for bad in [short_digest, long_digest, upper_digest, bad_hex_digest] {
+            let line = member_line(&with_member(
+                &close_members(),
+                "session_sha256",
+                &quoted(&bad),
+            ));
+            assert_eq!(
+                parse_close(line.as_bytes()),
+                Err(Refusal::Malformed),
+                "{bad}"
+            );
+        }
+
+        let tricky = "\"\\\u{7f}\n\u{1b}\u{202e}\u{1f600}\u{e9}";
+        let escaped = r#"\"\\\u007f\u000a\u001b\u202e\ud83d\ude00\u00e9"#;
+
+        let multi_candidates = Candidates::new(vec![
+            Candidate {
+                agent: listed_token("claude"),
+                model: Name::of("claude-opus"),
+            },
+            Candidate {
+                agent: listed_token("codex"),
+                model: Name::of(tricky),
+            },
+        ])
+        .expect("two candidates with escaped model");
+        let req = Request::new(
+            listed_token("w-1"),
+            listed_token("build"),
+            multi_candidates,
+            None,
+            None,
+        )
+        .expect("request with escaped candidate model");
+        let req_line = one_line(req.render());
+        assert!(
+            req_line.contains(&format!(r#""model":"{escaped}""#)),
+            "{req_line}"
+        );
+        assert!(
+            req_line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)),
+            "{req_line}"
+        );
+        assert_eq!(parse_request(req_line.as_bytes()), Ok(req));
+
+        let alt_model_line = member_line(&with_member(
+            &request_members(),
+            "candidates",
+            "[{\"agent\":\"claude\",\"model\":\"m-\u{e9}\\n\",\"model_sha256\":null}]",
+        ));
+        let parsed_alt_model =
+            parse_request(alt_model_line.as_bytes()).expect("alternate model escapes read");
+        assert_eq!(
+            parsed_alt_model.candidates().first().model,
+            Name::of("m-\u{e9}\n")
+        );
+
+        let close = Close::new(
+            listed_token("g-1"),
+            Outcome::Held,
+            None,
+            None,
+            Some(Name::of(tricky)),
+        )
+        .expect("close with escaped session");
+        let close_line = one_line(close.render());
+        assert!(
+            close_line.contains(&format!(r#""session":"{escaped}""#)),
+            "{close_line}"
+        );
+        assert!(
+            close_line.bytes().all(|byte| (0x20..=0x7e).contains(&byte)),
+            "{close_line}"
+        );
+        assert_eq!(parse_close(close_line.as_bytes()), Ok(close));
+
+        let alt_session_line =
+            member_line(&with_member(&close_members(), "session", "\"s-\u{e9}\\n\""));
+        let parsed_alt_session =
+            parse_close(alt_session_line.as_bytes()).expect("alternate session escapes read");
+        assert_eq!(parsed_alt_session.session(), Some(&Name::of("s-\u{e9}\n")));
     }
 }

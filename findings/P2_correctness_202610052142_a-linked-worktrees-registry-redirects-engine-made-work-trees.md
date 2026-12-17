@@ -63,7 +63,7 @@ witnesses, "symlinked registry, nothing inherited" among them, are the R5 pull r
   gone. F's own runs of these rows, with nothing inherited, stay its evidence at F and ENV, and that a removal reads no
   `GIT_COMMON_DIR` remains a claim of its source.
 - **The completion coverage is reused.** C4 and C5 under topology are F's genuine host-runner rows in
-  `src/engine/topology/coordinator.rs`:
+  `src/engine/topology/coordinator/tests/hosted.rs` (`:224`, `:229`):
   `a_hosted_run_under_a_linked_registry_and_an_inherited_absolute_common_dir_completes` and
   `a_hosted_run_under_a_linked_registry_and_an_inherited_relative_common_dir_at_equal_depth_completes`, the second
   over a base as deep below the scratch root as the work trees, and over a host runner that holds the run's

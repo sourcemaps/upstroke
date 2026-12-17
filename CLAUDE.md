@@ -64,8 +64,11 @@ bash .github/scripts/test-pr-ready-audit.sh
 The crate defines no features today, so `--all-features` is a no-op; use the CI form regardless.
 `1.85.0` is the MSRV and CI pins it; there is **no** `rust-toolchain.toml`, so toolchain selection
 is explicit at call sites. The 5 `test-*.sh` gates in `.github/scripts/` run in CI's `lint` job.
-`test-release-record.sh` needs `jq`. These are CI's commands; a shared build machine may wrap
-`cargo` and assign target directories itself, and its wrapper is the way to run them there.
+`test-release-record.sh` needs `jq` and `python3`. CI executes the compiled test targets via build-once
+`cargo-nextest` archives (one process per test) while the local baseline runs `cargo test
+--all-targets --all-features` (single process per target, which also catches cross-test state
+leaks). A shared build machine may wrap `cargo` and assign target directories itself, and its
+wrapper is the way to run them there.
 
 ## Hard conventions
 

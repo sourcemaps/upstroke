@@ -151,5 +151,7 @@ API serves them, with ANSI escape sequences removed, are in
 
 ## What the change that takes this up should do
 
-Keep the leg's 30-minute limit and every test the leg runs, with no retry, skip or weaker assertion.
+Keep the leg's pinned shard time limit (20 minutes after PR #543's build-once archive move; 30
+minutes at the time of this sighting) and every test the leg runs, with no retry, skip or weaker
+assertion.
 Make observable what a leg's suite step had printed, when GitHub serves no log for the leg.

@@ -54,7 +54,8 @@ On Windows, Codex can review but not implement.
 | `upstroke run plan.md --dry-run` | The same preview; no agent is started. |
 | `upstroke capacity` | Checks sign-in once per agent and shows each pool's estimated remaining, from every run on this machine. |
 | `upstroke capacity --refresh` | First asks each pool's billing endpoint what it has drawn this month, for pools you opted in. |
-| `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code and Codex subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |
+| `upstroke capacity --windows` | On the host runner, asks each eligible Claude Code, Codex and Antigravity subscription pool's own CLI for its usage windows and prints them as JSON in place of the report (under the container runner each such pool reads `not-asked`, `runner-is-container`); stores nothing. |
+| `upstroke capacity serve [--pools <path>] [--dir <path>]` | On Unix, runs the local Unix-socket capacity handler (`serve.sock`) with a durable append-only decision log (`serve.log`) under `~/.upstroke/capacity/serve` (or `--dir`), loading pools from `~/.upstroke/pools.toml` (or `--pools`). |
 | `upstroke run plan.md --budget 15` | Runs for real on a `upstroke/run-<id>` branch; needs a clean working tree. |
 | `upstroke status [<run-id>]` | The ledger: attempts, models, cost. |
 | `upstroke answer <question-id>` | Answers a question that parked a task. |
@@ -110,8 +111,8 @@ cmd = "cargo test"
   `upstroke capacity --refresh` reads the documented billing endpoint of each pool you opted in,
   through `curl`, with a key from an environment variable you name
   ([design/13](design/13_design_capacity_engine.md)). `upstroke capacity --windows` makes none of
-  its own: it starts Claude Code's or Codex's own CLI for the subscription pools it asks, and any
-  request to a provider is that CLI's.
+  its own: it starts Claude Code's, Codex's or Antigravity's own CLI for the subscription pools it
+  asks, and any request to a provider is that CLI's.
 - **Ground truth is the diff, not the transcript.** Gates and reviewers get the diff the engine
   captured.
 - **An empty diff can never pass.**
@@ -125,8 +126,10 @@ cmd = "cargo test"
   under the container runner, where the container is the boundary
   ([design/20](design/20_design_safety_and_permissions.md)).
 - **Review is independent unless you configure otherwise** ([design/11](design/11_design_verification_ladder.md)).
-  A task that ran on the reviewer's own CLI and model is reviewed by a model from another family;
-  the same model pinned through a different CLI is not detected. A fresh run is not created if
+  A task that ran on the reviewer's own underlying model — matched by canonical model identity
+  across CLIs, including catalogued cross-CLI aliases such as Claude hosted via Antigravity or
+  Copilot — is reviewed by a model from another family; distinct or uncatalogued aliases under a
+  different model name through another CLI are not detected. A fresh run is not created if
   that alternative cannot be probed ([design/17](design/17_design_configuration_reference.md));
   only a run an older binary created (schema 1–3) warns and falls back to the
   frozen same-model reviewer. The Codex roster-upgrade refusal in

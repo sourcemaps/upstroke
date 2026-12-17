@@ -8,7 +8,7 @@ reviewed_sha: ee5dc81fa2b24ecb6db0856f359d76ec66a9d038
 location: src/topology/queue.rs:15
 provenance: pre_existing
 first_bad:
-guard: the sweep of `src/topology/fold/tests.rs` (queue row 39), which holds six of the eight `QueueEntry` literals, together with whoever owns `src/topology/queue.rs`
+guard: the sweep of `src/topology/fold/tests/{lineages,replay}.rs` (moved out of `src/topology/fold/tests.rs`, queue row 39, which now hold the seven `QueueEntry` literals — six in `lineages.rs`, one in `replay.rs`), together with whoever owns `src/topology/queue.rs`
 ---
 
 ## Failure sequence

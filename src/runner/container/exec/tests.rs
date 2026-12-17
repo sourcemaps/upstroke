@@ -8260,6 +8260,11 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
             "PrivateHooksDir::create(",
             "run_git_with_private_hooks",
         ),
+        (
+            "src/capacity_serve.rs",
+            "builder.create(",
+            "create_private_serve_dir",
+        ),
         ("src/workspace.rs", "builder.create(", "create_private_dir"),
     ]
     .into_iter()
@@ -8668,7 +8673,7 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "src/engine/topology/coordinator.rs",
+        "src/engine/topology/coordinator/tests/reaper.rs",
         &[
             "reaper_finished",
             "reclaimed_by_its_reaper",
@@ -9761,13 +9766,33 @@ struct Identified {
     pgrp: libc::pid_t,
 }
 
-/// `/proc/<pid>/stat` of a process this harness found through its own
-/// children lists, or one the kernel named ended: its identity and its state
-/// letter. A zombie keeps its record, start time included, until collected.
+/// One `/proc/<pid>/stat` snapshot: the process's identity, its state letter,
+/// and its virtual memory size in bytes (`vsize`, field 23). Every live
+/// user-space process has `vsize > 0`; inside Linux `do_exit()`, `exit_mm()`
+/// detaches `tsk->mm` (`vsize == 0`) strictly before `exit_files()` closes
+/// open descriptors (releasing any `flock` hold) and before `exit_notify()`
+/// marks the task `'Z'`.
 #[cfg(target_os = "linux")]
-fn stat_of(pid: libc::pid_t) -> Result<(Identified, char), String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcStat {
+    id: Identified,
+    state: char,
+    vsize: u64,
+}
+
+/// `/proc/<pid>/stat` of a process this harness found through its own
+/// children lists, or one the kernel named ended: its identity, its state
+/// letter, and its `vsize`. A zombie keeps its record, start time included,
+/// until collected.
+#[cfg(target_os = "linux")]
+fn stat_of(pid: libc::pid_t) -> Result<ProcStat, String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .map_err(|error| format!("/proc/{pid}/stat: {error}"))?;
+    parse_proc_stat(pid, &stat)
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_stat(pid: libc::pid_t, stat: &str) -> Result<ProcStat, String> {
     let open = stat
         .find('(')
         .ok_or_else(|| format!("/proc/{pid}/stat: no `(`"))?;
@@ -9776,7 +9801,7 @@ fn stat_of(pid: libc::pid_t) -> Result<(Identified, char), String> {
         .and_then(|after| after.rsplit_once(')'))
         .ok_or_else(|| format!("/proc/{pid}/stat: no `)`"))?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the command: state(0) ppid(1) pgrp(2) ... starttime(19).
+    // After the command: state(0) ppid(1) pgrp(2) ... starttime(19) vsize(20).
     let field = |index: usize| {
         fields
             .get(index)
@@ -9790,15 +9815,19 @@ fn stat_of(pid: libc::pid_t) -> Result<(Identified, char), String> {
     let start = field(19)?
         .parse::<u64>()
         .map_err(|error| format!("/proc/{pid}/stat: starttime: {error}"))?;
-    Ok((
-        Identified {
+    let vsize = field(20)?
+        .parse::<u64>()
+        .map_err(|error| format!("/proc/{pid}/stat: vsize: {error}"))?;
+    Ok(ProcStat {
+        id: Identified {
             pid,
             start,
             comm: comm.to_owned(),
             pgrp,
         },
         state,
-    ))
+        vsize,
+    })
 }
 
 /// The children of `pid`, read from the children list of each of its tasks
@@ -10260,22 +10289,50 @@ fn an_engines_tasks_that_change_under_every_pass_end_in_an_error_after_five_pass
 }
 
 /// What is established about a process this harness identified. Only
-/// [`Observed::Live`] is a positive premise of liveness, and only
-/// [`Observed::Ended`] is evidence of an ending; [`Observed::Unknown`] is
-/// neither, and as evidence that something ended it fails.
+/// [`Observed::Live`] is a positive premise of liveness; [`Observed::Ended`]
+/// is an owned fact that the process reached zombie/dead or was collected;
+/// [`Observed::Exiting`] is the Linux kernel `do_exit()` window after
+/// `exit_mm()` (`vsize == 0`) and `exit_files()` (which releases `flock`
+/// holds) and before `exit_notify()` marks the task `'Z'`;
+/// [`Observed::Unknown`] is none of these and fails closed.
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Observed {
-    /// Its pid answers the start time it was identified with, in a state that
-    /// is neither a zombie nor dead.
+    /// Its pid answers the start time it was identified with, with a live
+    /// user-space address space (`vsize > 0`) and a state that is neither
+    /// zombie nor dead.
     Live,
+    /// Its pid answers the start time it was identified with, is not yet
+    /// zombie or dead, and has already released its user-space address space
+    /// (`vsize == 0`): Linux `do_exit()` has run `exit_mm()` and cannot return
+    /// to user space, even though `exit_notify()` has not yet marked it `'Z'`.
+    Exiting(String),
     /// Its ending is an owned fact: this harness collected it with that
     /// identity, or it has exited (a zombie answering that identity) and waits
     /// for this harness to collect it.
     Ended(String),
-    /// Nothing establishes either: an observation that could not be read, or
-    /// a pid now naming another process.
+    /// Nothing establishes any of the above: an observation that could not be
+    /// read, or a pid now naming another process.
     Unknown(String),
+}
+
+#[cfg(target_os = "linux")]
+fn classify_stat(who: &Identified, stat: Result<ProcStat, String>) -> Observed {
+    match stat {
+        Ok(now) if now.id.start == who.start && matches!(now.state, 'Z' | 'X') => Observed::Ended(
+            format!("exited (state {}) and not yet collected", now.state),
+        ),
+        Ok(now) if now.id.start == who.start && now.vsize == 0 => Observed::Exiting(format!(
+            "exiting in kernel (state {}, mm released) and not yet zombie",
+            now.state
+        )),
+        Ok(now) if now.id.start == who.start => Observed::Live,
+        Ok(now) => Observed::Unknown(format!(
+            "pid {} now names another process: {} started at {} (state {})",
+            who.pid, now.id.comm, now.id.start, now.state
+        )),
+        Err(error) => Observed::Unknown(error),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -10287,17 +10344,103 @@ fn observed(who: &Identified, owned: &OwnedDescendants) -> Observed {
     {
         return Observed::Ended(format!("collected here, status {status:#x}"));
     }
-    match stat_of(who.pid) {
-        Ok((now, state)) if now.start == who.start && matches!(state, 'Z' | 'X') => {
-            Observed::Ended(format!("exited (state {state}) and not yet collected"))
-        }
-        Ok((now, _)) if now.start == who.start => Observed::Live,
-        Ok((now, state)) => Observed::Unknown(format!(
-            "pid {} now names another process: {} started at {} (state {state})",
-            who.pid, now.comm, now.start
-        )),
-        Err(error) => Observed::Unknown(error),
-    }
+    classify_stat(who, stat_of(who.pid))
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_proc_stat_parser_reads_comm_pgrp_starttime_and_vsize_across_parentheses() {
+    let synthetic = "4242 (upstroke (attach) 1) R 100 4242 100 0 -1 4194368 \
+                     0 0 0 0 0 0 0 0 20 0 1 0 987654 18780160 2560";
+    let parsed = parse_proc_stat(4242, synthetic).expect("a complete synthetic stat line");
+    assert_eq!(parsed.id.pid, 4242);
+    assert_eq!(parsed.id.comm, "upstroke (attach) 1");
+    assert_eq!(parsed.id.pgrp, 4242);
+    assert_eq!(parsed.id.start, 987_654);
+    assert_eq!(parsed.state, 'R');
+    assert_eq!(parsed.vsize, 18_780_160);
+
+    let missing_vsize = "4242 (upstroke-attach) R 100 4242 100 0 -1 4194368 \
+                         0 0 0 0 0 0 0 0 20 0 1 0 987654";
+    assert!(
+        parse_proc_stat(4242, missing_vsize)
+            .expect_err("a stat line without vsize fails")
+            .contains("field 20 is missing")
+    );
+
+    let self_pid = libc::pid_t::try_from(std::process::id()).expect("current pid fits pid_t");
+    let self_stat = stat_of(self_pid).expect("current process /proc/pid/stat");
+    assert!(
+        self_stat.vsize > 0,
+        "a live user-space process has a nonzero virtual address space: {self_stat:?}"
+    );
+    assert_eq!(
+        classify_stat(&self_stat.id, Ok(self_stat.clone())),
+        Observed::Live
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_covered_process_is_exiting_not_live_once_linux_do_exit_releases_its_mm() {
+    let who = Identified {
+        pid: 93117,
+        start: 123_456,
+        comm: "upstroke-attach".to_owned(),
+        pgrp: 93117,
+    };
+    let stat_with = |start, state, vsize| {
+        Ok(ProcStat {
+            id: Identified {
+                start,
+                ..who.clone()
+            },
+            state,
+            vsize,
+        })
+    };
+
+    assert_eq!(
+        classify_stat(&who, stat_with(123_456, 'S', 18_780_160)),
+        Observed::Live,
+        "a process with a live mm and non-zombie state is Live"
+    );
+    assert!(
+        matches!(
+            classify_stat(&who, stat_with(123_456, 'R', 0)),
+            Observed::Exiting(_)
+        ),
+        "a process in Linux do_exit() after exit_mm() (vsize == 0) and before exit_notify() \
+         ('Z') is Exiting, not Live"
+    );
+    assert!(
+        matches!(
+            classify_stat(&who, stat_with(123_456, 'Z', 0)),
+            Observed::Ended(_)
+        ),
+        "a zombie stays Ended even though its vsize is also 0"
+    );
+    assert!(
+        matches!(
+            classify_stat(&who, stat_with(123_456, 'X', 0)),
+            Observed::Ended(_)
+        ),
+        "a dead task stays Ended"
+    );
+    assert!(
+        matches!(
+            classify_stat(&who, stat_with(999_999, 'R', 0)),
+            Observed::Unknown(_)
+        ),
+        "a reused pid with a different start time fails closed as Unknown even if vsize == 0"
+    );
+    assert!(
+        matches!(
+            classify_stat(&who, Err("read error".to_owned())),
+            Observed::Unknown(_)
+        ),
+        "an unreadable stat fails closed as Unknown"
+    );
 }
 
 /// What one `waitpid(pid, WNOHANG)` answered.
@@ -10495,8 +10638,8 @@ impl OwnedDescendants {
                 for pid in &children {
                     if !self.known.contains_key(pid) {
                         match stat_of(*pid) {
-                            Ok((identified, _)) => {
-                                self.known.insert(*pid, identified);
+                            Ok(stat) => {
+                                self.known.insert(*pid, stat.id);
                             }
                             Err(error) => self.note(error),
                         }
@@ -10519,7 +10662,7 @@ impl OwnedDescendants {
             match pending_now() {
                 Pending::Ended(pid) => {
                     let identity = match stat_of(pid) {
-                        Ok((identity, _)) => identity,
+                        Ok(stat) => stat.id,
                         Err(error) => {
                             self.note(format!("the ended child {pid}: {error}"));
                             Identified {
@@ -10628,7 +10771,7 @@ impl OwnedDescendants {
                     .map(|pid| {
                         stat_of(pid).map_or_else(
                             |error| format!("{pid}: {error}"),
-                            |(who, state)| format!("{pid}:{}:{state}", who.comm),
+                            |stat| format!("{pid}:{}:{}", stat.id.comm, stat.state),
                         )
                     })
                     .collect();
@@ -10642,8 +10785,8 @@ impl OwnedDescendants {
                 let Some(known) = self.known.get(&pid) else {
                     continue;
                 };
-                if stat_of(pid).is_ok_and(|(now, state)| {
-                    now.start == known.start && !matches!(state, 'Z' | 'X')
+                if stat_of(pid).is_ok_and(|now| {
+                    now.id.start == known.start && !matches!(now.state, 'Z' | 'X') && now.vsize > 0
                 }) {
                     // SAFETY: `pid` is listed as this harness's own unreaped
                     // child and still has the start time it was identified
@@ -10831,7 +10974,7 @@ fn helper_reaper_candidates(
 ) -> Vec<(Identified, Identified)> {
     let mut candidates = Vec::new();
     for fork in forks.iter().copied().filter(|fork| *fork != helper) {
-        let Ok((reaper, _)) = stat_of(fork) else {
+        let Ok(reaper) = stat_of(fork).map(|stat| stat.id) else {
             continue;
         };
         if reaper.pgrp == helper {
@@ -10842,9 +10985,9 @@ fn helper_reaper_candidates(
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|anchor| *anchor != helper)
-                .filter_map(|anchor| stat_of(anchor).ok())
-                .filter(|(anchor, _)| anchor.pgrp == helper)
-                .map(|(anchor, _)| (reaper.clone(), anchor)),
+                .filter_map(|anchor| stat_of(anchor).ok().map(|stat| stat.id))
+                .filter(|anchor| anchor.pgrp == helper)
+                .map(|anchor| (reaper.clone(), anchor)),
         );
     }
     candidates
@@ -10956,7 +11099,7 @@ fn lease_kill_harness_child() {
         .expect("the coordinator's pid")
         .to_string();
     let forks = children_of(&coordinator_pid).expect("the coordinator's children lists");
-    let (helper_id, _) = stat_of(helper).expect("the paused helper's identity");
+    let helper_id = stat_of(helper).expect("the paused helper's identity").id;
     assert!(
         forks.contains(&helper),
         "{case}: the paused helper is the coordinator's child"
@@ -10999,7 +11142,7 @@ fn lease_kill_harness_child() {
     }
     let backstop_ids: Vec<Identified> = backstop_pids
         .iter()
-        .map(|pid| stat_of(*pid).expect("the backstop's identity").0)
+        .map(|pid| stat_of(*pid).expect("the backstop's identity").id)
         .collect();
     let covered: Vec<Identified> = std::iter::once(helper_id.clone())
         .chain(std::iter::once(helper_reaper.clone()))
@@ -11054,9 +11197,16 @@ fn lease_kill_harness_child() {
         .map(|who| (who.pid, who.comm.clone(), observed(who, &owned.owned)))
         .collect();
     drop(admitted);
+    // Linux `do_exit()` runs `exit_mm()` (`vsize == 0`) and `exit_files()`
+    // (closing the reaper's `cleanup.lock` descriptor and releasing its `flock`)
+    // strictly before `exit_notify()` marks the task `'Z'`. A covered process
+    // whose `flock` release just admitted the contender can therefore read as
+    // `Observed::Exiting` until `exit_notify()` completes; `settle_naturally_within`
+    // immediately below collects it with zero signals sent and verifies its
+    // identity was collected here.
     let not_ended: Vec<&(libc::pid_t, String, Observed)> = at_admission
         .iter()
-        .filter(|(_, _, observed)| !matches!(observed, Observed::Ended(_)))
+        .filter(|(_, _, observed)| !matches!(observed, Observed::Ended(_) | Observed::Exiting(_)))
         .collect();
     crate::workspace_manager::fixture::say(&format!(
         "{case}: admitted only after every covered helper, reaper and backstop had ended: {} \
@@ -11078,7 +11228,12 @@ fn lease_kill_harness_child() {
         .map(|pid| {
             stat_of(pid).map_or_else(
                 |error| format!("{pid}: {error}"),
-                |(who, state)| format!("{pid} {} {state} pgrp {}", who.comm, who.pgrp),
+                |stat| {
+                    format!(
+                        "{pid} {} {} pgrp {}",
+                        stat.id.comm, stat.state, stat.id.pgrp
+                    )
+                },
             )
         })
         .collect();
@@ -11092,6 +11247,21 @@ fn lease_kill_harness_child() {
         settled,
         "{case}: after admission every process the killed coordinator left ended on its own and \
          this harness collected it, to the kernel's own account (remaining {remaining:?})"
+    );
+    let uncollected: Vec<&Identified> = covered
+        .iter()
+        .filter(|who| {
+            !owned
+                .owned
+                .collected
+                .iter()
+                .any(|(collected, _)| collected.pid == who.pid && collected.start == who.start)
+        })
+        .collect();
+    assert!(
+        uncollected.is_empty(),
+        "{case}: after natural settlement every covered process was collected here with its \
+         identity (uncollected {uncollected:?})"
     );
 }
 
@@ -11629,7 +11799,7 @@ fn handoff_harness_child() {
         forks.contains(backstop_pid),
         "{case}: the backstop {backstop_pid} is the coordinator's child"
     );
-    let (backstop, _) = stat_of(*backstop_pid).expect("the backstop's identity");
+    let backstop = stat_of(*backstop_pid).expect("the backstop's identity").id;
     let [container] = stub_containers(&state)
         .try_into()
         .unwrap_or_else(|left: Vec<String>| {

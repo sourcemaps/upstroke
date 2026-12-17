@@ -202,7 +202,9 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
     let container: Vec<(String, String)> = scanned_sources()
         .into_iter()
         .filter(|(path, _)| {
-            path.starts_with("src/runner/container") && !path.ends_with("/tests.rs")
+            path.starts_with("src/runner/container")
+                && !path.ends_with("/tests.rs")
+                && !path.starts_with("src/runner/container/tests/")
         })
         .collect();
     let modules: BTreeSet<&str> = container.iter().map(|(path, _)| path.as_str()).collect();

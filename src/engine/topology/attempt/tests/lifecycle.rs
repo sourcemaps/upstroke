@@ -1,0 +1,1057 @@
+use super::*;
+
+#[test]
+fn attempt_started_is_durable_before_any_spawn() {
+    let mut run = Run::started("o23");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let mark = run.mark();
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the attempt starts");
+
+    assert_eq!(
+        run.emitter.durable_kinds(),
+        vec!["run_started", "task_dispatched", "attempt_started"],
+        "O23: the attempt is durable"
+    );
+    let events = run.emitter.durable_events();
+    let crate::topology::events::TopologyEventBody::AttemptStarted { data } = &events[2].body
+    else {
+        panic!("the third durable event is not an attempt");
+    };
+    assert_eq!(data.attempt, plan.attempt);
+    assert_eq!(
+        data.binding, plan.binding,
+        "INV-19: the frozen rung binding"
+    );
+    assert!(
+        data.resume_session.is_none() && data.materialization_observed.is_none(),
+        "a fresh ordinary attempt resumes nothing and materializes nothing"
+    );
+
+    let ran = run.runner.ran();
+    assert_eq!(ran.len(), 1, "one worker, and nothing else yet");
+    assert_eq!(ran[0].invocation, started.identities.worker());
+    assert_eq!(
+        ran[0].workspace, dispatched.worktree,
+        "the worker runs in the task worktree"
+    );
+    assert_eq!(
+        ran[0].durable_at_spawn,
+        vec!["run_started", "task_dispatched", "attempt_started"],
+        "O23: `attempt_started` must already be on disk when the worker is asked for"
+    );
+    assert_eq!(
+        run.count_after(mark, APPEND, HookPhase::After),
+        1,
+        "one append for the attempt, and it is the one the worker ran after"
+    );
+
+    assert_eq!(
+        run.emitter.generation_class(ALPHA, GENERATION),
+        GenerationClass::InFlight {
+            attempt: plan.attempt
+        }
+    );
+    assert!(
+        process.balances(),
+        "the worker's slot and registration settled"
+    );
+}
+
+#[test]
+fn every_process_of_an_attempt_is_recorded_reviewers_included() {
+    let mut run = Run::started("ledger-covers-reviews");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let expected = 1 + plan.gates.len() + plan.reviewers.len();
+    assert!(
+        plan.reviewers.len() >= 2,
+        "this fixture plans {} reviewer(s); with none the count below would \
+         pass without covering the case it exists for",
+        plan.reviewers.len()
+    );
+
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("start");
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("capture");
+    let review_inputs = run.review_inputs();
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &review_inputs.diff,
+            crate::ir::TaskKind::Implement,
+        )
+        .expect("the scaffold's adapter parses its own worker output");
+    context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &review_inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judge");
+
+    assert_eq!(
+        process.ledger.completed(),
+        expected,
+        "the ledger holds {} settled invocation(s) for an attempt that ran one \
+         worker, {} gate(s) and {} reviewer(s)",
+        process.ledger.completed(),
+        plan.gates.len(),
+        plan.reviewers.len()
+    );
+    assert!(process.balances(), "and every one of them settled");
+}
+
+#[test]
+fn a_completed_review_is_charged_before_its_processes_are_checked_against_the_grant() {
+    const SEQUENCE: u32 = 1;
+
+    let mut run = Run::started("charge-before-settle");
+    let mut process = Process::new();
+    let reviewers = vec![ReviewerPlan {
+        agent: AgentId::new(crate::engine::topology::scaffold::REVIEW_AGENT),
+        profile: crate::review::profile_for(
+            crate::engine::topology::scaffold::REVIEW_AGENT,
+            "review-model",
+            "review",
+            crate::ir::Effort::High,
+        ),
+        lens: review::Lens::Acceptance,
+        preflight_cli_version: None,
+        timeout: std::time::Duration::from_secs(120),
+    }];
+    let inputs = run.review_inputs();
+    let identities = SequenceIdentities::new(crate::topology::events::SequenceId(SEQUENCE));
+    let proposed = ObjectId::new(run.base().0).expect("the fixture's head commit is an object id");
+
+    let reviews = CostedReview { cost_usd: 2.5 };
+    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
+    let mut account = SpendingAccount::default();
+    let error = Judge {
+        manager: &run.fixture.manager,
+        hooks: &mut run.hooks,
+        runner: &run.runner,
+        standing: Standing::of(run.emitter.fold(), &identities.gate(0, 0)),
+        registrar: &std::sync::Mutex::new(&mut process.ledger),
+        carried: &crate::engine::topology::preflight::Carried::default(),
+        adapters: &adapters,
+        paths: &run.paths,
+        reviews: &reviews,
+    }
+    .judge(
+        &Subject {
+            snapshot: SnapshotOf::Commit(proposed),
+            disposal: SnapshotDisposal::AfterTheTerminal,
+            names: JudgeNames::Integration {
+                sequence: u64::from(SEQUENCE),
+            },
+            identities: JudgeIdentities::Sequence(identities),
+            stem: format!("integration-s{SEQUENCE}"),
+            gates: &[],
+            reviewers: &reviewers,
+            inputs: &inputs,
+            prior_failure: None,
+            invocations: &move |pass| review::ReviewInvocations {
+                pass: identities.review_pass(pass, 0),
+                reask: identities.review_reask(pass, 0),
+            },
+        },
+        &mut account,
+    )
+    .expect_err("a pass reporting a process nothing registered is refused after it returned");
+
+    assert!(
+        matches!(
+            &error,
+            JudgeError::Other(UpstrokeError::Refused { message })
+                if message.contains("ran through the slot pair it was handed")
+        ),
+        "the refusal is the grant check and not something before it: {error:?}"
+    );
+    assert_eq!(
+        process.ledger.registered(),
+        0,
+        "the double ran nothing through the grant, which is the fault injected"
+    );
+    assert_eq!(
+        account
+            .charged
+            .iter()
+            .map(|review| review.cost_usd)
+            .collect::<Vec<_>>(),
+        vec![Some(2.5)],
+        "the pass that returned is charged, whatever the settlement after it does"
+    );
+    assert!(
+        (account.spend.run_total() - 2.5).abs() < 1e-9,
+        "and the run total a ceiling reads carries it: {}",
+        account.spend.run_total()
+    );
+}
+
+#[test]
+fn a_review_pass_registers_and_holds_its_pair_while_its_process_runs() {
+    let mut run = Run::started("reviewer-holds-its-pair");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the worker runs and ends");
+    assert!(
+        process.balances(),
+        "the worker's pair was released when its process ended"
+    );
+
+    let reviewers = vec![ReviewerPlan {
+        agent: AgentId::new(crate::engine::topology::scaffold::REVIEW_AGENT),
+        profile: crate::review::profile_for(
+            crate::engine::topology::scaffold::REVIEW_AGENT,
+            "review-model",
+            "review",
+            crate::ir::Effort::High,
+        ),
+        lens: review::Lens::Acceptance,
+        preflight_cli_version: None,
+        timeout: std::time::Duration::from_secs(120),
+    }];
+    let inputs = run.review_inputs();
+    let proposed = ObjectId::new(run.base().0).expect("the fixture's head commit is an object id");
+    let identities = started.identities;
+    let contending = ContendingReview {
+        recording: &run.runner,
+        refusal: std::sync::Mutex::new(None),
+    };
+    let adapters = crate::engine::topology::scaffold::ScaffoldAdapters::new();
+    let judgement = Judge {
+        manager: &run.fixture.manager,
+        hooks: &mut run.hooks,
+        runner: &run.runner,
+        standing: Standing::of(run.emitter.fold(), &identities.worker()),
+        registrar: &std::sync::Mutex::new(&mut process.ledger),
+        carried: &crate::engine::topology::preflight::Carried::default(),
+        adapters: &adapters,
+        paths: &run.paths,
+        reviews: &contending,
+    }
+    .judge(
+        &Subject {
+            snapshot: SnapshotOf::Commit(proposed),
+            disposal: SnapshotDisposal::AfterTheTerminal,
+            names: JudgeNames::Attempt {
+                key: dispatched.key.0,
+                generation: dispatched.generation.0,
+                attempt: plan.attempt.0,
+            },
+            identities: JudgeIdentities::Attempt(identities),
+            stem: "reviewer-holds-its-pair".to_owned(),
+            gates: &[],
+            reviewers: &reviewers,
+            inputs: &inputs,
+            prior_failure: None,
+            invocations: &move |pass| review::ReviewInvocations {
+                pass: identities.review_pass(pass, 0),
+                reask: identities.review_reask(pass, 0),
+            },
+        },
+        &mut NoReviewAccount,
+    )
+    .expect("the pass is judged");
+    assert!(judgement.failure.is_none() && judgement.reviews.len() == 1);
+
+    let refusal = contending
+        .refusal
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+        .expect("the double tried a second process of the reviewer's agent");
+    assert!(
+        refusal.contains(
+            "The coordinator never blocks on an entitlement, provisional reservation, or slot"
+        ),
+        "the second process was refused its pair by the broker: {refusal}"
+    );
+    assert!(
+        refusal.contains(&identities.review_pass(0, 0).render()),
+        "and the holder it names is the running pass, so the pass was registered and granted \
+         before its process started: {refusal}"
+    );
+
+    assert_eq!(
+        (process.ledger.completed(), process.ledger.cancelled()),
+        (2, 1),
+        "the worker and the pass ran; the refused second process was withdrawn"
+    );
+    assert_eq!(
+        (
+            process.ledger.slots().granted(),
+            process.ledger.slots().released()
+        ),
+        (2, 2),
+        "the worker and the pass each took their pair and released it once"
+    );
+    assert!(process.balances());
+    assert!(
+        !run.runner
+            .ran()
+            .iter()
+            .any(|ran| ran.invocation == identities.review_reask(0, 0)),
+        "the refused process never reached the Runner"
+    );
+}
+
+#[test]
+fn a_refused_gate_ends_the_set_and_its_cause_survives() {
+    let mut run = Run::started("gate-short-circuit");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let mut plan = run.attempt_plan(ALPHA, 1);
+    let second = plan.gates[0].clone();
+    plan.gates.push(second);
+    run.runner.set_codes(vec![0, 2, 127]);
+    let mut process = Process::new();
+
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("start");
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("capture");
+    let review_inputs = run.review_inputs();
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &review_inputs.diff,
+            crate::ir::TaskKind::Implement,
+        )
+        .expect("the scaffold's adapter parses its own worker output");
+    let judgement = context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &review_inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judge");
+
+    assert_eq!(
+        judgement.gates.len(),
+        1,
+        "the second gate ran after the first refused, so a rejected diff bought \
+         a gate that could not change the verdict"
+    );
+    let failure = judgement
+        .failure
+        .as_ref()
+        .expect("a refused gate fails the attempt");
+    assert_eq!(
+        failure.kind,
+        crate::ladder::FailureKind::GateFailed,
+        "the first cause did not survive: the attempt is recorded as {:?}, \
+         which is what the SECOND gate would have produced",
+        failure.kind
+    );
+    assert!(
+        !judgement.accepted(),
+        "an attempt whose gate refused was accepted"
+    );
+
+    assert_eq!(
+        failure.feedback.as_deref().map(str::trim),
+        Some(
+            format!(
+                "{} (exit 2)",
+                crate::engine::topology::scaffold::GATE_DIAGNOSTIC
+            )
+            .as_str()
+        ),
+        "the gate's output did not reach the failure's feedback: {:?}",
+        failure.feedback
+    );
+    assert!(
+        failure.reason.contains("scaffold"),
+        "the failure does not name the gate: {}",
+        failure.reason
+    );
+}
+
+#[test]
+fn capture_precedes_the_snapshots_and_every_snapshot_commits_before_its_intent() {
+    let mut run = Run::started("o25-27");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("start");
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("capture");
+    let mark = run.mark();
+    let review_inputs = run.review_inputs();
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &review_inputs.diff,
+            crate::ir::TaskKind::Implement,
+        )
+        .expect("the scaffold's adapter parses its own worker output");
+    let judgement = context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &review_inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judge");
+
+    let stage = run.must_order_of(STAGE, HookPhase::Before);
+    let write_tree = run.must_order_of(WRITE_TREE, HookPhase::Before);
+    let commit = run.must_order_of(SNAPSHOT_COMMIT, HookPhase::Before);
+    assert!(
+        stage < write_tree && write_tree < commit,
+        "O25: capture (stage={stage}, write-tree={write_tree}) precedes the snapshots \
+         (commit={commit})"
+    );
+
+    let snapshots = 1 + plan.reviewers.len();
+    for (site, what) in [
+        (SNAPSHOT_COMMIT, "ephemeral commit"),
+        (SNAPSHOT_INTENT, "intent"),
+        (SNAPSHOT_ADD, "add"),
+    ] {
+        assert_eq!(
+            run.count_after(mark, site, HookPhase::Before),
+            snapshots,
+            "one {what} per snapshot, and there are {snapshots} of them"
+        );
+    }
+    let mut fence = mark;
+    for index in 0..snapshots {
+        let commit = run.order_after(fence, SNAPSHOT_COMMIT, HookPhase::Before);
+        let intent = run.order_after(fence, SNAPSHOT_INTENT, HookPhase::Before);
+        let add = run.order_after(fence, SNAPSHOT_ADD, HookPhase::Before);
+        assert!(
+            commit < intent && intent < add,
+            "O26, snapshot {index} of {snapshots}: the order was commit={commit}, \
+             intent={intent}, add={add}"
+        );
+        fence = add + 1;
+    }
+
+    assert!(judgement.accepted());
+    assert_eq!(judgement.gates.len(), 1);
+    assert_eq!(judgement.reviews.len(), 2);
+    assert!(
+        !run.observed(
+            EffectSiteId::Object(ObjectSite::CandidateCommitTree),
+            HookPhase::Before
+        ),
+        "O27: the candidate commit is `candidate.rs`'s and nothing here may write one"
+    );
+
+    assert_eq!(
+        capture.tree,
+        git(&dispatched.worktree, &["write-tree"]),
+        "the recorded tree is the worktree's index"
+    );
+    assert_eq!(capture.parent, dispatched.base.0);
+}
+
+#[test]
+fn gates_and_reviewers_run_on_fresh_exact_snapshots_and_never_in_the_task_worktree() {
+    let mut run = Run::started("snapshots");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("start");
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("capture");
+    let review_inputs = run.review_inputs();
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &review_inputs.diff,
+            crate::ir::TaskKind::Implement,
+        )
+        .expect("the scaffold's adapter parses its own worker output");
+    let judgement = context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &review_inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judge");
+
+    let workspaces: Vec<PathBuf> = run
+        .runner
+        .ran()
+        .into_iter()
+        .filter(|ran| {
+            matches!(
+                ran.role,
+                crate::runner::ExecutionRole::Gate | crate::runner::ExecutionRole::Review
+            )
+        })
+        .map(|ran| ran.workspace)
+        .collect();
+    for workspace in &workspaces {
+        assert_ne!(
+            *workspace, dispatched.worktree,
+            "a verification process ran in the worker's worktree"
+        );
+        assert!(
+            workspace.starts_with(run.fixture.manager.execution_root().join("snapshots")),
+            "{} is not an exact snapshot",
+            workspace.display()
+        );
+    }
+    let distinct: std::collections::BTreeSet<&PathBuf> = workspaces.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        3,
+        "one snapshot for the gate set and one fresh per reviewer, never shared across roles \
+         or between reviewers: {workspaces:?}"
+    );
+    assert_eq!(
+        judgement.reviews.len(),
+        2,
+        "both passes produced a record; `AttemptRecord.reviews` being empty \
+         MEANS nothing was reviewed, so a pass that ran and recorded nothing \
+         would write a false statement into the log"
+    );
+
+    assert!(
+        run.fixture.manager.intents().expect("intents").len() == 1,
+        "only the task worktree's intent is left"
+    );
+    for workspace in &distinct {
+        assert!(
+            !workspace.exists(),
+            "{} survived its judgement",
+            workspace.display()
+        );
+    }
+    assert_eq!(
+        run.harness
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .count(SNAPSHOT_REMOVE, HookPhase::After),
+        3,
+        "three snapshots created, three removed"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn gates_take_no_slot_and_the_worker_and_reviewers_do() {
+    let mut run = Run::started("slots");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let started = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("start");
+    assert!(is_slotted(&started.identities.worker()));
+    assert!(is_slotted(&started.identities.review_pass(0, 0)));
+    assert!(!is_slotted(&started.identities.gate(0, 0)));
+
+    let gate = started.identities.gate(0, 0);
+    let refusal = process
+        .ledger
+        .register_slotted(
+            &gate,
+            SlotPair {
+                agent: "claude-code".to_owned(),
+                pool: None,
+            },
+            &Standing::of(run.emitter.fold(), &gate),
+        )
+        .expect_err("a gate takes no pair");
+    assert!(
+        refusal.to_string().contains("acquires no slot"),
+        "{refusal}"
+    );
+    assert!(
+        process.ledger.slots().is_empty(),
+        "the refused gate left nothing in the slot table"
+    );
+
+    agent_edits(&dispatched.worktree);
+    let capture = context!(run, process)
+        .capture(dispatched.site())
+        .expect("capture");
+    let review_inputs = run.review_inputs();
+    let assessed = context!(run, process)
+        .assess(
+            dispatched.site(),
+            &plan,
+            &started,
+            &capture,
+            &review_inputs.diff,
+            crate::ir::TaskKind::Implement,
+        )
+        .expect("the scaffold's adapter parses its own worker output");
+    context!(run, process)
+        .judge(
+            dispatched.site(),
+            &plan,
+            Judging {
+                run: &started,
+                capture: &capture,
+                assessed: &assessed,
+            },
+            &review_inputs,
+            &|pass| crate::review::ReviewInvocations {
+                pass: started.identities.review_pass(pass, 0),
+                reask: started.identities.review_reask(pass, 0),
+            },
+        )
+        .expect("judge");
+
+    let ran = run.runner.ran();
+    assert_eq!(ran.len(), 4, "one worker, one gate, two reviewers");
+    assert_eq!(ran[0].role, crate::runner::ExecutionRole::Implement);
+    assert_eq!(
+        ran[0].command, plan.worker,
+        "the worker's request carries the plan's command, not a rebuilt one"
+    );
+    assert_eq!(ran[1].command, plan.gates[0].command);
+    assert_eq!(ran[1].role, crate::runner::ExecutionRole::Gate);
+    assert!(
+        ran[1].agent.is_none(),
+        "a gate runs no agent CLI and is bound to no agent"
+    );
+    assert_eq!(ran[2].role, crate::runner::ExecutionRole::Review);
+    assert_eq!(ran[3].role, crate::runner::ExecutionRole::Review);
+    assert_ne!(
+        ran[2].agent, ran[3].agent,
+        "the two reviewers are two agents, so a pair taken for one is not the other's"
+    );
+    assert!(process.balances(), "every pair and registration settled");
+}
+
+#[test]
+fn a_worker_runs_under_the_credential_profile_its_plan_names() {
+    for (name, planned) in [
+        ("planned-profile", Some(PathBuf::from("/profiles/spare"))),
+        ("planned-no-profile", None),
+    ] {
+        let mut run = Run::started(name);
+        let dispatched = run.dispatch(ALPHA, 0);
+        let plan = AttemptPlan {
+            credential_profile: planned.clone(),
+            ..run.attempt_plan(ALPHA, 1)
+        };
+        let mut process = Process::new();
+
+        context!(run, process)
+            .start(dispatched.site(), &plan)
+            .expect("the attempt starts");
+
+        let ran = run.runner.ran();
+        assert_eq!(ran.len(), 1, "one worker, and nothing else yet");
+        assert_eq!(ran[0].role, crate::runner::ExecutionRole::Implement);
+        assert_eq!(
+            ran[0].request.credential_profile, planned,
+            "the worker's request does not carry the credential profile its attempt's plan names"
+        );
+    }
+}
+
+#[test]
+fn a_retry_verifies_once_then_appends_then_spawns() {
+    let mut run = Run::started("o24");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let mut process = Process::new();
+
+    let plan = run.attempt_plan(ALPHA, 1);
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the first attempt");
+    let tree = retained_tree(&dispatched.worktree);
+    assert_ne!(
+        tree,
+        git(
+            &run.fixture.base,
+            &["rev-parse", &format!("{}^{{tree}}", dispatched.base.0)]
+        ),
+        "the retained tree must differ from the base's, or `HoldsTree` and `AtBase` \
+         cannot be told apart"
+    );
+    run.retain(ALPHA, GENERATION, 1);
+    assert!(matches!(
+        run.emitter.generation_class(ALPHA, GENERATION),
+        GenerationClass::RetainedIdle { .. }
+    ));
+
+    let mark = run.mark();
+    let mut reservations = Reservations::new();
+    let outcome = settle_retry(&mut run, &mut reservations, &dispatched, &tree);
+    let RetryOutcome::Start(authorized) = outcome else {
+        panic!("a retained worktree that verifies starts the attempt");
+    };
+    assert!(
+        !reservations.is_empty(),
+        "`permits.provisional_reservations` calls the reservation the bridge between the \
+         selection and its first append, and nothing is holding it"
+    );
+    assert_eq!(
+        run.count_after(mark, VERIFY, HookPhase::Before),
+        1,
+        "the retry observed the worktree exactly once"
+    );
+
+    let retry = authorized_plan(&run, &authorized);
+    let started = context!(run, process)
+        .start(dispatched.site(), &retry)
+        .expect("the retry starts");
+    reservations
+        .convert(ALPHA, ReservationKind::Retry)
+        .expect("converted at `attempt_started(retry)`");
+    assert!(
+        reservations.balances(),
+        "the reservation was taken once and settled once"
+    );
+
+    assert_eq!(
+        run.count_after(mark, VERIFY, HookPhase::Before),
+        1,
+        "and still exactly once after the append: the second half of O24 re-observes nothing"
+    );
+
+    assert_eq!(
+        run.count_after(mark, SCRUB, HookPhase::Before),
+        0,
+        "the retained worktree is reused, not rebuilt"
+    );
+    assert_eq!(
+        git(&dispatched.worktree, &["write-tree"]),
+        tree,
+        "and it still holds the retained cumulative tree"
+    );
+
+    let verify = run.order_after(mark, VERIFY, HookPhase::Before);
+    let append = run.order_after(mark, APPEND, HookPhase::Before);
+    assert!(
+        verify < append,
+        "O24: this retry's verification is at {verify} and its append at {append}, and the \
+         verification must come first"
+    );
+    assert_eq!(
+        run.count_after(mark, APPEND, HookPhase::Before),
+        1,
+        "exactly one append for the retry"
+    );
+
+    let durable = run.emitter.durable_events();
+    assert_eq!(
+        durable.last().map(|event| &event.body),
+        Some(
+            &crate::topology::events::TopologyEventBody::AttemptStarted {
+                data: (*authorized).clone(),
+            }
+        ),
+        "the appended event is not the one the verification authorized"
+    );
+    assert_eq!(authorized.generation, GENERATION);
+    assert_eq!(
+        authorized.attempt,
+        crate::topology::events::AttemptNumber(2),
+        "a retry is a new attempt number"
+    );
+    assert_eq!(
+        authorized.resume_session,
+        Some(SessionId(RETAINED_SESSION.to_owned())),
+        "and it resumes the session the generation retained"
+    );
+
+    assert_eq!(
+        run.runner.ran().len(),
+        2,
+        "the retry's worker is the second process, and it ran after the append"
+    );
+    assert_eq!(
+        run.runner.ran()[1].invocation,
+        started.identities.worker(),
+        "INV-20: a retry is a new attempt number, so its worker is a new identity"
+    );
+    assert_eq!(
+        run.runner.ran()[1]
+            .durable_at_spawn
+            .last()
+            .map(String::as_str),
+        Some("attempt_started"),
+        "O24's fourth step: the retry's append is on disk when its worker is asked for"
+    );
+    assert_ne!(
+        run.runner.ran()[0].invocation,
+        run.runner.ran()[1].invocation
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_retry_whose_retained_worktree_fails_verification_closes_and_destroys_nothing() {
+    let mut run = Run::started("inv06");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let mut process = Process::new();
+
+    let plan = run.attempt_plan(ALPHA, 1);
+    context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect("the first attempt");
+    let tree = retained_tree(&dispatched.worktree);
+    let base_tree = git(
+        &run.fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", dispatched.base.0)],
+    );
+    assert_ne!(
+        tree, base_tree,
+        "the retained tree must differ from the base's, or a recreate at the base would \
+         reproduce it and this test could not tell the two apart"
+    );
+    run.retain(ALPHA, GENERATION, 1);
+
+    let lock = git_dir(&dispatched.worktree).join("index.lock");
+    write_file(&lock, b"");
+
+    let durable_before = run.emitter.durable_kinds();
+    let mark = run.mark();
+    let mut reservations = Reservations::new();
+    let outcome = settle_retry(&mut run, &mut reservations, &dispatched, &tree);
+
+    let RetryOutcome::Close { closed, failure } = outcome else {
+        panic!("a retained worktree that does not verify is not retried into");
+    };
+    assert_eq!(
+        failure,
+        VerifyFailure::Residue(ResidueElement::IndexLock),
+        "what `Worktree.Verify` actually observed"
+    );
+    assert_eq!(closed.reason, GenerationCloseReason::WorktreeMissing);
+    assert_eq!(closed.key, ALPHA);
+    assert_eq!(closed.generation, GENERATION);
+    assert!(
+        reservations.is_empty() && reservations.balances(),
+        "a pre-append failure left the provisional `{{pipeline}}` reservation held"
+    );
+
+    assert_eq!(
+        run.count_after(mark, VERIFY, HookPhase::Before),
+        1,
+        "the retry verified exactly once"
+    );
+    assert_eq!(
+        run.count_after(mark, SCRUB, HookPhase::Before),
+        0,
+        "INV-06: a retained worktree is never removed by a retry"
+    );
+    assert_eq!(
+        run.count_after(mark, APPEND, HookPhase::Before),
+        0,
+        "O24: nothing durable follows a verification that failed"
+    );
+    assert_eq!(
+        run.emitter.durable_kinds(),
+        durable_before,
+        "and in particular no `attempt_started(retry)` claiming the retained session"
+    );
+    assert_eq!(
+        run.emitter.generation_class(ALPHA, GENERATION),
+        GenerationClass::RetainedIdle {
+            session: SessionId(RETAINED_SESSION.to_owned()),
+            incarnation: crate::topology::events::Epoch(0),
+        },
+        "the generation closes at the closure's append and not before it"
+    );
+    assert!(
+        run.runner.ran().len() == 1,
+        "only the first attempt's worker ever ran; the retry asked for no process"
+    );
+
+    run.emitter
+        .emit(
+            TopologyEventBody::GenerationClosed { data: closed },
+            &mut run.hooks,
+        )
+        .expect("`generation_closed{WorktreeMissing}` is the tabled recovery");
+    assert!(
+        matches!(
+            run.emitter.generation_class(ALPHA, GENERATION),
+            GenerationClass::Closed
+        ),
+        "the retained generation is closed, not rebuilt"
+    );
+    assert_eq!(
+        run.count_after(mark, SCRUB, HookPhase::Before),
+        0,
+        "and closing it removed nothing either"
+    );
+
+    assert!(
+        dispatched.worktree.is_dir(),
+        "the retained worktree is still there"
+    );
+    remove_file(&lock);
+    assert_eq!(
+        git(&dispatched.worktree, &["write-tree"]),
+        tree,
+        "and it still holds the cumulative tree the generation retained, byte for byte"
+    );
+    assert!(process.balances());
+}
+
+#[test]
+fn a_refused_slot_acquisition_settles_the_registration_it_took() {
+    let mut run = Run::started("slotrefusal");
+    let dispatched = run.dispatch(ALPHA, 0);
+    let plan = run.attempt_plan(ALPHA, 1);
+    let mut process = Process::new();
+
+    let squatter = crate::engine::topology::identity::PreflightIdentities::agent(AGENT, 9)
+        .expect("a probe identity of the worker's agent");
+    let admission = process
+        .ledger
+        .register_slotted(
+            &squatter,
+            SlotPair {
+                agent: AGENT.to_owned(),
+                pool: Some("scaffold-pool".to_owned()),
+            },
+            &Standing::preflight(),
+        )
+        .expect("the squatter registers");
+    assert_eq!(
+        admission,
+        crate::engine::topology::identity::Admission::Granted,
+        "the squatter holds the worker's agent slot, or this test proves nothing"
+    );
+
+    let worker = AttemptIdentities::new(dispatched.key, dispatched.generation, plan.attempt)
+        .worker()
+        .render();
+    let error = context!(run, process)
+        .start(dispatched.site(), &plan)
+        .expect_err("a worker whose pair is held cannot be granted at once, and refuses");
+    assert!(
+        error.to_string().contains(
+            "The coordinator never blocks on an entitlement, provisional reservation, or slot"
+        ),
+        "the refusal must carry INV-18's sentence, and said: {error}"
+    );
+    assert!(
+        error.to_string().contains(&squatter.render()),
+        "the refusal must name the hold that leaked: {error}"
+    );
+    assert!(
+        process.ledger.slots().pending().is_empty(),
+        "the withdrawn request left the queue: {:?}",
+        process.ledger.slots().pending()
+    );
+    process
+        .ledger
+        .complete(&squatter)
+        .expect("the squatter's process ended");
+
+    assert!(
+        !process.ledger.running().contains(&worker.as_str()),
+        "the worker's registration was abandoned `Running`: {:?}",
+        process.ledger.running()
+    );
+    assert!(
+        process.ledger.balances(),
+        "and the ledger no longer balances, so a real leak would be indistinguishable from \
+         this: {:?}",
+        process.ledger.running()
+    );
+    assert_eq!(
+        process.ledger.cancelled(),
+        1,
+        "cancelled, not completed: no process ran"
+    );
+    assert_eq!(
+        process.ledger.completed(),
+        1,
+        "the one completion is the squatter's, released after its process ended"
+    );
+    assert_eq!(
+        process.ledger.duplicates(),
+        0,
+        "and it was settled exactly once"
+    );
+
+    assert_eq!(
+        run.emitter.durable_kinds().last().copied(),
+        Some("attempt_started"),
+        "the refusal is after O23's append, which is where the register sits"
+    );
+    assert!(
+        run.runner.ran().is_empty(),
+        "and the Runner was never reached"
+    );
+}

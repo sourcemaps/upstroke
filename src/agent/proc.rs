@@ -688,11 +688,57 @@ pub(crate) fn child_leads_its_own_group(pid: u32) -> bool {
     observe_child_group(pid).leads_own_group()
 }
 
+/// `PROC_FLAG_INEXIT` from Darwin's `<sys/proc_info.h>` (`0x4`).
+///
+/// XNU sets `p->p_lflag |= P_LEXIT` in `exit_with_reason()` / `proc_exit()`
+/// before `proc_prepareexit()` sets `P_REF_DEAD` on `p->p_refcount`
+/// (`bsd/kern/kern_exit.c`), and `proc_pidshortbsdinfo()` exposes `P_LEXIT` in
+/// `pbsi_flags` as `PROC_FLAG_INEXIT` (`bsd/kern/proc_info.c`). Between
+/// `proc_prepareexit()` and the end of `proc_exit()`, `proc_find()` /
+/// `getpgid()` already returns `ESRCH` while `p_stat` is still `SRUN` (and
+/// `waitid(WNOHANG | WNOWAIT)` still reports not yet exited) until `proc_exit()`
+/// finally sets `p->p_stat = SZOMB`.
+#[cfg(all(unix, test))]
+pub(crate) const DARWIN_PROC_FLAG_INEXIT: u32 = 0x4;
+
+#[cfg(all(unix, test))]
+pub(crate) fn darwin_exited_record_leads_own_group(
+    pid: libc::pid_t,
+    exited_before: Result<bool, i32>,
+    exited_after: Result<bool, i32>,
+    record_pgid: u32,
+    record_is_zombie: bool,
+    record_flags: u32,
+) -> bool {
+    // `waitid(P_PID, pid, WEXITED | WNOHANG | WNOWAIT)` answers `Ok(_)` only
+    // for this process's own direct, unreaped child: `Ok(false)` while running
+    // or mid-teardown in `proc_exit()`, `Ok(true)` once `p_stat == SZOMB`, and
+    // `Err(ECHILD)` once reaped or for a stranger. Requiring both brackets to
+    // succeed and rejecting the non-monotonic `(Ok(true), Ok(false))` transition
+    // pins `pid` to the same unreaped child across `getpgid` and `proc_pidinfo`.
+    let owned_throughout = matches!(
+        (exited_before, exited_after),
+        (Ok(false), Ok(_)) | (Ok(true), Ok(true))
+    );
+    if !owned_throughout {
+        return false;
+    }
+    let Ok(expected_pgid) = u32::try_from(pid) else {
+        return false;
+    };
+    if expected_pgid == 0 {
+        return false;
+    }
+    record_pgid == expected_pgid
+        && (record_is_zombie || (record_flags & DARWIN_PROC_FLAG_INEXIT) != 0)
+}
+
 #[cfg(all(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ZombieGroupAnswer {
     pub(crate) pgid: u32,
     pub(crate) status: u32,
+    pub(crate) flags: u32,
 }
 
 #[cfg(all(unix, test))]
@@ -717,13 +763,17 @@ impl GroupObservation {
 
     #[cfg(target_os = "macos")]
     fn exited_record_names_its_own_group(&self) -> bool {
-        if self.exited_before != Ok(true) {
+        let Ok(answer) = self.zombie_group else {
             return false;
-        }
-        match (u32::try_from(self.pid), self.zombie_group) {
-            (Ok(pid), Ok(answer)) => answer.pgid == pid && answer.status == libc::SZOMB,
-            _ => false,
-        }
+        };
+        darwin_exited_record_leads_own_group(
+            self.pid,
+            self.exited_before,
+            self.exited_after,
+            answer.pgid,
+            answer.status == libc::SZOMB,
+            answer.flags,
+        )
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -763,8 +813,8 @@ impl std::fmt::Display for GroupObservation {
         match self.zombie_group {
             Ok(answer) => write!(
                 f,
-                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {}",
-                answer.pgid, answer.status
+                "; proc_pidinfo(PROC_PIDT_SHORTBSDINFO, zombie) answered pgid {} status {} flags {:#x}",
+                answer.pgid, answer.status, answer.flags
             )?,
             Err(errno) => write!(
                 f,
@@ -846,6 +896,7 @@ fn zombie_group_answer(pid: libc::pid_t) -> Result<ZombieGroupAnswer, i32> {
     Ok(ZombieGroupAnswer {
         pgid: info.pbsi_pgid,
         status: info.pbsi_status,
+        flags: info.pbsi_flags,
     })
 }
 
@@ -3579,9 +3630,10 @@ mod termination {
             *word |= 1_u32 << (slot % BITS_PER_WORD);
         }
         // `subsec_micros` is below one million, so the second conversion
-        // cannot fail; a `Duration` past `time_t` is clamped, not refused.
+        // cannot fail; a `Duration` past `tv_sec`'s range is clamped, not
+        // refused.
         let mut remaining = libc::timeval {
-            tv_sec: libc::time_t::try_from(timeout.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: saturating_tv_sec(timeout.as_secs()),
             tv_usec: libc::suseconds_t::try_from(timeout.subsec_micros()).unwrap_or(0),
         };
         // SAFETY: `readfds` holds `slot / 32 + 1` words, so every bit below
@@ -3930,9 +3982,21 @@ mod termination {
         }
     }
 
+    /// Clamps `seconds` to the representable range of a Unix `tv_sec` field
+    /// (`i64` on 64-bit Unix and time64 targets, `i32` on legacy 32-bit Unix),
+    /// letting the field's concrete integer type choose the width.
+    fn saturating_tv_sec<T>(seconds: u64) -> T
+    where
+        T: TryFrom<u64> + TryFrom<i64> + From<i32>,
+    {
+        T::try_from(seconds)
+            .or_else(|_| T::try_from(i64::MAX))
+            .unwrap_or_else(|_| T::from(i32::MAX))
+    }
+
     fn rest_once(span: Duration) {
         let request = libc::timespec {
-            tv_sec: libc::time_t::try_from(span.as_secs()).unwrap_or(libc::time_t::MAX),
+            tv_sec: saturating_tv_sec(span.as_secs()),
             tv_nsec: libc::c_long::from(span.subsec_nanos()),
         };
         // SAFETY: `nanosleep` reads the one `timespec` it is handed, which lives
@@ -7922,6 +7986,18 @@ mod termination {
         }
 
         #[cfg(target_os = "linux")]
+        fn answer_either_call_with(first: libc::c_long, second: libc::c_long, action: u32) {
+            let mut program = [
+                seccomp_load(SECCOMP_DATA_NR_OFFSET),
+                seccomp_jump_if_equal(seccomp_syscall_number(first), 1, 0),
+                seccomp_jump_if_equal(seccomp_syscall_number(second), 0, 1),
+                seccomp_return(action),
+                seccomp_return(libc::SECCOMP_RET_ALLOW),
+            ];
+            install_seccomp_policy(&mut program);
+        }
+
+        #[cfg(target_os = "linux")]
         fn answer_the_wait_on_a_descriptor_with(action: u32) {
             let (target_low, target_high) = seccomp_argument_words(0);
             let mut program = [
@@ -8254,9 +8330,10 @@ mod termination {
             let Err(message) = launch else {
                 panic!("a launch that could not take an identity started a helper anyway")
             };
+            let emfile = std::io::Error::from_raw_os_error(libc::EMFILE).to_string();
             assert!(
                 message.contains("starting Unix cleanup reaper: clone3 with CLONE_PIDFD")
-                    && message.contains("Too many open files"),
+                    && message.contains(&emfile),
                 "the failure did not name the call that had no descriptor to answer with: \
                  {message}"
             );
@@ -8410,19 +8487,23 @@ mod termination {
                 "EPERM" => (
                     libc::EPERM,
                     "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: Operation not permitted (os error 1)",
+                     through it collected nothing: Operation not permitted (os error 1)"
+                        .to_owned(),
                 ),
                 "ECHILD" => (
                     libc::ECHILD,
-                    "ending it: SIGKILL was delivered through the helper's identity, and the wait \
-                     through it collected nothing: No child processes (os error 10)",
+                    format!(
+                        "ending it: SIGKILL was delivered through the helper's identity, and the \
+                         wait through it collected nothing: {}",
+                        std::io::Error::from_raw_os_error(libc::ECHILD)
+                    ),
                 ),
                 other => panic!("unknown answer {other}"),
             };
             answer_the_wait_on_a_descriptor_with(seccomp_refuse_with(errno));
             for (prefix, message) in launch_failures_before_ready() {
                 assert!(
-                    message.contains(words),
+                    message.contains(&words),
                     "the {prefix}'s refused wait was not answered where the wait was made: \
                      {message}"
                 );
@@ -10377,7 +10458,11 @@ mod termination {
                 );
                 reaper.reaper.as_mut().expect("the reaper handle").identity = identity;
             }
-            answer_call_with(libc::SYS_clock_nanosleep, seccomp_refuse_with(libc::EINTR));
+            answer_either_call_with(
+                libc::SYS_clock_nanosleep,
+                libc::SYS_nanosleep,
+                seccomp_refuse_with(libc::EINTR),
+            );
             let rest = libc::timespec {
                 tv_sec: 1,
                 tv_nsec: 0,
@@ -10391,6 +10476,23 @@ mod termination {
                     && last_errno() == libc::EINTR
                     && asked.elapsed() < Duration::from_millis(500),
                 "every rest this thread takes is refused before it has rested at all"
+            );
+            let raw_asked = Instant::now();
+            // SAFETY: `SYS_nanosleep` reads the one `timespec`, which lives for
+            // the call, and writes nothing: the remainder pointer is null.
+            let raw_answered = unsafe {
+                libc::syscall(
+                    libc::SYS_nanosleep,
+                    std::ptr::from_ref(&rest),
+                    std::ptr::null_mut::<libc::timespec>(),
+                )
+            };
+            assert!(
+                raw_answered == -1
+                    && last_errno() == libc::EINTR
+                    && raw_asked.elapsed() < Duration::from_millis(500),
+                "every direct SYS_nanosleep this thread makes is refused before it has rested at \
+                 all"
             );
             report(&format!(
                 "through the {through}, every rest refused, the reaper is dropped"
@@ -10532,6 +10634,23 @@ mod termination {
                 "a watchdog whose SIGKILL did not end its child waited for the child to end by \
                  itself instead of failing its test once its collection bound had passed: {ended}"
             );
+        }
+
+        #[test]
+        fn saturating_tv_sec_clamps_64_and_32_bit_widths() {
+            let i64_max = u64::try_from(i64::MAX).expect("i64::MAX fits in u64");
+            assert_eq!(saturating_tv_sec::<i64>(0), 0);
+            assert_eq!(saturating_tv_sec::<i64>(42), 42);
+            assert_eq!(saturating_tv_sec::<i64>(i64_max), i64::MAX);
+            assert_eq!(saturating_tv_sec::<i64>(i64_max + 1), i64::MAX);
+            assert_eq!(saturating_tv_sec::<i64>(u64::MAX), i64::MAX);
+
+            let i32_max = u64::try_from(i32::MAX).expect("i32::MAX fits in u64");
+            assert_eq!(saturating_tv_sec::<i32>(0), 0);
+            assert_eq!(saturating_tv_sec::<i32>(42), 42);
+            assert_eq!(saturating_tv_sec::<i32>(i32_max), i32::MAX);
+            assert_eq!(saturating_tv_sec::<i32>(i32_max + 1), i32::MAX);
+            assert_eq!(saturating_tv_sec::<i32>(u64::MAX), i32::MAX);
         }
     }
 }

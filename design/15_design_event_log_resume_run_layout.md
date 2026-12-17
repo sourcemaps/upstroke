@@ -25,12 +25,19 @@ The durable run artifacts are **split in two**, by who is allowed to read each h
     pools.toml                      # machine-level pools, written by `connect` (§17)
     upstroke.toml                   # machine-level settings, read beneath every repository's own (§17)
     capacity/usage/<pool>-<tag>.json    # the capacity tracker's stored provider reports (§13)
+    capacity/serve/                 # the local capacity handler's private 0700 directory (§13, §18, §20)
+        serve.lock                  # single-instance advisory lock (0600)
+        serve.log                   # append-only durable decision log (0600)
+        serve.sock                  # Unix domain socket listener (0600)
 upstroke.toml                       # repo-root config, checked in
 ```
 
 **The machine directory holds no run state.** `pools.toml`, the machine-level `upstroke.toml` and
-`capacity/usage/` are configuration and a cache of what providers reported; a run's state is its
-event log and nothing here. The capacity views read `runs/<run-id>/owner.json` under it to find
+`capacity/usage/` are configuration and a cache of what providers reported, and `capacity/serve/`
+holds the local capacity handler's durable decision log (`serve.log`), single-instance lock
+(`serve.lock`), and Unix socket (`serve.sock`) (§13, §18, §20); the machine directory still holds
+no per-run event-log state — a run's state is its event log and nothing here. The capacity views
+read `runs/<run-id>/owner.json` under it to find
 every schema-4 run's public directory (§13), which makes the private halves an index as well as a
 store, and changes nothing about who writes them. A usage report is one JSON file per pool,
 written whole by the capacity tracker and by nothing else: staged beside its destination under a
@@ -564,8 +571,15 @@ once that attempt's kept pin holds it and a durable copy of the pin that the res
 into a private index that changes nothing else of the repository, puts a missing pin back from a copy, writes the pin
 when there is none or checks that it holds every changed path and everything in the discard's way, writes and syncs a
 new copy, and reverts exactly those changes, writing nothing where anything stands; what it did not capture, a new
-file the pin never held and a submodule stay, named. When it cannot, it refuses and removes nothing else. With no
-attempt in flight it discards as before. When it reaches its lookup — a resume that refuses earlier, at its reclaim,
+file the pin never held and a submodule stay, named. When it cannot, it refuses and removes nothing else. If a resume
+that left guarded-recovery files in place then stops at a budget ceiling (before dispatch or after a rejected retry,
+where the run-end report warns and names the remaining uncommitted paths instead of cleaning the tree), those files stay
+in the checkout untouched. With no attempt in flight it discards as before, except when the replayed state holds a
+budget stop with an unsettled interrupted attempt and uncommitted paths remain in the checkout: then it refuses before
+touching the working tree, appending `run_resumed`, or dispatching a worker, naming the uncommitted paths and directing
+the operator to move, revert, or remove them (not commit them on the run branch, because resume checks that `HEAD`
+matches the recorded commit; pass an external file via `--config` to raise a config ceiling without editing tracked
+files) before resuming again. When it reaches its lookup — a resume that refuses earlier, at its reclaim,
 names none, and one whose later step fails returns that error without its warnings — it looks for a kept pin at every
 attempt the run's log records, and names each one it finds, and the copy of the one it kept, with the `git fetch`
 that restores the pin from it, with the

@@ -1183,7 +1183,12 @@ mod tests {
                     the fold itself, after its recovery and before it dispatches anything: \
                     upstroke resume 01AMENDBUDGET0000000000001 --budget <usd> --amend <file>"
             .to_owned();
-        assert_eq!(render, expected_for(BUDGET, &budget, &[line.as_str()]));
+        let note = crate::engine::RunReport::budget_stop_resume_note(Some(BudgetKind::Run))
+            .expect("a stop at the run ceiling is given the config reminder note");
+        assert_eq!(
+            render,
+            expected_for(BUDGET, &budget, &[line.as_str(), note])
+        );
         let command = crate::engine::RunReport::budget_resume_command(BUDGET)
             .expect("canonical run id gets a resume command");
         assert!(render.contains(&command), "{command}: {render}");
