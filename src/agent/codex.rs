@@ -2,35 +2,31 @@
 // `effects/allowlist.toml`, which carries its justification.
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+mod output;
+mod probe;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
+use self::output::{parse_login_status, parse_output};
+use self::probe::{
+    CONFIG_PROBE_SCHEMA_FILE, CONFIG_PROBE_UNKNOWN_KEY, ConfigProbeSurface, checked_help,
+    checked_model_catalog, config_probe_args, parse_debug_models, validate_effort_config_probe,
+    validate_model_efforts, validate_probe_contract, validate_unknown_config_control,
+};
 use super::bin::{self, Invocation};
 use super::proc::ProcessOutput;
-use super::{
-    AdapterSource, AgentAdapter, AuthState, Caps, Discovery, TaskRun, looks_rate_limited,
-    probe_request,
-};
-use crate::capacity::PoolKind;
-use crate::catalog;
+use super::{AdapterSource, AgentAdapter, Caps, Discovery, TaskRun, probe_request};
 use crate::error::UpstrokeError;
-use crate::ir::{Effort, Outcome, OutcomeStatus, PermissionMode, Usage, WorkerProfile};
+use crate::ir::{Effort, Outcome, PermissionMode, WorkerProfile};
 use crate::runner::{CommandSpec, Runner};
 use crate::util;
 
 pub const ADAPTER_ID: &str = "codex";
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(60);
-
-const CONFIG_PROBE_UNKNOWN_KEY: &str = "upstroke_probe_deliberately_unknown";
-const CONFIG_PROBE_SCHEMA_FILE: &str = "upstroke-output-schema-must-not-exist.json";
-const CONFIG_PROBE_RESUME_ID: &str = "00000000-0000-0000-0000-000000000000";
-
-const REQUIRED_EXEC_FLAGS: [&str; 5] = ["--json", "--sandbox", "--model", "-c", "--config"];
-const REQUIRED_RESUME_FLAGS: [&str; 4] = ["--json", "--model", "-c", "--config"];
 
 mod probe_ordinal {
     pub const VERSION: u32 = 0;
@@ -56,23 +52,6 @@ mod probe_ordinal {
         LOGIN_STATUS,
         DISCOVER_MODELS,
     ];
-}
-
-#[derive(Debug, Deserialize)]
-struct DebugModels {
-    models: Vec<DebugModel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DebugModel {
-    slug: String,
-    #[serde(default)]
-    supported_reasoning_levels: Vec<DebugReasoningLevel>,
-}
-
-#[derive(Debug, Deserialize)]
-struct DebugReasoningLevel {
-    effort: String,
 }
 
 pub struct CodexAdapter;
@@ -221,97 +200,6 @@ impl AgentAdapter for CodexAdapter {
     }
 }
 
-fn checked_help(
-    program: &str,
-    surface: &str,
-    output: &ProcessOutput,
-) -> Result<String, UpstrokeError> {
-    if output.output_limited {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} {surface} --help` exceeded the output limit; reasoning configuration support could not be verified"
-            ),
-        });
-    }
-    if output.timed_out {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} {surface} --help` timed out; reasoning configuration support could \
-                 not be verified"
-            ),
-        });
-    }
-    if output.code != Some(0) {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} {surface} --help` exited with {:?}: {}",
-                output.code,
-                output.stderr.trim()
-            ),
-        });
-    }
-    let text = format!("{}\n{}", output.stdout, output.stderr);
-    if text.trim().is_empty() {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} {surface} --help` returned no output; reasoning configuration \
-                 support could not be verified"
-            ),
-        });
-    }
-    Ok(text)
-}
-
-fn validate_probe_contract(
-    version: &str,
-    fresh_help: &str,
-    resume_help: &str,
-) -> Result<(), UpstrokeError> {
-    for (surface, help, required) in [
-        ("exec", fresh_help, REQUIRED_EXEC_FLAGS.as_slice()),
-        ("exec resume", resume_help, REQUIRED_RESUME_FLAGS.as_slice()),
-    ] {
-        let missing: Vec<&str> = required
-            .iter()
-            .copied()
-            .filter(|flag| !super::advertises_flag(help, flag))
-            .collect();
-        if !missing.is_empty() {
-            return Err(UpstrokeError::Agent {
-                message: format!(
-                    "codex {version} does not advertise required `{surface}` flag(s): {}. The \
-                     reasoning override must work on both fresh and resumed attempts — upgrade \
-                     upstroke or pin an older codex.",
-                    missing.join(", ")
-                ),
-            });
-        }
-    }
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug)]
-enum ConfigProbeSurface {
-    Fresh,
-    Resume,
-}
-
-impl ConfigProbeSurface {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Fresh => "exec",
-            Self::Resume => "exec resume",
-        }
-    }
-
-    const fn index(self) -> u32 {
-        match self {
-            Self::Fresh => 0,
-            Self::Resume => 1,
-        }
-    }
-}
-
 struct MissingOutputSchema {
     dir: PathBuf,
     path: PathBuf,
@@ -390,196 +278,6 @@ fn run_config_parser_probe(
     )?)?)
 }
 
-fn config_probe_args(
-    surface: ConfigProbeSurface,
-    assignment: &str,
-    schema_path: &std::path::Path,
-) -> Vec<String> {
-    let mut args = vec!["exec".to_owned()];
-    if matches!(surface, ConfigProbeSurface::Resume) {
-        args.extend(["resume".to_owned(), CONFIG_PROBE_RESUME_ID.to_owned()]);
-    }
-    args.extend([
-        "--ignore-user-config".to_owned(),
-        "--strict-config".to_owned(),
-        "-c".to_owned(),
-        assignment.to_owned(),
-        "--output-schema".to_owned(),
-        schema_path.to_string_lossy().into_owned(),
-        "upstroke-config-parser-probe".to_owned(),
-    ]);
-    args
-}
-
-fn validate_unknown_config_control(
-    version: &str,
-    surface: ConfigProbeSurface,
-    output: &ProcessOutput,
-) -> Result<(), UpstrokeError> {
-    if output.output_limited {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "codex {version} `{}` strict-config control exceeded the output limit; truncated output cannot prove local parser behavior",
-                surface.label()
-            ),
-        });
-    }
-    let text = config_probe_text(output);
-    let lower = text.to_ascii_lowercase();
-    if !output.timed_out
-        && output.code.is_some_and(|code| code != 0)
-        && text.contains(CONFIG_PROBE_UNKNOWN_KEY)
-        && (lower.contains("unknown") || lower.contains("unrecognized"))
-        && !text.contains(CONFIG_PROBE_SCHEMA_FILE)
-    {
-        return Ok(());
-    }
-    Err(UpstrokeError::Agent {
-        message: format!(
-            "codex {version} `{}` did not reject the strict-config control before the local \
-             missing-schema guard; exact reasoning-key support cannot be proven without spend \
-             (exit {:?}, timeout {}, output: {})",
-            surface.label(),
-            output.code,
-            output.timed_out,
-            util::head(&text, 400)
-        ),
-    })
-}
-
-fn validate_effort_config_probe(
-    version: &str,
-    surface: ConfigProbeSurface,
-    effort: Effort,
-    output: &ProcessOutput,
-) -> Result<(), UpstrokeError> {
-    if output.output_limited {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "codex {version} `{}` reasoning-key probe exceeded the output limit; truncated output cannot prove `model_reasoning_effort={}`",
-                surface.label(),
-                effort_flag(effort)
-            ),
-        });
-    }
-    let text = config_probe_text(output);
-    if !output.timed_out
-        && output.code.is_some_and(|code| code != 0)
-        && text.contains(CONFIG_PROBE_SCHEMA_FILE)
-        && text.to_ascii_lowercase().contains("schema")
-    {
-        return Ok(());
-    }
-    Err(UpstrokeError::Agent {
-        message: format!(
-            "codex {version} `{}` did not accept exact local override \
-             `model_reasoning_effort={}` before the zero-spend missing-schema guard (exit {:?}, \
-             timeout {}, output: {})",
-            surface.label(),
-            effort_flag(effort),
-            output.code,
-            output.timed_out,
-            util::head(&text, 400)
-        ),
-    })
-}
-
-fn config_probe_text(output: &ProcessOutput) -> String {
-    format!("{}\n{}", output.stdout, output.stderr)
-}
-
-fn checked_model_catalog(program: &str, output: &ProcessOutput) -> Result<String, UpstrokeError> {
-    if output.timed_out {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} debug models` timed out; model effort support could not be verified"
-            ),
-        });
-    }
-    if output.code != Some(0) {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} debug models` exited with {:?}: {}",
-                output.code,
-                output.stderr.trim()
-            ),
-        });
-    }
-    if output.stdout.trim().is_empty() {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "`{program} debug models` returned no catalog; model effort support could not be \
-                 verified"
-            ),
-        });
-    }
-    Ok(output.stdout.clone())
-}
-
-fn parse_debug_models(text: &str) -> Result<DebugModels, UpstrokeError> {
-    serde_json::from_str(text).map_err(|error| UpstrokeError::Agent {
-        message: format!("`codex debug models` returned an unreadable catalog: {error}"),
-    })
-}
-
-fn validate_model_efforts(version: &str, models: &DebugModels) -> Result<(), UpstrokeError> {
-    const EARLIER_ROSTER: [&str; 2] = ["gpt-6-astra", "gpt-5.6-sol"];
-    for slug in EARLIER_ROSTER {
-        validate_model_effort(version, models, slug)?;
-    }
-    for slug in catalog::known_models(ADAPTER_ID)
-        .into_iter()
-        .filter(|slug| !EARLIER_ROSTER.contains(slug))
-    {
-        validate_model_effort(version, models, slug).map_err(|error| {
-            UpstrokeError::CodexRosterUpgrade {
-                message: error.to_string(),
-            }
-        })?;
-    }
-    Ok(())
-}
-
-fn validate_model_effort(
-    version: &str,
-    models: &DebugModels,
-    slug: &str,
-) -> Result<(), UpstrokeError> {
-    let model = models
-        .models
-        .iter()
-        .find(|model| model.slug == slug)
-        .ok_or_else(|| UpstrokeError::Agent {
-            message: format!(
-                "codex {version}'s local model catalog does not contain known model `{slug}`; \
-                 refusing before a configured `--model` fails at runtime"
-            ),
-        })?;
-    let supported: Vec<Effort> = model
-        .supported_reasoning_levels
-        .iter()
-        .filter_map(|level| Effort::parse(&level.effort))
-        .collect();
-    let missing: Vec<Effort> = Effort::ALL
-        .into_iter()
-        .filter(|effort| !supported.contains(effort))
-        .collect();
-    if !missing.is_empty() {
-        return Err(UpstrokeError::Agent {
-            message: format!(
-                "codex {version} model `{slug}` does not advertise required reasoning \
-                 level(s): {}. Refusing before `model_reasoning_effort` can fail an attempt.",
-                missing
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        });
-    }
-    Ok(())
-}
-
 fn effort_flag(effort: Effort) -> &'static str {
     match effort {
         Effort::Low => "low",
@@ -641,159 +339,6 @@ pub fn build_args(run: &TaskRun) -> Vec<String> {
     args
 }
 
-fn parse_output(out: &ProcessOutput) -> Outcome {
-    let mut outcome = Outcome {
-        status: OutcomeStatus::AgentError,
-        diff: String::new(),
-        detail: None,
-        session_id: None,
-        usage: None,
-        cost_usd: None,
-        transcript_path: PathBuf::new(),
-        duration: out.duration,
-    };
-
-    let mut message: Option<String> = None;
-    let mut errors: Vec<String> = Vec::new();
-    let mut usage: Option<Usage> = None;
-
-    for line in out.stdout.lines() {
-        let line = line.trim();
-        if !line.starts_with('{') {
-            continue;
-        }
-        let Ok(event): Result<Value, _> = serde_json::from_str(line) else {
-            continue;
-        };
-        match event.get("type").and_then(Value::as_str) {
-            Some("thread.started") => {
-                outcome.session_id = event
-                    .get("thread_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-            }
-            Some("item.completed") => {
-                let item = event.get("item");
-                let is_message = item
-                    .and_then(|i| i.get("type"))
-                    .and_then(Value::as_str)
-                    .is_some_and(|t| t == "agent_message");
-                if is_message {
-                    message = item
-                        .and_then(|i| i.get("text"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                }
-            }
-            Some("turn.completed") => {
-                usage = Some(add_usage(usage, event.get("usage")));
-            }
-            Some("error") => {
-                if let Some(text) = event.get("message").and_then(Value::as_str) {
-                    errors.push(text.to_owned());
-                }
-            }
-            _ => {}
-        }
-    }
-    outcome.usage = usage;
-
-    if out.output_limited {
-        outcome.status = OutcomeStatus::AgentError;
-        outcome.detail = Some("agent exceeded the stdout/stderr output limit".to_owned());
-        return outcome;
-    }
-
-    if out.timed_out {
-        outcome.status = OutcomeStatus::Timeout;
-        outcome.detail = Some("attempt exceeded its wall-clock timeout".to_owned());
-        return outcome;
-    }
-
-    if out.code == Some(0) {
-        outcome.status = OutcomeStatus::Completed;
-        outcome.detail = message;
-        return outcome;
-    }
-
-    let joined = errors.join("\n");
-    outcome.status = if looks_rate_limited(&joined) || looks_rate_limited(&out.stderr) {
-        OutcomeStatus::RateLimited
-    } else {
-        OutcomeStatus::AgentError
-    };
-    outcome.detail = [
-        (!joined.is_empty()).then(|| util::tail(&joined, 2000)),
-        message,
-        (!out.stderr.trim().is_empty()).then(|| util::tail(out.stderr.trim(), 2000)),
-    ]
-    .into_iter()
-    .flatten()
-    .next();
-    outcome
-}
-
-fn add_usage(total: Option<Usage>, reported: Option<&Value>) -> Usage {
-    let mut total = total.unwrap_or_default();
-    let Some(reported) = reported else {
-        return total;
-    };
-    let field = |name: &str| reported.get(name).and_then(Value::as_u64);
-    let add = |slot: &mut Option<u64>, value: Option<u64>| {
-        if let Some(value) = value {
-            *slot = Some(slot.unwrap_or(0) + value);
-        }
-    };
-    add(&mut total.input_tokens, field("input_tokens"));
-    add(&mut total.output_tokens, field("output_tokens"));
-    add(
-        &mut total.cache_read_input_tokens,
-        field("cached_input_tokens"),
-    );
-    add(
-        &mut total.cache_creation_input_tokens,
-        field("cache_write_input_tokens"),
-    );
-    add(
-        &mut total.reasoning_output_tokens,
-        field("reasoning_output_tokens"),
-    );
-    total.num_turns = Some(total.num_turns.unwrap_or(0) + 1);
-    total
-}
-
-fn parse_login_status(out: &ProcessOutput) -> Discovery {
-    let mut discovery = Discovery::unknown();
-    if out.timed_out {
-        return discovery.with_note("`codex login status` timed out; auth state unknown");
-    }
-    let text = format!("{}{}", out.stdout, out.stderr).to_ascii_lowercase();
-    if text.contains("not logged in") || text.contains("not authenticated") {
-        discovery.auth = AuthState::NotAuthenticated;
-        return discovery.with_note("`codex login status` reports no stored credentials");
-    }
-    if !text.contains("logged in") {
-        return discovery.with_note(format!(
-            "`codex login status` said something this adapter does not recognise: {}",
-            util::head(text.trim(), 120)
-        ));
-    }
-    discovery.auth = AuthState::Authenticated;
-    if text.contains("chatgpt") {
-        discovery.shape = Some(PoolKind::SubscriptionWindow);
-        discovery = discovery.with_note(
-            "signed in through a ChatGPT plan, so this pool is a rate-limit window rather than \
-             metered dollars",
-        );
-    } else if text.contains("api key") {
-        discovery = discovery.with_note(
-            "signed in with an API key; the pool kind below is a default rather than something \
-             detected",
-        );
-    }
-    discovery
-}
-
 pub(crate) const CLI: &str = "codex";
 
 const INSTALL_HINT: &str = "Install the OpenAI Codex CLI there (`npm install -g @openai/codex`), or select a different \
@@ -812,6 +357,19 @@ impl AdapterSource for CodexAdapter {
 #[cfg(test)]
 #[cfg(unix)]
 pub(crate) use tests::fixture;
+
+#[cfg(test)]
+use self::probe::CONFIG_PROBE_RESUME_ID;
+#[cfg(test)]
+use super::AuthState;
+#[cfg(test)]
+use crate::capacity::PoolKind;
+#[cfg(test)]
+use crate::catalog;
+#[cfg(test)]
+use crate::ir::OutcomeStatus;
+#[cfg(test)]
+use serde_json::Value;
 
 #[cfg(test)]
 mod tests {
