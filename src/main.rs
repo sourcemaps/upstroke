@@ -21,6 +21,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use upstroke::amend;
 use upstroke::answer::{self, Reply};
 use upstroke::capacity;
+use upstroke::capacity_serve::{self, ServeOptions};
 use upstroke::connect;
 use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
@@ -56,7 +57,8 @@ enum Command {
         pools: Option<PathBuf>,
     },
     #[command(
-        about = "Show every pool: remaining estimate, resets, and what each strategy would do"
+        about = "Show every pool: remaining estimate, resets, and what each strategy would do",
+        args_conflicts_with_subcommands = true
     )]
     Capacity {
         #[arg(help = "Repo config path (default: ./upstroke.toml, optional)")]
@@ -80,6 +82,8 @@ enum Command {
         )]
         #[arg(long, value_enum)]
         scope: Option<Scope>,
+        #[command(subcommand)]
+        action: Option<CapacityCommand>,
     },
     #[command(about = "Parse a plan, resolve routing, and print the task table (no execution)")]
     Validate {
@@ -186,6 +190,20 @@ enum Command {
     },
 }
 
+#[derive(Subcommand)]
+enum CapacityCommand {
+    #[command(about = "Run the local capacity handler over a Unix socket until stopped")]
+    Serve {
+        #[arg(long, help = "Pools file path (default: ~/.upstroke/pools.toml)")]
+        pools: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Private handler state directory (default: ~/.upstroke/capacity/serve)"
+        )]
+        dir: Option<PathBuf>,
+    },
+}
+
 #[derive(Clone, Copy, ValueEnum)]
 enum Interaction {
     Never,
@@ -226,9 +244,14 @@ enum CommandClass {
 
 const fn command_class(command: &Command) -> CommandClass {
     match command {
-        Command::Run { .. } | Command::Resume { .. } => CommandClass::Write,
+        Command::Run { .. }
+        | Command::Resume { .. }
+        | Command::Capacity {
+            action: Some(CapacityCommand::Serve { .. }),
+            ..
+        } => CommandClass::Write,
         Command::Connect { .. }
-        | Command::Capacity { .. }
+        | Command::Capacity { action: None, .. }
         | Command::Validate { .. }
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
@@ -326,6 +349,12 @@ fn print_windows(
     out.flush().context("printing the window document")
 }
 
+fn write_serve_warnings(err: &mut dyn std::io::Write, warnings: &[String]) {
+    for warning in warnings {
+        let _ = writeln!(err, "{}", one_line(format!("warning: {warning}")));
+    }
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -371,11 +400,30 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
             Ok(ExitCode::SUCCESS)
         }
         Command::Capacity {
+            action: Some(action),
+            ..
+        } => match action {
+            CapacityCommand::Serve { pools, dir } => {
+                let mut warnings = Vec::new();
+                let outcome = capacity_serve::serve(
+                    &ServeOptions {
+                        pools_path: pools,
+                        dir,
+                    },
+                    &mut warnings,
+                );
+                write_serve_warnings(&mut std::io::stderr(), &warnings);
+                outcome?;
+                Ok(ExitCode::SUCCESS)
+            }
+        },
+        Command::Capacity {
             config,
             pools,
             refresh,
             windows,
             scope,
+            action: None,
         } => {
             let repo_root = std::env::current_dir().context("resolving current directory")?;
             if windows {
@@ -996,7 +1044,12 @@ mod tests {
             vec!["upstroke", "run", "plan.md", "--dry-run"],
             CommandClass::Write,
         ));
-        assert_eq!(argvs.len(), 10, "nine subcommands and the dry-run preview");
+        argvs.push((vec!["upstroke", "capacity", "serve"], CommandClass::Write));
+        assert_eq!(
+            argvs.len(),
+            11,
+            "nine subcommands, the dry-run preview, and `capacity serve`"
+        );
 
         let mut joined = 0_usize;
         let mut skipped = 0_usize;
@@ -1035,7 +1088,10 @@ mod tests {
                 "{argv:?}: a failed join must stop exactly the write commands"
             );
         }
-        assert_eq!(joined, 3, "`run`, `resume`, and the dry-run preview");
+        assert_eq!(
+            joined, 4,
+            "`run`, `resume`, the dry-run preview, and `capacity serve`"
+        );
         assert_eq!(skipped, 7, "the seven read-only subcommands");
     }
 
@@ -1674,6 +1730,7 @@ mod tests {
             refresh: false,
             windows: true,
             scope: None,
+            action: None,
         } = asked
         else {
             panic!("`capacity --windows` did not parse as that");
@@ -1719,6 +1776,206 @@ mod tests {
                 "{flagged:?} was refused, but not for the flag"
             );
         }
+    }
+
+    #[test]
+    fn capacity_serve_parses_flags_conflicts_with_parent_flags_and_is_write_class() {
+        let plain = Cli::try_parse_from(["upstroke", "capacity", "serve"])
+            .expect("parse `capacity serve`")
+            .command;
+        assert_eq!(command_class(&plain), CommandClass::Write);
+        assert!(
+            matches!(
+                plain,
+                Command::Capacity {
+                    config: None,
+                    pools: None,
+                    refresh: false,
+                    windows: false,
+                    scope: None,
+                    action: Some(CapacityCommand::Serve {
+                        pools: None,
+                        dir: None,
+                    }),
+                }
+            ),
+            "`capacity serve` did not parse with default options"
+        );
+
+        let with_pools =
+            Cli::try_parse_from(["upstroke", "capacity", "serve", "--pools", "p.toml"])
+                .expect("parse `capacity serve --pools`")
+                .command;
+        assert_eq!(command_class(&with_pools), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_pools
+        else {
+            panic!("`capacity serve --pools` did not parse as Serve");
+        };
+        assert_eq!(pools, Some(PathBuf::from("p.toml")));
+        assert_eq!(dir, None);
+
+        let with_dir = Cli::try_parse_from(["upstroke", "capacity", "serve", "--dir", "/tmp/d"])
+            .expect("parse `capacity serve --dir`")
+            .command;
+        assert_eq!(command_class(&with_dir), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_dir
+        else {
+            panic!("`capacity serve --dir` did not parse as Serve");
+        };
+        assert_eq!(pools, None);
+        assert_eq!(dir, Some(PathBuf::from("/tmp/d")));
+
+        let with_both = Cli::try_parse_from([
+            "upstroke", "capacity", "serve", "--pools", "p.toml", "--dir", "/tmp/d",
+        ])
+        .expect("parse `capacity serve --pools --dir`")
+        .command;
+        assert_eq!(command_class(&with_both), CommandClass::Write);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Serve { pools, dir }),
+            ..
+        } = with_both
+        else {
+            panic!("`capacity serve --pools --dir` did not parse as Serve");
+        };
+        assert_eq!(pools, Some(PathBuf::from("p.toml")));
+        assert_eq!(dir, Some(PathBuf::from("/tmp/d")));
+
+        for argv in [
+            vec!["upstroke", "capacity", "--refresh", "serve"],
+            vec!["upstroke", "capacity", "--windows", "serve"],
+            vec!["upstroke", "capacity", "--config", "c.toml", "serve"],
+            vec!["upstroke", "capacity", "--scope", "repo", "serve"],
+            vec!["upstroke", "capacity", "--pools", "p", "serve"],
+            vec!["upstroke", "capacity", "serve", "--refresh"],
+            vec!["upstroke", "capacity", "serve", "--windows"],
+            vec!["upstroke", "capacity", "serve", "--config", "c.toml"],
+            vec!["upstroke", "capacity", "serve", "--scope", "repo"],
+        ] {
+            assert!(
+                Cli::try_parse_from(&argv).is_err(),
+                "{argv:?} parsed: parent capacity flags must conflict with `serve`"
+            );
+        }
+
+        for flag in ["-h", "--help"] {
+            let serve_help = rendered_cli_help(&["upstroke", "capacity", "serve", flag]);
+            for expected in [
+                "Run the local capacity handler over a Unix socket until stopped",
+                "Pools file path (default: ~/.upstroke/pools.toml)",
+                "Private handler state directory (default: ~/.upstroke/capacity/serve)",
+            ] {
+                assert!(
+                    serve_help.contains(expected),
+                    "`capacity serve {flag}` must contain {expected:?}: {serve_help}"
+                );
+            }
+        }
+
+        let capacity_help = rendered_cli_help(&["upstroke", "capacity", "--help"]);
+        for expected in [
+            "Show every pool: remaining estimate, resets, and what each strategy would do",
+            "serve Run the local capacity handler over a Unix socket until stopped",
+            "Repo config path (default: ./upstroke.toml, optional)",
+            "Pools file path (default: ~/.upstroke/pools.toml)",
+            "Which runs feed the estimates, overriding [capacity] scope: every run on this machine, or this repository's alone",
+        ] {
+            assert!(
+                capacity_help.contains(expected),
+                "`capacity --help` must preserve {expected:?}: {capacity_help}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_serve_warnings_sanitizes_control_characters_and_newlines() {
+        struct BrokenPipe;
+        impl std::io::Write for BrokenPipe {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "closed stderr",
+                ))
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let warnings = vec![
+            "unknown key `profiel` in [pools.a]".to_owned(),
+            "line one\nwarning: forged\r\t\u{1b}[31m".to_owned(),
+        ];
+        let mut out = Vec::new();
+        write_serve_warnings(&mut out, &warnings);
+        assert_eq!(
+            String::from_utf8(out).expect("utf8"),
+            "warning: unknown key `profiel` in [pools.a]\n\
+             warning: line one warning: forged  \\u{1b}[31m\n"
+        );
+        // Writing warnings to a closed stderr pipe must not panic.
+        write_serve_warnings(&mut BrokenPipe, &warnings);
+    }
+
+    #[test]
+    fn capacity_serve_refuses_before_serve_when_containment_fails_and_propagates_errors() {
+        let missing_pools = "/upstroke-capacity-serve-no-such-pools-8e4c2a/pools.toml";
+        let missing_dir = "/upstroke-capacity-serve-no-such-dir-8e4c2a/serve";
+        let argv = [
+            "upstroke",
+            "capacity",
+            "serve",
+            "--pools",
+            missing_pools,
+            "--dir",
+            missing_dir,
+        ];
+
+        let refused = dispatch(Cli::try_parse_from(argv).expect("parse").command, || {
+            Err(UpstrokeError::Refused {
+                message: "the ambient Job Object could not be established (simulated failure)"
+                    .to_owned(),
+            })
+        })
+        .expect_err("`capacity serve` must refuse when containment fails");
+        let refused_text = format!("{refused:#}");
+        assert!(
+            refused_text.contains("ambient Job Object"),
+            "the refusal must diagnose containment: {refused_text}"
+        );
+        assert!(
+            !refused_text.contains(missing_pools),
+            "`capacity serve` reached serve before containment: {refused_text}"
+        );
+
+        let error = dispatch(Cli::try_parse_from(argv).expect("parse").command, || Ok(()))
+            .expect_err("`capacity serve` must propagate errors from capacity_serve::serve");
+        let rendered = error_text(&error);
+        assert!(
+            rendered.starts_with("error: "),
+            "error must render with `error: ` prefix: {rendered}"
+        );
+        assert!(
+            !rendered.contains('\n'),
+            "serve refusal/missing-pools error must render as a single line: {rendered}"
+        );
+        #[cfg(unix)]
+        assert!(
+            rendered.contains(missing_pools),
+            "on Unix, serve must fail on the missing explicit pools path: {rendered}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            rendered.contains("Unix"),
+            "on non-Unix, serve must refuse as Unix-only: {rendered}"
+        );
     }
 
     #[test]
@@ -1865,7 +2122,7 @@ mod tests {
         let read = "tracker::read_windows(";
         let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
         let flag = "if windows {";
-        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
+        let head = "Command::Capacity {\nconfig,\npools,\nrefresh,\nwindows,\nscope,\naction: None,\n} => {\nlet repo_root = std::env::current_dir().context(                             )?;\nif windows {";
         let refresh = "tracker::refresh(";
         capacity_arm(source).is_some_and(|arm| {
             let block = windows_block(&arm).unwrap_or_default();
@@ -1908,7 +2165,8 @@ mod tests {
 
         let block = "            if windows {\n";
         let print = "print_windows(&mut std::io::stdout(), &mut std::io::stderr(), &read)?;";
-        let arm_start = "            windows,\n            scope,\n        } => {\n";
+        let arm_start =
+            "            windows,\n            scope,\n            action: None,\n        } => {\n";
         let lifted = source.replacen(
             "            if windows {\n                let read = tracker::read_windows(",
             "            let read = tracker::read_windows(",
