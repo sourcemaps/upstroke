@@ -8690,7 +8690,7 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "src/engine/topology/create/tests.rs",
+        "src/engine/topology/create/tests/reaper.rs",
         &[
             "fresh_p4_probe_child",
             "a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started",
