@@ -1324,4 +1324,1577 @@ mod tests {
         assert!(has_reparse_attribute(0x0000_0010 | 0x0000_0400));
         assert!(!has_reparse_attribute(0xFFFF_FBFF));
     }
+
+    fn to_crlf(bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16);
+        for &byte in bytes {
+            if byte == b'\n' {
+                out.push(b'\r');
+            }
+            out.push(byte);
+        }
+        out
+    }
+
+    fn staged_files_in(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("list skill directory")
+            .map(|entry| {
+                entry
+                    .expect("read skill directory entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with(".upstroke-skill-staged-"))
+            .collect()
+    }
+
+    #[test]
+    fn crlf_normalization_treats_autocrlf_copy_as_up_to_date_and_always_writes_lf() {
+        let home = scratch("skill-crlf-home");
+        let project = scratch("skill-crlf-project");
+        let locations = SkillLocations {
+            home_dir: Some(home.path().to_path_buf()),
+            project_dir: project.path().to_path_buf(),
+        };
+        let canonical = canonical_skill_bytes();
+
+        let installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("fresh install");
+        assert!(!report_refused(&installed));
+        assert_eq!(installed.targets.len(), 1);
+        assert_eq!(installed.targets[0].outcome, TargetOutcome::Installed);
+        let skill_path = installed.targets[0].path.clone();
+
+        let on_disk = fs::read(&skill_path).expect("read installed skill");
+        assert!(
+            !on_disk.contains(&b'\r'),
+            "fresh install must write zero CR bytes"
+        );
+        assert_eq!(on_disk, canonical);
+
+        let crlf_bytes = to_crlf(&canonical);
+        assert!(
+            crlf_bytes.windows(2).any(|pair| pair == b"\r\n"),
+            "test fixture must contain CRLF sequences"
+        );
+        fs::write(&skill_path, &crlf_bytes).expect("rewrite skill with CRLF endings");
+
+        let checked = status(&StatusOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            locations: locations.clone(),
+        })
+        .expect("status on CRLF copy");
+        assert_eq!(checked.targets.len(), 1);
+        assert_eq!(checked.targets[0].outcome, TargetOutcome::UpToDate);
+
+        let repeat = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install on CRLF copy");
+        assert!(!report_refused(&repeat));
+        assert_eq!(repeat.targets[0].outcome, TargetOutcome::Unchanged);
+
+        let removed = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("uninstall on CRLF copy");
+        assert!(!report_refused(&removed));
+        assert_eq!(
+            removed.targets[0].outcome,
+            TargetOutcome::Removed { dir_removed: true }
+        );
+        assert!(!skill_path.exists());
+
+        let reinstalled = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("reinstall skill");
+        assert_eq!(reinstalled.targets[0].outcome, TargetOutcome::Installed);
+
+        let mut bare_cr = canonical.clone();
+        let first_lf = bare_cr
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .expect("canonical skill has LF");
+        bare_cr[first_lf] = b'\r';
+        let invalid_utf8: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x80, b'\n'];
+        for (label, bytes) in [("bare CR", bare_cr), ("invalid UTF-8", invalid_utf8)] {
+            fs::write(&skill_path, &bytes).expect("write non-matching bytes");
+
+            let checked = status(&StatusOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::User,
+                locations: locations.clone(),
+            })
+            .expect("status on differing bytes");
+            assert_eq!(
+                checked.targets[0].outcome,
+                TargetOutcome::Modified,
+                "{label} must report Modified"
+            );
+
+            let refused_install = install(&InstallOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::User,
+                dry_run: false,
+                force: false,
+                locations: locations.clone(),
+            })
+            .expect("install without force returns refusal report");
+            assert!(
+                report_refused(&refused_install),
+                "{label}: install without --force must refuse"
+            );
+            assert!(
+                matches!(
+                    &refused_install.targets[0].outcome,
+                    TargetOutcome::Refused { reason } if reason.contains("--force")
+                ),
+                "{label}: {:?}",
+                refused_install.targets[0].outcome
+            );
+            assert_eq!(
+                fs::read(&skill_path).expect("read untouched file after refused install"),
+                bytes,
+                "{label}: refused install must not modify file"
+            );
+
+            let refused_uninstall = uninstall(&UninstallOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::User,
+                dry_run: false,
+                force: false,
+                locations: locations.clone(),
+            })
+            .expect("uninstall without force returns refusal report");
+            assert!(
+                report_refused(&refused_uninstall),
+                "{label}: uninstall without --force must refuse"
+            );
+            assert!(
+                matches!(
+                    &refused_uninstall.targets[0].outcome,
+                    TargetOutcome::Refused { reason } if reason.contains("--force")
+                ),
+                "{label}: {:?}",
+                refused_uninstall.targets[0].outcome
+            );
+            assert_eq!(
+                fs::read(&skill_path).expect("read untouched file after refused uninstall"),
+                bytes,
+                "{label}: refused uninstall must not delete file"
+            );
+        }
+
+        let forced = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: true,
+            locations,
+        })
+        .expect("forced overwrite");
+        assert!(!report_refused(&forced));
+        assert_eq!(forced.targets[0].outcome, TargetOutcome::Overwritten);
+        let rewritten = fs::read(&skill_path).expect("read forced skill");
+        assert!(!rewritten.contains(&b'\r'));
+        assert_eq!(rewritten, canonical);
+    }
+
+    #[test]
+    fn project_scope_deduplicates_shared_agents_path_and_reports_sharing_for_single_agent_ops() {
+        let project = scratch("skill-shared-project");
+        let canonical_project = fs::canonicalize(project.path()).expect("canonical project");
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let claude_path = canonical_project
+            .join(".claude")
+            .join("skills")
+            .join("upstroke")
+            .join("SKILL.md");
+        let agents_path = canonical_project
+            .join(".agents")
+            .join("skills")
+            .join("upstroke")
+            .join("SKILL.md");
+
+        let all_installed = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("project all install");
+        assert!(!report_refused(&all_installed));
+        assert_eq!(all_installed.targets.len(), 2);
+        assert_eq!(all_installed.targets[0].path, claude_path);
+        assert_eq!(
+            all_installed.targets[0].requested_agents,
+            vec![SkillAgent::Claude]
+        );
+        assert_eq!(
+            all_installed.targets[0].all_agents_for_path,
+            vec![SkillAgent::Claude]
+        );
+        assert_eq!(all_installed.targets[0].outcome, TargetOutcome::Installed);
+        assert_eq!(all_installed.targets[1].path, agents_path);
+        assert_eq!(
+            all_installed.targets[1].requested_agents,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(
+            all_installed.targets[1].all_agents_for_path,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(all_installed.targets[1].outcome, TargetOutcome::Installed);
+
+        let cleaned = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("project all uninstall");
+        assert!(!report_refused(&cleaned));
+        assert!(!agents_path.exists());
+
+        let codex_installed = install(&InstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("single-agent codex project install");
+        assert_eq!(codex_installed.targets.len(), 1);
+        assert_eq!(codex_installed.targets[0].path, agents_path);
+        assert_eq!(
+            codex_installed.targets[0].requested_agents,
+            vec![SkillAgent::Codex]
+        );
+        assert_eq!(
+            codex_installed.targets[0].all_agents_for_path,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(codex_installed.targets[0].outcome, TargetOutcome::Installed);
+        let install_rendered = render_report(&codex_installed);
+        assert!(
+            install_rendered.contains("shared with antigravity"),
+            "single-agent codex install must note antigravity sharing: {install_rendered}"
+        );
+
+        let codex_status = status(&StatusOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            locations: locations.clone(),
+        })
+        .expect("single-agent codex project status");
+        assert_eq!(codex_status.targets.len(), 1);
+        assert_eq!(
+            codex_status.targets[0].all_agents_for_path,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(codex_status.targets[0].outcome, TargetOutcome::UpToDate);
+        let status_rendered = render_report(&codex_status);
+        assert!(
+            status_rendered.contains("shared with antigravity"),
+            "single-agent codex status must note antigravity sharing: {status_rendered}"
+        );
+
+        let codex_uninstall_dry = uninstall(&UninstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("single-agent codex project uninstall dry-run");
+        assert_eq!(codex_uninstall_dry.targets.len(), 1);
+        assert_eq!(
+            codex_uninstall_dry.targets[0].all_agents_for_path,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(
+            codex_uninstall_dry.targets[0].outcome,
+            TargetOutcome::WouldRemove
+        );
+        let dry_rendered = render_report(&codex_uninstall_dry);
+        assert!(
+            dry_rendered.contains("shared with antigravity")
+                && dry_rendered.contains("also affects shared agent(s): antigravity"),
+            "single-agent codex uninstall --dry-run must warn about antigravity: {dry_rendered}"
+        );
+        assert!(
+            agents_path.is_file(),
+            "uninstall --dry-run must not remove file"
+        );
+
+        let codex_uninstalled = uninstall(&UninstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("single-agent codex project uninstall");
+        assert_eq!(codex_uninstalled.targets.len(), 1);
+        assert_eq!(
+            codex_uninstalled.targets[0].all_agents_for_path,
+            vec![SkillAgent::Codex, SkillAgent::Antigravity]
+        );
+        assert_eq!(
+            codex_uninstalled.targets[0].outcome,
+            TargetOutcome::Removed { dir_removed: true }
+        );
+        let uninstall_rendered = render_report(&codex_uninstalled);
+        assert!(
+            uninstall_rendered.contains("shared with antigravity")
+                && uninstall_rendered.contains("also affects shared agent(s): antigravity"),
+            "single-agent codex uninstall must warn about antigravity: {uninstall_rendered}"
+        );
+        assert!(!agents_path.exists());
+    }
+
+    #[test]
+    fn missing_or_non_directory_anchor_refuses_fail_closed() {
+        let root = scratch("skill-bad-anchor");
+        let missing = root.path().join("does-not-exist");
+        let regular_file = root.path().join("not-a-directory");
+        fs::write(&regular_file, b"anchor file").expect("write regular file anchor");
+
+        let cases = [
+            (
+                "user home_dir None",
+                SkillScope::User,
+                SkillLocations {
+                    home_dir: None,
+                    project_dir: root.path().to_path_buf(),
+                },
+            ),
+            (
+                "user home_dir empty PathBuf",
+                SkillScope::User,
+                SkillLocations {
+                    home_dir: Some(PathBuf::new()),
+                    project_dir: root.path().to_path_buf(),
+                },
+            ),
+            (
+                "user nonexistent anchor",
+                SkillScope::User,
+                SkillLocations {
+                    home_dir: Some(missing.clone()),
+                    project_dir: root.path().to_path_buf(),
+                },
+            ),
+            (
+                "user regular-file anchor",
+                SkillScope::User,
+                SkillLocations {
+                    home_dir: Some(regular_file.clone()),
+                    project_dir: root.path().to_path_buf(),
+                },
+            ),
+            (
+                "project empty PathBuf",
+                SkillScope::Project,
+                SkillLocations {
+                    home_dir: Some(root.path().to_path_buf()),
+                    project_dir: PathBuf::new(),
+                },
+            ),
+            (
+                "project nonexistent anchor",
+                SkillScope::Project,
+                SkillLocations {
+                    home_dir: Some(root.path().to_path_buf()),
+                    project_dir: missing.clone(),
+                },
+            ),
+            (
+                "project regular-file anchor",
+                SkillScope::Project,
+                SkillLocations {
+                    home_dir: Some(root.path().to_path_buf()),
+                    project_dir: regular_file.clone(),
+                },
+            ),
+        ];
+
+        for (label, scope, locations) in cases {
+            let status_err = status(&StatusOptions {
+                agent: AgentSelection::All,
+                scope,
+                locations: locations.clone(),
+            })
+            .expect_err("status must refuse invalid anchor");
+            assert!(
+                matches!(status_err, UpstrokeError::Refused { .. }),
+                "{label} status: expected Refused, got {status_err:?}"
+            );
+
+            let install_err = install(&InstallOptions {
+                agent: AgentSelection::All,
+                scope,
+                dry_run: false,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect_err("install must refuse invalid anchor");
+            assert!(
+                matches!(install_err, UpstrokeError::Refused { .. }),
+                "{label} install: expected Refused, got {install_err:?}"
+            );
+
+            let uninstall_err = uninstall(&UninstallOptions {
+                agent: AgentSelection::All,
+                scope,
+                dry_run: false,
+                force: true,
+                locations,
+            })
+            .expect_err("uninstall must refuse invalid anchor");
+            assert!(
+                matches!(uninstall_err, UpstrokeError::Refused { .. }),
+                "{label} uninstall: expected Refused, got {uninstall_err:?}"
+            );
+        }
+
+        assert!(!missing.exists(), "nonexistent anchor must not be created");
+        assert_eq!(
+            fs::read(&regular_file).expect("read regular file anchor"),
+            b"anchor file",
+            "regular-file anchor must stay untouched"
+        );
+    }
+
+    #[test]
+    fn project_scope_uses_explicit_project_dir_without_git_and_prints_exact_paths() {
+        let project = scratch("skill-nongit-project");
+        assert!(
+            !project.path().join(".git").exists(),
+            "temp project directory must not require .git"
+        );
+        let canonical_project = fs::canonicalize(project.path()).expect("canonical project");
+        let claude_path = canonical_project
+            .join(".claude")
+            .join("skills")
+            .join("upstroke")
+            .join("SKILL.md");
+        let agents_path = canonical_project
+            .join(".agents")
+            .join("skills")
+            .join("upstroke")
+            .join("SKILL.md");
+        let claude_text = claude_path.display().to_string();
+        let agents_text = agents_path.display().to_string();
+
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let installed = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("project install in plain non-git dir");
+        assert!(!report_refused(&installed));
+        assert!(claude_path.is_file());
+        assert!(agents_path.is_file());
+        let install_rendered = render_report(&installed);
+        assert!(
+            install_rendered.contains(&claude_text) && install_rendered.contains(&agents_text),
+            "install report must print exact resolved paths: {install_rendered}"
+        );
+
+        let checked = status(&StatusOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            locations: locations.clone(),
+        })
+        .expect("project status in plain non-git dir");
+        let status_rendered = render_report(&checked);
+        assert!(
+            status_rendered.contains(&claude_text) && status_rendered.contains(&agents_text),
+            "status report must print exact resolved paths: {status_rendered}"
+        );
+
+        let removed = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("project uninstall in plain non-git dir");
+        assert!(!report_refused(&removed));
+        assert!(!claude_path.exists());
+        assert!(!agents_path.exists());
+        let uninstall_rendered = render_report(&removed);
+        assert!(
+            uninstall_rendered.contains(&claude_text) && uninstall_rendered.contains(&agents_text),
+            "uninstall report must print exact resolved paths: {uninstall_rendered}"
+        );
+    }
+
+    #[test]
+    fn install_status_uninstall_lifecycle_and_spec1_force_semantics() {
+        let home = scratch("skill-lifecycle-home");
+        let project = scratch("skill-lifecycle-project");
+        let locations = SkillLocations {
+            home_dir: Some(home.path().to_path_buf()),
+            project_dir: project.path().to_path_buf(),
+        };
+        let canonical = canonical_skill_bytes();
+
+        let initial = status(&StatusOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            locations: locations.clone(),
+        })
+        .expect("initial status");
+        assert!(!report_refused(&initial));
+        assert_eq!(initial.targets[0].outcome, TargetOutcome::NotInstalled);
+
+        let installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("fresh install");
+        assert!(!report_refused(&installed));
+        assert_eq!(installed.targets[0].outcome, TargetOutcome::Installed);
+        let skill_path = installed.targets[0].path.clone();
+        let upstroke_dir = skill_path
+            .parent()
+            .expect("SKILL.md has upstroke parent")
+            .to_path_buf();
+        let skills_dir = upstroke_dir
+            .parent()
+            .expect("upstroke dir has skills parent")
+            .to_path_buf();
+        assert_eq!(fs::read(&skill_path).expect("read installed"), canonical);
+
+        let repeat_install = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("repeat install");
+        assert!(!report_refused(&repeat_install));
+        assert_eq!(repeat_install.targets[0].outcome, TargetOutcome::Unchanged);
+
+        let up_to_date = status(&StatusOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            locations: locations.clone(),
+        })
+        .expect("up-to-date status");
+        assert_eq!(up_to_date.targets[0].outcome, TargetOutcome::UpToDate);
+
+        let older_version = b"---\nname: upstroke\ndescription: older version\n---\nold body\n";
+        fs::write(&skill_path, older_version).expect("write older-version skill");
+
+        let modified = status(&StatusOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            locations: locations.clone(),
+        })
+        .expect("modified status");
+        assert_eq!(modified.targets[0].outcome, TargetOutcome::Modified);
+
+        let refused_install = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install without force on differing file");
+        assert!(report_refused(&refused_install));
+        assert!(matches!(
+            &refused_install.targets[0].outcome,
+            TargetOutcome::Refused { reason } if reason.contains("--force")
+        ));
+        assert_eq!(
+            fs::read(&skill_path).expect("read file after refused install"),
+            older_version
+        );
+
+        let refused_uninstall = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("uninstall without force on differing file");
+        assert!(report_refused(&refused_uninstall));
+        assert!(matches!(
+            &refused_uninstall.targets[0].outcome,
+            TargetOutcome::Refused { reason } if reason.contains("--force")
+        ));
+        assert_eq!(
+            fs::read(&skill_path).expect("read file after refused uninstall"),
+            older_version
+        );
+
+        let overwritten = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("install --force");
+        assert!(!report_refused(&overwritten));
+        assert_eq!(overwritten.targets[0].outcome, TargetOutcome::Overwritten);
+        let written = fs::read(&skill_path).expect("read overwritten skill");
+        assert!(!written.contains(&b'\r'));
+        assert_eq!(written, canonical);
+
+        fs::write(&skill_path, older_version).expect("write modified skill before forced remove");
+        let forced_remove = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("uninstall --force");
+        assert!(!report_refused(&forced_remove));
+        assert_eq!(
+            forced_remove.targets[0].outcome,
+            TargetOutcome::Removed { dir_removed: true }
+        );
+        assert!(!skill_path.exists());
+        assert!(!upstroke_dir.exists());
+        assert!(
+            skills_dir.is_dir(),
+            "parent skills/ directory must remain intact"
+        );
+
+        let repeat_uninstall = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("repeat uninstall");
+        assert!(!report_refused(&repeat_uninstall));
+        assert_eq!(
+            repeat_uninstall.targets[0].outcome,
+            TargetOutcome::NotInstalled
+        );
+
+        let reinstalled = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("reinstall before sibling check");
+        assert_eq!(reinstalled.targets[0].outcome, TargetOutcome::Installed);
+        let extra = upstroke_dir.join("extra.txt");
+        fs::write(&extra, b"keep sibling file").expect("write sibling file");
+
+        let partial_remove = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("uninstall with sibling file");
+        assert!(!report_refused(&partial_remove));
+        assert_eq!(
+            partial_remove.targets[0].outcome,
+            TargetOutcome::Removed { dir_removed: false }
+        );
+        assert!(!skill_path.exists());
+        assert_eq!(
+            fs::read(&extra).expect("read kept sibling file"),
+            b"keep sibling file"
+        );
+        assert!(upstroke_dir.is_dir());
+        assert!(skills_dir.is_dir());
+    }
+
+    #[test]
+    fn all_or_nothing_preflight_writes_and_deletes_nothing_when_any_target_refuses() {
+        let home = scratch("skill-preflight-home");
+        let project = scratch("skill-preflight-project");
+        let locations = SkillLocations {
+            home_dir: Some(home.path().to_path_buf()),
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let codex_dir = home.path().join(".agents").join("skills").join("upstroke");
+        fs::create_dir_all(&codex_dir).expect("create codex skill dir");
+        let codex_skill = codex_dir.join("SKILL.md");
+        fs::write(&codex_skill, b"modified codex skill").expect("write modified codex skill");
+
+        let refused_install = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("all-or-nothing install preflight");
+        assert!(report_refused(&refused_install));
+        assert_eq!(refused_install.targets.len(), 3);
+        assert_eq!(
+            refused_install.targets[0].requested_agents,
+            vec![SkillAgent::Claude]
+        );
+        assert_eq!(
+            refused_install.targets[0].outcome,
+            TargetOutcome::WouldInstall
+        );
+        assert_eq!(
+            refused_install.targets[1].requested_agents,
+            vec![SkillAgent::Codex]
+        );
+        assert!(matches!(
+            &refused_install.targets[1].outcome,
+            TargetOutcome::Refused { reason } if reason.contains("--force")
+        ));
+        assert_eq!(
+            refused_install.targets[2].requested_agents,
+            vec![SkillAgent::Antigravity]
+        );
+        assert_eq!(
+            refused_install.targets[2].outcome,
+            TargetOutcome::WouldInstall
+        );
+        assert!(
+            !home.path().join(".claude").exists(),
+            ".claude directory must not be created when preflight refuses"
+        );
+        assert!(
+            !home.path().join(".gemini").exists(),
+            ".gemini directory must not be created when preflight refuses"
+        );
+        assert_eq!(
+            fs::read(&codex_skill).expect("read codex after refused install"),
+            b"modified codex skill"
+        );
+        let install_rendered = render_report(&refused_install);
+        assert!(
+            install_rendered.contains("no files were changed."),
+            "preflight refusal report must state no files were changed: {install_rendered}"
+        );
+
+        let claude_installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install matching claude skill");
+        assert_eq!(
+            claude_installed.targets[0].outcome,
+            TargetOutcome::Installed
+        );
+        let claude_skill = claude_installed.targets[0].path.clone();
+
+        let refused_uninstall = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("all-or-nothing uninstall preflight");
+        assert!(report_refused(&refused_uninstall));
+        assert_eq!(refused_uninstall.targets.len(), 3);
+        assert_eq!(
+            refused_uninstall.targets[0].outcome,
+            TargetOutcome::WouldRemove
+        );
+        assert!(matches!(
+            &refused_uninstall.targets[1].outcome,
+            TargetOutcome::Refused { reason } if reason.contains("--force")
+        ));
+        assert_eq!(
+            refused_uninstall.targets[2].outcome,
+            TargetOutcome::NotInstalled
+        );
+        assert!(
+            claude_skill.is_file(),
+            "matching claude SKILL.md must stay on disk when uninstall preflight refuses"
+        );
+        assert_eq!(
+            fs::read(&claude_skill).expect("read claude after refused uninstall"),
+            canonical_skill_bytes()
+        );
+        assert_eq!(
+            fs::read(&codex_skill).expect("read codex after refused uninstall"),
+            b"modified codex skill"
+        );
+        let uninstall_rendered = render_report(&refused_uninstall);
+        assert!(
+            uninstall_rendered.contains("no files were changed."),
+            "uninstall preflight refusal must state no files were changed: {uninstall_rendered}"
+        );
+    }
+
+    #[test]
+    fn dry_run_validates_everything_writes_nothing_and_reflects_refusals_in_exit_state() {
+        let home = scratch("skill-dryrun-home");
+        let project = scratch("skill-dryrun-project");
+        let locations = SkillLocations {
+            home_dir: Some(home.path().to_path_buf()),
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let clean_install = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("clean install dry-run");
+        assert!(clean_install.dry_run);
+        assert!(!report_refused(&clean_install));
+        assert!(
+            clean_install
+                .targets
+                .iter()
+                .all(|target| target.outcome == TargetOutcome::WouldInstall)
+        );
+        assert!(
+            fs::read_dir(home.path())
+                .expect("read empty home dir")
+                .next()
+                .is_none(),
+            "clean install --dry-run must create zero entries"
+        );
+
+        let codex_dir = home.path().join(".agents").join("skills").join("upstroke");
+        fs::create_dir_all(&codex_dir).expect("create codex dir");
+        let codex_skill = codex_dir.join("SKILL.md");
+        fs::write(&codex_skill, b"custom codex").expect("write modified codex");
+
+        let refused_install = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("refused install dry-run");
+        assert!(refused_install.dry_run);
+        assert!(report_refused(&refused_install));
+        assert_eq!(
+            refused_install.targets[0].outcome,
+            TargetOutcome::WouldInstall
+        );
+        assert!(matches!(
+            refused_install.targets[1].outcome,
+            TargetOutcome::Refused { .. }
+        ));
+        assert_eq!(
+            refused_install.targets[2].outcome,
+            TargetOutcome::WouldInstall
+        );
+        assert!(!home.path().join(".claude").exists());
+        assert!(!home.path().join(".gemini").exists());
+        assert_eq!(
+            fs::read(&codex_skill).expect("read codex after dry-run"),
+            b"custom codex"
+        );
+
+        let forced_install_dry = install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("forced install dry-run");
+        assert!(forced_install_dry.dry_run);
+        assert!(!report_refused(&forced_install_dry));
+        assert_eq!(
+            forced_install_dry.targets[1].outcome,
+            TargetOutcome::WouldOverwrite
+        );
+        assert!(!home.path().join(".claude").exists());
+        assert!(!home.path().join(".gemini").exists());
+        assert_eq!(
+            fs::read(&codex_skill).expect("read codex after forced dry-run"),
+            b"custom codex"
+        );
+
+        let claude_installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install claude for uninstall dry-run check");
+        let claude_skill = claude_installed.targets[0].path.clone();
+
+        let clean_uninstall_dry = uninstall(&UninstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("clean uninstall dry-run");
+        assert!(clean_uninstall_dry.dry_run);
+        assert!(!report_refused(&clean_uninstall_dry));
+        assert_eq!(
+            clean_uninstall_dry.targets[0].outcome,
+            TargetOutcome::WouldRemove
+        );
+        assert!(claude_skill.is_file());
+
+        let refused_uninstall_dry = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("refused uninstall dry-run");
+        assert!(refused_uninstall_dry.dry_run);
+        assert!(report_refused(&refused_uninstall_dry));
+        assert_eq!(
+            refused_uninstall_dry.targets[0].outcome,
+            TargetOutcome::WouldRemove
+        );
+        assert!(matches!(
+            refused_uninstall_dry.targets[1].outcome,
+            TargetOutcome::Refused { .. }
+        ));
+        assert_eq!(
+            refused_uninstall_dry.targets[2].outcome,
+            TargetOutcome::NotInstalled
+        );
+        assert!(claude_skill.is_file());
+        assert!(codex_skill.is_file());
+
+        let forced_uninstall_dry = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::User,
+            dry_run: true,
+            force: true,
+            locations,
+        })
+        .expect("forced uninstall dry-run");
+        assert!(forced_uninstall_dry.dry_run);
+        assert!(!report_refused(&forced_uninstall_dry));
+        assert_eq!(
+            forced_uninstall_dry.targets[0].outcome,
+            TargetOutcome::WouldRemove
+        );
+        assert_eq!(
+            forced_uninstall_dry.targets[1].outcome,
+            TargetOutcome::WouldRemove
+        );
+        assert!(claude_skill.is_file());
+        assert!(codex_skill.is_file());
+    }
+
+    #[test]
+    fn project_scope_install_emits_clean_tree_note_only_when_files_are_written() {
+        const NOTE_NEEDLE: &str = "commit or .gitignore";
+
+        let home = scratch("skill-note-home");
+        let project = scratch("skill-note-project");
+        let locations = SkillLocations {
+            home_dir: Some(home.path().to_path_buf()),
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let dry_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: true,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("dry-run project install");
+        assert!(
+            !render_report(&dry_project).contains(NOTE_NEEDLE),
+            "dry-run project install must not emit clean-tree note"
+        );
+
+        let installed_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("real project install");
+        assert_eq!(
+            installed_project.targets[0].outcome,
+            TargetOutcome::Installed
+        );
+        let installed_rendered = render_report(&installed_project);
+        assert!(
+            installed_rendered.contains(NOTE_NEEDLE) && installed_rendered.contains("upstroke run"),
+            "real project install must emit clean-tree note: {installed_rendered}"
+        );
+        let project_skill = installed_project.targets[0].path.clone();
+
+        let unchanged_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("unchanged project install");
+        assert_eq!(
+            unchanged_project.targets[0].outcome,
+            TargetOutcome::Unchanged
+        );
+        assert!(
+            !render_report(&unchanged_project).contains(NOTE_NEEDLE),
+            "all-Unchanged project install must not emit clean-tree note"
+        );
+
+        fs::write(&project_skill, b"modified project skill").expect("modify project skill");
+        let refused_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("refused project install");
+        assert!(report_refused(&refused_project));
+        assert!(
+            !render_report(&refused_project).contains(NOTE_NEEDLE),
+            "preflight-refused project install must not emit clean-tree note"
+        );
+
+        let dry_overwrite_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: true,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("dry-run forced project install");
+        assert!(
+            !render_report(&dry_overwrite_project).contains(NOTE_NEEDLE),
+            "dry-run forced project install must not emit clean-tree note"
+        );
+
+        let overwritten_project = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("forced project overwrite");
+        assert_eq!(
+            overwritten_project.targets[0].outcome,
+            TargetOutcome::Overwritten
+        );
+        let overwritten_rendered = render_report(&overwritten_project);
+        assert!(
+            overwritten_rendered.contains(NOTE_NEEDLE),
+            "real project overwrite must emit clean-tree note: {overwritten_rendered}"
+        );
+
+        let user_installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("user install");
+        assert_eq!(user_installed.targets[0].outcome, TargetOutcome::Installed);
+        assert!(
+            !render_report(&user_installed).contains(NOTE_NEEDLE),
+            "user-scope install must not emit clean-tree note"
+        );
+
+        fs::write(&user_installed.targets[0].path, b"modified user skill")
+            .expect("modify user skill");
+        let user_overwritten = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::User,
+            dry_run: false,
+            force: true,
+            locations,
+        })
+        .expect("user overwrite");
+        assert_eq!(
+            user_overwritten.targets[0].outcome,
+            TargetOutcome::Overwritten
+        );
+        assert!(
+            !render_report(&user_overwritten).contains(NOTE_NEEDLE),
+            "user-scope overwrite must not emit clean-tree note"
+        );
+    }
+
+    #[test]
+    fn non_directory_intermediate_and_directory_leaf_refused_even_with_force() {
+        let project = scratch("skill-bad-types");
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let claude_root = project.path().join(".claude");
+        fs::create_dir_all(&claude_root).expect("create .claude");
+        let bad_intermediate = claude_root.join("skills");
+        fs::write(&bad_intermediate, b"not-a-directory").expect("write regular file intermediate");
+
+        let bad_leaf = project
+            .path()
+            .join(".agents")
+            .join("skills")
+            .join("upstroke")
+            .join("SKILL.md");
+        fs::create_dir_all(&bad_leaf).expect("create directory leaf");
+        let leaf_marker = bad_leaf.join("keep.txt");
+        fs::write(&leaf_marker, b"keep-dir-leaf").expect("write leaf directory marker");
+
+        for selection in [
+            AgentSelection::All,
+            AgentSelection::Claude,
+            AgentSelection::Codex,
+        ] {
+            let checked = status(&StatusOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                locations: locations.clone(),
+            })
+            .expect("status on invalid entry types");
+            assert!(report_refused(&checked));
+            assert!(
+                checked
+                    .targets
+                    .iter()
+                    .all(|target| matches!(target.outcome, TargetOutcome::Refused { .. }))
+            );
+
+            let dry_install = install(&InstallOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                dry_run: true,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect("install --dry-run --force on invalid entry types");
+            assert!(report_refused(&dry_install));
+            assert!(
+                dry_install
+                    .targets
+                    .iter()
+                    .all(|target| matches!(target.outcome, TargetOutcome::Refused { .. }))
+            );
+
+            let forced_install = install(&InstallOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect("install --force on invalid entry types");
+            assert!(report_refused(&forced_install));
+            assert!(
+                forced_install
+                    .targets
+                    .iter()
+                    .all(|target| matches!(target.outcome, TargetOutcome::Refused { .. }))
+            );
+
+            let forced_uninstall = uninstall(&UninstallOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect("uninstall --force on invalid entry types");
+            assert!(report_refused(&forced_uninstall));
+            assert!(
+                forced_uninstall
+                    .targets
+                    .iter()
+                    .all(|target| matches!(target.outcome, TargetOutcome::Refused { .. }))
+            );
+        }
+
+        assert!(bad_intermediate.is_file());
+        assert_eq!(
+            fs::read(&bad_intermediate).expect("read regular-file intermediate"),
+            b"not-a-directory"
+        );
+        assert!(bad_leaf.is_dir());
+        assert_eq!(
+            fs::read(&leaf_marker).expect("read marker inside leaf directory"),
+            b"keep-dir-leaf"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_intermediate_and_leaf_refused_even_with_force() {
+        let outside = scratch("skill-symlink-outside");
+        let project = scratch("skill-symlink-project");
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project.path().to_path_buf(),
+        };
+
+        let outside_dir = outside.path().join("outside-skills");
+        fs::create_dir(&outside_dir).expect("create outside dir");
+        let outside_file = outside.path().join("outside-target.md");
+        fs::write(&outside_file, b"outside-sentinel").expect("write outside sentinel");
+
+        let claude_root = project.path().join(".claude");
+        fs::create_dir(&claude_root).expect("create .claude");
+        let intermediate_link = claude_root.join("skills");
+        std::os::unix::fs::symlink(&outside_dir, &intermediate_link)
+            .expect("create intermediate symlink");
+
+        let agents_upstroke = project
+            .path()
+            .join(".agents")
+            .join("skills")
+            .join("upstroke");
+        fs::create_dir_all(&agents_upstroke).expect("create agents upstroke dir");
+        let leaf_link = agents_upstroke.join("SKILL.md");
+        std::os::unix::fs::symlink(&outside_file, &leaf_link).expect("create leaf symlink");
+
+        for selection in [
+            AgentSelection::All,
+            AgentSelection::Claude,
+            AgentSelection::Codex,
+        ] {
+            let checked = status(&StatusOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                locations: locations.clone(),
+            })
+            .expect("status on symlinks");
+            assert!(report_refused(&checked));
+            assert!(checked.targets.iter().all(|target| matches!(
+                &target.outcome,
+                TargetOutcome::Refused { reason } if reason.contains("symlink")
+            )));
+
+            let forced_install = install(&InstallOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect("install --force on symlinks");
+            assert!(report_refused(&forced_install));
+            assert!(forced_install.targets.iter().all(|target| matches!(
+                &target.outcome,
+                TargetOutcome::Refused { reason } if reason.contains("symlink")
+            )));
+
+            let forced_uninstall = uninstall(&UninstallOptions {
+                agent: selection,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: true,
+                locations: locations.clone(),
+            })
+            .expect("uninstall --force on symlinks");
+            assert!(report_refused(&forced_uninstall));
+            assert!(forced_uninstall.targets.iter().all(|target| matches!(
+                &target.outcome,
+                TargetOutcome::Refused { reason } if reason.contains("symlink")
+            )));
+        }
+
+        assert!(
+            fs::symlink_metadata(&intermediate_link)
+                .expect("intermediate symlink metadata")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&leaf_link)
+                .expect("leaf symlink metadata")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read(&outside_file).expect("read outside sentinel"),
+            b"outside-sentinel"
+        );
+        assert!(
+            fs::read_dir(&outside_dir)
+                .expect("read outside dir")
+                .next()
+                .is_none(),
+            "outside symlink target directory must stay empty"
+        );
+    }
+
+    #[test]
+    fn staging_cleans_up_only_temp_file_on_leaf_race_or_rename_error_and_leaves_existing_skill_intact()
+     {
+        let root = scratch("skill-stage-race");
+        let canonical_anchor = fs::canonicalize(root.path()).expect("canonical anchor");
+        let canonical = canonical_skill_bytes();
+
+        let claude_dir = canonical_anchor
+            .join(".claude")
+            .join("skills")
+            .join("upstroke");
+        let claude_dest = claude_dir.join("SKILL.md");
+
+        let mut seen_staged = None;
+        let appeared_err = write_skill_file_with(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            false,
+            |staged| {
+                seen_staged = Some(staged.to_path_buf());
+                assert!(staged.is_file(), "staged file must exist before rename");
+                fs::write(&claude_dest, b"raced-in-file").expect("plant racing file");
+                Ok(())
+            },
+        )
+        .expect_err("file appearing after preflight must be refused when !force");
+        assert!(
+            matches!(
+                &appeared_err,
+                UpstrokeError::Refused { message }
+                    if message.contains("file appeared after preflight")
+                        && message.contains("--force")
+            ),
+            "unexpected race error: {appeared_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&claude_dir).is_empty());
+        assert_eq!(
+            fs::read(&claude_dest).expect("read raced-in file"),
+            b"raced-in-file"
+        );
+
+        fs::write(&claude_dest, &canonical).expect("seed matching skill before change race");
+        let mut seen_staged = None;
+        let changed_err = write_skill_file_with(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::MatchesBundled,
+            false,
+            |staged| {
+                seen_staged = Some(staged.to_path_buf());
+                assert!(staged.is_file());
+                fs::write(&claude_dest, b"changed-during-race").expect("mutate leaf during race");
+                Ok(())
+            },
+        )
+        .expect_err("file changing after preflight must be refused when !force");
+        assert!(
+            matches!(
+                &changed_err,
+                UpstrokeError::Refused { message }
+                    if message.contains("file changed after preflight")
+                        && message.contains("--force")
+            ),
+            "unexpected change-race error: {changed_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&claude_dir).is_empty());
+        assert_eq!(
+            fs::read(&claude_dest).expect("read changed file"),
+            b"changed-during-race"
+        );
+
+        let agents_dir = canonical_anchor
+            .join(".agents")
+            .join("skills")
+            .join("upstroke");
+        let agents_dest = agents_dir.join("SKILL.md");
+        let mut seen_staged = None;
+        let dir_swap_err = write_skill_file_with(
+            &canonical_anchor,
+            &AGENTS_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            true,
+            |staged| {
+                seen_staged = Some(staged.to_path_buf());
+                assert!(staged.is_file());
+                fs::create_dir(&agents_dest).expect("swap directory at leaf");
+                Ok(())
+            },
+        )
+        .expect_err("directory swapped at leaf must fail cleanly");
+        assert!(
+            matches!(
+                &dir_swap_err,
+                UpstrokeError::Refused { message } if message.contains("expected a regular file")
+            ),
+            "unexpected dir-swap error: {dir_swap_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&agents_dir).is_empty());
+        assert!(agents_dest.is_dir());
+
+        fs::write(&claude_dest, b"existing-skill-v1").expect("seed existing skill");
+        let mut seen_staged = None;
+        let rename_err = write_skill_file_with(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::DiffersFromBundled,
+            true,
+            |staged| {
+                seen_staged = Some(staged.to_path_buf());
+                assert!(staged.is_file());
+                fs::remove_file(staged).expect("remove staged file to force rename error");
+                Ok(())
+            },
+        )
+        .expect_err("rename error must propagate");
+        assert!(
+            matches!(
+                &rename_err,
+                UpstrokeError::Filesystem {
+                    operation: "publish skill file",
+                    ..
+                }
+            ),
+            "unexpected rename error: {rename_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&claude_dir).is_empty());
+        assert_eq!(
+            fs::read(&claude_dest).expect("read existing skill after rename error"),
+            b"existing-skill-v1"
+        );
+    }
+
+    #[test]
+    fn rendered_report_sanitizes_control_characters_in_paths_and_reasons() {
+        let report = SkillReport {
+            operation: OperationKind::Status,
+            scope: SkillScope::Project,
+            dry_run: false,
+            targets: vec![
+                TargetReport {
+                    path: PathBuf::from(
+                        "proj/\nline\r\x1b[31mred\x1b[0m/.claude/skills/upstroke/SKILL.md",
+                    ),
+                    requested_agents: vec![SkillAgent::Claude],
+                    all_agents_for_path: vec![SkillAgent::Claude],
+                    outcome: TargetOutcome::Refused {
+                        reason: "bad\nline\r\x1b[31mboom\x1b[0m\x07".to_owned(),
+                    },
+                },
+                TargetReport {
+                    path: PathBuf::from("proj/.agents/skills/upstroke/SKILL.md"),
+                    requested_agents: vec![SkillAgent::Codex],
+                    all_agents_for_path: vec![SkillAgent::Codex, SkillAgent::Antigravity],
+                    outcome: TargetOutcome::UpToDate,
+                },
+            ],
+        };
+
+        let rendered = render_report(&report);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "control characters must not split a report entry across lines: {rendered:?}"
+        );
+        for line in &lines {
+            assert!(
+                !line.chars().any(char::is_control),
+                "rendered line contains raw control character: {line:?}"
+            );
+            assert!(
+                !line.contains('\x1b') && !line.contains('\r'),
+                "rendered line contains raw ESC or CR: {line:?}"
+            );
+        }
+        assert!(
+            lines[0].contains("\\u{1b}[31m") && lines[0].contains("\\u{7}"),
+            "control escapes should be rendered visibly: {:?}",
+            lines[0]
+        );
+
+        let shared_uninstall = SkillReport {
+            operation: OperationKind::Uninstall,
+            scope: SkillScope::Project,
+            dry_run: true,
+            targets: vec![TargetReport {
+                path: PathBuf::from("proj/\n\r\x1b[31m/.agents/skills/upstroke/SKILL.md"),
+                requested_agents: vec![SkillAgent::Codex],
+                all_agents_for_path: vec![SkillAgent::Codex, SkillAgent::Antigravity],
+                outcome: TargetOutcome::WouldRemove,
+            }],
+        };
+        let uninstall_rendered = render_report(&shared_uninstall);
+        let uninstall_lines: Vec<&str> = uninstall_rendered.lines().collect();
+        assert_eq!(
+            uninstall_lines.len(),
+            2,
+            "shared uninstall entry plus note must stay two lines: {uninstall_rendered:?}"
+        );
+        for line in &uninstall_lines {
+            assert!(
+                !line.chars().any(char::is_control),
+                "shared uninstall line contains raw control character: {line:?}"
+            );
+        }
+    }
 }
