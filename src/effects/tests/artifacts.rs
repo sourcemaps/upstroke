@@ -4,7 +4,9 @@
     clippy::disallowed_macros
 )]
 
-use crate::topology::effects::{EffectSiteId, RunDirSite, SnapshotSite, WorktreeSite};
+use crate::topology::effects::{
+    ContainerSite, EffectSiteId, RunDirSite, SnapshotSite, WorktreeSite,
+};
 
 pub(super) fn artifact_content(text: &str) -> String {
     text.replace("\r\n", "\n")
@@ -55,7 +57,13 @@ pub(super) fn funnel_module_record() -> String {
                      src/util.rs) now live in five allowlisted [[funnel]] children \
                      of src/rundir/ (publication.rs, report.rs, husks.rs, \
                      answers.rs, locks.rs); each site's actual funnel file is \
-                     recorded here.",
+                     recorded here. \
+                     container split: the 8 Container funnel bodies (declared at \
+                     src/runner/container.rs) now live in two allowlisted [[funnel]] \
+                     children of src/runner/container/ (intent_store.rs for \
+                     WriteIntent and RemoveIntent; ops.rs for Create, Start, \
+                     MountGitView, Stop, Remove, and UnmountGitView); each site's \
+                     actual funnel file is recorded here.",
             "sites_checked": EffectSiteId::all().len(),
             "disagreements": disagreements,
         }))
@@ -98,6 +106,10 @@ pub(super) fn funnel_module(site: EffectSiteId) -> &'static str {
         EffectSiteId::RunDir(_) => "src/rundir/publication.rs",
         EffectSiteId::Answer(_) => "src/rundir/answers.rs",
         EffectSiteId::Lock(_) => "src/rundir/locks.rs",
+        EffectSiteId::Container(ContainerSite::WriteIntent | ContainerSite::RemoveIntent) => {
+            "src/runner/container/intent_store.rs"
+        }
+        EffectSiteId::Container(_) => "src/runner/container/ops.rs",
         _ => site.module(),
     }
 }

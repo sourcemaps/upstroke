@@ -466,17 +466,29 @@ path = "src/runner/container.rs"
 allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
 packet = "effect_site_inventory.mechanism (2): src/runner/{host,container,invocation}.rs; `FunnelGroup::Container.module()`"
 review = """
-The Container funnel, added by PR6: `FunnelGroup::Container.module()` is this \
-file and all EIGHT of `ContainerSite`'s variants are taken BY VALUE by an API \
-here (`write_intent`, `create`, `start`, `mount_git_view`, `stop`, `remove`, \
-`unmount_git_view`, `remove_intent`), each of which calls `hook(Before, site)` \
--> primitive -> `hook(After, site)` through the one private `funnel` and \
-refuses a site that does not name its operation. Every effect is issued inside \
-one of them: the `docker` CLI (`DockerCli`, the only `std::process::Command` \
-in the file -- a coordinator-side control-plane call that deliberately does not \
-cross the boundary, with its row in `runner::contract::tests::censuses::every_production_process_\
-start_is_classified`), the intent record's stage/fsync/rename/dir-fsync through \
-`util::fsync_file` and `util::fsync_dir`, and the R19 view directory. \
+The Container funnel facade, added by PR6: `FunnelGroup::Container.module()` \
+is this file, which re-exports all eight `ContainerSite`-taking funnel APIs \
+while their site-taking bodies live in the two reviewed production child \
+modules listed directly below (`intent_store.rs` owning `Container.WriteIntent` \
+and `Container.RemoveIntent`; `ops.rs` owning `Container.Create`, \
+`Container.Start`, `Container.MountGitView`, `Container.Stop`, \
+`Container.Remove`, and `Container.UnmountGitView`), and the five \
+zero-governed-effect production children (`hooks.rs`, `codec.rs`, \
+`diagnostics.rs`, `client.rs`, and the funnel-orchestrating `lifecycle.rs`) \
+carry `#![forbid(...)]` and take no allowlist row. This file retains the \
+`GitView` trait and `DisposableDirView` (2 direct `disallowed_methods`: \
+`fs::create_dir_all` and `fs::remove_dir_all` through `racing_removal`), the \
+racing-pause helpers, `OrphanWindow`, and `DockerCli` with its private \
+`docker_command` (`std::process::Command`, 3 production type sites -- `use`, \
+signature, and `Command::new` -- a coordinator-side control-plane call that \
+deliberately does not cross the boundary, with its row in \
+`runner::contract::tests::censuses::every_production_process_start_is_classified`), \
+its private `attach_client` and `question` process-funnel callers, and \
+`impl ContainerRuntime for DockerCli`, plus the existing `#[cfg(test)]` \
+helpers (`#[cfg(unix)]` `write_program_in_its_own_process` and \
+`run_program_in_its_own_process` with 2 `std::process::Command` and 1 \
+`fs::set_permissions`, plus `observed::ObservedRuntime` with 4 \
+`ContainerRuntime` delegations). \
 NO PUBLIC FUNCTION RETURNS A WRITABLE HANDLE: the APIs return `PathBuf`, \
 `CreatedContainer`, `Liveness` and `()`, never a `Command`, a `File` or a \
 runtime handle -- `PR5D-FUNNEL-RETURNS-A-COMMAND` is the entry for what that \
@@ -484,6 +496,51 @@ costs. The effectful methods of `ContainerRuntime` and `GitView` are on the \
 denylist ("docker invocation helpers"), so a lane's module cannot reach one \
 without appearing in this file; `runner::container::tests::every_container_\
 effect_in_the_tree_goes_through_the_funnel` is the source census beside it."""
+
+[[funnel]]
+path = "src/runner/container/intent_store.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Container.WriteIntent` / `Container.RemoveIntent` funnel bodies declared by src/runner/container.rs"
+review = """
+Container intent persistence funnels (`write_intent`, `remove_intent`, \
+`remove_staged_intent`), read-only intent scanners (`read_intent`, \
+`list_intents`, `list_staged_intents`), and private durability helpers \
+(`staged_path`, `write_synced`, `remove_if_present`) extracted mechanically \
+from `src/runner/container.rs` with attributes of their own in the same commit \
+(never inheriting the parent's allow). THE ALLOWANCE IS STRICTLY NARROWER THAN \
+THE PARENT: only `clippy::disallowed_methods` is allowed, covering seven direct \
+sites across seven distinct paths (`std::fs::create_dir_all` 1, \
+`std::fs::File::create` 1, `std::io::Write::write_all` 1, \
+`upstroke::util::fsync_file` 1, `std::fs::rename` 1, \
+`upstroke::util::fsync_dir` 1, `std::fs::remove_file` 1), every one reachable \
+only inside `funnel` taking a `ContainerSite` by value (`WriteIntent` or \
+`RemoveIntent`). Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle is \
+returned."""
+
+[[funnel]]
+path = "src/runner/container/ops.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Container.{Create,Start,MountGitView,Stop,Remove,UnmountGitView}` funnel bodies declared by src/runner/container.rs"
+review = """
+The six runtime- and view-primitive Container funnel bodies \
+(`create_container`, `start_container`, `mount_git_view`, `stop_container`, \
+`remove_container`, `unmount_git_view`) plus the R20 credential-volume guard \
+(`expect_mounted_volumes_present`, which queries read-only \
+`runtime.volume_present`) and intent-ownership guard (`expect_intent_for`) \
+extracted mechanically from `src/runner/container.rs` with attributes of their \
+own in the same commit (never inheriting the parent's allow). THE ALLOWANCE IS \
+STRICTLY NARROWER THAN THE PARENT: only `clippy::disallowed_methods` is \
+allowed, covering the six direct calls to the six denied container/view \
+primitives (`upstroke::runner::container::runtime::ContainerRuntime::create` 1, \
+`ContainerRuntime::start` 1, `ContainerRuntime::stop` 1, \
+`ContainerRuntime::remove` 1, `upstroke::runner::container::GitView::materialize` \
+1, `GitView::discard` 1), every one issued inside `funnel` or \
+`funnel_reporting_attempt` after `expect_site` checks the matching \
+`ContainerSite` passed by value. Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope, and \
+`runner::container::tests::every_container_effect_in_the_tree_goes_through_the_funnel` \
+pins this file as the sole production caller of those six primitives."""
 
 [[funnel]]
 path = "src/runner/container/view.rs"
@@ -495,7 +552,8 @@ functions here ARE the primitives of `Container.MountGitView` and \
 `Container.UnmountGitView` — `GitView::materialize` and `GitView::discard` are \
 themselves on the denylist, so nothing outside the funnel can call one, and the \
 funnel that does is `mount_git_view`/`unmount_git_view` in \
-`src/runner/container.rs`, each taking its site by value. The effects are the \
+`src/runner/container/ops.rs` (re-exported from `src/runner/container.rs`), \
+each taking its site by value. The effects are the \
 view directory and the seven files and directories inside it \
 (`view::PROJECTED_ENTRIES`), all under `<R>/views/<container-name>`, and every \
 one is pruned by `discard`. NO WRITABLE HANDLE IS RETURNED: `materialize` \

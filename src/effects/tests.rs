@@ -2303,6 +2303,14 @@ fn the_checked_in_funnel_module_record_states_where_the_bodies_are() {
             "Lock.CreateWorktreeLockFile",
             "Lock.ObserveCleanupHold",
             "Report.Write",
+            "Container.WriteIntent",
+            "Container.Create",
+            "Container.Start",
+            "Container.MountGitView",
+            "Container.Stop",
+            "Container.Remove",
+            "Container.UnmountGitView",
+            "Container.RemoveIntent",
         ],
         "the set of sites whose funnel bodies are not where the inventory says \
          moved. Each one is a claim a gate report carries about this tree."

@@ -256,6 +256,15 @@ pub(super) fn the_denylist_names_every_primitive_the_packet_enumerates() {
              `every_production_process_start_is_classified`",
         ),
         (
+            "src/runner/container/client.rs",
+            "the Container funnel's pure attached-client settlement and outcome-classification \
+             child (`#![forbid(clippy::disallowed_methods, clippy::disallowed_types, \
+             clippy::disallowed_macros)]`): inherent `impl DockerCli` methods over \
+             `deliveries` and `unresolved_questions` and pure outcome readers; creates no \
+             process itself (direct `Command::new` and process-funnel calls stay private in \
+             `src/runner/container.rs`)",
+        ),
+        (
             "src/runner/container/exec/tests.rs",
             "the `ContainerRunner`'s `#[cfg(test)]` suite, out of line since W1. \
              The same text was inside `exec.rs` below its `#[cfg(test)]` cut and \
