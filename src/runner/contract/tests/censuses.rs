@@ -410,24 +410,44 @@ fn every_production_process_start_is_classified() {
         "CommandSpec",
     ];
 
-    for (file, why) in [
-        (
-            "src/events/mod.rs",
-            "the event vocabulary and fold: DESIGN.md:612 puts the event log, \
-             with authoritative Git, among the things that never cross the \
-             boundary",
-        ),
-        (
-            "src/events/log.rs",
-            "the event log writer: DESIGN.md:612 puts it, with authoritative \
-             Git, among the things that never cross the boundary",
-        ),
+    let event_sources: Vec<(&str, &str)> = sources
+        .iter()
+        .filter(|(relative, _)| {
+            relative == "src/events/mod.rs" || relative.starts_with("src/events/")
+        })
+        .map(|(relative, code)| (relative.as_str(), code.as_str()))
+        .collect();
+    for required in [
+        "src/events/mod.rs",
+        "src/events/log.rs",
+        "src/events/records.rs",
+        "src/events/replay.rs",
+        "src/events/schema.rs",
     ] {
-        let source = std::fs::read_to_string(root.join(file)).expect("read the event log");
-        let code = crate::effects::production_code(&source);
+        assert!(
+            event_sources
+                .iter()
+                .any(|(relative, _)| *relative == required),
+            "the production walk did not find `{required}`"
+        );
+    }
+    assert!(
+        event_sources.len() >= 5,
+        "the production walk found only {} production modules under `src/events/`; \
+         expected at least 5",
+        event_sources.len()
+    );
+    for (file, code) in event_sources {
+        let why = if file == "src/events/log.rs" {
+            "the event log writer: DESIGN.md:612 puts it, with authoritative Git, among the \
+             things that never cross the boundary"
+        } else {
+            "the event vocabulary and fold: DESIGN.md:612 puts the event log, with \
+             authoritative Git, among the things that never cross the boundary"
+        };
         for token in EVENT_FORBIDDEN_TOKENS {
             assert_eq!(
-                count(&code, token),
+                count(code, token),
                 0,
                 "{file} names `{token}`, so it can start a process. {why}"
             );
