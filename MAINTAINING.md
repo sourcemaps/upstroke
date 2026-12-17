@@ -783,10 +783,10 @@ musl aarch64 4 shards, macOS 8 shards, and Windows 16 shards with the 107-test f
 `binaries` builds (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`,
 `aarch64-apple-darwin`, `x86_64-apple-darwin`, and `x86_64-pc-windows-msvc` from
 `.github/scripts/release-assets.sh`), and archive verification without touching GitHub Releases,
-crates.io, Homebrew, or winget. On a tag `push` to `refs/tags/v*`, `verify` also requires that the
-tagged commit is reachable from `origin/master` and that the tag matches `Cargo.toml` before those
-test matrices and builds run. The publishing jobs (`github-release`, `crates-io`, `homebrew`, and
-`winget-manifests`) are strictly gated on `push` to `refs/tags/v*` and never fire on
+crates.io, npm, Homebrew, or winget. On a tag `push` to `refs/tags/v*`, `verify` also requires that
+the tagged commit is reachable from `origin/master` and that the tag matches `Cargo.toml` before
+those test matrices and builds run. The publishing jobs (`github-release`, `crates-io`, `npm`,
+`homebrew`, and `winget-manifests`) are strictly gated on `push` to `refs/tags/v*` and never fire on
 `workflow_dispatch` dry runs. `github-release` refuses an existing mutable or incomplete release,
 discards only an unpublished same-tag draft created by `github-actions[bot]` after a failed attempt,
 and skips rather than overwrites a complete immutable release. Uploads must contain all five
@@ -806,7 +806,77 @@ LF `LICENSE` and `NOTICE` are staged from `git show HEAD:*`, and
 `github-release` both before creating the immutable GitHub release and after
 `gh release verify-asset`.
 
-The `homebrew` job runs in parallel after `github-release` (alongside `crates-io` and
+The `npm` job runs in parallel after `github-release` (alongside `crates-io`, `homebrew`, and
+`winget-manifests`) only on stable (non-prerelease) `v*` tag pushes when
+`UPSTROKE_NPM_PUBLISH == 'true'`. It runs on Node 24 (`npm >= 11.5.1`) using npm OIDC Trusted
+Publishing inside the protected `npm` environment with
+`permissions: { attestations: read, contents: read, id-token: write }` and **zero `NPM_TOKEN` and
+zero repository or environment secrets**. It verifies the immutable release record and all five
+attested release archives (`gh release verify`, `.github/scripts/validate-release-record.sh`,
+`gh release verify-asset`, SHA-256 digest match against the release record, and
+`.github/scripts/verify-release-archive.sh`), stages and packs all six packages via
+`node npm/stage.mjs --pack`, publishes idempotently in `manifest.json` order (the five
+`@upstroke/cli-*` platform packages first, unscoped `upstroke` last, using
+`--provenance --access public --ignore-scripts --tag latest` and an isolated empty `--userconfig`),
+and verifies live registry readback across all six packages via
+`.github/scripts/validate-npm-record.sh`. Release `v0.1.0` predates the five-target attribution
+contract and is not backfilled to npm.
+
+Do not assume the `npm` environment is already protected: GitHub auto-creates an unprotected `npm`
+environment on first workflow reference if it does not yet exist. Before enabling
+`UPSTROKE_NPM_PUBLISH=true`, complete this mandatory 4-step bootstrap in order (mirroring the API
+bootstrap and readback pattern for release immutability above, and re-reading the live protection
+rules before releases):
+
+1. Reserve all 6 npm package names (`@upstroke/cli-linux-x64`, `@upstroke/cli-linux-arm64`,
+   `@upstroke/cli-darwin-arm64`, `@upstroke/cli-darwin-x64`, `@upstroke/cli-win32-x64`, `upstroke`)
+   under the 2FA-protected `upstroke` npm org (with tokens disallowed on each package) and configure
+   npmjs.org Trusted Publishers on all six packages (`sourcemaps/upstroke`, workflow `release.yml`,
+   environment `npm`, zero `NPM_TOKEN` created).
+
+2. Create and protect the `npm` GitHub deployment environment (`v*` tag deployment policy + owner
+   required reviewer) via the API:
+
+   ```bash
+   owner_id="$(gh api -H 'X-GitHub-Api-Version: 2026-03-10' user --jq '.id')"
+
+   gh api --method PUT \
+     repos/sourcemaps/upstroke/environments/npm \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     --input - <<JSON
+   {
+     "reviewers": [{"type": "User", "id": ${owner_id}}],
+     "deployment_branch_policy": {
+       "protected_branches": false,
+       "custom_branch_policies": true
+     }
+   }
+   JSON
+
+   gh api --method POST \
+     repos/sourcemaps/upstroke/environments/npm/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10' \
+     -f name='v*' -f type='tag'
+   ```
+
+3. Read back and verify the live `npm` environment protection rules (owner in `protection_rules` as
+   required reviewer, `custom_branch_policies: true`, `protected_branches: false`) and the `v*` tag
+   deployment policy:
+
+   ```bash
+   gh api repos/sourcemaps/upstroke/environments/npm \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   gh api repos/sourcemaps/upstroke/environments/npm/deployment-branch-policies \
+     -H 'X-GitHub-Api-Version: 2026-03-10'
+   ```
+
+4. Only after steps 1–3 verify clean, set repository variable `UPSTROKE_NPM_PUBLISH=true`:
+
+   ```bash
+   gh variable set UPSTROKE_NPM_PUBLISH --repo sourcemaps/upstroke --body true
+   ```
+
+The `homebrew` job runs in parallel after `github-release` (alongside `crates-io`, `npm`, and
 `winget-manifests`) only on stable (non-prerelease) `v*` tag pushes when
 `UPSTROKE_HOMEBREW_PUBLISH == 'true'`. It verifies the immutable release record and attested archive
 digests for all four Unix archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`,
