@@ -793,7 +793,8 @@ assets, and no others; the workflow verifies GitHub's signed release attestation
 downloaded archive (and each local archive on first publication) against its attested digest. The
 GitHub release is created before the irreversible crates.io publish; `crates-io` additionally
 refuses pre-release versions (`-`) unless `UPSTROKE_CRATES_ALLOW_PRERELEASE=true` and runs
-`cargo publish --locked`. Create releases from an already merged mainline commit.
+`cargo publish --locked`. Create releases from an already merged mainline commit. Complete a green
+publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*` tag.
 
 The 2026-09-01 relicensing requires each archive to carry `LICENSE`, `NOTICE`, and generated
 third-party attributions. The automated archive-attribution gate is now enforced in `release.yml`:

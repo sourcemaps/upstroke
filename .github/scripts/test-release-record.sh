@@ -1128,6 +1128,199 @@ assert_path_fail("(c) failing python3 only", fake_bin_c, "python3")
 fake_bin_d = work_root / "fake_path_d"
 write_shim(fake_bin_d, "python", fake_py2_shim)
 assert_path_fail("(d) fake Python 2 only", fake_bin_d, "python3")
+
+# 11. Offline git repository fixture exercising --git-head mode (PR589-GIT-HEAD-MODE-NEVER-EXERCISED):
+git_bin = shutil.which("git")
+if not git_bin:
+    raise SystemExit("Suite 3: required 'git' executable not found on PATH")
+
+git_env = {
+    k: v
+    for k, v in os.environ.items()
+    if k
+    not in (
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    )
+}
+git_env["GIT_CONFIG_GLOBAL"] = os.devnull
+git_env["GIT_CONFIG_SYSTEM"] = os.devnull
+
+
+def run_git(*args):
+    cmd = [git_bin, *args]
+    proc = subprocess.run(cmd, env=git_env, capture_output=True, check=False)
+    if proc.returncode != 0:
+        stdout_text = proc.stdout.decode("utf-8", errors="replace")
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        raise SystemExit(
+            f"Suite 3 git fixture command {cmd!r} failed (rc={proc.returncode}): "
+            f"stdout={stdout_text!r} stderr={stderr_text!r}"
+        )
+    return proc
+
+
+git_repo = work_root / "git_head_repo"
+run_git("init", "-q", str(git_repo))
+for cfg_key, cfg_val in (
+    ("user.name", "upstroke CI"),
+    ("user.email", "ci@upstroke.local"),
+    ("core.autocrlf", "false"),
+    ("commit.gpgsign", "false"),
+    ("gc.auto", "0"),
+    ("core.hooksPath", os.devnull),
+):
+    run_git("-C", str(git_repo), "config", "--local", cfg_key, cfg_val)
+
+(git_repo / "LICENSE").write_bytes(license_lf)
+(git_repo / "NOTICE").write_bytes(notice_lf)
+run_git("-C", str(git_repo), "add", "LICENSE", "NOTICE")
+run_git("-C", str(git_repo), "commit", "-q", "-m", "commit LF LICENSE and NOTICE")
+
+tampered_wt_notice = b"TAMPERED WORKING TREE NOTICE\n"
+(git_repo / "LICENSE").write_bytes(license_lf.replace(b"\n", b"\r\n"))
+(git_repo / "NOTICE").write_bytes(tampered_wt_notice)
+
+
+def run_verify_git(archive_path, target, target_repo, use_git_head):
+    return subprocess.run(
+        [
+            bash_bin,
+            verifier,
+            str(archive_path),
+            target,
+            "--repo-root",
+            str(target_repo),
+            *(["--git-head"] if use_git_head else []),
+        ],
+        capture_output=True,
+        check=False,
+        env=git_env,
+    )
+
+
+def assert_git_pass(desc, archive_path, target, target_repo, use_git_head):
+    proc = run_verify_git(archive_path, target, target_repo, use_git_head)
+    if proc.returncode != 0:
+        raise SystemExit(
+            f"Suite 3 --git-head ({desc}) exited {proc.returncode}, expected 0: "
+            f"{proc.stderr.decode('utf-8', errors='replace')}"
+        )
+
+
+def assert_git_fail(desc, archive_path, target, target_repo, use_git_head, *expected_errs):
+    proc = run_verify_git(archive_path, target, target_repo, use_git_head)
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    if proc.returncode != 1:
+        raise SystemExit(
+            f"Suite 3 --git-head ({desc}) exited {proc.returncode}, expected 1: "
+            f"{stderr_text}"
+        )
+    for expected_err in expected_errs:
+        if expected_err not in stderr_text:
+            raise SystemExit(
+                f"Suite 3 --git-head ({desc}) stderr missing {expected_err!r}: {stderr_text!r}"
+            )
+
+
+# (a) Valid .tar.gz and .zip archives built from committed LF LICENSE/NOTICE pass with
+# --repo-root <git_repo> --git-head despite CRLF LICENSE and tampered NOTICE in the working tree.
+assert_git_pass(
+    "(a) valid tar.gz with --git-head",
+    valid_dir / musl_name,
+    musl_target,
+    git_repo,
+    True,
+)
+assert_git_pass(
+    "(a) valid zip with --git-head",
+    win_valid,
+    win_target,
+    git_repo,
+    True,
+)
+
+# (b) Tampered archives fail closed with --repo-root <git_repo> --git-head.
+assert_git_fail(
+    "(b) tampered LICENSE tar.gz with --git-head",
+    work_root / "neg_license_mismatch" / musl_name,
+    musl_target,
+    git_repo,
+    True,
+    "do not match expected LICENSE",
+)
+
+p_wt_notice_tar = work_root / "neg_git_head_wt_notice_tar" / musl_name
+entries = [
+    (e[0], e[1], tampered_wt_notice, e[3], e[4]) if e[0] == "NOTICE" else e
+    for e in valid_tar_entries(musl_target)
+]
+write_tar_gz(p_wt_notice_tar, entries)
+assert_git_fail(
+    "(b) archive matching mutated working-tree NOTICE tar.gz with --git-head",
+    p_wt_notice_tar,
+    musl_target,
+    git_repo,
+    True,
+    "do not match expected NOTICE",
+)
+
+p_wt_notice_zip = work_root / "neg_git_head_wt_notice_zip" / win_name
+entries = [
+    (e[0], e[1], tampered_wt_notice) if e[0] == "NOTICE" else e
+    for e in valid_zip_entries(win_target)
+]
+write_zip(p_wt_notice_zip, entries)
+assert_git_fail(
+    "(b) archive matching mutated working-tree NOTICE zip with --git-head",
+    p_wt_notice_zip,
+    win_target,
+    git_repo,
+    True,
+    "do not match expected NOTICE",
+)
+
+# (c) Omitting --git-head against git_repo fails closed on valid archives, reporting both
+# the working-tree CRLF LICENSE and the working-tree NOTICE mismatch.
+assert_git_fail(
+    "(c) valid tar.gz against git_repo without --git-head",
+    valid_dir / musl_name,
+    musl_target,
+    git_repo,
+    False,
+    "contains CR",
+    "do not match expected NOTICE",
+)
+assert_git_fail(
+    "(c) valid zip against git_repo without --git-head",
+    win_valid,
+    win_target,
+    git_repo,
+    False,
+    "contains CR",
+    "do not match expected NOTICE",
+)
+
+# (d) Passing --git-head against non-git repo_dir fails closed without working-tree fallback.
+assert_git_fail(
+    "(d) valid tar.gz against non-git repo_dir with --git-head",
+    valid_dir / musl_name,
+    musl_target,
+    repo_dir,
+    True,
+    "HEAD:LICENSE",
+)
+assert_git_fail(
+    "(d) valid zip against non-git repo_dir with --git-head",
+    win_valid,
+    win_target,
+    repo_dir,
+    True,
+    "HEAD:LICENSE",
+)
 PY
 
 # =============================================================================
