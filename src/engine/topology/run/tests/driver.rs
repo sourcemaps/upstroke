@@ -355,9 +355,13 @@ fn run_production_sources_covers_all_production_submodules_and_catches_submodule
         paths,
         vec![
             "src/engine/topology/run.rs",
+            "src/engine/topology/run/attempts.rs",
             "src/engine/topology/run/emitter.rs",
             "src/engine/topology/run/helpers.rs",
+            "src/engine/topology/run/integration.rs",
             "src/engine/topology/run/operator.rs",
+            "src/engine/topology/run/questions.rs",
+            "src/engine/topology/run/spend_and_backoff.rs",
             "src/engine/topology/run/types.rs",
             "src/engine/topology/run/verification.rs",
         ],
