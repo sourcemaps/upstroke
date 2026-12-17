@@ -1,146 +1,34 @@
-use std::collections::BTreeMap;
+mod ledger;
+mod types;
 
-use serde::{Deserialize, Serialize};
+use self::ledger::{identity_text, ran_no_review, runner_kind, runner_policy, state_name};
+pub use self::ledger::{integration_ledger, outcome_label};
+#[cfg_attr(
+    not(test),
+    expect(
+        unused_imports,
+        reason = "re-exported for crate::engine::topology::report::LedgerRow API preservation"
+    )
+)]
+pub use self::types::LedgerRow;
+pub use self::types::{
+    GenerationProjection, LineageProjection, QuestionProjection, QueueProjection,
+    RetainedCandidate, TaskLineage, TaskProjection, TopologyReport, TransactionProjection,
+};
+
 use sha2::{Digest, Sha256};
 
 use crate::error::UpstrokeError;
-use crate::events::{ReviewRecord, RunOutcome};
-use crate::topology::events::{
-    BindingOverride, BudgetStop, CandidateRef, FrozenQuestion, PreparedDisposition,
-    RejectionDisposition, RunnerPolicy, TopologyEvent, TopologyEventBody, UnavailableCause,
-    UnavailableOutcome, VerificationBasis, VerificationRecord,
-};
+use crate::events::RunOutcome;
+use crate::topology::events::{TopologyEvent, TopologyEventBody};
 use crate::topology::fold::{
     GenerationClass, QuestionOrigin, TaskState, TopologyFold, TransactionClass,
 };
 use crate::topology::leases::LeaseOwner;
-use crate::topology::paths::PathSet;
 use crate::topology::schema::TOPOLOGY_SCHEMA;
 use crate::util::terminal::TerminalLines;
 
 use super::candidate::candidates_ref;
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TopologyReport {
-    pub schema: u32,
-    pub run_id: String,
-    pub outcome: Option<RunOutcome>,
-    pub halted_at: Option<u32>,
-    pub epoch: u32,
-    pub incarnation: String,
-    pub runner: RunnerPolicy,
-    pub budget_stop: Option<BudgetStop>,
-    pub tasks: Vec<TaskProjection>,
-    pub queue: Vec<QueueProjection>,
-    pub lineages: Vec<LineageProjection>,
-    pub open_questions: Vec<QuestionProjection>,
-    pub transaction: Option<TransactionProjection>,
-    pub retained_candidates: Vec<RetainedCandidate>,
-    pub integration_ledger: Vec<LedgerRow>,
-    pub digest: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskProjection {
-    pub key: u32,
-    pub display_id: String,
-    pub origin: String,
-    pub lineage: Option<TaskLineage>,
-    pub lineage_root: Option<u32>,
-    pub state: String,
-    pub rung: u32,
-    pub attempts_on_rung: u32,
-    pub defers: u32,
-    pub binding_override: Option<BindingOverride>,
-    pub generations: Vec<GenerationProjection>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TaskLineage {
-    pub root: u32,
-    pub parent: u32,
-    pub index: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct GenerationProjection {
-    pub id: u32,
-    pub class: String,
-    pub retained_session: Option<String>,
-    pub retained_incarnation: Option<u32>,
-    pub base_sha: String,
-    pub attempts: u32,
-    pub candidate: Option<CandidateRef>,
-    pub holds_generation_lease: bool,
-    pub holds_candidate_lease: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QueueProjection {
-    pub candidate: CandidateRef,
-    pub paths: PathSet,
-    pub lineage_root: Option<u32>,
-    pub verification_deferred: bool,
-    pub defers: u32,
-    pub sequence: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LineageProjection {
-    pub root: u32,
-    pub paths: PathSet,
-    pub age: u32,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuestionProjection {
-    pub question: FrozenQuestion,
-    pub origin: String,
-    pub binding: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TransactionProjection {
-    pub sequence: u32,
-    pub candidate: CandidateRef,
-    pub class: String,
-    pub expected_head: String,
-    pub proposed_sha: String,
-    pub disposition: Option<PreparedDisposition>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RetainedCandidate {
-    pub key: u32,
-    pub generation: u32,
-    pub candidates_ref: String,
-    pub commit_sha: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LedgerRow {
-    pub sequence: u32,
-    pub candidate: CandidateRef,
-    pub basis: String,
-    pub expected_head: Option<String>,
-    pub proposed_sha: Option<String>,
-    pub terminal: String,
-    pub detail: String,
-    pub verification: Option<VerificationRecord>,
-    pub reviews: u32,
-    pub review_cost_usd: Option<f64>,
-    pub review_cost_incomplete: bool,
-}
 
 impl TopologyReport {
     pub fn derive(
@@ -526,244 +414,6 @@ impl TopologyReport {
         }
         out.into_string()
     }
-}
-
-/// A row whose terminal carried its review passes and lists none spent nothing on
-/// review: a fast merge and a conflict run no verification, and a prepared, rejected
-/// or unavailable terminal records every pass its verification ran. Only a row still
-/// open, or interrupted without a charged record, has spend no terminal carried.
-fn ran_no_review(row: &LedgerRow) -> bool {
-    row.reviews == 0
-        && !row.review_cost_incomplete
-        && !matches!(
-            row.terminal.as_str(),
-            "open" | "merge_verification_interrupted"
-        )
-}
-
-#[must_use]
-pub fn outcome_label(outcome: &RunOutcome) -> String {
-    match outcome {
-        RunOutcome::Complete => "complete",
-        RunOutcome::Parked => "parked",
-        RunOutcome::Halted => "halted",
-        RunOutcome::BudgetExceeded => "budget exceeded",
-    }
-    .to_owned()
-}
-
-fn identity_text(identity: &crate::topology::events::MountSourceIdentity) -> String {
-    use crate::topology::events::{MountSourceIdentity, MountSourceKind};
-    let kind = |kind: &MountSourceKind| match kind {
-        MountSourceKind::Directory => "directory",
-        MountSourceKind::File => "file",
-    };
-    match identity {
-        MountSourceIdentity::Unix {
-            kind: object,
-            device,
-            inode,
-        } => format!("{} device {device} inode {inode}", kind(object)),
-        MountSourceIdentity::Windows {
-            kind: object,
-            volume_serial,
-            file_id,
-        } => format!(
-            "{} volume {volume_serial:#018x} file {file_id}",
-            kind(object)
-        ),
-    }
-}
-
-fn runner_kind(runner: &RunnerPolicy) -> &'static str {
-    match runner.kind {
-        crate::topology::events::RunnerKind::Host => "host",
-        crate::topology::events::RunnerKind::Container => "container",
-    }
-}
-
-fn runner_policy(runner: &RunnerPolicy) -> &'static str {
-    match runner.policy {
-        crate::topology::events::RunnerContract::HostV1 => "host-v1",
-        crate::topology::events::RunnerContract::ContainerV1 => "container-v1",
-    }
-}
-
-fn state_name(state: TaskState) -> &'static str {
-    match state {
-        TaskState::Pending => "pending",
-        TaskState::AwaitingMerge => "awaiting_merge",
-        TaskState::AwaitingRepair => "awaiting_repair",
-        TaskState::AwaitingInput => "awaiting_input",
-        TaskState::Deferred => "deferred",
-        TaskState::Merged => "merged",
-        TaskState::Failed => "failed",
-    }
-}
-
-fn review_cost(reviews: &[ReviewRecord]) -> (Option<f64>, bool) {
-    let known: Vec<f64> = reviews
-        .iter()
-        .filter_map(|review| review.cost_usd)
-        .collect();
-    let incomplete = known.len() < reviews.len();
-    if known.is_empty() {
-        (None, incomplete)
-    } else {
-        (Some(known.iter().sum()), incomplete)
-    }
-}
-
-fn row_for<'a>(
-    rows: &'a mut BTreeMap<u32, LedgerRow>,
-    sequence: u32,
-    candidate: &CandidateRef,
-) -> &'a mut LedgerRow {
-    rows.entry(sequence).or_insert_with(|| LedgerRow {
-        sequence,
-        candidate: candidate.clone(),
-        basis: "open".to_owned(),
-        expected_head: None,
-        proposed_sha: None,
-        terminal: "open".to_owned(),
-        detail: String::new(),
-        verification: None,
-        reviews: 0,
-        review_cost_usd: None,
-        review_cost_incomplete: false,
-    })
-}
-
-fn charge(row: &mut LedgerRow, reviews: &[ReviewRecord]) {
-    let (cost, incomplete) = review_cost(reviews);
-    row.reviews = u32::try_from(reviews.len()).unwrap_or(u32::MAX);
-    row.review_cost_usd = cost;
-    row.review_cost_incomplete = incomplete;
-}
-
-#[must_use]
-pub fn integration_ledger(events: &[TopologyEvent]) -> Vec<LedgerRow> {
-    let mut rows: BTreeMap<u32, LedgerRow> = BTreeMap::new();
-    let mut candidates: BTreeMap<u32, CandidateRef> = BTreeMap::new();
-    for event in events {
-        match &event.body {
-            TopologyEventBody::MergeVerificationStarted { data } => {
-                candidates.insert(data.sequence.0, data.candidate.clone());
-                let row = row_for(&mut rows, data.sequence.0, &data.candidate);
-                row.basis = match &data.basis {
-                    VerificationBasis::StaleClean { .. } => "stale_clean".to_owned(),
-                    VerificationBasis::AlreadyPresent => "already_present".to_owned(),
-                };
-                row.expected_head = Some(data.expected_head.0.clone());
-                row.proposed_sha = Some(data.proposed_sha.0.clone());
-            }
-            TopologyEventBody::MergePrepared { data } => {
-                let candidate = CandidateRef {
-                    key: data.key,
-                    generation: data.generation,
-                    commit_sha: data.candidate_sha.clone(),
-                    candidate_ref: data.candidate_ref.clone(),
-                };
-                candidates.insert(data.sequence.0, candidate.clone());
-                let row = row_for(&mut rows, data.sequence.0, &candidate);
-                row.basis = match data.disposition {
-                    PreparedDisposition::Fast => "fast".to_owned(),
-                    PreparedDisposition::StaleClean => "stale_clean".to_owned(),
-                    PreparedDisposition::AlreadyPresent => "already_present".to_owned(),
-                };
-                row.expected_head = Some(data.expected_head.0.clone());
-                row.proposed_sha = Some(data.proposed_sha.0.clone());
-                row.terminal = "merge_prepared".to_owned();
-                row.detail = format!(
-                    "authorized; satisfies {}",
-                    data.satisfies
-                        .iter()
-                        .map(|key| format!("k{}", key.0))
-                        .collect::<Vec<_>>()
-                        .join(",")
-                );
-                if let Some(verification) = &data.verification {
-                    charge(row, &verification.reviews);
-                    row.verification = Some(verification.clone());
-                }
-            }
-            TopologyEventBody::TaskMerged { data } => {
-                if let Some(candidate) = candidates.get(&data.sequence.0).cloned() {
-                    let row = row_for(&mut rows, data.sequence.0, &candidate);
-                    row.terminal = "task_merged".to_owned();
-                    row.detail = format!("merged as {}", data.merged_sha.0);
-                }
-            }
-            TopologyEventBody::MergeRejected { data } => {
-                candidates.insert(data.sequence.0, data.candidate.clone());
-                let row = row_for(&mut rows, data.sequence.0, &data.candidate);
-                row.terminal = "merge_rejected".to_owned();
-                match &data.disposition {
-                    RejectionDisposition::Conflict { .. } => {
-                        row.basis = "conflict".to_owned();
-                        row.detail = format!(
-                            "conflict at {}; repair k{}",
-                            data.rejecting_head.0, data.repair.key.0
-                        );
-                    }
-                    RejectionDisposition::CodeRejected { verification } => {
-                        row.detail = format!(
-                            "code rejected: {}; repair k{}",
-                            verification.detail, data.repair.key.0
-                        );
-                        charge(row, &verification.reviews);
-                        row.verification = Some(verification.clone());
-                    }
-                }
-            }
-            TopologyEventBody::MergeVerificationUnavailable { data } => {
-                if let Some(candidate) = candidates.get(&data.sequence.0).cloned() {
-                    let row = row_for(&mut rows, data.sequence.0, &candidate);
-                    row.terminal = "merge_verification_unavailable".to_owned();
-                    let cause = match &data.cause {
-                        UnavailableCause::HumanRequired { verdict } => {
-                            format!("human required: {verdict}")
-                        }
-                        UnavailableCause::Infrastructure { kind } => {
-                            format!("infrastructure: {kind:?}")
-                        }
-                    };
-                    row.detail = match &data.outcome {
-                        UnavailableOutcome::Deferred { defers } => {
-                            format!("deferred ({defers} deferral(s)); {cause}")
-                        }
-                        UnavailableOutcome::Parked { question } => {
-                            format!("parked on question {}; {cause}", question.id.0)
-                        }
-                    };
-                    charge(row, &data.reviews);
-                }
-            }
-            TopologyEventBody::MergeVerificationInterrupted { data } => {
-                if let Some(candidate) = candidates.get(&data.sequence.0).cloned() {
-                    let row = row_for(&mut rows, data.sequence.0, &candidate);
-                    row.terminal = "merge_verification_interrupted".to_owned();
-                    row.detail = data.detail.clone();
-                }
-            }
-            TopologyEventBody::MergeVerificationCharged { data } => {
-                if let Some(candidate) = candidates.get(&data.sequence.0).cloned() {
-                    let row = row_for(&mut rows, data.sequence.0, &candidate);
-                    let (cost, _) = review_cost(&data.reviews);
-                    row.reviews = row
-                        .reviews
-                        .saturating_add(u32::try_from(data.reviews.len()).unwrap_or(u32::MAX));
-                    row.review_cost_usd = match (row.review_cost_usd, cost) {
-                        (Some(seen), Some(added)) => Some(seen + added),
-                        (seen, added) => seen.or(added),
-                    };
-                    row.review_cost_incomplete = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    rows.into_values().collect()
 }
 
 #[must_use]

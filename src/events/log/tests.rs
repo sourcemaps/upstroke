@@ -2823,6 +2823,7 @@ fn the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold() {
         "src/engine/topology/run/verification.rs",
         "src/engine/topology/seams.rs",
         "src/engine/topology/select.rs",
+        "src/engine/topology/select/entitlements.rs",
         "src/engine/topology/settle.rs",
         "src/events/log.rs",
         "src/topology/census.rs",

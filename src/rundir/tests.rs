@@ -8402,6 +8402,86 @@ fn rest_refusal_enforces_both_clock_nanosleep_and_direct_nanosleep_probes() {
     }
 }
 
+/// `workspace_manager::fixture::refuse_thread_creation_on_this_thread` refuses
+/// both `SYS_clone3` (glibc) and `SYS_clone` (musl) probes as well as
+/// `std::thread::Builder::spawn` with `EAGAIN`, while rejecting both raw
+/// probes with kernel `EINVAL` (not `EAGAIN`) and allowing thread creation
+/// before installation, and leaving unrelated syscalls allowed afterwards.
+/// Runs on a dedicated thread so the seccomp filter dies with that thread.
+#[cfg(target_os = "linux")]
+#[test]
+fn thread_creation_refusal_enforces_both_clone3_and_clone_probes() {
+    let outcome = std::thread::spawn(|| -> Result<(), String> {
+        // Pre-policy negative controls: without the filter, the kernel rejects
+        // both invalid probes with `EINVAL` (not `EAGAIN`), and spawning a real
+        // thread succeeds.
+        // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+        // dereferences memory and never spawns anything; without seccomp the
+        // kernel rejects it with `EINVAL`.
+        let pre_clone3 =
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+        let pre_clone3_error = std::io::Error::last_os_error();
+        if pre_clone3 != -1 || pre_clone3_error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!(
+                "pre-policy SYS_clone3 probe answered {pre_clone3} ({pre_clone3_error}), not EINVAL"
+            ));
+        }
+        let pre_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
+        let pre_clone_error = std::io::Error::last_os_error();
+        if pre_clone != -1 || pre_clone_error.raw_os_error() != Some(libc::EINVAL) {
+            return Err(format!(
+                "pre-policy SYS_clone probe answered {pre_clone} ({pre_clone_error}), not EINVAL"
+            ));
+        }
+        let pre_handle = std::thread::Builder::new()
+            .spawn(|| 42_u8)
+            .map_err(|error| format!("pre-policy thread spawn failed: {error}"))?;
+        let pre_joined = pre_handle
+            .join()
+            .map_err(|_| String::from("pre-policy spawned thread panicked"))?;
+        if pre_joined != 42_u8 {
+            return Err(format!(
+                "pre-policy spawned thread returned {pre_joined}, expected 42"
+            ));
+        }
+
+        crate::workspace_manager::fixture::refuse_thread_creation_on_this_thread(libc::EAGAIN);
+
+        // Post-policy controls: both direct probes and `std::thread::Builder`
+        // fail with `EAGAIN`, while unrelated syscalls stay allowed.
+        // SAFETY: `clone3` with a null `clone_args` pointer and size 0 never
+        // dereferences memory and never spawns anything; under the filter,
+        // seccomp intercepts `SYS_clone3` and answers `EAGAIN`.
+        let post_clone3 =
+            unsafe { libc::syscall(libc::SYS_clone3, std::ptr::null::<libc::c_void>(), 0_usize) };
+        refused_with(post_clone3 == -1, libc::EAGAIN, "post-policy SYS_clone3")?;
+        let post_clone = crate::workspace_manager::fixture::probe_invalid_clone_syscall();
+        refused_with(post_clone == -1, libc::EAGAIN, "post-policy SYS_clone")?;
+        match std::thread::Builder::new().spawn(|| ()) {
+            Err(error) if error.raw_os_error() == Some(libc::EAGAIN) => {}
+            Err(error) => {
+                return Err(format!(
+                    "post-policy thread spawn answered {error}, not EAGAIN"
+                ));
+            }
+            Ok(handle) => {
+                let joined = handle.join();
+                return Err(format!(
+                    "post-policy thread spawn succeeded ({joined:?}): the refusal is not in force"
+                ));
+            }
+        }
+        // SAFETY: `getpid` takes no arguments and touches no memory.
+        if unsafe { libc::getpid() } <= 0 {
+            return Err(String::from("unrelated syscall getpid failed under filter"));
+        }
+        Ok(())
+    })
+    .join()
+    .expect("the seccomp thread-creation-refusal probe thread ends");
+    assert_eq!(outcome, Ok(()));
+}
+
 /// Whether a call that answered `failed` answered `errno`, read at once: `Ok`
 /// for the refusal, and what the call answered otherwise.
 #[cfg(target_os = "linux")]
@@ -12617,6 +12697,104 @@ fn a_parked_fork_whose_sweep_is_denied_a_close_with_eintr_fails_before_announcin
         status.is_some_and(|status| status.success()),
         "the scenario held in its own process: {status:?}\n{stderr}"
     );
+}
+
+/// `workspace_manager::fixture::close_descriptor_for_sweep` preserves a
+/// seccomp-injected `EINTR` on the refused descriptor (leaving it open),
+/// closes an unrelated descriptor cleanly (proved race-free via peer EOF),
+/// and reports `EBADF` for an invalid descriptor (`-1`). Runs the seccomp
+/// policy on a dedicated thread so the main thread closes the sentinel
+/// cleanly afterwards.
+#[cfg(target_os = "linux")]
+#[test]
+fn close_descriptor_for_sweep_preserves_eintr_and_closes_unrelated_descriptors() {
+    use std::os::fd::{AsRawFd as _, IntoRawFd as _};
+
+    let (sentinel, _observer) =
+        std::os::unix::net::UnixStream::pair().expect("sentinel socket pair");
+    let sentinel_fd = sentinel.as_raw_fd();
+
+    let outcome = std::thread::spawn(move || -> Result<(), String> {
+        refuse_closing_on_this_thread(sentinel_fd, libc::EINTR);
+
+        // Refused-descriptor control: raw `SYS_close` preserves `EINTR` and
+        // leaves the sentinel open.
+        // SAFETY: this dedicated thread's seccomp filter intercepts
+        // `SYS_close` for `sentinel_fd` and answers `EINTR` before the kernel
+        // closes it; `sentinel` stays live and owned on the main thread until
+        // after this thread is joined.
+        let refused =
+            unsafe { crate::workspace_manager::fixture::close_descriptor_for_sweep(sentinel_fd) };
+        if refused != libc::EINTR {
+            return Err(format!(
+                "close_descriptor_for_sweep({sentinel_fd}) answered {refused}, expected EINTR ({})",
+                libc::EINTR
+            ));
+        }
+        // SAFETY: `fcntl(F_GETFD)` reads flags of an open descriptor without
+        // mutating state or touching memory; `sentinel_fd` stays open on the
+        // main thread until after this thread is joined.
+        if unsafe { libc::fcntl(sentinel_fd, libc::F_GETFD) } == -1 {
+            return Err(format!(
+                "refused descriptor {sentinel_fd} did not remain open: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+
+        // Unrelated-descriptor positive control (race-free): closing `other`
+        // returns 0 and the kernel delivers EOF to `peer` regardless of any
+        // concurrent fd-number reuse on other threads.
+        let (other, mut peer) = std::os::unix::net::UnixStream::pair()
+            .map_err(|error| format!("unrelated socket pair: {error}"))?;
+        peer.set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|error| format!("bound peer EOF read: {error}"))?;
+        // SAFETY: `into_raw_fd` transfers sole ownership of the fresh socket
+        // descriptor out of `UnixStream`, so this call closes it once with no
+        // double-close and no race with other holders.
+        let closed = unsafe {
+            crate::workspace_manager::fixture::close_descriptor_for_sweep(other.into_raw_fd())
+        };
+        if closed != 0 {
+            return Err(format!(
+                "close_descriptor_for_sweep on unrelated descriptor answered {closed}, expected 0"
+            ));
+        }
+        match peer.read(&mut [0_u8; 1]) {
+            Ok(0) => {}
+            other => {
+                return Err(format!(
+                    "peer.read after closing unrelated descriptor answered {other:?}, expected \
+                     Ok(0)"
+                ));
+            }
+        }
+
+        // Invalid-descriptor negative control (race-free): `-1` is never open.
+        // SAFETY: `-1` is never a valid open descriptor in any process, so raw
+        // `SYS_close` cannot close an owned descriptor and answers `EBADF`.
+        let invalid = unsafe { crate::workspace_manager::fixture::close_descriptor_for_sweep(-1) };
+        if invalid != libc::EBADF {
+            return Err(format!(
+                "close_descriptor_for_sweep(-1) answered {invalid}, expected EBADF ({})",
+                libc::EBADF
+            ));
+        }
+
+        Ok(())
+    })
+    .join()
+    .expect("the seccomp close-refusal probe thread ends");
+    assert_eq!(outcome, Ok(()));
+    // SAFETY: `fcntl(F_GETFD)` reads flags of an open descriptor without
+    // mutating state or touching memory; `sentinel` is still live and owned
+    // here until `drop(sentinel)` below.
+    assert_ne!(
+        unsafe { libc::fcntl(sentinel_fd, libc::F_GETFD) },
+        -1,
+        "sentinel descriptor {sentinel_fd} remained open after the dedicated thread exited: {}",
+        std::io::Error::last_os_error()
+    );
+    drop(sentinel);
 }
 
 /// A close the policy answers `EBADF` to, without making it, is read from
