@@ -66,7 +66,7 @@ pub const SOCKET_FILE_NAME: &str = "serve.sock";
 const LOCK_FILE_NAME: &str = "serve.lock";
 
 #[cfg(unix)]
-const LOG_FILE_NAME: &str = "serve.jsonl";
+const LOG_FILE_NAME: &str = "serve.log";
 
 #[cfg(unix)]
 const MAX_CONCURRENT_CONNECTIONS: usize = 64;
@@ -2679,7 +2679,7 @@ mod tests {
         res.expect("server stops cleanly");
         assert!(warnings.is_empty(), "{warnings:?}");
 
-        let raw_log = std::fs::read(serve_dir.join(LOG_FILE_NAME)).expect("read serve.jsonl");
+        let raw_log = std::fs::read(serve_dir.join(LOG_FILE_NAME)).expect("read serve.log");
         let records = log_codec::decode_log_lines(&raw_log).expect("decode log");
         assert_eq!(records.len(), 7);
         Ledger::replay(&records).expect("replayed log is valid");
