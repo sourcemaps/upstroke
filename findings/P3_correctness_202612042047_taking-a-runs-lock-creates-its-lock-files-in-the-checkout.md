@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 435
 reviewed_sha: d62550f1f7779ac683594f003b1b9d931f1d82bc
-location: src/rundir.rs:2370
+location: src/rundir/locks.rs:227
 provenance: pre_existing
 first_bad:
 guard: a test that restores a run without its lock files, has a command take the lock and refuse, and asserts that no file was created in the checkout

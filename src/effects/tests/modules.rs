@@ -185,6 +185,12 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
 
     const FUNNELS: &[&str] = &[
         "src/rundir.rs",
+        "src/rundir/answers.rs",
+        "src/rundir/cleanup.rs",
+        "src/rundir/husks.rs",
+        "src/rundir/locks.rs",
+        "src/rundir/publication.rs",
+        "src/rundir/report.rs",
         "src/workspace_manager.rs",
         "src/workspace_manager/intents.rs",
         "src/workspace_manager/objects.rs",

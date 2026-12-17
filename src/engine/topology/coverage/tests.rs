@@ -990,7 +990,8 @@ fn assert_both_phases(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId) {
 }
 
 /// `RunDir.WriteQuestionPayload`, `Answer.StageWrite`, `Answer.PublishRename`
-/// and `Answer.Ingest`: the four funnels `src/rundir.rs` hooks and every
+/// and `Answer.Ingest`: the four funnels `src/rundir/publication.rs` and
+/// `src/rundir/answers.rs` hook and every
 /// production caller (`src/interaction.rs`) reaches with `NoHooks`, so no
 /// run of the sequential topology records them. Executed here through the
 /// production adapter.
