@@ -716,7 +716,7 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                     SkillScope::Project => {
                         std::env::current_dir().context("resolving current directory")?
                     }
-                    SkillScope::User => std::env::current_dir().unwrap_or_default(),
+                    SkillScope::User => PathBuf::new(),
                 };
                 Ok(skill::SkillLocations {
                     home_dir: resolve_home_dir(),

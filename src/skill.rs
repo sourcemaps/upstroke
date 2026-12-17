@@ -26,7 +26,7 @@
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::error::UpstrokeError;
@@ -451,7 +451,13 @@ pub fn render_report(report: &SkillReport) -> String {
             target.path.display()
         ));
 
-        if report.operation == OperationKind::Uninstall && !shared_others.is_empty() {
+        if report.operation == OperationKind::Uninstall
+            && !shared_others.is_empty()
+            && matches!(
+                target.outcome,
+                TargetOutcome::Removed { .. } | TargetOutcome::WouldRemove
+            )
+        {
             lines.push(format_args!(
                 "note: removing {} also affects shared agent(s): {}.",
                 target.path.display(),
@@ -525,6 +531,43 @@ fn normalize_crlf_bytes(bytes: &[u8]) -> Vec<u8> {
         out.push(byte);
     }
     out
+}
+
+fn max_matching_raw_len(canonical_bytes: &[u8]) -> usize {
+    let newline_count = canonical_bytes
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .count();
+    canonical_bytes.len().saturating_add(newline_count)
+}
+
+fn file_matches_canonical(
+    path: &Path,
+    meta: &fs::Metadata,
+    canonical_bytes: &[u8],
+) -> Result<bool, UpstrokeError> {
+    let max_len = max_matching_raw_len(canonical_bytes);
+    let max_len_u64 = u64::try_from(max_len).unwrap_or(u64::MAX);
+    if meta.len() > max_len_u64 {
+        return Ok(false);
+    }
+
+    let file = fs::File::open(path).map_err(|source| UpstrokeError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let initial_capacity = usize::try_from(meta.len()).map_or(max_len, |len| len.min(max_len));
+    let mut raw = Vec::with_capacity(initial_capacity);
+    file.take(max_len_u64.saturating_add(1))
+        .read_to_end(&mut raw)
+        .map_err(|source| UpstrokeError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    if raw.len() > max_len {
+        return Ok(false);
+    }
+    Ok(normalize_crlf_bytes(&raw) == canonical_bytes)
 }
 
 #[cfg(any(windows, test))]
@@ -754,12 +797,8 @@ fn inspect_target(
                     sanitized_path(&cursor)
                 )));
             }
-            let raw = fs::read(&cursor).map_err(|source| UpstrokeError::Io {
-                path: cursor,
-                source,
-            })?;
             return Ok(TargetState::Safe(
-                if normalize_crlf_bytes(&raw) == canonical_bytes {
+                if file_matches_canonical(&cursor, &meta, canonical_bytes)? {
                     LeafState::MatchesBundled
                 } else {
                     LeafState::DiffersFromBundled
@@ -870,27 +909,16 @@ fn verify_dir_inside_anchor(canonical_anchor: &Path, dir: &Path) -> Result<(), U
     Ok(())
 }
 
-fn verify_publish_target(
+fn verify_existing_parent_dir_chain(
     canonical_anchor: &Path,
     parent_components: &[&str],
-    dest: &Path,
-    bytes: &[u8],
-    expected_existing: LeafState,
-    force: bool,
-) -> Result<(), UpstrokeError> {
+) -> Result<Option<PathBuf>, UpstrokeError> {
     let mut cursor = canonical_anchor.to_path_buf();
     for component in parent_components {
         cursor.push(component);
         let meta = match fs::symlink_metadata(&cursor) {
             Ok(meta) => meta,
-            Err(source) if source.kind() == io::ErrorKind::NotFound => {
-                return Err(UpstrokeError::Refused {
-                    message: format!(
-                        "refusing path {}: parent directory disappeared before publication",
-                        sanitized_path(&cursor)
-                    ),
-                });
-            }
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => {
                 return Err(UpstrokeError::Io {
                     path: cursor,
@@ -901,6 +929,25 @@ fn verify_publish_target(
         verify_real_dir(&cursor, &meta)?;
     }
     verify_dir_inside_anchor(canonical_anchor, &cursor)?;
+    Ok(Some(cursor))
+}
+
+fn verify_publish_target(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    dest: &Path,
+    bytes: &[u8],
+    expected_existing: LeafState,
+    force: bool,
+) -> Result<(), UpstrokeError> {
+    if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: parent directory disappeared before publication",
+                sanitized_path(dest)
+            ),
+        });
+    }
 
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
@@ -932,11 +979,7 @@ fn verify_publish_target(
                         });
                     }
                     LeafState::MatchesBundled => {
-                        let raw = fs::read(dest).map_err(|source| UpstrokeError::Io {
-                            path: dest.to_path_buf(),
-                            source,
-                        })?;
-                        if normalize_crlf_bytes(&raw) != bytes {
+                        if !file_matches_canonical(dest, &meta, bytes)? {
                             return Err(UpstrokeError::Refused {
                                 message: format!(
                                     "refusing to overwrite {}: file changed after preflight; \
@@ -1026,10 +1069,14 @@ fn write_skill_file_with(
     })();
 
     if let Err(primary) = publish_result {
-        let cleanup = match fs::remove_file(&staged) {
-            Ok(()) => Ok(()),
-            Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(fs_error("remove staged skill file", &staged, source)),
+        let cleanup = match verify_existing_parent_dir_chain(canonical_anchor, parent_components) {
+            Ok(Some(_)) => match fs::remove_file(&staged) {
+                Ok(()) => Ok(()),
+                Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(source) => Err(fs_error("remove staged skill file", &staged, source)),
+            },
+            Ok(None) => Ok(()),
+            Err(cleanup_err) => Err(cleanup_err),
         };
         return Err(primary.with_cleanup(cleanup));
     }
@@ -1042,6 +1089,16 @@ fn remove_skill_file(
     target: &ResolvedTarget,
     canonical_bytes: &[u8],
     force: bool,
+) -> Result<TargetOutcome, UpstrokeError> {
+    remove_skill_file_with(canonical_anchor, target, canonical_bytes, force, |_| Ok(()))
+}
+
+fn remove_skill_file_with(
+    canonical_anchor: &Path,
+    target: &ResolvedTarget,
+    canonical_bytes: &[u8],
+    force: bool,
+    after_remove_file: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
 ) -> Result<TargetOutcome, UpstrokeError> {
     let Some((_, parent_components)) = target.components.split_last() else {
         return Err(UpstrokeError::Refused {
@@ -1073,31 +1130,28 @@ fn remove_skill_file(
         }
     }
 
-    let dir_removed = match fs::symlink_metadata(&skill_dir) {
-        Ok(meta) => {
-            verify_real_dir(&skill_dir, &meta)?;
-            match fs::remove_dir(&skill_dir) {
-                Ok(()) => true,
-                Err(source)
-                    if matches!(
-                        source.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                    ) =>
-                {
-                    false
-                }
-                Err(source) => {
-                    return Err(fs_error("remove empty skill directory", &skill_dir, source));
-                }
+    after_remove_file(&skill_dir)?;
+
+    let dir_removed = match verify_existing_parent_dir_chain(canonical_anchor, parent_components)? {
+        Some(verified_dir) => match fs::remove_dir(&verified_dir) {
+            Ok(()) => true,
+            Err(source)
+                if matches!(
+                    source.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+                ) =>
+            {
+                false
             }
-        }
-        Err(source) if source.kind() == io::ErrorKind::NotFound => false,
-        Err(source) => {
-            return Err(UpstrokeError::Io {
-                path: skill_dir,
-                source,
-            });
-        }
+            Err(source) => {
+                return Err(fs_error(
+                    "remove empty skill directory",
+                    &verified_dir,
+                    source,
+                ));
+            }
+        },
+        None => false,
     };
 
     Ok(TargetOutcome::Removed { dir_removed })
@@ -1660,7 +1714,7 @@ mod tests {
             scope: SkillScope::Project,
             dry_run: false,
             force: false,
-            locations,
+            locations: locations.clone(),
         })
         .expect("single-agent codex project uninstall");
         assert_eq!(codex_uninstalled.targets.len(), 1);
@@ -1674,11 +1728,112 @@ mod tests {
         );
         let uninstall_rendered = render_report(&codex_uninstalled);
         assert!(
-            uninstall_rendered.contains("shared with antigravity")
+            uninstall_rendered.contains("(shared with antigravity)")
                 && uninstall_rendered.contains("also affects shared agent(s): antigravity"),
             "single-agent codex uninstall must warn about antigravity: {uninstall_rendered}"
         );
         assert!(!agents_path.exists());
+
+        let codex_uninstall_absent = uninstall(&UninstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("single-agent codex project uninstall when absent");
+        assert!(!report_refused(&codex_uninstall_absent));
+        assert_eq!(
+            codex_uninstall_absent
+                .targets
+                .first()
+                .expect("single target")
+                .outcome,
+            TargetOutcome::NotInstalled
+        );
+        let absent_rendered = render_report(&codex_uninstall_absent);
+        assert!(
+            absent_rendered.contains("(shared with antigravity)"),
+            "NotInstalled report must still retain sharing suffix: {absent_rendered}"
+        );
+        assert!(
+            !absent_rendered.contains("also affects shared agent(s)"),
+            "NotInstalled uninstall must not emit shared-agent removal note: {absent_rendered}"
+        );
+
+        let agents_upstroke = agents_path
+            .parent()
+            .expect("agents SKILL.md has upstroke parent");
+        fs::create_dir_all(agents_upstroke).expect("recreate agents upstroke dir");
+        fs::write(&agents_path, b"modified shared skill").expect("write modified shared skill");
+        let codex_uninstall_refused = uninstall(&UninstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("single-agent codex project uninstall refused without force");
+        assert!(report_refused(&codex_uninstall_refused));
+        assert!(matches!(
+            codex_uninstall_refused
+                .targets
+                .first()
+                .expect("single target")
+                .outcome,
+            TargetOutcome::Refused { .. }
+        ));
+        let refused_rendered = render_report(&codex_uninstall_refused);
+        assert!(
+            refused_rendered.contains("(shared with antigravity)")
+                && refused_rendered.contains("no files were changed."),
+            "Refused report must keep sharing suffix and no-change note: {refused_rendered}"
+        );
+        assert!(
+            !refused_rendered.contains("also affects shared agent(s)"),
+            "Refused uninstall must not emit shared-agent removal note: {refused_rendered}"
+        );
+
+        let reinstalled = install(&InstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: true,
+            locations: locations.clone(),
+        })
+        .expect("reinstall codex with force");
+        assert_eq!(
+            reinstalled.targets.first().expect("single target").outcome,
+            TargetOutcome::Overwritten
+        );
+        let sibling_file = agents_upstroke.join("extra.txt");
+        fs::write(&sibling_file, b"keep sibling").expect("write sibling file");
+        let codex_uninstall_partial = uninstall(&UninstallOptions {
+            agent: AgentSelection::Codex,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("single-agent codex project uninstall with sibling");
+        assert!(!report_refused(&codex_uninstall_partial));
+        assert_eq!(
+            codex_uninstall_partial
+                .targets
+                .first()
+                .expect("single target")
+                .outcome,
+            TargetOutcome::Removed { dir_removed: false }
+        );
+        let partial_rendered = render_report(&codex_uninstall_partial);
+        assert!(
+            partial_rendered.contains("(shared with antigravity)")
+                && partial_rendered.contains("also affects shared agent(s): antigravity"),
+            "Removed {{ dir_removed: false }} uninstall must warn about antigravity: \
+             {partial_rendered}"
+        );
+        assert!(!agents_path.exists());
+        assert!(sibling_file.is_file());
     }
 
     #[test]
@@ -2820,6 +2975,402 @@ mod tests {
         assert_eq!(
             fs::read(&claude_dest).expect("read existing skill after rename error"),
             b"existing-skill-v1"
+        );
+    }
+
+    #[test]
+    fn bounded_skill_comparison_rejects_oversized_files_and_accepts_exact_crlf_bound() {
+        let project = scratch("skill-bounded-read");
+        let canonical_anchor = fs::canonicalize(project.path()).expect("canonical project");
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project.path().to_path_buf(),
+        };
+        let canonical = canonical_skill_bytes();
+        let max_len = max_matching_raw_len(&canonical);
+        let crlf = to_crlf(&canonical);
+        assert_eq!(
+            crlf.len(),
+            max_len,
+            "CRLF-expanded canonical bytes must match max_matching_raw_len"
+        );
+
+        let installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("initial install");
+        let skill_path = installed
+            .targets
+            .first()
+            .expect("claude target")
+            .path
+            .clone();
+        let skill_dir = skill_path
+            .parent()
+            .expect("SKILL.md has upstroke parent")
+            .to_path_buf();
+
+        fs::write(&skill_path, &crlf).expect("write exact-bound CRLF copy");
+        let crlf_status = status(&StatusOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            locations: locations.clone(),
+        })
+        .expect("status on exact-bound CRLF copy");
+        assert_eq!(
+            crlf_status.targets.first().expect("claude target").outcome,
+            TargetOutcome::UpToDate
+        );
+        let crlf_install = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install on exact-bound CRLF copy");
+        assert!(!report_refused(&crlf_install));
+        assert_eq!(
+            crlf_install.targets.first().expect("claude target").outcome,
+            TargetOutcome::Unchanged
+        );
+
+        let empty_file = project.path().join("empty-meta-fixture.md");
+        fs::write(&empty_file, b"").expect("create 0-byte fixture");
+        let stale_empty_meta = fs::symlink_metadata(&empty_file).expect("0-byte file metadata");
+        assert_eq!(stale_empty_meta.len(), 0);
+        assert!(
+            file_matches_canonical(&skill_path, &stale_empty_meta, &canonical)
+                .expect("exact CRLF bound with stale 0-byte metadata"),
+            "Read::take(max_len + 1) must still accept exact max_len CRLF copy"
+        );
+
+        let mut plus_one = crlf;
+        plus_one.push(b'x');
+        assert_eq!(plus_one.len(), max_len + 1);
+        let multi_mb = vec![b'a'; 2 * 1024 * 1024];
+
+        for (label, payload) in [
+            ("exact bound + 1", plus_one.as_slice()),
+            ("multi-MB", multi_mb.as_slice()),
+        ] {
+            fs::write(&skill_path, payload).expect("write oversized regular file");
+            let expected_len = u64::try_from(payload.len()).expect("payload length fits u64");
+
+            let checked = status(&StatusOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::Project,
+                locations: locations.clone(),
+            })
+            .expect("status on oversized file");
+            assert_eq!(
+                checked.targets.first().expect("claude target").outcome,
+                TargetOutcome::Modified,
+                "{label}: oversized file must classify as Modified"
+            );
+
+            let refused_install = install(&InstallOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: false,
+                locations: locations.clone(),
+            })
+            .expect("install without force on oversized file");
+            assert!(
+                report_refused(&refused_install),
+                "{label}: install without --force must refuse"
+            );
+            assert!(
+                matches!(
+                    &refused_install.targets.first().expect("claude target").outcome,
+                    TargetOutcome::Refused { reason } if reason.contains("--force")
+                ),
+                "{label}: {:?}",
+                refused_install.targets.first()
+            );
+            assert_eq!(
+                fs::symlink_metadata(&skill_path)
+                    .expect("metadata after refused install")
+                    .len(),
+                expected_len
+            );
+
+            let refused_uninstall = uninstall(&UninstallOptions {
+                agent: AgentSelection::Claude,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: false,
+                locations: locations.clone(),
+            })
+            .expect("uninstall without force on oversized file");
+            assert!(
+                report_refused(&refused_uninstall),
+                "{label}: uninstall without --force must refuse"
+            );
+            assert!(
+                matches!(
+                    &refused_uninstall.targets.first().expect("claude target").outcome,
+                    TargetOutcome::Refused { reason } if reason.contains("--force")
+                ),
+                "{label}: {:?}",
+                refused_uninstall.targets.first()
+            );
+            assert_eq!(
+                fs::symlink_metadata(&skill_path)
+                    .expect("metadata after refused uninstall")
+                    .len(),
+                expected_len
+            );
+
+            assert!(
+                !file_matches_canonical(&skill_path, &stale_empty_meta, &canonical)
+                    .expect("bounded read with stale 0-byte metadata"),
+                "{label}: stale 0-byte metadata must hit Read::take(max_len + 1) cap and return false"
+            );
+        }
+
+        fs::write(&skill_path, &canonical).expect("seed canonical skill before oversized race");
+        let mut seen_staged = None;
+        let race_err = write_skill_file_with(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::MatchesBundled,
+            false,
+            |staged| {
+                seen_staged = Some(staged.to_path_buf());
+                assert!(staged.is_file(), "staged file must exist before rename");
+                fs::write(&skill_path, &plus_one).expect("write oversized file in before_rename");
+                Ok(())
+            },
+        )
+        .expect_err("oversized file written after preflight must be refused when !force");
+        assert!(
+            matches!(
+                &race_err,
+                UpstrokeError::Refused { message }
+                    if message.contains("file changed after preflight")
+                        && message.contains("--force")
+            ),
+            "unexpected oversized race error: {race_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&skill_dir).is_empty());
+        assert_eq!(
+            fs::symlink_metadata(&skill_path)
+                .expect("dest metadata after race")
+                .len(),
+            u64::try_from(plus_one.len()).expect("plus_one length fits u64")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_skill_file_rechecks_parent_chain_and_anchor_before_remove_dir() {
+        let root = scratch("skill-uninstall-race-root");
+        let outside = scratch("skill-uninstall-race-outside");
+        let canonical_anchor = fs::canonicalize(root.path()).expect("canonical anchor");
+        let canonical = canonical_skill_bytes();
+
+        let installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: SkillLocations {
+                home_dir: None,
+                project_dir: root.path().to_path_buf(),
+            },
+        })
+        .expect("install matching claude skill");
+        assert_eq!(
+            installed.targets.first().expect("claude target").outcome,
+            TargetOutcome::Installed
+        );
+
+        let targets = resolve_targets(
+            &canonical_anchor,
+            SkillScope::Project,
+            AgentSelection::Claude,
+        );
+        let target = targets.first().expect("resolved claude target");
+
+        let outside_skills = outside.path().join("outside-skills");
+        let outside_upstroke = outside_skills.join("upstroke");
+        fs::create_dir_all(&outside_upstroke).expect("create outside empty upstroke dir");
+
+        let claude_skills = canonical_anchor.join(".claude").join("skills");
+        let moved_aside = canonical_anchor.join("skills-moved-aside");
+        let err =
+            remove_skill_file_with(&canonical_anchor, target, &canonical, false, |skill_dir| {
+                assert_eq!(skill_dir, claude_skills.join("upstroke"));
+                fs::rename(&claude_skills, &moved_aside).expect("move .claude/skills aside");
+                std::os::unix::fs::symlink(&outside_skills, &claude_skills)
+                    .expect("replace .claude/skills with symlink to outside dir");
+                Ok(())
+            })
+            .expect_err("raced parent symlink before remove_dir must be refused");
+        assert!(
+            matches!(
+                &err,
+                UpstrokeError::Refused { message }
+                    if message.contains("symlink") && message.contains("reparse point")
+            ),
+            "expected symlink/reparse point refusal, got: {err:?}"
+        );
+        assert!(
+            outside_upstroke.is_dir(),
+            "outside upstroke/ directory must remain untouched when parent chain is raced"
+        );
+        assert!(
+            !moved_aside.join("upstroke").join("SKILL.md").exists(),
+            "SKILL.md was removed before the post-removal parent recheck"
+        );
+
+        let gone_root = scratch("skill-uninstall-race-gone");
+        let gone_anchor = fs::canonicalize(gone_root.path()).expect("canonical gone anchor");
+        let gone_installed = install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: SkillLocations {
+                home_dir: None,
+                project_dir: gone_root.path().to_path_buf(),
+            },
+        })
+        .expect("install matching skill for post-removal NotFound test");
+        assert_eq!(
+            gone_installed
+                .targets
+                .first()
+                .expect("claude target")
+                .outcome,
+            TargetOutcome::Installed
+        );
+        let gone_targets =
+            resolve_targets(&gone_anchor, SkillScope::Project, AgentSelection::Claude);
+        let gone_target = gone_targets.first().expect("resolved gone target");
+        let outcome =
+            remove_skill_file_with(&gone_anchor, gone_target, &canonical, false, |skill_dir| {
+                fs::remove_dir(skill_dir).expect("remove empty skill_dir before recheck");
+                Ok(())
+            })
+            .expect("disappeared skill_dir after SKILL.md removal must succeed cleanly");
+        assert_eq!(outcome, TargetOutcome::Removed { dir_removed: false });
+        assert!(
+            !gone_anchor
+                .join(".claude")
+                .join("skills")
+                .join("upstroke")
+                .exists()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_cleanup_refuses_to_unlink_through_raced_parent_symlink() {
+        let root = scratch("skill-cleanup-race-root");
+        let outside = scratch("skill-cleanup-race-outside");
+        let canonical_anchor = fs::canonicalize(root.path()).expect("canonical anchor");
+        let canonical = canonical_skill_bytes();
+
+        let claude_skills = canonical_anchor.join(".claude").join("skills");
+        let moved_aside = canonical_anchor.join("skills-moved-aside");
+        let outside_skills = outside.path().join("skills");
+        let outside_upstroke = outside_skills.join("upstroke");
+        let mut outside_sentinel = None;
+
+        let err = write_skill_file_with(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            false,
+            |staged| {
+                let staged_name = staged
+                    .file_name()
+                    .expect("staged path has filename")
+                    .to_os_string();
+                fs::create_dir_all(&outside_upstroke).expect("create outside skills/upstroke");
+                let sentinel = outside_upstroke.join(&staged_name);
+                fs::write(&sentinel, b"outside-staged-sentinel").expect("write outside sentinel");
+                outside_sentinel = Some(sentinel);
+
+                fs::rename(&claude_skills, &moved_aside).expect("move .claude/skills aside");
+                std::os::unix::fs::symlink(&outside_skills, &claude_skills)
+                    .expect("replace .claude/skills with symlink to outside/skills");
+                Ok(())
+            },
+        )
+        .expect_err("raced parent symlink during staging must fail with cleanup refusal");
+        assert!(
+            matches!(
+                &err,
+                UpstrokeError::WithCleanup(bundle)
+                    if matches!(
+                        bundle.primary.as_ref(),
+                        UpstrokeError::Refused { message }
+                            if message.contains("symlink") && message.contains("reparse point")
+                    ) && bundle.additional.iter().any(|cleanup_err| matches!(
+                        cleanup_err,
+                        UpstrokeError::Refused { message }
+                            if message.contains("symlink") && message.contains("reparse point")
+                    ))
+            ),
+            "expected WithCleanup carrying symlink/reparse refusals, got: {err:?}"
+        );
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("symlink")
+                && rendered.contains("reparse point")
+                && rendered.contains("additional cleanup failure"),
+            "rendered error must report symlink/reparse refusal in cleanup: {rendered}"
+        );
+
+        let sentinel = outside_sentinel.expect("outside sentinel path recorded");
+        assert!(
+            sentinel.is_file(),
+            "outside sentinel with identical staged filename must not be unlinked"
+        );
+        assert_eq!(
+            fs::read(&sentinel).expect("read outside sentinel"),
+            b"outside-staged-sentinel"
+        );
+        assert!(
+            !outside_upstroke.join("SKILL.md").exists(),
+            "publication must not write SKILL.md into outside symlink target"
+        );
+
+        let gone_root = scratch("skill-cleanup-race-gone");
+        let gone_anchor = fs::canonicalize(gone_root.path()).expect("canonical gone anchor");
+        let gone_err = write_skill_file_with(
+            &gone_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            false,
+            |staged| {
+                let parent = staged.parent().expect("staged has parent dir");
+                fs::remove_file(staged).expect("remove staged file");
+                fs::remove_dir(parent).expect("remove empty parent dir");
+                Ok(())
+            },
+        )
+        .expect_err("disappeared parent directory before publication must be refused");
+        assert!(
+            matches!(
+                &gone_err,
+                UpstrokeError::Refused { message }
+                    if message.contains("parent directory disappeared before publication")
+            ),
+            "disappeared parent cleanup must return Ok(()) without wrapping WithCleanup, got: \
+             {gone_err:?}"
         );
     }
 
