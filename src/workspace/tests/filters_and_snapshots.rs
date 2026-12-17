@@ -1,0 +1,977 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+use super::*;
+use std::ffi::OsStr;
+use std::time::Duration;
+
+use crate::agent::proc::test_support::readiness;
+
+fn make_executable(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let permissions = fs::metadata(path).expect("hook metadata").permissions();
+        test_fixture::set_mode(path, permissions.mode() | 0o111).expect("make hook executable");
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
+#[test]
+fn ignored_worker_input_is_absent_from_gate_snapshot() {
+    let (_tree, repo) = temp_repo("ignored-gate-input");
+    let ws = Workspace::open(&repo).expect("open");
+    test_fixture::write_file(repo.join(".gitignore"), "worker-toggle\n").expect("ignore rule");
+    ws.capture_diff().expect("stage ignore rule");
+    ws.commit("seed ignore rule").expect("commit ignore rule");
+
+    test_fixture::write_file(repo.join("README.md"), "changed\n").expect("tracked edit");
+    test_fixture::write_file(repo.join("worker-toggle"), "make the gate pass\n")
+        .expect("ignored input");
+    ws.capture_diff().expect("stage candidate");
+    assert!(
+        ws.review_input_problem()
+            .expect("inspect evidence")
+            .is_none(),
+        "ignored state is isolated by materialization rather than misreported as staged"
+    );
+
+    let snapshot = ws.gate_snapshot().expect("exact staged snapshot");
+    assert_eq!(
+        fs::read_to_string(snapshot.workspace().root().join("README.md"))
+            .expect("snapshot tracked file")
+            .replace("\r\n", "\n"),
+        "changed\n"
+    );
+    assert!(
+        !snapshot.workspace().root().join("worker-toggle").exists(),
+        "worker-created ignored input must not reach gates"
+    );
+    assert!(snapshot.workspace().is_clean().expect("clean snapshot"));
+}
+
+#[test]
+fn filtered_paths_are_refused_before_gates_and_review() {
+    let (_tree, repo) = temp_repo("filtered-evidence");
+    let ws = Workspace::open(&repo).expect("open");
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "filtered.txt filter=upstroke-test\n",
+    )
+    .expect("filter attribute");
+    test_fixture::write_file(repo.join("filtered.txt"), "semantic bytes\n").expect("filtered file");
+    let error = ws
+        .capture_diff()
+        .expect_err("filters must be refused before staging")
+        .to_string();
+    assert!(error.contains("before git add"), "{error}");
+    assert!(error.contains("filtered.txt"), "{error}");
+
+    run_git(&repo, &["add", "-A"]);
+    let filtered_tree = ws.staged_tree_oid().expect("filtered tree");
+    test_fixture::write_file(repo.join(".gitattributes"), "").expect("clear live attributes");
+    run_git(&repo, &["add", ".gitattributes"]);
+
+    let problem = ws
+        .review_input_problem_for_tree(&filtered_tree)
+        .expect("inspect attributes")
+        .expect("filtered evidence must fail closed");
+    assert!(problem.contains("filtered.txt"), "{problem}");
+    assert!(problem.contains("upstroke-test"), "{problem}");
+    assert!(problem.contains("different bytes"), "{problem}");
+}
+
+#[test]
+fn filter_on_unchanged_tracked_path_is_refused_before_materialization() {
+    let (_tree, repo) = temp_repo("filter-on-unchanged-path");
+    let ws = Workspace::open(&repo).expect("open");
+    test_fixture::write_file(repo.join("unchanged.txt"), "tracked baseline\n")
+        .expect("tracked file");
+    ws.capture_diff().expect("stage baseline file");
+    ws.commit("seed unchanged file")
+        .expect("commit baseline file");
+
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "unchanged.txt filter=upstroke-test\n",
+    )
+    .expect("candidate attributes");
+    let error = ws
+        .capture_candidate()
+        .expect_err("unchanged filtered targets must fail before add")
+        .to_string();
+    assert!(error.contains("unchanged.txt"), "{error}");
+    run_git(&repo, &["add", "-A"]);
+    let tree_oid = ws.staged_tree_oid().expect("externally captured tree");
+    test_fixture::remove_file(repo.join(".gitattributes")).expect("move index past candidate");
+    run_git(&repo, &["add", "-A"]);
+
+    let problem = ws
+        .review_input_problem_for_tree(&tree_oid)
+        .expect("inspect every path in the captured tree")
+        .expect("filter on unchanged path must fail closed");
+    assert!(problem.contains("unchanged.txt"), "{problem}");
+    assert!(problem.contains("upstroke-test"), "{problem}");
+}
+
+#[test]
+fn capture_candidate_refuses_filter_before_candidate_helper_executes() {
+    let (_tree, repo) = temp_repo("pre-add-filter-helper");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("filter-helper"),
+        "#!/bin/sh\ncat\n",
+    )
+    .expect("baseline helper");
+    test_fixture::write_file(repo.join("payload.txt"), "baseline\n").expect("payload");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "seed filter helper"]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            "filter.upstroke-test.clean",
+            "sh .githooks/filter-helper",
+        ],
+    );
+    run_git(&repo, &["config", "filter.upstroke-test.smudge", "cat"]);
+
+    test_fixture::write_file(
+        repo.join(".githooks").join("filter-helper"),
+        "#!/bin/sh\nprintf 'ran\\n' > filter-ran\ncat\n",
+    )
+    .expect("candidate helper");
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "payload.txt filter=upstroke-test\n",
+    )
+    .expect("candidate attributes");
+    test_fixture::write_file(repo.join("payload.txt"), "candidate\n").expect("candidate payload");
+    let ws = Workspace::open(&repo).expect("open");
+
+    let error = ws
+        .capture_candidate()
+        .expect_err("filter must be refused before git add")
+        .to_string();
+    assert!(error.contains("before git add"), "{error}");
+    assert!(error.contains("payload.txt"), "{error}");
+    assert!(
+        !repo.join("filter-ran").exists(),
+        "attribute inspection must not execute the candidate-edited filter helper"
+    );
+
+    run_git(&repo, &["add", "-A"]);
+    assert!(repo.join("filter-ran").exists(), "raw git add ran filter");
+}
+
+#[test]
+fn status_and_switch_refuse_filter_before_candidate_helper_executes() {
+    let (_tree, repo) = temp_repo("status-filter-helper");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("status-filter"),
+        "#!/bin/sh\ncat\n",
+    )
+    .expect("baseline helper");
+    test_fixture::write_file(repo.join("payload.txt"), "baseline\n").expect("payload");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "seed status helper"]);
+    run_git(&repo, &["branch", "alternate"]);
+    run_git(&repo, &["config", "core.trustctime", "false"]);
+    run_git(&repo, &["config", "core.checkStat", "minimal"]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            "filter.upstroke-status.clean",
+            "sh .githooks/status-filter",
+        ],
+    );
+    run_git(&repo, &["config", "filter.upstroke-status.smudge", "cat"]);
+
+    test_fixture::write_file(
+        repo.join(".githooks").join("status-filter"),
+        "#!/bin/sh\nprintf 'ran\\n' > status-filter-ran\ncat\n",
+    )
+    .expect("candidate helper");
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "payload.txt filter=upstroke-status\n",
+    )
+    .expect("candidate attributes");
+    let payload = repo.join("payload.txt");
+    let indexed_mtime = fs::metadata(&payload)
+        .and_then(|metadata| metadata.modified())
+        .expect("indexed payload mtime");
+    test_fixture::write_file(&payload, "changed!\n").expect("same-size candidate payload");
+    test_fixture::set_modified_time(&payload, indexed_mtime).expect("restore indexed mtime");
+    test_fixture::set_modified_time(repo.join(".git").join("index"), indexed_mtime)
+        .expect("force a deterministic racily-clean index comparison");
+    let ws = Workspace::open(&repo).expect("open");
+
+    let clean_error = ws
+        .is_clean()
+        .expect_err("status preflight must refuse the filter")
+        .to_string();
+    assert!(clean_error.contains("before git status"), "{clean_error}");
+    let summary_error = ws
+        .uncommitted_summary()
+        .expect_err("resume summary must refuse the filter")
+        .to_string();
+    assert!(
+        summary_error.contains("before git status"),
+        "{summary_error}"
+    );
+    let head_tree = ws.git(&["rev-parse", "HEAD^{tree}"]).expect("head tree");
+    let review_problem = ws
+        .review_input_problem_for_tree(head_tree.trim())
+        .expect("review preflight")
+        .expect("review status must refuse the filter");
+    assert!(
+        review_problem.contains("before git status"),
+        "{review_problem}"
+    );
+    let switch_error = ws
+        .switch_branch("alternate")
+        .expect_err("branch switch must refuse the live filter")
+        .to_string();
+    assert!(switch_error.contains("before git switch"), "{switch_error}");
+    let commit_error = ws
+        .commit("must not inspect filtered worktree")
+        .expect_err("commit must refuse the live filter")
+        .to_string();
+    assert!(commit_error.contains("before git commit"), "{commit_error}");
+    assert!(
+        !repo.join("status-filter-ran").exists(),
+        "preflight inspection must not execute the candidate-edited filter helper"
+    );
+
+    run_git(&repo, &["status", "--porcelain"]);
+    assert!(
+        repo.join("status-filter-ran").exists(),
+        "raw git status ran the candidate-edited clean filter"
+    );
+}
+
+#[test]
+fn capture_candidate_disables_candidate_fsmonitor() {
+    let (_tree, repo) = temp_repo("capture-fsmonitor");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("fsmonitor"),
+        "#!/bin/sh\nprintf 'baseline-token\\0'\n",
+    )
+    .expect("baseline fsmonitor");
+    make_executable(&repo.join(".githooks").join("fsmonitor"));
+    run_git(&repo, &["add", "-A"]);
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/fsmonitor"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "seed fsmonitor"]);
+    run_git(&repo, &["config", "core.fsmonitor", ".githooks/fsmonitor"]);
+    run_git(&repo, &["config", "core.fsmonitorHookVersion", "2"]);
+    run_git(&repo, &["status", "--porcelain"]);
+
+    test_fixture::write_file(
+        repo.join(".githooks").join("fsmonitor"),
+        "#!/bin/sh\nprintf 'ran\\n' > fsmonitor-ran\nprintf 'candidate-token\\0'\n",
+    )
+    .expect("candidate fsmonitor");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate edit");
+    let ws = Workspace::open(&repo).expect("open without fsmonitor execution");
+    ws.capture_candidate()
+        .expect("capture with fsmonitor explicitly disabled");
+    assert!(!repo.join("fsmonitor-ran").exists());
+    assert!(!ws.is_clean().expect("status with fsmonitor disabled"));
+    assert!(!repo.join("fsmonitor-ran").exists());
+
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
+    run_git(&repo, &["add", "-A"]);
+    assert!(
+        repo.join("fsmonitor-ran").exists(),
+        "raw git add ran the candidate-edited fsmonitor"
+    );
+}
+
+#[test]
+fn capture_candidate_disables_post_index_change_hook() {
+    let (_tree, repo) = temp_repo("capture-post-index-change");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("post-index-change"),
+        "#!/bin/sh\nexit 0\n",
+    )
+    .expect("baseline hook");
+    make_executable(&repo.join(".githooks").join("post-index-change"));
+    run_git(&repo, &["add", "-A"]);
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/post-index-change"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "seed index hook"]);
+    run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
+
+    test_fixture::write_file(
+        repo.join(".githooks").join("post-index-change"),
+        "#!/bin/sh\nprintf 'ran\\n' > post-index-ran\n",
+    )
+    .expect("candidate hook");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate edit");
+    let ws = Workspace::open(&repo).expect("open");
+    ws.capture_candidate()
+        .expect("capture with private empty hooks path");
+    assert!(!repo.join("post-index-ran").exists());
+
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
+    run_git(&repo, &["add", "-A"]);
+    assert!(
+        repo.join("post-index-ran").exists(),
+        "raw git add ran post-index-change"
+    );
+}
+
+#[test]
+fn branch_creation_and_switch_do_not_execute_post_checkout_hook() {
+    let (_tree, repo) = temp_repo("branch-post-checkout");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("post-checkout"),
+        "#!/bin/sh\nprintf 'ran\\n' > post-checkout-ran\n",
+    )
+    .expect("checkout hook");
+    make_executable(&repo.join(".githooks").join("post-checkout"));
+    run_git(&repo, &["add", "-A"]);
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/post-checkout"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "seed checkout hook"]);
+    run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    let ws = Workspace::open(&repo).expect("open");
+
+    ws.create_branch("safe-create")
+        .expect("hook-suppressed branch creation");
+    assert!(!repo.join("post-checkout-ran").exists());
+    ws.switch_branch("main")
+        .expect("hook-suppressed branch switch");
+    assert!(!repo.join("post-checkout-ran").exists());
+
+    run_git(&repo, &["switch", "-q", "safe-create"]);
+    assert!(
+        repo.join("post-checkout-ran").exists(),
+        "raw git switch ran post-checkout"
+    );
+}
+
+#[test]
+fn branch_switch_refuses_filter_before_target_helper_executes() {
+    let (_tree, repo) = temp_repo("branch-filter-helper");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("smudge-helper"),
+        "#!/bin/sh\nprintf 'ran\\n' > smudge-ran\ncat\n",
+    )
+    .expect("smudge helper");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "seed smudge helper"]);
+    run_git(&repo, &["switch", "-q", "-c", "filtered"]);
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "payload.txt filter=upstroke-switch\n",
+    )
+    .expect("attributes");
+    test_fixture::write_file(repo.join("payload.txt"), "filtered branch\n").expect("payload");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "seed filtered branch"]);
+    run_git(&repo, &["switch", "-q", "main"]);
+    run_git(&repo, &["config", "filter.upstroke-switch.clean", "cat"]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            "filter.upstroke-switch.smudge",
+            "sh .githooks/smudge-helper",
+        ],
+    );
+    let ws = Workspace::open(&repo).expect("open");
+
+    let error = ws
+        .switch_branch("filtered")
+        .expect_err("target filters must fail before checkout")
+        .to_string();
+    assert!(error.contains("refusing checkout"), "{error}");
+    assert!(error.contains("payload.txt"), "{error}");
+    assert!(!repo.join("smudge-ran").exists());
+    assert_eq!(ws.current_branch().expect("still on main"), "main");
+
+    run_git(&repo, &["switch", "-q", "filtered"]);
+    assert!(
+        repo.join("smudge-ran").exists(),
+        "raw git switch ran the target's configured smudge helper"
+    );
+}
+
+#[test]
+fn commit_and_discard_do_not_execute_candidate_hooks() {
+    let (_tree, repo) = temp_repo("commit-reset-hooks");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("pre-commit"),
+        "#!/bin/sh\nprintf 'ran\\n' > pre-commit-ran\n",
+    )
+    .expect("commit hook");
+    test_fixture::write_file(
+        repo.join(".githooks").join("post-index-change"),
+        "#!/bin/sh\nprintf 'ran\\n' > reset-index-ran\n",
+    )
+    .expect("index hook");
+    make_executable(&repo.join(".githooks").join("pre-commit"));
+    make_executable(&repo.join(".githooks").join("post-index-change"));
+    run_git(&repo, &["add", "-A"]);
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/pre-commit"],
+    );
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/post-index-change"],
+    );
+    run_git(&repo, &["commit", "-q", "-m", "seed hooks"]);
+    run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    let ws = Workspace::open(&repo).expect("open");
+
+    test_fixture::write_file(repo.join("README.md"), "candidate commit\n").expect("edit");
+    ws.capture_candidate().expect("capture");
+    assert!(!repo.join("reset-index-ran").exists());
+    ws.commit("candidate without hooks")
+        .expect("hook-suppressed commit");
+    assert!(!repo.join("pre-commit-ran").exists());
+
+    test_fixture::write_file(repo.join("README.md"), "candidate reset\n").expect("reset edit");
+    ws.capture_candidate().expect("capture reset candidate");
+    ws.discard_uncommitted()
+        .expect("hook-suppressed reset and clean");
+    assert!(!repo.join("reset-index-ran").exists());
+
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "control commit"]);
+    assert!(repo.join("pre-commit-ran").exists(), "raw commit ran hook");
+}
+
+#[test]
+fn discard_refuses_target_filter_before_candidate_helper_executes() {
+    let (_tree, repo) = temp_repo("reset-filter-helper");
+    test_fixture::write_file(
+        repo.join(".gitattributes"),
+        "README.md filter=upstroke-reset\n",
+    )
+    .expect("target attributes");
+    test_fixture::write_file(repo.join("zz-reset-helper"), "#!/bin/sh\ncat\n")
+        .expect("baseline helper");
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "seed reset filter"]);
+    run_git(&repo, &["config", "filter.upstroke-reset.clean", "cat"]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            "filter.upstroke-reset.smudge",
+            "sh zz-reset-helper",
+        ],
+    );
+
+    test_fixture::write_file(
+        repo.join("zz-reset-helper"),
+        "#!/bin/sh\nprintf 'ran\\n' > reset-filter-ran\ncat\n",
+    )
+    .expect("candidate helper");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate payload");
+    let ws = Workspace::open(&repo).expect("open");
+
+    let error = ws
+        .discard_uncommitted()
+        .expect_err("reset target filters must fail before checkout")
+        .to_string();
+    assert!(error.contains("refusing checkout"), "{error}");
+    assert!(error.contains("README.md"), "{error}");
+    assert!(
+        !repo.join("reset-filter-ran").exists(),
+        "tree inspection must not execute the candidate-edited smudge helper"
+    );
+
+    run_git(&repo, &["reset", "-q", "--hard", "HEAD"]);
+    assert!(
+        repo.join("reset-filter-ran").exists(),
+        "raw git reset ran the candidate-edited smudge helper"
+    );
+}
+
+#[test]
+fn gate_snapshot_does_not_execute_post_checkout_hook() {
+    let (_tree, repo) = temp_repo("snapshot-checkout-hook");
+    run_git(&repo, &["config", "core.autocrlf", "false"]);
+    run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
+        repo.join(".githooks").join("post-checkout"),
+        "#!/bin/sh\nprintf 'ran\\n' > hook-ran\n",
+    )
+    .expect("candidate checkout hook");
+    let ws = Workspace::open(&repo).expect("open");
+    ws.capture_diff().expect("stage candidate hook");
+    run_git(
+        &repo,
+        &["update-index", "--chmod=+x", ".githooks/post-checkout"],
+    );
+
+    let snapshot = ws.gate_snapshot().expect("hook-suppressed snapshot");
+    assert!(
+        snapshot
+            .workspace()
+            .root()
+            .join(".githooks")
+            .join("post-checkout")
+            .exists(),
+        "the candidate hook itself remains part of the reviewed tree"
+    );
+    assert!(
+        !snapshot.workspace().root().join("hook-ran").exists(),
+        "materialization must never execute candidate-controlled checkout hooks"
+    );
+    assert!(
+        fs::read_dir(&snapshot.hooks_path)
+            .expect("private hooks directory")
+            .next()
+            .is_none(),
+        "the override must point at a private empty directory"
+    );
+}
+
+#[test]
+fn failed_gate_snapshot_add_cleans_registered_worktree() {
+    let (_tree, repo) = temp_repo("failed-snapshot-add-cleanup");
+    let ws = Workspace::open(&repo).expect("open");
+    let parent = ws.head_sha_full().expect("parent");
+    let tree = ws.staged_tree_oid().expect("tree");
+    let registrations_before = ws
+        .git(&["worktree", "list", "--porcelain"])
+        .expect("registrations before");
+    let temp_root = env::temp_dir();
+    let mut attempted_path = None;
+    let mut attempted_hooks_path = None;
+
+    let result = ws.gate_snapshot_for_candidate_in_with(
+        &parent,
+        &tree,
+        &temp_root,
+        |path, hooks_path, commit| {
+            attempted_path = Some(path.to_path_buf());
+            attempted_hooks_path = Some(hooks_path.to_path_buf());
+            ws.add_gate_worktree(path, hooks_path, commit)?;
+            Err(UpstrokeError::Git {
+                message: "synthetic late worktree-add failure".to_owned(),
+            })
+        },
+    );
+    let error = match result {
+        Ok(_) => panic!("synthetic worktree-add failure must propagate"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("synthetic late"), "{error}");
+
+    let attempted_path = attempted_path.expect("attempted snapshot path");
+    let attempted_hooks_path = attempted_hooks_path.expect("attempted hooks path");
+    assert!(!attempted_path.exists(), "snapshot directory cleaned");
+    assert!(!attempted_hooks_path.exists(), "hooks directory cleaned");
+    assert_eq!(
+        ws.git(&["worktree", "list", "--porcelain"])
+            .expect("registrations after"),
+        registrations_before,
+        "a failed add must not leave a registered worktree"
+    );
+}
+
+#[test]
+fn unexpected_materialization_residue_is_rejected_and_cleaned() {
+    let (_tree, repo) = temp_repo("snapshot-residue-cleanup");
+    let ws = Workspace::open(&repo).expect("open");
+    let parent = ws.head_sha_full().expect("parent");
+    let tree = ws.staged_tree_oid().expect("tree");
+    let registrations_before = ws
+        .git(&["worktree", "list", "--porcelain"])
+        .expect("registrations before");
+    let temp_root = env::temp_dir();
+    let mut attempted_path = None;
+
+    let result = ws.gate_snapshot_for_candidate_in_with(
+        &parent,
+        &tree,
+        &temp_root,
+        |path, hooks_path, commit| {
+            attempted_path = Some(path.to_path_buf());
+            ws.add_gate_worktree(path, hooks_path, commit)?;
+            test_fixture::write_file(path.join("unexpected-residue"), "not in candidate\n")
+                .map_err(|error| UpstrokeError::Git {
+                    message: format!("creating synthetic residue: {error}"),
+                })?;
+            Ok(())
+        },
+    );
+    let error = match result {
+        Ok(_) => panic!("unexpected materialization residue must fail closed"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        error.contains("unexpected tracked or untracked state"),
+        "{error}"
+    );
+    assert!(
+        !attempted_path.expect("attempted path").exists(),
+        "rejected snapshot directory cleaned"
+    );
+    assert_eq!(
+        ws.git(&["worktree", "list", "--porcelain"])
+            .expect("registrations after"),
+        registrations_before,
+        "rejected materialization must not stay registered"
+    );
+}
+
+#[test]
+#[ignore = "subprocess helper"]
+fn gate_snapshot_owner_helper() {
+    if env::var_os("UPSTROKE_SNAPSHOT_OWNER").is_none() {
+        return;
+    }
+    let repo = PathBuf::from(env::var_os("UPSTROKE_REPO").expect("repo path"));
+    let store = PathBuf::from(env::var_os("UPSTROKE_SNAPSHOT_STORE").expect("store path"));
+    let ready = PathBuf::from(env::var_os("UPSTROKE_READY").expect("ready path"));
+    let workspace = Workspace::open(&repo).expect("open helper workspace");
+    let parent = workspace.head_sha_full().expect("snapshot parent");
+    let tree = workspace.staged_tree_oid().expect("snapshot tree");
+    let snapshot = workspace
+        .gate_snapshot_for_candidate_in_store(&parent, &tree, &store)
+        .expect("create durable snapshot");
+    let root = snapshot.workspace().root().to_path_buf();
+    let name = root
+        .file_name()
+        .expect("a snapshot root is a directory in the store")
+        .to_str()
+        .expect("the store names snapshots with an ASCII identifier");
+    readiness::publish(&ready, &[name]).expect("publish the snapshot identity");
+    std::thread::sleep(std::time::Duration::from_secs(30));
+    drop(snapshot);
+}
+
+#[test]
+fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
+    let (tree, repo) = temp_repo("snapshot-hard-kill");
+    let store = env::temp_dir().join(format!(
+        "upstroke-snapshot-store-{}-{}",
+        std::process::id(),
+        crate::ulid::ulid()
+    ));
+    let ready = store.with_extension("ready");
+    let stderr = tree.path().join("owner.stderr");
+    let workspace = Workspace::open(&repo).expect("open");
+    let registrations_before = workspace
+        .git(&["worktree", "list", "--porcelain"])
+        .expect("registrations before");
+    let (owner, _stdout) = wm_fixture::LinkedChild::spawn(
+        "workspace::tests::filters_and_snapshots::gate_snapshot_owner_helper",
+        &[
+            ("UPSTROKE_SNAPSHOT_OWNER", OsStr::new("1")),
+            ("UPSTROKE_REPO", repo.as_os_str()),
+            ("UPSTROKE_SNAPSHOT_STORE", store.as_os_str()),
+            ("UPSTROKE_READY", ready.as_os_str()),
+        ],
+        &stderr,
+    );
+    let published = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if ready.exists() {
+                break readiness::read_published(&ready)
+                    .expect("the snapshot owner published a valid readiness record");
+            }
+            if let Some(status) = owner.wait_within(Duration::from_millis(10)) {
+                if ready.exists() {
+                    break readiness::read_published(&ready)
+                        .expect("the snapshot owner published a valid readiness record");
+                }
+                panic!(
+                    "the snapshot owner never published readiness: it exited {status:?} without \
+                     publishing {} (stderr: {})",
+                    ready.display(),
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the snapshot owner never published readiness within 15s (stderr: {})",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            );
+        }
+    };
+    let [name] = published.as_slice() else {
+        panic!("the readiness record is one field, not {published:?}")
+    };
+    let snapshot_path = store.join("worktrees").join(name);
+    assert!(snapshot_path.exists(), "snapshot was not materialized");
+    assert_ne!(
+        workspace
+            .git(&["worktree", "list", "--porcelain"])
+            .expect("registrations while live"),
+        registrations_before,
+        "helper did not register a linked worktree"
+    );
+
+    let _ = owner.kill();
+    assert!(
+        snapshot_path.exists(),
+        "hard kill unexpectedly ran the snapshot destructor"
+    );
+    assert_eq!(
+        workspace
+            .reclaim_gate_workspaces(&store)
+            .expect("resume reclaims durable intents"),
+        1
+    );
+    assert!(!snapshot_path.exists(), "snapshot directory was reclaimed");
+    assert_eq!(
+        workspace
+            .git(&["worktree", "list", "--porcelain"])
+            .expect("registrations after reclaim"),
+        registrations_before,
+        "resume left a registered snapshot worktree"
+    );
+    assert_eq!(
+        workspace
+            .reclaim_gate_workspaces(&store)
+            .expect("reclamation is idempotent"),
+        0
+    );
+    let _ = test_fixture::remove_file(&ready);
+    let _ = test_fixture::remove_dir_all(&store);
+}
+
+#[cfg(unix)]
+#[test]
+fn gate_snapshot_target_is_atomically_private() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tree, repo) = temp_repo("private-snapshot-target");
+    let system_temp = env::temp_dir();
+    let system_temp_mode = fs::metadata(&system_temp)
+        .expect("system temp metadata")
+        .permissions()
+        .mode()
+        & 0o7777;
+    let refusal = match PendingGateWorkspace::create_in_store(&repo, &system_temp) {
+        Ok(_) => panic!("the system temp root must not be used as an exact store"),
+        Err(error) => error.to_string(),
+    };
+    assert!(
+        refusal.contains("not a durable snapshot store"),
+        "{refusal}"
+    );
+    assert_eq!(
+        fs::metadata(&system_temp)
+            .expect("system temp metadata after refusal")
+            .permissions()
+            .mode()
+            & 0o7777,
+        system_temp_mode,
+        "snapshot setup must never chmod the system temp root"
+    );
+
+    let temp_root = env::temp_dir().join(format!(
+        "upstroke-shared-temp-root-{}-{}",
+        std::process::id(),
+        crate::ulid::ulid()
+    ));
+    test_fixture::create_dir(&temp_root).expect("create shared-like temp root");
+    test_fixture::set_mode(&temp_root, 0o1777).expect("make temp root shared-like");
+
+    let pending = PendingGateWorkspace::create(&repo, &temp_root)
+        .expect("atomically create private snapshot directories");
+    let path = pending.path.clone();
+    let hooks_path = pending.hooks_path.clone();
+    let intent_path = pending.intent_path.clone();
+    let store = pending
+        .ephemeral_store
+        .clone()
+        .expect("temp-root snapshots own a child store");
+    assert_eq!(store.parent(), Some(temp_root.as_path()));
+    assert_eq!(
+        fs::metadata(&temp_root)
+            .expect("shared root metadata")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o1777,
+        "snapshot setup must not chmod a pre-existing shared root"
+    );
+    assert_eq!(
+        fs::metadata(&store)
+            .expect("private store metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&path)
+            .expect("snapshot metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(&hooks_path)
+            .expect("hooks metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert!(fs::read_dir(&path).expect("empty target").next().is_none());
+    assert!(
+        fs::read_dir(&hooks_path)
+            .expect("empty hooks path")
+            .next()
+            .is_none()
+    );
+    assert_eq!(
+        fs::metadata(&intent_path)
+            .expect("intent metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "the durable intent is private before worktree registration"
+    );
+    drop(pending);
+    assert!(!path.exists());
+    assert!(!hooks_path.exists());
+    assert!(!intent_path.exists());
+    assert!(!store.exists(), "ephemeral child store was cleaned");
+    assert_eq!(
+        fs::metadata(&temp_root)
+            .expect("shared root survives cleanup")
+            .permissions()
+            .mode()
+            & 0o7777,
+        0o1777,
+        "snapshot cleanup must not chmod or remove the shared root"
+    );
+    test_fixture::remove_dir(&temp_root).expect("remove test-owned shared root");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn gate_snapshot_accepts_non_utf8_tmpdir_on_linux() {
+    use std::os::unix::ffi::OsStringExt;
+
+    let (_tree, repo) = temp_repo("non-utf8-snapshot-root");
+    let ws = Workspace::open(&repo).expect("open");
+    let parent = ws.head_sha_full().expect("parent");
+    let tree = ws.staged_tree_oid().expect("tree");
+    // Built inside an acquired tree for the reason
+    // `commits_and_durability::worktree_git_dir_preserves_non_utf8_repo_path` gives: `acquire`
+    // names its own root, and that name is UTF-8.
+    let snapshot_tree = scratch("non-utf8-tmp");
+    let mut name = b"tmp-".to_vec();
+    name.push(0xff);
+    let temp_root = snapshot_tree.path().join(OsString::from_vec(name));
+    test_fixture::create_dir(&temp_root).expect("non-UTF-8 temp root");
+
+    let snapshot = ws
+        .gate_snapshot_for_candidate_in(&parent, &tree, &temp_root)
+        .expect("Path/OsStr must reach git without UTF-8 conversion");
+    assert!(snapshot.workspace().root().starts_with(&temp_root));
+    assert!(snapshot.workspace().is_clean().expect("clean snapshot"));
+    drop(snapshot);
+    test_fixture::remove_dir(&temp_root).expect("clean non-UTF-8 temp root");
+}
+
+#[test]
+fn dirty_submodule_worktree_is_refused_before_gates() {
+    let (_tree, child) = temp_repo("dirty-submodule-child");
+    let (_tree, repo) = temp_repo("dirty-submodule-parent");
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("protocol.file.allow=always"),
+            OsStr::new("submodule"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            child.as_os_str(),
+            OsStr::new("nested"),
+        ],
+    );
+    let ws = Workspace::open(&repo).expect("open parent");
+    ws.capture_diff().expect("stage gitlink");
+    ws.commit("seed submodule").expect("commit gitlink");
+    test_fixture::write_file(
+        repo.join("nested").join("README.md"),
+        "dirty nested bytes\n",
+    )
+    .expect("dirty submodule");
+    ws.capture_diff().expect("stage parent");
+
+    let problem = ws
+        .review_input_problem()
+        .expect("inspect nested state")
+        .expect("dirty submodule must fail closed");
+    assert!(problem.contains("nested"), "{problem}");
+    assert!(
+        problem.contains("absent from the reviewed commit"),
+        "{problem}"
+    );
+}
+
+#[test]
+fn clean_unchanged_submodule_is_refused_before_gate_snapshot() {
+    let (_tree, child) = temp_repo("clean-submodule-child");
+    let (_tree, repo) = temp_repo("clean-submodule-parent");
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("protocol.file.allow=always"),
+            OsStr::new("submodule"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            child.as_os_str(),
+            OsStr::new("nested"),
+        ],
+    );
+    let ws = Workspace::open(&repo).expect("open parent");
+    ws.capture_diff().expect("stage submodule");
+    ws.commit("seed clean submodule").expect("commit submodule");
+    assert!(ws.is_clean().expect("clean parent and submodule"));
+
+    let problem = ws
+        .review_input_problem()
+        .expect("inspect complete index")
+        .expect("even a clean unchanged gitlink must fail closed");
+    assert!(problem.contains("nested"), "{problem}");
+    assert!(problem.contains("mode 160000"), "{problem}");
+
+    let tree = ws.staged_tree_oid().expect("indexed tree");
+    let error = match ws.gate_snapshot_for_tree(&tree) {
+        Ok(_) => panic!("a gitlink tree must not be materialized incompletely"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("nested"), "{error}");
+    assert!(error.contains("mode 160000"), "{error}");
+}
