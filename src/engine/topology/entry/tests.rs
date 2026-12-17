@@ -1,5 +1,9 @@
 use std::collections::BTreeMap;
 
+use super::case_policy::{
+    CaseObservation, IgnoreCase, case_policy_holds, observe_case_at, resolve_case_fold,
+};
+use super::checks::effective_common_dir;
 use super::*;
 use crate::rundir::scratch_tree::{ScratchTree, acquire};
 use crate::runner::container::FakeRuntime;
