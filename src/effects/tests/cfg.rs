@@ -1088,6 +1088,7 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "topology/fold/tests/selection.rs",
         "topology/fold/tests/startup.rs",
         "tracker/windows/tests.rs",
+        "workspace/tests.rs",
         "workspace_manager/fixture.rs",
         "workspace_manager/tests.rs",
         "workspace_manager/tests/containment_and_replay.rs",
