@@ -2714,3 +2714,223 @@ impl Drop for GateWorkspace {
 
 #[cfg(test)]
 mod tests;
+
+// Private legacy test-fixture filesystem helpers for `src/workspace/tests.rs`.
+//
+// `src/workspace/tests.rs` declares `#![forbid(clippy::disallowed_methods,
+// clippy::disallowed_types, clippy::disallowed_macros)]` so no file in `src/`
+// silently inherits `src/workspace.rs`'s frozen `[[legacy]]` allowlist
+// (`PR6-LANEF-004`). Placing these narrow `#[cfg(test)]` helpers after
+// `#[cfg(test)] mod tests;` keeps `effects::production_region` and all 2,713
+// production lines of `src/workspace.rs` unchanged while confining test-only
+// filesystem mutations to this allowlisted parent file (never constructing a
+// `std::process::Command` here, preserving the `git_command` census).
+#[cfg(test)]
+mod test_fixture {
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::path::Path;
+    use std::time::SystemTime;
+
+    pub(super) fn write_file(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) -> io::Result<()> {
+        fs::write(path, contents)
+    }
+
+    pub(super) fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::create_dir(path)
+    }
+
+    pub(super) fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::create_dir_all(path)
+    }
+
+    pub(super) fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::remove_dir(path)
+    }
+
+    pub(super) fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
+        fs::remove_dir_all(path)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+        fs::rename(from, to)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn copy_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
+        fs::copy(from, to)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn set_mode(path: impl AsRef<Path>, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
+
+    #[cfg(unix)]
+    pub(super) fn symlink(original: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+        std::os::unix::fs::symlink(original, link)
+    }
+
+    pub(super) fn set_modified_time(
+        path: impl AsRef<Path>,
+        modified: SystemTime,
+    ) -> io::Result<()> {
+        OpenOptions::new()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(modified)))
+    }
+
+    pub(super) fn recorded_objects_scope(
+        ws: &super::Workspace,
+        private_root: Option<&Path>,
+    ) -> Result<super::ManagedRepository, super::UpstrokeError> {
+        ws.recorded_objects_scope(private_root)
+    }
+
+    pub(super) fn parent_sha(
+        ws: &super::Workspace,
+        sha: &str,
+    ) -> Result<Option<String>, super::UpstrokeError> {
+        ws.parent_sha(sha)
+    }
+
+    pub(super) fn ensure_run_exclusions(ws: &super::Workspace) -> Result<(), super::UpstrokeError> {
+        ws.ensure_run_exclusions()
+    }
+
+    pub(super) fn prepared_pin_target(
+        ws: &super::Workspace,
+        pin_ref: &str,
+    ) -> Result<Option<String>, super::UpstrokeError> {
+        ws.prepared_pin_target(pin_ref)
+    }
+
+    pub(super) fn discard_into_kept_pin(
+        ws: &super::Workspace,
+        pin: &super::KeptPin<'_>,
+        head: &str,
+        copies: &super::KeptCopies<'_>,
+    ) -> Result<super::KeptDiscard, super::UpstrokeError> {
+        ws.discard_into_kept_pin(pin, head, copies)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Served {
+        Torn,
+        Whole,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_fifo(path: &Path) -> io::Result<()> {
+        let scratch = crate::workspace_manager::fixture::scratch("ws-mkfifo");
+        let err = scratch.path().join("stderr");
+        let (child, _lines) = crate::workspace_manager::fixture::LinkedChild::spawn_program(
+            std::ffi::OsStr::new("mkfifo"),
+            &[path.as_os_str()],
+            &err,
+        );
+        let status = child
+            .wait_within(std::time::Duration::from_secs(10))
+            .ok_or_else(|| io::Error::other(format!("mkfifo {}: timed out", path.display())))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "mkfifo {}: {status:?}",
+                path.display()
+            )))
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn serving_commondir<T>(
+        entry: &Path,
+        script: &[Served],
+        on_serve: &(dyn Fn(usize) + Sync),
+        act: impl FnOnce() -> T,
+    ) -> (T, Vec<Served>) {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let commondir = entry.join("commondir");
+        let whole = entry.join("commondir.whole");
+        let next = entry.join("commondir.next");
+        fs::write(&whole, "../..\n").expect("the whole commondir, made ready");
+        make_fifo(&commondir).expect("the first FIFO");
+        let stopped = AtomicBool::new(false);
+        let serve = || -> io::Result<Vec<Served>> {
+            let mut served = Vec::new();
+            for (at, reading) in script.iter().enumerate() {
+                let mut writer = OpenOptions::new().write(true).open(&commondir)?;
+                if stopped.load(Ordering::SeqCst) {
+                    fs::rename(&whole, &commondir)?;
+                    return Ok(served);
+                }
+                on_serve(at);
+                if at + 1 == script.len() {
+                    fs::rename(&whole, &commondir)?;
+                } else {
+                    make_fifo(&next)?;
+                    fs::rename(&next, &commondir)?;
+                }
+                if *reading == Served::Whole {
+                    writer.write_all(b"../..\n")?;
+                }
+                drop(writer);
+                served.push(*reading);
+            }
+            Ok(served)
+        };
+        let (acted, served) = std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&serve));
+                if !matches!(served, Ok(Ok(_))) {
+                    release_commondir_readers(&commondir, &whole);
+                }
+                served.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
+            });
+            let acted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
+            stopped.store(true, Ordering::SeqCst);
+            let release = (!server.is_finished()).then(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&commondir)
+            });
+            let served = server.join();
+            drop(release);
+            (acted, served)
+        });
+        let acted = acted.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
+        let served = served
+            .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
+            .expect("the commondir's server");
+        (acted, served)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn release_commondir_readers(commondir: &Path, whole: &Path) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(commondir);
+        let writer = OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(commondir);
+        let _ = fs::rename(whole, commondir);
+        drop((writer, reader));
+    }
+}

@@ -1,8 +1,18 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
+#[cfg(target_os = "linux")]
+use super::test_fixture::{Served, release_commondir_readers, serving_commondir};
 use super::*;
 use std::env;
+use std::ffi::OsStr;
 use std::time::Duration;
 
 use crate::agent::proc::test_support::readiness;
+use crate::workspace_manager::fixture as wm_fixture;
 
 /// A scratch tree for one test, guarded by the token that authorises its
 /// deletion.
@@ -37,14 +47,9 @@ fn temp_repo(tag: &str) -> (crate::rundir::scratch_tree::ScratchTree, PathBuf) {
     // and a repository that was the root would put that sibling outside
     // every guard.
     let dir = tree.path().join("repo");
-    fs::create_dir(&dir).expect("the repository, a child of the guarded tree");
+    test_fixture::create_dir(&dir).expect("the repository, a child of the guarded tree");
     let run = |args: &[&str]| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&dir)
-            .args(args)
-            .output()
-            .expect("run git");
+        let out = wm_fixture::git_out(&dir, args);
         assert!(
             out.status.success(),
             "git {args:?}: {}",
@@ -54,19 +59,14 @@ fn temp_repo(tag: &str) -> (crate::rundir::scratch_tree::ScratchTree, PathBuf) {
     run(&["init", "-q", "-b", "main"]);
     run(&["config", "user.email", "test@upstroke.local"]);
     run(&["config", "user.name", "upstroke tests"]);
-    fs::write(dir.join("README.md"), "seed\n").expect("seed file");
+    test_fixture::write_file(dir.join("README.md"), "seed\n").expect("seed file");
     run(&["add", "-A"]);
     run(&["commit", "-q", "-m", "seed"]);
     (tree, dir)
 }
 
 fn run_git(repo: &Path, args: &[&str]) -> Vec<u8> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .output()
-        .expect("run git");
+    let output = wm_fixture::git_out(repo, args);
     assert!(
         output.status.success(),
         "git {args:?}: {}",
@@ -79,9 +79,8 @@ fn make_executable(path: &Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut permissions = fs::metadata(path).expect("hook metadata").permissions();
-        permissions.set_mode(permissions.mode() | 0o111);
-        fs::set_permissions(path, permissions).expect("make hook executable");
+        let permissions = fs::metadata(path).expect("hook metadata").permissions();
+        test_fixture::set_mode(path, permissions.mode() | 0o111).expect("make hook executable");
     }
     #[cfg(not(unix))]
     let _ = path;
@@ -161,16 +160,10 @@ fn a_git_older_than_the_floor_is_refused_by_name() {
 #[cfg(unix)]
 #[test]
 fn execution_prerequisites_ask_git_its_version_and_refuse_2_40() {
-    let status = Command::new(env::current_exe().expect("this test binary"))
-        .args([
-            "--exact",
-            "workspace::tests::git_2_40_prerequisites_helper",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("UPSTROKE_GIT_FLOOR_WITNESS", "1")
-        .status()
-        .expect("spawn the helper");
+    let status = wm_fixture::run_kill_child(
+        "workspace::tests::git_2_40_prerequisites_helper",
+        &[("UPSTROKE_GIT_FLOOR_WITNESS", OsStr::new("1"))],
+    );
     assert!(
         status.success(),
         "the helper runs the execution prerequisites with a `git` on PATH that reports \
@@ -188,21 +181,22 @@ fn git_2_40_prerequisites_helper() {
         return;
     }
     let (_tree, repo) = temp_repo("git-floor");
-    let real = String::from_utf8(
-        Command::new("sh")
-            .args(["-c", "command -v git"])
-            .output()
-            .expect("find git")
-            .stdout,
-    )
-    .expect("a UTF-8 path")
-    .trim()
-    .to_owned();
+    let path_env = env::var_os("PATH").expect("a PATH");
+    let real = env::split_paths(&path_env)
+        .map(|dir| dir.join("git"))
+        .find(|candidate| {
+            fs::metadata(candidate)
+                .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
+        })
+        .expect("find git")
+        .into_os_string()
+        .into_string()
+        .expect("a UTF-8 path");
     let bin = repo.with_file_name("bin");
-    fs::create_dir(&bin).expect("the stub's directory");
+    test_fixture::create_dir(&bin).expect("the stub's directory");
     let asked = repo.with_file_name("asked");
     let stub = bin.join("git");
-    fs::write(
+    test_fixture::write_file(
         &stub,
         format!(
             "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n\
@@ -212,23 +206,18 @@ fn git_2_40_prerequisites_helper() {
         ),
     )
     .expect("the stub");
-    fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).expect("an executable stub");
+    test_fixture::set_mode(&stub, 0o755).expect("an executable stub");
     let path = format!("{}:{}", bin.display(), env::var("PATH").expect("a PATH"));
-    let out = Command::new(env::current_exe().expect("this test binary"))
-        .args([
-            "--exact",
-            "workspace::tests::git_2_40_prerequisites_child",
-            "--ignored",
-            "--nocapture",
-        ])
-        .env("PATH", path)
-        .env("UPSTROKE_GIT_FLOOR_REPO", &repo)
-        .output()
-        .expect("spawn the child");
+    let status = wm_fixture::run_kill_child(
+        "workspace::tests::git_2_40_prerequisites_child",
+        &[
+            ("PATH", OsStr::new(&path)),
+            ("UPSTROKE_GIT_FLOOR_REPO", repo.as_os_str()),
+        ],
+    );
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stdout)
+        status.success(),
+        "git_2_40_prerequisites_child failed with {status:?}"
     );
     let asked = fs::read_to_string(&asked).expect("what the stub was asked");
     assert!(
@@ -262,8 +251,7 @@ fn the_recorded_objects_scope_names_the_repositorys_own_common_directory() {
     let (tree, repo) = temp_repo("recorded-scope");
     let private = tree.path().join("home");
     let ws = Workspace::open(&repo).expect("open");
-    let scope = ws
-        .recorded_objects_scope(Some(&private))
+    let scope = test_fixture::recorded_objects_scope(&ws, Some(&private))
         .expect("the scope the v0.1 runner reads");
     assert_eq!(
         scope.common_dir(),
@@ -279,9 +267,9 @@ fn the_recorded_objects_scope_names_the_repositorys_own_common_directory() {
     );
     scope.verify_include().expect("the include verifies");
 
-    fs::write(&include, "[core]\n\tuseReplaceRefs = true\n").expect("an altered include");
-    ws.recorded_objects_scope(Some(&private))
-        .expect("a second scope");
+    test_fixture::write_file(&include, "[core]\n\tuseReplaceRefs = true\n")
+        .expect("an altered include");
+    test_fixture::recorded_objects_scope(&ws, Some(&private)).expect("a second scope");
     assert_eq!(
         fs::read(&include).expect("the include, written again"),
         RECORDED_OBJECTS_INCLUDE,
@@ -299,11 +287,12 @@ fn the_recorded_objects_scope_names_the_repositorys_own_common_directory() {
         ],
     );
     assert_eq!(
-        Workspace::open(&linked)
-            .expect("open the linked worktree")
-            .recorded_objects_scope(Some(&private))
-            .expect("its scope")
-            .parameters(),
+        test_fixture::recorded_objects_scope(
+            &Workspace::open(&linked).expect("open the linked worktree"),
+            Some(&private),
+        )
+        .expect("its scope")
+        .parameters(),
         scope.parameters(),
         "a linked worktree names the same repository"
     );
@@ -325,10 +314,11 @@ fn the_recorded_objects_scope_names_the_repositorys_own_common_directory() {
 #[test]
 fn the_recorded_objects_scope_spells_the_common_directory_as_the_workspace_manager_does() {
     let fixture = crate::workspace_manager::fixture::Fixture::new("scope-spelling");
-    let scope = Workspace::open(&fixture.base)
-        .expect("open the managed base")
-        .recorded_objects_scope(Some(&fixture.private))
-        .expect("the include's repository");
+    let scope = test_fixture::recorded_objects_scope(
+        &Workspace::open(&fixture.base).expect("open the managed base"),
+        Some(&fixture.private),
+    )
+    .expect("the include's repository");
     assert_eq!(
         scope.common_dir(),
         fixture.manager.common_git_dir(),
@@ -342,8 +332,8 @@ fn clean_detection_and_rollback() {
     let ws = Workspace::open(&repo).expect("open");
     assert!(ws.is_clean().expect("clean check"));
 
-    fs::write(repo.join("README.md"), "changed\n").expect("edit");
-    fs::write(repo.join("stray.txt"), "untracked\n").expect("stray");
+    test_fixture::write_file(repo.join("README.md"), "changed\n").expect("edit");
+    test_fixture::write_file(repo.join("stray.txt"), "untracked\n").expect("stray");
     assert!(!ws.is_clean().expect("dirty check"));
 
     ws.discard_uncommitted().expect("discard");
@@ -363,7 +353,7 @@ fn branch_diff_commit_cycle() {
         "upstroke/run-TEST"
     );
 
-    fs::write(repo.join("new.rs"), "fn main() {}\n").expect("new file");
+    test_fixture::write_file(repo.join("new.rs"), "fn main() {}\n").expect("new file");
     let diff = ws.capture_diff().expect("diff");
     assert!(diff.contains("new.rs"), "diff sees new files: {diff}");
     assert!(diff.contains("fn main"), "diff carries content");
@@ -378,10 +368,12 @@ fn branch_diff_commit_cycle() {
         ws.commit_subject(&full).expect("subject"),
         "[upstroke] t1: demo"
     );
-    let parent = ws.parent_sha(&full).expect("parent").expect("has a parent");
+    let parent = test_fixture::parent_sha(&ws, &full)
+        .expect("parent")
+        .expect("has a parent");
     assert_ne!(parent, full);
     assert_eq!(
-        ws.parent_sha(&parent).expect("root lookup"),
+        test_fixture::parent_sha(&ws, &parent).expect("root lookup"),
         None,
         "the seed commit is the root, and that is an answer rather than an error"
     );
@@ -392,7 +384,7 @@ fn captured_candidate_keeps_one_parent_tree_and_diff() {
     let (_tree, repo) = temp_repo("captured-candidate");
     let ws = Workspace::open(&repo).expect("open");
     let original_parent = ws.head_sha_full().expect("parent before capture");
-    fs::write(repo.join("README.md"), "first candidate\n").expect("first edit");
+    test_fixture::write_file(repo.join("README.md"), "first candidate\n").expect("first edit");
 
     let candidate = ws.capture_candidate().expect("capture candidate");
     assert_eq!(candidate.branch_ref, "refs/heads/main");
@@ -409,7 +401,7 @@ fn captured_candidate_keeps_one_parent_tree_and_diff() {
         "tree"
     );
 
-    fs::write(repo.join("README.md"), "second candidate\n").expect("second edit");
+    test_fixture::write_file(repo.join("README.md"), "second candidate\n").expect("second edit");
     ws.capture_diff().expect("stage second candidate");
     let snapshot = ws
         .gate_snapshot_for_candidate(&candidate.parent_oid, &candidate.tree_oid)
@@ -425,10 +417,7 @@ fn captured_candidate_keeps_one_parent_tree_and_diff() {
         .head_sha_full()
         .expect("snapshot commit");
     assert_eq!(
-        snapshot
-            .workspace()
-            .parent_sha(&snapshot_commit)
-            .expect("snapshot parent"),
+        test_fixture::parent_sha(snapshot.workspace(), &snapshot_commit).expect("snapshot parent"),
         Some(candidate.parent_oid.clone()),
         "the ephemeral commit must retain the captured parent, not mutable HEAD"
     );
@@ -447,9 +436,9 @@ fn prepared_commit_uses_frozen_objects_identity_and_hook_free_ref_transactions()
     let hook_marker = repo.join("hook-ran");
     ws.git(&["config", "core.hooksPath", ".githooks"])
         .expect("candidate-controlled hooks path");
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
     let hook = repo.join(".githooks").join("reference-transaction");
-    fs::write(
+    test_fixture::write_file(
         &hook,
         format!(
             "#!/bin/sh\nprintf ran > '{}'\nexit 1\n",
@@ -459,13 +448,13 @@ fn prepared_commit_uses_frozen_objects_identity_and_hook_free_ref_transactions()
     .expect("hook");
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("executable hook");
+        test_fixture::set_mode(&hook, 0o755).expect("executable hook");
     }
 
-    fs::write(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
+    test_fixture::write_file(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
     let candidate = ws.capture_candidate().expect("freeze candidate");
-    fs::write(repo.join("README.md"), "later unreviewed index\n").expect("later edit");
+    test_fixture::write_file(repo.join("README.md"), "later unreviewed index\n")
+        .expect("later edit");
     ws.capture_diff().expect("move index past candidate");
 
     let pin_ref = "refs/upstroke/prepared/01RUN/0-1";
@@ -480,7 +469,9 @@ fn prepared_commit_uses_frozen_objects_identity_and_hook_free_ref_transactions()
         .expect("commit-tree and pin creation ignore candidate hooks");
     assert_eq!(ws.head_sha_full().expect("head"), candidate.parent_oid);
     assert_eq!(
-        ws.prepared_pin_target(pin_ref).expect("pin").as_deref(),
+        test_fixture::prepared_pin_target(&ws, pin_ref)
+            .expect("pin")
+            .as_deref(),
         Some(prepared.commit_sha.as_str()),
         "the object is reachable before settlement"
     );
@@ -509,7 +500,10 @@ fn prepared_commit_uses_frozen_objects_identity_and_hook_free_ref_transactions()
         ws.head_sha_full().expect("advanced head"),
         prepared.commit_sha
     );
-    assert_eq!(ws.prepared_pin_target(pin_ref).expect("deleted pin"), None);
+    assert_eq!(
+        test_fixture::prepared_pin_target(&ws, pin_ref).expect("deleted pin"),
+        None
+    );
     assert!(
         !hook_marker.exists(),
         "neither HEAD publication nor pin deletion ran the ref hook"
@@ -523,7 +517,7 @@ fn prepared_pins_reject_symbolic_refs_without_touching_the_victim() {
     let victim_before = ws.head_sha_full().expect("victim target");
     run_git(&repo, &["branch", "victim", &victim_before]);
 
-    fs::write(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
+    test_fixture::write_file(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
     let candidate = ws.capture_candidate().expect("capture");
     let pin_ref = "refs/upstroke/prepared/01RUN/0-1";
     run_git(&repo, &["symbolic-ref", pin_ref, "refs/heads/victim"]);
@@ -569,7 +563,7 @@ fn prepared_pins_reject_symbolic_refs_without_touching_the_victim() {
 fn prepared_publication_refuses_same_oid_symbolic_head_change_after_capture() {
     let (_tree, repo) = temp_repo("prepared-branch-binding");
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
+    test_fixture::write_file(repo.join("README.md"), "reviewed candidate\n").expect("candidate");
     let candidate = ws.capture_candidate().expect("capture on main");
     assert_eq!(candidate.branch_ref, "refs/heads/main");
 
@@ -627,7 +621,7 @@ fn prepared_publication_refuses_same_oid_symbolic_head_change_after_capture() {
         "the current unrelated branch is unchanged"
     );
     assert_eq!(
-        ws.prepared_pin_target(&prepared.pin_ref)
+        test_fixture::prepared_pin_target(&ws, &prepared.pin_ref)
             .expect("pin retained")
             .as_deref(),
         Some(prepared.commit_sha.as_str()),
@@ -639,10 +633,11 @@ fn prepared_publication_refuses_same_oid_symbolic_head_change_after_capture() {
 fn run_exclusions_hide_upstroke_dir() {
     let (_tree, repo) = temp_repo("exclude");
     let ws = Workspace::open(&repo).expect("open");
-    ws.ensure_run_exclusions().expect("exclude");
-    ws.ensure_run_exclusions().expect("idempotent");
-    fs::create_dir_all(repo.join(".upstroke").join("runs")).expect("run dir");
-    fs::write(repo.join(".upstroke").join("runs").join("x.json"), "{}").expect("artifact");
+    test_fixture::ensure_run_exclusions(&ws).expect("exclude");
+    test_fixture::ensure_run_exclusions(&ws).expect("idempotent");
+    test_fixture::create_dir_all(repo.join(".upstroke").join("runs")).expect("run dir");
+    test_fixture::write_file(repo.join(".upstroke").join("runs").join("x.json"), "{}")
+        .expect("artifact");
     assert!(ws.is_clean().expect("upstroke dir invisible"));
     assert!(
         ws.capture_diff().expect("diff").trim().is_empty(),
@@ -658,17 +653,16 @@ fn exclusions_work_in_a_linked_worktree() {
     // was outside every guard and was pre-cleaned on the way in
     // (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`, `PR7-SCRATCH-FIXTURE-LEAK`).
     let linked = repo.with_file_name("worktree-linked");
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["worktree", "add", "-q", "-b", "wt"])
-        .arg(&linked)
-        .output()
-        .expect("git worktree add");
-    assert!(
-        out.status.success(),
-        "worktree add: {}",
-        String::from_utf8_lossy(&out.stderr)
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("worktree"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            OsStr::new("-b"),
+            OsStr::new("wt"),
+            linked.as_os_str(),
+        ],
     );
 
     let ws = Workspace::open(&linked).expect("open linked worktree");
@@ -680,9 +674,10 @@ fn exclusions_work_in_a_linked_worktree() {
             .expect("canonical main git dir"),
         "each physical worktree needs an independent lease directory"
     );
-    ws.ensure_run_exclusions().expect("exclude");
-    fs::create_dir_all(linked.join(".upstroke").join("runs")).expect("run dir");
-    fs::write(linked.join(".upstroke").join("runs").join("t.json"), "{}").expect("artifact");
+    test_fixture::ensure_run_exclusions(&ws).expect("exclude");
+    test_fixture::create_dir_all(linked.join(".upstroke").join("runs")).expect("run dir");
+    test_fixture::write_file(linked.join(".upstroke").join("runs").join("t.json"), "{}")
+        .expect("artifact");
     assert!(
         ws.is_clean().expect("status"),
         "linked worktrees read excludes from the common dir, so info/exclude would not work"
@@ -693,7 +688,7 @@ fn exclusions_work_in_a_linked_worktree() {
 fn open_normalizes_to_the_worktree_toplevel() {
     let (_tree, repo) = temp_repo("toplevel");
     let nested = repo.join("crates").join("inner");
-    fs::create_dir_all(&nested).expect("nested dirs");
+    test_fixture::create_dir_all(&nested).expect("nested dirs");
     let ws = Workspace::open(&nested).expect("open from a subdirectory");
     let expected = fs::canonicalize(&repo).expect("canonical repo");
     let actual = fs::canonicalize(ws.root()).expect("canonical root");
@@ -716,11 +711,11 @@ fn worktree_git_dir_preserves_non_utf8_repo_path() {
     let mut name = b"repo-".to_vec();
     name.push(0xff);
     let repo = tree.path().join(OsString::from_vec(name));
-    fs::create_dir(&repo).expect("create non-UTF-8 repo");
+    test_fixture::create_dir(&repo).expect("create non-UTF-8 repo");
     run_git(&repo, &["init", "-q", "-b", "main"]);
     run_git(&repo, &["config", "user.email", "test@upstroke.local"]);
     run_git(&repo, &["config", "user.name", "upstroke tests"]);
-    fs::write(repo.join("README.md"), "seed\n").expect("seed file");
+    test_fixture::write_file(repo.join("README.md"), "seed\n").expect("seed file");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed"]);
 
@@ -744,12 +739,7 @@ fn worktree_git_dir_preserves_non_utf8_repo_path() {
 fn capture_diff_is_immune_to_user_diff_config() {
     let (_tree, repo) = temp_repo("extdiff");
     let set = |k: &str, v: &str| {
-        let out = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["config", "--local", k, v])
-            .output()
-            .expect("git config");
+        let out = wm_fixture::git_out(&repo, &["config", "--local", k, v]);
         assert!(out.status.success());
     };
     set("diff.external", "definitely-not-a-real-differ");
@@ -757,7 +747,7 @@ fn capture_diff_is_immune_to_user_diff_config() {
     set("color.diff", "always");
 
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(repo.join("new.rs"), "#[test]\nfn works() {}\n").expect("file");
+    test_fixture::write_file(repo.join("new.rs"), "#[test]\nfn works() {}\n").expect("file");
     let diff = ws.capture_diff().expect("diff");
     assert!(diff.contains("+++ "), "plain unified diff: {diff}");
     assert!(!diff.contains('\u{1b}'), "no ANSI escapes: {diff}");
@@ -768,9 +758,10 @@ fn opaque_git_diffs_are_rejected_before_review() {
     let (_tree, repo) = temp_repo("opaque-diff");
     let ws = Workspace::open(&repo).expect("open");
 
-    fs::write(repo.join(".gitattributes"), "hidden.rs -diff\n").expect("attributes");
-    fs::write(repo.join("hidden.rs"), "fn hidden_change() {}\n").expect("hidden source");
-    fs::write(repo.join("asset.bin"), b"\0opaque bytes\xff").expect("binary asset");
+    test_fixture::write_file(repo.join(".gitattributes"), "hidden.rs -diff\n").expect("attributes");
+    test_fixture::write_file(repo.join("hidden.rs"), "fn hidden_change() {}\n")
+        .expect("hidden source");
+    test_fixture::write_file(repo.join("asset.bin"), b"\0opaque bytes\xff").expect("binary asset");
 
     let diff = ws.capture_diff().expect("binary-complete diff");
     assert!(
@@ -786,7 +777,8 @@ fn opaque_git_diffs_are_rejected_before_review() {
 fn non_utf8_text_diff_is_refused_before_review() {
     let (_tree, repo) = temp_repo("non-utf8-diff");
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(repo.join("invalid.rs"), b"fn changed() { // \xff\n}\n").expect("invalid text");
+    test_fixture::write_file(repo.join("invalid.rs"), b"fn changed() { // \xff\n}\n")
+        .expect("invalid text");
 
     let error = ws
         .capture_diff()
@@ -798,12 +790,13 @@ fn non_utf8_text_diff_is_refused_before_review() {
 fn ignored_worker_input_is_absent_from_gate_snapshot() {
     let (_tree, repo) = temp_repo("ignored-gate-input");
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(repo.join(".gitignore"), "worker-toggle\n").expect("ignore rule");
+    test_fixture::write_file(repo.join(".gitignore"), "worker-toggle\n").expect("ignore rule");
     ws.capture_diff().expect("stage ignore rule");
     ws.commit("seed ignore rule").expect("commit ignore rule");
 
-    fs::write(repo.join("README.md"), "changed\n").expect("tracked edit");
-    fs::write(repo.join("worker-toggle"), "make the gate pass\n").expect("ignored input");
+    test_fixture::write_file(repo.join("README.md"), "changed\n").expect("tracked edit");
+    test_fixture::write_file(repo.join("worker-toggle"), "make the gate pass\n")
+        .expect("ignored input");
     ws.capture_diff().expect("stage candidate");
     assert!(
         ws.review_input_problem()
@@ -830,12 +823,12 @@ fn ignored_worker_input_is_absent_from_gate_snapshot() {
 fn filtered_paths_are_refused_before_gates_and_review() {
     let (_tree, repo) = temp_repo("filtered-evidence");
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "filtered.txt filter=upstroke-test\n",
     )
     .expect("filter attribute");
-    fs::write(repo.join("filtered.txt"), "semantic bytes\n").expect("filtered file");
+    test_fixture::write_file(repo.join("filtered.txt"), "semantic bytes\n").expect("filtered file");
     let error = ws
         .capture_diff()
         .expect_err("filters must be refused before staging")
@@ -845,7 +838,7 @@ fn filtered_paths_are_refused_before_gates_and_review() {
 
     run_git(&repo, &["add", "-A"]);
     let filtered_tree = ws.staged_tree_oid().expect("filtered tree");
-    fs::write(repo.join(".gitattributes"), "").expect("clear live attributes");
+    test_fixture::write_file(repo.join(".gitattributes"), "").expect("clear live attributes");
     run_git(&repo, &["add", ".gitattributes"]);
 
     let problem = ws
@@ -861,12 +854,13 @@ fn filtered_paths_are_refused_before_gates_and_review() {
 fn filter_on_unchanged_tracked_path_is_refused_before_materialization() {
     let (_tree, repo) = temp_repo("filter-on-unchanged-path");
     let ws = Workspace::open(&repo).expect("open");
-    fs::write(repo.join("unchanged.txt"), "tracked baseline\n").expect("tracked file");
+    test_fixture::write_file(repo.join("unchanged.txt"), "tracked baseline\n")
+        .expect("tracked file");
     ws.capture_diff().expect("stage baseline file");
     ws.commit("seed unchanged file")
         .expect("commit baseline file");
 
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "unchanged.txt filter=upstroke-test\n",
     )
@@ -878,7 +872,7 @@ fn filter_on_unchanged_tracked_path_is_refused_before_materialization() {
     assert!(error.contains("unchanged.txt"), "{error}");
     run_git(&repo, &["add", "-A"]);
     let tree_oid = ws.staged_tree_oid().expect("externally captured tree");
-    fs::remove_file(repo.join(".gitattributes")).expect("move index past candidate");
+    test_fixture::remove_file(repo.join(".gitattributes")).expect("move index past candidate");
     run_git(&repo, &["add", "-A"]);
 
     let problem = ws
@@ -892,13 +886,13 @@ fn filter_on_unchanged_tracked_path_is_refused_before_materialization() {
 #[test]
 fn capture_candidate_refuses_filter_before_candidate_helper_executes() {
     let (_tree, repo) = temp_repo("pre-add-filter-helper");
-    fs::create_dir_all(repo.join(".githooks")).expect("helper directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("filter-helper"),
         "#!/bin/sh\ncat\n",
     )
     .expect("baseline helper");
-    fs::write(repo.join("payload.txt"), "baseline\n").expect("payload");
+    test_fixture::write_file(repo.join("payload.txt"), "baseline\n").expect("payload");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed filter helper"]);
     run_git(
@@ -911,17 +905,17 @@ fn capture_candidate_refuses_filter_before_candidate_helper_executes() {
     );
     run_git(&repo, &["config", "filter.upstroke-test.smudge", "cat"]);
 
-    fs::write(
+    test_fixture::write_file(
         repo.join(".githooks").join("filter-helper"),
         "#!/bin/sh\nprintf 'ran\\n' > filter-ran\ncat\n",
     )
     .expect("candidate helper");
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "payload.txt filter=upstroke-test\n",
     )
     .expect("candidate attributes");
-    fs::write(repo.join("payload.txt"), "candidate\n").expect("candidate payload");
+    test_fixture::write_file(repo.join("payload.txt"), "candidate\n").expect("candidate payload");
     let ws = Workspace::open(&repo).expect("open");
 
     let error = ws
@@ -942,13 +936,13 @@ fn capture_candidate_refuses_filter_before_candidate_helper_executes() {
 #[test]
 fn status_and_switch_refuse_filter_before_candidate_helper_executes() {
     let (_tree, repo) = temp_repo("status-filter-helper");
-    fs::create_dir_all(repo.join(".githooks")).expect("helper directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("status-filter"),
         "#!/bin/sh\ncat\n",
     )
     .expect("baseline helper");
-    fs::write(repo.join("payload.txt"), "baseline\n").expect("payload");
+    test_fixture::write_file(repo.join("payload.txt"), "baseline\n").expect("payload");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed status helper"]);
     run_git(&repo, &["branch", "alternate"]);
@@ -964,12 +958,12 @@ fn status_and_switch_refuse_filter_before_candidate_helper_executes() {
     );
     run_git(&repo, &["config", "filter.upstroke-status.smudge", "cat"]);
 
-    fs::write(
+    test_fixture::write_file(
         repo.join(".githooks").join("status-filter"),
         "#!/bin/sh\nprintf 'ran\\n' > status-filter-ran\ncat\n",
     )
     .expect("candidate helper");
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "payload.txt filter=upstroke-status\n",
     )
@@ -978,16 +972,9 @@ fn status_and_switch_refuse_filter_before_candidate_helper_executes() {
     let indexed_mtime = fs::metadata(&payload)
         .and_then(|metadata| metadata.modified())
         .expect("indexed payload mtime");
-    fs::write(&payload, "changed!\n").expect("same-size candidate payload");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&payload)
-        .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(indexed_mtime)))
-        .expect("restore indexed mtime");
-    fs::OpenOptions::new()
-        .write(true)
-        .open(repo.join(".git").join("index"))
-        .and_then(|file| file.set_times(fs::FileTimes::new().set_modified(indexed_mtime)))
+    test_fixture::write_file(&payload, "changed!\n").expect("same-size candidate payload");
+    test_fixture::set_modified_time(&payload, indexed_mtime).expect("restore indexed mtime");
+    test_fixture::set_modified_time(repo.join(".git").join("index"), indexed_mtime)
         .expect("force a deterministic racily-clean index comparison");
     let ws = Workspace::open(&repo).expect("open");
 
@@ -1038,8 +1025,8 @@ fn status_and_switch_refuse_filter_before_candidate_helper_executes() {
 #[test]
 fn capture_candidate_disables_candidate_fsmonitor() {
     let (_tree, repo) = temp_repo("capture-fsmonitor");
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("fsmonitor"),
         "#!/bin/sh\nprintf 'baseline-token\\0'\n",
     )
@@ -1055,12 +1042,12 @@ fn capture_candidate_disables_candidate_fsmonitor() {
     run_git(&repo, &["config", "core.fsmonitorHookVersion", "2"]);
     run_git(&repo, &["status", "--porcelain"]);
 
-    fs::write(
+    test_fixture::write_file(
         repo.join(".githooks").join("fsmonitor"),
         "#!/bin/sh\nprintf 'ran\\n' > fsmonitor-ran\nprintf 'candidate-token\\0'\n",
     )
     .expect("candidate fsmonitor");
-    fs::write(repo.join("README.md"), "candidate\n").expect("candidate edit");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate edit");
     let ws = Workspace::open(&repo).expect("open without fsmonitor execution");
     ws.capture_candidate()
         .expect("capture with fsmonitor explicitly disabled");
@@ -1068,7 +1055,7 @@ fn capture_candidate_disables_candidate_fsmonitor() {
     assert!(!ws.is_clean().expect("status with fsmonitor disabled"));
     assert!(!repo.join("fsmonitor-ran").exists());
 
-    fs::write(repo.join("README.md"), "control\n").expect("control edit");
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
     run_git(&repo, &["add", "-A"]);
     assert!(
         repo.join("fsmonitor-ran").exists(),
@@ -1079,8 +1066,8 @@ fn capture_candidate_disables_candidate_fsmonitor() {
 #[test]
 fn capture_candidate_disables_post_index_change_hook() {
     let (_tree, repo) = temp_repo("capture-post-index-change");
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("post-index-change"),
         "#!/bin/sh\nexit 0\n",
     )
@@ -1094,18 +1081,18 @@ fn capture_candidate_disables_post_index_change_hook() {
     run_git(&repo, &["commit", "-q", "-m", "seed index hook"]);
     run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
 
-    fs::write(
+    test_fixture::write_file(
         repo.join(".githooks").join("post-index-change"),
         "#!/bin/sh\nprintf 'ran\\n' > post-index-ran\n",
     )
     .expect("candidate hook");
-    fs::write(repo.join("README.md"), "candidate\n").expect("candidate edit");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate edit");
     let ws = Workspace::open(&repo).expect("open");
     ws.capture_candidate()
         .expect("capture with private empty hooks path");
     assert!(!repo.join("post-index-ran").exists());
 
-    fs::write(repo.join("README.md"), "control\n").expect("control edit");
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
     run_git(&repo, &["add", "-A"]);
     assert!(
         repo.join("post-index-ran").exists(),
@@ -1116,8 +1103,8 @@ fn capture_candidate_disables_post_index_change_hook() {
 #[test]
 fn branch_creation_and_switch_do_not_execute_post_checkout_hook() {
     let (_tree, repo) = temp_repo("branch-post-checkout");
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("post-checkout"),
         "#!/bin/sh\nprintf 'ran\\n' > post-checkout-ran\n",
     )
@@ -1149,8 +1136,8 @@ fn branch_creation_and_switch_do_not_execute_post_checkout_hook() {
 #[test]
 fn branch_switch_refuses_filter_before_target_helper_executes() {
     let (_tree, repo) = temp_repo("branch-filter-helper");
-    fs::create_dir_all(repo.join(".githooks")).expect("helper directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("helper directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("smudge-helper"),
         "#!/bin/sh\nprintf 'ran\\n' > smudge-ran\ncat\n",
     )
@@ -1158,12 +1145,12 @@ fn branch_switch_refuses_filter_before_target_helper_executes() {
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed smudge helper"]);
     run_git(&repo, &["switch", "-q", "-c", "filtered"]);
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "payload.txt filter=upstroke-switch\n",
     )
     .expect("attributes");
-    fs::write(repo.join("payload.txt"), "filtered branch\n").expect("payload");
+    test_fixture::write_file(repo.join("payload.txt"), "filtered branch\n").expect("payload");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed filtered branch"]);
     run_git(&repo, &["switch", "-q", "main"]);
@@ -1197,13 +1184,13 @@ fn branch_switch_refuses_filter_before_target_helper_executes() {
 #[test]
 fn commit_and_discard_do_not_execute_candidate_hooks() {
     let (_tree, repo) = temp_repo("commit-reset-hooks");
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("pre-commit"),
         "#!/bin/sh\nprintf 'ran\\n' > pre-commit-ran\n",
     )
     .expect("commit hook");
-    fs::write(
+    test_fixture::write_file(
         repo.join(".githooks").join("post-index-change"),
         "#!/bin/sh\nprintf 'ran\\n' > reset-index-ran\n",
     )
@@ -1223,20 +1210,20 @@ fn commit_and_discard_do_not_execute_candidate_hooks() {
     run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
     let ws = Workspace::open(&repo).expect("open");
 
-    fs::write(repo.join("README.md"), "candidate commit\n").expect("edit");
+    test_fixture::write_file(repo.join("README.md"), "candidate commit\n").expect("edit");
     ws.capture_candidate().expect("capture");
     assert!(!repo.join("reset-index-ran").exists());
     ws.commit("candidate without hooks")
         .expect("hook-suppressed commit");
     assert!(!repo.join("pre-commit-ran").exists());
 
-    fs::write(repo.join("README.md"), "candidate reset\n").expect("reset edit");
+    test_fixture::write_file(repo.join("README.md"), "candidate reset\n").expect("reset edit");
     ws.capture_candidate().expect("capture reset candidate");
     ws.discard_uncommitted()
         .expect("hook-suppressed reset and clean");
     assert!(!repo.join("reset-index-ran").exists());
 
-    fs::write(repo.join("README.md"), "control\n").expect("control edit");
+    test_fixture::write_file(repo.join("README.md"), "control\n").expect("control edit");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "control commit"]);
     assert!(repo.join("pre-commit-ran").exists(), "raw commit ran hook");
@@ -1245,12 +1232,13 @@ fn commit_and_discard_do_not_execute_candidate_hooks() {
 #[test]
 fn discard_refuses_target_filter_before_candidate_helper_executes() {
     let (_tree, repo) = temp_repo("reset-filter-helper");
-    fs::write(
+    test_fixture::write_file(
         repo.join(".gitattributes"),
         "README.md filter=upstroke-reset\n",
     )
     .expect("target attributes");
-    fs::write(repo.join("zz-reset-helper"), "#!/bin/sh\ncat\n").expect("baseline helper");
+    test_fixture::write_file(repo.join("zz-reset-helper"), "#!/bin/sh\ncat\n")
+        .expect("baseline helper");
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-q", "-m", "seed reset filter"]);
     run_git(&repo, &["config", "filter.upstroke-reset.clean", "cat"]);
@@ -1263,12 +1251,12 @@ fn discard_refuses_target_filter_before_candidate_helper_executes() {
         ],
     );
 
-    fs::write(
+    test_fixture::write_file(
         repo.join("zz-reset-helper"),
         "#!/bin/sh\nprintf 'ran\\n' > reset-filter-ran\ncat\n",
     )
     .expect("candidate helper");
-    fs::write(repo.join("README.md"), "candidate\n").expect("candidate payload");
+    test_fixture::write_file(repo.join("README.md"), "candidate\n").expect("candidate payload");
     let ws = Workspace::open(&repo).expect("open");
 
     let error = ws
@@ -1294,8 +1282,8 @@ fn gate_snapshot_does_not_execute_post_checkout_hook() {
     let (_tree, repo) = temp_repo("snapshot-checkout-hook");
     run_git(&repo, &["config", "core.autocrlf", "false"]);
     run_git(&repo, &["config", "core.hooksPath", ".githooks"]);
-    fs::create_dir_all(repo.join(".githooks")).expect("hooks directory");
-    fs::write(
+    test_fixture::create_dir_all(repo.join(".githooks")).expect("hooks directory");
+    test_fixture::write_file(
         repo.join(".githooks").join("post-checkout"),
         "#!/bin/sh\nprintf 'ran\\n' > hook-ran\n",
     )
@@ -1393,11 +1381,10 @@ fn unexpected_materialization_residue_is_rejected_and_cleaned() {
         |path, hooks_path, commit| {
             attempted_path = Some(path.to_path_buf());
             ws.add_gate_worktree(path, hooks_path, commit)?;
-            fs::write(path.join("unexpected-residue"), "not in candidate\n").map_err(|error| {
-                UpstrokeError::Git {
+            test_fixture::write_file(path.join("unexpected-residue"), "not in candidate\n")
+                .map_err(|error| UpstrokeError::Git {
                     message: format!("creating synthetic residue: {error}"),
-                }
-            })?;
+                })?;
             Ok(())
         },
     );
@@ -1449,31 +1436,54 @@ fn gate_snapshot_owner_helper() {
 
 #[test]
 fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
-    let (_tree, repo) = temp_repo("snapshot-hard-kill");
+    let (tree, repo) = temp_repo("snapshot-hard-kill");
     let store = env::temp_dir().join(format!(
         "upstroke-snapshot-store-{}-{}",
         std::process::id(),
         crate::ulid::ulid()
     ));
     let ready = store.with_extension("ready");
+    let stderr = tree.path().join("owner.stderr");
     let workspace = Workspace::open(&repo).expect("open");
     let registrations_before = workspace
         .git(&["worktree", "list", "--porcelain"])
         .expect("registrations before");
-    let mut owner = readiness::Producer::adopt(
-        Command::new(env::current_exe().expect("test executable"))
-            .args(["gate_snapshot_owner_helper", "--ignored", "--nocapture"])
-            .env("UPSTROKE_SNAPSHOT_OWNER", "1")
-            .env("UPSTROKE_REPO", &repo)
-            .env("UPSTROKE_SNAPSHOT_STORE", &store)
-            .env("UPSTROKE_READY", &ready)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn disposable snapshot owner"),
+    let (owner, _stdout) = wm_fixture::LinkedChild::spawn(
+        "workspace::tests::gate_snapshot_owner_helper",
+        &[
+            ("UPSTROKE_SNAPSHOT_OWNER", OsStr::new("1")),
+            ("UPSTROKE_REPO", repo.as_os_str()),
+            ("UPSTROKE_SNAPSHOT_STORE", store.as_os_str()),
+            ("UPSTROKE_READY", ready.as_os_str()),
+        ],
+        &stderr,
     );
-    let published = readiness::await_signal(&ready, owner.child(), Duration::from_secs(15))
-        .or_fail("the snapshot owner never published readiness");
+    let published = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if ready.exists() {
+                break readiness::read_published(&ready)
+                    .expect("the snapshot owner published a valid readiness record");
+            }
+            if let Some(status) = owner.wait_within(Duration::from_millis(10)) {
+                if ready.exists() {
+                    break readiness::read_published(&ready)
+                        .expect("the snapshot owner published a valid readiness record");
+                }
+                panic!(
+                    "the snapshot owner never published readiness: it exited {status:?} without \
+                     publishing {} (stderr: {})",
+                    ready.display(),
+                    fs::read_to_string(&stderr).unwrap_or_default()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the snapshot owner never published readiness within 15s (stderr: {})",
+                fs::read_to_string(&stderr).unwrap_or_default()
+            );
+        }
+    };
     let [name] = published.as_slice() else {
         panic!("the readiness record is one field, not {published:?}")
     };
@@ -1487,8 +1497,7 @@ fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
         "helper did not register a linked worktree"
     );
 
-    owner.child().kill().expect("hard-kill snapshot owner");
-    owner.child().wait().expect("reap snapshot owner");
+    let _ = owner.kill();
     assert!(
         snapshot_path.exists(),
         "hard kill unexpectedly ran the snapshot destructor"
@@ -1513,8 +1522,8 @@ fn hard_killed_snapshot_owner_is_reclaimed_before_resume() {
             .expect("reclamation is idempotent"),
         0
     );
-    let _ = fs::remove_file(ready);
-    let _ = fs::remove_dir_all(store);
+    let _ = test_fixture::remove_file(&ready);
+    let _ = test_fixture::remove_dir_all(&store);
 }
 
 #[cfg(unix)]
@@ -1552,9 +1561,8 @@ fn gate_snapshot_target_is_atomically_private() {
         std::process::id(),
         crate::ulid::ulid()
     ));
-    fs::create_dir(&temp_root).expect("create shared-like temp root");
-    fs::set_permissions(&temp_root, fs::Permissions::from_mode(0o1777))
-        .expect("make temp root shared-like");
+    test_fixture::create_dir(&temp_root).expect("create shared-like temp root");
+    test_fixture::set_mode(&temp_root, 0o1777).expect("make temp root shared-like");
 
     let pending = PendingGateWorkspace::create(&repo, &temp_root)
         .expect("atomically create private snapshot directories");
@@ -1629,7 +1637,7 @@ fn gate_snapshot_target_is_atomically_private() {
         0o1777,
         "snapshot cleanup must not chmod or remove the shared root"
     );
-    fs::remove_dir(&temp_root).expect("remove test-owned shared root");
+    test_fixture::remove_dir(&temp_root).expect("remove test-owned shared root");
 }
 
 #[cfg(target_os = "linux")]
@@ -1648,7 +1656,7 @@ fn gate_snapshot_accepts_non_utf8_tmpdir_on_linux() {
     let mut name = b"tmp-".to_vec();
     name.push(0xff);
     let temp_root = snapshot_tree.path().join(OsString::from_vec(name));
-    fs::create_dir(&temp_root).expect("non-UTF-8 temp root");
+    test_fixture::create_dir(&temp_root).expect("non-UTF-8 temp root");
 
     let snapshot = ws
         .gate_snapshot_for_candidate_in(&parent, &tree, &temp_root)
@@ -1656,30 +1664,29 @@ fn gate_snapshot_accepts_non_utf8_tmpdir_on_linux() {
     assert!(snapshot.workspace().root().starts_with(&temp_root));
     assert!(snapshot.workspace().is_clean().expect("clean snapshot"));
     drop(snapshot);
-    fs::remove_dir(&temp_root).expect("clean non-UTF-8 temp root");
+    test_fixture::remove_dir(&temp_root).expect("clean non-UTF-8 temp root");
 }
 
 #[test]
 fn dirty_submodule_worktree_is_refused_before_gates() {
     let (_tree, child) = temp_repo("dirty-submodule-child");
     let (_tree, repo) = temp_repo("dirty-submodule-parent");
-    let add = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
-        .arg(&child)
-        .arg("nested")
-        .output()
-        .expect("add submodule");
-    assert!(
-        add.status.success(),
-        "submodule add: {}",
-        String::from_utf8_lossy(&add.stderr)
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("protocol.file.allow=always"),
+            OsStr::new("submodule"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            child.as_os_str(),
+            OsStr::new("nested"),
+        ],
     );
     let ws = Workspace::open(&repo).expect("open parent");
     ws.capture_diff().expect("stage gitlink");
     ws.commit("seed submodule").expect("commit gitlink");
-    fs::write(
+    test_fixture::write_file(
         repo.join("nested").join("README.md"),
         "dirty nested bytes\n",
     )
@@ -1701,18 +1708,17 @@ fn dirty_submodule_worktree_is_refused_before_gates() {
 fn clean_unchanged_submodule_is_refused_before_gate_snapshot() {
     let (_tree, child) = temp_repo("clean-submodule-child");
     let (_tree, repo) = temp_repo("clean-submodule-parent");
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args(["-c", "protocol.file.allow=always", "submodule", "add", "-q"])
-        .arg(&child)
-        .arg("nested")
-        .output()
-        .expect("add submodule");
-    assert!(
-        output.status.success(),
-        "submodule add: {}",
-        String::from_utf8_lossy(&output.stderr)
+    wm_fixture::git_os(
+        &repo,
+        &[
+            OsStr::new("-c"),
+            OsStr::new("protocol.file.allow=always"),
+            OsStr::new("submodule"),
+            OsStr::new("add"),
+            OsStr::new("-q"),
+            child.as_os_str(),
+            OsStr::new("nested"),
+        ],
     );
     let ws = Workspace::open(&repo).expect("open parent");
     ws.capture_diff().expect("stage submodule");
@@ -1736,7 +1742,7 @@ fn clean_unchanged_submodule_is_refused_before_gate_snapshot() {
 }
 
 fn committed(repo: &Path, content: &str, message: &str) -> (String, String) {
-    fs::write(repo.join("f.txt"), content).expect("the committed content");
+    test_fixture::write_file(repo.join("f.txt"), content).expect("the committed content");
     run_git(repo, &["add", "-A"]);
     run_git(repo, &["commit", "-q", "-m", message]);
     let read = |revision: &str| {
@@ -1778,7 +1784,7 @@ fn replaced_parent_capture_helper() {
     let (parent, _) = committed(&repo, "one\n", "the recorded parent");
     let (replacing, _) = committed(&repo, "two\n", "the replacing commit");
     run_git(&repo, &["reset", "-q", "--hard", &parent]);
-    fs::write(repo.join("f.txt"), "agent-edit\n").expect("the agent's edit");
+    test_fixture::write_file(repo.join("f.txt"), "agent-edit\n").expect("the agent's edit");
 
     let ws = Workspace::open(&repo).expect("open");
     let without = ws
@@ -1897,7 +1903,7 @@ fn replaced_tree_rollback_helper() {
         "a Git child that honours `refs/replace/*` reads the replacing tree at HEAD; \
          without that this test measures nothing"
     );
-    fs::write(repo.join("f.txt"), "agent-edit\n").expect("the agent's edit");
+    test_fixture::write_file(repo.join("f.txt"), "agent-edit\n").expect("the agent's edit");
 
     Workspace::open(&repo)
         .expect("open")
@@ -2257,13 +2263,6 @@ fn every_git_child_of_this_module_is_built_where_replacements_are_refused() {
 }
 
 #[cfg(target_os = "linux")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Served {
-    Torn,
-    Whole,
-}
-
-#[cfg(target_os = "linux")]
 struct SnapshotRepo {
     _tree: crate::rundir::scratch_tree::ScratchTree,
     repo: PathBuf,
@@ -2312,115 +2311,20 @@ impl SnapshotRepo {
 
     fn plant_another_registration(&self, id: &str) -> PathBuf {
         let entry = self.repo.join(".git").join("worktrees").join(id);
-        fs::create_dir_all(&entry).expect("another checkout's registration");
+        test_fixture::create_dir_all(&entry).expect("another checkout's registration");
         let checkout = self.repo.with_file_name(id).join(".git");
-        fs::write(
+        test_fixture::write_file(
             entry.join("gitdir"),
             [checkout.as_os_str().as_encoded_bytes(), b"\n"].concat(),
         )
         .expect("its gitdir");
-        fs::write(
+        test_fixture::write_file(
             entry.join("HEAD"),
             run_git(&self.repo, &["rev-parse", "HEAD"]),
         )
         .expect("its HEAD");
         entry
     }
-}
-
-#[cfg(target_os = "linux")]
-fn make_fifo(path: &Path) -> std::io::Result<()> {
-    let made = Command::new("mkfifo").arg(path).status()?;
-    if made.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "mkfifo {}: {made:?}",
-            path.display()
-        )))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn serving_commondir<T>(
-    entry: &Path,
-    script: &[Served],
-    on_serve: &(dyn Fn(usize) + Sync),
-    act: impl FnOnce() -> T,
-) -> (T, Vec<Served>) {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let commondir = entry.join("commondir");
-    let whole = entry.join("commondir.whole");
-    let next = entry.join("commondir.next");
-    fs::write(&whole, "../..\n").expect("the whole commondir, made ready");
-    make_fifo(&commondir).expect("the first FIFO");
-    let stopped = AtomicBool::new(false);
-    let serve = || -> std::io::Result<Vec<Served>> {
-        let mut served = Vec::new();
-        for (at, reading) in script.iter().enumerate() {
-            let mut writer = OpenOptions::new().write(true).open(&commondir)?;
-            if stopped.load(Ordering::SeqCst) {
-                fs::rename(&whole, &commondir)?;
-                return Ok(served);
-            }
-            on_serve(at);
-            if at + 1 == script.len() {
-                fs::rename(&whole, &commondir)?;
-            } else {
-                make_fifo(&next)?;
-                fs::rename(&next, &commondir)?;
-            }
-            if *reading == Served::Whole {
-                writer.write_all(b"../..\n")?;
-            }
-            drop(writer);
-            served.push(*reading);
-        }
-        Ok(served)
-    };
-    let (acted, served) = std::thread::scope(|scope| {
-        let server = scope.spawn(|| {
-            let served = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&serve));
-            if !matches!(served, Ok(Ok(_))) {
-                release_commondir_readers(&commondir, &whole);
-            }
-            served.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
-        });
-        let acted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(act));
-        stopped.store(true, Ordering::SeqCst);
-        let release = (!server.is_finished()).then(|| {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NONBLOCK)
-                .open(&commondir)
-        });
-        let served = server.join();
-        drop(release);
-        (acted, served)
-    });
-    let acted = acted.unwrap_or_else(|panicked| std::panic::resume_unwind(panicked));
-    let served = served
-        .unwrap_or_else(|panicked| std::panic::resume_unwind(panicked))
-        .expect("the commondir's server");
-    (acted, served)
-}
-
-#[cfg(target_os = "linux")]
-fn release_commondir_readers(commondir: &Path, whole: &Path) {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let reader = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(commondir);
-    let writer = OpenOptions::new()
-        .write(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(commondir);
-    let _ = fs::rename(whole, commondir);
-    drop((writer, reader));
 }
 
 #[cfg(target_os = "linux")]
@@ -2513,7 +2417,7 @@ fn an_empty_commondir_of_the_snapshots_own_registration_is_attempted_again_until
         .join(snapshot.path.file_name().expect("a snapshot's name"));
     let commondir = own.join("commondir");
     let whole = fs::read(&commondir).expect("its own commondir");
-    fs::write(&commondir, "").expect("its own commondir, emptied");
+    test_fixture::write_file(&commondir, "").expect("its own commondir, emptied");
     let common = common_git_dir_of(&fixture.repo);
     let before = crate::workspace_manager::contended_attempts(&common);
     let started = std::time::Instant::now();
@@ -2524,7 +2428,7 @@ fn an_empty_commondir_of_the_snapshots_own_registration_is_attempted_again_until
         &snapshot.intent_path,
     );
     let elapsed = started.elapsed();
-    fs::write(&commondir, whole).expect("its own commondir, restored");
+    test_fixture::write_file(&commondir, whole).expect("its own commondir, restored");
     let message = registry_refusal(cleaned, "a cleanup over its own empty commondir");
     let named = format!(
         "the last failed with: git error: verifying gate-worktree reclamation failed: fatal: \
@@ -2565,7 +2469,7 @@ fn another_registrations_commondir_git_cannot_read_is_attempted_again_until_the_
  {
     let fixture = SnapshotRepo::new("w924-unreadable");
     let entry = fixture.plant_another_registration("w924-other");
-    fs::create_dir(entry.join("commondir")).expect("a commondir Git cannot read");
+    test_fixture::create_dir(entry.join("commondir")).expect("a commondir Git cannot read");
     let common = common_git_dir_of(&fixture.repo);
     let before = crate::workspace_manager::contended_attempts(&common);
     let started = std::time::Instant::now();
@@ -2605,7 +2509,7 @@ fn another_registrations_empty_commondir_that_outlasts_the_deadline_refuses_nami
     let fixture = SnapshotRepo::new("w924-outlasting-tear");
     let entry = fixture.plant_another_registration("w924-other");
     let commondir = entry.join("commondir");
-    fs::write(&commondir, "").expect("an empty commondir nobody writes");
+    test_fixture::write_file(&commondir, "").expect("an empty commondir nobody writes");
     let commit = fixture
         .ws
         .git(&[
@@ -2619,8 +2523,8 @@ fn another_registrations_empty_commondir_that_outlasts_the_deadline_refuses_nami
         .expect("a commit to add");
     let destination = fixture.store.join("w924-destination");
     let hooks = fixture.store.join("w924-hooks");
-    fs::create_dir_all(&destination).expect("an empty destination");
-    fs::create_dir_all(&hooks).expect("an empty hooks directory");
+    test_fixture::create_dir_all(&destination).expect("an empty destination");
+    test_fixture::create_dir_all(&hooks).expect("an empty hooks directory");
     let common = common_git_dir_of(&fixture.repo);
     let before = crate::workspace_manager::contended_attempts(&common);
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -2634,7 +2538,8 @@ fn another_registrations_empty_commondir_that_outlasts_the_deadline_refuses_nami
         });
         let ended = receiver.recv_timeout(WEDGED_TEAR_FIXTURE);
         if ended.is_err() {
-            fs::write(&commondir, "../..\n").expect("the tear ended, so the add can stop");
+            test_fixture::write_file(&commondir, "../..\n")
+                .expect("the tear ended, so the add can stop");
         }
         ended
     });
@@ -2681,7 +2586,7 @@ fn a_destination_no_longer_empty_refuses_at_once_naming_the_adds_first_error() {
     let touch = |_: usize| {
         for destination in fs::read_dir(&worktrees).expect("the store's worktrees") {
             let destination = destination.expect("a destination").path();
-            fs::write(destination.join("w924-planted"), "not the add's\n")
+            test_fixture::write_file(destination.join("w924-planted"), "not the add's\n")
                 .expect("a file in the add's destination");
         }
     };
@@ -2730,19 +2635,8 @@ fn serving_commondir_under_containment(
             let wedged = wait.recv_timeout(WEDGED_TEAR_FIXTURE)
                 == Err(std::sync::mpsc::RecvTimeoutError::Timeout);
             if wedged {
-                use std::os::unix::fs::OpenOptionsExt;
-
                 let commondir = entry.join("commondir");
-                let reader = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&commondir);
-                let writer = OpenOptions::new()
-                    .write(true)
-                    .custom_flags(libc::O_NONBLOCK)
-                    .open(&commondir);
-                let _ = fs::rename(entry.join("commondir.whole"), &commondir);
-                drop((writer, reader));
+                release_commondir_readers(&commondir, &entry.join("commondir.whole"));
             }
             wedged
         });
@@ -2805,7 +2699,7 @@ fn a_commondir_server_that_fails_releases_its_reader_and_its_error_reaches_the_c
         &entry,
         &[Served::Torn, Served::Whole],
         &|_| {
-            fs::write(entry.join("commondir.next"), "")
+            test_fixture::write_file(entry.join("commondir.next"), "")
                 .expect("a file where the next FIFO would go");
         },
     );
@@ -2863,18 +2757,20 @@ fn as_git_writes_it(path: &Path) -> Vec<u8> {
 
 fn plant_a_torn_registration(repo: &Path, name: &str) -> PathBuf {
     let admin = common_git_dir_of(repo).join("worktrees").join(name);
-    fs::create_dir_all(&admin).expect("the foreign registration's directory");
+    test_fixture::create_dir_all(&admin).expect("the foreign registration's directory");
     let checkout = repo.with_file_name(format!("{name}-checkout")).join(".git");
     let mut gitdir = as_git_writes_it(&checkout);
     gitdir.push(b'\n');
-    fs::write(admin.join("gitdir"), gitdir).expect("its gitdir");
-    fs::write(admin.join("commondir"), b"").expect("its commondir, opened and not yet written");
+    test_fixture::write_file(admin.join("gitdir"), gitdir).expect("its gitdir");
+    test_fixture::write_file(admin.join("commondir"), b"")
+        .expect("its commondir, opened and not yet written");
     admin
 }
 
 fn finish_the_registration(admin: &Path, head: &str) {
-    fs::write(admin.join("HEAD"), format!("{head}\n")).expect("the writer writes HEAD");
-    fs::write(admin.join("commondir"), "../..\n").expect("and then commondir");
+    test_fixture::write_file(admin.join("HEAD"), format!("{head}\n"))
+        .expect("the writer writes HEAD");
+    test_fixture::write_file(admin.join("commondir"), "../..\n").expect("and then commondir");
 }
 
 struct OnceContended<T> {
@@ -2911,7 +2807,7 @@ impl<T: Send + 'static> OnceContended<T> {
 
 fn snapshot_store(tree: &crate::rundir::scratch_tree::ScratchTree) -> PathBuf {
     let store = tree.path().join("gate-store");
-    fs::create_dir(&store).expect("a private snapshot store");
+    test_fixture::create_dir(&store).expect("a private snapshot store");
     store
 }
 
@@ -3002,7 +2898,7 @@ fn a_snapshot_add_beside_a_tear_that_stays_refuses_as_the_registrys_and_leaves_i
         1,
         "the snapshot's intent stays for the reclaim"
     );
-    fs::remove_dir_all(&admin).expect("the operator removes the torn registration");
+    test_fixture::remove_dir_all(&admin).expect("the operator removes the torn registration");
     assert_eq!(
         ws.reclaim_gate_workspaces(&store)
             .expect("the reclaim takes the refused snapshot once the store is whole"),
@@ -3012,28 +2908,11 @@ fn a_snapshot_add_beside_a_tear_that_stays_refuses_as_the_registrys_and_leaves_i
 }
 
 fn run_git_with_input(repo: &Path, args: &[&str], input: &[u8]) -> String {
-    let mut child = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let stdout = Workspace::open(repo)
+        .expect("open")
+        .git_output_with_input(args, input.to_vec())
         .expect("run git");
-    child
-        .stdin
-        .take()
-        .expect("git's stdin")
-        .write_all(input)
-        .expect("write git's input");
-    let output = child.wait_with_output().expect("wait for git");
-    assert!(
-        output.status.success(),
-        "git {args:?}: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    String::from_utf8(output.stdout)
+    String::from_utf8(stdout)
         .expect("git's output is UTF-8")
         .trim()
         .to_owned()
@@ -3170,7 +3049,7 @@ fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed(
     #[cfg(unix)]
     let store = {
         let link = tree.path().join("gate-store-link");
-        std::os::unix::fs::symlink(&directory, &link).expect("a link to the store");
+        test_fixture::symlink(&directory, &link).expect("a link to the store");
         link
     };
     #[cfg(windows)]
@@ -3205,17 +3084,13 @@ fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed(
             .is_some_and(|last| last == name.as_encoded_bytes())
     };
     let worktree = |verb: &str| {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(&repo)
-            .args(["worktree", verb])
-            .arg(snapshot.path.as_os_str())
-            .output()
-            .expect("run git");
-        assert!(
-            output.status.success(),
-            "git worktree {verb}: {}",
-            String::from_utf8_lossy(&output.stderr)
+        wm_fixture::git_os(
+            &repo,
+            &[
+                OsStr::new("worktree"),
+                OsStr::new(verb),
+                snapshot.path.as_os_str(),
+            ],
         );
     };
     worktree("lock");
@@ -3275,13 +3150,11 @@ fn a_failed_removal_in_a_store_git_spells_otherwise_is_not_counted_as_reclaimed(
 #[cfg(unix)]
 #[test]
 fn a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     struct RestoreSearch<'a>(&'a Path);
 
     impl Drop for RestoreSearch<'_> {
         fn drop(&mut self) {
-            match fs::set_permissions(self.0, fs::Permissions::from_mode(0o700)) {
+            match test_fixture::set_mode(self.0, 0o700) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => panic!("restore search on {}: {error}", self.0.display()),
@@ -3296,8 +3169,8 @@ fn a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed() {
     let store = snapshot_store(&tree);
     let hidden = tree.path().join("hidden");
     let target = hidden.join("worktrees");
-    fs::create_dir_all(&target).expect("the link's target");
-    std::os::unix::fs::symlink(&target, store.join("worktrees"))
+    test_fixture::create_dir_all(&target).expect("the link's target");
+    test_fixture::symlink(&target, store.join("worktrees"))
         .expect("the store's worktrees, a link into hidden");
     let snapshot = ws
         .gate_snapshot_for_candidate_in_store(&parent, &candidate, &store)
@@ -3317,8 +3190,7 @@ fn a_removal_behind_a_link_git_cannot_search_is_not_counted_as_reclaimed() {
 
     {
         let _restore = RestoreSearch(&hidden);
-        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o600))
-            .expect("search on hidden removed");
+        test_fixture::set_mode(&hidden, 0o600).expect("search on hidden removed");
         assert!(
             fs::symlink_metadata(&snapshot.path).is_err(),
             "prerequisite not met: the mode bit did not bind (running as root or with \
@@ -3485,7 +3357,7 @@ fn the_snapshot_add_veto_attempts_again_only_over_an_empty_destination_it_can_re
     let destination = |tag: &str| tree.path().join(format!("dest-{tag}"));
 
     let empty = destination("empty");
-    fs::create_dir(&empty).expect("an empty destination");
+    test_fixture::create_dir(&empty).expect("an empty destination");
     assert_eq!(legacy_add_veto(&empty), Again::Attempt);
     assert!(
         fs::read_dir(&empty).is_ok_and(|mut entries| entries.next().is_none()),
@@ -3500,8 +3372,8 @@ fn the_snapshot_add_veto_attempts_again_only_over_an_empty_destination_it_can_re
     assert!(!gone.exists(), "and nothing is made there");
 
     let stray = destination("stray");
-    fs::create_dir(&stray).expect("a destination");
-    fs::write(stray.join("stray.txt"), "stray\n").expect("a file in it");
+    test_fixture::create_dir(&stray).expect("a destination");
+    test_fixture::write_file(stray.join("stray.txt"), "stray\n").expect("a file in it");
     assert!(matches!(
         legacy_add_veto(&stray),
         Again::Undecidable { why } if why.contains("is not empty")
@@ -3512,7 +3384,7 @@ fn the_snapshot_add_veto_attempts_again_only_over_an_empty_destination_it_can_re
     );
 
     let file = destination("file");
-    fs::write(&file, "a file where the destination was\n").expect("a file");
+    test_fixture::write_file(&file, "a file where the destination was\n").expect("a file");
     assert!(matches!(
         legacy_add_veto(&file),
         Again::Undecidable { why } if why.contains("is not a directory")
@@ -3520,11 +3392,10 @@ fn the_snapshot_add_veto_attempts_again_only_over_an_empty_destination_it_can_re
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let target = destination("target");
-        fs::create_dir(&target).expect("an empty directory");
+        test_fixture::create_dir(&target).expect("an empty directory");
         let link = destination("link");
-        std::os::unix::fs::symlink(&target, &link).expect("a link to it");
+        test_fixture::symlink(&target, &link).expect("a link to it");
         assert!(matches!(
             legacy_add_veto(&link),
             Again::Undecidable { why } if why.contains("is not a directory")
@@ -3532,15 +3403,14 @@ fn the_snapshot_add_veto_attempts_again_only_over_an_empty_destination_it_can_re
         assert!(target.is_dir(), "the link's target is untouched");
 
         let parent = destination("read-only-parent");
-        fs::create_dir(&parent).expect("a parent");
+        test_fixture::create_dir(&parent).expect("a parent");
         let pinned = parent.join("dest");
-        fs::create_dir(&pinned).expect("an empty destination");
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))
-            .expect("a parent nothing can write");
-        let probe = fs::create_dir(parent.join("probe"));
+        test_fixture::create_dir(&pinned).expect("an empty destination");
+        test_fixture::set_mode(&parent, 0o555).expect("a parent nothing can write");
+        let probe = test_fixture::create_dir(parent.join("probe"));
         let answer = legacy_add_veto(&pinned);
         let still_there = pinned.is_dir();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o755)).expect("writable again");
+        test_fixture::set_mode(&parent, 0o755).expect("writable again");
         assert!(
             probe.is_err(),
             "prerequisite not met: the mode bit did not bind (root, or CAP_DAC_OVERRIDE)"
@@ -3564,7 +3434,8 @@ fn a_kept_pin_is_written_whatever_head_is_and_a_publication_pin_is_not() {
     ] {
         let (_tree, repo) = temp_repo(&format!("k1-{shape}"));
         run_git(&repo, &["switch", "-q", "-c", "upstroke/run-k1"]);
-        fs::write(repo.join("agent-output.txt"), "paid output\n").expect("an output");
+        test_fixture::write_file(repo.join("agent-output.txt"), "paid output\n")
+            .expect("an output");
         let workspace = Workspace::open(&repo).expect("the workspace");
         let candidate = workspace.capture_candidate().expect("a capture");
         let parent = candidate.parent_oid.clone();
@@ -3638,11 +3509,11 @@ fn write_copy_refuses_file_barrier_failure_before_rename_and_keeps_checkout() {
     let (_tree, repo) = temp_repo("copy-barrier-file-half");
     run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb1"]);
     let workspace = Workspace::open(&repo).expect("the workspace");
-    workspace.ensure_run_exclusions().expect("exclusions");
+    test_fixture::ensure_run_exclusions(&workspace).expect("exclusions");
     let copies_dir = repo.join(".upstroke").join("runs").join("cb1");
-    fs::create_dir_all(&copies_dir).expect("copies dir");
+    test_fixture::create_dir_all(&copies_dir).expect("copies dir");
     let output = repo.join("agent-output.txt");
-    fs::write(&output, "paid output\n").expect("uncommitted output");
+    test_fixture::write_file(&output, "paid output\n").expect("uncommitted output");
 
     let head = workspace.head_sha_full().expect("head");
     let pin = KeptPin {
@@ -3656,8 +3527,7 @@ fn write_copy_refuses_file_barrier_failure_before_rename_and_keeps_checkout() {
     };
 
     let fault = crate::util::fail_file_barriers_within(&copies_dir);
-    let error = workspace
-        .discard_into_kept_pin(&pin, &head, &copies)
+    let error = test_fixture::discard_into_kept_pin(&workspace, &pin, &head, &copies)
         .err()
         .expect("file barrier failure must refuse the kept copy and discard");
     drop(fault);
@@ -3694,15 +3564,13 @@ fn write_copy_refuses_file_barrier_failure_before_rename_and_keeps_checkout() {
         "checkout must stay untouched when the file barrier fails"
     );
     assert!(
-        workspace
-            .prepared_pin_target(pin.pin_ref)
+        test_fixture::prepared_pin_target(&workspace, pin.pin_ref)
             .expect("read pin")
             .is_some(),
         "the kept pin ref must exist before copy_pin runs"
     );
 
-    let discard = workspace
-        .discard_into_kept_pin(&pin, &head, &copies)
+    let discard = test_fixture::discard_into_kept_pin(&workspace, &pin, &head, &copies)
         .expect("retry without barrier fault succeeds");
     let copy = discard.copy.expect("published copy path");
     assert!(copy.is_file(), "published bundle must exist on disk");
@@ -3720,10 +3588,11 @@ fn write_copy_refuses_exact_partial_file_barrier_failure_before_rename() {
     let (_tree, repo) = temp_repo("copy-barrier-exact-partial");
     run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb0"]);
     let workspace = Workspace::open(&repo).expect("the workspace");
-    workspace.ensure_run_exclusions().expect("exclusions");
+    test_fixture::ensure_run_exclusions(&workspace).expect("exclusions");
     let copies_dir = repo.join(".upstroke").join("runs").join("cb0");
-    fs::create_dir_all(&copies_dir).expect("copies dir");
-    fs::write(repo.join("agent-output.txt"), "paid output\n").expect("uncommitted output");
+    test_fixture::create_dir_all(&copies_dir).expect("copies dir");
+    test_fixture::write_file(repo.join("agent-output.txt"), "paid output\n")
+        .expect("uncommitted output");
     let candidate = workspace.capture_candidate().expect("capture");
     let pin_ref = "refs/upstroke/prepared/cb0/0-1-kept";
     let kept = workspace
@@ -3779,10 +3648,11 @@ fn write_copy_refuses_exact_directory_barrier_failure_after_rename() {
     let (_tree, repo) = temp_repo("copy-barrier-exact-dir");
     run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb0d"]);
     let workspace = Workspace::open(&repo).expect("the workspace");
-    workspace.ensure_run_exclusions().expect("exclusions");
+    test_fixture::ensure_run_exclusions(&workspace).expect("exclusions");
     let copies_dir = repo.join(".upstroke").join("runs").join("cb0d");
-    fs::create_dir_all(&copies_dir).expect("copies dir");
-    fs::write(repo.join("agent-output.txt"), "paid output\n").expect("uncommitted output");
+    test_fixture::create_dir_all(&copies_dir).expect("copies dir");
+    test_fixture::write_file(repo.join("agent-output.txt"), "paid output\n")
+        .expect("uncommitted output");
     let candidate = workspace.capture_candidate().expect("capture");
     let pin_ref = "refs/upstroke/prepared/cb0d/0-1-kept";
     let kept = workspace
@@ -3838,11 +3708,11 @@ fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout(
     let (_tree, repo) = temp_repo("copy-barrier-dir-half");
     run_git(&repo, &["switch", "-q", "-c", "upstroke/run-cb2"]);
     let workspace = Workspace::open(&repo).expect("the workspace");
-    workspace.ensure_run_exclusions().expect("exclusions");
+    test_fixture::ensure_run_exclusions(&workspace).expect("exclusions");
     let copies_dir = repo.join(".upstroke").join("runs").join("cb2");
-    fs::create_dir_all(&copies_dir).expect("copies dir");
+    test_fixture::create_dir_all(&copies_dir).expect("copies dir");
     let output = repo.join("agent-output.txt");
-    fs::write(&output, "paid output\n").expect("uncommitted output");
+    test_fixture::write_file(&output, "paid output\n").expect("uncommitted output");
 
     let head = workspace.head_sha_full().expect("head");
     let pin = KeptPin {
@@ -3856,8 +3726,7 @@ fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout(
     };
 
     let fault = crate::util::fail_barriers_at(&copies_dir);
-    let error = workspace
-        .discard_into_kept_pin(&pin, &head, &copies)
+    let error = test_fixture::discard_into_kept_pin(&workspace, &pin, &head, &copies)
         .err()
         .expect("directory barrier failure must refuse the kept copy and discard");
     drop(fault);
@@ -3886,8 +3755,7 @@ fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout(
         1,
         "the directory barrier must run after rename publishes the .bundle: {bundles:?}"
     );
-    let pin_sha = workspace
-        .prepared_pin_target(pin.pin_ref)
+    let pin_sha = test_fixture::prepared_pin_target(&workspace, pin.pin_ref)
         .expect("read pin")
         .expect("kept pin ref");
     let listed = String::from_utf8(run_git(
@@ -3910,8 +3778,7 @@ fn write_copy_refuses_directory_barrier_failure_after_rename_and_keeps_checkout(
         "checkout must stay untouched when the directory barrier fails"
     );
 
-    let discard = workspace
-        .discard_into_kept_pin(&pin, &head, &copies)
+    let discard = test_fixture::discard_into_kept_pin(&workspace, &pin, &head, &copies)
         .expect("retry without barrier fault succeeds");
     let copy = discard.copy.expect("published copy path");
     assert!(copy.is_file(), "retry must publish a durable bundle");
@@ -4043,32 +3910,59 @@ fn selection_git<S: AsRef<std::ffi::OsStr>>(
     args: &[S],
     names: &[(&str, OsString)],
 ) -> Vec<u8> {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args([
-        "-c",
-        "user.name=upstroke tests",
-        "-c",
-        "user.email=tests@upstroke.local",
-        "-c",
-        "maintenance.auto=false",
-        "-c",
-        "gc.auto=0",
-        "-c",
-        "protocol.file.allow=always",
+    let capture = scratch("sel-git");
+    let out_path = capture.path().join("stdout");
+    let err_path = capture.path().join("stderr");
+    let env_pairs: Vec<OsString> = names
+        .iter()
+        .map(|(name, value)| {
+            let mut pair = OsString::from(name);
+            pair.push("=");
+            pair.push(value);
+            pair
+        })
+        .collect();
+    let mut sh_args: Vec<&OsStr> = Vec::with_capacity(18 + env_pairs.len() + args.len());
+    sh_args.extend([
+        OsStr::new("-c"),
+        OsStr::new("out=$1; shift; exec env \"$@\" > \"$out\""),
+        OsStr::new("_"),
+        out_path.as_os_str(),
     ]);
-    command.args(args);
-    for (name, value) in names {
-        command.env(name, value);
+    for pair in &env_pairs {
+        sh_args.push(pair.as_os_str());
     }
-    let output = command.output().expect("run git");
+    sh_args.extend([
+        OsStr::new("git"),
+        OsStr::new("-C"),
+        dir.as_os_str(),
+        OsStr::new("-c"),
+        OsStr::new("user.name=upstroke tests"),
+        OsStr::new("-c"),
+        OsStr::new("user.email=tests@upstroke.local"),
+        OsStr::new("-c"),
+        OsStr::new("maintenance.auto=false"),
+        OsStr::new("-c"),
+        OsStr::new("gc.auto=0"),
+        OsStr::new("-c"),
+        OsStr::new("protocol.file.allow=always"),
+    ]);
+    for arg in args {
+        sh_args.push(arg.as_ref());
+    }
+    let (child, _lines) =
+        wm_fixture::LinkedChild::spawn_program(OsStr::new("sh"), &sh_args, &err_path);
+    let status = child
+        .wait_within(Duration::from_secs(60))
+        .expect("run git within 60s");
     assert!(
-        output.status.success(),
+        status.success(),
         "git {:?} in {}: {}",
         args.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
         dir.display(),
-        String::from_utf8_lossy(&output.stderr)
+        fs::read_to_string(&err_path).unwrap_or_default()
     );
-    output.stdout
+    fs::read(&out_path).expect("selection git stdout")
 }
 
 #[cfg(unix)]
@@ -4090,12 +3984,13 @@ fn selection_path(mut output: Vec<u8>) -> PathBuf {
 
 #[cfg(unix)]
 fn selection_repository(path: &Path, files: &[(&str, &str)]) {
-    fs::create_dir_all(path).expect("a repository's directory");
+    test_fixture::create_dir_all(path).expect("a repository's directory");
     selection_git(path, &["init", "-q", "-b", "main"], &[]);
     for (name, content) in files {
         let file = path.join(name);
-        fs::create_dir_all(file.parent().expect("a file's directory")).expect("a file's directory");
-        fs::write(file, content).expect("a fixture file");
+        test_fixture::create_dir_all(file.parent().expect("a file's directory"))
+            .expect("a file's directory");
+        test_fixture::write_file(file, content).expect("a fixture file");
     }
     selection_git(path, &["add", "-A"], &[]);
     selection_git(path, &["commit", "-q", "-m", "initial"], &[]);
@@ -4103,7 +3998,7 @@ fn selection_repository(path: &Path, files: &[(&str, &str)]) {
 
 #[cfg(unix)]
 fn selection_copy_tree(from: &Path, to: &Path) {
-    fs::create_dir_all(to).expect("a copy's directory");
+    test_fixture::create_dir_all(to).expect("a copy's directory");
     for entry in fs::read_dir(from).expect("read a directory to copy") {
         let entry = entry.expect("a directory entry");
         let target = to.join(entry.file_name());
@@ -4112,9 +4007,9 @@ fn selection_copy_tree(from: &Path, to: &Path) {
             selection_copy_tree(&entry.path(), &target);
         } else if kind.is_symlink() {
             let link = fs::read_link(entry.path()).expect("a link's target");
-            std::os::unix::fs::symlink(link, &target).expect("copy a link");
+            test_fixture::symlink(link, &target).expect("copy a link");
         } else {
-            fs::copy(entry.path(), &target).expect("copy a file");
+            test_fixture::copy_file(entry.path(), &target).expect("copy a file");
         }
     }
 }
@@ -4147,9 +4042,9 @@ fn selection_enclosing(root: &Path) -> (PathBuf, PathBuf) {
         &[("README.md", "A\n"), ("work/shared.txt", "base\n")],
     );
     let work = enclosing.join("work");
-    fs::write(work.join("shared.txt"), "user-staged\n").expect("the user's version");
+    test_fixture::write_file(work.join("shared.txt"), "user-staged\n").expect("the user's version");
     selection_git(&enclosing, &["add", "work/shared.txt"], &[]);
-    fs::write(work.join("shared.txt"), "base\n").expect("the file as committed");
+    test_fixture::write_file(work.join("shared.txt"), "base\n").expect("the file as committed");
     (enclosing, work)
 }
 
@@ -4177,7 +4072,9 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
             let mut untouched = enclosing_untouched(&enclosing);
             match shape {
                 "V1" => names = vec![("GIT_DIR", selected.into_os_string())],
-                "V3" => fs::create_dir(work.join(".git")).expect("an empty .git directory"),
+                "V3" => {
+                    test_fixture::create_dir(work.join(".git")).expect("an empty .git directory")
+                }
                 "V4" => {
                     selection_git(&work, &["init", "-q", "-b", "main"], &[]);
                     selection_git(&work, &["add", "shared.txt"], &[]);
@@ -4188,12 +4085,14 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
                     let mut gitfile = b"gitdir: ".to_vec();
                     gitfile.extend(selected.as_os_str().as_encoded_bytes());
                     gitfile.push(b'\n');
-                    fs::write(work.join(".git"), gitfile).expect("a gitfile naming B");
+                    test_fixture::write_file(work.join(".git"), gitfile)
+                        .expect("a gitfile naming B");
                 }
                 "E3" => {
-                    fs::create_dir_all(work.join(".git/objects")).expect("objects");
-                    fs::create_dir_all(work.join(".git/refs")).expect("refs");
-                    fs::write(work.join(".git/HEAD"), "not a ref\n").expect("an invalid HEAD");
+                    test_fixture::create_dir_all(work.join(".git/objects")).expect("objects");
+                    test_fixture::create_dir_all(work.join(".git/refs")).expect("refs");
+                    test_fixture::write_file(work.join(".git/HEAD"), "not a ref\n")
+                        .expect("an invalid HEAD");
                 }
                 _ => {}
             }
@@ -4206,8 +4105,8 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
         }
         "V2" => {
             let work = root.join("plain").join("work");
-            fs::create_dir_all(&work).expect("a directory no repository holds");
-            fs::write(work.join("shared.txt"), "base\n").expect("the file");
+            test_fixture::create_dir_all(&work).expect("a directory no repository holds");
+            test_fixture::write_file(work.join("shared.txt"), "base\n").expect("the file");
             let (_, names) = selection_b(root, &work);
             InheritedSelection {
                 root: work,
@@ -4220,9 +4119,10 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
             let enclosing = root.join("A");
             selection_repository(&enclosing, &[("f", "base\n")]);
             let sub = enclosing.join("sub");
-            fs::create_dir(&sub).expect("the started directory");
-            fs::write(sub.join("f"), "base\n").expect("a file below it");
-            fs::write(enclosing.join(".git/info/exclude"), "/sub/\n").expect("the exclude");
+            test_fixture::create_dir(&sub).expect("the started directory");
+            test_fixture::write_file(sub.join("f"), "base\n").expect("a file below it");
+            test_fixture::write_file(enclosing.join(".git/info/exclude"), "/sub/\n")
+                .expect("the exclude");
             InheritedSelection {
                 root: sub,
                 names: vec![("GIT_DIR", enclosing.join(".git").into_os_string())],
@@ -4255,7 +4155,7 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
         }
         "E4 separate" => {
             let separate = root.join("S");
-            fs::create_dir(&separate).expect("the work tree");
+            test_fixture::create_dir(&separate).expect("the work tree");
             let store = root.join("store");
             selection_git(
                 &separate,
@@ -4269,7 +4169,7 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
                 ],
                 &[],
             );
-            fs::write(separate.join("README.md"), "S\n").expect("a file");
+            test_fixture::write_file(separate.join("README.md"), "S\n").expect("a file");
             selection_git(&separate, &["add", "README.md"], &[]);
             selection_git(&separate, &["commit", "-q", "-m", "S"], &[]);
             InheritedSelection {
@@ -4346,8 +4246,8 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
                 &[],
             );
             let home = root.join("userhome");
-            fs::create_dir(&home).expect("a home directory");
-            fs::write(home.join(".profile"), "profile\n").expect("a dotfile");
+            test_fixture::create_dir(&home).expect("a home directory");
+            test_fixture::write_file(home.join(".profile"), "profile\n").expect("a dotfile");
             let names = vec![
                 ("GIT_DIR", configuration.into_os_string()),
                 ("GIT_WORK_TREE", home.as_os_str().to_owned()),
@@ -4395,7 +4295,7 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
                 &managed,
                 &[("README.md", "idx\n"), ("shared.txt", "base\n")],
             );
-            fs::copy(managed.join(".git/index"), managed.join(".git/index.alt"))
+            test_fixture::copy_file(managed.join(".git/index"), managed.join(".git/index.alt"))
                 .expect("an alternate index");
             InheritedSelection {
                 names: vec![(
@@ -4421,7 +4321,7 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
             let real = root.join("real");
             selection_repository(&real.join("repo"), &[("README.md", "readme\n")]);
             let link = root.join("link");
-            std::os::unix::fs::symlink(&real, &link).expect("a second spelling");
+            test_fixture::symlink(&real, &link).expect("a second spelling");
             let repository = link.join("repo");
             InheritedSelection {
                 names: vec![("GIT_DIR", repository.join(".git").into_os_string())],
@@ -4436,17 +4336,17 @@ fn selection_shape(shape: &str, root: &Path) -> InheritedSelection {
             selection_git(&work, &["add", "shared.txt"], &[]);
             selection_git(&work, &["commit", "-q", "-m", "B: initial"], &[]);
             let store = root.join("store");
-            fs::create_dir(&store).expect("the store");
+            test_fixture::create_dir(&store).expect("the store");
             let names = if shape == "F4" {
                 for item in ["objects", "refs", "config"] {
-                    fs::rename(work.join(".git").join(item), store.join(item))
+                    test_fixture::rename(work.join(".git").join(item), store.join(item))
                         .expect("move part of the repository into the store");
                 }
-                fs::copy(work.join(".git/HEAD"), store.join("HEAD")).expect("HEAD");
+                test_fixture::copy_file(work.join(".git/HEAD"), store.join("HEAD")).expect("HEAD");
                 selection_copy_tree(&store.join("refs"), &work.join(".git/refs"));
                 vec![("GIT_COMMON_DIR", store.into_os_string())]
             } else {
-                fs::rename(work.join(".git/objects"), store.join("objects"))
+                test_fixture::rename(work.join(".git/objects"), store.join("objects"))
                     .expect("move the object store");
                 vec![(
                     "GIT_OBJECT_DIRECTORY",
@@ -4605,8 +4505,9 @@ fn legacy_selection_helper() {
         top.as_path(),
         "Workspace::open returns the top level Git reports under the inherited names"
     );
-    fs::write(ws.root().join(&worker_file), "worker edit\n").expect("the worker's edit");
-    fs::write(ws.root().join("worker-new.txt"), "a file the worker made\n")
+    test_fixture::write_file(ws.root().join(&worker_file), "worker edit\n")
+        .expect("the worker's edit");
+    test_fixture::write_file(ws.root().join("worker-new.txt"), "a file the worker made\n")
         .expect("the worker's new file");
     let candidate = ws.capture_candidate().expect("capture");
     {
@@ -4652,12 +4553,12 @@ fn a_snapshot_add_never_writes_an_inherited_index() {
                 ],
                 &[],
             );
-            fs::write(linked.join("tracked.txt"), "staged in another work tree\n")
+            test_fixture::write_file(linked.join("tracked.txt"), "staged in another work tree\n")
                 .expect("another work tree's change");
             selection_git(&linked, &["add", "tracked.txt"], &[]);
             managed.join(".git/worktrees/other-work-tree/index")
         } else {
-            fs::write(managed.join("tracked.txt"), "staged by the user\n")
+            test_fixture::write_file(managed.join("tracked.txt"), "staged by the user\n")
                 .expect("the user's change");
             selection_git(&managed, &["add", "tracked.txt"], &[]);
             managed.join(".git/index")
@@ -4733,7 +4634,8 @@ fn the_private_index_binding_survives_the_scope_at_the_checkout_and_in_a_snapsho
             &managed,
             &[("README.md", "readme\n"), ("tracked.txt", "one\n")],
         );
-        fs::write(managed.join("tracked.txt"), "staged by the user\n").expect("the user's change");
+        test_fixture::write_file(managed.join("tracked.txt"), "staged by the user\n")
+            .expect("the user's change");
         selection_git(&managed, &["add", "tracked.txt"], &[]);
         let index = managed.join(".git/index");
         let before = fs::read(&index).expect("the checkout's index");
@@ -4854,7 +4756,7 @@ fn paths_with_newlines_and_undecodable_bytes_are_untouched_by_the_scope() {
         // answers EILSEQ), so no path holding one exists there. The refusal is measured and
         // reported, and the row is not counted as passed.
         if undecodable {
-            match fs::create_dir(tree.path().join(&leaf)) {
+            match test_fixture::create_dir(tree.path().join(&leaf)) {
                 Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => {
                     refused.push(label);
                     continue;
@@ -4866,12 +4768,13 @@ fn paths_with_newlines_and_undecodable_bytes_are_untouched_by_the_scope() {
             let enclosing = tree.path().join("A");
             selection_repository(&enclosing, &[("f", "base\n")]);
             let sub = enclosing.join(&leaf);
-            fs::create_dir(&sub).expect("the started directory");
-            fs::write(sub.join("f"), "base\n").expect("a file below it");
+            test_fixture::create_dir(&sub).expect("the started directory");
+            test_fixture::write_file(sub.join("f"), "base\n").expect("a file below it");
             let mut exclude = b"/".to_vec();
             exclude.extend(leaf.as_os_str().as_encoded_bytes());
             exclude.extend(b"/\n");
-            fs::write(enclosing.join(".git/info/exclude"), exclude).expect("the exclude");
+            test_fixture::write_file(enclosing.join(".git/info/exclude"), exclude)
+                .expect("the exclude");
             (sub, enclosing)
         } else {
             let repository = tree.path().join(&leaf);
@@ -4941,10 +4844,9 @@ fn undecodable_scope_helper() {
     if env::var_os(SELECTION_MODE).is_some_and(|mode| mode == "refusal") {
         let private =
             env::temp_dir().join(format!("upstroke-newline-scope-{}", crate::ulid::ulid()));
-        let refused = ws
-            .recorded_objects_scope(Some(&private))
+        let refused = test_fixture::recorded_objects_scope(&ws, Some(&private))
             .expect_err("the constructor refuses a common directory Git cannot read in a key");
-        let _ = fs::remove_dir_all(&private);
+        let _ = test_fixture::remove_dir_all(&private);
         assert!(
             refused.to_string().contains(
                 "its path contains a newline, which Git cannot read in a configuration key"
@@ -4953,7 +4855,7 @@ fn undecodable_scope_helper() {
         );
         return;
     }
-    fs::write(ws.root().join("worker-new.txt"), "a file the worker made\n")
+    test_fixture::write_file(ws.root().join("worker-new.txt"), "a file the worker made\n")
         .expect("the worker's new file");
     let candidate = ws.capture_candidate().expect("capture");
     let snapshot = ws
@@ -4987,7 +4889,8 @@ fn a_work_tree_the_engine_made_reads_the_runs_common_dir_under_a_relative_common
         ],
         &[("GIT_COMMON_DIR", OsString::from("../common"))],
     );
-    fs::write(slot.join("slot-new.txt"), "staged in the slot\n").expect("a new file");
+    test_fixture::write_file(slot.join("slot-new.txt"), "staged in the slot\n")
+        .expect("a new file");
     let absolute = [("GIT_COMMON_DIR", common.clone().into_os_string())];
     selection_git(&slot, &["add", "slot-new.txt"], &absolute);
     let staged = selection_line(selection_git(&slot, &["write-tree"], &absolute));
