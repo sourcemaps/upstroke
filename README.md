@@ -62,6 +62,7 @@ On Windows, Codex can review but not implement.
 | `upstroke resume <run-id> [--budget 30]` | Continues a stopped run from its event log. |
 | `upstroke resume <run-id> --amend edit.md` | Applies an edit of task text to a stopped run before anything is dispatched. |
 | `upstroke export-decisions <run-id> [--format csv]` | Exports a finished run's routing decisions. |
+| `upstroke skill install --agent <claude\|codex\|antigravity\|all>` | Opt-in offline install of the bundled agent skill (`--scope user\|project`, `--dry-run`; also `status` and `uninstall`). |
 
 `run` and `resume` exit `0` when the run is complete, `2` when it is parked on unanswered
 questions, `3` when it stopped at its budget (raise it and `resume`), and `1` when it halted or
@@ -103,6 +104,25 @@ run_usd = 15.0                         # api-equivalent; reaching it ends the ru
 name = "test"
 cmd = "cargo test"
 ```
+
+## Agent skills
+Skill installation is strictly opt-in: `cargo install` and other `upstroke` subcommands never read
+or write agent skill directories. [`skills/upstroke/SKILL.md`](skills/upstroke/SKILL.md) is
+embedded in the `upstroke` binary, so `upstroke skill install`, `status`, and `uninstall` make
+zero network calls and spawn zero child processes.
+
+`--scope user` is the default, writing under your home directory (`.claude/skills/upstroke/SKILL.md`
+for Claude Code, `.agents/skills/upstroke/SKILL.md` for Codex, and
+`.gemini/config/skills/upstroke/SKILL.md` for Antigravity). `--scope project` writes under the
+current directory (`.claude/skills/upstroke/SKILL.md` for Claude Code, and
+`.agents/skills/upstroke/SKILL.md` shared by Codex and Antigravity, so uninstalling one removes
+the shared file for both); in a git repository, commit or `.gitignore` project-scoped skill files
+before `upstroke run`, which refuses untracked files. `status` defaults to `--agent all` and is
+read-only; `install` and `uninstall` require `--agent <claude|codex|antigravity|all>`, support
+`--dry-run`, normalize `\r\n` to `\n` for writing and comparison (making `install` idempotent on
+matching bytes), refuse differing regular files (local edits or another `upstroke` version) unless
+`--force` is passed, and never follow symlinks or reparse points
+([design/18](design/18_design_cli_surface.md)).
 
 ## Guarantees
 - **Agents edit files; the engine owns git and never pushes.**

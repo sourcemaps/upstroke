@@ -13,6 +13,9 @@ upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, re
 upstroke capacity --windows [--config <path>] [--pools <path>]
 upstroke capacity serve [--pools <path>] [--dir <path>] # Unix, stage 1 built: local capacity handler over a Unix socket
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
+upstroke skill install --agent <claude|codex|antigravity|all> [--scope user|project] [--dry-run] [--force]
+upstroke skill status [--agent <claude|codex|antigravity|all>] [--scope user|project]
+upstroke skill uninstall --agent <claude|codex|antigravity|all> [--scope user|project] [--dry-run] [--force]
 ```
 
 The export reads only the named, non-live run's event log and `plan.normalized.json`: it makes no HTTP request, branch switch, lock acquisition, or write. JSONL is the default; CSV has the same logical rows, with nested review passes and path hints represented as quoted JSON cells. See §25 for schema 2, legacy unknowns, and the measured/derived boundary.
@@ -254,3 +257,84 @@ one space and any other control character is written as its `\u{..}` escape rath
 the terminal. The set of events a line can describe is closed — a variant the binary does not know
 is a build error, never a line that renders as nothing. The line is a contract with an operator,
 not a debug aid, and a change to it is a change to this section.
+
+### `upstroke skill`
+
+`upstroke skill` manages the opt-in agent skill file embedded in the `upstroke` binary
+(`skills/upstroke/SKILL.md`, compiled via `include_str!`). Skill management is strictly opt-in: no
+other subcommand and no `cargo install` step ever reads or writes agent skill directories
+implicitly. Every `upstroke skill` subcommand makes zero network requests and spawns zero child
+processes, and is classed `CommandClass::ReadOnly` (containing no supervised agent process tree).
+`install` and `uninstall` require an explicit `--agent <claude|codex|antigravity|all>`; `status`
+defaults to `--agent all`; all three default to `--scope user`.
+
+**Scopes and canonical paths.** Under `--scope user`, the anchor directory is resolved from
+environment variables in platform order matching `util::user_upstroke_dir()` (`USERPROFILE`, then
+`HOME` on Windows; `HOME`, then `USERPROFILE` on Unix, ignoring empty values) and deliberately
+ignores agent-specific overrides such as `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `XDG_CONFIG_HOME`.
+Under `--scope project`, the anchor directory is `std::env::current_dir()`, with zero `git`
+subprocesses, so it works identically in non-git projects and git repositories. Canonical target
+paths beneath the scope anchor are fixed:
+
+| Agent | `--scope user` (under home directory) | `--scope project` (under current directory) |
+|---|---|---|
+| `claude` | `.claude/skills/upstroke/SKILL.md` | `.claude/skills/upstroke/SKILL.md` |
+| `codex` | `.agents/skills/upstroke/SKILL.md` | `.agents/skills/upstroke/SKILL.md` |
+| `antigravity` | `.gemini/config/skills/upstroke/SKILL.md` | `.agents/skills/upstroke/SKILL.md` |
+
+**Target deduplication and shared-path display.** Targets are resolved in canonical agent order
+(`claude`, `codex`, `antigravity`) and deduplicated by resolved path before preflight, mutation,
+and rendering, while preserving the full list of agents that share each path. Under
+`--scope project`, `codex` and `antigravity` share `<project>/.agents/skills/upstroke/SKILL.md`:
+with `--agent all`, the shared path is processed once and reported as
+`codex, antigravity: <path> — ...`; when only one of the sharing agents is requested, the line
+annotates the sharing (`<agent> (shared with <other>): <path> — ...`). Because the file is shared,
+uninstalling either `codex` or `antigravity` at project scope removes the skill for both, and
+`uninstall` warns accordingly (`note: removing <path> also affects shared agent(s): <other>.`).
+
+**Comparison, install, status, and uninstall semantics.** Line-ending normalization converts `\r\n`
+sequences to `\n` both for the canonical bytes written on `install` and when comparing an existing
+regular file on disk against the binary's bundled `SKILL.md` (lone `\r` bytes are preserved so stray
+carriage returns still register as differing). `status` is read-only and reports each target as
+`not installed`, `up to date`, `modified` (regular file differing from the normalized bundled bytes,
+including local edits or another `upstroke` version), or `refused — <reason>`. `install` writes
+absent targets (`installed`), is idempotent on identical normalized bytes (`unchanged`, exit `0`),
+and refuses differing regular files (including local edits or another `upstroke` version) unless
+`--force` is passed (`overwritten`). `uninstall` is idempotent on absent targets (`not installed`,
+exit `0`), removes regular files matching normalized bundled bytes, and refuses differing regular
+files (including local edits or older `upstroke` versions) unless `--force` is passed. After
+removing `SKILL.md`, `uninstall` verifies the immediate `upstroke` directory
+(`<skills-root>/upstroke`, i.e., `.claude/skills/upstroke`, `.agents/skills/upstroke`, or
+`.gemini/config/skills/upstroke`) is a real directory inside the canonical anchor and attempts a
+single non-recursive `remove_dir` on `<skills-root>/upstroke` only (`removed (directory removed)`
+when emptied and removed, `removed` when non-empty or already absent); it never recurses and never
+removes parent directories above `upstroke`. `--dry-run` on `install` or `uninstall` runs the same
+preflight and prints `would install`, `would overwrite`, `would remove`, `unchanged`,
+`not installed`, or `refused — <reason>` without mutating the filesystem.
+
+**Security, write contract, output, and exit codes.** `install` and `uninstall` perform an
+all-or-nothing preflight across every deduplicated target before any filesystem mutation: if
+`--dry-run` is set or any target is refused, zero files or directories are created, modified, or
+deleted (a non-dry-run refusal also prints `no files were changed.`). The scope anchor must exist
+and be a directory and is canonicalized (`fs::canonicalize`). Every relative path component down to
+`SKILL.md` is walked component by component with `fs::symlink_metadata` (never following symlinks),
+refusing any symlink, junction, or Windows reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), any
+non-directory parent component, and any non-regular leaf file; parent containment inside the
+canonicalized anchor, leaf safety, and (without `--force`) preflight leaf expectations are
+re-checked immediately before rename or removal. **`--force` never overrides safety refusals.** On `install`, missing parent directories are created one component at a time, canonical LF bytes
+are staged beside the target via exclusive `File::create_new` under a unique
+`.upstroke-skill-staged-<ULID>.tmp` name, written and closed, re-verified against those checks, and
+atomically replaced into `SKILL.md` via `fs::rename` (atomic visibility by rename, not
+`fsync`-durable; on any error after staging creation, cleanup removes only that staged `.tmp`
+file). Every rendered line passes through `one_line` sanitization (`TerminalLines`): newlines,
+carriage returns, and tabs become spaces and other control characters become visible `\u{..}`
+escapes. Exit codes are `0` on success (including idempotent no-ops, unrefused `--dry-run`, and
+`status` reports), `1` on `install`/`uninstall` refusal (including `--dry-run` refusals) or
+fatal/I/O error (including an unresolvable or invalid scope anchor on `status`), and `2` on CLI
+usage error.
+
+**Clean working tree note.** Project-scoped installs (`--scope project`) write files inside the
+current directory. In a git repository, those files are untracked (or modified) and `upstroke run`
+refuses untracked files, so project-scoped skill files must be committed or `.gitignore`d before
+running `upstroke run`. When a non-dry-run project-scoped `install` writes or overwrites files, the
+CLI prints a reminder note to that effect.
