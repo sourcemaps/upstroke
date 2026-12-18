@@ -5,7 +5,7 @@ disposition: deferred
 category: liveness
 pr: 320
 reviewed_sha: 23021ff6a3f13c5833baffc5c6b714ff7cb9c95d
-location: src/rundir.rs:2492
+location: src/rundir/cleanup.rs:155
 provenance: pre_existing
 first_bad:
 guard: the change that takes up production's cleanup-lease probe; carried beside `PR281-CLEANUP-LEASE-HOLD-OUTLIVED-AND-ITS-UNREADABLE-TWIN`, whose production inheritance is deferred too

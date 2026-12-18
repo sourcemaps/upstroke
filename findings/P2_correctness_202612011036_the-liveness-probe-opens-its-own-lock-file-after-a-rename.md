@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 464
 reviewed_sha: af67d276c22ce92ce1e3ba6dc543593cf26f17a7
-location: src/rundir.rs:2676
+location: src/rundir/locks.rs:442
 provenance: pre_existing
 first_bad:
 guard: the change that makes the liveness probe know its own process's lock whatever path it is given

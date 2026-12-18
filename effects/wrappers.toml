@@ -159,12 +159,16 @@ effect_free = [
 #
 # Both are widenings. No name that was classified before is unclassified now.
 #
-# Every one of the five is `effect_free`, and that is what the split was arranged
-# to make true: no funnel and no effect site moved. Each child DENIES all three
-# governed lints at file scope and takes no `effects/allowlist.toml` row -- the
-# whole run-directory, answer and lock funnel surface, its atomic publication
-# primitives and its platform locking stayed in the parent, which keeps the
-# allowlist identity.
+# Every one of the five is `effect_free`, and that is what the `m3-rundir` split
+# was arranged to make true: no funnel and no effect site moved in that split.
+# Each child forbids all three governed lints at file scope and takes no
+# `effects/allowlist.toml` row. (A subsequent split moved the domain funnel
+# bodies and R28 cleanup-lease probes out of `src/rundir.rs` into six reviewed
+# allowlisted children -- `publication.rs`, `report.rs`, `husks.rs`,
+# `answers.rs`, `locks.rs`, and `cleanup.rs` -- alongside two more
+# `#![forbid(...)]` pure children, `hooks.rs` and `records.rs`; `src/rundir.rs`
+# retains the shared private atomic-publication/directory helpers and
+# `hold_cleanup_lease_for_child`.)
 [[module]]
 path = "src/rundir/classify.rs"
 crate_path = "upstroke::rundir::classify"
@@ -763,37 +767,8 @@ effect_free = [
 [[module]]
 path = "src/rundir.rs"
 crate_path = "upstroke::rundir"
-shared = { acquire = 2, drop = 4, durability_ledger = 2, enter = 2, hold_cleanup_lease_for_child = 2, holder = 2, hook = 3, is_held = 2, lock_file = 2, new = 2, take = 4 }
-funnel = [
-    "acquire_hooked",
-    "acquire_in_hooked",
-    "create_private_dir",
-    "create_private_skeleton",
-    "create_public_dir",
-    "ingest_answer",
-    "observe_cleanup_hold",
-    "publish_answer",
-    "publish_commit_record",
-    "publish_marker",
-    "publish_owner_record",
-    "release",
-    "remove_marker",
-    "remove_private_husk",
-    "remove_public_husk",
-    "remove_unbound_husk",
-    "stage_answer",
-    "stage_commit_record",
-    "stage_marker",
-    "stage_owner_record",
-    # The directory barrier of `Report.Write` alone, for a finalization that
-    # finds the report current: consults the report's two sites around the
-    # barrier exactly as `write_report` does around the write (PR10's round 5;
-    # until then it took the hooks for their ledger and reached no site).
-    "sync_report_dir",
-    "write_plan",
-    "write_question_payload",
-    "write_report",
-]
+shared = { hold_cleanup_lease_for_child = 2 }
+funnel = []
 effectful = [
     # Opens the run's cleanup lease, takes a shared `flock` on it and arranges
     # for the next child the `Command` spawns to inherit that hold (R28). Takes
@@ -803,60 +778,122 @@ effectful = [
     # child, and denied to every other caller in clippy.toml.
     "hold_cleanup_lease_for_child",
 ]
-effectful_unnameable = [
-    "is_held",
-    "take",
-]
+effectful_unnameable = []
 effect_free = [
-    "acquire",
-    "acquire_in",
     "active_cleanup_lease_paths",
-    "active_paths",
     "answers",
     "artifacts",
+    "default_private_root",
+    "events",
+    "from_parts",
+    "gate_worktrees",
+    "gates",
+    "lock_file",
+    "new",
+    "plan_json",
+    "public_dir",
+    "questions",
+    "report_json",
+    "reviews",
+    "runs_root",
+    "settings",
+    "transcripts",
+    "with_private_root",
+]
+
+# Observer seam and funnel protocol (`RunDirHooks`, `NoHooks`, `HarnessHooks`,
+# `apply`, `funnel`). Performs no governed effect of its own and forbids all
+# three governed lints.
+[[module]]
+path = "src/rundir/hooks.rs"
+crate_path = "upstroke::rundir::hooks"
+shared = { durability_ledger = 2, hook = 3 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "apply",
+    "durability_ledger",
+    "funnel",
+    "harness",
+    "hook",
+    "ledger",
+    "new",
+    "recording_durability",
+]
+
+# Run-creation record types, `RepoKey` derivation, and read-only post-error
+# commit-record stat. Performs no governed effect and forbids all three
+# governed lints.
+[[module]]
+path = "src/rundir/records.rs"
+crate_path = "upstroke::rundir::records"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "as_str",
     "commit_record_after_error",
+    "fmt",
+    "for_repo",
+    "for_worktree_git_dir",
+    "from_recorded",
+    "permits_deletion",
+    "v1",
+]
+
+# Run-directory creation, atomic marker/owner/commit record publication, plan
+# writing, and question-payload funnels (`RunDir.*` excluding `WriteReport`,
+# `RemovePublicHusk`, `RemovePrivateHusk`). The twelve `funnel` items issue
+# their effects inside `RunDirSite`-taking funnels; `create_fresh` delegates to
+# private `create_fresh_hooked` (which hooks every creation), while `create`
+# delegates to `create_hooked`, which hooks `create_public_dir` and
+# `create_private_dir` and also creates the eight skeleton directories through
+# the bare `create_dir` helper in `src/rundir.rs` outside any site (reached by
+# sequential resume at `src/engine/resume.rs:436`).
+[[module]]
+path = "src/rundir/publication.rs"
+crate_path = "upstroke::rundir::publication"
+funnel = [
+    "create_private_dir",
+    "create_private_skeleton",
+    "create_public_dir",
+    "publish_commit_record",
+    "publish_marker",
+    "publish_owner_record",
+    "remove_marker",
+    "stage_commit_record",
+    "stage_marker",
+    "stage_owner_record",
+    "write_plan",
+    "write_question_payload",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "create",
     # Delegates to the private site-taking fresh-creation implementation.
     "create_fresh",
     "create_hooked",
-    "default_private_root",
-    "drop",
-    "durability_ledger",
-    "enter",
-    # Enters, on the calling thread and for as long as the returned guards live,
-    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
-    # boundary, so every reaper `spawn_reaper` forks there holds them
-    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
-    # only; no file, lock or process.
-    "enter_carried_cleanup_scope",
-    "enter_cleanup_scope",
-    "entries",
-    "events",
-    "fmt",
-    "for_repo",
-    "for_worktree_git_dir",
-    "from_parts",
-    "from_recorded",
-    "gate_worktrees",
-    "gates",
-    "harness",
-    "holder",
-    "hook",
-    "is_running",
-    "ledger",
-    "lock_file",
-    "new",
-    # `StagedAnswer::path`: the staged answer file's path, for a caller that
-    # inspects the residue. A path; nothing is opened.
-    "path",
-    "permits_deletion",
-    "plan_json",
-    "public_dir",
-    "questions",
+]
+
+# Report publication funnels (`RunDir.WriteReport` / `Report.Write`) and
+# read-only staging-record / leftover inspection helpers.
+[[module]]
+path = "src/rundir/report.rs"
+crate_path = "upstroke::rundir::report"
+funnel = [
+    # The directory barrier of `Report.Write` alone, for a finalization that
+    # finds the report current: consults the report's two sites around the
+    # barrier exactly as `write_report` does around the write (PR10's round 5;
+    # until then it took the hooks for their ledger and reached no site).
+    "sync_report_dir",
+    "write_report",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
     "recorded_report_staging",
-    "recording_durability",
-    "report_json",
     # Lists what the report's protocol has left staged under the public
     # directory — the staging directory and its entries: `symlink_metadata`
     # and `read_dir`, nothing created, renamed or removed. The tests' witness
@@ -864,18 +901,105 @@ effect_free = [
     # and 9).
     "report_staging_leftovers",
     "report_staging_record",
-    "reviews",
-    "runs_root",
-    "settings",
-    "transcripts",
     "unrecorded_report_staging",
-    "v1",
-    "with_private_root",
+]
+
+# Husk-removal funnels (`RunDir.RemovePublicHusk`, `RunDir.RemovePrivateHusk`)
+# and read-only directory-listing helpers shared with `ownership.rs`.
+[[module]]
+path = "src/rundir/husks.rs"
+crate_path = "upstroke::rundir::husks"
+funnel = [
+    "remove_private_husk",
+    "remove_public_husk",
+    "remove_unbound_husk",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "collect_entry_names",
+    "entries",
+    "read_dir_names",
+    "staged_marker_is_a_regular_file",
+]
+
+# Answer-group funnels (`Answer.StageWrite`, `Answer.PublishRename`,
+# `Answer.Ingest`).
+[[module]]
+path = "src/rundir/answers.rs"
+crate_path = "upstroke::rundir::answers"
+funnel = [
+    "ingest_answer",
+    "publish_answer",
+    "stage_answer",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `StagedAnswer::path`: the staged answer file's path, for a caller that
+    # inspects the residue. A path; nothing is opened.
+    "path",
+]
+
+# Lock-group funnels (`Lock.*`), liveness probe (`is_running`), and platform
+# lock primitives (`imp`). Private `imp::take` runs solely inside `Lock.AcquireRun`
+# and `Lock.AcquireWorktree`.
+[[module]]
+path = "src/rundir/locks.rs"
+crate_path = "upstroke::rundir::locks"
+shared = { acquire = 2, drop = 2, holder = 2, take = 2 }
+funnel = [
+    "acquire_hooked",
+    "acquire_in_hooked",
+    "observe_cleanup_hold",
+    "release",
+]
+effectful = []
+effectful_unnameable = [
+    "take",
+]
+effect_free = [
+    "acquire",
+    "acquire_in",
+    "drop",
+    "enter_cleanup_scope",
+    "holder",
+    "is_running",
+    "lock_file",
+    "refused",
+    "release_claim_after_file",
+    "release_file_then",
     # The physical worktree's lock-file path, joined from the worktree git dir:
     # what `WorktreeLock` takes, and what a container runner's dormant backstop
     # takes itself before it may act (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE).
     # A path; nothing is opened.
     "worktree_lock_file",
+]
+
+# Private R28 crash-cleanup lease probes (`take`, `is_held`, called solely
+# inside `locks.rs`'s `Lock.ProbeCleanupExclusive` and `Lock.ObserveCleanupHold`
+# funnels) and per-thread cleanup scope guards.
+[[module]]
+path = "src/rundir/cleanup.rs"
+crate_path = "upstroke::rundir::cleanup"
+shared = { drop = 2, enter = 2, is_held = 2, take = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = [
+    "is_held",
+    "take",
+]
+effect_free = [
+    "active_paths",
+    "cleanup_lock_file",
+    "drop",
+    "enter",
+    # Enters, on the calling thread and for as long as the returned guards live,
+    # the cleanup scope of each lease path a `RunnerCall` carried across a thread
+    # boundary, so every reaper `spawn_reaper` forks there holds them
+    # (PR12-INV9-CONTAINER-HELPER-CLEANUP-LEASE). The thread's scope registry
+    # only; no file, lock or process.
+    "enter_carried_cleanup_scope",
 ]
 
 [[module]]
@@ -1215,31 +1339,8 @@ effect_free = [
 [[module]]
 path = "src/runner/container.rs"
 crate_path = "upstroke::runner::container"
-shared = { discard = 2, materialize = 2, new = 3, phase = 3, trace = 2 }
-funnel = [
-    "write_intent",
-    "create_container",
-    "start_container",
-    "mount_git_view",
-    "stop_container",
-    "remove_container",
-    "unmount_git_view",
-    "remove_intent",
-    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
-    # published half never landed. The frozen `ContainerSite` has eight
-    # variants and this is that same site, not a ninth.
-    "remove_staged_intent",
-    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`): `#[cfg(test)] mod uncovered`.
-    "release",
-    # `release` keeping whether the container itself was stopped and removed,
-    # for the runner's process-fate classification (the reviews of `916852c9`,
-    # regression 1); the same four sites in the same order.
-    "release_classified",
-    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
-    # public since the runner reads its `container_released` fact.
-    "cancel_reached",
-    "reclaim",
-]
+shared = { discard = 2, materialize = 2, new = 2 }
+funnel = []
 effectful = [
     "runtime::ContainerRuntime::create",
     "runtime::ContainerRuntime::start",
@@ -1250,43 +1351,198 @@ effectful = [
 ]
 effectful_unnameable = []
 effect_free = [
+    "available",
+    "closed_by_a_reaper",
+    "collect",
+    "containers_with_label",
+    "image_by_id",
+    "image_by_reference",
+    "image_environment",
+    "new",
+    "observe",
+    "orphan_window",
+    "probe",
+    "volume_present",
+]
+
+# Observer seam and funnel dispatch protocol (`ContainerHooks`, `NoHooks`,
+# `HarnessHooks`, `funnel`, `funnel_reporting_attempt`, `expect_site`). Performs
+# no governed effect of its own and forbids all three governed lints.
+[[module]]
+path = "src/runner/container/hooks.rs"
+crate_path = "upstroke::runner::container::hooks"
+shared = { phase = 3, trace = 2 }
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "expect_site",
+    "funnel",
+    "funnel_reporting_attempt",
+    # `HarnessHooks`'s two accessors, the pair `src/rundir/hooks.rs`'s own
+    # `HarnessHooks` already classifies here by the same names. Both hand back a
+    # handle the caller already owns -- the shared `HookHarness`, and the
+    # `ContainerTrace` the funnel writes into. Neither reaches the daemon.
+    "harness",
+    "new",
+    "phase",
+    "recording_trace",
     # `ContainerHooks::trace`'s default body -- `ContainerTrace::off()`, what
     # production passes. In the domain since `PR6-LANEF-007`.
     "trace",
-    "available",
+]
+
+# Durable R26 container intent persistence funnels (`Container.WriteIntent`,
+# `Container.RemoveIntent`) and read-only intent directory scanners. Carries
+# `#![allow(clippy::disallowed_methods)]` and forbids `disallowed_types` and
+# `disallowed_macros`.
+[[module]]
+path = "src/runner/container/intent_store.rs"
+crate_path = "upstroke::runner::container::intent_store"
+funnel = [
+    "remove_intent",
+    # `PR6-ACCT-007`: `Container.RemoveIntent` reached for a name whose
+    # published half never landed. The frozen `ContainerSite` has eight
+    # variants and this is that same site, not a ninth.
+    "remove_staged_intent",
+    "write_intent",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "list_intents",
+    # `PR6-ACCT-007`: the staged half of the same namespace scan. A directory
+    # read and a parse, like `list_intents` beside it.
+    "list_staged_intents",
+    "read_intent",
+]
+
+# The six runtime- and view-primitive Container funnels (`Container.Create`,
+# `Container.Start`, `Container.MountGitView`, `Container.Stop`,
+# `Container.Remove`, `Container.UnmountGitView`); `create_container` also
+# checks R20 credential volumes via read-only `runtime.volume_present` before
+# entering `Container.Create`. Carries `#![allow(clippy::disallowed_methods)]`
+# and forbids `disallowed_types` and `disallowed_macros`.
+[[module]]
+path = "src/runner/container/ops.rs"
+crate_path = "upstroke::runner::container::ops"
+funnel = [
+    "create_container",
+    "mount_git_view",
+    "remove_container",
+    "start_container",
+    "stop_container",
+    "unmount_git_view",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = []
+
+# Container cancel, release, and reclaim orchestration over the Container
+# funnels (`cancel_reached`, `release`, `release_classified`, `reclaim`) plus
+# `CancelResidue::is_empty` and read-only `observe_terminated` (which calls
+# `ContainerRuntime::observe`, classified `effect_free` on `src/runner/container.rs`).
+# Forbids all three governed lints.
+[[module]]
+path = "src/runner/container/lifecycle.rs"
+crate_path = "upstroke::runner::container::lifecycle"
+funnel = [
+    # The exhaustive cancel the runner's `cancel` and `release` delegate to,
+    # public since the runner reads its `container_released` fact.
+    "cancel_reached",
+    "reclaim",
+    # `launch` is test-only since PR11 follow-up A (`FUA-I1-MACRO`):
+    # `#[cfg(test)] mod uncovered` in `src/runner/container.rs`.
+    "release",
+    # `release` keeping whether the container itself was stopped and removed,
+    # for the runner's process-fate classification (the reviews of `916852c9`,
+    # regression 1); the same four sites in the same order.
+    "release_classified",
+]
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    # `CancelResidue::is_empty`: whether a cancel or a release had anything
+    # to report; a read of the value it is asked about.
+    "is_empty",
+    "observe_terminated",
+]
+
+# Pure Docker CLI argument builders, `--mount` option validation/formatting,
+# and stdout/inspect/ps output parsers. Forbids all three governed lints and
+# starts no subprocesses.
+[[module]]
+path = "src/runner/container/codec.rs"
+crate_path = "upstroke::runner::container::codec"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "docker_create_arguments",
+    "exit_status_of",
+    "exit_text",
+    "image_environment_of",
+    "into_inspection",
+    "listed_state",
+    "liveness_of",
+    "mount_argument",
+    "mount_option_refusal",
+    "parse_image_inspection",
+    "parse_ps_output",
+    "spelled",
+    "unfinished",
+]
+
+# Pure daemon diagnostic classification and stop/remove settlement logic.
+# Forbids all three governed lints and starts no subprocesses.
+[[module]]
+path = "src/runner/container/diagnostics.rs"
+crate_path = "upstroke::runner::container::diagnostics"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
     # `PR6-RECOV-005`: the two halves of "could not be reached" vs "reached and
     # refused". Both read a string and return a value; neither touches the
     # machine, which is the point -- the classification is reachable, and
     # testable, without a daemon.
     "classify_docker_failure",
+    "establishes",
+    "is_absent",
     "is_unreachable_diagnostic",
-    # `CancelResidue::is_empty`: whether a cancel or a release had anything
-    # to report; a read of the value it is asked about.
-    "is_empty",
-    "closed_by_a_reaper",
-    "collect",
-    "containers_with_label",
-    # `HarnessHooks`'s two accessors, the pair `src/rundir.rs`'s own
-    # `HarnessHooks` already classifies here by the same names. Both hand back a
-    # handle the caller already owns -- the shared `HookHarness`, and the
-    # `ContainerTrace` the funnel writes into. Neither reaches the daemon.
-    "harness",
-    "image_by_id",
-    "image_by_reference",
-    "image_environment",
-    "list_intents",
-    # `PR6-ACCT-007`: the staged half of the same namespace scan. A directory
-    # read and a parse, like `list_intents` beside it.
-    "list_staged_intents",
-    "new",
-    "observe",
-    "observe_terminated",
-    "orphan_window",
-    "phase",
-    "probe",
-    "read_intent",
-    "recording_trace",
-    "volume_present",
+    "refused",
+    "removal_answer",
+    "settle_remove",
+    "settle_stop",
+    "stop_answer",
+]
+
+# Pure in-memory attached-client settlement ledger, outcome classifiers, and
+# polling/verdict helpers (`impl DockerCli` non-subprocess methods over
+# `deliveries` and `unresolved_questions`; `await_started` and
+# `answer_recording_stop` invoke caller-supplied closures). Forbids all three
+# governed lints and starts no subprocesses itself.
+[[module]]
+path = "src/runner/container/client.rs"
+crate_path = "upstroke::runner::container::client"
+funnel = []
+effectful = []
+effectful_unnameable = []
+effect_free = [
+    "answer_recording_stop",
+    "answer_within",
+    "await_started",
+    "client_record",
+    "combined_removal",
+    "delivery_verdict",
+    "describe",
+    "has_ended",
+    "keep_client_record",
+    "own_client",
+    "settle_client",
+    "settle_client_of",
+    "settle_removed_client",
+    "unanswered",
 ]
 
 [[module]]
@@ -1338,8 +1594,8 @@ effectful_unnameable = [
 # `<workspace>/.git` and `commondir`; `detached_head` reads `HEAD` and the loose
 # ref it may name. Both return values and write nothing, and a read is not an
 # effect on this denylist -- which governs creation, writing, removal, rename
-# and process start. The same answer `src/runner/container.rs` gives
-# `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
+# and process start. The same answer `src/runner/container/intent_store.rs`
+# gives `read_intent` and `list_intents`. `new`, `for_reader` and `reader_paths` touch
 # no path at all: they build and read back a `RoleGitView`'s reader projection.
 effect_free = [
     "detached_head",

@@ -466,17 +466,29 @@ path = "src/runner/container.rs"
 allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
 packet = "effect_site_inventory.mechanism (2): src/runner/{host,container,invocation}.rs; `FunnelGroup::Container.module()`"
 review = """
-The Container funnel, added by PR6: `FunnelGroup::Container.module()` is this \
-file and all EIGHT of `ContainerSite`'s variants are taken BY VALUE by an API \
-here (`write_intent`, `create`, `start`, `mount_git_view`, `stop`, `remove`, \
-`unmount_git_view`, `remove_intent`), each of which calls `hook(Before, site)` \
--> primitive -> `hook(After, site)` through the one private `funnel` and \
-refuses a site that does not name its operation. Every effect is issued inside \
-one of them: the `docker` CLI (`DockerCli`, the only `std::process::Command` \
-in the file -- a coordinator-side control-plane call that deliberately does not \
-cross the boundary, with its row in `runner::contract::tests::censuses::every_production_process_\
-start_is_classified`), the intent record's stage/fsync/rename/dir-fsync through \
-`util::fsync_file` and `util::fsync_dir`, and the R19 view directory. \
+The Container funnel facade, added by PR6: `FunnelGroup::Container.module()` \
+is this file, which re-exports all eight `ContainerSite`-taking funnel APIs \
+while their site-taking bodies live in the two reviewed production child \
+modules listed directly below (`intent_store.rs` owning `Container.WriteIntent` \
+and `Container.RemoveIntent`; `ops.rs` owning `Container.Create`, \
+`Container.Start`, `Container.MountGitView`, `Container.Stop`, \
+`Container.Remove`, and `Container.UnmountGitView`), and the five \
+zero-governed-effect production children (`hooks.rs`, `codec.rs`, \
+`diagnostics.rs`, `client.rs`, and the funnel-orchestrating `lifecycle.rs`) \
+carry `#![forbid(...)]` and take no allowlist row. This file retains the \
+`GitView` trait and `DisposableDirView` (2 direct `disallowed_methods`: \
+`fs::create_dir_all` and `fs::remove_dir_all` through `racing_removal`), the \
+racing-pause helpers, `OrphanWindow`, and `DockerCli` with its private \
+`docker_command` (`std::process::Command`, 3 production type sites -- `use`, \
+signature, and `Command::new` -- a coordinator-side control-plane call that \
+deliberately does not cross the boundary, with its row in \
+`runner::contract::tests::censuses::every_production_process_start_is_classified`), \
+its private `attach_client` and `question` process-funnel callers, and \
+`impl ContainerRuntime for DockerCli`, plus the existing `#[cfg(test)]` \
+helpers (`#[cfg(unix)]` `write_program_in_its_own_process` and \
+`run_program_in_its_own_process` with 2 `std::process::Command` and 1 \
+`fs::set_permissions`, plus `observed::ObservedRuntime` with 4 \
+`ContainerRuntime` delegations). \
 NO PUBLIC FUNCTION RETURNS A WRITABLE HANDLE: the APIs return `PathBuf`, \
 `CreatedContainer`, `Liveness` and `()`, never a `Command`, a `File` or a \
 runtime handle -- `PR5D-FUNNEL-RETURNS-A-COMMAND` is the entry for what that \
@@ -484,6 +496,51 @@ costs. The effectful methods of `ContainerRuntime` and `GitView` are on the \
 denylist ("docker invocation helpers"), so a lane's module cannot reach one \
 without appearing in this file; `runner::container::tests::every_container_\
 effect_in_the_tree_goes_through_the_funnel` is the source census beside it."""
+
+[[funnel]]
+path = "src/runner/container/intent_store.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Container.WriteIntent` / `Container.RemoveIntent` funnel bodies declared by src/runner/container.rs"
+review = """
+Container intent persistence funnels (`write_intent`, `remove_intent`, \
+`remove_staged_intent`), read-only intent scanners (`read_intent`, \
+`list_intents`, `list_staged_intents`), and private durability helpers \
+(`staged_path`, `write_synced`, `remove_if_present`) extracted mechanically \
+from `src/runner/container.rs` with attributes of their own in the same commit \
+(never inheriting the parent's allow). THE ALLOWANCE IS STRICTLY NARROWER THAN \
+THE PARENT: only `clippy::disallowed_methods` is allowed, covering seven direct \
+sites across seven distinct paths (`std::fs::create_dir_all` 1, \
+`std::fs::File::create` 1, `std::io::Write::write_all` 1, \
+`upstroke::util::fsync_file` 1, `std::fs::rename` 1, \
+`upstroke::util::fsync_dir` 1, `std::fs::remove_file` 1), every one reachable \
+only inside `funnel` taking a `ContainerSite` by value (`WriteIntent` or \
+`RemoveIntent`). Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle is \
+returned."""
+
+[[funnel]]
+path = "src/runner/container/ops.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Container.{Create,Start,MountGitView,Stop,Remove,UnmountGitView}` funnel bodies declared by src/runner/container.rs"
+review = """
+The six runtime- and view-primitive Container funnel bodies \
+(`create_container`, `start_container`, `mount_git_view`, `stop_container`, \
+`remove_container`, `unmount_git_view`) plus the R20 credential-volume guard \
+(`expect_mounted_volumes_present`, which queries read-only \
+`runtime.volume_present`) and intent-ownership guard (`expect_intent_for`) \
+extracted mechanically from `src/runner/container.rs` with attributes of their \
+own in the same commit (never inheriting the parent's allow). THE ALLOWANCE IS \
+STRICTLY NARROWER THAN THE PARENT: only `clippy::disallowed_methods` is \
+allowed, covering the six direct calls to the six denied container/view \
+primitives (`upstroke::runner::container::runtime::ContainerRuntime::create` 1, \
+`ContainerRuntime::start` 1, `ContainerRuntime::stop` 1, \
+`ContainerRuntime::remove` 1, `upstroke::runner::container::GitView::materialize` \
+1, `GitView::discard` 1), every one issued inside `funnel` or \
+`funnel_reporting_attempt` after `expect_site` checks the matching \
+`ContainerSite` passed by value. Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope, and \
+`runner::container::tests::every_container_effect_in_the_tree_goes_through_the_funnel` \
+pins this file as the sole production caller of those six primitives."""
 
 [[funnel]]
 path = "src/runner/container/view.rs"
@@ -495,7 +552,8 @@ functions here ARE the primitives of `Container.MountGitView` and \
 `Container.UnmountGitView` — `GitView::materialize` and `GitView::discard` are \
 themselves on the denylist, so nothing outside the funnel can call one, and the \
 funnel that does is `mount_git_view`/`unmount_git_view` in \
-`src/runner/container.rs`, each taking its site by value. The effects are the \
+`src/runner/container/ops.rs` (re-exported from `src/runner/container.rs`), \
+each taking its site by value. The effects are the \
 view directory and the seven files and directories inside it \
 (`view::PROJECTED_ENTRIES`), all under `<R>/views/<container-name>`, and every \
 one is pruned by `discard`. NO WRITABLE HANDLE IS RETURNED: `materialize` \
@@ -669,11 +727,26 @@ path = "src/rundir.rs"
 allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
 packet = "effect_site_inventory.mechanism (2): the lock and run-directory funnels in src/rundir.rs"
 review = """
-Every run-directory, answer and lock effect is issued inside a `funnel` call \
-naming one `EffectSiteId` (RunDir, Answer, Lock groups). The private-half \
-deletion funnel takes a `PrivateHalfProof` by value and no other constructor \
-exists. No public function returns a writable handle; `WorktreeLock`/`RunLock` \
-own their descriptors and release them on drop. \
+Run-directory, answer, and lock funnels issue their effects inside `funnel` \
+calls naming an `EffectSiteId` (RunDir, Answer, Lock groups; `RunPaths::create_hooked` \
+also creates the eight skeleton directories via bare `create_dir` as on base, \
+reached by sequential resume at `src/engine/resume.rs:436`), while the report \
+funnels (`write_report` and `sync_report_dir` in `src/rundir/report.rs`) \
+consult both `RunDir.WriteReport` and `Report.Write` hooks directly around the \
+primitive rather than via `funnel`. The private-half deletion funnel takes a \
+`PrivateHalfProof` by value and no other constructor exists. No public \
+function returns a writable handle; `WorktreeLock`/`RunLock` own their \
+descriptors and release them on drop. \
+This file holds the `RunPaths` layout facade, the shared private atomic-staging \
+and directory-sync helpers (`stage_json`, `create_staged`, `publish`, `sync_dir`, \
+`create_dir`, `remove_file_if_present`), and `hold_cleanup_lease_for_child` \
+(denied to every caller except `WorkspaceManager::update_ref` in `clippy.toml`); \
+the domain funnel bodies and private R28 cleanup-lease primitives live in the \
+six reviewed production child modules listed directly below (`publication.rs`, \
+`report.rs`, `husks.rs`, `answers.rs`, `locks.rs`, `cleanup.rs`), while the \
+pure/read-only production children (`hooks.rs`, `records.rs`, plus `classify.rs`, \
+`discovery.rs`, `names.rs`, `ownership.rs`, `retention.rs`, `cleanup/scopes.rs`) \
+carry `#![forbid(...)]` and take no allowlist row. \
 THE TEST REGION CARRIES ONE MORE RECURSIVE DELETION, and it is reviewed here \
 rather than left to the file-scope allow: `#[cfg(test)] pub(crate) mod \
 scratch_tree` reclaims a test's own scratch tree under a SECOND TOKEN, \
@@ -698,6 +771,114 @@ OUT-OF-LINE shape `PR72-PLACEMENT-001` and \
 `standards/02_standards_automated_baseline.md` are about -- a child \
 inheriting a level nobody had written down -- so it states its own and its row \
 below records the two lints it needs of the three this file allows."""
+
+[[funnel]]
+path = "src/rundir/publication.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the RunDir creation, marker, owner/commit record, plan, and question-payload funnel bodies declared by src/rundir.rs"
+review = """
+Run-directory creation, atomic record staging/publication, plan writing, and \
+question-payload funnels (`RunPaths::{create,create_fresh,create_hooked}`, \
+`create_public_dir`, `create_private_dir`, `create_private_skeleton`, \
+`stage_marker`, `publish_marker`, `remove_marker`, `stage_owner_record`, \
+`publish_owner_record`, `stage_commit_record`, `publish_commit_record`, \
+`write_plan`, `write_question_payload`) extracted mechanically from \
+`src/rundir.rs` with attributes of their own in the same commit (never \
+inheriting the parent's allow). THE ALLOWANCE IS STRICTLY NARROWER THAN THE \
+PARENT: only `clippy::disallowed_methods` is allowed, covering six direct \
+sites (`fs::create_dir_all` 2, `fs::create_dir` 1, `fs::remove_dir` 1, \
+`fs::write` 1, `util::write_json` 1), every one issued inside `funnel` taking \
+a `RunDirSite` by value (`RunPaths::create_hooked` also creates the eight \
+skeleton directories via `super::create_dir` in `src/rundir.rs` outside any \
+site, as on base). Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle is \
+returned."""
+
+[[funnel]]
+path = "src/rundir/report.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `RunDir.WriteReport` / `Report.Write` funnel bodies declared by src/rundir.rs"
+review = """
+Report publication funnels (`write_report`, `sync_report_dir`), recorded \
+staging-directory queries, private staging/reclaim helpers (`publish_report`, \
+`sync_dir_observing`, `reclaim_report_staging`, `begin_report_staging`), and \
+test-only `plant_report_staging_of_a_dead_writer` extracted mechanically from \
+`src/rundir.rs` with attributes of their own in the same commit. THE ALLOWANCE \
+IS STRICTLY NARROWER THAN THE PARENT: only `clippy::disallowed_methods` is \
+allowed, covering six production calls (`fs::rename` 1, `fs::remove_dir` 1, \
+`fs::remove_file` 1, `util::fsync_dir` 1, `fs::remove_dir_all` 1, \
+`fs::create_dir` 1) inside `write_report`/`sync_report_dir` under both \
+`RunDirSite::WriteReport` and `ReportSite::Write` hooks, plus one `#[cfg(test)]` \
+`fs::write` in `plant_report_staging_of_a_dead_writer`. Both \
+`clippy::disallowed_types` and `clippy::disallowed_macros` are forbidden at \
+file scope. No writable handle is returned."""
+
+[[funnel]]
+path = "src/rundir/husks.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `RunDir.RemovePublicHusk` and `RunDir.RemovePrivateHusk` funnel bodies declared by src/rundir.rs"
+review = """
+Public and private husk-removal funnels (`remove_public_husk`, \
+`remove_unbound_husk`, `remove_private_husk`) and directory-listing helpers \
+shared with `ownership.rs` extracted mechanically from `src/rundir.rs` with \
+attributes of their own in the same commit. THE ALLOWANCE IS STRICTLY NARROWER \
+THAN THE PARENT: only `clippy::disallowed_methods` is allowed, covering four \
+deletion sites (`fs::remove_dir_all` 2, `fs::remove_file` 1, `fs::remove_dir` 1), \
+every one issued inside `funnel` taking `RunDirSite::RemovePublicHusk` or \
+`RunDirSite::RemovePrivateHusk` (the latter requiring a by-value \
+`PrivateHalfProof`). Both `clippy::disallowed_types` and \
+`clippy::disallowed_macros` are forbidden at file scope. No writable handle is \
+returned."""
+
+[[funnel]]
+path = "src/rundir/answers.rs"
+allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the `Answer.StageWrite`, `Answer.PublishRename`, and `Answer.Ingest` funnel bodies declared by src/rundir.rs"
+review = """
+Answer-group funnels (`stage_answer`, `publish_answer`, `ingest_answer`) and \
+`StagedAnswer` extracted mechanically from `src/rundir.rs` with attributes of \
+their own in the same commit. THE ALLOWANCE IS NOT WIDER THAN THE PARENT: \
+`clippy::disallowed_methods` covers four calls (`Write::write_all` 1, \
+`fs::remove_file` 2, `fs::hard_link` 1), and `clippy::disallowed_types` covers \
+the single `fs::OpenOptions` inside `stage_answer` (which creates an exclusive \
+`.partial` file and drops it before returning `StagedAnswer`). Every call runs \
+inside `funnel` taking an `AnswerSite` by value. `clippy::disallowed_macros` \
+is forbidden at file scope, and no writable handle is returned."""
+
+[[funnel]]
+path = "src/rundir/locks.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the Lock.* funnel bodies declared by src/rundir.rs"
+review = """
+Lock-group funnels (`WorktreeLock::acquire_in_hooked`, `RunLock::acquire_hooked`, \
+`RunLock::release`, `observe_cleanup_hold`), liveness probe (`is_running`), \
+in-process claims registry, and platform lock primitives (`imp`) extracted \
+mechanically from `src/rundir.rs` with attributes of their own in the same \
+commit. THE ALLOWANCE IS STRICTLY NARROWER THAN THE PARENT: only \
+`clippy::disallowed_methods` is allowed, covering `File::options` (2, inside \
+`Lock.CreateWorktreeLockFile` and `Lock.AcquireRun`), Unix `libc::fcntl` (2, in \
+private `imp::{set_lock,query}`), and Windows `LockFileEx`/`UnlockFileEx` (1 \
+each, in private `imp::{try_lock,unlock}`). Both `clippy::disallowed_types` \
+and `clippy::disallowed_macros` are forbidden at file scope. No writable handle \
+is returned (`WorktreeLock`/`RunLock` own private descriptors released on drop)."""
+
+[[funnel]]
+path = "src/rundir/cleanup.rs"
+allows = ["clippy::disallowed_methods"]
+packet = "effect_site_inventory.mechanism (2), by attachment: the private R28 cleanup-lease primitives (`take`, `is_held`) and thread-local cleanup scopes declared by src/rundir.rs"
+review = """
+Private R28 crash-cleanup lease probes (`take`, `is_held`) and per-thread \
+`CleanupScope` guards extracted mechanically from inline `mod cleanup` in \
+`src/rundir.rs` into a sibling module (keeping `src/rundir/cleanup/scopes.rs` \
+as its `#![forbid(...)]` child) with attributes of its own in the same commit. \
+THE ALLOWANCE IS STRICTLY NARROWER THAN THE PARENT: only \
+`clippy::disallowed_methods` is allowed, covering Unix `File::options` (2) and \
+`libc::flock` (4) in `pub(super)` `take` and `is_held`, which are called solely \
+inside `src/rundir/locks.rs`'s `Lock.ProbeCleanupExclusive` and \
+`Lock.ObserveCleanupHold` funnels (and classified `effectful_unnameable` in \
+`effects/wrappers.toml`, matching their prior inline classification). Both \
+`clippy::disallowed_types` and `clippy::disallowed_macros` are forbidden at \
+file scope. No writable handle is returned."""
 
 [[funnel]]
 path = "src/rundir/scratch_tree.rs"
@@ -815,7 +996,8 @@ allows = ["clippy::disallowed_methods", "clippy::disallowed_macros"]
 packet = "effect_site_inventory.mechanism (2): the answer funnels in src/interaction.rs"
 review = """
 The packet places the answer funnels here; PR5 lane B moved the funnel BODIES to \
-`src/rundir.rs` (Answer.StageWrite / PublishRename / Ingest) and left \
+`src/rundir.rs` (since moved to its reviewed child `src/rundir/answers.rs` for \
+Answer.StageWrite / PublishRename / Ingest) and left \
 `write_question`/`write_answer`/`read_answer` as delegations. Both files are \
 listed and the delegations are classified as wrappers in `effects/wrappers.toml`, \
 so the disagreement is recorded rather than resolved by silence. The remaining \

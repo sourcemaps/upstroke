@@ -5,7 +5,7 @@ disposition: accepted-risk
 category: correctness
 pr: 458
 reviewed_sha: ba9669fc4ecc3e41697ffb1ea719ffa35578d690
-location: src/rundir.rs:2913
+location: src/rundir/locks.rs:496
 provenance: pre_existing
 first_bad:
 guard: none in the readers; only another lock closes it, and design/15 states the contract

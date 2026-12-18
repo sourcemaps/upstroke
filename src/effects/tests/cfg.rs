@@ -38,11 +38,63 @@ impl CfgPred {
             .join(", ")
     }
 
-    fn conjunction(mut parts: Vec<CfgPred>) -> CfgPred {
-        match parts.len() {
-            1 => parts.remove(0),
-            _ => CfgPred::All(parts),
+    fn push_conjunct(pred: CfgPred, flat: &mut Vec<CfgPred>) {
+        match pred {
+            CfgPred::All(inner) => {
+                for item in inner {
+                    Self::push_conjunct(item, flat);
+                }
+            }
+            other => {
+                if !flat.contains(&other) {
+                    flat.push(other);
+                }
+            }
         }
+    }
+
+    fn conjunction(parts: Vec<CfgPred>) -> CfgPred {
+        let mut flat = Vec::new();
+        for part in parts {
+            Self::push_conjunct(part, &mut flat);
+        }
+        match flat.len() {
+            1 => flat.remove(0),
+            _ => CfgPred::All(flat),
+        }
+    }
+
+    pub(super) fn entails_test(&self) -> bool {
+        fn eval_without_test(pred: &CfgPred) -> Option<bool> {
+            match pred {
+                CfgPred::Flag(name) if name == "test" => Some(false),
+                CfgPred::Flag(_) | CfgPred::Pair(_, _) => None,
+                CfgPred::Not(inner) => eval_without_test(inner).map(|value| !value),
+                CfgPred::All(list) => {
+                    let mut all_true = true;
+                    for item in list {
+                        match eval_without_test(item) {
+                            Some(false) => return Some(false),
+                            Some(true) => {}
+                            None => all_true = false,
+                        }
+                    }
+                    all_true.then_some(true)
+                }
+                CfgPred::Any(list) => {
+                    let mut all_false = true;
+                    for item in list {
+                        match eval_without_test(item) {
+                            Some(true) => return Some(true),
+                            Some(false) => {}
+                            None => all_false = false,
+                        }
+                    }
+                    all_false.then_some(false)
+                }
+            }
+        }
+        eval_without_test(self) == Some(false)
     }
 }
 
@@ -452,11 +504,18 @@ pub(super) fn module_dir(path: &str) -> String {
     }
 }
 
+struct ModuleDeclaration {
+    inline_path: Vec<String>,
+    name: String,
+    guard: Option<CfgPred>,
+}
+
 pub(super) fn cfg_regions(sources: &[(String, String)]) -> (Vec<CfgSite>, Vec<String>) {
     let mut unreadable = Vec::new();
     let known: BTreeSet<&str> = sources.iter().map(|(path, _)| path.as_str()).collect();
 
-    let mut declared: Vec<(String, String, CfgPred)> = Vec::new();
+    let mut declared: Vec<(String, String, Option<CfgPred>)> = Vec::new();
+    let mut seen_children: BTreeSet<String> = BTreeSet::new();
     for (path, source) in sources {
         let mut declarations = Vec::new();
         scan_file(
@@ -467,52 +526,101 @@ pub(super) fn cfg_regions(sources: &[(String, String)]) -> (Vec<CfgSite>, Vec<St
             &mut Vec::new(),
             &mut declarations,
         );
-        for (name, pred) in declarations {
-            let dir = module_dir(path);
-            let candidates = [format!("{dir}/{name}.rs"), format!("{dir}/{name}/mod.rs")];
+        for decl in declarations {
+            let mut dir = module_dir(path);
+            for segment in &decl.inline_path {
+                if dir.is_empty() {
+                    dir = segment.clone();
+                } else {
+                    dir = format!("{dir}/{segment}");
+                }
+            }
+            let candidates = if dir.is_empty() {
+                [format!("{}.rs", decl.name), format!("{}/mod.rs", decl.name)]
+            } else {
+                [
+                    format!("{dir}/{}.rs", decl.name),
+                    format!("{dir}/{}/mod.rs", decl.name),
+                ]
+            };
             let present: Vec<&String> = candidates
                 .iter()
                 .filter(|candidate| known.contains(candidate.as_str()))
                 .collect();
             match present.as_slice() {
-                [child] => declared.push((path.clone(), (*child).clone(), pred)),
-                [] => unreadable.push(format!(
-                    "{path} declares `#[cfg({})] mod {name};` and neither {candidates:?} is \
-                     in the scanned domain, so the guard on that file is unaccounted for",
-                    pred.render()
-                )),
+                [child] => {
+                    if !seen_children.insert((*child).clone()) {
+                        unreadable.push(format!(
+                            "{path} declares `mod {};` resolving to `{child}`, which is already \
+                             declared by another module",
+                            decl.name
+                        ));
+                    } else {
+                        declared.push((path.clone(), (*child).clone(), decl.guard));
+                    }
+                }
+                [] => match decl.guard {
+                    Some(pred) => unreadable.push(format!(
+                        "{path} declares `#[cfg({})] mod {};` and neither {candidates:?} is \
+                         in the scanned domain, so the guard on that file is unaccounted for",
+                        pred.render(),
+                        decl.name
+                    )),
+                    None => unreadable.push(format!(
+                        "{path} declares `mod {};` and neither {candidates:?} is \
+                         in the scanned domain, so any inherited guard on that file is \
+                         unaccounted for",
+                        decl.name
+                    )),
+                },
                 _ => unreadable.push(format!(
-                    "{path} declares `mod {name};` and {} candidate files exist",
+                    "{path} declares `mod {};` and {} candidate files exist",
+                    decl.name,
                     present.len()
                 )),
             }
         }
     }
 
+    let edges: Vec<(PathBuf, PathBuf)> = declared
+        .iter()
+        .map(|(parent, child, _)| (PathBuf::from(parent), PathBuf::from(child)))
+        .collect();
     let mut guards: BTreeMap<String, CfgPred> = BTreeMap::new();
-    let mut settled = false;
-    for _ in 0..8 {
-        let mut next: BTreeMap<String, CfgPred> = BTreeMap::new();
-        for (parent, child, pred) in &declared {
-            let mut parts: Vec<CfgPred> = Vec::new();
-            if let Some(inherited) = guards.get(parent) {
-                parts.push(inherited.clone());
+    if let Some(cycle) = crate::effects::census_domain::declaration_cycle(&edges) {
+        unreadable.push(format!(
+            "the module declarations are cyclic, so no file's guard can be trusted: {cycle:?}"
+        ));
+    } else {
+        let mut settled = false;
+        let max_rounds = declared.len().max(8) + 2;
+        for _ in 0..max_rounds {
+            let mut next: BTreeMap<String, CfgPred> = BTreeMap::new();
+            for (parent, child, pred) in &declared {
+                let mut parts: Vec<CfgPred> = Vec::new();
+                if let Some(inherited) = guards.get(parent) {
+                    parts.push(inherited.clone());
+                }
+                if let Some(pred) = pred {
+                    parts.push(pred.clone());
+                }
+                if !parts.is_empty() {
+                    next.insert(child.clone(), CfgPred::conjunction(parts));
+                }
             }
-            parts.push(pred.clone());
-            next.insert(child.clone(), CfgPred::conjunction(parts));
+            if next == guards {
+                settled = true;
+                break;
+            }
+            guards = next;
         }
-        if next == guards {
-            settled = true;
-            break;
+        if !settled {
+            unreadable.push(
+                "the module guards did not settle; `mod` declarations may be cyclic and no \
+                 file's guard can be trusted"
+                    .to_owned(),
+            );
         }
-        guards = next;
-    }
-    if !settled {
-        unreadable.push(
-            "the module guards did not settle in eight rounds; `mod` declarations may be \
-             cyclic and no file's guard can be trusted"
-                .to_owned(),
-        );
     }
 
     let mut sites = Vec::new();
@@ -535,7 +643,7 @@ fn scan_file(
     file_guard: Option<&CfgPred>,
     sites: &mut Vec<CfgSite>,
     unreadable: &mut Vec<String>,
-    declarations: &mut Vec<(String, CfgPred)>,
+    declarations: &mut Vec<ModuleDeclaration>,
 ) {
     let blanked = blank_comments_and_strings(source);
     assert_eq!(
@@ -546,9 +654,22 @@ fn scan_file(
     let bytes = blanked.as_bytes();
     let line_of = |at: usize| source[..at].matches('\n').count() + 1;
 
+    if let Some(guard) = file_guard {
+        sites.push(CfgSite {
+            path: path.to_owned(),
+            line: 1,
+            form: CfgForm::Gate,
+            written: String::new(),
+            rendered: guard.render(),
+            pred: guard.clone(),
+        });
+    }
+
     let mut depth = 0_usize;
+    let mut paren_depth = 0_usize;
     let mut item_scopes: Vec<(usize, CfgPred)> = Vec::new();
     let mut inner_scopes: Vec<(usize, CfgPred)> = Vec::new();
+    let mut inline_modules: Vec<(usize, String)> = Vec::new();
     let mut pending: Vec<(usize, CfgPred)> = Vec::new();
 
     let mut i = 0;
@@ -590,7 +711,22 @@ fn scan_file(
                 ("cfg", Some(inside)) => match parse_cfg(inside, false) {
                     Ok(pred) => {
                         if inner {
-                            inner_scopes.push((depth, pred));
+                            inner_scopes.push((depth, pred.clone()));
+                            let mut parts: Vec<CfgPred> = Vec::new();
+                            if let Some(guard) = file_guard {
+                                parts.push(guard.clone());
+                            }
+                            parts.extend(inner_scopes.iter().map(|(_, p)| p.clone()));
+                            parts.extend(item_scopes.iter().map(|(_, p)| p.clone()));
+                            let effective = CfgPred::conjunction(parts);
+                            sites.push(CfgSite {
+                                path: path.to_owned(),
+                                line: line_of(i),
+                                form: CfgForm::Gate,
+                                written: pred.render(),
+                                rendered: effective.render(),
+                                pred: effective,
+                            });
                         } else {
                             pending.push((i, pred));
                         }
@@ -624,14 +760,24 @@ fn scan_file(
             continue;
         }
 
+        let module_decl = if paren_depth == 0 {
+            module_at(&blanked, i)
+        } else {
+            None
+        };
+
         if !pending.is_empty() {
+            let mut local_parts: Vec<CfgPred> = Vec::new();
+            local_parts.extend(inner_scopes.iter().map(|(_, pred)| pred.clone()));
+            local_parts.extend(item_scopes.iter().map(|(_, pred)| pred.clone()));
+            local_parts.extend(pending.iter().map(|(_, pred)| pred.clone()));
+
             let mut parts: Vec<CfgPred> = Vec::new();
             if let Some(guard) = file_guard {
                 parts.push(guard.clone());
             }
-            parts.extend(inner_scopes.iter().map(|(_, pred)| pred.clone()));
-            parts.extend(item_scopes.iter().map(|(_, pred)| pred.clone()));
-            parts.extend(pending.iter().map(|(_, pred)| pred.clone()));
+            parts.extend(local_parts.iter().cloned());
+
             let own = CfgPred::conjunction(pending.iter().map(|(_, p)| p.clone()).collect());
             let effective = CfgPred::conjunction(parts);
             let at = pending[0].0;
@@ -643,18 +789,75 @@ fn scan_file(
                 rendered: effective.render(),
                 pred: effective.clone(),
             });
-            match item_shape(bytes, i) {
-                ItemShape::Module { name, body: None } => {
-                    declarations.push((name, effective.clone()));
-                }
-                ItemShape::Module { body: Some(_), .. } | ItemShape::Block => {
-                    item_scopes.push((depth, effective));
-                }
-                ItemShape::Flat => {}
-            }
             pending.clear();
+
+            if let Some(decl) = module_decl {
+                match decl.body {
+                    None => {
+                        declarations.push(ModuleDeclaration {
+                            inline_path: inline_modules
+                                .iter()
+                                .map(|(_, name)| name.clone())
+                                .collect(),
+                            name: decl.name,
+                            guard: Some(CfgPred::conjunction(local_parts)),
+                        });
+                    }
+                    Some(_) => {
+                        item_scopes.push((depth, effective));
+                        inline_modules.push((depth, decl.name));
+                        depth += 1;
+                    }
+                }
+                i = decl.after;
+                continue;
+            }
+            if starts_with_mod_keyword(&blanked, i) {
+                unreadable.push(format!(
+                    "{path}:{}: `#[cfg({})]` guards a `mod` declaration whose target this census \
+                     cannot resolve, so the guard on that module is unaccounted for",
+                    line_of(at),
+                    effective.render()
+                ));
+            } else if item_has_block(bytes, i) {
+                item_scopes.push((depth, effective));
+            }
+        } else if let Some(decl) = module_decl {
+            match decl.body {
+                None => {
+                    let mut local_parts: Vec<CfgPred> = Vec::new();
+                    local_parts.extend(inner_scopes.iter().map(|(_, pred)| pred.clone()));
+                    local_parts.extend(item_scopes.iter().map(|(_, pred)| pred.clone()));
+                    let guard =
+                        (!local_parts.is_empty()).then(|| CfgPred::conjunction(local_parts));
+                    declarations.push(ModuleDeclaration {
+                        inline_path: inline_modules
+                            .iter()
+                            .map(|(_, name)| name.clone())
+                            .collect(),
+                        name: decl.name,
+                        guard,
+                    });
+                }
+                Some(_) => {
+                    inline_modules.push((depth, decl.name));
+                    depth += 1;
+                }
+            }
+            i = decl.after;
+            continue;
         }
 
+        if byte == b'(' || byte == b'[' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if byte == b')' || byte == b']' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
         if byte == b'{' {
             depth += 1;
             i += 1;
@@ -664,32 +867,22 @@ fn scan_file(
             depth = depth.saturating_sub(1);
             item_scopes.retain(|(open, _)| depth > *open);
             inner_scopes.retain(|(at, _)| depth >= *at);
+            inline_modules.retain(|(open, _)| depth > *open);
             i += 1;
             continue;
         }
-        if byte.is_ascii_alphabetic() || byte == b'_' {
-            let start = i;
-            let mut end = i;
-            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
-                end += 1;
-            }
-            if &blanked[start..end] == "cfg" {
-                let mut cursor = end;
-                while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                    cursor += 1;
-                }
+        if let Some(word) = word_at(&blanked, i) {
+            if !word.raw && word.text == "cfg" {
+                let mut cursor = skip_ws(bytes, word.end);
                 if bytes.get(cursor) == Some(&b'!') {
-                    cursor += 1;
-                    while bytes.get(cursor).is_some_and(u8::is_ascii_whitespace) {
-                        cursor += 1;
-                    }
+                    cursor = skip_ws(bytes, cursor + 1);
                     if bytes.get(cursor) == Some(&b'(') {
                         if let Some(close) = balanced(bytes, cursor, b'(', b')') {
                             let inside = &source[cursor + 1..close];
                             match parse_cfg(inside, false) {
                                 Ok(pred) => sites.push(CfgSite {
                                     path: path.to_owned(),
-                                    line: line_of(start),
+                                    line: line_of(i),
                                     form: CfgForm::Macro,
                                     written: pred.render(),
                                     rendered: pred.render(),
@@ -697,7 +890,7 @@ fn scan_file(
                                 }),
                                 Err(error) => unreadable.push(unreadable_cfg(
                                     path,
-                                    line_of(start),
+                                    line_of(i),
                                     "cfg!",
                                     inside,
                                     &error,
@@ -709,7 +902,7 @@ fn scan_file(
                     }
                 }
             }
-            i = end;
+            i = word.end;
             continue;
         }
         i += 1;
@@ -725,58 +918,145 @@ fn unreadable_cfg(path: &str, line: usize, form: &str, inside: &str, error: &str
     )
 }
 
-enum ItemShape {
-    Module { name: String, body: Option<usize> },
-    Block,
-    Flat,
+struct ModuleDecl {
+    name: String,
+    body: Option<usize>,
+    after: usize,
 }
 
-fn item_shape(bytes: &[u8], at: usize) -> ItemShape {
+struct Word<'a> {
+    end: usize,
+    raw: bool,
+    text: &'a str,
+}
+
+fn is_ident_start(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'_'
+}
+
+fn is_ident_continue(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn skip_ws(bytes: &[u8], mut at: usize) -> usize {
+    while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    at
+}
+
+fn word_at(text: &str, at: usize) -> Option<Word<'_>> {
+    let bytes = text.as_bytes();
+    if bytes.get(at) == Some(&b'r')
+        && bytes.get(at + 1) == Some(&b'#')
+        && bytes.get(at + 2).copied().is_some_and(is_ident_start)
+    {
+        let start = at + 2;
+        let mut end = start;
+        while bytes.get(end).copied().is_some_and(is_ident_continue) {
+            end += 1;
+        }
+        return Some(Word {
+            end,
+            raw: true,
+            text: &text[start..end],
+        });
+    }
+    if !bytes.get(at).copied().is_some_and(is_ident_start) {
+        return None;
+    }
+    let mut end = at;
+    while bytes.get(end).copied().is_some_and(is_ident_continue) {
+        end += 1;
+    }
+    Some(Word {
+        end,
+        raw: false,
+        text: &text[at..end],
+    })
+}
+
+fn module_at(text: &str, at: usize) -> Option<ModuleDecl> {
+    let bytes = text.as_bytes();
+    let mut token = word_at(text, at)?;
+    if !token.raw && token.text == "pub" {
+        let after_pub = skip_ws(bytes, token.end);
+        let cursor = if bytes.get(after_pub) == Some(&b'(') {
+            balanced(bytes, after_pub, b'(', b')')? + 1
+        } else {
+            after_pub
+        };
+        token = word_at(text, skip_ws(bytes, cursor))?;
+    }
+    if token.raw || token.text != "mod" {
+        return None;
+    }
+    let after_mod = skip_ws(bytes, token.end);
+    if after_mod == token.end {
+        return None;
+    }
+    let name_word = word_at(text, after_mod)?;
+    let terminator = skip_ws(bytes, name_word.end);
+    match bytes.get(terminator) {
+        Some(b';') => Some(ModuleDecl {
+            name: name_word.text.to_owned(),
+            body: None,
+            after: terminator + 1,
+        }),
+        Some(b'{') => Some(ModuleDecl {
+            name: name_word.text.to_owned(),
+            body: Some(terminator),
+            after: terminator + 1,
+        }),
+        _ => None,
+    }
+}
+
+fn starts_with_mod_keyword(text: &str, at: usize) -> bool {
+    let bytes = text.as_bytes();
+    let mut cursor = at;
+    loop {
+        cursor = skip_ws(bytes, cursor);
+        if bytes.get(cursor) == Some(&b'$') {
+            if let Some(meta) = word_at(text, cursor + 1) {
+                cursor = meta.end;
+                continue;
+            }
+            return false;
+        }
+        let Some(token) = word_at(text, cursor) else {
+            return false;
+        };
+        if !token.raw && token.text == "pub" {
+            let after_pub = skip_ws(bytes, token.end);
+            cursor = if bytes.get(after_pub) == Some(&b'(') {
+                match balanced(bytes, after_pub, b'(', b')') {
+                    Some(close) => close + 1,
+                    None => return false,
+                }
+            } else {
+                after_pub
+            };
+            continue;
+        }
+        return !token.raw && token.text == "mod";
+    }
+}
+
+fn item_has_block(bytes: &[u8], at: usize) -> bool {
     let mut cursor = at;
     let mut brackets = 0_usize;
-    let mut words: Vec<String> = Vec::new();
     while cursor < bytes.len() {
         match bytes[cursor] {
             b'(' | b'[' => brackets += 1,
             b')' | b']' => brackets = brackets.saturating_sub(1),
-            b';' | b',' if brackets == 0 => break,
-            b'{' if brackets == 0 => {
-                let module = words
-                    .iter()
-                    .position(|word| word == "mod")
-                    .and_then(|index| words.get(index + 1).cloned());
-                return match module {
-                    Some(name) => ItemShape::Module {
-                        name,
-                        body: Some(cursor),
-                    },
-                    None => ItemShape::Block,
-                };
-            }
-            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
-                let start = cursor;
-                while cursor < bytes.len()
-                    && (bytes[cursor].is_ascii_alphanumeric() || bytes[cursor] == b'_')
-                {
-                    cursor += 1;
-                }
-                words.push(String::from_utf8_lossy(&bytes[start..cursor]).into_owned());
-                continue;
-            }
+            b';' | b',' | b'}' if brackets == 0 => return false,
+            b'{' if brackets == 0 => return true,
             _ => {}
         }
         cursor += 1;
     }
-    match words.iter().position(|word| word == "mod") {
-        Some(index) => match words.get(index + 1) {
-            Some(name) => ItemShape::Module {
-                name: name.clone(),
-                body: None,
-            },
-            None => ItemShape::Flat,
-        },
-        None => ItemShape::Flat,
-    }
+    false
 }
 
 pub(super) const NO_CI_RUNNER_COMPILES: [(&str, &str); 2] = [
@@ -939,8 +1219,34 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "agent/antigravity/tests.rs",
         "agent/proc/test_support/readiness.rs",
         "agent/proc/tests.rs",
+        "agent/proc/tests/container_reaper.rs",
+        "agent/proc/tests/darwin_group_decision.rs",
+        "agent/proc/tests/readiness_protocol.rs",
+        "agent/proc/tests/supervision.rs",
+        "agent/proc/tests/termination_seccomp.rs",
+        "agent/proc/tests/termination_unit.rs",
+        "amend/tests.rs",
+        "amend/tests/dry_run.rs",
+        "amend/tests/file_problems.rs",
+        "amend/tests/offer.rs",
         "capacity/evidence/tests.rs",
+        "capacity/handler/tests.rs",
+        "capacity/handler/tests/close_sessions.rs",
+        "capacity/handler/tests/closes_and_bounds.rs",
+        "capacity/handler/tests/grants_and_protocol.rs",
+        "capacity/handler/tests/holds.rs",
+        "capacity/handler/tests/multi_candidate.rs",
+        "capacity/handler/tests/replay_and_apply.rs",
+        "capacity/handler/tests/sessions.rs",
         "capacity/machine/tests.rs",
+        "capacity/tests.rs",
+        "capacity/tests/estimation.rs",
+        "capacity/tests/fixtures.rs",
+        "capacity/tests/gathering.rs",
+        "capacity/tests/machine_scope.rs",
+        "capacity/tests/report_settings.rs",
+        "capacity/tests/signals.rs",
+        "capacity/tests/usage_keys.rs",
         "config/read/tests.rs",
         "config/tests/engine_and_runner.rs",
         "config/tests/layers.rs",
@@ -949,11 +1255,27 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "effects/tests.rs",
         "engine/report/tests.rs",
         "engine/tests.rs",
+        "engine/tests/acceptance.rs",
+        "engine/tests/amendments_and_mounts.rs",
+        "engine/tests/facade_and_probes.rs",
+        "engine/tests/kept_pin_capture.rs",
+        "engine/tests/kept_pin_recovery.rs",
+        "engine/tests/legacy_budgets.rs",
+        "engine/tests/legacy_execution.rs",
+        "engine/tests/legacy_interaction.rs",
+        "engine/tests/legacy_resume.rs",
+        "engine/tests/topology_profiles.rs",
+        "engine/tests/topology_public.rs",
+        "engine/tests/topology_status.rs",
         "engine/topology/attempt/tests.rs",
+        "engine/topology/attempt/tests/conflict_resolution.rs",
         "engine/topology/attempt/tests/conflicts.rs",
+        "engine/topology/attempt/tests/harness.rs",
         "engine/topology/attempt/tests/kills.rs",
         "engine/topology/attempt/tests/lifecycle.rs",
         "engine/topology/attempt/tests/manifests.rs",
+        "engine/topology/attempt/tests/residue_sampling.rs",
+        "engine/topology/attempt/tests/subprocesses_and_seams.rs",
         "engine/topology/candidate/tests.rs",
         "engine/topology/candidate/tests/kill_convergence.rs",
         "engine/topology/candidate/tests/promotion_and_residue.rs",
@@ -962,23 +1284,65 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "engine/topology/coordinator/tests/boundaries.rs",
         "engine/topology/coordinator/tests/budget_halt.rs",
         "engine/topology/coordinator/tests/closures.rs",
+        "engine/topology/coordinator/tests/closures/append_and_kill_recovery.rs",
+        "engine/topology/coordinator/tests/closures/coordinator_waits_and_timers.rs",
+        "engine/topology/coordinator/tests/closures/registry_pause_witnesses.rs",
+        "engine/topology/coordinator/tests/closures/run_end_completion.rs",
+        "engine/topology/coordinator/tests/closures/shutdown_waits.rs",
+        "engine/topology/coordinator/tests/closures/verification_snapshots.rs",
+        "engine/topology/coordinator/tests/closures/width_one_and_continued.rs",
         "engine/topology/coordinator/tests/containers.rs",
         "engine/topology/coordinator/tests/hosted.rs",
         "engine/topology/coordinator/tests/interleaving.rs",
+        "engine/topology/coordinator/tests/interleaving/aliasing_and_duplicates.rs",
+        "engine/topology/coordinator/tests/interleaving/deadlock_freedom.rs",
+        "engine/topology/coordinator/tests/interleaving/provisional_and_projections.rs",
+        "engine/topology/coordinator/tests/interleaving/runtime_pools_and_containers.rs",
+        "engine/topology/coordinator/tests/interleaving/termination_and_finalization.rs",
+        "engine/topology/coordinator/tests/interleaving/tracing.rs",
         "engine/topology/coordinator/tests/reaper.rs",
         "engine/topology/coordinator/tests/recovery.rs",
+        "engine/topology/coordinator/tests/recovery/arrival_and_intake.rs",
+        "engine/topology/coordinator/tests/recovery/cancellation_settlement.rs",
+        "engine/topology/coordinator/tests/recovery/kill_and_terminal_resume.rs",
+        "engine/topology/coordinator/tests/recovery/reconciliation_grants.rs",
+        "engine/topology/coordinator/tests/recovery/shutdown_and_stop_resume.rs",
         "engine/topology/coordinator/tests/registry_tears.rs",
         "engine/topology/coordinator/tests/reviews.rs",
         "engine/topology/coordinator/tests/scheduling.rs",
+        "engine/topology/coordinator/tests/scheduling/completions.rs",
+        "engine/topology/coordinator/tests/scheduling/dispatch_and_halt.rs",
+        "engine/topology/coordinator/tests/scheduling/shutdown.rs",
+        "engine/topology/coordinator/tests/scheduling/torn_dispatch_and_probers.rs",
+        "engine/topology/coordinator/tests/scheduling/torn_repair_and_stale_integration.rs",
+        "engine/topology/coordinator/tests/scheduling/torn_settlement_and_scrub.rs",
         "engine/topology/coordinator/tests/staging.rs",
+        "engine/topology/coordinator/tests/staging/attempt_slots.rs",
+        "engine/topology/coordinator/tests/staging/classification_and_review_input.rs",
+        "engine/topology/coordinator/tests/staging/gate_and_review_verdicts.rs",
+        "engine/topology/coordinator/tests/staging/gate_launches.rs",
+        "engine/topology/coordinator/tests/staging/retained_and_open.rs",
         "engine/topology/coordinator/tests/staging_harness.rs",
         "engine/topology/coordinator/tests/subprocesses.rs",
         "engine/topology/coordinator/tests/verification_harness.rs",
         "engine/topology/coverage/tests.rs",
+        "engine/topology/coverage/tests/adapter_exclusions.rs",
+        "engine/topology/coverage/tests/export_and_records.rs",
+        "engine/topology/coverage/tests/funnel_witnesses.rs",
+        "engine/topology/coverage/tests/process_witnesses.rs",
+        "engine/topology/coverage/tests/registry_and_claims.rs",
+        "engine/topology/coverage/tests/residue_sampling.rs",
         "engine/topology/create/tests.rs",
         "engine/topology/create/tests/append.rs",
+        "engine/topology/create/tests/containers.rs",
         "engine/topology/create/tests/errors.rs",
+        "engine/topology/create/tests/fixture.rs",
+        "engine/topology/create/tests/hooks.rs",
+        "engine/topology/create/tests/kill_harness.rs",
+        "engine/topology/create/tests/probe_doubles.rs",
         "engine/topology/create/tests/probes.rs",
+        "engine/topology/create/tests/reaper.rs",
+        "engine/topology/create/tests/retention.rs",
         "engine/topology/create/tests/roots.rs",
         "engine/topology/dispatch/tests.rs",
         "engine/topology/dispatch/tests/open_generations.rs",
@@ -1005,19 +1369,39 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "engine/topology/preflight/tests/sign_in.rs",
         "engine/topology/prelock/tests.rs",
         "engine/topology/recover/tests.rs",
+        "engine/topology/recover/tests/builders.rs",
         "engine/topology/recover/tests/candidate_and_staging.rs",
         "engine/topology/recover/tests/crash_and_answers.rs",
         "engine/topology/recover/tests/drive_and_verification.rs",
         "engine/topology/recover/tests/fault_matrix.rs",
         "engine/topology/recover/tests/finalization.rs",
+        "engine/topology/recover/tests/finalization/ledger_balance.rs",
+        "engine/topology/recover/tests/finalization/live_runs_and_projections.rs",
+        "engine/topology/recover/tests/finalization/recorded_mounts.rs",
+        "engine/topology/recover/tests/finalization/reports_and_answers.rs",
+        "engine/topology/recover/tests/finalization/slot_preservation.rs",
+        "engine/topology/recover/tests/finalization/torn_registrations.rs",
         "engine/topology/recover/tests/finalization_and_closure.rs",
+        "engine/topology/recover/tests/fixture.rs",
         "engine/topology/recover/tests/handoff.rs",
+        "engine/topology/recover/tests/handoff/barrier_and_order.rs",
+        "engine/topology/recover/tests/handoff/driver_execution.rs",
+        "engine/topology/recover/tests/handoff/escalation_and_briefs.rs",
+        "engine/topology/recover/tests/handoff/profiles_and_plans.rs",
+        "engine/topology/recover/tests/handoff/settlement_and_refusals.rs",
+        "engine/topology/recover/tests/harness.rs",
         "engine/topology/recover/tests/kills_and_closure.rs",
+        "engine/topology/recover/tests/plants.rs",
         "engine/topology/recover/tests/process_and_lease_faults.rs",
         "engine/topology/recover/tests/publication.rs",
         "engine/topology/recover/tests/repairs.rs",
         "engine/topology/recover/tests/report_barriers.rs",
         "engine/topology/recover/tests/resume_core.rs",
+        "engine/topology/recover/tests/resume_core/census_and_finalization.rs",
+        "engine/topology/recover/tests/resume_core/generations_and_reclaim.rs",
+        "engine/topology/recover/tests/resume_core/integration_refs.rs",
+        "engine/topology/recover/tests/resume_core/records_and_barrier.rs",
+        "engine/topology/recover/tests/resume_core/runner_and_preflight.rs",
         "engine/topology/recover/tests/verification.rs",
         "engine/topology/repair/tests.rs",
         "engine/topology/run/tests.rs",
@@ -1044,6 +1428,22 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "engine/topology/startup/tests/reclaim_and_retain.rs",
         "events/log/premove.rs",
         "events/log/tests.rs",
+        "events/tests.rs",
+        "events/tests/attribution.rs",
+        "events/tests/replay_and_state.rs",
+        "events/tests/schema.rs",
+        "events/tests/wire_and_snapshots.rs",
+        "main_tests.rs",
+        "main_tests/dispatch_and_containment.rs",
+        "main_tests/formatting_and_output.rs",
+        "main_tests/help_and_parsing.rs",
+        "main_tests/source_guards.rs",
+        "review/tests.rs",
+        "review/tests/ask_loop.rs",
+        "review/tests/cross_adapter.rs",
+        "review/tests/efforts.rs",
+        "review/tests/planning.rs",
+        "review/tests/verdicts_and_prompts.rs",
         "rundir/scratch_tree.rs",
         "rundir/tests.rs",
         "rundir/tests/classification.rs",
@@ -1056,6 +1456,10 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "runner/container/exec/tests.rs",
         "runner/container/fake.rs",
         "runner/container/resolve/tests.rs",
+        "runner/container/resolve/tests/censuses.rs",
+        "runner/container/resolve/tests/helpers.rs",
+        "runner/container/resolve/tests/rebuild.rs",
+        "runner/container/resolve/tests/resolution.rs",
         "runner/container/tests.rs",
         "runner/container/tests/capabilities.rs",
         "runner/container/tests/capability_codec.rs",
@@ -1070,15 +1474,30 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "runner/contract/tests/censuses.rs",
         "runner/contract/tests/spec.rs",
         "runner/host/tests.rs",
+        "runner/host/tests/ambient_job.rs",
+        "runner/host/tests/cancellation_and_concurrency.rs",
+        "runner/host/tests/containment_points.rs",
+        "runner/host/tests/credentials.rs",
+        "runner/host/tests/environment_composition.rs",
+        "runner/host/tests/probes_and_resolution.rs",
+        "runner/host/tests/recorded_graph_and_context.rs",
         "topology/census/tests.rs",
         "topology/census/tests/amendments.rs",
+        "topology/census/tests/events.rs",
         "topology/census/tests/exploration.rs",
+        "topology/census/tests/family.rs",
+        "topology/census/tests/fixtures.rs",
         "topology/census/tests/invariants.rs",
         "topology/census/tests/mutations.rs",
+        "topology/census/tests/offers.rs",
         "topology/effects/tests.rs",
         "topology/effects/tests/bijection.rs",
         "topology/effects/tests/inventory.rs",
         "topology/effects/tests/registry.rs",
+        "topology/effects/tests/registry/authority.rs",
+        "topology/effects/tests/registry/format.rs",
+        "topology/effects/tests/registry/oracles.rs",
+        "topology/effects/tests/registry/semantics.rs",
         "topology/effects/tests/self_test.rs",
         "topology/events/tests.rs",
         "topology/events/tests/compatibility.rs",
@@ -1096,14 +1515,38 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "topology/fold/tests/replay.rs",
         "topology/fold/tests/selection.rs",
         "topology/fold/tests/startup.rs",
+        "topology/registry/tests.rs",
+        "topology/registry/tests/construction.rs",
+        "topology/registry/tests/digest.rs",
+        "topology/registry/tests/projections.rs",
+        "topology/registry/tests/refusals.rs",
+        "topology/registry/tests/reviews.rs",
         "tracker/windows/tests.rs",
         "workspace/tests.rs",
+        "workspace/tests/commits_and_durability.rs",
+        "workspace/tests/filters_and_snapshots.rs",
+        "workspace/tests/registry_tears.rs",
+        "workspace/tests/replacements_and_census.rs",
+        "workspace/tests/selection_scope.rs",
         "workspace_manager/fixture.rs",
+        "workspace_manager/fixture/observations.rs",
+        "workspace_manager/fixture/parked_protocol.rs",
+        "workspace_manager/fixture/paths.rs",
+        "workspace_manager/fixture/replacement.rs",
+        "workspace_manager/fixture/sampling.rs",
         "workspace_manager/tests.rs",
         "workspace_manager/tests/containment_and_replay.rs",
+        "workspace_manager/tests/discovery_and_substitution.rs",
+        "workspace_manager/tests/hooks_and_worktree_helpers.rs",
+        "workspace_manager/tests/incarnations_and_scrub_helpers.rs",
+        "workspace_manager/tests/pinned_store_and_context.rs",
         "workspace_manager/tests/refs_and_intents.rs",
+        "workspace_manager/tests/registry_access_and_deadlines.rs",
         "workspace_manager/tests/registry_cycles.rs",
+        "workspace_manager/tests/replacement_and_probes.rs",
         "workspace_manager/tests/residue_and_locks.rs",
+        "workspace_manager/tests/sampling_commands_and_budgets.rs",
+        "workspace_manager/tests/sampling_rungs_and_reports.rs",
         "workspace_manager/tests/snapshots_and_diffs.rs",
         "workspace_manager/tests/staging_and_scrub.rs",
     ];

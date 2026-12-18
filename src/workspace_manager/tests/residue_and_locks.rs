@@ -391,7 +391,7 @@ fn a_rung_already_passed_returns_without_waiting() {
 ///
 /// `a_sleep_that_overshoots_inside_the_margin_does_not_make_the_kill_late` above
 /// and `kill_git_child_waits_out_its_rung_on_the_clock_and_sleeper_it_is_given`
-/// in `tests.rs` both start their clocks at zero, where what is
+/// in `sampling_rungs_and_reports.rs` both start their clocks at zero, where what is
 /// left is the whole rung, so a sleep planned from the whole rung passed
 /// them both. From 200 ms in, that sleep returns 98.312690 ms past the rung,
 /// and this test fails on it.

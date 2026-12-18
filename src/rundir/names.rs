@@ -4,14 +4,16 @@
 //! log, the frozen plan, the report and the three names its staging takes, and
 //! the eight directories of the run's skeleton. They are consts rather than a
 //! literal at each call site because the sites that have to agree on the byte
-//! string sit in different files — or, for the report and the skeleton, in
-//! different functions of one file. Until `SWEEP-NAMES-004` moved them here,
+//! string sit in different files (for example, `src/rundir/report.rs`,
+//! `src/rundir/publication.rs`, and the `RunPaths` accessors in
+//! `src/rundir.rs`). Until `SWEEP-NAMES-004` moved them here,
 //! each of those nine was spelt once by what makes it and again by the
 //! `RunPaths` accessor that returns it, so a skeleton directory could be
 //! created at one name and read at another.
 //!
 //! **Who writes each, exactly.** Of the marker, the records, the log and the
-//! plan, seven are published by a funnel in `src/rundir.rs`: `stage_marker` and
+//! plan, seven are published by a funnel in `src/rundir/publication.rs`
+//! (re-exported by `src/rundir.rs`): `stage_marker` and
 //! `publish_marker`, the owner and commit-record pairs, and `write_plan` for
 //! [`PLAN`]. [`EVENT_LOG`] is the exception and is worth knowing about —
 //! `src/rundir.rs` only *names* it, in `RunPaths::events` and in the re-export;

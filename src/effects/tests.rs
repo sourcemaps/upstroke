@@ -1825,6 +1825,17 @@ fn every_platform_this_crate_configures_for_has_a_clippy_gate_the_aggregate_requ
     );
 }
 
+#[test]
+fn cfg_regions_propagates_inherited_guards_through_unattributed_child_modules() {
+    ci_workflow::cfg_regions_propagates_inherited_guards_through_unattributed_child_modules();
+}
+
+#[test]
+fn cfg_regions_catches_uncompilable_platform_conflicts_through_unattributed_children() {
+    ci_workflow::cfg_regions_catches_uncompilable_platform_conflicts_through_unattributed_children(
+    );
+}
+
 pub(crate) struct CrateUnderTest {
     pub(crate) rlib: PathBuf,
     pub(crate) dependency_dirs: Vec<PathBuf>,
@@ -2279,10 +2290,38 @@ fn the_checked_in_funnel_module_record_states_where_the_bodies_are() {
             "Object.CandidateCommitTree",
             "Object.ProposalCherryPick",
             "Object.RepairMaterialize",
+            "RunDir.CreatePublicDir",
+            "RunDir.StageMarker",
+            "RunDir.PublishMarker",
+            "RunDir.RemoveMarker",
+            "RunDir.CreatePrivateDir",
+            "RunDir.StageOwnerRecord",
+            "RunDir.PublishOwnerRecord",
+            "RunDir.StageCommitRecord",
+            "RunDir.PublishCommitRecord",
+            "RunDir.WritePlan",
+            "RunDir.WriteReport",
+            "RunDir.WriteQuestionPayload",
+            "RunDir.RemovePrivateHusk",
+            "RunDir.RemovePublicHusk",
             "Answer.StageWrite",
             "Answer.PublishRename",
             "Answer.Ingest",
+            "Lock.AcquireRun",
+            "Lock.AcquireWorktree",
+            "Lock.ProbeCleanupExclusive",
+            "Lock.Release",
+            "Lock.CreateWorktreeLockFile",
+            "Lock.ObserveCleanupHold",
             "Report.Write",
+            "Container.WriteIntent",
+            "Container.Create",
+            "Container.Start",
+            "Container.MountGitView",
+            "Container.Stop",
+            "Container.Remove",
+            "Container.UnmountGitView",
+            "Container.RemoveIntent",
         ],
         "the set of sites whose funnel bodies are not where the inventory says \
          moved. Each one is a claim a gate report carries about this tree."

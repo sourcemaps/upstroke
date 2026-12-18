@@ -1288,7 +1288,8 @@ impl LockSite {
 ///
 /// One site, and `report.json` is named twice in the frozen inventory: here and
 /// at [`RunDirSite::WriteReport`]. Both are declared because both are named,
-/// and since PR10 both are reached: `rundir::write_report` in `src/rundir.rs`
+/// and since PR10 both are reached: `rundir::write_report` in
+/// `src/rundir/report.rs` (re-exported by `src/rundir.rs`)
 /// consults `RunDir.WriteReport` and then this site around the one write, the
 /// two hook executions for one write that the owner's standing finding
 /// `PR3-REPORT-DOUBLE-NAME` (`findings/`, history in `48f2af7a:reviews/FINDINGS.md` §2)

@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha: ead3573882c931f9c7eaf0846a81be3bffd404a8
-location: src/workspace_manager/tests.rs:3585
+location: src/workspace_manager/tests/discovery_and_substitution.rs:827
 provenance: pre_existing
 first_bad: SWEEP-TESTS-SOURCE-CENSUSES-COUNT-UNBLANKED-TEXT
 guard: claims corrected, no third census written. every_slot_taking_primitive_refuses_a_hostile_slot_name and slot_taking_fallible_primitives now say the…

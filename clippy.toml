@@ -228,8 +228,8 @@ disallowed-methods = [
     # and these are them: the four effectful operations of the container-runtime
     # seam and the two of the Git-view seam. Every one is a PRIMITIVE of a
     # `ContainerSite`, so its only legitimate caller is the Container funnel
-    # `src/runner/container.rs`, which is in the funnel section of
-    # `effects/allowlist.toml`.
+    # (`src/runner/container/ops.rs`, declared by `src/runner/container.rs`),
+    # which is in the funnel section of `effects/allowlist.toml`.
     #
     # Rust module privacy cannot make this a compile error: an item private to
     # `runner::container` is visible to every module a lane adds beside it

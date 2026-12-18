@@ -623,22 +623,43 @@ pub(super) mod oracles {
         assert!(topology >= 8, "only {topology} topology modules scanned");
         assert!(callers.is_empty(), "{callers:#?}");
 
-        let registry = fs::read_to_string(repo_root().join("src/topology/registry.rs"))
-            .expect("src/topology/registry.rs");
-        let production = production_region(&registry);
+        let vocab = fs::read_to_string(repo_root().join("src/topology/effects/vocab.rs"))
+            .expect("src/topology/effects/vocab.rs");
+        let vocab_production = production_region(&vocab);
         assert!(
-            !production.contains("rundir::"),
+            !vocab_production.contains("workspace_manager::"),
             "the production region names a funnel"
         );
         assert!(
-            registry.contains("rundir::create_public_dir"),
-            "the control: the registry's TEST region builds its fixture through the \
-             run-directory funnel, so a production/test split that had collapsed \
+            vocab.contains("workspace_manager::fixture::scratch"),
+            "the control: vocab's inline TEST region acquires its scratch tree through the \
+             workspace-manager funnel, so a production/test split that had collapsed \
              would fail here instead of reporting silence"
         );
         assert!(
-            production.len() < registry.len(),
+            vocab_production.len() < vocab.len(),
             "the production region is the whole file, so the split did nothing"
+        );
+
+        let registry = fs::read_to_string(repo_root().join("src/topology/registry.rs"))
+            .expect("src/topology/registry.rs");
+        let registry_production = production_region(&registry);
+        assert!(
+            !registry_production.contains("rundir::"),
+            "the production region names a funnel"
+        );
+        assert!(
+            registry_production.len() < registry.len(),
+            "the production region is the whole file, so the split did nothing"
+        );
+        let registry_projections =
+            fs::read_to_string(repo_root().join("src/topology/registry/tests/projections.rs"))
+                .expect("src/topology/registry/tests/projections.rs");
+        assert!(
+            registry_projections.contains("rundir::create_public_dir"),
+            "the control: the extracted registry projections test module still builds its \
+             fixture through the run-directory funnel and is excluded from the scan only via \
+             WHOLE_FILE_TEST_MODULES"
         );
     }
 

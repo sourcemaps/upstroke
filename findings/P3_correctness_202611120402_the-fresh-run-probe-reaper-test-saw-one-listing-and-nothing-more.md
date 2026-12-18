@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: TBD
 reviewed_sha: 47986d013001373cec29f530f75e14f26671e578
-location: src/engine/topology/create/tests.rs:4922
+location: src/engine/topology/create/tests/reaper.rs:126
 provenance: undetermined
 first_bad:
 guard: the change that establishes why the creator's reaper stopped after its first listing in this test, and either repairs the reaper if it gave up wrongly or makes the test's setup immune to what stopped it, keeping the four-call assertion
@@ -17,7 +17,9 @@ guard: the change that establishes why the creator's reaper stopped after its fi
 
 The test is
 `engine::topology::create::tests::a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started`,
-at `src/engine/topology/create/tests.rs` line 4922 at the reviewed commit. It
+at `src/engine/topology/create/tests.rs` line 4922 at the reviewed commit (now
+`engine::topology::create::tests::reaper::a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started`
+at `src/engine/topology/create/tests/reaper.rs:126`). It
 does not use Docker: it uses the fake runtime with a shell stand-in for
 `docker` that a real reaper process executes. It starts a creator child, waits
 up to 120 seconds for the creator to have one running container, kills the

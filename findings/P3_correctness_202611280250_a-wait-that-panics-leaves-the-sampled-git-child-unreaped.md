@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 443
 reviewed_sha: d1b706c23def16fb3a37e0e19c122136d8eb99dd
-location: src/workspace_manager/tests.rs:14943
+location: src/workspace_manager/tests/sampling_rungs_and_reports.rs:44
 provenance: introduced_by_feature
 first_bad:
 guard: the pull request that next changes kill_git_child or SampledChild (either branch of ruling r92 step 7); it kills and reaps the child when the wait unwinds

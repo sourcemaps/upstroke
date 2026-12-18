@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: TBD
 reviewed_sha: d431d220f04a8fafd277b9bc55f4c113822167be
-location: src/workspace_manager/tests.rs:18465
+location: src/workspace_manager/tests/registry_access_and_deadlines.rs:283
 provenance: pre_existing
 first_bad: 58c7c203
 guard: the test-only pull request, on its own claim branch, that records the duration of the add's one Git attempt beside the refusal, changing no production line

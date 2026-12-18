@@ -25,8 +25,8 @@
 // `fs::read_to_string`, `fs::symlink_metadata` and `fs::canonicalize`, none of
 // them a governed primitive -- so all three are DENIED here and this module
 // takes no `effects/allowlist.toml` row. The deletion the token authorises is
-// `rundir::remove_private_husk`, in the parent, behind
-// `RunDir.RemovePrivateHusk`, and it stays there.
+// `rundir::remove_private_husk`, in `src/rundir/husks.rs` (re-exported by
+// `src/rundir.rs`), behind `RunDir.RemovePrivateHusk`.
 //
 // **Read-only is the whole of that argument, and it is not a claim of
 // totality.** The reads are unbounded: `.creating` or `owner.json` swapped for
