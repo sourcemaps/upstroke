@@ -425,6 +425,12 @@ fn print_offer(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
     out.flush().context("printing the offer")
 }
 
+fn print_report_output(out: &mut dyn std::io::Write, text: &str) -> anyhow::Result<()> {
+    out.write_all(text.as_bytes())
+        .context("printing the skill report")?;
+    out.flush().context("printing the skill report")
+}
+
 fn print_windows(
     out: &mut dyn std::io::Write,
     err: &mut dyn std::io::Write,
@@ -724,12 +730,16 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                     dry_run,
                     force,
                     locations: resolve_locations(scope)?,
-                })?,
+                }),
                 SkillCommand::Status { agent, scope } => skill::status(&skill::StatusOptions {
                     agent: resolve_agent(agent),
                     scope: resolve_scope(scope),
                     locations: resolve_locations(scope)?,
-                })?,
+                })
+                .map_err(|error| skill::SkillCommandError {
+                    partial_report: None,
+                    error,
+                }),
                 SkillCommand::Uninstall {
                     agent,
                     scope,
@@ -741,10 +751,35 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                     dry_run,
                     force,
                     locations: resolve_locations(scope)?,
-                })?,
+                }),
             };
-            print!("{}", skill::render_report(&report));
-            if report.operation != skill::OperationKind::Status && skill::report_refused(&report) {
+            let (report_to_print, command_error) = match report {
+                Ok(report) => (Some(report), None),
+                Err(skill::SkillCommandError {
+                    partial_report,
+                    error,
+                }) => (
+                    partial_report.filter(|partial| !partial.targets.is_empty()),
+                    Some(error),
+                ),
+            };
+            let write_result = if let Some(report) = report_to_print.as_ref() {
+                let text = skill::render_report(report);
+                print_report_output(&mut std::io::stdout().lock(), &text)
+            } else {
+                Ok(())
+            };
+            match (write_result, command_error) {
+                (Ok(()), Some(error)) => return Err(error.into()),
+                (Err(io_err), Some(primary)) => {
+                    return Err(anyhow::Error::from(primary).context(format!("{io_err:#}")));
+                }
+                (Err(io_err), None) => return Err(io_err),
+                (Ok(()), None) => {}
+            }
+            if report_to_print.as_ref().is_some_and(|report| {
+                report.operation != skill::OperationKind::Status && skill::report_refused(report)
+            }) {
                 return Ok(ExitCode::FAILURE);
             }
             Ok(ExitCode::SUCCESS)
@@ -4199,5 +4234,206 @@ mod tests {
             skill_reaches_only_skill_arm(&prose_only),
             "a comment mentioning skill::install should be ignored by production_code"
         );
+    }
+
+    #[test]
+    fn print_report_output_writes_all_and_propagates_write_and_flush_errors() {
+        use std::io;
+
+        struct OneByte(Vec<u8>);
+
+        impl io::Write for OneByte {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let Some(&byte) = buf.first() else {
+                    return Ok(0);
+                };
+                self.0.push(byte);
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct Fails {
+            on_flush: bool,
+        }
+
+        impl io::Write for Fails {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.on_flush {
+                    Ok(buf.len())
+                } else {
+                    Err(io::Error::other("report reader went away"))
+                }
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                if self.on_flush {
+                    Err(io::Error::other("report reader went away"))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let text = "claude: SKILL.md — installed\n";
+        let mut buffer = Vec::new();
+        print_report_output(&mut buffer, text).expect("write the report into a buffer");
+        assert_eq!(buffer, text.as_bytes());
+        let mut one_byte = OneByte(Vec::new());
+        print_report_output(&mut one_byte, text).expect("write the report one byte at a time");
+        assert_eq!(one_byte.0, text.as_bytes());
+        for on_flush in [false, true] {
+            let error = print_report_output(&mut Fails { on_flush }, text)
+                .expect_err("report output must propagate the error");
+            assert_eq!(
+                error_text(&error),
+                "error: printing the skill report: report reader went away",
+                "on_flush = {on_flush}"
+            );
+        }
+
+        #[cfg(target_os = "linux")]
+        if std::path::Path::new("/dev/full").exists() {
+            let mut out = std::fs::File::create("/dev/full").expect("open /dev/full for writing");
+            let error = print_report_output(&mut out, text).expect_err("/dev/full refuses writes");
+            let message = error_text(&error);
+            assert!(message.starts_with("error: printing the skill report: "));
+            assert_eq!(message.lines().count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_skill_arm_prints_its_report_through_print_report_output() {
+        fn prints_through_helper(source: &str) -> bool {
+            use upstroke::effects::is_rustc_whitespace;
+
+            // The production scanner blanks line and nested block comments,
+            // literals, and normalizes the non-ASCII Rust whitespace characters.
+            let code = upstroke::effects::production_code(source);
+            let Some((start, end)) = skill_arm_range(&code) else {
+                return false;
+            };
+            let Some(arm) = code.get(start..=end) else {
+                return false;
+            };
+            let helper_calls = arm
+                .matches("print_report_output(&mut std::io::stdout().lock(),")
+                .count();
+            helper_calls == 1
+                && !arm.match_indices("print").any(|(at, name)| {
+                    if arm
+                        .get(..at)
+                        .and_then(|prefix| prefix.chars().next_back())
+                        .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                    {
+                        return false;
+                    }
+                    let tail = arm.get(at + name.len()..).unwrap_or_default();
+                    let tail = tail.strip_prefix("ln").unwrap_or(tail);
+                    tail.trim_start_matches(is_rustc_whitespace)
+                        .strip_prefix('!')
+                        .is_some_and(|after_bang| {
+                            after_bang
+                                .trim_start_matches(is_rustc_whitespace)
+                                .starts_with(['(', '[', '{'])
+                        })
+                })
+        }
+
+        let source = include_str!("main.rs");
+        assert!(prints_through_helper(source));
+        let anchor = "                let text = skill::render_report(report);";
+        assert!(source.contains(anchor), "missing macro injection point");
+        let gaps = [
+            "",
+            "\t",
+            "\n",
+            "\x0B",
+            "\x0C",
+            "\r",
+            " ",
+            "\u{0085}",
+            "\u{200E}",
+            "\u{200F}",
+            "\u{2028}",
+            "\u{2029}",
+            "// comment\n",
+            "/* outer /* nested */ outer */",
+        ];
+        for name in ["print", "println"] {
+            for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+                for gap in gaps {
+                    for (before_bang, after_bang) in [(gap, ""), ("", gap)] {
+                        let invocation =
+                            format!("{name}{before_bang}!{after_bang}{open}\"unexpected\"{close};");
+                        let injected =
+                            source.replacen(anchor, &format!("{anchor}\n{invocation}"), 1);
+                        assert!(!prints_through_helper(&injected), "missed {invocation:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_error_text_keeps_multiline_paths_on_a_single_line() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct ScratchProject(PathBuf);
+
+        impl Drop for ScratchProject {
+            fn drop(&mut self) {
+                fs::set_permissions(self.0.join("two\nlines"), fs::Permissions::from_mode(0o755))
+                    .expect("restore scratch project permissions");
+                fs::remove_dir_all(&self.0).expect("remove scratch project");
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("upstroke-skill-cli-{}", upstroke::ulid::ulid()));
+        fs::create_dir(&root).expect("create unique scratch directory");
+        let project = root.join("two\nlines");
+        fs::create_dir(&project).expect("create scratch project with a newline in its path");
+        let _restore = ScratchProject(root);
+        fs::set_permissions(&project, fs::Permissions::from_mode(0o555))
+            .expect("make the scratch project read-only");
+        let probe = project.join("creation-probe");
+        let (project_dir, enforces_permissions) = match fs::create_dir(&probe) {
+            Ok(()) => {
+                fs::remove_dir(&probe).expect("remove successful permission probe");
+                // A privileged run can still check a real install error with this path.
+                (project.join("missing"), false)
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                (project, true)
+            }
+        };
+        let err = skill::install(&skill::InstallOptions {
+            agent: skill::AgentSelection::Claude,
+            scope: skill::SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: skill::SkillLocations {
+                home_dir: None,
+                project_dir,
+            },
+        })
+        .expect_err("install fails with a path containing a newline");
+        assert!(err.partial_report.is_none());
+        if enforces_permissions {
+            assert!(
+                matches!(&err.error, UpstrokeError::Filesystem { source, .. }
+                if source.kind() == std::io::ErrorKind::PermissionDenied)
+            );
+        }
+        let message = error_text(&err.error.into());
+        assert_eq!(message.lines().count(), 1, "{message:?}");
+        assert!(!message.chars().any(char::is_control), "{message:?}");
     }
 }

@@ -11,21 +11,25 @@
 //! points, and unexpected file types (never overridden by `--force`), and verified to
 //! remain inside the canonicalized anchor before any write or removal.
 //!
-//! **Write semantics.** The installer writes canonical LF bytes to a uniquely named
-//! file created with `File::create_new` in the target directory. Before publication
-//! it rechecks the parent chain, destination, and staged file type, length, and
-//! contents. On Unix, the creation handle pins the staged inode through publication
-//! and cleanup, and content checks verify the opened file's device and inode.
-//! A new install without `--force` publishes atomically with `hard_link`. When hard
-//! links are unsupported, `File::create_new` reserves the destination exclusively,
-//! then writes and syncs its contents in place. Other installs publish by atomic
-//! rename. Staged cleanup rechecks the parent chain and verifies the staged file
-//! before unlinking it. On non-Unix platforms, cleanup requires verified length
-//! and contents even after a write failure.
+//! **Write semantics.** Install stages canonical LF bytes in an exclusively created
+//! sibling file. Publication rechecks the parent chain, destination, and staged file
+//! type, length, and contents. A new install without `--force` publishes atomically
+//! with `hard_link` or, where hard links are unsupported, creates the destination
+//! exclusively with `File::create_new` before writing and syncing its contents.
+//! Other installs publish by atomic rename. Cleanup verifies the staged pathname
+//! before unlinking. Unix pins the staged inode through publication and cleanup.
+//! Non-Unix cleanup requires verified length and contents even after a write failure.
 //!
-//! **Removal semantics.** Uninstall removes `SKILL.md` and attempts `fs::remove_dir` on
-//! its immediate `upstroke` directory only, never recursing and never touching parent
-//! directories above `upstroke`.
+//! **Removal semantics.** Without `--force`, uninstall renames `SKILL.md` to a unique
+//! sibling and rechecks the staged file before unlinking the bundled content. If it
+//! finds a concurrent edit, it refuses the uninstall and attempts to restore the edit
+//! without replacing the destination. It uses `hard_link` or, where unsupported,
+//! exclusive creation followed by copying and syncing the bytes. On Unix it cleans
+//! up the edited backup only after verifying both paths against the pinned staged
+//! handle. Non-Unix retains edited backups. A refusal cites a preserved copy only
+//! after verifying the backup pathname against that handle. Forced removal unlinks
+//! `SKILL.md` directly. Successful removal attempts to delete only the immediate
+//! `upstroke` directory, and only if it is empty.
 
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause.
@@ -33,7 +37,7 @@
 #![forbid(clippy::disallowed_types, clippy::disallowed_macros)]
 
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Read as _, Seek as _, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
@@ -156,6 +160,21 @@ pub struct SkillReport {
     pub targets: Vec<TargetReport>,
 }
 
+/// Error returned by [`install`] and [`uninstall`], preserving any targets
+/// already completed before a mid-mutation failure occurred.
+#[derive(Debug)]
+pub struct SkillCommandError {
+    pub partial_report: Option<SkillReport>,
+    pub error: UpstrokeError,
+}
+
+fn without_partial_report(error: UpstrokeError) -> SkillCommandError {
+    SkillCommandError {
+        partial_report: None,
+        error,
+    }
+}
+
 /// Returns the raw embedded `skills/upstroke/SKILL.md` bundled with this binary.
 #[must_use]
 pub const fn embedded_skill_markdown() -> &'static str {
@@ -234,19 +253,20 @@ pub fn status(options: &StatusOptions) -> Result<SkillReport, UpstrokeError> {
 ///
 /// # Errors
 ///
-/// Returns [`UpstrokeError::Refused`] when the anchor is invalid or a race refusal
-/// triggers during publication, [`UpstrokeError::Io`] / [`UpstrokeError::Filesystem`]
-/// on filesystem failures, or [`UpstrokeError::WithCleanup`] if staged-file cleanup also
-/// fails after a write or rename error.
-pub fn install(options: &InstallOptions) -> Result<SkillReport, UpstrokeError> {
-    let canonical_anchor = resolve_anchor(options.scope, &options.locations)?;
+/// [`SkillCommandError`] carries the underlying refusal or filesystem error and
+/// the report for any targets completed before the error.
+pub fn install(options: &InstallOptions) -> Result<SkillReport, SkillCommandError> {
+    let canonical_anchor =
+        resolve_anchor(options.scope, &options.locations).map_err(without_partial_report)?;
     let targets = resolve_targets(&canonical_anchor, options.scope, options.agent);
     let canonical_bytes = canonical_skill_bytes();
 
     let mut planned = Vec::with_capacity(targets.len());
     let mut any_refused = false;
     for target in targets {
-        let plan = match inspect_target(&canonical_anchor, target.components, &canonical_bytes)? {
+        let plan = match inspect_target(&canonical_anchor, target.components, &canonical_bytes)
+            .map_err(without_partial_report)?
+        {
             TargetState::Safe(LeafState::Absent) => InstallPlan::Install,
             TargetState::Safe(LeafState::MatchesBundled) => InstallPlan::Unchanged,
             TargetState::Safe(LeafState::DiffersFromBundled) if options.force => {
@@ -290,28 +310,39 @@ pub fn install(options: &InstallOptions) -> Result<SkillReport, UpstrokeError> {
     let mut reports = Vec::with_capacity(planned.len());
     for (target, plan) in planned {
         let outcome = match plan {
-            InstallPlan::Install => {
-                write_skill_file(
-                    &canonical_anchor,
-                    target.components,
-                    &canonical_bytes,
-                    LeafState::Absent,
-                    options.force,
-                )?;
-                TargetOutcome::Installed
+            InstallPlan::Install => write_skill_file(
+                &canonical_anchor,
+                target.components,
+                &canonical_bytes,
+                LeafState::Absent,
+                options.force,
+            )
+            .map(|()| TargetOutcome::Installed),
+            InstallPlan::Overwrite => write_skill_file(
+                &canonical_anchor,
+                target.components,
+                &canonical_bytes,
+                LeafState::DiffersFromBundled,
+                options.force,
+            )
+            .map(|()| TargetOutcome::Overwritten),
+            InstallPlan::Unchanged => Ok(TargetOutcome::Unchanged),
+            InstallPlan::Refused(reason) => Ok(TargetOutcome::Refused { reason }),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let partial_report = (!reports.is_empty()).then_some(SkillReport {
+                    operation: OperationKind::Install,
+                    scope: options.scope,
+                    dry_run: false,
+                    targets: reports,
+                });
+                return Err(SkillCommandError {
+                    partial_report,
+                    error,
+                });
             }
-            InstallPlan::Overwrite => {
-                write_skill_file(
-                    &canonical_anchor,
-                    target.components,
-                    &canonical_bytes,
-                    LeafState::DiffersFromBundled,
-                    options.force,
-                )?;
-                TargetOutcome::Overwritten
-            }
-            InstallPlan::Unchanged => TargetOutcome::Unchanged,
-            InstallPlan::Refused(reason) => TargetOutcome::Refused { reason },
         };
         reports.push(TargetReport {
             path: target.path,
@@ -333,23 +364,25 @@ pub fn install(options: &InstallOptions) -> Result<SkillReport, UpstrokeError> {
 ///
 /// Runs an all-or-nothing preflight across every deduplicated target before making any
 /// deletion. If `options.dry_run` is set or any target is refused, zero files or
-/// directories are removed. Only `SKILL.md` and its immediate empty `upstroke` directory
-/// are ever removed.
+/// directories are removed. Removal is confined to the skill file and its immediate
+/// `upstroke` directory.
 ///
 /// # Errors
 ///
-/// Returns [`UpstrokeError::Refused`] when the anchor is invalid or a race refusal
-/// triggers during removal, or [`UpstrokeError::Io`] / [`UpstrokeError::Filesystem`]
-/// on filesystem failures.
-pub fn uninstall(options: &UninstallOptions) -> Result<SkillReport, UpstrokeError> {
-    let canonical_anchor = resolve_anchor(options.scope, &options.locations)?;
+/// [`SkillCommandError`] carries the underlying refusal or filesystem error and
+/// the report for any targets completed before the error.
+pub fn uninstall(options: &UninstallOptions) -> Result<SkillReport, SkillCommandError> {
+    let canonical_anchor =
+        resolve_anchor(options.scope, &options.locations).map_err(without_partial_report)?;
     let targets = resolve_targets(&canonical_anchor, options.scope, options.agent);
     let canonical_bytes = canonical_skill_bytes();
 
     let mut planned = Vec::with_capacity(targets.len());
     let mut any_refused = false;
     for target in targets {
-        let plan = match inspect_target(&canonical_anchor, target.components, &canonical_bytes)? {
+        let plan = match inspect_target(&canonical_anchor, target.components, &canonical_bytes)
+            .map_err(without_partial_report)?
+        {
             TargetState::Safe(LeafState::Absent) => UninstallPlan::NotInstalled,
             TargetState::Safe(LeafState::MatchesBundled) => UninstallPlan::Remove,
             TargetState::Safe(LeafState::DiffersFromBundled) if options.force => {
@@ -393,10 +426,25 @@ pub fn uninstall(options: &UninstallOptions) -> Result<SkillReport, UpstrokeErro
     for (target, plan) in planned {
         let outcome = match plan {
             UninstallPlan::Remove => {
-                remove_skill_file(&canonical_anchor, &target, &canonical_bytes, options.force)?
+                remove_skill_file(&canonical_anchor, &target, &canonical_bytes, options.force)
             }
-            UninstallPlan::NotInstalled => TargetOutcome::NotInstalled,
-            UninstallPlan::Refused(reason) => TargetOutcome::Refused { reason },
+            UninstallPlan::NotInstalled => Ok(TargetOutcome::NotInstalled),
+            UninstallPlan::Refused(reason) => Ok(TargetOutcome::Refused { reason }),
+        };
+        let outcome = match outcome {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                let partial_report = (!reports.is_empty()).then_some(SkillReport {
+                    operation: OperationKind::Uninstall,
+                    scope: options.scope,
+                    dry_run: false,
+                    targets: reports,
+                });
+                return Err(SkillCommandError {
+                    partial_report,
+                    error,
+                });
+            }
         };
         reports.push(TargetReport {
             path: target.path,
@@ -570,11 +618,21 @@ fn file_matches_canonical(
         }
     }
 
-    let initial_capacity = usize::try_from(meta.len()).map_or(max_len, |len| len.min(max_len));
+    read_canonical_comparison(file, meta.len(), max_len, canonical_bytes)
+        .map_err(|source| io_error(path, source))
+}
+
+fn read_canonical_comparison(
+    file: impl io::Read,
+    raw_len: u64,
+    max_len: usize,
+    canonical_bytes: &[u8],
+) -> io::Result<bool> {
+    let initial_capacity = usize::try_from(raw_len).map_or(max_len, |len| len.min(max_len));
+    let max_len_u64 = u64::try_from(max_len).unwrap_or(u64::MAX);
     let mut raw = Vec::with_capacity(initial_capacity);
     file.take(max_len_u64.saturating_add(1))
-        .read_to_end(&mut raw)
-        .map_err(|source| io_error(path, source))?;
+        .read_to_end(&mut raw)?;
     if raw.len() > max_len {
         return Ok(false);
     }
@@ -1322,6 +1380,24 @@ fn remove_skill_file_with(
     force: bool,
     after_remove_file: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
 ) -> Result<TargetOutcome, UpstrokeError> {
+    remove_skill_file_with_hooks(
+        canonical_anchor,
+        target,
+        canonical_bytes,
+        force,
+        |_| Ok(()),
+        after_remove_file,
+    )
+}
+
+fn remove_skill_file_with_hooks(
+    canonical_anchor: &Path,
+    target: &ResolvedTarget,
+    canonical_bytes: &[u8],
+    force: bool,
+    before_remove_file: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
+    after_remove_file: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
+) -> Result<TargetOutcome, UpstrokeError> {
     let Some((_, parent_components)) = target.components.split_last() else {
         return Err(UpstrokeError::Refused {
             message: "skill target path has no filename component".to_owned(),
@@ -1339,17 +1415,53 @@ fn remove_skill_file_with(
         TargetState::Safe(LeafState::MatchesBundled | LeafState::DiffersFromBundled) => {}
     }
 
-    let skill_dir = join_components(canonical_anchor, parent_components);
-    verify_dir_inside_anchor(canonical_anchor, &skill_dir)?;
+    let Some(skill_dir) = verify_existing_parent_dir_chain(canonical_anchor, parent_components)?
+    else {
+        return Ok(TargetOutcome::NotInstalled);
+    };
+    before_remove_file(&target.path)?;
 
-    match fs::remove_file(&target.path) {
-        Ok(()) => {}
-        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+    if force {
+        if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
             return Ok(TargetOutcome::NotInstalled);
         }
-        Err(source) => {
-            return Err(fs_error("remove skill file", &target.path, source));
+        match fs::remove_file(&target.path) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(TargetOutcome::NotInstalled);
+            }
+            Err(source) => return Err(fs_error("remove skill file", &target.path, source)),
         }
+    } else {
+        let Some(skill_dir) =
+            verify_existing_parent_dir_chain(canonical_anchor, parent_components)?
+        else {
+            return Ok(TargetOutcome::NotInstalled);
+        };
+        let staged_uninstall = unused_uninstall_stage(&skill_dir)?;
+        if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
+            return Ok(TargetOutcome::NotInstalled);
+        }
+        match fs::rename(&target.path, &staged_uninstall) {
+            Ok(()) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(TargetOutcome::NotInstalled);
+            }
+            Err(source) => {
+                return Err(fs_error(
+                    "stage skill file for removal",
+                    &target.path,
+                    source,
+                ));
+            }
+        }
+        remove_staged_uninstall(
+            canonical_anchor,
+            parent_components,
+            &staged_uninstall,
+            &target.path,
+            canonical_bytes,
+        )?;
     }
 
     after_remove_file(&skill_dir)?;
@@ -1379,10 +1491,441 @@ fn remove_skill_file_with(
     Ok(TargetOutcome::Removed { dir_removed })
 }
 
+fn unused_uninstall_stage(skill_dir: &Path) -> Result<PathBuf, UpstrokeError> {
+    for _ in 0..16 {
+        let candidate = skill_dir.join(format!(
+            ".upstroke-skill-uninstall-{}.tmp",
+            crate::ulid::ulid()
+        ));
+        match fs::symlink_metadata(&candidate) {
+            Ok(_) => {}
+            Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(candidate),
+            Err(source) => return Err(io_error(&candidate, source)),
+        }
+    }
+    Err(fs_error(
+        "choose staged uninstall path",
+        skill_dir,
+        io::ErrorKind::AlreadyExists.into(),
+    ))
+}
+
+fn verify_uninstall_parent(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+) -> Result<(), UpstrokeError> {
+    if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: parent directory disappeared during staged uninstall",
+                sanitized_path(staged)
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn remove_staged_uninstall(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+    dest: &Path,
+    canonical_bytes: &[u8],
+) -> Result<(), UpstrokeError> {
+    verify_uninstall_parent(canonical_anchor, parent_components, staged)?;
+    let meta = match fs::symlink_metadata(staged) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "refusing path {}: staged uninstall file disappeared before verification",
+                    sanitized_path(staged)
+                ),
+            });
+        }
+        Err(source) => return Err(io_error(staged, source)),
+    };
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: expected a regular staged uninstall file",
+                sanitized_path(staged)
+            ),
+        });
+    }
+
+    let mut staged_handle = fs::File::open(staged).map_err(|source| io_error(staged, source))?;
+    let handle_meta = staged_handle
+        .metadata()
+        .map_err(|source| io_error(staged, source))?;
+    let handle_matches = !is_reparse_point(&handle_meta) && handle_meta.is_file();
+    #[cfg(unix)]
+    let handle_matches =
+        handle_matches && (handle_meta.dev(), handle_meta.ino()) == (meta.dev(), meta.ino());
+    if !handle_matches {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: staged uninstall file changed before opening",
+                sanitized_path(staged)
+            ),
+        });
+    }
+
+    let staged_id = staged_identity_from_metadata(&handle_meta, Some(handle_meta.len()));
+    let matching = read_canonical_comparison(
+        &mut staged_handle,
+        handle_meta.len(),
+        max_matching_raw_len(canonical_bytes),
+        canonical_bytes,
+    )
+    .map_err(|source| io_error(staged, source))?;
+    if !matching {
+        return restore_staged_uninstall(
+            canonical_anchor,
+            parent_components,
+            staged,
+            dest,
+            staged_id,
+            &mut staged_handle,
+        );
+    }
+
+    verify_uninstall_parent(canonical_anchor, parent_components, staged)?;
+    if !staged_matches_for_cleanup(staged, staged_id, Some(canonical_bytes))?
+        || !staged_uninstall_path_matches(staged, staged_id)
+    {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: staged uninstall file changed before removal",
+                sanitized_path(staged)
+            ),
+        });
+    }
+    verify_uninstall_parent(canonical_anchor, parent_components, staged)?;
+    // On Unix the handle keeps the verified inode from recycling through unlink.
+    #[cfg(not(unix))]
+    drop(staged_handle);
+    unlink_staged_uninstall(staged)
+}
+
+fn unlink_staged_uninstall(staged: &Path) -> Result<(), UpstrokeError> {
+    match fs::remove_file(staged) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(fs_error(
+            "remove staged uninstall skill file",
+            staged,
+            source,
+        )),
+    }
+}
+
+struct UninstallRestore<'a> {
+    canonical_anchor: &'a Path,
+    parent_components: &'a [&'a str],
+    staged: &'a Path,
+    dest: &'a Path,
+    id: StagedIdentity,
+}
+
+fn files_have_identical_bytes(left: &mut fs::File, right: &mut fs::File) -> io::Result<bool> {
+    left.rewind()?;
+    right.rewind()?;
+    const CHUNK_SIZE: usize = 8192;
+    let mut left_bytes = [0; CHUNK_SIZE];
+    let mut right_bytes = [0; CHUNK_SIZE];
+    let read_chunk = |file: &mut fs::File, mut buffer: &mut [u8]| -> io::Result<usize> {
+        let capacity = buffer.len();
+        io::copy(&mut file.take(capacity as u64), &mut buffer)?;
+        Ok(capacity - buffer.len())
+    };
+    loop {
+        let left_len = read_chunk(left, &mut left_bytes)?;
+        let right_len = read_chunk(right, &mut right_bytes)?;
+        if left_len != right_len || left_bytes.get(..left_len) != right_bytes.get(..right_len) {
+            return Ok(false);
+        }
+        if left_len < CHUNK_SIZE {
+            return Ok(true);
+        }
+    }
+}
+
+fn uninstall_restore_parent_is_verified(restore: &UninstallRestore<'_>) -> bool {
+    matches!(
+        verify_existing_parent_dir_chain(restore.canonical_anchor, restore.parent_components),
+        Ok(Some(_))
+    )
+}
+
+fn staged_uninstall_metadata_matches(meta: &fs::Metadata, id: StagedIdentity) -> bool {
+    !is_reparse_point(meta)
+        && meta.is_file()
+        && staged_identity_from_metadata(meta, Some(meta.len())) == id
+}
+
+fn staged_uninstall_path_matches(path: &Path, id: StagedIdentity) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| staged_uninstall_metadata_matches(&meta, id))
+}
+
+fn open_verified_staged_backup(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    compare_bytes: impl FnOnce(&mut fs::File, &mut fs::File) -> io::Result<bool>,
+) -> Option<fs::File> {
+    if !uninstall_restore_parent_is_verified(restore)
+        || !staged_uninstall_path_matches(restore.staged, restore.id)
+    {
+        return None;
+    }
+    // An unreadable or unverifiable backup gets the same fail-closed diagnostic
+    // as a missing one. Reopen the current path for each verification.
+    let mut backup = fs::File::open(restore.staged).ok()?;
+    if !staged_uninstall_metadata_matches(&backup.metadata().ok()?, restore.id)
+        || !matches!(compare_bytes(&mut backup, staged_handle), Ok(true))
+    {
+        return None;
+    }
+    // A long comparison can overlap a parent swap even when the leaf still
+    // resolves to the same inode. Check the full chain again before using it.
+    (staged_uninstall_path_matches(restore.staged, restore.id)
+        && uninstall_restore_parent_is_verified(restore))
+    .then_some(backup)
+}
+
+fn verify_retained_backup_matches_staged_handle(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+) -> bool {
+    open_verified_staged_backup(restore, staged_handle, files_have_identical_bytes).is_some()
+}
+
+fn unverified_backup_message(restore: &UninstallRestore<'_>) -> String {
+    format!(
+        "{}; staged backup at {} is missing or could not be verified",
+        uninstall_differs_reason(restore.dest),
+        sanitized_path(restore.staged)
+    )
+}
+
+fn backup_refusal_message(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    newer_exists: bool,
+) -> String {
+    if !verify_retained_backup_matches_staged_handle(restore, staged_handle) {
+        return unverified_backup_message(restore);
+    }
+    let reason = uninstall_differs_reason(restore.dest);
+    let backup = sanitized_path(restore.staged);
+    if newer_exists {
+        format!(
+            "{reason}; newer file exists at {}, edited copy preserved at {backup}",
+            sanitized_path(restore.dest)
+        )
+    } else {
+        format!("{reason}; edited copy preserved at {backup}")
+    }
+}
+
+fn restore_staged_uninstall(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+    dest: &Path,
+    staged_id: StagedIdentity,
+    staged_handle: &mut fs::File,
+) -> Result<(), UpstrokeError> {
+    restore_staged_uninstall_with(
+        canonical_anchor,
+        parent_components,
+        staged,
+        dest,
+        staged_id,
+        staged_handle,
+        |_, _| Ok(()),
+    )
+}
+
+fn restore_staged_uninstall_with(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+    dest: &Path,
+    staged_id: StagedIdentity,
+    staged_handle: &mut fs::File,
+    before_final_check: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
+) -> Result<(), UpstrokeError> {
+    let restore = UninstallRestore {
+        canonical_anchor,
+        parent_components,
+        staged,
+        dest,
+        id: staged_id,
+    };
+    restore_staged_uninstall_using(
+        &restore,
+        staged_handle,
+        |staged, dest| fs::hard_link(staged, dest),
+        before_final_check,
+    )
+}
+
+fn restore_staged_uninstall_using(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+    before_final_check: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
+) -> Result<(), UpstrokeError> {
+    if !verify_retained_backup_matches_staged_handle(restore, staged_handle) {
+        return Err(UpstrokeError::Refused {
+            message: unverified_backup_message(restore),
+        });
+    }
+    match link(restore.staged, restore.dest) {
+        Ok(()) => finish_uninstall_restore(restore, staged_handle, before_final_check),
+        Err(source) if source.kind() == io::ErrorKind::Unsupported => {
+            restore_staged_uninstall_via_create_new_with(restore, staged_handle, before_final_check)
+        }
+        Err(source) => Err(uninstall_restore_error(restore, staged_handle, source)),
+    }
+}
+
+fn uninstall_restore_error(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    source: io::Error,
+) -> UpstrokeError {
+    let newer_exists = source.kind() == io::ErrorKind::AlreadyExists;
+    let refusal = UpstrokeError::Refused {
+        message: backup_refusal_message(restore, staged_handle, newer_exists),
+    };
+    if newer_exists {
+        refusal
+    } else {
+        refusal.with_cleanup(Err(fs_error(
+            "restore modified skill file",
+            restore.dest,
+            source,
+        )))
+    }
+}
+
+fn restore_staged_uninstall_via_create_new_with(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    before_final_check: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
+) -> Result<(), UpstrokeError> {
+    // Reopen after the failed hard-link attempt. Copy from the handle that
+    // passed this comparison against the pinned edit.
+    let Some(mut src) =
+        open_verified_staged_backup(restore, staged_handle, files_have_identical_bytes)
+    else {
+        return Err(UpstrokeError::Refused {
+            message: unverified_backup_message(restore),
+        });
+    };
+    if src.rewind().is_err()
+        || !staged_uninstall_path_matches(restore.staged, restore.id)
+        || !uninstall_restore_parent_is_verified(restore)
+    {
+        return Err(UpstrokeError::Refused {
+            message: unverified_backup_message(restore),
+        });
+    }
+
+    let mut dst = match fs::File::create_new(restore.dest) {
+        Ok(dst) => dst,
+        Err(source) => return Err(uninstall_restore_error(restore, staged_handle, source)),
+    };
+    let copied = io::copy(&mut src, &mut dst).and_then(|_| dst.sync_all());
+    drop(dst);
+    drop(src);
+    if let Err(source) = copied {
+        let refusal = UpstrokeError::Refused {
+            message: backup_refusal_message(restore, staged_handle, false),
+        };
+        return Err(refusal.with_cleanup(Err(fs_error(
+            "restore modified skill file",
+            restore.dest,
+            source,
+        ))));
+    }
+    finish_uninstall_restore(restore, staged_handle, before_final_check)
+}
+
+#[cfg(unix)]
+fn restored_destination_is_verified(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+) -> bool {
+    let Ok(meta) = fs::symlink_metadata(restore.dest) else {
+        return false;
+    };
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return false;
+    }
+    let dest_id = staged_identity_from_metadata(&meta, Some(meta.len()));
+    let Ok(mut dest_file) = fs::File::open(restore.dest) else {
+        return false;
+    };
+    dest_file
+        .metadata()
+        .is_ok_and(|opened| staged_uninstall_metadata_matches(&opened, dest_id))
+        && matches!(
+            files_have_identical_bytes(&mut dest_file, staged_handle),
+            Ok(true)
+        )
+        && staged_uninstall_path_matches(restore.staged, restore.id)
+        && staged_uninstall_path_matches(restore.dest, dest_id)
+        && uninstall_restore_parent_is_verified(restore)
+}
+
+fn finish_uninstall_restore(
+    restore: &UninstallRestore<'_>,
+    staged_handle: &mut fs::File,
+    before_final_check: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
+) -> Result<(), UpstrokeError> {
+    before_final_check(restore.dest, restore.staged)?;
+    // Verify the backup first so the destination byte check is the last long
+    // read before unlink. The original Unix handle pins the staged inode.
+    #[cfg(unix)]
+    if verify_retained_backup_matches_staged_handle(restore, staged_handle)
+        && restored_destination_is_verified(restore, staged_handle)
+    {
+        return match unlink_staged_uninstall(restore.staged) {
+            Ok(()) => Err(UpstrokeError::Refused {
+                message: uninstall_differs_reason(restore.dest),
+            }),
+            Err(cleanup) => Err(UpstrokeError::Refused {
+                message: backup_refusal_message(restore, staged_handle, false),
+            }
+            .with_cleanup(Err(cleanup))),
+        };
+    }
+    Err(UpstrokeError::Refused {
+        message: backup_refusal_message(restore, staged_handle, false),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::rundir::scratch_tree::ScratchTree;
+
+    #[cfg(unix)]
+    struct RestoreDirectoryPermissions<'a>(&'a Path);
+
+    #[cfg(unix)]
+    impl Drop for RestoreDirectoryPermissions<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fs::set_permissions(self.0, fs::Permissions::from_mode(0o755))
+                .expect("restore scratch directory permissions");
+        }
+    }
 
     fn scratch(tag: &str) -> ScratchTree {
         let parent = std::env::temp_dir();
@@ -2145,9 +2688,10 @@ mod tests {
             })
             .expect_err("install must refuse invalid anchor");
             assert!(
-                matches!(install_err, UpstrokeError::Refused { .. }),
+                matches!(install_err.error, UpstrokeError::Refused { .. }),
                 "{label} install: expected Refused, got {install_err:?}"
             );
+            assert!(install_err.partial_report.is_none());
 
             let uninstall_err = uninstall(&UninstallOptions {
                 agent: AgentSelection::All,
@@ -2158,9 +2702,10 @@ mod tests {
             })
             .expect_err("uninstall must refuse invalid anchor");
             assert!(
-                matches!(uninstall_err, UpstrokeError::Refused { .. }),
+                matches!(uninstall_err.error, UpstrokeError::Refused { .. }),
                 "{label} uninstall: expected Refused, got {uninstall_err:?}"
             );
+            assert!(uninstall_err.partial_report.is_none());
         }
 
         assert!(!missing.exists(), "nonexistent anchor must not be created");
@@ -2249,15 +2794,6 @@ mod tests {
     fn error_paths_with_newlines_and_control_chars_format_single_line() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        struct RestoreDirectoryPermissions<'a>(&'a Path);
-
-        impl Drop for RestoreDirectoryPermissions<'_> {
-            fn drop(&mut self) {
-                fs::set_permissions(self.0, fs::Permissions::from_mode(0o755))
-                    .expect("restore scratch directory permissions");
-            }
-        }
-
         fn assert_single_line(error: &UpstrokeError) {
             let rendered = error.to_string();
             assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
@@ -2291,14 +2827,16 @@ mod tests {
                     }
                     Err(source) => {
                         assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
-                        install(&InstallOptions {
+                        let error = install(&InstallOptions {
                             agent: AgentSelection::Claude,
                             scope: SkillScope::Project,
                             dry_run: false,
                             force: false,
                             locations: locations.clone(),
                         })
-                        .expect_err("install must fail to create a child of the read-only project")
+                        .expect_err("install must fail to create a child of the read-only project");
+                        assert!(error.partial_report.is_none());
+                        error.error
                     }
                 };
                 assert!(matches!(
@@ -3736,6 +4274,486 @@ mod tests {
                 .len(),
             u64::try_from(plus_one.len()).expect("plus_one length fits u64")
         );
+    }
+
+    const UNINSTALL_TEST_PARENTS: &[&str] = &[".claude", "skills", "upstroke"];
+    const UNINSTALL_EDIT: &[u8] = b"local edit";
+    const UNINSTALL_REPLACEMENT: &[u8] = b"other text";
+
+    fn seed_staged_uninstall(anchor: &Path) -> (PathBuf, PathBuf, StagedIdentity, fs::File) {
+        let dir = join_components(anchor, UNINSTALL_TEST_PARENTS);
+        fs::create_dir_all(&dir).expect("create uninstall restore directory");
+        let staged = dir.join(".upstroke-skill-uninstall-test.tmp");
+        fs::write(&staged, UNINSTALL_EDIT).expect("write edited staged backup");
+        let handle = fs::File::open(&staged).expect("pin staged backup");
+        let meta = handle.metadata().expect("stat staged backup handle");
+        let id = staged_identity_from_metadata(&meta, Some(meta.len()));
+        (staged, dir.join("SKILL.md"), id, handle)
+    }
+
+    fn uninstall_refusal_message(error: UpstrokeError) -> String {
+        let UpstrokeError::Refused { message } = error else {
+            panic!("expected a refusal, got {error:?}");
+        };
+        message
+    }
+
+    fn assert_unverified_uninstall_backup(error: UpstrokeError, staged: &Path) {
+        let message = uninstall_refusal_message(error);
+        assert!(
+            message.contains(&format!(
+                "staged backup at {} is missing or could not be verified",
+                sanitized_path(staged)
+            )),
+            "{message}"
+        );
+        assert!(!message.contains("edited copy preserved at"), "{message}");
+    }
+
+    fn change_uninstall_backup(staged: &Path, replace: bool) {
+        if replace {
+            assert_eq!(UNINSTALL_EDIT.len(), UNINSTALL_REPLACEMENT.len());
+            fs::rename(staged, staged.with_extension("prior")).expect("move pinned backup aside");
+            fs::write(staged, UNINSTALL_REPLACEMENT).expect("write same-length replacement backup");
+        } else {
+            fs::remove_file(staged).expect("remove staged backup");
+        }
+    }
+
+    #[test]
+    fn uninstall_without_force_refuses_and_restores_concurrent_local_edit() {
+        let root = scratch("skill-uninstall-concurrent-edit");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        install(&InstallOptions {
+            agent: AgentSelection::Claude,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: SkillLocations {
+                home_dir: None,
+                project_dir: anchor.clone(),
+            },
+        })
+        .expect("install matching skill");
+        let targets = resolve_targets(&anchor, SkillScope::Project, AgentSelection::Claude);
+        let target = targets.first().expect("Claude target");
+        let edited = b"concurrent-local-edit";
+        let error = remove_skill_file_with_hooks(
+            &anchor,
+            target,
+            &canonical_skill_bytes(),
+            false,
+            |skill_path| {
+                fs::write(skill_path, edited).expect("edit skill after the removal check");
+                Ok(())
+            },
+            |_| panic!("a refused uninstall must stop before directory cleanup"),
+        )
+        .expect_err("uninstall must refuse after restoring the local edit");
+        let message = uninstall_refusal_message(error);
+        assert!(message.contains("--force"), "{message}");
+        assert_eq!(fs::read(&target.path).expect("read restored edit"), edited);
+
+        let dir = target.path.parent().expect("skill directory");
+        let backups: Vec<_> = fs::read_dir(dir)
+            .expect("list skill directory")
+            .map(|entry| entry.expect("read directory entry"))
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".upstroke-skill-uninstall-")
+            })
+            .collect();
+        #[cfg(unix)]
+        assert!(backups.is_empty(), "Unix cleans up the verified backup");
+        #[cfg(not(unix))]
+        {
+            assert_eq!(backups.len(), 1);
+            let backup = backups.first().expect("retained backup").path();
+            assert_eq!(fs::read(&backup).expect("read retained backup"), edited);
+            assert!(message.contains(&format!(
+                "edited copy preserved at {}",
+                sanitized_path(&backup)
+            )));
+        }
+
+        let collision = scratch("skill-uninstall-hard-link-collision");
+        let anchor = fs::canonicalize(collision.path()).expect("canonical collision project");
+        let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+        fs::write(&dest, UNINSTALL_REPLACEMENT).expect("create newer SKILL.md");
+        let error = restore_staged_uninstall(
+            &anchor,
+            UNINSTALL_TEST_PARENTS,
+            &staged,
+            &dest,
+            id,
+            &mut handle,
+        )
+        .expect_err("restore must leave the newer file untouched");
+        let message = uninstall_refusal_message(error);
+        assert!(message.contains(&format!("newer file exists at {}", sanitized_path(&dest))));
+        assert!(message.contains(&format!(
+            "edited copy preserved at {}",
+            sanitized_path(&staged)
+        )));
+        assert_eq!(
+            fs::read(&dest).expect("read newer file"),
+            UNINSTALL_REPLACEMENT
+        );
+        assert_eq!(
+            fs::read(&staged).expect("read retained edit"),
+            UNINSTALL_EDIT
+        );
+    }
+
+    #[test]
+    fn restore_staged_uninstall_create_new_fallback_validates_source_and_handles_collisions() {
+        for replace in [false, true] {
+            let root = scratch("skill-uninstall-create-new-invalid-source");
+            let anchor = fs::canonicalize(root.path()).expect("canonical project");
+            let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+            let restore = UninstallRestore {
+                canonical_anchor: &anchor,
+                parent_components: UNINSTALL_TEST_PARENTS,
+                staged: &staged,
+                dest: &dest,
+                id,
+            };
+            let error = restore_staged_uninstall_using(
+                &restore,
+                &mut handle,
+                |staged, _| {
+                    // This interleaves after the first verified reopen and before
+                    // the failed hard-link operation hands off to exclusive create.
+                    change_uninstall_backup(staged, replace);
+                    Err(io::ErrorKind::Unsupported.into())
+                },
+                |_, _| panic!("an invalid restore source must never create SKILL.md"),
+            )
+            .expect_err("restore must refuse an invalid source before exclusive create");
+            assert_unverified_uninstall_backup(error, &staged);
+            assert!(!dest.exists(), "SKILL.md must stay absent");
+            if replace {
+                assert_eq!(
+                    fs::read(&staged).expect("read replacement backup"),
+                    UNINSTALL_REPLACEMENT
+                );
+            }
+        }
+
+        let root = scratch("skill-uninstall-create-new-success");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+        let restore = UninstallRestore {
+            canonical_anchor: &anchor,
+            parent_components: UNINSTALL_TEST_PARENTS,
+            staged: &staged,
+            dest: &dest,
+            id,
+        };
+        let error =
+            restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |_, _| Ok(()))
+                .expect_err("uninstall must refuse even after a successful copy");
+        assert!(uninstall_refusal_message(error).contains("--force"));
+        assert_eq!(fs::read(&dest).expect("read restored file"), UNINSTALL_EDIT);
+        #[cfg(unix)]
+        assert!(!staged.exists(), "verified copy allows backup cleanup");
+        #[cfg(not(unix))]
+        assert_eq!(
+            fs::read(&staged).expect("read retained backup"),
+            UNINSTALL_EDIT
+        );
+        drop(handle);
+
+        let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+        let restore = UninstallRestore {
+            canonical_anchor: &anchor,
+            parent_components: UNINSTALL_TEST_PARENTS,
+            staged: &staged,
+            dest: &dest,
+            id,
+        };
+        fs::write(&dest, UNINSTALL_REPLACEMENT).expect("write newer SKILL.md");
+        let error = restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |_, _| {
+            panic!("a collision must never overwrite SKILL.md")
+        })
+        .expect_err("exclusive creation must refuse a destination collision");
+        let message = uninstall_refusal_message(error);
+        assert!(message.contains(&format!("newer file exists at {}", sanitized_path(&dest))));
+        assert!(message.contains(&format!(
+            "edited copy preserved at {}",
+            sanitized_path(&staged)
+        )));
+        assert_eq!(
+            fs::read(&dest).expect("read newer file"),
+            UNINSTALL_REPLACEMENT
+        );
+        assert_eq!(
+            fs::read(&staged).expect("read backed-up edit"),
+            UNINSTALL_EDIT
+        );
+
+        #[cfg(unix)]
+        {
+            fs::remove_file(&dest).expect("clear the prior destination");
+            assert_eq!(UNINSTALL_EDIT.len(), UNINSTALL_REPLACEMENT.len());
+            let error =
+                restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |dest, _| {
+                    let before =
+                        fs::symlink_metadata(dest).expect("stat freshly copied destination");
+                    fs::write(dest, UNINSTALL_REPLACEMENT).expect("overwrite destination in place");
+                    let after = fs::symlink_metadata(dest).expect("stat overwritten destination");
+                    assert_eq!(
+                        (before.dev(), before.ino(), before.len()),
+                        (after.dev(), after.ino(), after.len())
+                    );
+                    Ok(())
+                })
+                .expect_err(
+                    "uninstall must refuse and keep the original edit after a same-length write",
+                );
+            let message = uninstall_refusal_message(error);
+            assert!(message.contains(&format!(
+                "edited copy preserved at {}",
+                sanitized_path(&staged)
+            )));
+            assert_eq!(
+                fs::read(&dest).expect("read overwritten copy"),
+                UNINSTALL_REPLACEMENT
+            );
+            assert_eq!(
+                fs::read(&staged).expect("read kept original edit"),
+                UNINSTALL_EDIT
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_staged_uninstall_hard_link_retains_backup_on_same_length_destination_swap() {
+        let root = scratch("skill-uninstall-hard-link-destination-swap");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+        let error = restore_staged_uninstall_with(
+            &anchor,
+            UNINSTALL_TEST_PARENTS,
+            &staged,
+            &dest,
+            id,
+            &mut handle,
+            |dest, _| {
+                assert_eq!(fs::read(dest).expect("read linked edit"), UNINSTALL_EDIT);
+                fs::remove_file(dest).expect("unlink restored destination");
+                assert_eq!(UNINSTALL_EDIT.len(), UNINSTALL_REPLACEMENT.len());
+                fs::write(dest, UNINSTALL_REPLACEMENT).expect("swap in same-length destination");
+                Ok(())
+            },
+        )
+        .expect_err("a destination swap must retain the staged backup");
+        let message = uninstall_refusal_message(error);
+        assert!(message.contains(&format!(
+            "edited copy preserved at {}",
+            sanitized_path(&staged)
+        )));
+        assert_eq!(
+            fs::read(&dest).expect("read swapped destination"),
+            UNINSTALL_REPLACEMENT
+        );
+        assert_eq!(
+            fs::read(&staged).expect("read retained backup"),
+            UNINSTALL_EDIT
+        );
+    }
+
+    #[test]
+    fn restore_staged_uninstall_missing_or_replaced_backup_emits_distinct_diagnostic() {
+        for replace in [false, true] {
+            let root = scratch("skill-uninstall-unverified-backup");
+            let anchor = fs::canonicalize(root.path()).expect("canonical project");
+            let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+            let error = restore_staged_uninstall_with(
+                &anchor,
+                UNINSTALL_TEST_PARENTS,
+                &staged,
+                &dest,
+                id,
+                &mut handle,
+                |_, staged| {
+                    change_uninstall_backup(staged, replace);
+                    Ok(())
+                },
+            )
+            .expect_err("restore must refuse without claiming the edited backup was kept");
+            assert_unverified_uninstall_backup(error, &staged);
+            assert_eq!(fs::read(&dest).expect("read restored edit"), UNINSTALL_EDIT);
+            if replace {
+                assert_eq!(
+                    fs::read(&staged).expect("read replacement backup"),
+                    UNINSTALL_REPLACEMENT
+                );
+            } else {
+                assert!(!staged.exists());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staged_uninstall_backup_rechecks_the_parent_chain_after_comparing_bytes() {
+        let root = scratch("skill-uninstall-backup-parent-change");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
+        let restore = UninstallRestore {
+            canonical_anchor: &anchor,
+            parent_components: UNINSTALL_TEST_PARENTS,
+            staged: &staged,
+            dest: &dest,
+            id,
+        };
+        let skills = anchor.join(".claude").join("skills");
+        let relocated = anchor.join("relocated-skills");
+        let verified = open_verified_staged_backup(&restore, &mut handle, |backup, pinned| {
+            let identical = files_have_identical_bytes(backup, pinned)?;
+            fs::rename(&skills, &relocated).expect("relocate the staged file's parent");
+            std::os::unix::fs::symlink(&relocated, &skills)
+                .expect("symlink to the relocated parent");
+            assert!(
+                staged_uninstall_path_matches(&staged, id),
+                "leaf still resolves to the same inode"
+            );
+            Ok(identical)
+        });
+        assert!(
+            verified.is_none(),
+            "a symlinked ancestor invalidates the comparison"
+        );
+        let error = restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |_, _| {
+            panic!("invalid parents must stop exclusive creation")
+        })
+        .expect_err("restore must fail closed with a symlinked ancestor");
+        assert_unverified_uninstall_backup(error, &staged);
+        assert!(!dest.exists());
+        assert_eq!(
+            fs::read(&staged).expect("read backup through symlink"),
+            UNINSTALL_EDIT
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_and_uninstall_mid_mutation_failures_preserve_partial_report() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = scratch("skill-partial-report");
+        let project = fs::canonicalize(root.path()).expect("canonical project");
+        let install_options = InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: SkillLocations {
+                home_dir: None,
+                project_dir: project.clone(),
+            },
+        };
+        let claude_path = join_components(&project, &CLAUDE_COMPONENTS);
+        let agents = project.join(".agents");
+        fs::create_dir(&agents).expect("create the second target's agent directory");
+        {
+            let _restore = RestoreDirectoryPermissions(&agents);
+            fs::set_permissions(&agents, fs::Permissions::from_mode(0o555))
+                .expect("deny .agents writes");
+            let probe = agents.join("creation-probe");
+            match fs::create_dir(&probe) {
+                Ok(()) => {
+                    fs::remove_dir(&probe).expect("remove successful permission probe");
+                    return;
+                }
+                Err(source) => assert_eq!(source.kind(), io::ErrorKind::PermissionDenied),
+            }
+            let SkillCommandError {
+                partial_report,
+                error,
+            } = install(&install_options).expect_err("install fails on the second target");
+            assert!(matches!(error, UpstrokeError::Filesystem { source, .. }
+                if source.kind() == io::ErrorKind::PermissionDenied));
+            let partial = partial_report.expect("report the installed Claude target");
+            assert_eq!(partial.operation, OperationKind::Install);
+            assert_eq!(partial.scope, SkillScope::Project);
+            assert!(!partial.dry_run);
+            assert_eq!(partial.targets.len(), 1);
+            let claude = partial.targets.first().expect("completed Claude target");
+            assert_eq!(claude.path, claude_path);
+            assert_eq!(claude.requested_agents, [SkillAgent::Claude]);
+            assert_eq!(claude.outcome, TargetOutcome::Installed);
+            let rendered = render_report(&partial);
+            assert!(rendered.contains(&format!(
+                "claude: {} — installed",
+                sanitized_path(&claude_path)
+            )));
+            assert!(rendered.contains("commit or .gitignore"));
+            assert!(claude_path.is_file());
+        }
+
+        install(&install_options).expect("install both targets for uninstall");
+        let agents_path = join_components(&project, &AGENTS_COMPONENTS);
+        let agents_skill_dir = agents_path
+            .parent()
+            .expect("second target's skill directory");
+        {
+            let _restore = RestoreDirectoryPermissions(agents_skill_dir);
+            fs::set_permissions(agents_skill_dir, fs::Permissions::from_mode(0o555))
+                .expect("deny .agents skill directory writes");
+            let SkillCommandError {
+                partial_report,
+                error,
+            } = uninstall(&UninstallOptions {
+                agent: AgentSelection::All,
+                scope: SkillScope::Project,
+                dry_run: false,
+                force: false,
+                locations: install_options.locations,
+            })
+            .expect_err("uninstall fails on the second target");
+            assert!(matches!(error, UpstrokeError::Filesystem { source, .. }
+                if source.kind() == io::ErrorKind::PermissionDenied));
+            let partial = partial_report.expect("report the removed Claude target");
+            assert_eq!(partial.operation, OperationKind::Uninstall);
+            assert_eq!(partial.scope, SkillScope::Project);
+            assert!(!partial.dry_run);
+            assert_eq!(partial.targets.len(), 1);
+            let claude = partial.targets.first().expect("completed Claude target");
+            assert_eq!(claude.path, claude_path);
+            assert_eq!(claude.requested_agents, [SkillAgent::Claude]);
+            assert_eq!(claude.outcome, TargetOutcome::Removed { dir_removed: true });
+            assert!(render_report(&partial).contains(&format!(
+                "claude: {} — removed (directory removed)",
+                sanitized_path(&claude_path),
+            )));
+            assert!(!claude_path.exists());
+            assert!(agents_path.is_file());
+        }
+
+        let first = scratch("skill-partial-report-first-target");
+        let claude_dir = first.path().join(".claude");
+        fs::create_dir(&claude_dir).expect("create the first target's agent directory");
+        let _restore = RestoreDirectoryPermissions(&claude_dir);
+        fs::set_permissions(&claude_dir, fs::Permissions::from_mode(0o555))
+            .expect("deny .claude writes");
+        let error = install(&InstallOptions {
+            locations: SkillLocations {
+                home_dir: None,
+                project_dir: first.path().to_path_buf(),
+            },
+            ..install_options
+        })
+        .expect_err("install fails before any targets complete");
+        assert!(
+            matches!(error.error, UpstrokeError::Filesystem { source, .. }
+            if source.kind() == io::ErrorKind::PermissionDenied)
+        );
+        assert!(error.partial_report.is_none());
     }
 
     #[cfg(unix)]
