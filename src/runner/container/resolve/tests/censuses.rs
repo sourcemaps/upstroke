@@ -62,7 +62,6 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         "src/runner/container/census/tests.rs",
         "src/runner/container/census/tests/evidence_and_reachability.rs",
         "src/runner/container/census/tests/helpers.rs",
-        "src/runner/container/census/tests/real_docker.rs",
         "src/runner/container/fake.rs",
         "src/runner/container/resolve/tests.rs",
         "src/runner/container/tests.rs",

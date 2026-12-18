@@ -21,7 +21,7 @@ use crate::runner::container::intent::{
     ContainerName, LABEL_INCARNATION, LABEL_PRIVATE_ROOT, containers_dir,
 };
 use crate::runner::container::runtime::{
-    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, RuntimeOp,
+    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, QuestionBound, RuntimeOp,
 };
 use crate::runner::container::{
     ContainerHooks, DisposableDirView, FakeRuntime, RecordingHooks, TERMINATION_OBSERVATIONS,
@@ -32,9 +32,103 @@ use crate::topology::effects::ContainerSite;
 
 use helpers::{
     Harness, IMAGE_ID, INC_1, INC_2, INC_3, Owner, POLICY_A, POLICY_B, REPO_KEY_A, REPO_KEY_B,
-    RUN_A, RUN_B, RUN_C, RecordingLiveness, WedgedRuntime, agent_probe, at, fresh, refusal, resume,
-    scratch, shell_probe,
+    RUN_A, RUN_B, RUN_C, RecordingLiveness, agent_probe, at, fresh, refusal, resume, scratch,
+    shell_probe,
 };
+
+struct WedgedRuntime {
+    inner: Arc<FakeRuntime>,
+}
+
+impl ContainerRuntime for WedgedRuntime {
+    fn probe(&self) -> Result<(), crate::runner::container::runtime::RuntimeError> {
+        self.inner.probe()
+    }
+    fn image_by_reference(
+        &self,
+        reference: &str,
+    ) -> Result<
+        Option<crate::runner::container::runtime::ImageInspection>,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        self.inner.image_by_reference(reference)
+    }
+    fn image_by_id(
+        &self,
+        id: &str,
+    ) -> Result<
+        Option<crate::runner::container::runtime::ImageInspection>,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        self.inner.image_by_id(id)
+    }
+    fn volume_present(
+        &self,
+        name: &str,
+    ) -> Result<bool, crate::runner::container::runtime::RuntimeError> {
+        self.inner.volume_present(name)
+    }
+    fn containers_with_label(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<
+        Vec<crate::runner::container::runtime::DiscoveredContainer>,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        self.inner.containers_with_label(key, value)
+    }
+    fn observe(
+        &self,
+        name: &str,
+        bound: QuestionBound<'_>,
+    ) -> Result<Liveness, crate::runner::container::runtime::RuntimeError> {
+        self.inner.observe(name, bound)
+    }
+    fn collect(
+        &self,
+        name: &str,
+    ) -> Result<
+        crate::runner::container::runtime::ContainerExecution,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        self.inner.collect(name)
+    }
+    fn create(
+        &self,
+        _covered: crate::runner::container::CoveredCreate<'_>,
+    ) -> Result<
+        crate::runner::container::runtime::CreatedContainer,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        unreachable!("a census creates nothing")
+    }
+    fn start(
+        &self,
+        _covered: crate::runner::container::CoveredStart<'_>,
+    ) -> Result<(), crate::runner::container::runtime::RuntimeError> {
+        unreachable!("a census starts nothing")
+    }
+    fn stop(
+        &self,
+        _name: &str,
+        _mode: crate::runner::container::runtime::StopMode,
+    ) -> Result<
+        crate::runner::container::runtime::Settled,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        Ok(crate::runner::container::runtime::Settled::ProcessGone)
+    }
+    fn remove(
+        &self,
+        _name: &str,
+    ) -> Result<
+        crate::runner::container::runtime::Settled,
+        crate::runner::container::runtime::RuntimeError,
+    > {
+        unreachable!("reclaim refuses before `rm` when termination cannot be observed")
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Present {
@@ -1614,9 +1708,33 @@ fn a_reaper_scope_whose_label_value_could_widen_the_filter_cannot_reach_the_reap
     assert!(super::ReaperContainerScope::new("docker", good_root, INC_1).is_ok());
 }
 
+fn real_docker_census_owners() -> (Owner, Owner) {
+    const REAL_RUN_LIVE: &str = "01KZTREALLIVE00000000000AA";
+    const REAL_RUN_DEAD: &str = "01KZTREALDEAD00000000000BB";
+    let key = crate::runner::container::fake::slot_repo_key();
+    (
+        Owner::new(REAL_RUN_LIVE, INC_1, key),
+        Owner::new(REAL_RUN_DEAD, INC_2, key),
+    )
+}
+
 #[test]
 fn the_gated_censuss_names_are_scoped_to_this_build_slot() {
-    real_docker::the_gated_censuss_names_are_scoped_to_this_build_slot();
+    let (live, dead) = real_docker_census_owners();
+    let names = [live.name(&shell_probe()), dead.name(&shell_probe())];
+    let borrowed: Vec<&crate::runner::container::intent::ContainerName> = names.iter().collect();
+
+    assert_ne!(
+        names[0], names[1],
+        "the two owners build one name, so the census creates one container and its \
+         dead-versus-live comparison has nothing to compare"
+    );
+    assert!(
+        crate::runner::container::fake::unscoped_names(&borrowed).is_empty(),
+        "a name this test's pre-clean will kill is one another build slot's suite asks for too, \
+         so the kill lands on that suite's live container: {:?}",
+        crate::runner::container::fake::unscoped_names(&borrowed)
+    );
 }
 
 #[test]
@@ -1636,9 +1754,138 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
             return;
         }
     };
-    real_docker::run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one(
+    let image = ["alpine:3.20", "busybox:latest", "debian:stable-slim"]
+        .into_iter()
+        .find_map(|reference| docker.image_by_reference(reference).ok().flatten());
+    let Some(image) = image else {
+        assert!(
+            std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
+            "UPSTROKE_REQUIRE_DOCKER is set and the runtime holds none of the images these \
+             tests may use; they never pull (non_goals[1])"
+        );
+        return;
+    };
+
+    let tree = scratch("real-docker-census");
+    let root = tree.path().to_path_buf();
+    let (live, dead) = real_docker_census_owners();
+    let liveness = RecordingLiveness::new();
+    liveness.set_live(&live.run_dir);
+
+    crate::runner::container::fake::preclean_names(
         docker.as_ref(),
-        trace,
+        &DisposableDirView::new(ContainerTrace::off()),
+        &root,
+        &[&live.name(&shell_probe()), &dead.name(&shell_probe())],
+    );
+
+    let mut names = Vec::new();
+    for owner in [&live, &dead] {
+        let name = owner.name(&shell_probe());
+        let record = owner.record(&shell_probe());
+        let mut hooks = RecordingHooks::new(ContainerTrace::off());
+        write_intent(
+            &mut hooks,
+            ContainerSite::WriteIntent,
+            &root,
+            &name,
+            &record,
+        )
+        .expect("write the intent");
+        let plan = crate::runner::container::LaunchPlan {
+            private_root: root.clone(),
+            name: name.clone(),
+            invocation: shell_probe(),
+            intent: record.clone(),
+            spec: crate::runner::container::runtime::CreateSpec {
+                name: name.as_str().to_owned(),
+                image_id: image.id.clone(),
+                labels: record.labels(&root),
+                mounts: Vec::new(),
+                env: Vec::new(),
+                command: vec!["sleep".to_owned(), "120".to_owned()],
+                workdir: None,
+                read_only_root: true,
+                user: None,
+                open_stdin: false,
+            },
+            view: crate::runner::container::GitViewRequest {
+                path: view_path(&root, &name),
+                workspace: root.clone(),
+                head: None,
+            },
+        };
+        let view = DisposableDirView::new(ContainerTrace::off());
+        let mut hooks = RecordingHooks::new(ContainerTrace::off());
+        crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
+            .expect("launch a real container from the recorded image id");
+        names.push(name);
+    }
+
+    let view = DisposableDirView::new(trace.clone());
+    let mut hooks = RecordingHooks::new(trace.clone());
+    let start = fresh(INC_3);
+    let outcome = run_startup_census(
+        &mut hooks,
+        &Census {
+            private_root: &root,
+            start: &start,
+            runtime: docker.as_ref(),
+            liveness: &liveness,
+            view: &view,
+        },
+    );
+
+    let cleanup = |name: &ContainerName| {
+        let view = DisposableDirView::new(ContainerTrace::off());
+        let mut hooks = RecordingHooks::new(ContainerTrace::off());
+        let _ = crate::runner::container::reclaim(
+            &mut hooks,
+            docker.as_ref(),
+            &view,
+            &root,
+            name,
+            Some(&view_path(&root, name)),
+        );
+    };
+    let report = match &outcome {
+        Ok(complete) => complete.report().clone(),
+        Err(error) => {
+            for name in &names {
+                cleanup(name);
+            }
+            panic!("the census refused against real Docker: {error}");
+        }
+    };
+    let live_name = names[0].clone();
+    let dead_name = names[1].clone();
+    let live_still_there = docker
+        .observe(live_name.as_str(), QuestionBound::Runtime)
+        .expect("observe the live owner's container");
+    let dead_gone = docker
+        .observe(dead_name.as_str(), QuestionBound::Runtime)
+        .expect("observe the dead owner's container");
+    for name in &names {
+        cleanup(name);
+    }
+
+    assert_eq!(report.reclaimed.len(), 1, "{report:#?}");
+    assert_eq!(report.reclaimed[0].name, dead_name);
+    assert_eq!(
+        report.reclaimed[0].boundary,
+        Boundary::FromIntent(POLICY_A.to_owned())
+    );
+    assert_eq!(report.untouched.len(), 1);
+    assert_eq!(report.untouched[0].name, live_name);
+    assert_eq!(
+        dead_gone,
+        Liveness::Gone,
+        "the real runtime still holds the dead owner's container"
+    );
+    assert_eq!(
+        live_still_there,
+        Liveness::Running,
+        "a live owner's real container was stopped by a foreign census"
     );
 }
 
@@ -2384,7 +2631,5 @@ mod helpers;
 mod ownership_and_barrier;
 #[cfg(test)]
 mod path_labels;
-#[cfg(test)]
-mod real_docker;
 #[cfg(test)]
 mod token_census;

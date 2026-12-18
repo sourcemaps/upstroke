@@ -15,9 +15,7 @@ use super::super::{
 use crate::error::UpstrokeError;
 use crate::rundir::scratch_tree::ScratchTree;
 use crate::runner::container::intent::{ContainerIntent, ContainerName};
-use crate::runner::container::runtime::{
-    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, QuestionBound,
-};
+use crate::runner::container::runtime::{ContainerTrace, OwnerLiveness};
 use crate::runner::container::{ContainerHooks, DisposableDirView, FakeRuntime, RecordingHooks};
 use crate::runner::{AgentId, InvocationId, ProbeTarget};
 
@@ -156,100 +154,6 @@ impl OwnerLiveness for RecordingLiveness {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .contains(public_run_dir)
-    }
-}
-
-pub(super) struct WedgedRuntime {
-    pub(super) inner: Arc<FakeRuntime>,
-}
-
-impl ContainerRuntime for WedgedRuntime {
-    fn probe(&self) -> Result<(), crate::runner::container::runtime::RuntimeError> {
-        self.inner.probe()
-    }
-    fn image_by_reference(
-        &self,
-        reference: &str,
-    ) -> Result<
-        Option<crate::runner::container::runtime::ImageInspection>,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        self.inner.image_by_reference(reference)
-    }
-    fn image_by_id(
-        &self,
-        id: &str,
-    ) -> Result<
-        Option<crate::runner::container::runtime::ImageInspection>,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        self.inner.image_by_id(id)
-    }
-    fn volume_present(
-        &self,
-        name: &str,
-    ) -> Result<bool, crate::runner::container::runtime::RuntimeError> {
-        self.inner.volume_present(name)
-    }
-    fn containers_with_label(
-        &self,
-        key: &str,
-        value: &str,
-    ) -> Result<
-        Vec<crate::runner::container::runtime::DiscoveredContainer>,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        self.inner.containers_with_label(key, value)
-    }
-    fn observe(
-        &self,
-        name: &str,
-        bound: QuestionBound<'_>,
-    ) -> Result<Liveness, crate::runner::container::runtime::RuntimeError> {
-        self.inner.observe(name, bound)
-    }
-    fn collect(
-        &self,
-        name: &str,
-    ) -> Result<
-        crate::runner::container::runtime::ContainerExecution,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        self.inner.collect(name)
-    }
-    fn create(
-        &self,
-        _covered: crate::runner::container::CoveredCreate<'_>,
-    ) -> Result<
-        crate::runner::container::runtime::CreatedContainer,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        unreachable!("a census creates nothing")
-    }
-    fn start(
-        &self,
-        _covered: crate::runner::container::CoveredStart<'_>,
-    ) -> Result<(), crate::runner::container::runtime::RuntimeError> {
-        unreachable!("a census starts nothing")
-    }
-    fn stop(
-        &self,
-        _name: &str,
-        _mode: crate::runner::container::runtime::StopMode,
-    ) -> Result<
-        crate::runner::container::runtime::Settled,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        Ok(crate::runner::container::runtime::Settled::ProcessGone)
-    }
-    fn remove(
-        &self,
-        _name: &str,
-    ) -> Result<
-        crate::runner::container::runtime::Settled,
-        crate::runner::container::runtime::RuntimeError,
-    > {
-        unreachable!("reclaim refuses before `rm` when termination cannot be observed")
     }
 }
 

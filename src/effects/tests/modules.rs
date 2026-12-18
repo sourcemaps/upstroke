@@ -241,8 +241,8 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
         }
     }
     let src_root = repo_root().join("src");
-    let mut raw_paths = vec![src_root.join("runner").join("container.rs")];
-    walk_rs(&src_root.join("runner").join("container"), &mut raw_paths);
+    let mut raw_paths = Vec::new();
+    walk_rs(&src_root.join("runner"), &mut raw_paths);
     let container: Vec<(PathBuf, String)> = raw_paths
         .into_iter()
         .filter_map(|abs| {
@@ -250,14 +250,23 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
                 .strip_prefix(&src_root)
                 .expect("under src/")
                 .to_path_buf();
-            let excluded = rel.file_name().is_some_and(|name| name == "tests.rs")
-                || rel.starts_with(Path::new("runner/container/tests"))
-                || (rel.starts_with(Path::new("runner/container/census/tests"))
-                    && cfg::WHOLE_FILE_TEST_MODULES
-                        .iter()
-                        .any(|module| module.as_path() == rel.as_path()))
-                || rel.starts_with(Path::new("runner/container/exec/tests"))
-                || rel.starts_with(Path::new("runner/container/resolve/tests"));
+            let under_container = rel
+                .strip_prefix("runner")
+                .ok()
+                .and_then(|rest| rest.components().next())
+                .is_some_and(|first| {
+                    first
+                        .as_os_str()
+                        .as_encoded_bytes()
+                        .starts_with(b"container")
+                });
+            if !under_container {
+                return None;
+            }
+            let excluded = rel != Path::new("runner/container/fake.rs")
+                && cfg::WHOLE_FILE_TEST_MODULES
+                    .iter()
+                    .any(|module| module.as_path() == rel.as_path());
             if excluded {
                 None
             } else {

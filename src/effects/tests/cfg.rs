@@ -1526,7 +1526,6 @@ pub(crate) static WHOLE_FILE_TEST_MODULES: LazyLock<Vec<PathBuf>> = LazyLock::ne
         "runner/container/census/tests/helpers.rs",
         "runner/container/census/tests/ownership_and_barrier.rs",
         "runner/container/census/tests/path_labels.rs",
-        "runner/container/census/tests/real_docker.rs",
         "runner/container/census/tests/token_census.rs",
         "runner/container/exec/tests.rs",
         "runner/container/exec/tests/confinement_and_env.rs",
