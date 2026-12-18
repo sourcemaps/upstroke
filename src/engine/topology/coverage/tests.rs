@@ -29,30 +29,30 @@ mod residue_sampling;
 
 use self::export_and_records::sequential_histogram_path;
 
-pub(super) fn repo_root() -> PathBuf {
+fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-pub(super) fn shared_harness() -> Arc<Mutex<HookHarness>> {
+fn shared_harness() -> Arc<Mutex<HookHarness>> {
     Arc::new(Mutex::new(HookHarness::new()))
 }
 
-pub(super) fn saw(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId, phase: HookPhase) -> bool {
+fn saw(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId, phase: HookPhase) -> bool {
     harness
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .observed(site, phase)
 }
 
-pub(super) fn assert_both_phases(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId) {
+fn assert_both_phases(harness: &Arc<Mutex<HookHarness>>, site: EffectSiteId) {
     assert!(saw(harness, site, HookPhase::Before), "`{site}` before");
     assert!(saw(harness, site, HookPhase::After), "`{site}` after");
 }
 
-pub(super) const KILL_SITE_ENV: &str = "UPSTROKE_TEST_KILL_SITE";
-pub(super) const KILL_DIR_ENV: &str = "UPSTROKE_TEST_KILL_DIR";
+const KILL_SITE_ENV: &str = "UPSTROKE_TEST_KILL_SITE";
+const KILL_DIR_ENV: &str = "UPSTROKE_TEST_KILL_DIR";
 
-pub(super) fn kill_coordinate() -> (EffectSiteId, SubEffectPoint) {
+fn kill_coordinate() -> (EffectSiteId, SubEffectPoint) {
     let spec = std::env::var(KILL_SITE_ENV).expect("the parent named the coordinate");
     let (site, point) = spec
         .split_once('/')

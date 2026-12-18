@@ -21,46 +21,51 @@ fn rust_sources(dir: &Path, into: &mut Vec<PathBuf>) {
     }
 }
 
-/// Line comments blanked, so a test named in prose is not a definition.
-fn without_line_comments(source: &str) -> String {
-    source
-        .lines()
-        .map(|line| {
-            if line.trim_start().starts_with("//") {
-                ""
-            } else {
-                line
+/// Whether `source` defines `fn <name>(` carrying a `#[test]` attribute in
+/// that item's own attribute header — stopping at any preceding item boundary
+/// (`{`, `}`, or `;`) outside comments and string literals so a preceding thin
+/// test wrapper's `#[test]` can never bleed into the next `fn`.
+fn source_defines_test(source: &str, name: &str) -> bool {
+    let needle = format!("fn {name}(");
+    if !source.contains(&needle) {
+        return false;
+    }
+    let code = crate::effects::blank_comments_and_strings(source);
+    let bytes = code.as_bytes();
+    let mut from = 0;
+    while let Some(index) = code[from..].find(&needle) {
+        let at = from + index;
+        let starts_token =
+            at == 0 || !(bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'_');
+        if starts_token {
+            let item_start = code[..at]
+                .rfind(['{', '}', ';'])
+                .map_or(0, |boundary| boundary + 1);
+            if code[item_start..at].contains("#[test]") {
+                return true;
             }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+        }
+        from = at + needle.len();
+    }
+    false
 }
 
-/// Every file under `src/` that defines `fn <name>(` with `#[test]` in the
-/// four hundred bytes before it, relative to the repository root.
+/// Every file under `src/` that defines `#[test]` on `fn <name>(`, relative to
+/// the repository root.
 fn defining_files(name: &str) -> Vec<String> {
     let root = repo_root();
     let mut files = Vec::new();
     rust_sources(&root.join("src"), &mut files);
-    let needle = format!("fn {name}(");
     let mut found = Vec::new();
     for path in files {
         let source = std::fs::read_to_string(&path).expect("a source file reads");
-        let code = without_line_comments(&source);
-        let mut from = 0;
-        while let Some(index) = code[from..].find(&needle) {
-            let at = from + index;
-            let preceding = &code[at.saturating_sub(400)..at];
-            if preceding.contains("#[test]") {
-                found.push(
-                    path.strip_prefix(&root)
-                        .expect("under the manifest")
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                );
-                break;
-            }
-            from = at + needle.len();
+        if source_defines_test(&source, name) {
+            found.push(
+                path.strip_prefix(&root)
+                    .expect("under the manifest")
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            );
         }
     }
     found
@@ -238,7 +243,37 @@ pub(super) fn every_claim_names_a_test_defined_exactly_once_under_src() {
         defining_files("st07_the_sequential_range_is_a_bijection_over_the_exported_observations")
             .len()
             == 1,
-        "the predicate finds an ignored test defined in this file"
+        "the predicate finds an ignored test defined in coverage/tests.rs"
+    );
+    assert!(
+        !source_defines_test(
+            "#[test]\nfn prev() { a(); }\n\nfn target() { b(); }\n",
+            "target"
+        ),
+        "a preceding thin wrapper's `#[test]` must not bleed across its closing `}}` into a bare `fn`"
+    );
+    assert!(
+        !source_defines_test("#[test]\nfn outer() {\n    fn inner() {}\n}\n", "inner"),
+        "an enclosing `#[test]` must not bleed across `{{` into a nested helper"
+    );
+    assert!(
+        !source_defines_test("// #[test]\nfn target() { b(); }\n", "target"),
+        "a line-commented `#[test]` is not a test definition"
+    );
+    assert!(
+        !source_defines_test("/* #[test] */\nfn target() { b(); }\n", "target"),
+        "a block-commented `#[test]` is not a test definition"
+    );
+    assert!(
+        !source_defines_test("const S: &str = \"#[test]\\nfn target() {}\";\n", "target"),
+        "a string literal containing `#[test]` is not a test definition"
+    );
+    assert!(
+        source_defines_test(
+            "#[test]\n#[ignore = \"contains ; and {braces} and }\"]\n#[cfg(windows)]\nfn target() { b(); }\n",
+            "target"
+        ),
+        "punctuation inside an attribute string must not hide the item's own `#[test]`"
     );
 }
 
