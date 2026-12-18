@@ -1621,7 +1621,7 @@ fn the_gated_censuss_names_are_scoped_to_this_build_slot() {
 
 #[test]
 fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
-    real_docker::real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one();
+    real_docker::run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one();
 }
 
 #[cfg(unix)]

@@ -18,7 +18,9 @@ guard: the round that gives the call site real reread, replay and sync observati
 `PrefixReplay { replayed: m }` and `PrefixSync { synced_len: m.len }` — the same metadata three times.
 Each of the validator's four refusals (boundary moved, digest changed, sync shorter than the prefix,
 replay over other bytes) is therefore vacuously satisfied, and the call cannot fail. Every other call
-site is a unit test of the validator in `src/runner/container/census/tests.rs`.
+site is a unit test of the validator in `src/runner/container/census/tests/ownership_and_barrier.rs`
+(delegated from `src/runner/container/census/tests.rs`, with its fixture helper in
+`src/runner/container/census/tests/helpers.rs`).
 
 **The guarantee itself holds and this is not a defect.** The barrier's substance is enforced upstream
 in `events/log.rs::establish_stable_prefix`, and G3's mutation M17 proves that detects: removing its

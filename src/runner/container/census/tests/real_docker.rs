@@ -43,7 +43,7 @@ pub(super) fn the_gated_censuss_names_are_scoped_to_this_build_slot() {
     );
 }
 
-pub(super) fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
+pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
     let trace = ContainerTrace::recording();
     let docker = match crate::runner::container::docker_gate(
         "real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one",

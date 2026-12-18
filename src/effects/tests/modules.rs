@@ -15,6 +15,7 @@ use super::super::{
 use super::artifacts::{SITES_WITHOUT_A_FUNNEL, artifact_content, funnel_module};
 use super::cfg;
 use super::denylist::inline_module_openers;
+use super::fences::is_whole_file_test_module;
 use super::{
     AllowlistEntry, allowlist, clippy_outcome, clippy_outcomes, repo_root, scanned_sources,
     scratch_dir,
@@ -233,7 +234,8 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
             path.starts_with("src/runner/container")
                 && !path.ends_with("/tests.rs")
                 && !path.starts_with("src/runner/container/tests/")
-                && !path.starts_with("src/runner/container/census/tests/")
+                && !(path.starts_with("src/runner/container/census/tests/")
+                    && is_whole_file_test_module(path))
                 && !path.starts_with("src/runner/container/exec/tests/")
                 && !path.starts_with("src/runner/container/resolve/tests/")
         })
