@@ -10,8 +10,9 @@ use super::pure_builders::IMAGE_ID;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 
-/// One process of the lease-kill fixture, as it was identified when this
-/// harness first found it: its pid, its start time (the clock ticks
+/// One process of the lease-kill or handoff fixtures, as it was identified
+/// when `lease_kill_harness_child` or `handoff_harness_child` (in
+/// `exec/tests.rs`) first found it: its pid, its start time (the clock ticks
 /// `/proc/<pid>/stat` records, which a reused pid would not share), its
 /// command name, and its process group.
 #[cfg(target_os = "linux")]
@@ -37,7 +38,8 @@ pub(super) struct ProcStat {
     pub(super) vsize: u64,
 }
 
-/// `/proc/<pid>/stat` of a process this harness found through its own
+/// `/proc/<pid>/stat` of a process that `lease_kill_harness_child` or
+/// `handoff_harness_child` (in `exec/tests.rs`) found through its own
 /// children lists, or one the kernel named ended: its identity, its state
 /// letter, and its `vsize`. A zombie keeps its record, start time included,
 /// until collected.
@@ -87,7 +89,8 @@ fn parse_proc_stat(pid: libc::pid_t, stat: &str) -> Result<ProcStat, String> {
     })
 }
 
-/// What is established about a process this harness identified. Only
+/// What is established about a process that `lease_kill_harness_child` or
+/// `handoff_harness_child` (in `exec/tests.rs`) identified. Only
 /// [`Observed::Live`] is a positive premise of liveness; [`Observed::Ended`]
 /// is an owned fact that the process reached zombie/dead or was collected;
 /// [`Observed::Exiting`] is the Linux kernel `do_exit()` window after
@@ -106,9 +109,10 @@ pub(super) enum Observed {
     /// (`vsize == 0`): Linux `do_exit()` has run `exit_mm()` and cannot return
     /// to user space, even though `exit_notify()` has not yet marked it `'Z'`.
     Exiting(String),
-    /// Its ending is an owned fact: this harness collected it with that
-    /// identity, or it has exited (a zombie answering that identity) and waits
-    /// for this harness to collect it.
+    /// Its ending is an owned fact: `lease_kill_harness_child` or
+    /// `handoff_harness_child` (via `OwnedDescendants` in `exec/tests.rs`)
+    /// collected it with that identity, or it has exited (a zombie answering
+    /// that identity) and waits for that harness to collect it.
     Ended(String),
     /// Nothing establishes any of the above: an observation that could not be
     /// read, or a pid now naming another process.

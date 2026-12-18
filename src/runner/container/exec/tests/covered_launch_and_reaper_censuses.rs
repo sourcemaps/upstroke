@@ -37,7 +37,8 @@ pub(super) fn every_container_start_in_production_is_reached_only_through_a_cove
                 .join("exec")
                 .join("tests.rs")
         ),
-        "this file is declared `#[cfg(test)] mod tests;` and the scan has to know it"
+        "src/runner/container/exec/tests.rs is declared `#[cfg(test)] mod tests;` and the scan \
+         has to know it"
     );
     let relative = |path: &Path| {
         path.strip_prefix(env!("CARGO_MANIFEST_DIR"))

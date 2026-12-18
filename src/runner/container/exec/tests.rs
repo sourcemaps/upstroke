@@ -9298,7 +9298,9 @@ fn a_child_that_ends_at_once() {
     subprocess_guards::a_child_that_ends_at_once();
 }
 
-/// The isolated harness of that check: it starts the child through a handle,
+/// The isolated harness of the [`RunningTestChild`] ownership check
+/// (`a_running_test_child_whose_status_another_waiter_took_is_neither_signalled_nor_credited`
+/// in `exec/tests/subprocess_guards.rs`): it starts the child through a handle,
 /// plays the other waiter itself by collecting the child by its pid, then ends
 /// the handle and says whether the handle credited anything.
 #[cfg(target_os = "linux")]

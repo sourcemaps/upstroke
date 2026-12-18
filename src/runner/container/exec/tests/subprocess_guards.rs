@@ -139,7 +139,9 @@ pub(super) fn a_child_that_ends_at_once() {}
 /// another waiter, ending the handle signals nothing -- its own `try_wait`
 /// answers `ECHILD`, so the group it would have signalled is not known to be
 /// its own -- records that collection is not established, and answers `None`,
-/// which every harness here reports as no collection.
+/// which the harnesses in `exec/tests.rs` (`lease_kill_harness_child`,
+/// `handoff_harness_child`, and `running_test_child_ownership_harness_child`)
+/// report as no collection.
 #[cfg(target_os = "linux")]
 pub(super) fn a_running_test_child_whose_status_another_waiter_took_is_neither_signalled_nor_credited()
  {
