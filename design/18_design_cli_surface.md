@@ -318,39 +318,88 @@ absent targets (`installed`), is idempotent on identical normalized bytes (`unch
 and refuses differing regular files (including local edits or another `upstroke` version) unless
 `--force` is passed (`overwritten`). `uninstall` is idempotent on absent targets (`not installed`,
 exit `0`), removes regular files matching normalized bundled bytes, and refuses differing regular
-files (including local edits or older `upstroke` versions) unless `--force` is passed. After
-removing `SKILL.md`, `uninstall` verifies the immediate `upstroke` directory
-(`<skills-root>/upstroke`, i.e., `.claude/skills/upstroke`, `.agents/skills/upstroke`, or
-`.gemini/config/skills/upstroke`) is a real directory inside the canonical anchor and attempts a
-single non-recursive `remove_dir` on `<skills-root>/upstroke` only (`removed (directory removed)`
-when emptied and removed, `removed` when non-empty or already absent); it never recurses and never
-removes parent directories above `upstroke`. `--dry-run` on `install` or `uninstall` runs the same
+files (including local edits or older `upstroke` versions) unless `--force` is passed.
+`--dry-run` on `install` or `uninstall` runs the same
 preflight and prints `would install`, `would overwrite`, `would remove`, `unchanged`,
 `not installed`, or `refused — <reason>` without mutating the filesystem.
 
-**Security, write contract, output, and exit codes.** `install` and `uninstall` perform an
-all-or-nothing preflight across every deduplicated target before any filesystem mutation: if
-`--dry-run` is set or any target is refused, zero files or directories are created, modified, or
-deleted (a non-dry-run refusal also prints `no files were changed.`). The scope anchor must exist
+**Preflight and path checks.** `install` and `uninstall` perform an all-or-nothing preflight
+across every deduplicated target before any filesystem mutation. Dry runs and preflight refusals
+make no filesystem changes. A non-dry-run preflight refusal prints the `no files were changed.`
+message. The scope anchor must exist
 and be a directory and is canonicalized (`fs::canonicalize`). Every relative path component down to
-`SKILL.md` is walked component by component with `fs::symlink_metadata` (never following symlinks),
-refusing any symlink, junction, or Windows reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), any
-non-directory parent component, and any non-regular leaf file; parent containment inside the
-canonicalized anchor, leaf safety, and (without `--force`) preflight leaf expectations are
-re-checked immediately before rename or removal. **`--force` never overrides safety refusals.** On `install`, missing parent directories are created one component at a time, canonical LF bytes
-are staged beside the target via exclusive `File::create_new` under a unique
-`.upstroke-skill-staged-<ULID>.tmp` name, written and closed, re-verified against those checks, and
-atomically replaced into `SKILL.md` via `fs::rename` (atomic visibility by rename, not
-`fsync`-durable; on any error after staging creation, cleanup removes only that staged `.tmp`
-file). Every rendered line passes through `one_line` sanitization (`TerminalLines`): newlines,
-carriage returns, and tabs become spaces and other control characters become visible `\u{..}`
-escapes. Exit codes are `0` on success (including idempotent no-ops, unrefused `--dry-run`, and
-`status` reports), `1` on `install`/`uninstall` refusal (including `--dry-run` refusals) or
-fatal/I/O error (including an unresolvable or invalid scope anchor on `status`), and `2` on CLI
-usage error.
+`SKILL.md` is walked with `fs::symlink_metadata`, refusing any symlink, junction, or Windows
+reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`), any non-directory parent component, and any
+non-regular leaf file. **`--force` never overrides safety refusals.**
+
+**Install write contract.** Missing parent directories are created one component at a time.
+Install stages canonical LF bytes beside the target with exclusive `File::create_new` under a
+unique `.upstroke-skill-staged-<ULID>.tmp` name and flushes the file. On Unix, the staged file
+handle stays open through verification, publication, and cleanup to pin `(dev, ino)` so a concurrent
+replacement of the staged path before cleanup is detected. On non-Unix, the handle closes before
+pathname operations.
+
+Before either publication path, install rechecks the parent directory chain, destination
+expectations, and staged file type, length, contents, and Unix `(dev, ino)`.
+
+- Absent-target installs without `--force` publish atomically without replacement via
+  `fs::hard_link(&staged, &dest)`, followed by verified staged cleanup. An `AlreadyExists` error
+  refuses publication and preserves the existing file. On any other hard-link error, including
+  `Unsupported` or `PermissionDenied` (`EPERM` on filesystems without hard-link support such as
+  vfat/exFAT), install rechecks the destination parent directory chain against the canonical
+  anchor and falls back to exclusive `File::create_new` + `write_all` + `sync_all`, followed by
+  verified staged cleanup. The fallback writes in place, so a mid-write I/O failure can leave a
+  partial `SKILL.md`. A completed fallback syncs the file for `fsync` durability.
+- With `--force`, install publishes by `fs::rename(&staged, &dest)`, which provides atomic
+  visibility without `fsync` durability.
+
+Cleanup re-verifies the parent directory chain and staged file before unlinking it. Cleanup
+retains `.upstroke-skill-staged-<ULID>.tmp` if verification fails, including on non-Unix after an
+early write failure before length and contents are established.
+
+**Uninstall contract.** With `--force`, uninstall re-verifies the parent directory chain and
+unlinks `SKILL.md` directly. Without `--force`, it renames `SKILL.md` aside to a unique sibling
+`.upstroke-skill-uninstall-<ULID>.tmp` and re-verifies its contents against the bundled bytes
+before unlinking it. If uninstall detects a concurrent edit, it refuses the uninstall and
+attempts a no-replace restore via `fs::hard_link`. On any hard-link error other than
+`AlreadyExists`, it re-verifies the backup and parent directory chain and falls back to
+exclusive `File::create_new` + `io::copy` from the verified handle + `sync_all`.
+
+On Unix, uninstall unlinks the edited backup only after re-verifying both the backup and
+restored destination against the pinned staged handle. On non-Unix or when a destination
+collision or backup verification mismatch occurs on any platform, uninstall leaves the backup
+pathname untouched beside `SKILL.md`. The refusal reports `edited copy preserved at ...` for a
+verified retained backup, `newer file exists at ..., edited copy preserved at ...` for a
+collision with a verified backup, or `staged backup at ... is missing or could not be verified`
+when the backup fails verification.
+
+After removing `SKILL.md`, uninstall re-verifies that `<skills-root>/upstroke` is a real
+directory inside the canonical anchor. It refuses if an ancestor fails parent-chain validation.
+If the directory is present, uninstall attempts a best-effort, non-recursive `fs::remove_dir`
+only on `<skills-root>/upstroke`, leaving every parent directory in place. It reports
+`removed (directory removed)` on success or `removed` if the directory is already absent or
+`remove_dir` returns any error, including a non-empty directory, an unwritable parent, a missing
+directory, or an active working-directory lock. A directory removal error allows uninstall to
+continue with the remaining targets.
+
+**Output and exit codes.** Every rendered line passes through `one_line` sanitization
+(`TerminalLines`). Newlines, carriage returns, and tabs become spaces and other control
+characters become visible `\u{..}` escapes. When an `install` or `uninstall` fails after completing
+earlier targets, the CLI writes and flushes the partial report to stdout before printing
+`error:` on stderr and exiting `1`. The partial report includes the project-scope clean working
+tree reminder if an earlier target wrote or overwrote files. If writing or flushing stdout
+also fails, the CLI attaches that failure as context to the primary error. Stdout errors on
+otherwise successful commands also exit `1` without panicking.
+
+Exit codes are `0` on success (including idempotent no-ops, unrefused `--dry-run`, and `status`
+reports), `1` on `install` or `uninstall` refusal (including `--dry-run` refusals) or fatal/I/O
+error (including an unresolvable or invalid scope anchor on `status`), and `2` on CLI usage
+error.
 
 **Clean working tree note.** Project-scoped installs (`--scope project`) write files inside the
 current directory. In a git repository, those files are untracked (or modified) and `upstroke run`
 refuses untracked files, so project-scoped skill files must be committed or `.gitignore`d before
 running `upstroke run`. When a non-dry-run project-scoped `install` writes or overwrites files, the
-CLI prints a reminder note to that effect.
+CLI prints a reminder note to that effect. In project scope, retained
+`.upstroke-skill-staged-<ULID>.tmp` and `.upstroke-skill-uninstall-<ULID>.tmp` files also count
+as untracked files that `upstroke run` refuses until removed or ignored.

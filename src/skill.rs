@@ -14,22 +14,27 @@
 //! **Write semantics.** Install stages canonical LF bytes in an exclusively created
 //! sibling file. Publication rechecks the parent chain, destination, and staged file
 //! type, length, and contents. A new install without `--force` publishes atomically
-//! with `hard_link` or, where hard links are unsupported, creates the destination
-//! exclusively with `File::create_new` before writing and syncing its contents.
-//! Other installs publish by atomic rename. Cleanup verifies the staged pathname
-//! before unlinking. Unix pins the staged inode through publication and cleanup.
+//! with `hard_link`. An `AlreadyExists` error refuses publication. On any other
+//! `hard_link` error, including on filesystems without hard-link support such as
+//! vfat/exFAT, install rechecks the destination parent directory chain before using
+//! `File::create_new` to create the destination exclusively and write and sync its
+//! contents. Other installs publish by atomic rename. Cleanup verifies the staged
+//! pathname before unlinking. Unix holds the staged file open to pin (dev, ino) so
+//! a concurrent replacement of the staged path before cleanup is detected.
 //! Non-Unix cleanup requires verified length and contents even after a write failure.
 //!
 //! **Removal semantics.** Without `--force`, uninstall renames `SKILL.md` to a unique
 //! sibling and rechecks the staged file before unlinking the bundled content. If it
 //! finds a concurrent edit, it refuses the uninstall and attempts to restore the edit
-//! without replacing the destination. It uses `hard_link` or, where unsupported,
-//! exclusive creation followed by copying and syncing the bytes. On Unix it cleans
-//! up the edited backup only after verifying both paths against the pinned staged
-//! handle. Non-Unix retains edited backups. A refusal cites a preserved copy only
-//! after verifying the backup pathname against that handle. Forced removal unlinks
-//! `SKILL.md` directly. Successful removal attempts to delete only the immediate
-//! `upstroke` directory, and only if it is empty.
+//! without replacing the destination. On any `hard_link` error other than
+//! `AlreadyExists`, including on vfat/exFAT, it falls back to exclusive creation
+//! followed by copying and syncing the bytes. On Unix it cleans up the edited backup
+//! only after verifying both paths against the pinned staged handle. Non-Unix retains
+//! edited backups. A refusal cites a preserved copy only after verifying the backup
+//! pathname against that handle. Forced removal unlinks `SKILL.md` directly. After
+//! removing `SKILL.md` and rechecking the parent directory chain, uninstall attempts
+//! best-effort removal of the immediate empty `upstroke` directory. Any `remove_dir`
+//! error leaves `dir_removed = false`.
 
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause.
@@ -979,13 +984,10 @@ fn verify_existing_parent_dir_chain(
     Ok(Some(cursor))
 }
 
-fn verify_publish_target(
+fn verify_publish_parent(
     canonical_anchor: &Path,
     parent_components: &[&str],
     dest: &Path,
-    bytes: &[u8],
-    expected_existing: LeafState,
-    force: bool,
 ) -> Result<(), UpstrokeError> {
     if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
         return Err(UpstrokeError::Refused {
@@ -995,7 +997,18 @@ fn verify_publish_target(
             ),
         });
     }
+    Ok(())
+}
 
+fn verify_publish_target(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    dest: &Path,
+    bytes: &[u8],
+    expected_existing: LeafState,
+    force: bool,
+) -> Result<(), UpstrokeError> {
+    verify_publish_parent(canonical_anchor, parent_components, dest)?;
     match fs::symlink_metadata(dest) {
         Ok(meta) => {
             if is_reparse_point(&meta) {
@@ -1247,6 +1260,29 @@ fn write_skill_file_with_hooks(
     before_verify: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
     before_publish: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
 ) -> Result<(), UpstrokeError> {
+    write_skill_file_with_link_hook(
+        canonical_anchor,
+        components,
+        bytes,
+        expected_existing,
+        force,
+        (before_verify, before_publish),
+        |staged, dest| fs::hard_link(staged, dest),
+    )
+}
+
+fn write_skill_file_with_link_hook(
+    canonical_anchor: &Path,
+    components: &[&str],
+    bytes: &[u8],
+    expected_existing: LeafState,
+    force: bool,
+    (before_verify, before_publish): (
+        impl FnOnce(&Path) -> Result<(), UpstrokeError>,
+        impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
+    ),
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), UpstrokeError> {
     let Some((leaf_name, parent_components)) = components.split_last() else {
         return Err(UpstrokeError::Refused {
             message: "skill target path has no filename component".to_owned(),
@@ -1318,15 +1354,21 @@ fn write_skill_file_with_hooks(
         before_publish(&staged, &dest)?;
 
         let cleanup = if expected_existing == LeafState::Absent && !force {
-            match fs::hard_link(&staged, &dest) {
+            match link(&staged, &dest) {
                 Ok(()) => {}
                 Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(file_appeared_after_preflight(&dest));
                 }
-                Err(source) if source.kind() == io::ErrorKind::Unsupported => {
+                Err(_) => {
+                    if let Err(error) =
+                        verify_publish_parent(canonical_anchor, parent_components, &dest)
+                    {
+                        // Leave staging in place when its parent chain fails verification.
+                        staged_handled = true;
+                        return Err(error);
+                    }
                     publish_via_create_new(&dest, bytes)?;
                 }
-                Err(source) => return Err(fs_error("publish skill file", &dest, source)),
             }
             remove_verified_staged_file(
                 canonical_anchor,
@@ -1467,24 +1509,7 @@ fn remove_skill_file_with_hooks(
     after_remove_file(&skill_dir)?;
 
     let dir_removed = match verify_existing_parent_dir_chain(canonical_anchor, parent_components)? {
-        Some(verified_dir) => match fs::remove_dir(&verified_dir) {
-            Ok(()) => true,
-            Err(source)
-                if matches!(
-                    source.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                false
-            }
-            Err(source) => {
-                return Err(fs_error(
-                    "remove empty skill directory",
-                    &verified_dir,
-                    source,
-                ));
-            }
-        },
+        Some(verified_dir) => fs::remove_dir(&verified_dir).is_ok(),
         None => false,
     };
 
@@ -1785,10 +1810,12 @@ fn restore_staged_uninstall_using(
     }
     match link(restore.staged, restore.dest) {
         Ok(()) => finish_uninstall_restore(restore, staged_handle, before_final_check),
-        Err(source) if source.kind() == io::ErrorKind::Unsupported => {
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            Err(uninstall_restore_error(restore, staged_handle, source))
+        }
+        Err(_) => {
             restore_staged_uninstall_via_create_new_with(restore, staged_handle, before_final_check)
         }
-        Err(source) => Err(uninstall_restore_error(restore, staged_handle, source)),
     }
 }
 
@@ -3918,6 +3945,163 @@ mod tests {
     }
 
     #[test]
+    fn install_permission_denied_link_publishes_via_exclusive_create() {
+        let root = scratch("skill-install-link-permission-denied");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let canonical = canonical_skill_bytes();
+        let dest = join_components(&anchor, &CLAUDE_COMPONENTS);
+
+        write_skill_file_with_link_hook(
+            &anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            false,
+            (|_| Ok(()), |_, _| Ok(())),
+            |_, publish_dest| {
+                assert_eq!(publish_dest, dest);
+                assert!(!publish_dest.exists());
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+        )
+        .expect("install via exclusive create after the hard link fails");
+
+        assert_eq!(fs::read(&dest).expect("read installed skill"), canonical);
+        assert!(staged_files_in(dest.parent().expect("skill directory")).is_empty());
+    }
+
+    #[test]
+    fn install_link_errors_preserve_a_concurrent_destination() {
+        let competing_bytes = b"concurrent-created-skill";
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::AlreadyExists,
+        ] {
+            let root = scratch("skill-install-link-collision");
+            let anchor = fs::canonicalize(root.path()).expect("canonical project");
+            let dest = join_components(&anchor, &CLAUDE_COMPONENTS);
+
+            let error = write_skill_file_with_link_hook(
+                &anchor,
+                &CLAUDE_COMPONENTS,
+                &canonical_skill_bytes(),
+                LeafState::Absent,
+                false,
+                (|_| Ok(()), |_, _| Ok(())),
+                |_, publish_dest| {
+                    fs::write(publish_dest, competing_bytes).expect("create competing skill");
+                    Err(kind.into())
+                },
+            )
+            .expect_err("publication must refuse a competing destination");
+
+            assert!(
+                matches!(&error, UpstrokeError::Refused { message }
+                    if message.contains("file appeared after preflight")),
+                "unexpected error after {kind:?}: {error:?}"
+            );
+            assert_eq!(
+                fs::read(&dest).expect("read competing skill"),
+                competing_bytes
+            );
+            assert!(staged_files_in(dest.parent().expect("skill directory")).is_empty());
+        }
+    }
+
+    #[test]
+    fn install_already_exists_link_error_skips_exclusive_create() {
+        let root = scratch("skill-install-link-transient-collision");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let dest = join_components(&anchor, &CLAUDE_COMPONENTS);
+
+        let error = write_skill_file_with_link_hook(
+            &anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical_skill_bytes(),
+            LeafState::Absent,
+            false,
+            (|_| Ok(()), |_, _| Ok(())),
+            // Simulate a competing file that disappeared after the failed link.
+            |_, _| Err(io::ErrorKind::AlreadyExists.into()),
+        )
+        .expect_err("a hard-link collision must refuse even if the destination disappears");
+
+        assert!(
+            matches!(&error, UpstrokeError::Refused { message }
+                if message.contains("file appeared after preflight")),
+            "unexpected collision error: {error:?}"
+        );
+        assert!(!dest.exists(), "publication must skip exclusive create");
+        assert!(staged_files_in(dest.parent().expect("skill directory")).is_empty());
+    }
+
+    #[test]
+    fn install_link_fallback_refuses_missing_parent() {
+        let root = scratch("skill-install-link-missing-parent");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let dest = join_components(&anchor, &CLAUDE_COMPONENTS);
+        let skill_dir = dest.parent().expect("skill directory");
+        let moved = skill_dir.with_file_name("upstroke-moved-aside");
+
+        let error = write_skill_file_with_link_hook(
+            &anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical_skill_bytes(),
+            LeafState::Absent,
+            false,
+            (|_| Ok(()), |_, _| Ok(())),
+            |_, _| {
+                fs::rename(skill_dir, &moved).expect("move skill directory aside");
+                Err(io::ErrorKind::NotFound.into())
+            },
+        )
+        .expect_err("fallback must refuse a disappeared parent directory");
+
+        assert!(
+            matches!(&error, UpstrokeError::Refused { message }
+                if message.contains("parent directory disappeared before publication")),
+            "unexpected missing-parent error: {error:?}"
+        );
+        assert!(!dest.exists());
+        assert!(!moved.join("SKILL.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_link_fallback_refuses_symlinked_parent() {
+        let root = scratch("skill-install-link-symlinked-parent");
+        let anchor = fs::canonicalize(root.path()).expect("canonical project");
+        let dest = join_components(&anchor, &CLAUDE_COMPONENTS);
+        let skill_dir = dest.parent().expect("skill directory");
+        let moved = skill_dir.with_file_name("upstroke-moved-aside");
+        let alternate = skill_dir.with_file_name("alternate");
+
+        let error = write_skill_file_with_link_hook(
+            &anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical_skill_bytes(),
+            LeafState::Absent,
+            false,
+            (|_| Ok(()), |_, _| Ok(())),
+            |_, _| {
+                fs::create_dir(&alternate).expect("create alternate skill directory");
+                fs::rename(skill_dir, &moved).expect("move skill directory aside");
+                std::os::unix::fs::symlink(&alternate, skill_dir)
+                    .expect("replace skill directory with a symlink");
+                Err(io::ErrorKind::NotFound.into())
+            },
+        )
+        .expect_err("fallback must refuse a symlinked parent directory");
+
+        assert!(
+            matches!(&error, UpstrokeError::Refused { message }
+                if message.contains("symlink or reparse point")),
+            "unexpected symlinked-parent error: {error:?}"
+        );
+        assert!(!alternate.join("SKILL.md").exists());
+    }
+
+    #[test]
     fn staged_source_replacement_at_publish_or_cleanup_is_refused_and_never_unlinked() {
         fn check_substitution(
             canonical: &[u8],
@@ -4408,7 +4592,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_staged_uninstall_create_new_fallback_validates_source_and_handles_collisions() {
+    fn restore_staged_uninstall_create_new_fallback_refuses_an_invalid_backup() {
         for replace in [false, true] {
             let root = scratch("skill-uninstall-create-new-invalid-source");
             let anchor = fs::canonicalize(root.path()).expect("canonical project");
@@ -4441,7 +4625,10 @@ mod tests {
                 );
             }
         }
+    }
 
+    #[test]
+    fn restore_staged_uninstall_permission_denied_link_falls_back_to_exclusive_create() {
         let root = scratch("skill-uninstall-create-new-success");
         let anchor = fs::canonicalize(root.path()).expect("canonical project");
         let (staged, dest, id, mut handle) = seed_staged_uninstall(&anchor);
@@ -4452,9 +4639,13 @@ mod tests {
             dest: &dest,
             id,
         };
-        let error =
-            restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |_, _| Ok(()))
-                .expect_err("uninstall must refuse even after a successful copy");
+        let error = restore_staged_uninstall_using(
+            &restore,
+            &mut handle,
+            |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            |_, _| Ok(()),
+        )
+        .expect_err("uninstall must refuse even after a successful copy");
         assert!(uninstall_refusal_message(error).contains("--force"));
         assert_eq!(fs::read(&dest).expect("read restored file"), UNINSTALL_EDIT);
         #[cfg(unix)]
@@ -4475,9 +4666,12 @@ mod tests {
             id,
         };
         fs::write(&dest, UNINSTALL_REPLACEMENT).expect("write newer SKILL.md");
-        let error = restore_staged_uninstall_via_create_new_with(&restore, &mut handle, |_, _| {
-            panic!("a collision must never overwrite SKILL.md")
-        })
+        let error = restore_staged_uninstall_using(
+            &restore,
+            &mut handle,
+            |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            |_, _| panic!("a collision must never overwrite SKILL.md"),
+        )
         .expect_err("exclusive creation must refuse a destination collision");
         let message = uninstall_refusal_message(error);
         assert!(message.contains(&format!("newer file exists at {}", sanitized_path(&dest))));
@@ -4754,6 +4948,91 @@ mod tests {
             if source.kind() == io::ErrorKind::PermissionDenied)
         );
         assert!(error.partial_report.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn uninstall_reports_removed_files_and_continues_when_directory_removal_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = scratch("skill-uninstall-directory-permission-denied");
+        let project = fs::canonicalize(root.path()).expect("canonical project");
+        let claude_path = join_components(&project, &CLAUDE_COMPONENTS);
+        let agents_path = join_components(&project, &AGENTS_COMPONENTS);
+        let claude_dir = claude_path.parent().expect("Claude skill directory");
+        let agents_dir = agents_path.parent().expect("shared skill directory");
+        let claude_skills = claude_dir.parent().expect("Claude skills directory");
+        let locations = SkillLocations {
+            home_dir: None,
+            project_dir: project,
+        };
+        install(&InstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations: locations.clone(),
+        })
+        .expect("install both project targets");
+
+        let _restore = RestoreDirectoryPermissions(claude_skills);
+        fs::set_permissions(claude_dir, fs::Permissions::from_mode(0o755))
+            .expect("allow writes inside Claude's upstroke directory");
+        fs::set_permissions(claude_skills, fs::Permissions::from_mode(0o555))
+            .expect("deny writes in Claude's skills directory");
+        let probe = claude_skills.join("perm-probe");
+        match fs::create_dir(&probe) {
+            Ok(()) => {
+                fs::remove_dir(&probe).expect("remove successful permission probe");
+                return;
+            }
+            Err(source) => assert_eq!(source.kind(), io::ErrorKind::PermissionDenied),
+        }
+
+        let report = uninstall(&UninstallOptions {
+            agent: AgentSelection::All,
+            scope: SkillScope::Project,
+            dry_run: false,
+            force: false,
+            locations,
+        })
+        .expect("uninstall completes both targets despite a directory removal error");
+
+        assert_eq!(report.targets.len(), 2);
+        let claude = report.targets.first().expect("Claude target");
+        let agents = report.targets.get(1).expect("shared target");
+        assert_eq!(claude.path, claude_path);
+        assert_eq!(
+            claude.outcome,
+            TargetOutcome::Removed { dir_removed: false }
+        );
+        assert!(!claude_path.exists());
+        assert!(claude_dir.is_dir());
+        assert!(
+            fs::read_dir(claude_dir)
+                .expect("list retained Claude skill directory")
+                .next()
+                .is_none()
+        );
+        assert_eq!(agents.path, agents_path);
+        assert_eq!(agents.outcome, TargetOutcome::Removed { dir_removed: true });
+        assert!(!agents_path.exists());
+        assert!(!agents_dir.exists());
+
+        let rendered = render_report(&report);
+        let claude_line = format!("claude: {} — removed", sanitized_path(&claude_path));
+        let agents_line = format!(
+            "codex, antigravity: {} — removed (directory removed)",
+            sanitized_path(&agents_path)
+        );
+        assert!(
+            rendered.lines().any(|line| line == claude_line),
+            "{rendered}"
+        );
+        assert!(
+            rendered.lines().any(|line| line == agents_line),
+            "{rendered}"
+        );
     }
 
     #[cfg(unix)]

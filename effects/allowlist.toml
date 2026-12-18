@@ -1236,12 +1236,14 @@ at canonical user- or project-scoped agent skill paths for Claude Code, Codex, \
 and Antigravity, outside any engine run.
 
 Clippy under Rust 1.97.0 ran through `cargo-iso.sh` with \
-`--force-warn clippy::disallowed_types --force-warn clippy::disallowed_methods`. \
-In `src/skill.rs` it emitted 17 `clippy::disallowed_methods` warnings on Linux \
-`--lib`, 170 on Linux `--all-targets --all-features` (17 production + 153 test), \
-and 119 on Windows `--target x86_64-pc-windows-msvc --all-targets --all-features` \
-(17 production + 102 test). The 153 Linux test sites comprise 102 cross-platform \
-and 51 `#[cfg(unix)]`-only sites. \
+`--force-warn clippy::disallowed_types --force-warn clippy::disallowed_methods \
+--force-warn clippy::disallowed_macros`. \
+In `src/skill.rs`, deduplication by source location found 17 \
+`clippy::disallowed_methods` sites on Linux `--lib`, 181 on Linux \
+`--all-targets --all-features` (17 production + 164 test), and 121 on Windows \
+`--target x86_64-pc-windows-msvc --all-targets --all-features` (17 production + \
+104 test). The 164 Linux test sites comprise 104 cross-platform and 60 \
+`#[cfg(unix)]`-only sites. \
 All three runs exited zero and emitted zero `clippy::disallowed_types` and zero \
 `clippy::disallowed_macros` diagnostics in this file. Both lints are forbidden \
 at file scope, and the module uses zero `unsafe`.
@@ -1258,15 +1260,15 @@ the skill file, and unlink verified uninstall staging. One `std::fs::remove_dir`
 attempts to remove the immediate empty `upstroke` directory. The two uses of \
 `std::io::copy` for byte comparison and fallback restore emit zero diagnostics.
 
-The 153 test sites operate in `ScratchTree` scratch directories. Calls to \
-`upstroke::skill::install` account for 42 sites (35 cross-platform and 7 Unix-only), \
-and calls to `upstroke::skill::uninstall` account for 22 (20 cross-platform and \
-2 Unix-only). The fixture sites are `std::fs::write` 43 (34 cross-platform and \
+The 164 test sites operate in `ScratchTree` scratch directories. Calls to \
+`upstroke::skill::install` account for 43 sites (35 cross-platform and 8 Unix-only), \
+and calls to `upstroke::skill::uninstall` account for 23 (20 cross-platform and \
+3 Unix-only). The fixture sites are `std::fs::write` 44 (35 cross-platform and \
 9 Unix-only), `std::fs::create_dir_all` 10 (6 cross-platform and 4 Unix-only), \
-`std::fs::create_dir` 9 (2 cross-platform and 7 Unix-only), `std::fs::remove_file` \
-7 (4 cross-platform and 3 Unix-only), `std::fs::rename` 4 (1 cross-platform and \
-3 Unix-only), `std::fs::remove_dir` 4 (all Unix-only), `std::fs::set_permissions` \
-6 (all Unix-only), and `std::os::unix::fs::symlink` 6 (all Unix-only). The \
+`std::fs::create_dir` 11 (2 cross-platform and 9 Unix-only), `std::fs::remove_file` \
+7 (4 cross-platform and 3 Unix-only), `std::fs::rename` 6 (2 cross-platform and \
+4 Unix-only), `std::fs::remove_dir` 5 (all Unix-only), `std::fs::set_permissions` \
+8 (all Unix-only), and `std::os::unix::fs::symlink` 7 (all Unix-only). The \
 read-only source census uses `std::fs::read_dir` and `std::fs::read_to_string` \
 and adds zero sites.
 
@@ -1276,31 +1278,36 @@ a canonicalized directory anchor, walks them with `fs::symlink_metadata`, and \
 refuses symlinks, junctions, Windows reparse points, and unexpected file types \
 even with `--force`. Mutations use parent chains checked for containment under \
 the anchor. After successful file removal, `remove_skill_file_with_hooks` \
-rechecks the full chain before attempting to remove only the immediate empty \
-`upstroke` directory.
+rechecks the full parent directory chain before attempting best-effort \
+`fs::remove_dir` on only the immediate empty `upstroke` directory. \
+`Ok(())` records `dir_removed = true` and every `Err(_)` records \
+`dir_removed = false` so uninstall continues with the remaining targets.
 
 Install uses `File::create_new` to stage canonical LF bytes in an exclusive \
-`.upstroke-skill-staged-<ULID>.tmp` sibling. On Unix the staging `File` pins \
-the inode through write, flush, verification, publication, and cleanup, \
-including cleanup after early write failures. Non-Unix closes the handle \
-before pathname operations. After the destination and parent checks, \
+`.upstroke-skill-staged-<ULID>.tmp` sibling. Unix holds the staged file open to \
+pin `(dev, ino)` so a concurrent replacement of the staged path before cleanup \
+is detected. Non-Unix closes the handle before pathname operations. After the \
+destination and parent checks, \
 `verify_staged_file` verifies the staged path's type, length, canonical \
 contents, and Unix `(dev, ino)`. `file_matches_canonical` checks the metadata \
 length and the opened Unix file's `(dev, ino)` before reading up to \
 `max_matching_raw_len + 1` bytes for CRLF-normalized comparison.
 
 When `expected_existing == LeafState::Absent && !force`, `fs::hard_link(&staged, \
-&dest)` publishes atomically without replacing a concurrent file. On \
-`io::ErrorKind::Unsupported`, `publish_via_create_new` exclusively creates the \
-destination with `fs::File::create_new`, then calls `write_all` and `sync_all`. \
-Both paths follow publication with verified staged cleanup and refuse an \
-existing destination. Publication calls `fs::rename(&staged, &dest)` only for \
-`force` or a preflight `LeafState::MatchesBundled`. Cleanup rechecks the full \
+&dest)` publishes atomically without replacing a concurrent file. On any \
+`hard_link` error other than `io::ErrorKind::AlreadyExists`, install rechecks \
+the destination parent directory chain before calling `publish_via_create_new`, \
+which exclusively creates the destination with `fs::File::create_new`, then \
+calls `write_all` and `sync_all`. Both publication paths refuse an existing \
+destination and follow successful publication with verified staged cleanup. \
+The public install uses `fs::rename(&staged, &dest)` when `--force` is set and \
+a target needs publication. Cleanup rechecks the full \
 parent chain and uses `staged_matches_for_cleanup` to skip unlink when the \
 path fails verification. On Unix the pinned inode check detects a substituted \
 file even after an early failure if the initial identity was captured. Non-Unix \
 requires established length and matching contents, so an unverified early \
-failure leaves the stage. If publication fails, cleanup errors attach via \
+failure leaves the stage. A failed fallback parent-chain check leaves staging \
+in place. On other publication failures, cleanup errors attach via \
 `UpstrokeError::with_cleanup`.
 
 Without `force`, `remove_skill_file_with_hooks` renames `SKILL.md` aside to a \
@@ -1308,9 +1315,10 @@ unique `.upstroke-skill-uninstall-<ULID>.tmp` sibling and re-verifies it before 
 unlinking bundled contents. A concurrent edit triggers a refusal and a \
 restore attempt after the backup pathname is reopened and byte-compared with \
 the pinned staged handle. `fs::hard_link` restores the edit atomically to an \
-absent destination. On `io::ErrorKind::Unsupported`, the fallback reopens and \
-validates the backup source again, rechecks its path and parent chain, then \
-uses `File::create_new`, `io::copy` from the verified handle, and `sync_all`. \
+absent destination. On any `hard_link` error other than \
+`io::ErrorKind::AlreadyExists`, the fallback reopens and validates the backup \
+source again, rechecks its path and parent chain, then uses `File::create_new`, \
+`io::copy` from the verified handle, and `sync_all`. \
 A destination collision preserves the newer destination. On Unix, backup \
 unlink requires another backup verification and a final destination content \
 and `(dev, ino)` check, with both paths and their parent chain rechecked. \
@@ -1328,11 +1336,13 @@ restore helpers are private, with zero new externally reachable functions. \
 `effectful` in `effects/wrappers.toml` and denied in `clippy.toml`. `status` \
 is read-only.
 
-Verification passed `fmt --check`, strict Clippy for Linux all targets and \
-Windows MSVC library and all targets, and the documentation consistency \
-fixtures. The `effects::tests::` filter passed 174 tests, the `skill::` filter \
-passed 31, and the `upstroke` binary passed 40. The exact census passed 6/6 \
-tests. The readiness test \
+Verification via `cargo-iso.sh` passed `fmt --check` and strict Clippy via \
+`clippy --all-targets --all-features -- -D warnings`, \
+`clippy --target x86_64-pc-windows-msvc --lib -- -D warnings`, and \
+`clippy --target x86_64-pc-windows-msvc --all-targets --all-features -- -D warnings`. \
+The `--list` runs counted 176 `effects::tests::` tests, 38 `skill::` tests, and \
+41 `upstroke` binary tests. All passed, as did the documentation consistency \
+fixtures. The exact census passed 6/6 tests. The readiness test \
 `runner::container::tests::censuses::the_readiness_allowance_names_the_paths_it_is_written_against` \
 also passed alone (1 run, 1 passed)."""
 
