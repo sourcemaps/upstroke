@@ -5,108 +5,32 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use super::premove::PremoveEventLog;
 use super::*;
-use crate::events::{
-    BudgetExceeded, BudgetKind, DesignDefect, EventBody, GateSummary, PoolExhausted, TaskCommitted,
+use crate::events::{DesignDefect, EventBody};
+use crate::ir::QuestionId;
+use crate::topology::events::{TopologyEvent, TopologyEventBody};
+use crate::util::DurableStep;
+
+#[cfg(test)]
+mod append_and_poison;
+#[cfg(test)]
+mod barrier;
+#[cfg(test)]
+mod censuses;
+#[cfg(test)]
+mod fixtures;
+#[cfg(test)]
+mod sites_and_legacy;
+
+use fixtures::{
+    FailAt, LOSSY_AS_READ_BACK, LOSSY_CONSTRUCTED, LogFixture, Witness, appended_timestamps,
+    commit, duration_of, inputs, log_path, lossy_duration_attempt, open_grid, run_started_event,
+    scratch, topology_event, topology_line,
 };
-use crate::gates::ShellKind;
-use crate::ir::{
-    Artifact, ArtifactId, Effort, Plan, PlanSource, QuestionId, ResolvedEffortPolicy, TaskId,
-};
-use crate::review::ReviewPlan;
-use crate::rundir::scratch_tree::ScratchTree;
-use crate::topology::events::{
-    CommitSha, DeferWaitElapsed4, GitRef, IncarnationId, RunStarted4, RunnerContract, RunnerKind,
-    RunnerPolicy, TopologyEvent, TopologyEventBody, TopologyLimits,
-};
-use crate::topology::paths::{PathGrammar, PathPolicy, PathPolicyVersion};
-use crate::topology::schema::TOPOLOGY_SCHEMA;
-use crate::util::{DurabilityLedger, DurableStep};
-
-/// A scratch tree for one test, guarded by the token that authorises its
-/// deletion.
-///
-/// The helper here built `temp_dir()/upstroke-event-funnel-<tag>-<pid>-<n>`
-/// from a process-wide counter, pre-cleaned it with a discarded
-/// `remove_dir_all` before it had any claim on the name, and returned a root
-/// nothing reclaimed (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`,
-/// `PR7-SCRATCH-FIXTURE-LEAK`). The counter made two *concurrent* tags
-/// distinct and did nothing about a second process, or a second run of this
-/// one under a recycled pid, which starts its counter at zero again.
-/// `acquire` refuses an occupied root rather than emptying it, keys on a ULID
-/// no recycled pid can supply, and reclaims on drop.
-///
-/// **Bind the guard to a live local**: `let _ = scratch("x")` drops it at the
-/// end of that statement and deletes the fixture.
-fn scratch(tag: &str) -> ScratchTree {
-    let parent = std::env::temp_dir();
-    match crate::rundir::scratch_tree::acquire(&parent, tag) {
-        Ok(tree) => tree,
-        Err(refusal) => panic!(
-            "a scratch tree for `{tag}` under {}: {refusal:?}",
-            parent.display()
-        ),
-    }
-}
-
-/// A log path, and the guard over the tree it is under.
-///
-/// The two travel together because they have to: a `log_path(..)` that
-/// returned the `PathBuf` alone would drop its guard at the end of the
-/// calling statement and reclaim the directory the path names. `Deref` is
-/// what lets the call sites go on reading `&path`, `path.display()` and
-/// `path.parent()` unchanged.
-struct LogFixture {
-    /// Never read. It is here to be dropped at the end of the caller's
-    /// scope, which is what reclaims the tree.
-    _tree: ScratchTree,
-    path: PathBuf,
-}
-
-impl std::ops::Deref for LogFixture {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.path
-    }
-}
-
-/// `Deref` alone does not reach a generic `P: AsRef<Path>` parameter -- a
-/// deref coercion applies at a coercion site and `fs::write(&path, ..)`
-/// infers `P` from the argument instead -- so the fixture answers for both.
-impl AsRef<Path> for LogFixture {
-    fn as_ref(&self) -> &Path {
-        &self.path
-    }
-}
-
-fn log_path(tag: &str) -> LogFixture {
-    let tree = scratch(tag);
-    let path = tree.path().join("events.jsonl");
-    LogFixture { _tree: tree, path }
-}
-
-fn event_log_message(error: &UpstrokeError) -> &str {
-    match error {
-        UpstrokeError::EventLog { message, .. } => message,
-        other => panic!("not an event-log error: {other}"),
-    }
-}
-
-fn commit(sha: &str, message: &str) -> EventBody {
-    EventBody::TaskCommitted {
-        task: format!("task-for-{sha}"),
-        data: TaskCommitted {
-            sha: sha.to_owned(),
-            message: message.to_owned(),
-        },
-    }
-}
 
 fn defect(question: &str) -> EventBody {
     EventBody::DesignDefect {
@@ -117,300 +41,6 @@ fn defect(question: &str) -> EventBody {
             attribution: None,
             citation: None,
         },
-    }
-}
-
-fn lossy_duration_attempt() -> EventBody {
-    EventBody::AttemptFinished {
-        task: "t1".to_owned(),
-        attempt: 1,
-        rung: 0,
-        profile: "impl-mid".to_owned(),
-        data: Box::new(crate::events::AttemptRecord {
-            attempt: 1,
-            tier: "mid".to_owned(),
-            model: "a-model".to_owned(),
-            pool: None,
-            resumed: false,
-            duration: Duration::from_micros(1_500_123),
-            cost_usd: None,
-            reviews: Vec::new(),
-            session_id: None,
-            usage: None,
-            failure: None,
-        }),
-        parking: None,
-        transition: None,
-        prepared_commit: None,
-    }
-}
-
-const LOSSY_CONSTRUCTED: Duration = Duration::from_micros(1_500_123);
-const LOSSY_AS_READ_BACK: Duration = Duration::from_millis(1_500);
-
-fn duration_of(body: &EventBody) -> Duration {
-    match body {
-        EventBody::AttemptFinished { data, .. } => data.duration,
-        other => panic!("not an attempt_finished: {}", other.kind()),
-    }
-}
-
-fn unserializable() -> EventBody {
-    EventBody::BudgetExceeded {
-        data: BudgetExceeded {
-            budget: BudgetKind::Run,
-            limit_usd: f64::NAN,
-            spent_usd: 1.0,
-            task: "t1".to_owned(),
-        },
-    }
-}
-
-fn topology_event(round: u32) -> TopologyEvent {
-    TopologyEvent {
-        ts: "2026-08-20T09:41:02Z".to_owned(),
-        body: TopologyEventBody::DeferWaitElapsed {
-            data: DeferWaitElapsed4 {
-                waited_ms: 1_500,
-                round,
-            },
-        },
-    }
-}
-
-fn topology_line(round: u32) -> TopologyLine {
-    TopologyLine::round_trip(&topology_event(round))
-        .expect("a defer_wait_elapsed survives its own wire format")
-        .0
-}
-
-fn run_started_event() -> TopologyEvent {
-    TopologyEvent {
-        ts: "2026-08-20T09:41:00Z".to_owned(),
-        body: TopologyEventBody::RunStarted {
-            data: Box::new(RunStarted4 {
-                schema: TOPOLOGY_SCHEMA,
-                upstroke_version: "0.1.0".to_owned(),
-                run_id: "01J8ZQKB2M7NC5PQR0TVWXYZ12".to_owned(),
-                incarnation: IncarnationId("01J8ZQKB2M7NC5PQR0TVWXYZ13".to_owned()),
-                runner: RunnerPolicy {
-                    kind: RunnerKind::Host,
-                    policy: RunnerContract::HostV1,
-                    image: None,
-                    credential_volumes: None,
-                    mounts: Vec::new(),
-                },
-                probed_agents: vec!["claude-code".to_owned()],
-                shell: ShellKind::Sh,
-                branch: "upstroke/run-01J8ZQKB2M7NC5PQR0TVWXYZ12".to_owned(),
-                integration_ref: GitRef::from("refs/upstroke/integration"),
-                base_sha: CommitSha::from("0f5c1c4"),
-                execution_root: "/var/lib/upstroke/roots".to_owned(),
-                private_dir: "/var/lib/upstroke/private".to_owned(),
-                plan_path: "docs/plan.md".to_owned(),
-                config_path: Some("upstroke.toml".to_owned()),
-                plan_hash: "frozen-hash".to_owned(),
-                normalized_plan_digest: inputs().normalized_plan_digest,
-                registry_digest:
-                    "sha256:1111111111111111111111111111111111111111111111111111111111111111"
-                        .to_owned(),
-                path_policy: PathPolicy {
-                    version: PathPolicyVersion::V2,
-                    case_fold: false,
-                    grammar: PathGrammar::Globset,
-                },
-                limits: TopologyLimits {
-                    max_parallel: 3,
-                    max_defers: 2,
-                    max_merge_repairs: 1,
-                },
-                gates: vec!["fmt".to_owned()],
-                gates_from_config: true,
-                gate_cmds: vec![GateSummary {
-                    name: "fmt".to_owned(),
-                    cmd: "cargo fmt --check".to_owned(),
-                    timeout: Duration::from_secs(60),
-                    shell: ShellKind::Sh,
-                }],
-                interaction_mode: "never".to_owned(),
-                chains: Vec::new(),
-                effort_policy: ResolvedEffortPolicy {
-                    small: Effort::Low,
-                    mid: Effort::Medium,
-                    frontier: Effort::High,
-                    review: Effort::XHigh,
-                },
-                reviews: ReviewPlan::default(),
-            }),
-        },
-    }
-}
-
-fn informational_event() -> TopologyEvent {
-    TopologyEvent {
-        ts: "2026-08-20T09:41:03Z".to_owned(),
-        body: TopologyEventBody::PoolExhausted {
-            data: PoolExhausted {
-                pool: "claude-code".to_owned(),
-                agent: "claude-code".to_owned(),
-                reset_at: Some("2026-08-20T10:00:00Z".to_owned()),
-                detail: "usage limit reached".to_owned(),
-            },
-        },
-    }
-}
-
-fn append_site_lines() -> Vec<(EventSite, TopologyLine)> {
-    let lines = vec![
-        (
-            EventSite::AppendFirst,
-            TopologyLine::round_trip(&run_started_event())
-                .expect("a run_started survives its own wire format")
-                .0,
-        ),
-        (EventSite::Append, topology_line(1)),
-        (
-            EventSite::AppendInformational,
-            TopologyLine::round_trip(&informational_event())
-                .expect("a pool_exhausted survives its own wire format")
-                .0,
-        ),
-    ];
-    assert_eq!(
-        lines.iter().map(|(site, _)| *site).collect::<Vec<_>>(),
-        TOPOLOGY_APPEND_SITES,
-        "every schema-4 append site the funnel accepts needs a line of its own kind"
-    );
-    assert_eq!(
-        lines
-            .iter()
-            .map(|(_, line)| line.kind())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        3,
-        "three sites, three distinct event kinds"
-    );
-    for (site, line) in &lines {
-        assert_eq!(
-            line.site(),
-            *site,
-            "`{}` was built from an event the frozen class puts elsewhere",
-            site.name()
-        );
-    }
-    lines
-}
-
-fn inputs() -> FrozenInputs {
-    FrozenInputs {
-        plan: Plan {
-            source: PlanSource {
-                adapter: "markdown".to_owned(),
-                hash: "frozen-hash".to_owned(),
-            },
-            tasks: Vec::new(),
-            artifacts: vec![Artifact {
-                id: ArtifactId::from("contract"),
-                produced_by: Some(TaskId::from("aay")),
-            }],
-        },
-        normalized_plan_digest:
-            "sha256:9999999999999999999999999999999999999999999999999999999999999999".to_owned(),
-    }
-}
-
-#[derive(Debug, Default)]
-struct Witness {
-    phases: Vec<(EventSite, HookPhase)>,
-    offered: Vec<(EventSite, SubEffectPoint, InjectionMode)>,
-    ledger: Vec<SyncRecord>,
-    durability: DurabilityLedger,
-    at_consult: Vec<(SubEffectPoint, InjectionMode, Vec<DurableStep>)>,
-}
-
-impl EventHooks for Witness {
-    fn phase(&mut self, site: EventSite, phase: HookPhase) {
-        self.phases.push((site, phase));
-    }
-
-    fn point(&mut self, site: EventSite, point: SubEffectPoint, mode: InjectionMode) -> Injection {
-        self.offered.push((site, point, mode));
-        self.at_consult.push((point, mode, self.durability.steps()));
-        Injection::Proceed
-    }
-
-    fn durability_ledger(&self) -> DurabilityLedger {
-        self.durability.clone()
-    }
-
-    fn synced(&mut self, record: &SyncRecord) {
-        self.ledger.push(record.clone());
-    }
-}
-
-impl Witness {
-    fn recording_durability(mut self) -> Self {
-        self.durability = DurabilityLedger::recording();
-        self
-    }
-
-    fn steps(&self) -> Vec<DurableStep> {
-        self.durability.steps()
-    }
-
-    fn offered_at(&self, point: SubEffectPoint, mode: InjectionMode) -> bool {
-        self.offered
-            .iter()
-            .any(|(_, offered, offered_mode)| *offered == point && *offered_mode == mode)
-    }
-
-    fn file_syncs(&self) -> Vec<u64> {
-        self.ledger
-            .iter()
-            .filter(|record| record.target == SyncTarget::LogFile)
-            .map(|record| record.len)
-            .collect()
-    }
-
-    fn directory_syncs(&self) -> Vec<SubEffectPoint> {
-        self.ledger
-            .iter()
-            .filter(|record| record.target == SyncTarget::LogDirectory)
-            .map(|record| record.point)
-            .collect()
-    }
-}
-
-#[derive(Debug)]
-struct FailAt {
-    point: SubEffectPoint,
-    mode: InjectionMode,
-    ledger: Vec<SyncRecord>,
-    fired: u32,
-}
-
-impl FailAt {
-    fn error(point: SubEffectPoint) -> Self {
-        Self {
-            point,
-            mode: InjectionMode::ErrorReturn,
-            ledger: Vec::new(),
-            fired: 0,
-        }
-    }
-}
-
-impl EventHooks for FailAt {
-    fn point(&mut self, _site: EventSite, point: SubEffectPoint, mode: InjectionMode) -> Injection {
-        if point == self.point && mode == self.mode {
-            self.fired += 1;
-            return Injection::Error;
-        }
-        Injection::Proceed
-    }
-
-    fn synced(&mut self, record: &SyncRecord) {
-        self.ledger.push(record.clone());
     }
 }
 
@@ -452,282 +82,6 @@ impl EventHooks for Rewrite {
             fs::write(&self.path, bytes).expect("rewrite after the sync");
         }
     }
-}
-
-#[derive(Debug, Default)]
-struct TornWriter;
-
-impl EventHooks for TornWriter {
-    fn written_kill_shape(&mut self, _site: EventSite) -> WrittenShape {
-        WrittenShape::Torn
-    }
-}
-
-const SITE_ROLES: &[(EventSite, &str)] = &[
-    (EventSite::OpenLog, "open"),
-    (EventSite::LegacyOpenLog, "open"),
-    (EventSite::AppendFirst, "schema-4 append"),
-    (EventSite::Append, "schema-4 append"),
-    (EventSite::AppendInformational, "schema-4 append"),
-    (EventSite::LegacyAppend, "schema-1..3 append"),
-    (
-        EventSite::ProvePrefixStable,
-        "read-only barrier observation",
-    ),
-];
-
-#[test]
-fn every_event_site_is_classified_and_the_funnel_accepts_exactly_its_own() {
-    let classified: BTreeSet<EventSite> = SITE_ROLES.iter().map(|(site, _)| *site).collect();
-    let declared: BTreeSet<EventSite> = EventSite::ALL.iter().copied().collect();
-    assert_eq!(
-        classified, declared,
-        "every site the frozen inventory declares needs a role in this table"
-    );
-    assert_eq!(
-        SITE_ROLES
-            .iter()
-            .map(|(_, role)| *role)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        4,
-        "four roles, and a site that acquired a fifth has to be argued about"
-    );
-
-    let tree = scratch("partition");
-    let dir = tree.path();
-    for (site, role) in SITE_ROLES {
-        let path = dir.join(format!("{}.jsonl", site.name()));
-        let mut warnings = Vec::new();
-        let opened = EventLog::open(*site, &path, &mut warnings);
-        assert_eq!(
-            opened.is_ok(),
-            *role == "open",
-            "`Event.{}` opening: role is {role}",
-            site.name()
-        );
-        if let Err(error) = opened {
-            assert!(
-                error.to_string().contains("is not an open site"),
-                "the refusal has to say why: {error}"
-            );
-            continue;
-        }
-    }
-
-    let lines = append_site_lines();
-    let legacy_path = dir.join("legacy-appends.jsonl");
-    let shared_path = dir.join("shared-appends.jsonl");
-    for (site, role) in SITE_ROLES {
-        let mut warnings = Vec::new();
-        let mut legacy = EventLog::open(EventSite::LegacyOpenLog, &legacy_path, &mut warnings)
-            .expect("a legacy handle");
-        let mut shared = EventLog::open(EventSite::OpenLog, &shared_path, &mut warnings)
-            .expect("a shared handle");
-        assert_eq!(
-            legacy.append(*site, commit("a", "m")).is_ok(),
-            *role == "schema-1..3 append",
-            "`Event.{}` through the legacy append",
-            site.name()
-        );
-        let line = lines
-            .iter()
-            .find(|(candidate, _)| candidate == site)
-            .map_or_else(|| topology_line(1), |(_, line)| line.clone());
-        assert_eq!(
-            shared.append_topology(*site, &line).is_ok(),
-            *role == "schema-4 append",
-            "`Event.{}` through the schema-4 append",
-            site.name()
-        );
-    }
-}
-
-#[test]
-fn a_handle_does_not_mix_the_legacy_and_shared_scopes() {
-    let path = log_path("scopes");
-    let mut warnings = Vec::new();
-
-    let mut legacy =
-        EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings).expect("a legacy handle");
-    let refused = legacy
-        .append_topology(EventSite::Append, &topology_line(1))
-        .expect_err("a schema-3 log does not take schema-4 lines");
-    assert!(refused.to_string().contains("does not accept"), "{refused}");
-
-    let shared_path = log_path("scopes-shared");
-    let mut shared =
-        EventLog::open(EventSite::OpenLog, &shared_path, &mut warnings).expect("a shared handle");
-    let refused = shared
-        .append(EventSite::LegacyAppend, commit("a", "m"))
-        .expect_err("a schema-4 log does not take legacy events");
-    assert!(refused.to_string().contains("does not accept"), "{refused}");
-
-    assert_eq!(fs::read(&path).expect("legacy log").len(), 0);
-    assert_eq!(fs::read(&shared_path).expect("shared log").len(), 0);
-    assert_eq!(legacy.poisoned_at(), None, "a refusal is not a poisoning");
-    assert_eq!(shared.poisoned_at(), None);
-}
-
-const INFORMATIONAL_KINDS: &[&str] = &["capacity_snapshot", "pool_exhausted", "design_defect"];
-
-#[test]
-fn an_events_append_site_is_decided_by_the_frozen_transaction_class() {
-    let expected: &[(&str, EventSite)] = &[
-        ("run_started", EventSite::AppendFirst),
-        ("capacity_snapshot", EventSite::AppendInformational),
-        ("pool_exhausted", EventSite::AppendInformational),
-        ("design_defect", EventSite::AppendInformational),
-        ("defer_wait_elapsed", EventSite::Append),
-        ("task_merged", EventSite::Append),
-        ("run_finished", EventSite::Append),
-    ];
-    for (kind, site) in expected {
-        let derived = if *kind == "run_started" {
-            EventSite::AppendFirst
-        } else if INFORMATIONAL_KINDS.contains(kind) {
-            EventSite::AppendInformational
-        } else {
-            EventSite::Append
-        };
-        assert_eq!(
-            derived, *site,
-            "the table disagrees with itself about {kind}"
-        );
-    }
-
-    let line = topology_line(4);
-    assert_eq!(line.kind(), "defer_wait_elapsed");
-    assert_eq!(line.site(), EventSite::Append);
-
-    let classified: Vec<(&str, EventSite)> = append_site_lines()
-        .iter()
-        .map(|(_, line)| (line.kind(), line.site()))
-        .collect();
-    for (kind, site) in &classified {
-        let from_table = expected
-            .iter()
-            .find(|(candidate, _)| candidate == kind)
-            .map(|(_, site)| *site)
-            .unwrap_or_else(|| panic!("{kind} is not in the transcribed table"));
-        assert_eq!(*site, from_table, "{kind} was filed at the wrong site");
-    }
-    assert_eq!(
-        classified
-            .iter()
-            .map(|(_, site)| *site)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        3,
-        "three kinds, three distinct sites: {classified:?}"
-    );
-
-    let path = log_path("site-for-kind");
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    let refused = log
-        .append_topology(EventSite::AppendInformational, &line)
-        .expect_err("a transaction event does not belong at the lenient site");
-    assert!(
-        refused.to_string().contains("belongs at `Event.Append`"),
-        "the refusal names where it does belong: {refused}"
-    );
-    assert_eq!(fs::read(&path).expect("log").len(), 0);
-}
-
-fn open_grid() -> Vec<(&'static str, Option<Vec<u8>>)> {
-    let good = b"{\"ts\":\"2026-08-20T00:00:00Z\",\"event\":\"design_defect\"}".to_vec();
-    let mut split_utf8 = good.clone();
-    split_utf8.push(b'\n');
-    split_utf8.extend_from_slice(&[0xE2, 0x82]);
-    vec![
-        ("absent", None),
-        ("empty", Some(Vec::new())),
-        (
-            "one committed line",
-            Some([good.clone(), b"\n".to_vec()].concat()),
-        ),
-        (
-            "three committed lines",
-            Some(
-                [
-                    good.clone(),
-                    b"\n".to_vec(),
-                    good.clone(),
-                    b"\n".to_vec(),
-                    good.clone(),
-                    b"\n".to_vec(),
-                ]
-                .concat(),
-            ),
-        ),
-        (
-            "torn tail of 1 byte",
-            Some([good.clone(), b"\n".to_vec(), b"{".to_vec()].concat()),
-        ),
-        (
-            "torn tail of 5 bytes",
-            Some([good.clone(), b"\n".to_vec(), b"{\"ts\"".to_vec()].concat()),
-        ),
-        (
-            "torn tail of 12 bytes",
-            Some([good.clone(), b"\n".to_vec(), b"{\"ts\":\"2026".to_vec()].concat()),
-        ),
-        (
-            "torn tail only, no prefix",
-            Some(b"{\"ts\":\"2026".to_vec()),
-        ),
-        (
-            "torn tail that is valid JSON",
-            Some([good.clone(), b"\n".to_vec(), good.clone()].concat()),
-        ),
-        ("torn tail of split UTF-8", Some(split_utf8)),
-        (
-            "blank committed line",
-            Some([good.clone(), b"\n\n".to_vec()].concat()),
-        ),
-        ("a lone newline", Some(b"\n".to_vec())),
-        (
-            "trailing carriage return",
-            Some([good.clone(), b"\n".to_vec(), b"\r".to_vec()].concat()),
-        ),
-    ]
-}
-
-#[test]
-fn the_grid_varies_shape_and_tail_length_and_tail_content_independently() {
-    let grid = open_grid();
-    assert_eq!(grid.len(), 13, "thirteen shapes");
-    let tails: BTreeSet<usize> = grid
-        .iter()
-        .filter_map(|(_, bytes)| bytes.as_ref())
-        .map(|bytes| {
-            let keep = bytes
-                .iter()
-                .rposition(|byte| *byte == b'\n')
-                .map_or(0, |index| index + 1);
-            bytes.len() - keep
-        })
-        .collect();
-    assert_eq!(
-        tails.len(),
-        6,
-        "six distinct torn-tail lengths (0, 1, 5, 11, 12, 53): {tails:?}"
-    );
-    let committed: BTreeSet<usize> = grid
-        .iter()
-        .filter_map(|(_, bytes)| bytes.as_ref())
-        .map(|bytes| bytes.iter().filter(|byte| **byte == b'\n').count())
-        .collect();
-    assert!(
-        committed.len() >= 4,
-        "at least four distinct committed-line counts: {committed:?}"
-    );
-    assert_eq!(
-        grid.iter().filter(|(_, bytes)| bytes.is_none()).count(),
-        1,
-        "exactly one absent-file cell"
-    );
 }
 
 #[test]
@@ -969,127 +323,6 @@ fn committed_lines(seed: Option<&Vec<u8>>) -> usize {
         .unwrap_or(0)
 }
 
-fn appended_timestamps(path: &Path, skip: usize) -> Vec<String> {
-    let text = String::from_utf8(fs::read(path).expect("log")).expect("utf-8 log");
-    text.lines()
-        .skip(skip)
-        .map(|line| {
-            let value: serde_json::Value = serde_json::from_str(line)
-                .unwrap_or_else(|error| panic!("an appended line must parse: {error}: {line}"));
-            value
-                .get("ts")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_else(|| panic!("an appended line carries a ts: {line}"))
-                .to_owned()
-        })
-        .collect()
-}
-
-#[test]
-fn the_legacy_append_stamps_the_clocks_answer_at_every_entry_point() {
-    let path = log_path("ts-value");
-    let mut warnings = Vec::new();
-    let mut log =
-        EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings).expect("open the log");
-
-    let before = crate::util::rfc3339_utc_now();
-    let plain = log
-        .append(EventSite::LegacyAppend, commit("0f5c1c4", "plain"))
-        .expect("append");
-    let hooked = log
-        .append_hooked(
-            EventSite::LegacyAppend,
-            commit("deadbee", "hooked"),
-            &mut NoEventHooks,
-        )
-        .expect("append_hooked");
-    let after = crate::util::rfc3339_utc_now();
-
-    assert_ne!(
-        before, "1970-01-01T00:00:00Z",
-        "this machine's clock reads as the epoch, so the assertion below proves nothing"
-    );
-    for (entry, event) in [("append", &plain), ("append_hooked", &hooked)] {
-        assert!(
-            event.ts >= before && event.ts <= after,
-            "{entry}: returned ts `{}` is not a time this append could have \
-             happened at ({before}..={after})",
-            event.ts
-        );
-    }
-    let written = appended_timestamps(&path, 0);
-    assert_eq!(
-        written,
-        vec![plain.ts.clone(), hooked.ts.clone()],
-        "the persisted ts is not the returned one"
-    );
-    for stamp in &written {
-        assert!(
-            stamp.as_str() >= before.as_str() && stamp.as_str() <= after.as_str(),
-            "persisted ts `{stamp}` is outside ({before}..={after})"
-        );
-        assert_eq!(stamp.len(), "2026-08-21T00:00:00Z".len(), "the fixed shape");
-    }
-}
-
-#[test]
-fn the_legacy_append_returns_the_event_a_replay_of_this_log_yields() {
-    let path = log_path("readback");
-    let mut warnings = Vec::new();
-    let mut log =
-        EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings).expect("open the log");
-
-    let constructed = lossy_duration_attempt();
-    assert_eq!(
-        duration_of(&constructed),
-        LOSSY_CONSTRUCTED,
-        "the fixture carries the sub-millisecond duration"
-    );
-    let returned = log
-        .append(EventSite::LegacyAppend, constructed.clone())
-        .expect("append");
-    let returned_hooked = log
-        .append_hooked(
-            EventSite::LegacyAppend,
-            constructed.clone(),
-            &mut NoEventHooks,
-        )
-        .expect("append_hooked");
-
-    let mut replay_warnings = Vec::new();
-    let replayed = crate::events::read_all(&path, &mut replay_warnings).expect("replay this log");
-    assert!(
-        replay_warnings.is_empty(),
-        "a clean log replays without warnings"
-    );
-    assert_eq!(replayed.len(), 2, "two appends, two events");
-    for (entry, event) in [("append", &returned), ("append_hooked", &returned_hooked)] {
-        assert_eq!(
-            duration_of(&event.body),
-            LOSSY_AS_READ_BACK,
-            "{entry}: the constructed duration survived the append, so live state \
-             holds more than a replay can restore"
-        );
-        assert_ne!(
-            duration_of(&event.body),
-            LOSSY_CONSTRUCTED,
-            "{entry}: the returned event is the constructed one"
-        );
-    }
-    for (index, event) in replayed.iter().enumerate() {
-        let returned = if index == 0 {
-            &returned
-        } else {
-            &returned_hooked
-        };
-        assert_eq!(
-            event.body, returned.body,
-            "line {index}: the replayed event differs from the returned one"
-        );
-        assert_eq!(&event.ts, &returned.ts, "line {index}: and so does its ts");
-    }
-}
-
 fn normalize_timestamps(bytes: &[u8]) -> String {
     let text = String::from_utf8_lossy(bytes);
     let mut out = String::with_capacity(text.len());
@@ -1137,94 +370,6 @@ fn the_legacy_open_performs_none_of_the_syncs_the_pre_move_open_did_not() {
             .count(),
         2,
         "both hook phases still exist for the legacy open"
-    );
-}
-
-#[test]
-fn an_append_writes_the_whole_line_once_then_flushes_then_syncs() {
-    let path = log_path("append-trace");
-    let mut warnings = Vec::new();
-    let mut witness = Witness::default().recording_durability();
-    let mut log = EventLog::open_hooked(EventSite::OpenLog, &path, &mut warnings, &mut witness)
-        .expect("open");
-    let before = witness.durability.records().len();
-
-    log.append_topology_hooked(EventSite::Append, &topology_line(1), &mut witness)
-        .expect("append");
-
-    let all = witness.durability.records();
-    let appended: Vec<_> = all[before..].to_vec();
-    assert_eq!(
-        appended
-            .iter()
-            .map(|record| record.step)
-            .collect::<Vec<_>>(),
-        vec![
-            DurableStep::Wrote,
-            DurableStep::Flushed,
-            DurableStep::SyncedData
-        ],
-        "the append's exact primitive sequence: {appended:?}"
-    );
-    let on_disk = fs::read(&path).expect("log");
-    assert_eq!(
-        appended[0].len,
-        on_disk.len() as u64,
-        "the one write carried the whole line, its LF commit marker included"
-    );
-    assert_eq!(
-        on_disk.last(),
-        Some(&b'\n'),
-        "and the line the count is measured against really is complete"
-    );
-    assert_eq!(
-        appended[2].len,
-        on_disk.len() as u64,
-        "and the sync made all of it durable"
-    );
-}
-
-#[test]
-fn the_synced_consults_are_offered_after_the_data_is_durable() {
-    let path = log_path("synced-coordinate");
-    let mut warnings = Vec::new();
-    let mut witness = Witness::default().recording_durability();
-    let mut log = EventLog::open_hooked(EventSite::OpenLog, &path, &mut warnings, &mut witness)
-        .expect("open");
-    witness.at_consult.clear();
-    witness.durability.clear();
-    log.append_topology_hooked(EventSite::Append, &topology_line(1), &mut witness)
-        .expect("append");
-
-    for mode in InjectionMode::ALL {
-        let (_, _, at) = witness
-            .at_consult
-            .iter()
-            .find(|(point, offered, _)| *point == SubEffectPoint::Synced && offered == mode)
-            .unwrap_or_else(|| panic!("Synced/{mode:?} was never offered at all"));
-        assert!(
-            at.contains(&DurableStep::SyncedData),
-            "Synced/{mode:?} was offered before the append's own sync_data ran, so a fault \
-             injected there stands in place of the sync rather than following it: {at:?}"
-        );
-        assert_eq!(
-            at.last(),
-            Some(&DurableStep::SyncedData),
-            "Synced/{mode:?} is offered immediately after the sync and not later: {at:?}"
-        );
-    }
-
-    let written = witness
-        .at_consult
-        .iter()
-        .find(|(point, mode, _)| {
-            *point == SubEffectPoint::Written && *mode == InjectionMode::ErrorReturn
-        })
-        .map(|(_, _, at)| at.clone())
-        .expect("Written/ErrorReturn is offered");
-    assert!(
-        written.is_empty(),
-        "the partial-write coordinate is offered before anything is written: {written:?}"
     );
 }
 
@@ -1334,40 +479,6 @@ fn open_truncates_the_torn_tail_before_it_syncs_and_syncs_the_shortened_length()
         fs::metadata(&path).expect("metadata").len(),
         complete,
         "and the file itself agrees with the ledger"
-    );
-}
-
-#[test]
-fn open_syncs_the_surviving_prefix_and_the_ledger_agrees_with_the_filesystem() {
-    let path = log_path("sync-prefix");
-
-    let mut warnings = Vec::new();
-    let mut first = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("create");
-    let mut unsynced = FailAt::error(SubEffectPoint::WrittenFull);
-    first
-        .append_topology_hooked(EventSite::Append, &topology_line(1), &mut unsynced)
-        .expect_err("the append returns at WrittenFull");
-    drop(first);
-
-    let on_disk = fs::read(&path).expect("log");
-    assert!(!on_disk.is_empty(), "the unsynced line is in the file");
-    assert_eq!(on_disk.last(), Some(&b'\n'), "and it is complete");
-
-    let mut witness = Witness::default();
-    let mut warnings = Vec::new();
-    let _log = EventLog::open_hooked(EventSite::OpenLog, &path, &mut warnings, &mut witness)
-        .expect("reopen");
-
-    let length = fs::metadata(&path).expect("metadata").len();
-    assert_eq!(
-        witness.file_syncs(),
-        vec![length],
-        "one file sync, of the whole surviving prefix; the filesystem says {length}"
-    );
-    assert_eq!(
-        length,
-        on_disk.len() as u64,
-        "and nothing was truncated: the line was complete"
     );
 }
 
@@ -1509,337 +620,6 @@ fn every_open_point_is_offered_in_every_mode_the_frozen_inventory_declares() {
     assert_eq!(offered.len(), 8, "and offered nothing else: {offered:?}");
 }
 
-const ERROR_RETURN_CASES: &[(SubEffectPoint, bool)] = &[
-    (SubEffectPoint::Written, false),
-    (SubEffectPoint::WrittenFull, true),
-    (SubEffectPoint::Synced, true),
-];
-
-#[test]
-fn every_error_return_case_leaves_its_tabled_shape_names_its_point_and_poisons_the_handle() {
-    assert_eq!(
-        ERROR_RETURN_CASES.len(),
-        3,
-        "three cases, and `fault_injection_registry.structure` names three"
-    );
-    assert_eq!(
-        ERROR_RETURN_CASES
-            .iter()
-            .map(|(_, complete)| *complete)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        2
-    );
-
-    let mut sites: Vec<(EventSite, Option<TopologyLine>)> = append_site_lines()
-        .into_iter()
-        .map(|(site, line)| (site, Some(line)))
-        .collect();
-    sites.push((EventSite::LegacyAppend, None));
-    assert_eq!(
-        sites.len(),
-        4,
-        "three schema-4 append sites and the legacy one"
-    );
-
-    for (case, (point, leaves_complete_line)) in ERROR_RETURN_CASES.iter().enumerate() {
-        for (index, (site, line)) in sites.iter().enumerate() {
-            let site = *site;
-            let path = log_path(&format!("err-{case}-{index}"));
-            let open_site = if site == EventSite::LegacyAppend {
-                EventSite::LegacyOpenLog
-            } else {
-                EventSite::OpenLog
-            };
-            let mut warnings = Vec::new();
-            let mut log = EventLog::open(open_site, &path, &mut warnings).expect("open");
-
-            let mut failing = FailAt::error(*point);
-            let error = match line {
-                None => log
-                    .append_hooked(site, commit("a", "first"), &mut failing)
-                    .expect_err("the append returns Err"),
-                Some(line) => log
-                    .append_topology_hooked(site, line, &mut failing)
-                    .expect_err("the append returns Err"),
-            };
-
-            let quoted = |point: &SubEffectPoint| format!("`{}`", point.name());
-            assert!(
-                event_log_message(&error).contains(&quoted(point)),
-                "`{}` must name its point: {error}",
-                point.name()
-            );
-            for other in ERROR_RETURN_CASES.iter().map(|(other, _)| other) {
-                assert_eq!(
-                    event_log_message(&error).contains(&quoted(other)),
-                    other == point,
-                    "the message names exactly the injected point and no other: {error}"
-                );
-            }
-            assert_eq!(
-                log.poisoned_at(),
-                Some(*point),
-                "`{}` must poison the handle at its own point",
-                point.name()
-            );
-            assert_eq!(
-                log.poisoned_site(),
-                Some(site),
-                "and at the site the append was made at"
-            );
-
-            let durable = fs::read(&path).expect("log");
-            assert!(!durable.is_empty(), "something was written");
-            assert_eq!(
-                durable.last() == Some(&b'\n'),
-                *leaves_complete_line,
-                "`{}` left the wrong durable shape: {:?}",
-                point.name(),
-                String::from_utf8_lossy(&durable)
-            );
-
-            for attempt in 1..=3 {
-                let later = match line {
-                    None => log
-                        .append(site, commit("b", "second"))
-                        .expect_err("a poisoned handle refuses"),
-                    Some(line) => log
-                        .append_topology(site, line)
-                        .expect_err("a poisoned handle refuses"),
-                };
-                assert!(
-                    event_log_message(&later).contains(POISONED_PREFIX)
-                        && event_log_message(&later).contains(&quoted(point)),
-                    "attempt {attempt}: the refusal names the poisoning point: {later}"
-                );
-                assert!(
-                    event_log_message(&later).contains(&format!("`Event.{}`", site.name())),
-                    "attempt {attempt}: and the site it was poisoned at: {later}"
-                );
-                assert_eq!(
-                    log.poisoned_at(),
-                    Some(*point),
-                    "attempt {attempt}: the poison is still there afterwards"
-                );
-                assert_eq!(
-                    fs::read(&path).expect("log"),
-                    durable,
-                    "attempt {attempt}: and appended nothing"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn a_handle_poisoned_at_one_site_names_that_site_when_refused_at_another() {
-    let lines = append_site_lines();
-    assert!(
-        lines.len() >= 2,
-        "this test needs two distinct append sites on one handle"
-    );
-
-    for (poison_at, poison_line) in &lines {
-        for (attempt_at, attempt_line) in &lines {
-            if poison_at == attempt_at {
-                continue;
-            }
-            let path = log_path(&format!(
-                "crossed-{}-{}",
-                poison_at.name(),
-                attempt_at.name()
-            ));
-            let mut warnings = Vec::new();
-            let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-
-            let mut failing = FailAt::error(SubEffectPoint::Written);
-            log.append_topology_hooked(*poison_at, poison_line, &mut failing)
-                .expect_err("the append returns Err");
-            assert_eq!(
-                log.poisoned_site(),
-                Some(*poison_at),
-                "the handle records the site it was poisoned at"
-            );
-
-            let refused = log
-                .append_topology(*attempt_at, attempt_line)
-                .expect_err("a poisoned handle refuses");
-            let message = event_log_message(&refused);
-            assert!(
-                message.contains(&format!("`Event.{}`", poison_at.name())),
-                "the refusal must name the site the handle was POISONED at \
-                 (`Event.{}`), not the one now being attempted: {refused}",
-                poison_at.name()
-            );
-            assert!(
-                !message.contains(&format!("`Event.{}`", attempt_at.name())),
-                "…and must not name `Event.{}`, which is where the outcome did NOT \
-                 become unknown: {refused}",
-                attempt_at.name()
-            );
-            assert!(
-                message.contains("`Written`"),
-                "the point half is held constant here and must still be named: {refused}"
-            );
-        }
-    }
-}
-
-#[test]
-fn a_value_the_wire_cannot_carry_does_not_enter_the_append_and_does_not_poison() {
-    let path = log_path("unserializable");
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::LegacyOpenLog, &path, &mut warnings).expect("open");
-
-    let refused = log
-        .append(EventSite::LegacyAppend, unserializable())
-        .expect_err("a NaN does not survive JSON");
-    assert!(
-        refused
-            .to_string()
-            .contains("budget_exceeded does not survive its own wire format"),
-        "{refused}"
-    );
-    assert_eq!(
-        fs::read(&path).expect("log").len(),
-        0,
-        "nothing was written"
-    );
-    assert_eq!(log.poisoned_at(), None, "and the handle is still usable");
-
-    log.append(EventSite::LegacyAppend, commit("a", "m"))
-        .expect("the next append still works");
-    assert!(fs::read(&path).expect("log").ends_with(b"\n"));
-}
-
-#[test]
-fn reopening_through_openlog_is_what_clears_a_poisoning() {
-    let path = log_path("reopen-clears");
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    let mut failing = FailAt::error(SubEffectPoint::Synced);
-    log.append_topology_hooked(EventSite::Append, &topology_line(1), &mut failing)
-        .expect_err("Err at Synced");
-    assert_eq!(log.poisoned_at(), Some(SubEffectPoint::Synced));
-    drop(log);
-
-    let mut reopened = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("reopen");
-    assert_eq!(reopened.poisoned_at(), None, "the reopen is the clearing");
-    reopened
-        .append_topology(EventSite::Append, &topology_line(2))
-        .expect("and the handle works");
-    assert_eq!(
-        fs::read(&path)
-            .expect("log")
-            .iter()
-            .filter(|b| **b == b'\n')
-            .count(),
-        2,
-        "the errored line was durable and the new one is beside it"
-    );
-}
-
-#[test]
-fn every_append_point_is_offered_in_every_mode_the_frozen_inventory_declares() {
-    let points = EventSite::Append.sub_effects();
-    assert_eq!(
-        points,
-        &[
-            SubEffectPoint::Written,
-            SubEffectPoint::WrittenFull,
-            SubEffectPoint::Synced
-        ],
-        "the frozen inventory's three append points, in its order"
-    );
-
-    for (site, line) in append_site_lines() {
-        assert_eq!(
-            site.sub_effects(),
-            points,
-            "`{}` declares different points from `Event.Append`",
-            site.name()
-        );
-        let path = log_path(&format!("append-offers-{}", site.name()));
-        let mut warnings = Vec::new();
-        let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-        let mut witness = Witness::default();
-        log.append_topology_hooked(site, &line, &mut witness)
-            .expect("append");
-
-        for point in points {
-            for mode in point.modes() {
-                assert!(
-                    witness.offered_at(*point, *mode),
-                    "`Event.{}` never offered `{point}` in {mode:?} mode",
-                    site.name()
-                );
-            }
-        }
-        assert!(
-            witness
-                .offered
-                .iter()
-                .all(|(offered_site, _, _)| *offered_site == site),
-            "`Event.{}` offered a coordinate under another site's name: {:?}",
-            site.name(),
-            witness.offered
-        );
-        assert_eq!(
-            witness.offered.len(),
-            5,
-            "`Event.{}` offered something else: {:?}",
-            site.name(),
-            witness.offered
-        );
-        assert!(
-            !witness.offered_at(SubEffectPoint::WrittenFull, InjectionMode::Kill),
-            "`WrittenFull` declares no kill mode; offering one would manufacture a \
-             coverage obligation the design does not make"
-        );
-        assert_eq!(
-            witness
-                .phases
-                .iter()
-                .filter(|(phase_site, _)| *phase_site == site)
-                .count(),
-            2,
-            "`Event.{}`: both hook phases",
-            site.name()
-        );
-        assert!(
-            fs::read(&path).expect("log").ends_with(b"\n"),
-            "`Event.{}` committed its line",
-            site.name()
-        );
-    }
-}
-
-#[test]
-fn the_written_kill_shape_moves_where_a_kill_lands_and_not_what_is_durable() {
-    let mut bytes = Vec::new();
-    for (tag, shape) in [("complete", false), ("torn", true)] {
-        let path = log_path(&format!("kill-shape-{tag}"));
-        let mut warnings = Vec::new();
-        let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-        if shape {
-            log.append_topology_hooked(EventSite::Append, &topology_line(7), &mut TornWriter)
-                .expect("append");
-        } else {
-            log.append_topology(EventSite::Append, &topology_line(7))
-                .expect("append");
-        }
-        bytes.push(fs::read(&path).expect("log"));
-    }
-    assert_eq!(bytes[0], bytes[1], "the durable result is the same");
-    assert_eq!(bytes[0].last(), Some(&b'\n'));
-    assert_eq!(
-        NoEventHooks.written_kill_shape(EventSite::Append),
-        WrittenShape::Complete,
-        "production asks for one write_all, which is what the pre-move writer did"
-    );
-}
-
 #[derive(Debug)]
 struct KillAt {
     point: SubEffectPoint,
@@ -1880,15 +660,6 @@ const KILL_CASES: &[(&str, SubEffectPoint, WrittenShape)] = &[
     ),
     ("synced", SubEffectPoint::Synced, WrittenShape::Complete),
 ];
-
-fn declared_kill_points() -> BTreeSet<SubEffectPoint> {
-    EventSite::ALL
-        .iter()
-        .flat_map(|site| site.sub_effects())
-        .filter(|point| point.modes().contains(&InjectionMode::Kill))
-        .copied()
-        .collect()
-}
 
 fn kill_at(case: &str, point: SubEffectPoint, path: &Path) -> Vec<u8> {
     let helper = format!(
@@ -1963,48 +734,6 @@ fn event_funnel_kill_helper() {
         let _ = log.append_topology_hooked(EventSite::Append, &topology_line(1), &mut kill);
     }
     std::process::exit(0);
-}
-
-#[test]
-fn every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented() {
-    let declared = declared_kill_points();
-    assert_eq!(
-        declared,
-        BTreeSet::from([
-            SubEffectPoint::Create,
-            SubEffectPoint::TruncateTornTail,
-            SubEffectPoint::SyncPrefix,
-            SubEffectPoint::Written,
-            SubEffectPoint::Synced,
-        ]),
-        "the frozen inventory's kill points moved: {declared:?}"
-    );
-    let covered: BTreeSet<SubEffectPoint> = KILL_CASES.iter().map(|(_, point, _)| *point).collect();
-    assert_eq!(
-        covered, declared,
-        "every declared kill point needs a case and no case may invent one"
-    );
-    assert_eq!(
-        KILL_CASES.len(),
-        6,
-        "six cells over five points: `Written`'s one kill entry tables two durable shapes"
-    );
-    assert_eq!(
-        KILL_CASES
-            .iter()
-            .map(|(case, _, _)| *case)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        6,
-        "six distinct case names, or the helper cannot tell them apart"
-    );
-    assert!(
-        !KILL_CASES
-            .iter()
-            .any(|(_, point, _)| *point == SubEffectPoint::WrittenFull),
-        "`WrittenFull` declares no kill mode, and a case for it would manufacture a coverage \
-         obligation the design does not make"
-    );
 }
 
 #[test]
@@ -2157,53 +886,6 @@ fn a_kill_at_each_append_point_leaves_the_shape_the_packet_tables() {
 }
 
 #[test]
-fn a_fresh_log_establishes_the_barrier_trivially_and_hands_out_a_handle() {
-    let path = log_path("barrier-fresh");
-    let mut warnings = Vec::new();
-    let mut witness = Witness::default();
-    let mut prefix = establish_stable_prefix(&path, inputs(), None, &mut warnings, &mut witness)
-        .expect("a fresh log establishes the barrier");
-
-    assert!(prefix.bytes().is_empty(), "no prefix");
-    assert!(prefix.fold().started().is_none(), "and nothing folded");
-    assert_eq!(
-        witness.file_syncs().len(),
-        1,
-        "the empty prefix is still synced"
-    );
-    prefix
-        .log()
-        .append_topology(EventSite::Append, &topology_line(1))
-        .expect("the handle the barrier entitles this command to");
-}
-
-#[test]
-fn the_barrier_syncs_before_it_rereads_and_proves_before_it_replays() {
-    let path = log_path("barrier-order");
-    let mut warnings = Vec::new();
-    let mut witness = Witness::default();
-    establish_stable_prefix(&path, inputs(), None, &mut warnings, &mut witness)
-        .expect("barrier holds");
-
-    let phases: Vec<String> = witness
-        .phases
-        .iter()
-        .map(|(site, phase)| format!("{}/{phase}", site.name()))
-        .collect();
-    assert_eq!(
-        phases,
-        vec![
-            "OpenLog/before",
-            "OpenLog/after",
-            "ProvePrefixStable/before",
-            "ProvePrefixStable/after",
-        ],
-        "the barrier's steps in the order stable_prefix_barrier states them"
-    );
-    assert_eq!(witness.ledger.len(), 2);
-}
-
-#[test]
 fn an_unstable_reread_refuses_naming_prove_prefix_stable_and_hands_out_no_handle() {
     let committed = b"{\"ts\":\"2026-08-20T09:41:02Z\",\"event\":\"defer_wait_elapsed\",\"data\":{\"waited_ms\":1500,\"round\":1}}\n";
     let mut a_byte = committed.to_vec();
@@ -2326,97 +1008,6 @@ fn invalid_terminated_line_refused_not_repaired() {
         warnings.is_empty(),
         "and warned about nothing: {warnings:?}"
     );
-}
-
-#[test]
-fn the_parsed_events_really_reach_the_checked_fold() {
-    let path = log_path("replay-reached");
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::Append, &topology_line(1))
-        .expect("a defer_wait_elapsed is a well-formed line");
-    drop(log);
-
-    let error = establish_stable_prefix(&path, inputs(), None, &mut warnings, &mut NoEventHooks)
-        .expect_err("a topology log that does not start with run_started is refused");
-    assert_eq!(error.step, BarrierStep::CheckedReplay);
-    assert!(
-        error.detail.contains("before this log's `run_started`"),
-        "the fold's own refusal, not the parser's: {}",
-        error.detail
-    );
-}
-
-#[test]
-fn a_first_line_digest_that_disagrees_with_the_commit_record_refuses() {
-    let path = log_path("first-line-digest");
-    let mut warnings = Vec::new();
-    let mut log = EventLog::open(EventSite::OpenLog, &path, &mut warnings).expect("open");
-    log.append_topology(EventSite::Append, &topology_line(1))
-        .expect("append");
-    drop(log);
-
-    let bytes = fs::read(&path).expect("log");
-    let actual = first_line_digest(&bytes).expect("a committed first line");
-    let expected = {
-        let end = bytes
-            .iter()
-            .position(|byte| *byte == b'\n')
-            .expect("newline");
-        format!("sha256:{:x}", Sha256::digest(&bytes[..end]))
-    };
-    assert_eq!(
-        actual, expected,
-        "the digest is over the line without its newline"
-    );
-
-    let disagreeing = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
-    let error = establish_stable_prefix(
-        &path,
-        inputs(),
-        Some(disagreeing),
-        &mut warnings,
-        &mut NoEventHooks,
-    )
-    .expect_err("a first line the commit record does not recognise refuses");
-    assert_eq!(error.step, BarrierStep::ProvePrefixStable);
-    assert!(error.detail.contains(disagreeing), "{}", error.detail);
-
-    let empty = log_path("first-line-digest-empty");
-    let error = establish_stable_prefix(
-        &empty,
-        inputs(),
-        Some(disagreeing),
-        &mut warnings,
-        &mut NoEventHooks,
-    )
-    .expect_err("a commit record without its committed line refuses");
-    assert_eq!(error.step, BarrierStep::ProvePrefixStable);
-    assert!(
-        error.detail.contains("no committed first line"),
-        "{}",
-        error.detail
-    );
-}
-
-#[test]
-fn every_barrier_step_is_reachable_and_named() {
-    assert_eq!(BarrierStep::ALL.len(), 4);
-    let names: BTreeSet<&str> = BarrierStep::ALL.iter().map(|step| step.name()).collect();
-    assert_eq!(names.len(), 4, "four distinct names");
-    for step in BarrierStep::ALL {
-        assert!(
-            step.name().starts_with("Event.") || step.name() == "the checked replay",
-            "a step's name has to be something the registry can be keyed by: {step}"
-        );
-    }
-
-    let tree = scratch("barrier-open-fails");
-    let missing = tree.path().join("no-such-directory").join("events.jsonl");
-    let mut warnings = Vec::new();
-    let error = establish_stable_prefix(&missing, inputs(), None, &mut warnings, &mut NoEventHooks)
-        .expect_err("an unopenable log refuses at the open");
-    assert_eq!(error.step, BarrierStep::OpenLog);
 }
 
 fn digest_of(bytes: &[u8]) -> String {
@@ -2742,342 +1333,6 @@ fn unstable_reread_after_open_sync_refuses_resumably() {
     );
 }
 
-#[test]
-fn the_event_log_is_written_in_exactly_one_module() {
-    const PRIMITIVES: &[&str] = &["write_all(", "sync_data(", "set_len(", "OpenOptions::new()"];
-    let funnel = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/events/log.rs");
-    let module = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/events/mod.rs");
-
-    let funnel_code = strip_comments(&fs::read_to_string(&funnel).expect("the funnel"));
-    let module_source = fs::read_to_string(&module).expect("the module");
-    let module_code = production_region(&strip_comments(&module_source)).to_owned();
-    assert!(
-        funnel_code.len() < fs::read_to_string(&funnel).expect("the funnel").len(),
-        "the comment strip removed nothing, so the count below is measuring prose"
-    );
-
-    let production = production_region(&funnel_code);
-    for primitive in PRIMITIVES {
-        assert!(
-            production.contains(primitive),
-            "`{primitive}` left the funnel"
-        );
-        assert!(
-            !module_code.contains(primitive),
-            "`{primitive}` is in `src/events/mod.rs`, which is not the funnel module"
-        );
-    }
-    assert_eq!(
-        production.matches("self.file.write_all(").count(),
-        1,
-        "one write path, reached from every append shape; a second needs a reason"
-    );
-    assert_eq!(production.matches(".sync_data()").count(), 1);
-    assert_eq!(
-        production.matches("util::fsync_file(").count(),
-        1,
-        "the file's own barrier, once, and through the shared wrapper"
-    );
-    assert_eq!(
-        production.matches("util::fsync_dir(").count(),
-        1,
-        "the directory's barrier, once, and through the shared wrapper"
-    );
-}
-
-fn relative_slashed(path: &Path) -> String {
-    path.strip_prefix(env!("CARGO_MANIFEST_DIR"))
-        .unwrap_or(path)
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
-}
-
-#[test]
-fn the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold() {
-    const FOLD_ENTRIES: &[&str] = &["TopologyFold::replay(", "TopologyFold::parse_log("];
-
-    const FOLD_MENTIONS: &[&str] = &[
-        "src/engine/report/topology.rs",
-        "src/engine/topology/candidate.rs",
-        "src/engine/topology/closure.rs",
-        "src/engine/topology/create.rs",
-        "src/engine/topology/create/steps.rs",
-        "src/engine/topology/emit.rs",
-        "src/engine/topology/finalize.rs",
-        "src/engine/topology/integrate.rs",
-        "src/engine/topology/integrate/types.rs",
-        "src/engine/topology/ledger.rs",
-        "src/engine/topology/observe.rs",
-        "src/engine/topology/reachability.rs",
-        "src/engine/topology/recover.rs",
-        "src/engine/topology/recover/chain.rs",
-        "src/engine/topology/recover/residue.rs",
-        "src/engine/topology/repair.rs",
-        "src/engine/topology/report.rs",
-        "src/engine/topology/run.rs",
-        "src/engine/topology/run/emitter.rs",
-        "src/engine/topology/run/helpers.rs",
-        "src/engine/topology/run/operator.rs",
-        "src/engine/topology/run/verification.rs",
-        "src/engine/topology/seams.rs",
-        "src/engine/topology/select.rs",
-        "src/engine/topology/select/entitlements.rs",
-        "src/engine/topology/settle.rs",
-        "src/events/log.rs",
-        "src/topology/census.rs",
-        "src/topology/fold.rs",
-        "src/topology/fold/parse.rs",
-        "src/topology/fold/predicates.rs",
-        "src/topology/fold/start.rs",
-    ];
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let funnel = src.join("events").join("log.rs");
-    let observer = src.join("engine").join("topology").join("observe.rs");
-
-    let mut files = Vec::new();
-    let mut stack = vec![src.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).expect("src is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-
-    let test_modules: BTreeSet<PathBuf> =
-        crate::effects::census_domain::whole_file_test_modules(&src, &files, 13);
-    assert!(
-        test_modules.contains(&src.join("events").join("log").join("tests.rs")),
-        "this file is declared `#[cfg(test)] mod tests;` and the scan has to know it: {test_modules:?}"
-    );
-
-    let mut scanned = 0_usize;
-    let mut scanned_bytes = 0_usize;
-    let mut mentioning: Vec<String> = Vec::new();
-    let mut callers: Vec<(PathBuf, &str, usize)> = Vec::new();
-    for path in &files {
-        if test_modules.contains(path) {
-            continue;
-        }
-        let source = fs::read_to_string(path).expect("a source file");
-        let production = crate::effects::production_code(&source);
-        let dense = production
-            .as_bytes()
-            .iter()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .count();
-        assert!(
-            dense > 0,
-            "{}'s region is empty, so it contributes nothing to the counts below",
-            path.display()
-        );
-        scanned += 1;
-        scanned_bytes += dense;
-        if production.contains("TopologyFold") {
-            mentioning.push(relative_slashed(path));
-        }
-        for entry in FOLD_ENTRIES {
-            let count = production.matches(entry).count();
-            if count > 0 {
-                callers.push((path.clone(), entry, count));
-            }
-        }
-    }
-
-    assert!(scanned > 40, "the walk found only {scanned} source files");
-    assert!(
-        scanned_bytes > 750_000,
-        "the {scanned} regions hold {scanned_bytes} non-whitespace bytes between them, so the \
-         counts below are over almost nothing"
-    );
-
-    let mut sorted = FOLD_MENTIONS.to_vec();
-    sorted.sort_unstable();
-    assert_eq!(
-        FOLD_MENTIONS,
-        &sorted[..],
-        "`FOLD_MENTIONS` is compared sorted, so it has to be written sorted"
-    );
-    let repeated: Vec<&&str> = FOLD_MENTIONS
-        .iter()
-        .filter(|path| FOLD_MENTIONS.iter().filter(|other| other == path).count() > 1)
-        .collect();
-    assert!(
-        repeated.is_empty(),
-        "`FOLD_MENTIONS` names {repeated:?} twice — the shape two merges of the same addition \
-         produce, and the one a length comparison would report as a bare number"
-    );
-    mentioning.sort();
-    assert_eq!(
-        mentioning,
-        FOLD_MENTIONS
-            .iter()
-            .map(|path| (*path).to_owned())
-            .collect::<Vec<_>>(),
-        "the control: exactly these production regions name `TopologyFold`. A module missing from \
-         the list is one nobody classified; a module in the list that no longer appears means the \
-         regions this census scanned are not the ones it thinks they are, and its zero counts \
-         below would prove nothing"
-    );
-
-    assert_eq!(
-        callers,
-        FOLD_ENTRIES
-            .iter()
-            .map(|entry| (observer.clone(), *entry, 1))
-            .chain(FOLD_ENTRIES.iter().map(|entry| (funnel.clone(), *entry, 1)))
-            .collect::<Vec<_>>(),
-        "a topology fold is built from a log in exactly two production places, once each: the \
-         barrier, which is the only route to an effect, and the read-only observer (PR12, D1)"
-    );
-
-    let observer_code =
-        crate::effects::production_code(&fs::read_to_string(&observer).expect("the observer"));
-    for effect in [
-        "EventLog::",
-        "open_funnel",
-        "establish_stable_prefix",
-        "StablePrefix",
-        "OpenOptions",
-        "set_len(",
-        "sync_data(",
-        "sync_all(",
-        "fsync",
-        "truncate(",
-        "fs::write(",
-        "remove_file(",
-        "rename(",
-        "WorktreeLock",
-        "RunLock",
-    ] {
-        assert!(
-            !observer_code.contains(effect),
-            "the observer names `{effect}`: a fold it builds is a read-only projection, never a \
-             route to an effect or a lock, and only the barrier's fold is"
-        );
-    }
-
-    let funnel_code =
-        crate::effects::production_code(&fs::read_to_string(&funnel).expect("the funnel"));
-    let barrier = fn_body(&funnel_code, "pub fn establish_stable_prefix(");
-    for below in ["pub fn read_all(", "impl LogTail {"] {
-        assert!(
-            funnel_code.contains(below),
-            "`{below}` left the funnel, so the bound below proves nothing"
-        );
-        assert!(
-            !barrier.contains(below),
-            "the barrier slice reaches `{below}`, so it is a suffix of the file rather than \
-             the function"
-        );
-    }
-    for entry in FOLD_ENTRIES {
-        assert_eq!(
-            barrier.matches(entry).count(),
-            1,
-            "`{entry}` is in the funnel but not in `establish_stable_prefix`"
-        );
-    }
-}
-
-#[test]
-fn the_blanking_this_census_depends_on_is_live() {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut raw_attributes = 0_usize;
-    let mut code_attributes = 0_usize;
-    let mut raw_folds = 0_usize;
-    let mut code_folds = 0_usize;
-    let mut files = 0_usize;
-    let mut stack = vec![src];
-    while let Some(dir) = stack.pop() {
-        for entry in fs::read_dir(&dir).expect("src is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !path.extension().is_some_and(|ext| ext == "rs") {
-                continue;
-            }
-            let source = fs::read_to_string(&path).expect("a source file");
-            let blanked = crate::effects::blank_comments_and_strings(&source);
-            files += 1;
-            raw_attributes += source.matches("#[cfg(test)]").count();
-            code_attributes += blanked.matches("#[cfg(test)]").count();
-            raw_folds += source.matches("TopologyFold").count();
-            code_folds += crate::effects::production_code(&source)
-                .matches("TopologyFold")
-                .count();
-        }
-    }
-    assert!(files > 40, "the walk found only {files} source files");
-    assert!(
-        code_attributes < raw_attributes,
-        "the tree names `#[cfg(test)]` {raw_attributes} times and the blanking left \
-         {code_attributes} of them; a `#[cfg(test)]` quoted in prose is what collapses a \
-         production region to nothing"
-    );
-    assert!(
-        code_folds < raw_folds,
-        "the tree names `TopologyFold` {raw_folds} times and the production regions hold \
-         {code_folds}; the census above counts this token, so a blanking that removed no \
-         prose would be counting sentences"
-    );
-    assert!(
-        code_folds > 0,
-        "and it removed everything, which is the other way for a census to prove nothing"
-    );
-}
-
-fn fn_body(source: &str, header: &str) -> String {
-    let start = source
-        .find(header)
-        .unwrap_or_else(|| panic!("`{header}` is still here"));
-    let mut depth = 0_usize;
-    let mut opened = false;
-    for (offset, byte) in source.as_bytes().iter().enumerate().skip(start) {
-        match byte {
-            b'{' => {
-                depth += 1;
-                opened = true;
-            }
-            b'}' => {
-                assert!(opened, "`{header}` closes a brace it never opened");
-                depth -= 1;
-                if depth == 0 {
-                    return source[start..=offset].to_owned();
-                }
-            }
-            _ => {}
-        }
-    }
-    panic!("`{header}` never closes its body");
-}
-
-fn production_region(source: &str) -> &str {
-    let end = source
-        .find("#[cfg(test)]")
-        .expect("the funnel declares its test submodules");
-    &source[..end]
-}
-
-fn strip_comments(source: &str) -> String {
-    source
-        .lines()
-        .map(|line| match line.find("//") {
-            Some(at) => &line[..at],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
 #[derive(Debug)]
 struct BuildRefusal {
     code: String,
@@ -3238,40 +1493,127 @@ fn every_declared_build_refusal_fails_for_the_reason_it_declares() {
 }
 
 #[test]
-fn the_legacy_engine_reports_and_stops_on_a_returned_append_error() {
-    let coordinator = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/engine/coordinator.rs");
-    let source = fs::read_to_string(&coordinator).expect("the coordinator");
-    let code = strip_comments(&source);
-    assert!(
-        code.len() < source.len(),
-        "the comment strip removed nothing"
-    );
+fn every_event_site_is_classified_and_the_funnel_accepts_exactly_its_own() {
+    sites_and_legacy::every_event_site_is_classified_and_the_funnel_accepts_exactly_its_own();
+}
 
-    let branch = code
-        .split_once("if let Err(error) = settlement {")
-        .expect("the settlement append-error branch is still there")
-        .1;
-    let branch = &branch[..branch
-        .find("if let Some(question) = parking_question")
-        .expect("the branch ends where the next statement begins")];
-    assert!(
-        branch.contains("return Err(error)"),
-        "the branch must still report the append's own error"
+#[test]
+fn a_handle_does_not_mix_the_legacy_and_shared_scopes() {
+    sites_and_legacy::a_handle_does_not_mix_the_legacy_and_shared_scopes();
+}
+
+#[test]
+fn an_events_append_site_is_decided_by_the_frozen_transaction_class() {
+    sites_and_legacy::an_events_append_site_is_decided_by_the_frozen_transaction_class();
+}
+
+#[test]
+fn the_grid_varies_shape_and_tail_length_and_tail_content_independently() {
+    sites_and_legacy::the_grid_varies_shape_and_tail_length_and_tail_content_independently();
+}
+
+#[test]
+fn the_legacy_append_stamps_the_clocks_answer_at_every_entry_point() {
+    sites_and_legacy::the_legacy_append_stamps_the_clocks_answer_at_every_entry_point();
+}
+
+#[test]
+fn the_legacy_append_returns_the_event_a_replay_of_this_log_yields() {
+    sites_and_legacy::the_legacy_append_returns_the_event_a_replay_of_this_log_yields();
+}
+
+#[test]
+fn every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented() {
+    sites_and_legacy::every_kill_point_the_inventory_declares_has_a_case_and_no_case_is_invented();
+}
+
+#[test]
+fn an_append_writes_the_whole_line_once_then_flushes_then_syncs() {
+    append_and_poison::an_append_writes_the_whole_line_once_then_flushes_then_syncs();
+}
+
+#[test]
+fn the_synced_consults_are_offered_after_the_data_is_durable() {
+    append_and_poison::the_synced_consults_are_offered_after_the_data_is_durable();
+}
+
+#[test]
+fn open_syncs_the_surviving_prefix_and_the_ledger_agrees_with_the_filesystem() {
+    append_and_poison::open_syncs_the_surviving_prefix_and_the_ledger_agrees_with_the_filesystem();
+}
+
+#[test]
+fn every_error_return_case_leaves_its_tabled_shape_names_its_point_and_poisons_the_handle() {
+    append_and_poison::every_error_return_case_leaves_its_tabled_shape_names_its_point_and_poisons_the_handle();
+}
+
+#[test]
+fn a_handle_poisoned_at_one_site_names_that_site_when_refused_at_another() {
+    append_and_poison::a_handle_poisoned_at_one_site_names_that_site_when_refused_at_another();
+}
+
+#[test]
+fn a_value_the_wire_cannot_carry_does_not_enter_the_append_and_does_not_poison() {
+    append_and_poison::a_value_the_wire_cannot_carry_does_not_enter_the_append_and_does_not_poison(
     );
-    assert!(
-        !branch.contains(".emit("),
-        "the branch must not append anything after a returned append error: {branch}"
-    );
-    let squeezed: String = code.chars().filter(|c| !c.is_whitespace()).collect();
-    assert_eq!(
-        squeezed.matches("self.log.append_hooked(").count(),
-        1,
-        "the engine has exactly one place that appends"
-    );
-    assert_eq!(
-        squeezed.matches("self.log.append(").count(),
-        0,
-        "…and it goes through the observer, or a live run's append cannot be made \
-         to fail and both of PR5-CONF-010/-011 come back"
-    );
+}
+
+#[test]
+fn reopening_through_openlog_is_what_clears_a_poisoning() {
+    append_and_poison::reopening_through_openlog_is_what_clears_a_poisoning();
+}
+
+#[test]
+fn every_append_point_is_offered_in_every_mode_the_frozen_inventory_declares() {
+    append_and_poison::every_append_point_is_offered_in_every_mode_the_frozen_inventory_declares();
+}
+
+#[test]
+fn the_written_kill_shape_moves_where_a_kill_lands_and_not_what_is_durable() {
+    append_and_poison::the_written_kill_shape_moves_where_a_kill_lands_and_not_what_is_durable();
+}
+
+#[test]
+fn a_fresh_log_establishes_the_barrier_trivially_and_hands_out_a_handle() {
+    barrier::a_fresh_log_establishes_the_barrier_trivially_and_hands_out_a_handle();
+}
+
+#[test]
+fn the_barrier_syncs_before_it_rereads_and_proves_before_it_replays() {
+    barrier::the_barrier_syncs_before_it_rereads_and_proves_before_it_replays();
+}
+
+#[test]
+fn the_parsed_events_really_reach_the_checked_fold() {
+    barrier::the_parsed_events_really_reach_the_checked_fold();
+}
+
+#[test]
+fn a_first_line_digest_that_disagrees_with_the_commit_record_refuses() {
+    barrier::a_first_line_digest_that_disagrees_with_the_commit_record_refuses();
+}
+
+#[test]
+fn every_barrier_step_is_reachable_and_named() {
+    barrier::every_barrier_step_is_reachable_and_named();
+}
+
+#[test]
+fn the_event_log_is_written_in_exactly_one_module() {
+    censuses::the_event_log_is_written_in_exactly_one_module();
+}
+
+#[test]
+fn the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold() {
+    censuses::the_stable_prefix_barrier_is_the_only_way_a_log_becomes_a_topology_fold();
+}
+
+#[test]
+fn the_blanking_this_census_depends_on_is_live() {
+    censuses::the_blanking_this_census_depends_on_is_live();
+}
+
+#[test]
+fn the_legacy_engine_reports_and_stops_on_a_returned_append_error() {
+    censuses::the_legacy_engine_reports_and_stops_on_a_returned_append_error();
 }
