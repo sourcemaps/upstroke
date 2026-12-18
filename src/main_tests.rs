@@ -49,6 +49,11 @@ pub(super) const DISPATCH: &[(&str, &[&str], CommandClass)] = &[
         &["upstroke", "amend", "01ABCDEF", "edit.md", "--dry-run"],
         CommandClass::ReadOnly,
     ),
+    (
+        "skill",
+        &["upstroke", "skill", "status"],
+        CommandClass::ReadOnly,
+    ),
 ];
 
 pub(super) const ABSENT_PLAN: &str = "/upstroke-pr4-no-such-plan-33f1a9/plan.md";

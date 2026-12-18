@@ -448,3 +448,308 @@ fn billing_refresh_supplies_the_process_snapshot() {
         );
     }
 }
+
+fn matching_brace_close(code: &str, open: usize) -> Option<usize> {
+    let mut depth = 0_usize;
+    for (offset, byte) in code.get(open..)?.bytes().enumerate() {
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(open + offset);
+            }
+        }
+    }
+    None
+}
+
+fn skill_arm_range(code: &str) -> Option<(usize, usize)> {
+    let (exec_open, exec_close) = fn_body_range(
+        code,
+        "fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {",
+    )?;
+    let exec_body = code.get(exec_open..=exec_close)?;
+    let match_head = "match command {";
+    let match_rel = exec_body.find(match_head)?;
+    let match_open = exec_open + match_rel + match_head.len() - 1;
+    let match_close = matching_brace_close(code, match_open)?;
+    let match_body = code.get(match_open..=match_close)?;
+
+    let arm_head = "Command::Skill {";
+    let mut matches = match_body.match_indices(arm_head);
+    let (arm_rel, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let arm_start = match_open + arm_rel;
+    let prev_non_ws = code
+        .get(match_open + 1..arm_start)?
+        .trim_end()
+        .chars()
+        .next_back();
+    if !matches!(prev_non_ws, None | Some('}' | ',')) {
+        return None;
+    }
+    let pat_open = arm_start + arm_head.len() - 1;
+    let pat_close = matching_brace_close(code, pat_open)?;
+    let after_pat = code.get(pat_close + 1..=match_close)?;
+    let after_arrow = after_pat.trim_start().strip_prefix("=>")?.trim_start();
+    if !after_arrow.starts_with('{') {
+        return None;
+    }
+    let body_open = (pat_close + 1) + (after_pat.len() - after_arrow.len());
+    let arm_close = matching_brace_close(code, body_open)?;
+    if arm_close >= match_close {
+        return None;
+    }
+
+    let mut depth = 0_usize;
+    for byte in code.get(match_open..arm_start)?.bytes() {
+        if byte == b'{' {
+            depth += 1;
+        } else if byte == b'}' {
+            depth = depth.checked_sub(1)?;
+        }
+    }
+    if depth != 1 {
+        return None;
+    }
+
+    Some((arm_start, arm_close))
+}
+
+fn skill_reaches_only_skill_arm(source: &str) -> bool {
+    let code = upstroke::effects::production_code(source);
+    let Some((exec_open, _)) = fn_body_range(
+        &code,
+        "fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> {",
+    ) else {
+        return false;
+    };
+    let Some((arm_start, arm_close)) = skill_arm_range(&code) else {
+        return false;
+    };
+    let Some(arm) = code.get(arm_start..=arm_close) else {
+        return false;
+    };
+
+    for required in [
+        "skill::install(",
+        "skill::status(",
+        "skill::uninstall(",
+        "skill::render_report(",
+    ] {
+        if arm.matches(required).count() != 1 {
+            return false;
+        }
+    }
+    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let command_arms = arm
+        .match_indices("Command::")
+        .filter(|(at, _)| {
+            !arm.get(..*at)
+                .and_then(|s| s.chars().next_back())
+                .is_some_and(is_ident)
+        })
+        .count();
+    if command_arms != 1 {
+        return false;
+    }
+
+    let mut path_count = 0_usize;
+    for (at, _) in code.match_indices("skill::") {
+        path_count += 1;
+        if !(arm_start..=arm_close).contains(&at) {
+            return false;
+        }
+    }
+    if path_count == 0 {
+        return false;
+    }
+
+    let mut import_count = 0_usize;
+    for (at, _) in code.match_indices("skill") {
+        let before = code.get(..at).and_then(|s| s.chars().next_back());
+        let after = code
+            .get(at + "skill".len()..)
+            .and_then(|s| s.chars().next());
+        if before.is_some_and(is_ident) || after.is_some_and(is_ident) {
+            continue;
+        }
+        if (arm_start..=arm_close).contains(&at) {
+            continue;
+        }
+        let line_start = code
+            .get(..at)
+            .and_then(|s| s.rfind('\n'))
+            .map_or(0, |idx| idx + 1);
+        let line_end = code
+            .get(at..)
+            .and_then(|s| s.find('\n'))
+            .map_or(code.len(), |rel| at + rel);
+        let line = code.get(line_start..line_end).unwrap_or_default().trim();
+        if at < exec_open && line == "use upstroke::skill;" {
+            import_count += 1;
+        } else {
+            return false;
+        }
+    }
+
+    import_count == 1
+}
+
+#[test]
+fn only_the_skill_arm_reaches_the_skill_installer() {
+    let source = std::fs::read_to_string(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("main.rs"),
+    )
+    .expect("read this file");
+    let source = source.replace("\r\n", "\n");
+    assert!(
+        skill_reaches_only_skill_arm(&source),
+        "src/main.rs reaches skill:: outside the Command::Skill arm of execute()"
+    );
+
+    let arms = [
+        (
+            "Command::Connect",
+            "        Command::Connect { force, pools } => {\n",
+        ),
+        (
+            "Command::Run",
+            "            let report = engine::run(&opts)?;\n",
+        ),
+        (
+            "Command::Resume",
+            "            let report = engine::resume(&opts)?;\n",
+        ),
+        (
+            "Command::Validate",
+            "            let report = validate::run(&validate_options(plan, config)?)?;\n",
+        ),
+    ];
+    let symbols = [
+        "skill::install",
+        "skill::status",
+        "skill::uninstall",
+        "upstroke::skill::install",
+    ];
+    for (arm_name, anchor) in arms {
+        for symbol in symbols {
+            let what = format!("{symbol} injected into {arm_name}");
+            let replacement = format!("{anchor}            let _ = {symbol};\n");
+            let injected = source.replacen(anchor, &replacement, 1);
+            assert_ne!(injected, source, "nothing was injected for {what}");
+            assert!(
+                !skill_reaches_only_skill_arm(&injected),
+                "{what} went unseen"
+            );
+        }
+    }
+
+    for (anchor, replacement, what) in [
+        (
+            "fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {\n",
+            "fn finish(report: &engine::RunReport) -> anyhow::Result<ExitCode> {\n    let _ = skill::status;\n",
+            "skill::status injected into top-level helper finish()",
+        ),
+        (
+            "use upstroke::skill;\n",
+            "use upstroke::skill;\nuse upstroke::skill as s;\n",
+            "aliased top-level import of upstroke::skill",
+        ),
+    ] {
+        let injected = source.replacen(anchor, replacement, 1);
+        assert_ne!(injected, source, "nothing was injected for {what}");
+        assert!(
+            !skill_reaches_only_skill_arm(&injected),
+            "{what} went unseen"
+        );
+    }
+
+    let prose_only = source.replacen(
+        "            let report = engine::run(&opts)?;\n",
+        "            // skill::install prose comment\n            let report = engine::run(&opts)?;\n",
+        1,
+    );
+    assert_ne!(prose_only, source, "prose comment was not planted");
+    assert!(
+        skill_reaches_only_skill_arm(&prose_only),
+        "a comment mentioning skill::install should be ignored by production_code"
+    );
+}
+
+#[test]
+fn the_skill_arm_prints_its_report_through_print_report_output() {
+    fn prints_through_helper(source: &str) -> bool {
+        use upstroke::effects::is_rustc_whitespace;
+
+        // The production scanner blanks line and nested block comments,
+        // literals, and normalizes the non-ASCII Rust whitespace characters.
+        let code = upstroke::effects::production_code(source);
+        let Some((start, end)) = skill_arm_range(&code) else {
+            return false;
+        };
+        let Some(arm) = code.get(start..=end) else {
+            return false;
+        };
+        let helper_calls = arm
+            .matches("print_report_output(&mut std::io::stdout().lock(),")
+            .count();
+        helper_calls == 1
+            && !arm.match_indices("print").any(|(at, name)| {
+                if arm
+                    .get(..at)
+                    .and_then(|prefix| prefix.chars().next_back())
+                    .is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                {
+                    return false;
+                }
+                let tail = arm.get(at + name.len()..).unwrap_or_default();
+                let tail = tail.strip_prefix("ln").unwrap_or(tail);
+                tail.trim_start_matches(is_rustc_whitespace)
+                    .strip_prefix('!')
+                    .is_some_and(|after_bang| {
+                        after_bang
+                            .trim_start_matches(is_rustc_whitespace)
+                            .starts_with(['(', '[', '{'])
+                    })
+            })
+    }
+
+    let source = include_str!("../main.rs");
+    assert!(prints_through_helper(source));
+    let anchor = "                let text = skill::render_report(report);";
+    assert!(source.contains(anchor), "missing macro injection point");
+    let gaps = [
+        "",
+        "\t",
+        "\n",
+        "\x0B",
+        "\x0C",
+        "\r",
+        " ",
+        "\u{0085}",
+        "\u{200E}",
+        "\u{200F}",
+        "\u{2028}",
+        "\u{2029}",
+        "// comment\n",
+        "/* outer /* nested */ outer */",
+    ];
+    for name in ["print", "println"] {
+        for (open, close) in [('(', ')'), ('[', ']'), ('{', '}')] {
+            for gap in gaps {
+                for (before_bang, after_bang) in [(gap, ""), ("", gap)] {
+                    let invocation =
+                        format!("{name}{before_bang}!{after_bang}{open}\"unexpected\"{close};");
+                    let injected = source.replacen(anchor, &format!("{anchor}\n{invocation}"), 1);
+                    assert!(!prints_through_helper(&injected), "missed {invocation:?}");
+                }
+            }
+        }
+    }
+}

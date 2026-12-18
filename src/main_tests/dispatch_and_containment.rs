@@ -25,8 +25,8 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
         declared, tabled,
         "the dispatch and this table name different commands"
     );
-    assert_eq!(declared.len(), 9, "nine subcommands");
-    assert_eq!(DISPATCH.len(), 9, "nine rows, one per subcommand");
+    assert_eq!(declared.len(), 10, "ten subcommands");
+    assert_eq!(DISPATCH.len(), 10, "ten rows, one per subcommand");
 
     for (name, argv, expected) in DISPATCH {
         let cli = Cli::try_parse_from(*argv)
@@ -53,7 +53,7 @@ fn every_dispatch_arm_is_classified_by_the_packets_rule() {
             .iter()
             .filter(|(_, _, class)| *class == CommandClass::ReadOnly)
             .count(),
-        7
+        8
     );
 }
 
@@ -130,8 +130,8 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
     argvs.push((vec!["upstroke", "capacity", "serve"], CommandClass::Write));
     assert_eq!(
         argvs.len(),
-        11,
-        "nine subcommands, the dry-run preview, and `capacity serve`"
+        12,
+        "ten subcommands, the dry-run preview, and `capacity serve`"
     );
 
     let mut joined = 0_usize;
@@ -174,7 +174,7 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
         joined, 4,
         "`run`, `resume`, the dry-run preview, and `capacity serve`"
     );
-    assert_eq!(skipped, 7, "the seven read-only subcommands");
+    assert_eq!(skipped, 8, "the eight read-only subcommands");
 }
 
 #[test]

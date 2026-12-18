@@ -351,3 +351,63 @@ fn answer_receipt_sanitizes_newlines_and_controls_in_run_and_question_ids() {
         "distinct (question, run) pairs must produce distinct receipts"
     );
 }
+
+#[test]
+fn print_report_output_writes_all_and_propagates_write_and_flush_errors() {
+    use std::io;
+
+    struct OneByte(Vec<u8>);
+
+    impl io::Write for OneByte {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let Some(&byte) = buf.first() else {
+                return Ok(0);
+            };
+            self.0.push(byte);
+            Ok(1)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct Fails {
+        on_flush: bool,
+    }
+
+    impl io::Write for Fails {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.on_flush {
+                Ok(buf.len())
+            } else {
+                Err(io::Error::other("report reader went away"))
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.on_flush {
+                Err(io::Error::other("report reader went away"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    let text = "claude: SKILL.md — installed\n";
+    let mut buffer = Vec::new();
+    print_report_output(&mut buffer, text).expect("write the report into a buffer");
+    assert_eq!(buffer, text.as_bytes());
+    let mut one_byte = OneByte(Vec::new());
+    print_report_output(&mut one_byte, text).expect("write the report one byte at a time");
+    assert_eq!(one_byte.0, text.as_bytes());
+    for on_flush in [false, true] {
+        let error = print_report_output(&mut Fails { on_flush }, text)
+            .expect_err("report output must propagate the error");
+        assert_eq!(
+            error_text(&error),
+            "error: printing the skill report: report reader went away",
+            "on_flush = {on_flush}"
+        );
+    }
+}

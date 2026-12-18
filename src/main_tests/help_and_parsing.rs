@@ -45,6 +45,10 @@ fn cli_help_lists_every_command_description() {
             "amend",
             "Ask whether a run would admit an edit to its tasks' text; resume --amend applies one",
         ),
+        (
+            "skill",
+            "Manage the opt-in upstroke agent skill for Claude Code, Codex, and Antigravity",
+        ),
     ];
     for flag in ["-h", "--help"] {
         let root = rendered_cli_help(&["upstroke", flag]);
@@ -141,6 +145,14 @@ fn cli_help_preserves_argument_meanings() {
                 "Read the run and the file, print the answer, and append or write nothing",
             ],
         ),
+        (
+            "skill",
+            &[
+                "install Install the bundled upstroke SKILL.md for the chosen agent(s)",
+                "status Inspect whether the bundled upstroke SKILL.md is installed (read-only)",
+                "uninstall Remove the installed upstroke SKILL.md and its empty upstroke directory",
+            ],
+        ),
     ];
     for (name, meanings) in cases {
         for flag in ["-h", "--help"] {
@@ -149,6 +161,52 @@ fn cli_help_preserves_argument_meanings() {
                 assert!(
                     help.contains(meaning),
                     "{name} {flag} must explain {meaning:?}: {help}"
+                );
+            }
+        }
+    }
+
+    let skill_subcommands: &[(&str, &str, &[&str])] = &[
+        (
+            "install",
+            "Install the bundled upstroke SKILL.md for the chosen agent(s)",
+            &[
+                "Target agent(s) to install the skill for (required: claude, codex, antigravity, or all). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+                "Where to install: user home directory or current working directory (--scope project). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+                "Inspect target paths and print what would be installed without writing any files",
+                "Replace an existing regular file that differs from this binary's bundled SKILL.md (including local edits or another upstroke version). Never overrides symlink, reparse-point, or non-regular file refusals",
+            ],
+        ),
+        (
+            "status",
+            "Inspect whether the bundled upstroke SKILL.md is installed (read-only)",
+            &[
+                "Target agent(s) to inspect (default: all). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+                "Where to inspect: user home directory or current working directory (--scope project). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+            ],
+        ),
+        (
+            "uninstall",
+            "Remove the installed upstroke SKILL.md and its empty upstroke directory",
+            &[
+                "Target agent(s) to remove the skill for (required: claude, codex, antigravity, or all). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+                "Where to remove from: user home directory or current working directory (--scope project). Under --scope project, codex and antigravity share .agents/skills/upstroke/SKILL.md",
+                "Inspect target paths and print what would be removed without deleting any files",
+                "Remove an existing regular file that differs from this binary's bundled SKILL.md (including local edits or another upstroke version). Never overrides symlink, reparse-point, or non-regular file refusals",
+            ],
+        ),
+    ];
+    for (subcommand, description, meanings) in skill_subcommands {
+        for flag in ["-h", "--help"] {
+            let help = rendered_cli_help(&["upstroke", "skill", subcommand, flag]);
+            assert!(
+                help.contains(description),
+                "skill {subcommand} {flag} must retain its description: {help}"
+            );
+            for meaning in *meanings {
+                assert!(
+                    help.contains(meaning),
+                    "skill {subcommand} {flag} must explain {meaning:?}: {help}"
                 );
             }
         }
@@ -342,7 +400,7 @@ fn no_command_but_capacity_takes_windows() {
         .filter(|(name, _, _)| *name != "capacity")
         .map(|(_, argv, _)| *argv)
         .collect();
-    assert_eq!(others.len(), 8, "every subcommand but capacity");
+    assert_eq!(others.len(), 9, "every subcommand but capacity");
     for argv in others {
         assert!(
             Cli::try_parse_from(argv).is_ok(),
@@ -472,4 +530,321 @@ fn capacity_serve_parses_flags_conflicts_with_parent_flags_and_is_write_class() 
             "`capacity --help` must preserve {expected:?}: {capacity_help}"
         );
     }
+}
+
+#[test]
+fn skill_cli_parses_all_subcommands_enforces_required_agent_and_is_read_only() {
+    let install_default =
+        Cli::try_parse_from(["upstroke", "skill", "install", "--agent", "claude"])
+            .expect("install with required --agent parses")
+            .command;
+    assert_eq!(command_class(&install_default), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Install {
+                agent: SkillAgent::Claude,
+                scope: SkillScope::User,
+                dry_run: false,
+                force: false,
+            },
+    } = install_default
+    else {
+        panic!("`skill install --agent claude` did not parse with default user scope");
+    };
+
+    let install_flags = Cli::try_parse_from([
+        "upstroke",
+        "skill",
+        "install",
+        "--agent",
+        "codex",
+        "--scope",
+        "project",
+        "--dry-run",
+        "--force",
+    ])
+    .expect("install with all flags parses")
+    .command;
+    assert_eq!(command_class(&install_flags), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Install {
+                agent: SkillAgent::Codex,
+                scope: SkillScope::Project,
+                dry_run: true,
+                force: true,
+            },
+    } = install_flags
+    else {
+        panic!("`skill install` flags did not parse as expected");
+    };
+
+    for (agent_str, expected_agent) in [
+        ("claude", SkillAgent::Claude),
+        ("codex", SkillAgent::Codex),
+        ("antigravity", SkillAgent::Antigravity),
+        ("all", SkillAgent::All),
+    ] {
+        let parsed = Cli::try_parse_from([
+            "upstroke", "skill", "install", "--agent", agent_str, "--scope", "user",
+        ])
+        .expect("valid install agent parses")
+        .command;
+        assert_eq!(command_class(&parsed), CommandClass::ReadOnly);
+        let Command::Skill {
+            action:
+                SkillCommand::Install {
+                    agent,
+                    scope: SkillScope::User,
+                    dry_run: false,
+                    force: false,
+                },
+        } = parsed
+        else {
+            panic!("install with --agent {agent_str} did not match");
+        };
+        assert_eq!(agent, expected_agent);
+    }
+
+    let status_default = Cli::try_parse_from(["upstroke", "skill", "status"])
+        .expect("bare `skill status` parses")
+        .command;
+    assert_eq!(command_class(&status_default), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Status {
+                agent: SkillAgent::All,
+                scope: SkillScope::User,
+            },
+    } = status_default
+    else {
+        panic!("`skill status` did not default to --agent all --scope user");
+    };
+
+    let status_scoped = Cli::try_parse_from([
+        "upstroke",
+        "skill",
+        "status",
+        "--agent",
+        "antigravity",
+        "--scope",
+        "project",
+    ])
+    .expect("scoped `skill status` parses")
+    .command;
+    assert_eq!(command_class(&status_scoped), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Status {
+                agent: SkillAgent::Antigravity,
+                scope: SkillScope::Project,
+            },
+    } = status_scoped
+    else {
+        panic!("`skill status --agent antigravity --scope project` did not match");
+    };
+
+    let uninstall_default =
+        Cli::try_parse_from(["upstroke", "skill", "uninstall", "--agent", "all"])
+            .expect("uninstall with required --agent parses")
+            .command;
+    assert_eq!(command_class(&uninstall_default), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Uninstall {
+                agent: SkillAgent::All,
+                scope: SkillScope::User,
+                dry_run: false,
+                force: false,
+            },
+    } = uninstall_default
+    else {
+        panic!("`skill uninstall --agent all` did not parse with default user scope");
+    };
+
+    let uninstall_flags = Cli::try_parse_from([
+        "upstroke",
+        "skill",
+        "uninstall",
+        "--agent",
+        "antigravity",
+        "--scope",
+        "project",
+        "--dry-run",
+        "--force",
+    ])
+    .expect("uninstall with all flags parses")
+    .command;
+    assert_eq!(command_class(&uninstall_flags), CommandClass::ReadOnly);
+    let Command::Skill {
+        action:
+            SkillCommand::Uninstall {
+                agent: SkillAgent::Antigravity,
+                scope: SkillScope::Project,
+                dry_run: true,
+                force: true,
+            },
+    } = uninstall_flags
+    else {
+        panic!("`skill uninstall` flags did not parse as expected");
+    };
+
+    for missing_agent in [
+        vec!["upstroke", "skill", "install"],
+        vec!["upstroke", "skill", "install", "--scope", "project"],
+        vec!["upstroke", "skill", "uninstall"],
+        vec!["upstroke", "skill", "uninstall", "--scope", "user"],
+    ] {
+        let err = Cli::try_parse_from(&missing_agent)
+            .err()
+            .unwrap_or_else(|| panic!("{missing_agent:?} must refuse missing --agent"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{missing_agent:?} must fail with MissingRequiredArgument: {err}"
+        );
+    }
+
+    for invalid_value in [
+        vec!["upstroke", "skill", "install", "--agent", "copilot"],
+        vec!["upstroke", "skill", "status", "--agent", "gemini"],
+        vec!["upstroke", "skill", "uninstall", "--agent", "unknown"],
+        vec![
+            "upstroke", "skill", "install", "--agent", "claude", "--scope", "machine",
+        ],
+        vec!["upstroke", "skill", "status", "--scope", "repo"],
+        vec![
+            "upstroke",
+            "skill",
+            "uninstall",
+            "--agent",
+            "all",
+            "--scope",
+            "global",
+        ],
+    ] {
+        let err = Cli::try_parse_from(&invalid_value)
+            .err()
+            .unwrap_or_else(|| panic!("{invalid_value:?} must refuse invalid enum value"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::InvalidValue,
+            "{invalid_value:?} must fail with InvalidValue: {err}"
+        );
+    }
+
+    for unknown_flag in [
+        vec!["upstroke", "skill", "status", "--dry-run"],
+        vec!["upstroke", "skill", "status", "--force"],
+    ] {
+        let err = Cli::try_parse_from(&unknown_flag)
+            .err()
+            .unwrap_or_else(|| panic!("{unknown_flag:?} must refuse unknown flag"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "{unknown_flag:?} must fail with UnknownArgument: {err}"
+        );
+    }
+}
+
+#[test]
+fn resolve_home_dir_matches_platform_order_and_ignores_agent_config_env_vars() {
+    use std::cell::RefCell;
+    use std::ffi::OsString;
+
+    let both = |key: &str| match key {
+        "HOME" => Some(OsString::from("/unix-home")),
+        "USERPROFILE" => Some(OsString::from("/win-profile")),
+        "CLAUDE_CONFIG_DIR" => Some(OsString::from("/ignored-claude")),
+        "CODEX_HOME" => Some(OsString::from("/ignored-codex")),
+        "XDG_CONFIG_HOME" => Some(OsString::from("/ignored-xdg")),
+        _ => None,
+    };
+    let expected_native = if cfg!(windows) {
+        PathBuf::from("/win-profile")
+    } else {
+        PathBuf::from("/unix-home")
+    };
+    assert_eq!(resolve_home_from(&both), Some(expected_native));
+    assert_eq!(
+        resolve_home_from_platform(false, &both),
+        Some(PathBuf::from("/unix-home"))
+    );
+    assert_eq!(
+        resolve_home_from_platform(true, &both),
+        Some(PathBuf::from("/win-profile"))
+    );
+
+    let empty_primary_unix = |key: &str| match key {
+        "HOME" => Some(OsString::from("")),
+        "USERPROFILE" => Some(OsString::from("/fallback-profile")),
+        _ => None,
+    };
+    assert_eq!(
+        resolve_home_from_platform(false, &empty_primary_unix),
+        Some(PathBuf::from("/fallback-profile"))
+    );
+    assert_eq!(
+        resolve_home_from(&empty_primary_unix),
+        Some(PathBuf::from("/fallback-profile"))
+    );
+
+    let empty_primary_windows = |key: &str| match key {
+        "USERPROFILE" => Some(OsString::from("")),
+        "HOME" => Some(OsString::from("/fallback-home")),
+        _ => None,
+    };
+    assert_eq!(
+        resolve_home_from_platform(true, &empty_primary_windows),
+        Some(PathBuf::from("/fallback-home"))
+    );
+    assert_eq!(
+        resolve_home_from(&empty_primary_windows),
+        Some(PathBuf::from("/fallback-home"))
+    );
+
+    let absent_both = |_key: &str| -> Option<OsString> { None };
+    assert_eq!(resolve_home_from(&absent_both), None);
+    assert_eq!(resolve_home_from_platform(false, &absent_both), None);
+    assert_eq!(resolve_home_from_platform(true, &absent_both), None);
+
+    let empty_both = |key: &str| match key {
+        "HOME" | "USERPROFILE" => Some(OsString::from("")),
+        _ => None,
+    };
+    assert_eq!(resolve_home_from(&empty_both), None);
+    assert_eq!(resolve_home_from_platform(false, &empty_both), None);
+    assert_eq!(resolve_home_from_platform(true, &empty_both), None);
+
+    let only_agent_config_vars = |key: &str| match key {
+        "HOME" | "USERPROFILE" => Some(OsString::from("")),
+        "CLAUDE_CONFIG_DIR" => Some(OsString::from("/custom/claude")),
+        "CODEX_HOME" => Some(OsString::from("/custom/codex")),
+        "XDG_CONFIG_HOME" => Some(OsString::from("/custom/xdg")),
+        _ => None,
+    };
+    assert_eq!(resolve_home_from(&only_agent_config_vars), None);
+
+    let queried = RefCell::new(Vec::<String>::new());
+    let recording_env = |key: &str| {
+        queried.borrow_mut().push(key.to_owned());
+        match key {
+            "CLAUDE_CONFIG_DIR" => Some(OsString::from("/custom/claude")),
+            "CODEX_HOME" => Some(OsString::from("/custom/codex")),
+            "XDG_CONFIG_HOME" => Some(OsString::from("/custom/xdg")),
+            _ => None,
+        }
+    };
+    assert_eq!(resolve_home_from(&recording_env), None);
+    let keys = queried.into_inner();
+    let expected_keys = if cfg!(windows) {
+        vec!["USERPROFILE".to_owned(), "HOME".to_owned()]
+    } else {
+        vec!["HOME".to_owned(), "USERPROFILE".to_owned()]
+    };
+    assert_eq!(
+        keys, expected_keys,
+        "resolve_home_from must inspect only HOME/USERPROFILE in platform order"
+    );
 }
