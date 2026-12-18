@@ -233,6 +233,7 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
             path.starts_with("src/runner/container")
                 && !path.ends_with("/tests.rs")
                 && !path.starts_with("src/runner/container/tests/")
+                && !path.starts_with("src/runner/container/resolve/tests/")
         })
         .collect();
     let modules: BTreeSet<&str> = container.iter().map(|(path, _)| path.as_str()).collect();
