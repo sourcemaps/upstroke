@@ -4,12 +4,18 @@
     clippy::disallowed_macros
 )]
 
+#[cfg(test)]
 mod above_the_cut;
+#[cfg(test)]
 mod configured_items;
+#[cfg(test)]
 mod module_domains;
+#[cfg(test)]
 mod reachability;
+#[cfg(test)]
 mod row_mappings;
 
+#[cfg(test)]
 fn panic_message(body: impl FnOnce()) -> Option<String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(body))
         .err()
@@ -33,24 +39,24 @@ pub(super) mod oracles {
     use crate::effects::tests::repo_root;
     use crate::effects::{blank_comments, blank_comments_and_strings, production_code};
 
-    pub(in crate::effects::tests) use super::above_the_cut::{
+    pub(in crate::effects::tests) use super::above_the_cut::oracles::{
         every_early_stop_is_at_a_module, the_whole_region_contains_the_truncated_one,
     };
-    pub(in crate::effects::tests) use super::configured_items::{
+    pub(in crate::effects::tests) use super::configured_items::oracles::{
         a_configured_attribute_in_prose_is_inert,
         a_test_only_element_is_removed_to_where_rustc_ends_it,
         an_unfindable_item_end_blanks_the_attribute,
         the_configured_item_is_removed_and_the_rest_kept,
         typed_test_functions_are_removed_and_later_code_is_kept,
     };
-    pub(in crate::effects::tests) use super::module_domains::{
+    pub(in crate::effects::tests) use super::module_domains::oracles::{
         the_whole_file_modules_are_read_from_the_declarations, topology_production_names_no_funnel,
     };
-    pub(in crate::effects::tests) use super::reachability::{
+    pub(in crate::effects::tests) use super::reachability::oracles::{
         every_classified_module_that_declares_a_visible_fn_has_a_domain,
         the_domain_reaches_past_a_configured_item, the_reachable_fn_parser_finds_every_shape,
     };
-    pub(in crate::effects::tests) use super::row_mappings::{
+    pub(in crate::effects::tests) use super::row_mappings::oracles::{
         site_row_mappings_have_no_wildcard_arm,
         the_row_mapping_census_domain_is_the_declared_module,
     };
