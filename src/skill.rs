@@ -11,10 +11,17 @@
 //! points, and unexpected file types (never overridden by `--force`), and verified to
 //! remain inside the canonicalized anchor before any write or removal.
 //!
-//! **Write semantics.** Publication is atomic by rename, not durable: canonical LF bytes
-//! are staged via `File::create_new` under a fresh ULID filename in the target directory,
-//! written, closed, leaf re-checked, and renamed into place. No fsync barrier is called.
-//! On any error after staging creation, cleanup removes only that staged file.
+//! **Write semantics.** The installer writes canonical LF bytes to a uniquely named
+//! file created with `File::create_new` in the target directory. Before publication
+//! it rechecks the parent chain, destination, and staged file type, length, and
+//! contents. On Unix, the creation handle pins the staged inode through publication
+//! and cleanup, and content checks verify the opened file's device and inode.
+//! A new install without `--force` publishes atomically with `hard_link`. When hard
+//! links are unsupported, `File::create_new` reserves the destination exclusively,
+//! then writes and syncs its contents in place. Other installs publish by atomic
+//! rename. Staged cleanup rechecks the parent chain and verifies the staged file
+//! before unlinking it. On non-Unix platforms, cleanup requires verified length
+//! and contents even after a write failure.
 //!
 //! **Removal semantics.** Uninstall removes `SKILL.md` and attempts `fs::remove_dir` on
 //! its immediate `upstroke` directory only, never recursing and never touching parent
@@ -27,6 +34,8 @@
 
 use std::fs;
 use std::io::{self, Read as _, Write as _};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use crate::error::UpstrokeError;
@@ -552,18 +561,20 @@ fn file_matches_canonical(
         return Ok(false);
     }
 
-    let file = fs::File::open(path).map_err(|source| UpstrokeError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
+    let file = fs::File::open(path).map_err(|source| io_error(path, source))?;
+    #[cfg(unix)]
+    {
+        let opened_meta = file.metadata().map_err(|source| io_error(path, source))?;
+        if (opened_meta.dev(), opened_meta.ino()) != (meta.dev(), meta.ino()) {
+            return Ok(false);
+        }
+    }
+
     let initial_capacity = usize::try_from(meta.len()).map_or(max_len, |len| len.min(max_len));
     let mut raw = Vec::with_capacity(initial_capacity);
     file.take(max_len_u64.saturating_add(1))
         .read_to_end(&mut raw)
-        .map_err(|source| UpstrokeError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
+        .map_err(|source| io_error(path, source))?;
     if raw.len() > max_len {
         return Ok(false);
     }
@@ -616,6 +627,10 @@ fn sanitized_path(path: &Path) -> String {
     one_line(path.display().to_string())
 }
 
+fn sanitized_path_buf(path: &Path) -> PathBuf {
+    PathBuf::from(sanitized_path(path))
+}
+
 fn join_agents(agents: &[SkillAgent]) -> String {
     agents
         .iter()
@@ -627,7 +642,14 @@ fn join_agents(agents: &[SkillAgent]) -> String {
 fn fs_error(operation: &'static str, path: &Path, source: io::Error) -> UpstrokeError {
     UpstrokeError::Filesystem {
         operation,
-        path: path.to_path_buf(),
+        path: sanitized_path_buf(path),
+        source,
+    }
+}
+
+fn io_error(path: &Path, source: io::Error) -> UpstrokeError {
+    UpstrokeError::Io {
+        path: sanitized_path_buf(path),
         source,
     }
 }
@@ -686,12 +708,7 @@ fn resolve_anchor(scope: SkillScope, locations: &SkillLocations) -> Result<PathB
                 ),
             });
         }
-        Err(source) => {
-            return Err(UpstrokeError::Io {
-                path: raw_anchor.to_path_buf(),
-                source,
-            });
-        }
+        Err(source) => return Err(io_error(raw_anchor, source)),
     };
 
     let meta = match fs::metadata(&canonical_anchor) {
@@ -709,12 +726,7 @@ fn resolve_anchor(scope: SkillScope, locations: &SkillLocations) -> Result<PathB
                 ),
             });
         }
-        Err(source) => {
-            return Err(UpstrokeError::Io {
-                path: canonical_anchor,
-                source,
-            });
-        }
+        Err(source) => return Err(io_error(&canonical_anchor, source)),
     };
 
     if !meta.is_dir() {
@@ -775,12 +787,7 @@ fn inspect_target(
             Err(source) if source.kind() == io::ErrorKind::NotFound => {
                 return Ok(TargetState::Safe(LeafState::Absent));
             }
-            Err(source) => {
-                return Err(UpstrokeError::Io {
-                    path: cursor,
-                    source,
-                });
-            }
+            Err(source) => return Err(io_error(&cursor, source)),
         };
 
         if is_reparse_point(&meta) {
@@ -830,11 +837,8 @@ fn ensure_parent_dirs(
                 match fs::create_dir(&cursor) {
                     Ok(()) => {}
                     Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta =
-                            fs::symlink_metadata(&cursor).map_err(|source| UpstrokeError::Io {
-                                path: cursor.clone(),
-                                source,
-                            })?;
+                        let meta = fs::symlink_metadata(&cursor)
+                            .map_err(|source| io_error(&cursor, source))?;
                         verify_real_dir(&cursor, &meta)?;
                     }
                     Err(source) => {
@@ -842,12 +846,7 @@ fn ensure_parent_dirs(
                     }
                 }
             }
-            Err(source) => {
-                return Err(UpstrokeError::Io {
-                    path: cursor,
-                    source,
-                });
-            }
+            Err(source) => return Err(io_error(&cursor, source)),
         }
     }
     verify_dir_inside_anchor(canonical_anchor, &cursor)?;
@@ -890,12 +889,7 @@ fn verify_dir_inside_anchor(canonical_anchor: &Path, dir: &Path) -> Result<(), U
                 ),
             });
         }
-        Err(source) => {
-            return Err(UpstrokeError::Io {
-                path: dir.to_path_buf(),
-                source,
-            });
-        }
+        Err(source) => return Err(io_error(dir, source)),
     };
     if !canonical_dir.starts_with(canonical_anchor) {
         return Err(UpstrokeError::Refused {
@@ -919,12 +913,7 @@ fn verify_existing_parent_dir_chain(
         let meta = match fs::symlink_metadata(&cursor) {
             Ok(meta) => meta,
             Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(source) => {
-                return Err(UpstrokeError::Io {
-                    path: cursor,
-                    source,
-                });
-            }
+            Err(source) => return Err(io_error(&cursor, source)),
         };
         verify_real_dir(&cursor, &meta)?;
     }
@@ -969,15 +958,7 @@ fn verify_publish_target(
             }
             if !force {
                 match expected_existing {
-                    LeafState::Absent => {
-                        return Err(UpstrokeError::Refused {
-                            message: format!(
-                                "refusing to overwrite {}: file appeared after preflight; \
-                                 re-run with --force to overwrite",
-                                sanitized_path(dest)
-                            ),
-                        });
-                    }
+                    LeafState::Absent => return Err(file_appeared_after_preflight(dest)),
                     LeafState::MatchesBundled => {
                         if !file_matches_canonical(dest, &meta, bytes)? {
                             return Err(UpstrokeError::Refused {
@@ -999,11 +980,166 @@ fn verify_publish_target(
             Ok(())
         }
         Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(UpstrokeError::Io {
-            path: dest.to_path_buf(),
-            source,
-        }),
+        Err(source) => Err(io_error(dest, source)),
     }
+}
+
+fn file_appeared_after_preflight(dest: &Path) -> UpstrokeError {
+    UpstrokeError::Refused {
+        message: format!(
+            "refusing to overwrite {}: file appeared after preflight; \
+             re-run with --force to overwrite",
+            sanitized_path(dest)
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StagedIdentity {
+    len: Option<u64>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn staged_identity_from_metadata(meta: &fs::Metadata, len: Option<u64>) -> StagedIdentity {
+    #[cfg(not(unix))]
+    let _ = meta;
+    StagedIdentity {
+        len,
+        #[cfg(unix)]
+        dev: meta.dev(),
+        #[cfg(unix)]
+        ino: meta.ino(),
+    }
+}
+
+fn verify_staged_file(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+    expected: StagedIdentity,
+    canonical_bytes: &[u8],
+) -> Result<(), UpstrokeError> {
+    if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing path {}: parent directory disappeared before publication",
+                sanitized_path(staged)
+            ),
+        });
+    }
+
+    let meta = match fs::symlink_metadata(staged) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "refusing to publish {}: staged file disappeared before publication",
+                    sanitized_path(staged)
+                ),
+            });
+        }
+        Err(source) => return Err(io_error(staged, source)),
+    };
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing to publish {}: expected a regular staged file",
+                sanitized_path(staged)
+            ),
+        });
+    }
+    if staged_identity_from_metadata(&meta, Some(meta.len())) != expected
+        || !file_matches_canonical(staged, &meta, canonical_bytes)?
+    {
+        return Err(UpstrokeError::Refused {
+            message: format!(
+                "refusing to publish {}: staged file changed before publication",
+                sanitized_path(staged)
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn staged_matches_for_cleanup(
+    staged: &Path,
+    expected: StagedIdentity,
+    canonical_bytes: Option<&[u8]>,
+) -> Result<bool, UpstrokeError> {
+    staged_matches_for_cleanup_with_policy(staged, expected, canonical_bytes, cfg!(not(unix)))
+}
+
+fn staged_matches_for_cleanup_with_policy(
+    staged: &Path,
+    expected: StagedIdentity,
+    canonical_bytes: Option<&[u8]>,
+    require_verified_bytes_without_inode: bool,
+) -> Result<bool, UpstrokeError> {
+    if require_verified_bytes_without_inode && (expected.len.is_none() || canonical_bytes.is_none())
+    {
+        return Ok(false);
+    }
+
+    let meta = match fs::symlink_metadata(staged) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(io_error(staged, source)),
+    };
+    if is_reparse_point(&meta) || !meta.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    if (meta.dev(), meta.ino()) != (expected.dev, expected.ino) {
+        return Ok(false);
+    }
+    if expected.len.is_some_and(|len| meta.len() != len) {
+        return Ok(false);
+    }
+
+    match canonical_bytes {
+        Some(bytes) => file_matches_canonical(staged, &meta, bytes),
+        None => Ok(true),
+    }
+}
+
+fn remove_verified_staged_file(
+    canonical_anchor: &Path,
+    parent_components: &[&str],
+    staged: &Path,
+    identity: Option<StagedIdentity>,
+    bytes: &[u8],
+) -> Result<(), UpstrokeError> {
+    if verify_existing_parent_dir_chain(canonical_anchor, parent_components)?.is_none() {
+        return Ok(());
+    }
+    let Some(identity) = identity else {
+        return Ok(());
+    };
+    if !staged_matches_for_cleanup(staged, identity, identity.len.map(|_| bytes))? {
+        return Ok(());
+    }
+    match fs::remove_file(staged) {
+        Ok(()) => Ok(()),
+        Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(source) => Err(fs_error("remove staged skill file", staged, source)),
+    }
+}
+
+fn publish_via_create_new(dest: &Path, bytes: &[u8]) -> Result<(), UpstrokeError> {
+    let mut file = match fs::File::create_new(dest) {
+        Ok(file) => file,
+        Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(file_appeared_after_preflight(dest));
+        }
+        Err(source) => return Err(fs_error("publish skill file", dest, source)),
+    };
+    file.write_all(bytes)
+        .map_err(|source| fs_error("publish skill file", dest, source))?;
+    file.sync_all()
+        .map_err(|source| fs_error("publish skill file", dest, source))
 }
 
 fn write_skill_file(
@@ -1023,9 +1159,8 @@ fn write_skill_file(
     )
 }
 
-/// Stages canonical bytes beside the target skill file, invokes `before_rename` with
-/// the staged file path, re-checks parent containment and leaf safety, and atomically
-/// renames the staged file into place.
+/// Stages canonical bytes beside the target and invokes `before_rename` before
+/// verifying the destination and staged file for publication.
 fn write_skill_file_with(
     canonical_anchor: &Path,
     components: &[&str],
@@ -1033,6 +1168,26 @@ fn write_skill_file_with(
     expected_existing: LeafState,
     force: bool,
     before_rename: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
+) -> Result<(), UpstrokeError> {
+    write_skill_file_with_hooks(
+        canonical_anchor,
+        components,
+        bytes,
+        expected_existing,
+        force,
+        before_rename,
+        |_, _| Ok(()),
+    )
+}
+
+fn write_skill_file_with_hooks(
+    canonical_anchor: &Path,
+    components: &[&str],
+    bytes: &[u8],
+    expected_existing: LeafState,
+    force: bool,
+    before_verify: impl FnOnce(&Path) -> Result<(), UpstrokeError>,
+    before_publish: impl FnOnce(&Path, &Path) -> Result<(), UpstrokeError>,
 ) -> Result<(), UpstrokeError> {
     let Some((leaf_name, parent_components)) = components.split_last() else {
         return Err(UpstrokeError::Refused {
@@ -1047,16 +1202,46 @@ fn write_skill_file_with(
         crate::ulid::ulid()
     ));
 
-    let mut file = fs::File::create_new(&staged)
+    let mut staged_file = fs::File::create_new(&staged)
         .map_err(|source| fs_error("stage skill file", &staged, source))?;
+    let mut staged_identity = None;
+    let write_result = (|| {
+        let initial_meta = staged_file
+            .metadata()
+            .map_err(|source| io_error(&staged, source))?;
+        staged_identity = Some(staged_identity_from_metadata(&initial_meta, None));
 
-    let publish_result = (|| -> Result<(), UpstrokeError> {
-        let write_result = file
+        staged_file
             .write_all(bytes)
-            .map_err(|source| fs_error("stage skill file", &staged, source));
-        drop(file);
-        write_result?;
-        before_rename(&staged)?;
+            .map_err(|source| fs_error("stage skill file", &staged, source))?;
+        staged_file
+            .flush()
+            .map_err(|source| fs_error("stage skill file", &staged, source))?;
+        let written_meta = staged_file
+            .metadata()
+            .map_err(|source| io_error(&staged, source))?;
+        if u64::try_from(bytes.len()) != Ok(written_meta.len()) {
+            return Err(UpstrokeError::Refused {
+                message: format!(
+                    "refusing to publish {}: staged file length differs from the intended length",
+                    sanitized_path(&staged)
+                ),
+            });
+        }
+        let identity = staged_identity_from_metadata(&written_meta, Some(written_meta.len()));
+        staged_identity = Some(identity);
+        Ok(identity)
+    })();
+
+    // Close before path operations on Windows. The Unix handle pins the inode
+    // through publication and cleanup, including when staging failed.
+    #[cfg(not(unix))]
+    drop(staged_file);
+
+    let mut staged_handled = false;
+    let publish_result = (|| -> Result<(), UpstrokeError> {
+        let identity = write_result?;
+        before_verify(&staged)?;
         verify_publish_target(
             canonical_anchor,
             parent_components,
@@ -1065,23 +1250,60 @@ fn write_skill_file_with(
             expected_existing,
             force,
         )?;
-        fs::rename(&staged, &dest).map_err(|source| fs_error("publish skill file", &dest, source))
+        verify_staged_file(
+            canonical_anchor,
+            parent_components,
+            &staged,
+            identity,
+            bytes,
+        )?;
+        before_publish(&staged, &dest)?;
+
+        let cleanup = if expected_existing == LeafState::Absent && !force {
+            match fs::hard_link(&staged, &dest) {
+                Ok(()) => {}
+                Err(source) if source.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(file_appeared_after_preflight(&dest));
+                }
+                Err(source) if source.kind() == io::ErrorKind::Unsupported => {
+                    publish_via_create_new(&dest, bytes)?;
+                }
+                Err(source) => return Err(fs_error("publish skill file", &dest, source)),
+            }
+            remove_verified_staged_file(
+                canonical_anchor,
+                parent_components,
+                &staged,
+                Some(identity),
+                bytes,
+            )
+        } else {
+            fs::rename(&staged, &dest)
+                .map_err(|source| fs_error("publish skill file", &dest, source))?;
+            Ok(())
+        };
+        // Successful publication either consumed the staged path or already
+        // attempted its verified cleanup.
+        staged_handled = true;
+        cleanup
     })();
 
-    if let Err(primary) = publish_result {
-        let cleanup = match verify_existing_parent_dir_chain(canonical_anchor, parent_components) {
-            Ok(Some(_)) => match fs::remove_file(&staged) {
-                Ok(()) => Ok(()),
-                Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(fs_error("remove staged skill file", &staged, source)),
-            },
-            Ok(None) => Ok(()),
-            Err(cleanup_err) => Err(cleanup_err),
-        };
-        return Err(primary.with_cleanup(cleanup));
-    }
-
-    Ok(())
+    let result = publish_result.map_err(|primary| {
+        if staged_handled {
+            primary
+        } else {
+            primary.with_cleanup(remove_verified_staged_file(
+                canonical_anchor,
+                parent_components,
+                &staged,
+                staged_identity,
+                bytes,
+            ))
+        }
+    });
+    #[cfg(unix)]
+    drop(staged_file);
+    result
 }
 
 fn remove_skill_file(
@@ -2022,6 +2244,103 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn error_paths_with_newlines_and_control_chars_format_single_line() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreDirectoryPermissions<'a>(&'a Path);
+
+        impl Drop for RestoreDirectoryPermissions<'_> {
+            fn drop(&mut self) {
+                fs::set_permissions(self.0, fs::Permissions::from_mode(0o755))
+                    .expect("restore scratch directory permissions");
+            }
+        }
+
+        fn assert_single_line(error: &UpstrokeError) {
+            let rendered = error.to_string();
+            assert_eq!(rendered.lines().count(), 1, "{rendered:?}");
+            assert!(!rendered.chars().any(char::is_control), "{rendered:?}");
+        }
+
+        let root = scratch("skill-error-paths");
+        for name in ["two\nlines", "controls\r\t\x1b"] {
+            let project = root.path().join(name);
+            fs::create_dir(&project).expect("create project with control characters in its path");
+            let project = fs::canonicalize(project).expect("canonical project");
+            let locations = SkillLocations {
+                home_dir: None,
+                project_dir: project.clone(),
+            };
+            {
+                let expected_path = project.join(".claude");
+                let _restore = RestoreDirectoryPermissions(&project);
+                fs::set_permissions(&project, fs::Permissions::from_mode(0o555))
+                    .expect("make project read-only");
+                let probe = project.join("creation-probe");
+                let error = match fs::create_dir(&probe) {
+                    Ok(()) => {
+                        fs::remove_dir(&probe).expect("remove successful permission probe");
+                        // Privileged runs can still check formatting directly.
+                        fs_error(
+                            "create skill directory",
+                            &expected_path,
+                            io::ErrorKind::PermissionDenied.into(),
+                        )
+                    }
+                    Err(source) => {
+                        assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+                        install(&InstallOptions {
+                            agent: AgentSelection::Claude,
+                            scope: SkillScope::Project,
+                            dry_run: false,
+                            force: false,
+                            locations: locations.clone(),
+                        })
+                        .expect_err("install must fail to create a child of the read-only project")
+                    }
+                };
+                assert!(matches!(
+                    &error,
+                    UpstrokeError::Filesystem {
+                        operation: "create skill directory",
+                        path,
+                        source,
+                    } if path == &sanitized_path_buf(&expected_path)
+                        && source.kind() == io::ErrorKind::PermissionDenied
+                ));
+                assert_single_line(&error);
+            }
+
+            let skill_path = join_components(&project, &CLAUDE_COMPONENTS);
+            let skill_dir = skill_path.parent().expect("skill directory");
+            fs::create_dir_all(skill_dir).expect("create skill directory");
+            fs::write(&skill_path, b"existing skill").expect("seed existing child for stat probe");
+            let _restore = RestoreDirectoryPermissions(skill_dir);
+            fs::set_permissions(skill_dir, fs::Permissions::from_mode(0o000))
+                .expect("deny search of the skill directory");
+            let error = match fs::symlink_metadata(&skill_path) {
+                Ok(_) => io_error(&skill_path, io::ErrorKind::PermissionDenied.into()),
+                Err(source) => {
+                    assert_eq!(source.kind(), io::ErrorKind::PermissionDenied);
+                    status(&StatusOptions {
+                        agent: AgentSelection::Claude,
+                        scope: SkillScope::Project,
+                        locations,
+                    })
+                    .expect_err("status must fail to stat a child of the inaccessible directory")
+                }
+            };
+            assert!(matches!(
+                &error,
+                UpstrokeError::Io { path, source } if path == &sanitized_path_buf(&skill_path)
+                    && source.kind() == io::ErrorKind::PermissionDenied
+            ));
+            assert_single_line(&error);
+        }
+    }
+
     #[test]
     fn install_status_uninstall_lifecycle_and_spec1_force_semantics() {
         let home = scratch("skill-lifecycle-home");
@@ -2946,7 +3265,7 @@ mod tests {
 
         fs::write(&claude_dest, b"existing-skill-v1").expect("seed existing skill");
         let mut seen_staged = None;
-        let rename_err = write_skill_file_with(
+        let missing_stage_err = write_skill_file_with(
             &canonical_anchor,
             &CLAUDE_COMPONENTS,
             &canonical,
@@ -2955,7 +3274,35 @@ mod tests {
             |staged| {
                 seen_staged = Some(staged.to_path_buf());
                 assert!(staged.is_file());
-                fs::remove_file(staged).expect("remove staged file to force rename error");
+                fs::remove_file(staged).expect("remove staged file before verification");
+                Ok(())
+            },
+        )
+        .expect_err("a missing stage must be refused before publication");
+        assert!(
+            matches!(
+                &missing_stage_err,
+                UpstrokeError::Refused { message } if message.contains("staged file disappeared")
+            ),
+            "unexpected missing-stage error: {missing_stage_err:?}"
+        );
+        assert!(!seen_staged.expect("staged path captured").exists());
+        assert!(staged_files_in(&claude_dir).is_empty());
+        assert_eq!(
+            fs::read(&claude_dest).expect("read existing skill after missing-stage refusal"),
+            b"existing-skill-v1"
+        );
+
+        let rename_err = write_skill_file_with_hooks(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::DiffersFromBundled,
+            true,
+            |_| Ok(()),
+            |staged, dest| {
+                assert_eq!(dest, claude_dest);
+                fs::remove_file(staged).expect("remove verified stage to force a rename error");
                 Ok(())
             },
         )
@@ -2970,11 +3317,233 @@ mod tests {
             ),
             "unexpected rename error: {rename_err:?}"
         );
-        assert!(!seen_staged.expect("staged path captured").exists());
         assert!(staged_files_in(&claude_dir).is_empty());
         assert_eq!(
             fs::read(&claude_dest).expect("read existing skill after rename error"),
             b"existing-skill-v1"
+        );
+    }
+
+    #[test]
+    fn install_absent_without_force_refuses_concurrent_create_via_atomic_no_replace() {
+        let root = scratch("skill-concurrent-create");
+        let canonical_anchor = fs::canonicalize(root.path()).expect("canonical anchor");
+        let canonical = canonical_skill_bytes();
+        let dest = join_components(&canonical_anchor, &CLAUDE_COMPONENTS);
+        let concurrent_bytes = b"concurrent-created-skill";
+        let link_error = write_skill_file_with_hooks(
+            &canonical_anchor,
+            &CLAUDE_COMPONENTS,
+            &canonical,
+            LeafState::Absent,
+            false,
+            |_| Ok(()),
+            |_, publish_dest| {
+                assert_eq!(publish_dest, dest);
+                fs::write(publish_dest, concurrent_bytes).expect("create competing skill");
+                Ok(())
+            },
+        )
+        .expect_err(
+            "exclusive publication must refuse a competing skill created after verification",
+        );
+        assert_eq!(
+            fs::read(&dest).expect("read competing skill"),
+            concurrent_bytes
+        );
+        assert!(staged_files_in(dest.parent().expect("skill directory")).is_empty());
+
+        let fallback_dest = canonical_anchor.join("fallback-skill.md");
+        publish_via_create_new(&fallback_dest, &canonical).expect("publish via exclusive creation");
+        assert_eq!(
+            fs::read(&fallback_dest).expect("read fallback skill"),
+            canonical
+        );
+        let fallback_error = publish_via_create_new(&fallback_dest, b"replacement bytes")
+            .expect_err("exclusive creation must refuse an existing destination");
+        assert_eq!(
+            fs::read(&fallback_dest).expect("read preserved fallback skill"),
+            canonical
+        );
+
+        for error in [link_error, fallback_error] {
+            assert!(
+                matches!(
+                    &error,
+                    UpstrokeError::Refused { message }
+                        if message.contains("file appeared after preflight")
+                            && message.contains("--force")
+                ),
+                "unexpected exclusive publication error: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn staged_source_replacement_at_publish_or_cleanup_is_refused_and_never_unlinked() {
+        fn check_substitution(
+            canonical: &[u8],
+            add_dest_conflict: bool,
+            replace: impl FnOnce(&Path),
+            assert_preserved: impl FnOnce(&Path),
+        ) {
+            let root = scratch("skill-stage-substitution");
+            let canonical_anchor = fs::canonicalize(root.path()).expect("canonical anchor");
+            let dest = join_components(&canonical_anchor, &CLAUDE_COMPONENTS);
+            let mut seen_staged = None;
+            let error = write_skill_file_with(
+                &canonical_anchor,
+                &CLAUDE_COMPONENTS,
+                canonical,
+                LeafState::Absent,
+                false,
+                |staged| {
+                    if add_dest_conflict {
+                        fs::write(&dest, b"competing skill").expect("plant a destination conflict");
+                    }
+                    fs::remove_file(staged).expect("unlink original staged file");
+                    replace(staged);
+                    seen_staged = Some(staged.to_path_buf());
+                    Ok(())
+                },
+            )
+            .expect_err("a replaced staged file must never be published");
+
+            let expected_reason = if add_dest_conflict {
+                assert_eq!(
+                    fs::read(&dest).expect("read competing skill"),
+                    b"competing skill"
+                );
+                "file appeared after preflight"
+            } else {
+                assert!(
+                    !dest.exists(),
+                    "a substituted stage must not create SKILL.md"
+                );
+                "staged file"
+            };
+            assert!(
+                matches!(&error, UpstrokeError::Refused { message } if message.contains(expected_reason)),
+                "unexpected substitution error: {error:?}"
+            );
+            assert_preserved(&seen_staged.expect("staged path captured"));
+        }
+
+        let canonical = canonical_skill_bytes();
+        check_substitution(
+            &canonical,
+            false,
+            |staged| {
+                fs::create_dir(staged).expect("substitute a directory for the stage");
+                fs::write(staged.join("replaced_stage"), b"directory marker")
+                    .expect("write marker in the substituted directory");
+            },
+            |staged| {
+                assert_eq!(
+                    fs::read(staged.join("replaced_stage"))
+                        .expect("read marker in preserved directory"),
+                    b"directory marker"
+                );
+            },
+        );
+
+        let different_bytes = vec![b'x'; canonical.len()];
+        for add_dest_conflict in [false, true] {
+            check_substitution(
+                &canonical,
+                add_dest_conflict,
+                |staged| fs::write(staged, &different_bytes).expect("substitute a different file"),
+                |staged| {
+                    assert_eq!(
+                        fs::read(staged).expect("read preserved different file"),
+                        different_bytes
+                    );
+                },
+            );
+
+            #[cfg(unix)]
+            {
+                check_substitution(
+                    &canonical,
+                    add_dest_conflict,
+                    |staged| fs::write(staged, &canonical).expect("substitute an identical file"),
+                    |staged| {
+                        assert_eq!(
+                            fs::read(staged).expect("read preserved identical file"),
+                            canonical
+                        );
+                    },
+                );
+
+                let outside = scratch("skill-stage-outside");
+                let sentinel = outside.path().join("sentinel.md");
+                fs::write(&sentinel, b"outside sentinel").expect("seed outside sentinel");
+                check_substitution(
+                    &canonical,
+                    add_dest_conflict,
+                    |staged| {
+                        std::os::unix::fs::symlink(&sentinel, staged)
+                            .expect("substitute a symlink to the outside sentinel");
+                    },
+                    |staged| {
+                        assert_eq!(
+                            fs::read_link(staged).expect("read preserved symlink"),
+                            sentinel
+                        );
+                        assert_eq!(
+                            fs::read(&sentinel).expect("read outside sentinel"),
+                            b"outside sentinel"
+                        );
+                    },
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cleanup_without_inode_preserves_unverified_early_failure_stage() {
+        let root = scratch("skill-early-failure-stage");
+        let staged = root.path().join("staged.tmp");
+        let bytes = b"staged skill\n".as_slice();
+        fs::write(&staged, bytes).expect("seed a regular staged file");
+        let meta = fs::symlink_metadata(&staged).expect("staged metadata");
+        let initial = staged_identity_from_metadata(&meta, None);
+        let verified = staged_identity_from_metadata(&meta, Some(meta.len()));
+        let wrong_len = staged_identity_from_metadata(&meta, Some(meta.len() + 1));
+
+        for (identity, contents) in [
+            (initial, None),
+            (initial, Some(bytes)),
+            (verified, None),
+            (verified, Some(b"edited skill\n".as_slice())),
+            (wrong_len, Some(bytes)),
+        ] {
+            assert!(
+                !staged_matches_for_cleanup_with_policy(&staged, identity, contents, true)
+                    .expect("check whether the staged file may be removed"),
+                "cleanup without inode identity requires matching length and contents"
+            );
+        }
+        assert!(
+            staged_matches_for_cleanup_with_policy(&staged, verified, Some(bytes), true)
+                .expect("matching length and contents permit cleanup")
+        );
+        assert_eq!(fs::read(&staged).expect("read preserved stage"), bytes);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn file_matches_canonical_rejects_mismatched_unix_inode() {
+        let root = scratch("skill-mismatched-inode");
+        let first = root.path().join("first.md");
+        let second = root.path().join("second.md");
+        let bytes = b"canonical skill\n";
+        fs::write(&first, bytes).expect("write original skill");
+        fs::write(&second, bytes).expect("write identical skill at a different inode");
+        let meta = fs::symlink_metadata(&first).expect("read original metadata");
+        assert!(
+            !file_matches_canonical(&second, &meta, bytes).expect("compare mismatched inode"),
+            "identical bytes from a different inode must not match"
         );
     }
 
@@ -3039,10 +3608,10 @@ mod tests {
             TargetOutcome::Unchanged
         );
 
-        let empty_file = project.path().join("empty-meta-fixture.md");
-        fs::write(&empty_file, b"").expect("create 0-byte fixture");
-        let stale_empty_meta = fs::symlink_metadata(&empty_file).expect("0-byte file metadata");
+        fs::write(&skill_path, b"").expect("truncate skill to capture stale metadata");
+        let stale_empty_meta = fs::symlink_metadata(&skill_path).expect("0-byte skill metadata");
         assert_eq!(stale_empty_meta.len(), 0);
+        fs::write(&skill_path, &crlf).expect("write exact-bound CRLF at the same inode");
         assert!(
             file_matches_canonical(&skill_path, &stale_empty_meta, &canonical)
                 .expect("exact CRLF bound with stale 0-byte metadata"),
