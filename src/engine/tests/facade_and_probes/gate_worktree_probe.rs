@@ -4,7 +4,6 @@
     clippy::disallowed_macros
 )]
 
-use super::super::*;
 use super::*;
 
 pub(super) fn probe_git_past_another_registrations_write(

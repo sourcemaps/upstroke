@@ -4,7 +4,6 @@
     clippy::disallowed_macros
 )]
 
-use super::super::*;
 use super::*;
 
 pub(super) fn run_a_gate_that_replaces_objects_in_its_own_fixture_passes_under_the_v1_runner() {

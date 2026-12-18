@@ -4,7 +4,6 @@
     clippy::disallowed_macros
 )]
 
-use super::super::*;
 use super::*;
 
 fn challenge_every_scope(truthful: &Path, probe: &Path) -> Vec<(&'static str, std::ffi::OsString)> {
