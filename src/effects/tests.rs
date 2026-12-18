@@ -2452,6 +2452,29 @@ fn the_container_fault_row_predicate_refuses_a_name_that_is_only_prose() {
 #[test]
 fn the_view_directory_has_one_definition_in_the_tree() {
     modules::the_view_directory_has_one_definition_in_the_tree();
+
+    let tree = scratch_dir("view-census-inventory");
+    let src = tree.path();
+    let runner = src.join("runner");
+    fs::create_dir(&runner).expect("runner fixture directory");
+    fs::write(runner.join("container.rs"), "").expect("container fixture file");
+    fs::write(runner.join("unrelated.rs"), "").expect("unrelated runner fixture file");
+
+    let base_module = PathBuf::from("runner/container.rs");
+    let expected = BTreeSet::from([base_module.clone()]);
+    assert_eq!(
+        modules::check_view_census_module_inventory(src, &expected),
+        Ok(())
+    );
+
+    fs::write(runner.join("container_fixture.rs"), "").expect("extra container fixture file");
+    assert_eq!(
+        modules::check_view_census_module_inventory(src, &expected),
+        Err(BTreeSet::from([
+            base_module,
+            PathBuf::from("runner/container_fixture.rs"),
+        ]))
+    );
 }
 
 #[test]

@@ -15,7 +15,7 @@ use super::helpers::{
 };
 
 pub(super) fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnation_by_lock() {
-    let liveness = RecordingLiveness::new();
+    let mut liveness = RecordingLiveness::new();
     let live_dir = PathBuf::from("/repo/.upstroke/runs/live");
     let dead_dir = PathBuf::from("/repo/.upstroke/runs/dead");
     liveness.set_live(&live_dir);
@@ -165,7 +165,7 @@ pub(super) fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnatio
     );
 
     let brand_new = fresh(INC_1);
-    let fresh_liveness = RecordingLiveness::new();
+    let mut fresh_liveness = RecordingLiveness::new();
     fresh_liveness.set_live(&live_dir);
     let mut own_incarnation_cells = 0;
     for (what, run_id, incarnation, run_dir, _, _) in &cells {
@@ -216,7 +216,7 @@ pub(super) fn the_owner_lock_is_probed_exactly_once_per_candidate() {
         ("held", &held, Ownership::ForeignRunLiveOwner),
         ("free", &free, Ownership::ForeignRunDeadOwner),
     ] {
-        let liveness = RecordingLiveness::new();
+        let mut liveness = RecordingLiveness::new();
         liveness.set_live(&held);
         let got = super::super::classify_ownership(
             &resume(RUN_A, INC_1),
@@ -236,7 +236,7 @@ pub(super) fn the_owner_lock_is_probed_exactly_once_per_candidate() {
 }
 
 pub(super) fn arm_two_gives_one_answer_whatever_the_incarnation_that_reaches_it() {
-    let liveness = RecordingLiveness::new();
+    let mut liveness = RecordingLiveness::new();
     let held = PathBuf::from("/repo/.upstroke/runs/held");
     let free = PathBuf::from("/repo/.upstroke/runs/free");
     liveness.set_live(&held);

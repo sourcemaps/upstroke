@@ -184,7 +184,7 @@ fn the_owner_lock_is_probed_exactly_once_per_candidate() {
 #[test]
 fn a_live_runs_dead_earlier_incarnation_is_untouched_by_a_foreign_census() {
     for owner_is_live in [true, false] {
-        let harness = Harness::new(if owner_is_live {
+        let mut harness = Harness::new(if owner_is_live {
             "crossed-live"
         } else {
             "crossed-dead"
@@ -392,7 +392,7 @@ fn orphan_reclaimed_before_slot_reset() {
 
 #[test]
 fn live_owner_untouched_while_dead_orphan_reclaimed() {
-    let harness = Harness::new("live-and-dead");
+    let mut harness = Harness::new("live-and-dead");
     let live = Owner::new(RUN_A, INC_1, REPO_KEY_A);
     let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B);
     assert_ne!(live.repo_key, dead.repo_key, "different repositories");
@@ -946,7 +946,7 @@ fn a_reclaimer_suspended_mid_sequence_converges_with_one_that_finished() {
 
 #[test]
 fn schema4_probe_container_owned_during_preflight_untouched_by_foreign_census() {
-    let harness = Harness::new("preflight-probes");
+    let mut harness = Harness::new("preflight-probes");
     let preflighting = Owner::new(RUN_A, INC_1, REPO_KEY_A).with_policy(POLICY_A);
     let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B).with_policy(POLICY_B);
     harness.liveness.set_live(&preflighting.run_dir);
@@ -1159,7 +1159,7 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
     );
 
     for (tag, run_id, incarnation, lock_held, refuses) in cells {
-        let harness = Harness::new(&format!("own-incarnation-{tag}"));
+        let mut harness = Harness::new(&format!("own-incarnation-{tag}"));
         let orphan_owner = Owner::new(RUN_B, INC_3, REPO_KEY_B);
         let orphan = seed(
             &harness.root,
@@ -1223,7 +1223,7 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
 #[test]
 fn a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_killed() {
     for (tag, incarnation) in [("own", INC_1), ("earlier", INC_2)] {
-        let harness = Harness::new(&format!("held-foreign-{tag}"));
+        let mut harness = Harness::new(&format!("held-foreign-{tag}"));
         let owner = Owner::new(RUN_C, incarnation, REPO_KEY_B);
         harness.liveness.set_live(&owner.run_dir);
         let container = seed(
@@ -1266,7 +1266,7 @@ fn a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_ki
 #[test]
 fn a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed() {
     for (tag, lock_held) in [("free", false), ("held", true)] {
-        let harness = Harness::new(&format!("dead-foreign-own-incarnation-{tag}"));
+        let mut harness = Harness::new(&format!("dead-foreign-own-incarnation-{tag}"));
         let owner = Owner::new(RUN_C, INC_1, REPO_KEY_B);
         if lock_held {
             harness.liveness.set_live(&owner.run_dir);
@@ -1769,7 +1769,7 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
     let tree = scratch("real-docker-census");
     let root = tree.path().to_path_buf();
     let (live, dead) = real_docker_census_owners();
-    let liveness = RecordingLiveness::new();
+    let mut liveness = RecordingLiveness::new();
     liveness.set_live(&live.run_dir);
 
     crate::runner::container::fake::preclean_names(
@@ -1963,7 +1963,7 @@ fn the_recorded_run_directory_distinguishes_directories_a_lossy_rendering_merged
 #[test]
 #[cfg(unix)]
 fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
-    let harness = Harness::new("hostile-run-dir-live-owner");
+    let mut harness = Harness::new("hostile-run-dir-live-owner");
     let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
     let lossy = PathBuf::from("/repo/a/.upstroke/runs/B");
     assert_ne!(real, lossy);
@@ -2014,7 +2014,7 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
 #[test]
 #[cfg(unix)]
 fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() {
-    let harness = Harness::new("hostile-run-dir-label-only");
+    let mut harness = Harness::new("hostile-run-dir-label-only");
     let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
     let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real.clone());
     harness.liveness.set_live(&real);

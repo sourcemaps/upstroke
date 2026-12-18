@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use super::super::{
     Census, CensusComplete, CensusStart, PrefixBytes, PrefixReplay, PrefixReread, PrefixSync,
@@ -86,7 +86,7 @@ impl Owner {
             run_id,
             incarnation,
             repo_key,
-            run_dir: PathBuf::from(format!("/repo/.upstroke/runs/{run_id}")),
+            run_dir: Path::new("/repo/.upstroke/runs").join(run_id),
             policy: POLICY_A,
         }
     }
@@ -120,7 +120,8 @@ impl Owner {
 
 #[derive(Debug, Default)]
 pub(super) struct RecordingLiveness {
-    live: Mutex<BTreeSet<PathBuf>>,
+    live: BTreeSet<PathBuf>,
+    // OwnerLiveness takes shared, Sync probes. Serialize appends and snapshots of their log.
     asked: Mutex<Vec<PathBuf>>,
 }
 
@@ -129,11 +130,8 @@ impl RecordingLiveness {
         Self::default()
     }
 
-    pub(super) fn set_live(&self, run_dir: &Path) {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_dir.to_path_buf());
+    pub(super) fn set_live(&mut self, run_dir: &Path) {
+        self.live.insert(run_dir.to_path_buf());
     }
 
     pub(super) fn asked(&self) -> Vec<PathBuf> {
@@ -150,10 +148,7 @@ impl OwnerLiveness for RecordingLiveness {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(public_run_dir.to_path_buf());
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(public_run_dir)
+        self.live.contains(public_run_dir)
     }
 }
 
@@ -194,7 +189,7 @@ pub(super) struct Harness {
     _tree: ScratchTree,
     pub(super) root: PathBuf,
     pub(super) trace: ContainerTrace,
-    pub(super) runtime: Arc<FakeRuntime>,
+    pub(super) runtime: FakeRuntime,
     pub(super) liveness: RecordingLiveness,
     view: DisposableDirView,
 }
@@ -207,7 +202,7 @@ impl Harness {
         Self {
             _tree: tree,
             root,
-            runtime: Arc::new(FakeRuntime::new(trace.clone())),
+            runtime: FakeRuntime::new(trace.clone()),
             liveness: RecordingLiveness::new(),
             view: DisposableDirView::new(trace.clone()),
             trace,
@@ -229,7 +224,7 @@ impl Harness {
             &Census {
                 private_root: &self.root,
                 start,
-                runtime: self.runtime.as_ref(),
+                runtime: &self.runtime,
                 liveness: &self.liveness,
                 view: &self.view,
             },

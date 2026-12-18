@@ -226,79 +226,87 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
     );
 }
 
-pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
-    fn walk_rs(dir: &Path, into: &mut Vec<PathBuf>) {
-        let entries =
-            fs::read_dir(dir).unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()));
-        let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("entry").path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
-                walk_rs(&path, into);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                into.push(path);
+pub(super) fn check_view_census_module_inventory(
+    src_root: &Path,
+    expected: &BTreeSet<PathBuf>,
+) -> Result<(), BTreeSet<PathBuf>> {
+    fn walk_rs(path: &Path, into: &mut Vec<PathBuf>) {
+        if path.is_dir() {
+            let entries = fs::read_dir(path)
+                .unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+            for entry in entries {
+                walk_rs(&entry.expect("container source entry").path(), into);
             }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            into.push(path.to_path_buf());
         }
     }
-    let src_root = repo_root().join("src");
+
+    let runner = src_root.join("runner");
     let mut raw_paths = Vec::new();
-    walk_rs(&src_root.join("runner"), &mut raw_paths);
-    let container: Vec<(PathBuf, String)> = raw_paths
+    for entry in fs::read_dir(&runner).expect("read runner source directory") {
+        let entry = entry.expect("runner source entry");
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"container")
+        {
+            walk_rs(&entry.path(), &mut raw_paths);
+        }
+    }
+    let modules: BTreeSet<_> = raw_paths
         .into_iter()
-        .filter_map(|abs| {
-            let rel = abs
-                .strip_prefix(&src_root)
+        .map(|path| {
+            path.strip_prefix(src_root)
                 .expect("under src/")
-                .to_path_buf();
-            let under_container = rel
-                .strip_prefix("runner")
-                .ok()
-                .and_then(|rest| rest.components().next())
-                .is_some_and(|first| {
-                    first
-                        .as_os_str()
-                        .as_encoded_bytes()
-                        .starts_with(b"container")
-                });
-            if !under_container {
-                return None;
-            }
-            let excluded = rel != Path::new("runner/container/fake.rs")
-                && cfg::WHOLE_FILE_TEST_MODULES
-                    .iter()
-                    .any(|module| module.as_path() == rel.as_path());
-            if excluded {
-                None
-            } else {
-                let source = fs::read_to_string(&abs).expect("read container source");
-                Some((rel, source))
-            }
+                .to_path_buf()
+        })
+        .filter(|path| {
+            path == Path::new("runner/container/fake.rs")
+                || !cfg::WHOLE_FILE_TEST_MODULES.contains(path)
         })
         .collect();
-    let modules: BTreeSet<PathBuf> = container.iter().map(|(path, _)| path.clone()).collect();
-    assert_eq!(
-        modules,
-        BTreeSet::from([
-            PathBuf::from("runner/container.rs"),
-            PathBuf::from("runner/container/census.rs"),
-            PathBuf::from("runner/container/client.rs"),
-            PathBuf::from("runner/container/codec.rs"),
-            PathBuf::from("runner/container/diagnostics.rs"),
-            PathBuf::from("runner/container/env.rs"),
-            PathBuf::from("runner/container/exec.rs"),
-            PathBuf::from("runner/container/fake.rs"),
-            PathBuf::from("runner/container/hooks.rs"),
-            PathBuf::from("runner/container/intent.rs"),
-            PathBuf::from("runner/container/intent_store.rs"),
-            PathBuf::from("runner/container/lifecycle.rs"),
-            PathBuf::from("runner/container/ops.rs"),
-            PathBuf::from("runner/container/resolve.rs"),
-            PathBuf::from("runner/container/runtime.rs"),
-            PathBuf::from("runner/container/view.rs"),
-        ]),
-        "the container substrate's production modules moved; the seam this test \
-         pins may no longer be inside the scanned set"
-    );
+    if &modules == expected {
+        Ok(())
+    } else {
+        Err(modules)
+    }
+}
+
+pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
+    let src_root = repo_root().join("src");
+    let expected = BTreeSet::from([
+        PathBuf::from("runner/container.rs"),
+        PathBuf::from("runner/container/census.rs"),
+        PathBuf::from("runner/container/client.rs"),
+        PathBuf::from("runner/container/codec.rs"),
+        PathBuf::from("runner/container/diagnostics.rs"),
+        PathBuf::from("runner/container/env.rs"),
+        PathBuf::from("runner/container/exec.rs"),
+        PathBuf::from("runner/container/fake.rs"),
+        PathBuf::from("runner/container/hooks.rs"),
+        PathBuf::from("runner/container/intent.rs"),
+        PathBuf::from("runner/container/intent_store.rs"),
+        PathBuf::from("runner/container/lifecycle.rs"),
+        PathBuf::from("runner/container/ops.rs"),
+        PathBuf::from("runner/container/resolve.rs"),
+        PathBuf::from("runner/container/runtime.rs"),
+        PathBuf::from("runner/container/view.rs"),
+    ]);
+    if let Err(modules) = check_view_census_module_inventory(&src_root, &expected) {
+        panic!(
+            "the container substrate's production modules moved; the seam this test \
+             pins may no longer be inside the scanned set. Expected {expected:?}; scanned {modules:?}"
+        );
+    }
+    let container: Vec<_> = expected
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(src_root.join(&path))
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            (path, source)
+        })
+        .collect();
 
     let mut sites = Vec::new();
     let mut located = Vec::new();
