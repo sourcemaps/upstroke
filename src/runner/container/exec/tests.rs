@@ -18,109 +18,53 @@ use crate::runner::container::runtime::{
     Liveness, RuntimeOp, Settled, StopMode,
 };
 use crate::runner::container::view::fixtures as repo;
-use crate::runner::container::{
-    DOCKER_GATED_TESTS, FakeRuntime, GitView, RecordingHooks, docker_gate, list_intents,
-};
-use crate::runner::host::{self, HostEnvironment};
+use crate::runner::container::{FakeRuntime, GitView, RecordingHooks, docker_gate, list_intents};
+use crate::runner::host;
 use crate::runner::invocation::AttemptRole;
 use crate::runner::{
-    AgentId, InvocationId, ProbeTarget, RunnerRequest, gate_request, review_request, worker_request,
+    AgentId, InvocationId, RunnerRequest, gate_request, review_request, worker_request,
 };
 use crate::topology::events::{AttemptNumber, GenerationId, ImageIdentity};
 use crate::topology::registry::TaskKey;
 
-const RUN_ID: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
-fn repo_key() -> &'static str {
-    crate::runner::container::fake::slot_repo_key()
-}
+#[cfg(unix)]
+use helpers::FIXTURE_CHILD_BOUND;
+#[cfg(target_os = "linux")]
+use helpers::LEASE_KILL_ROOT;
+use helpers::{INCARNATION_1, RUN_ID, VOLUMES, gate_id, repo_key};
+#[cfg(target_os = "linux")]
+use proc_children::children_of;
+#[cfg(target_os = "linux")]
+use proc_stat::{
+    Identified, Observed, arrived_at, calls_of, classify_stat, handoff_stub,
+    helper_reaper_candidates, pids_at, stat_of, stub_containers,
+};
+use pure_builders::{
+    CREDENTIAL_ENV_CONTROL, CREDENTIAL_ENV_IMAGE, CWD_RELATIVE_PATH, CancelAfter, EVENT_LOG_MARKER,
+    FailingView, GIT_IMAGES, IMAGE_ID, IMAGE_MARKER_VALUE, IMAGE_PATH, IMAGE_REFERENCE,
+    INCARNATION_2, MANIFEST_DIGEST, MARKER_IMAGE, OTHER_IMAGE_ID, PREFERRED_IMAGES, PROMPT_MARKER,
+    ProbeEnd, ROOM_FOR_A_SLOW_CONTAINER_START, agent_probe_id, assert_settled_and_released,
+    assert_unresolved_and_held, container_policy, discover, gated_run, hostile_bindings,
+    image_environment, naming_its_settings, no_image, prompt, real_policy,
+    removal_in_progress_diagnostic, requests, review_pass_id, settings_mounts, shell_probe_id,
+    skipped, sources, target_of, worker_id,
+};
+#[cfg(unix)]
+use pure_builders::{
+    armed_for, effective_ids, mount, reaper_spec, recorded_directory, stdout_value,
+};
+#[cfg(unix)]
+use source_scan::clippy_refuses_the_primitives_in;
+#[cfg(unix)]
+use subprocess_guards::{
+    UNRESOLVED_PROCESS_CASE, UNRESOLVED_PROCESS_ENDING, UNRESOLVED_REMOVAL_ENDING,
+    UNRESOLVED_REMOVAL_PATH, unresolved_process_in_an_owned_helper,
+    unresolved_removal_in_an_owned_helper,
+};
 
 #[test]
 fn a_container_name_is_scoped_to_its_build_slot() {
-    use crate::runner::container::fake::scoped_repo_key;
-
-    let slot2 = scoped_repo_key("/mnt/ramtarget/slot2");
-    let slot3 = scoped_repo_key("/mnt/ramtarget/slot3");
-
-    assert_ne!(
-        slot2, slot3,
-        "two build slots share a repository key, so their container names \
-         collide and each run's pre-clean kills the other's container"
-    );
-    assert_eq!(
-        slot2,
-        scoped_repo_key("/mnt/ramtarget/slot2"),
-        "the key is not stable for one slot, so a pre-clean cannot match the \
-         residue its own previous run left — the only thing it is for"
-    );
-    for (scope, key) in [
-        ("/mnt/ramtarget/slot2", &slot2),
-        ("/mnt/ramtarget/slot3", &slot3),
-        ("", &scoped_repo_key("")),
-    ] {
-        assert!(
-            key.len() == 16 && key.chars().all(|c| c.is_ascii_hexdigit()),
-            "`{scope}` derives `{key}`, which is not the sixteen hex \
-             characters `workspace_manager::REPO_KEY_HEX_CHARS` requires"
-        );
-    }
-    assert_eq!(
-        repo_key(),
-        scoped_repo_key(&std::env::var("CARGO_TARGET_DIR").unwrap_or_default()),
-        "the cached key is not this process's own scope's"
-    );
-}
-const INCARNATION_1: &str = "01KZTAAAAAAAAAAAAAAAAAAAAA";
-const INCARNATION_2: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
-const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-const OTHER_IMAGE_ID: &str =
-    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
-const IMAGE_REFERENCE: &str = "ghcr.io/example/upstroke-runner:v1";
-const MANIFEST_DIGEST: &str =
-    "sha256:3333333333333333333333333333333333333333333333333333333333333333";
-const VOLUMES: &[(&str, &str)] = &[
-    ("claude-code", "upstroke-creds-claude"),
-    ("copilot", "upstroke-creds-copilot"),
-    ("codex", "upstroke-creds-codex"),
-];
-const EVENT_LOG_MARKER: &str = "COORDINATOR-EVENT-LOG-a5f2";
-fn removal_in_progress_diagnostic(name: &str) -> String {
-    format!("Error response from daemon: removal of container {name} is already in progress")
-}
-
-const IMAGE_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-const CWD_RELATIVE_PATH: &str = "/usr/local/bin:.:/usr/bin";
-
-fn image_environment() -> ContainerEnvironment {
-    ContainerEnvironment::from_image(
-        [
-            ("PATH", IMAGE_PATH),
-            ("HOME", "/root"),
-            ("UPSTROKE_IMAGE_MARKER", IMAGE_MARKER_VALUE),
-        ]
-        .into_iter()
-        .map(|(key, value)| (key.to_owned(), value.to_owned()))
-        .collect(),
-    )
-}
-
-fn container_policy() -> RunnerPolicy {
-    RunnerPolicy {
-        kind: RunnerKind::Container,
-        policy: RunnerContract::ContainerV1,
-        image: Some(ImageIdentity {
-            reference: IMAGE_REFERENCE.to_owned(),
-            id: IMAGE_ID.to_owned(),
-            digest: Some(MANIFEST_DIGEST.to_owned()),
-        }),
-        credential_volumes: Some(
-            VOLUMES
-                .iter()
-                .map(|(agent, volume)| ((*agent).to_owned(), (*volume).to_owned()))
-                .collect(),
-        ),
-        mounts: Vec::new(),
-    }
+    confinement_and_env::a_container_name_is_scoped_to_its_build_slot();
 }
 
 #[derive(Debug)]
@@ -342,9 +286,6 @@ impl Layout {
 
 #[cfg(unix)]
 const FIXTURE_ROOT: &str = "UPSTROKE_TEST_EXEC_FIXTURE_ROOT";
-
-#[cfg(unix)]
-const FIXTURE_CHILD_BOUND: Duration = Duration::from_secs(120);
 
 #[cfg(unix)]
 #[test]
@@ -971,109 +912,6 @@ fn a_container_the_runtime_cannot_confirm_stopped_keeps_its_mounted_git_view_and
     assert!(!view.exists() && !intent.exists());
 }
 
-fn worker_id(ordinal: u32) -> InvocationId {
-    InvocationId::attempt(
-        TaskKey(0),
-        GenerationId(0),
-        AttemptNumber(1),
-        AttemptRole::Worker,
-        ordinal,
-    )
-}
-
-fn gate_id(ordinal: u32) -> InvocationId {
-    InvocationId::attempt(
-        TaskKey(0),
-        GenerationId(0),
-        AttemptNumber(1),
-        AttemptRole::Gate(ordinal),
-        0,
-    )
-}
-
-fn shell_probe_id() -> InvocationId {
-    InvocationId::probe(ProbeTarget::Shell, 0).expect("the shell probe identity")
-}
-
-fn agent_probe_id(agent: &str) -> InvocationId {
-    InvocationId::probe(ProbeTarget::Agent(AgentId::new(agent)), 0)
-        .expect("an agent probe identity")
-}
-
-fn requests(workspace: &Path) -> Vec<RunnerRequest> {
-    let claude = AgentId::new("claude-code");
-    let spec = ShellKind::Sh.spec("exit 0");
-    vec![
-        crate::agent::probe_request("claude-code", spec.clone(), 0, Duration::from_secs(10))
-            .expect("an agent probe request"),
-        host::shell_probe_request(ShellKind::Sh, workspace.to_path_buf(), shell_probe_id()),
-        worker_request(
-            spec.clone(),
-            workspace.to_path_buf(),
-            claude.clone(),
-            Duration::from_secs(10),
-            worker_id(0),
-        ),
-        gate_request(
-            spec.clone(),
-            workspace.to_path_buf(),
-            Duration::from_secs(10),
-            gate_id(0),
-        ),
-        review_request(
-            spec,
-            workspace.to_path_buf(),
-            claude,
-            Duration::from_secs(10),
-            InvocationId::attempt(
-                TaskKey(0),
-                GenerationId(0),
-                AttemptNumber(1),
-                AttemptRole::ReviewPass(0),
-                0,
-            ),
-        ),
-    ]
-}
-
-fn hostile_bindings(workspace: &Path) -> Vec<RunnerRequest> {
-    let claude = AgentId::new("claude-code");
-    vec![
-        RunnerRequest {
-            command: ShellKind::Sh.spec("cargo test"),
-            workspace: workspace.to_path_buf(),
-            role: ExecutionRole::Gate,
-            timeout: Duration::from_secs(10),
-            agent: Some(claude.clone()),
-            invocation: gate_id(7),
-            credential_profile: None,
-        },
-        RunnerRequest {
-            command: ShellKind::Sh.spec("exit 0"),
-            workspace: workspace.to_path_buf(),
-            role: ExecutionRole::Probe(ProbeTarget::Shell),
-            timeout: Duration::from_secs(10),
-            agent: Some(claude),
-            invocation: shell_probe_id(),
-            credential_profile: None,
-        },
-    ]
-}
-
-fn sources(mounts: &[Mount]) -> Vec<PathBuf> {
-    mounts
-        .iter()
-        .filter_map(|mount| match mount {
-            Mount::Path { source, .. } => Some(source.clone()),
-            Mount::Volume { .. } | Mount::Tmpfs { .. } => None,
-        })
-        .collect()
-}
-
-fn target_of<'a>(mounts: &'a [Mount], target: &str) -> Option<&'a Mount> {
-    mounts.iter().find(|mount| mount.target() == target)
-}
-
 #[test]
 fn the_view_path_the_census_prunes_is_the_one_the_invocation_mounts() {
     let fixture = Fixture::new("view-path-convention", true);
@@ -1209,24 +1047,6 @@ fn the_mount_set_is_the_roles_own_and_reaches_nothing_of_the_coordinators() {
     assert_eq!(Withheld::ALL.len(), 4);
 }
 
-fn review_pass_id() -> InvocationId {
-    InvocationId::attempt(
-        TaskKey(0),
-        GenerationId(0),
-        AttemptNumber(1),
-        AttemptRole::ReviewPass(0),
-        0,
-    )
-}
-
-fn naming_its_settings(own: &Path) -> crate::runner::CommandSpec {
-    crate::runner::CommandSpec::new("claude")
-        .arg("-p")
-        .arg("--settings")
-        .arg(own.to_string_lossy().into_owned())
-        .settings_file(Some(own.to_path_buf()))
-}
-
 fn materialized_settings(fixture: &Fixture) -> (PathBuf, PathBuf) {
     let settings = fixture.paths.settings();
     let worker = settings.join("t1-1.json");
@@ -1235,13 +1055,6 @@ fn materialized_settings(fixture: &Fixture) -> (PathBuf, PathBuf) {
         std::fs::write(file, "{\"permissions\":{}}\n").expect("a materialized settings file");
     }
     (worker, reviewer)
-}
-
-fn settings_mounts(mounts: &[Mount]) -> Vec<&Mount> {
-    mounts
-        .iter()
-        .filter(|mount| mount.target().starts_with(BoundaryLayout::DEFAULT_SETTINGS))
-        .collect()
 }
 
 #[test]
@@ -1567,31 +1380,6 @@ fn the_container_runner_refuses_a_request_carrying_a_credential_profile_before_s
     }
 }
 
-#[cfg(target_os = "linux")]
-fn effective_ids() -> ContainerUser {
-    let status = std::fs::read_to_string("/proc/self/status").expect("this process's status");
-    let effective = |key: &str| -> u32 {
-        status
-            .lines()
-            .find_map(|line| line.strip_prefix(key))
-            .and_then(|ids| ids.split_whitespace().nth(1))
-            .and_then(|id| id.parse().ok())
-            .unwrap_or_else(|| panic!("no effective id after `{key}` in {status}"))
-    };
-    ContainerUser {
-        uid: effective("Uid:"),
-        gid: effective("Gid:"),
-    }
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn effective_ids() -> ContainerUser {
-    // SAFETY: `geteuid` and `getegid` take no arguments, read no memory of
-    // this process's, and always succeed (POSIX.1-2008).
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    ContainerUser { uid, gid }
-}
-
 #[cfg(unix)]
 #[test]
 fn every_container_is_created_as_the_coordinators_user() {
@@ -1652,20 +1440,6 @@ fn every_container_keeps_the_images_user_off_unix() {
             request.role
         );
     }
-}
-
-const PROMPT_MARKER: &str = "PROMPT-MARKER-91f3";
-
-fn prompt(tag: &str, bytes: usize) -> Vec<u8> {
-    let mut payload = format!("{PROMPT_MARKER} {tag}\n").into_bytes();
-    let mut state: u32 = 0x9e37_79b9;
-    while payload.len() < bytes {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        payload.push(state.to_le_bytes()[0]);
-    }
-    payload
 }
 
 #[test]
@@ -2066,23 +1840,6 @@ fn a_recorded_policy_whose_targets_a_fresh_run_refuses_starts_no_container() {
     assert!(fixture.runtime.fake().container_names().is_empty());
 }
 
-/// A directory as selection records a mount source (`resolve_source`): its
-/// canonical spelling, and the identity of the object that spelling names.
-#[cfg(unix)]
-fn recorded_directory(path: &Path) -> (String, crate::topology::events::MountSourceIdentity) {
-    use std::os::unix::fs::MetadataExt as _;
-    let canonical = std::fs::canonicalize(path).expect("the directory resolves");
-    let metadata = std::fs::metadata(&canonical).expect("the directory");
-    (
-        canonical.to_str().expect("utf-8").to_owned(),
-        crate::topology::events::MountSourceIdentity::Unix {
-            kind: crate::topology::events::MountSourceKind::Directory,
-            device: metadata.dev(),
-            inode: metadata.ino(),
-        },
-    )
-}
-
 /// The order of the plan's two guards on a recorded mount: a record whose
 /// source is spelled through a link is refused by the recheck as rebound before
 /// any exclusion is consulted, and the canonical record of the same directory
@@ -2185,59 +1942,7 @@ fn a_recorded_mount_inside_the_common_directory_the_runner_is_given_refuses_the_
 
 #[test]
 fn a_configured_mount_that_lies_inside_a_withheld_directory_is_refused_and_a_roles_own_is_not() {
-    let tree = repo::scratch("configured-confinement");
-    let root = tree.path();
-    let repo_dir = root.join("repo");
-    let git_dir = repo_dir.join(".git");
-    let relocated = root.join("relocated");
-    let common = relocated.join("common");
-    let identity = RunIdentity {
-        private_root: root.join("private"),
-        run_id: RUN_ID.to_owned(),
-        run_dir: root.join("public"),
-        incarnation: INCARNATION_1.to_owned(),
-        repo_key: repo_key().to_owned(),
-    };
-    let confinement = Confinement::of_run(
-        &identity,
-        &repo_dir,
-        RepositoryGit {
-            git_dir: &git_dir,
-            common_dir: &common,
-        },
-    );
-    let mount = |source: PathBuf| Mount::Path {
-        source,
-        target: "/data".to_owned(),
-        read_only: false,
-    };
-    for (relation, source, own_rule_refuses) in [
-        ("is", common.clone(), true),
-        ("contains", relocated.clone(), true),
-        ("lies inside", common.join("refs"), false),
-    ] {
-        let mounted = [mount(source)];
-        let found = confinement.configured_violations(&mounted);
-        let [only] = found.as_slice() else {
-            panic!("`{relation}`: one configured violation, of the common directory: {found:?}");
-        };
-        assert!(
-            only.contains(&format!("{relation} `{}`", common.display()))
-                && only.contains(Withheld::AuthoritativeGit.passage()),
-            "`{relation}`: {only}"
-        );
-        assert_eq!(
-            !confinement.violations(&mounted).is_empty(),
-            own_rule_refuses,
-            "`{relation}`: the rule for a role's own mounts is unchanged, one-directional"
-        );
-    }
-    let beside = [mount(root.join("shared"))];
-    assert!(
-        confinement.configured_violations(&beside).is_empty()
-            && confinement.violations(&beside).is_empty(),
-        "a directory beside every withheld path is no violation"
-    );
+    confinement_and_env::a_configured_mount_that_lies_inside_a_withheld_directory_is_refused_and_a_roles_own_is_not();
 }
 
 #[cfg(unix)]
@@ -2985,141 +2690,7 @@ fn probe_and_execution_compose_through_one_code_path() {
 
 #[test]
 fn host_and_container_compose_the_same_environment_for_every_role() {
-    let base: Vec<(String, String)> = [
-        ("PATH", "/usr/local/bin:/usr/bin:/bin"),
-        ("HOME", "/root"),
-        ("LANG", "C.UTF-8"),
-        ("CLAUDE_CONFIG_DIR", "/host/claude"),
-        ("UPSTROKE_SHARED", "shared"),
-    ]
-    .into_iter()
-    .map(|(key, value)| (key.to_owned(), value.to_owned()))
-    .collect();
-    let host_base: Vec<(std::ffi::OsString, std::ffi::OsString)> = base
-        .iter()
-        .map(|(key, value)| (key.into(), value.into()))
-        .collect();
-    let host_env = HostEnvironment::with_base(host_base, super::super::env::CONTAINER_KEY_CASE);
-    let container_env =
-        ContainerEnvironment::with_base(base.clone(), super::super::env::CONTAINER_KEY_CASE);
-    let volumes: BTreeMap<String, String> = VOLUMES
-        .iter()
-        .map(|(agent, volume)| ((*agent).to_owned(), (*volume).to_owned()))
-        .collect();
-    let layout = BoundaryLayout::new();
-    let overlay = vec![
-        ("UPSTROKE_OVERLAY".to_owned(), "1".to_owned()),
-        ("LANG".to_owned(), "en_GB.UTF-8".to_owned()),
-    ];
-
-    let mut supplied_locations = 0_usize;
-    let mut rows = 0_usize;
-    for role in ExecutionRole::all() {
-        let agent = match &role {
-            ExecutionRole::Probe(ProbeTarget::Agent(agent)) => Some(agent.clone()),
-            ExecutionRole::Implement | ExecutionRole::Review => Some(AgentId::new("claude-code")),
-            ExecutionRole::Gate | ExecutionRole::Probe(ProbeTarget::Shell) => None,
-        };
-        let scope = RoleScope {
-            role: &role,
-            agent: agent.as_ref(),
-            volumes: &volumes,
-            layout: &layout,
-        };
-        let mut host_composed: BTreeMap<String, String> = host_env
-            .compose(&role, agent.as_ref(), None, &overlay)
-            .expect("the host composes")
-            .into_iter()
-            .map(|(key, value)| {
-                (
-                    key.to_string_lossy().into_owned(),
-                    value.to_string_lossy().into_owned(),
-                )
-            })
-            .collect();
-        // The one key the two boundaries compose by different mechanisms since PR12's Q2:
-        // this host environment's default object graph (`Recorded`) disables replacements
-        // with the process-wide variable, and the container states the same policy in the
-        // role's projected view config instead, so that other repositories keep theirs.
-        // Named and checked here rather than compared.
-        assert_eq!(
-            host_composed
-                .remove(crate::workspace_manager::NO_REPLACEMENT_OBJECTS.0)
-                .as_deref(),
-            Some(crate::workspace_manager::NO_REPLACEMENT_OBJECTS.1),
-            "{role}: the host's default object graph composes the process-wide variable"
-        );
-        let container_composed: BTreeMap<String, String> = container_env
-            .compose(&scope, &overlay)
-            .expect("the container composes")
-            .into_iter()
-            .collect();
-        assert!(
-            !container_composed.contains_key(crate::workspace_manager::NO_REPLACEMENT_OBJECTS.0),
-            "{role}: the container composed a process-wide replacement setting"
-        );
-
-        let withheld: BTreeMap<String, String> = container_env
-            .withheld_credential_locations(&scope)
-            .into_iter()
-            .collect();
-        for (key, value) in &withheld {
-            assert_eq!(value, "", "{role}: `{key}` is withheld with a value");
-            assert!(
-                !host_composed.contains_key(key),
-                "{role}: the host supplies `{key}`, so the container must not withhold it"
-            );
-            assert_eq!(
-                container_composed.get(key).map(String::as_str),
-                Some(""),
-                "{role}: `{key}` is withheld and is not in the composed vector, so the \
-                 image's own value reaches the container"
-            );
-        }
-        let container_supplied: Vec<&String> = container_composed
-            .keys()
-            .filter(|key| !withheld.contains_key(*key))
-            .collect();
-        assert_eq!(
-            host_composed.keys().collect::<Vec<_>>(),
-            container_supplied,
-            "{role}: the two runners composed different key sets"
-        );
-        let location = agent.as_ref().and_then(host::credential_location);
-        for (key, host_value) in &host_composed {
-            let container_value = &container_composed[key];
-            if Some(key.as_str()) == location {
-                assert_eq!(host_value, "/host/claude");
-                assert_eq!(
-                    container_value,
-                    &layout.credentials(agent.as_ref().expect("an agent")),
-                    "{role}: the container named a location that is not its own"
-                );
-                supplied_locations += 1;
-            } else {
-                assert_eq!(
-                    host_value, container_value,
-                    "{role}: `{key}` composed differently"
-                );
-            }
-        }
-        for reserved in host::reserved_keys() {
-            let bad = vec![(reserved.to_owned(), "x".to_owned())];
-            host_env
-                .compose(&role, agent.as_ref(), None, &bad)
-                .expect_err("the host refuses");
-            container_env
-                .compose(&scope, &bad)
-                .expect_err("and so does the container");
-        }
-        rows += 1;
-    }
-    assert_eq!(rows, 5, "all five roles, both probe targets");
-    assert_eq!(
-        supplied_locations, 3,
-        "implement, review and the agent probe get a location at both boundaries"
-    );
-    assert!(base.iter().any(|(key, _)| key == "CLAUDE_CONFIG_DIR"));
+    confinement_and_env::host_and_container_compose_the_same_environment_for_every_role();
 }
 
 #[test]
@@ -3454,38 +3025,6 @@ fn a_credential_volume_is_never_created_or_pruned_by_any_disposition() {
     }
 }
 
-fn container_subtree_production_regions() -> (Vec<(String, String)>, BTreeSet<String>) {
-    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("runner");
-    let funnel = std::fs::read_to_string(dir.join("container.rs")).expect("the funnel");
-    let declarations = crate::effects::blank_comments(&crate::effects::production_region(&funnel));
-    let mut regions = vec![("container.rs".to_owned(), declarations.clone())];
-    let mut excluded = BTreeSet::new();
-    let mut names: Vec<String> = std::fs::read_dir(dir.join("container"))
-        .expect("the container subtree")
-        .map(|entry| entry.expect("an entry").file_name())
-        .filter_map(|name| {
-            let name = name.to_string_lossy().into_owned();
-            name.ends_with(".rs").then_some(name)
-        })
-        .collect();
-    names.sort();
-    for name in names {
-        let stem = name.trim_end_matches(".rs");
-        if !declarations.contains(&format!("mod {stem};")) {
-            excluded.insert(name);
-            continue;
-        }
-        let source = std::fs::read_to_string(dir.join("container").join(&name)).expect("a module");
-        regions.push((
-            name,
-            crate::effects::blank_comments(&crate::effects::production_region(&source)),
-        ));
-    }
-    (regions, excluded)
-}
-
 #[test]
 fn a_launch_that_fails_after_a_committed_effect_still_releases_everything() {
     use crate::topology::effects::{EffectSiteId, HookPhase};
@@ -3817,207 +3356,12 @@ fn every_at_run_end_outcome_is_driven_through_its_mechanism_and_the_ledgers_bala
 
 #[test]
 fn every_physical_resource_of_a_container_invocation_maps_to_exactly_one_row() {
-    const RESOURCES: &[(&str, &str, &str, &str)] = &[
-        (
-            "the running container and its labels",
-            "R26",
-            "released",
-            "Container.Stop + Container.Remove",
-        ),
-        (
-            "the published `<name>.intent` record",
-            "R26",
-            "released",
-            "Container.RemoveIntent",
-        ),
-        (
-            "the staged `<name>.intent.tmp` half",
-            "R26",
-            "released",
-            "Container.RemoveIntent, reached by the census's staged sweep",
-        ),
-        (
-            "the anonymous volume an image's VOLUME declaration creates",
-            "R26",
-            "released",
-            "Container.Remove, which issues `rm --force --volumes`",
-        ),
-        (
-            "the disposable Git view directory",
-            "R19",
-            "pruned",
-            "Container.UnmountGitView",
-        ),
-        (
-            "the per-agent credential volume",
-            "R20",
-            "persistent_output",
-            "nothing: never created or pruned by a run",
-        ),
-    ];
-
-    let rows: BTreeSet<&str> = RESOURCES.iter().map(|(_, row, ..)| *row).collect();
-    assert_eq!(
-        rows,
-        BTreeSet::from(["R19", "R20", "R26"]),
-        "a container invocation's resources map outside the three rows this slice owns"
-    );
-    let names: BTreeSet<&str> = RESOURCES.iter().map(|(name, ..)| *name).collect();
-    assert_eq!(
-        names.len(),
-        RESOURCES.len(),
-        "two rows name the same resource, so the inventory overlaps"
-    );
-
-    let mut by_row: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-    for (_, row, class, _) in RESOURCES {
-        by_row.entry(row).or_default().insert(class);
-    }
-    for (row, classes) in &by_row {
-        assert_eq!(
-            classes.len(),
-            1,
-            "`{row}` holds resources of {classes:?}, so it is not one accounting class"
-        );
-    }
-    assert_eq!(by_row["R19"], BTreeSet::from(["pruned"]));
-    assert_eq!(by_row["R20"], BTreeSet::from(["persistent_output"]));
-    assert_eq!(by_row["R26"], BTreeSet::from(["released"]));
-    for (_, _, class, _) in RESOURCES {
-        assert!(
-            [
-                "released",
-                "consumed",
-                "persistent_output",
-                "pruned",
-                "resumably_open"
-            ]
-            .contains(class),
-            "`{class}` is not one of the five accounting classes"
-        );
-    }
-
-    let undisposed: Vec<&str> = RESOURCES
-        .iter()
-        .filter(|(_, _, _, by)| by.starts_with("nothing"))
-        .map(|(name, ..)| *name)
-        .collect();
-    assert_eq!(
-        undisposed,
-        vec!["the per-agent credential volume"],
-        "a resource other than R20 has nothing that releases it, or R20 acquired one"
-    );
-
-    let site_names: BTreeSet<&str> = ContainerSite::ALL.iter().map(|site| site.name()).collect();
-    let mut named = 0_usize;
-    for (resource, _, _, by) in RESOURCES {
-        for word in by.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
-            let Some(site) = word.strip_prefix("Container.") else {
-                continue;
-            };
-            assert!(
-                site_names.contains(site),
-                "`{resource}` is disposed of at `Container.{site}`, which is not one of the \
-                 frozen eight sites"
-            );
-            named += 1;
-        }
-    }
-    assert!(named >= 4, "the disposers name no sites at all");
+    resource_and_gate_censuses::every_physical_resource_of_a_container_invocation_maps_to_exactly_one_row();
 }
 
 #[test]
 fn the_container_subtree_can_only_inspect_a_volume() {
-    let (regions, excluded) = container_subtree_production_regions();
-
-    let files: BTreeSet<&str> = regions.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(
-        files,
-        [
-            "container.rs",
-            "census.rs",
-            "client.rs",
-            "codec.rs",
-            "diagnostics.rs",
-            "env.rs",
-            "exec.rs",
-            "hooks.rs",
-            "intent.rs",
-            "intent_store.rs",
-            "lifecycle.rs",
-            "ops.rs",
-            "resolve.rs",
-            "runtime.rs",
-            "view.rs",
-        ]
-        .into_iter()
-        .collect::<BTreeSet<_>>(),
-        "the domain of the R20 vocabulary census moved. Every production module of the \
-         container subtree must be in it: `PR6-ACCT-002` measured this census reading \
-         `container.rs` alone and reporting on seven files, because the sources were \
-         concatenated and cut at the FIRST `#[cfg(test)]`"
-    );
-    assert_eq!(
-        excluded,
-        ["fake.rs", "tests.rs"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>(),
-        "a file of this subtree is neither declared above `container.rs`'s `#[cfg(test)]` cut \
-         (production, in the domain) nor below it (test-only, excluded), so nothing decides \
-         which it is"
-    );
-    for (name, production) in &regions {
-        assert!(
-            production.len() > 2_000,
-            "`{name}`'s production region is {} bytes, so the census below is measuring \
-             almost nothing of it — this is `PR5-R1-CFG-TEST-SHRINKS-THE-DOMAIN`",
-            production.len()
-        );
-    }
-    let joined: String = regions
-        .iter()
-        .map(|(_, production)| production.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    assert_eq!(
-        joined.matches("\"volume\",").count(),
-        1,
-        "the `docker volume` census is measuring nothing"
-    );
-    assert!(joined.contains("\"inspect\""));
-    for mutating in ["\"create\", ", "volume rm", "volume prune", "\"prune\""] {
-        assert_eq!(
-            joined.matches(mutating).count(),
-            0,
-            "the container subtree names `{mutating}`, so a run could create or prune a volume"
-        );
-    }
-
-    let funnel = &regions
-        .iter()
-        .find(|(name, _)| name == "ops.rs")
-        .expect("the container-ops funnel")
-        .1;
-    assert!(
-        funnel.contains("fn expect_mounted_volumes_present"),
-        "the create-time volume guard is gone, so `docker create` can create an R20 volume \
-         without this subtree naming `volume create` at all"
-    );
-    assert_eq!(
-        funnel.matches("expect_mounted_volumes_present").count(),
-        2,
-        "the guard must be defined and called exactly once"
-    );
-
-    let seam = &regions
-        .iter()
-        .find(|(name, _)| name == "runtime.rs")
-        .expect("the seam")
-        .1;
-    assert_eq!(seam.matches("fn volume").count(), 1, "one volume method");
-    assert!(seam.contains("fn volume_present(&self, name: &str) -> Result<bool, RuntimeError>"));
+    resource_and_gate_censuses::the_container_subtree_can_only_inspect_a_volume();
 }
 
 #[test]
@@ -4067,21 +3411,6 @@ impl GitView for IntentPeek {
 
     fn discard(&self, path: &Path) -> Result<(), UpstrokeError> {
         self.inner.discard(path)
-    }
-}
-
-#[derive(Debug, Default)]
-struct FailingView;
-
-impl GitView for FailingView {
-    fn materialize(&self, request: &GitViewRequest) -> Result<PathBuf, UpstrokeError> {
-        Err(UpstrokeError::Refused {
-            message: format!("VIEW-REFUSED for {}", request.path.display()),
-        })
-    }
-
-    fn discard(&self, _path: &Path) -> Result<(), UpstrokeError> {
-        Ok(())
     }
 }
 
@@ -4795,67 +4124,6 @@ fn every_role_gets_a_read_only_root_and_one_ephemeral_scratch_mount() {
     assert_eq!(rows, 5);
 }
 
-const PREFERRED_IMAGES: &[&str] = &[
-    "upstroke-test/git:v1",
-    "alpine:3.20",
-    "busybox:latest",
-    "debian:stable-slim",
-];
-
-const GIT_IMAGES: &[&str] = &["upstroke-test/git:v1"];
-
-const MARKER_IMAGE: &str = "upstroke-test/git:v1";
-const IMAGE_MARKER_VALUE: &str = "image-environment-v1";
-
-const CREDENTIAL_ENV_IMAGE: &str = "upstroke-test/credenv:v1";
-
-const CREDENTIAL_ENV_CONTROL: (&str, &str) = ("GH_CONFIG_DIR", "/image/gh");
-
-const ROOM_FOR_A_SLOW_CONTAINER_START: Duration = Duration::from_secs(30);
-
-fn skipped(reason: &str) {
-    use crate::runner::container::fake::{absent_reason, processes_out_of_sight_reason};
-    assert!(
-        [absent_reason(), processes_out_of_sight_reason()].contains(&reason.to_owned()),
-        "a Docker-gated test skipped for a reason the gate does not know about: {reason}"
-    );
-}
-
-fn no_image(reason: &str) {
-    assert!(reason.contains("never pull"), "{reason}");
-    assert!(
-        std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
-        "{} is set and a gated test found no usable image: {reason}",
-        crate::runner::container::fake::REQUIRE_DOCKER
-    );
-}
-
-fn discover(docker: &dyn ContainerRuntime, preferred: &[&str]) -> Result<(String, String), String> {
-    for reference in preferred {
-        if let Ok(Some(found)) = docker.image_by_reference(reference) {
-            return Ok(((*reference).to_owned(), found.id));
-        }
-    }
-    Err(format!(
-        "the container runtime holds none of {preferred:?} and these tests never pull \
-         (non_goals[1])"
-    ))
-}
-
-fn real_policy(image_id: &str) -> RunnerPolicy {
-    RunnerPolicy {
-        kind: RunnerKind::Container,
-        policy: RunnerContract::ContainerV1,
-        image: Some(ImageIdentity {
-            reference: "discovered-locally".to_owned(),
-            id: image_id.to_owned(),
-            digest: None,
-        }),
-        credential_volumes: None,
-        mounts: Vec::new(),
-    }
-}
-
 fn image_environment_of(
     docker: &crate::runner::container::DockerCli,
     image_id: &str,
@@ -4910,34 +4178,6 @@ fn real_identity(root: &Path, repo: &Path, run_id: &str) -> RunIdentity {
         incarnation: INCARNATION_1.to_owned(),
         repo_key: repo_key().to_owned(),
     }
-}
-
-const GATED_RUNS: &[(&str, &str)] = &[
-    ("env", "01KZGATEDA000000000000000A"),
-    ("readonly", "01KZGATEDB000000000000000B"),
-    ("confine", "01KZGATEDC000000000000000C"),
-    ("gitview", "01KZGATEDD000000000000000D"),
-    ("parity", "01KZGATEDE000000000000000E"),
-    ("outside", "01KZR1GATED000000000000001"),
-    ("daemonspec", "01KZR1GATED000000000000002"),
-    ("shadow", "01KZR1GATED000000000000003"),
-    ("credenv", "01KZR3BGATED00000000000001"),
-    ("descendant", "01KZR3BGATED00000000000002"),
-    ("settings", "01KZP12GATED00000000000001"),
-    ("user", "01KZP12GATED00000000000002"),
-    ("stdin", "01KZP12GATED00000000000003"),
-    ("mountro", "01KZP12GATED00000000000004"),
-    ("mountrw", "01KZP12GATED00000000000005"),
-    ("mountresume", "01KZP12GATED00000000000006"),
-    ("slowstart", "01KZCFGATED000000000000001"),
-];
-
-fn gated_run(tag: &str) -> &'static str {
-    GATED_RUNS
-        .iter()
-        .find(|(name, _)| *name == tag)
-        .map(|(_, run)| *run)
-        .unwrap_or_else(|| panic!("`{tag}` has no gated run id"))
 }
 
 struct LeaveNoResidue {
@@ -6524,92 +5764,17 @@ fn real_docker_a_container_contains_a_daemonised_descendant() {
 
 #[test]
 fn real_docker_a_container_descendant_test_is_gated_to_linux() {
-    const GUARDED: &str = "real_docker_a_container_contains_a_daemonised_descendant";
-    let source = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("runner")
-            .join("container")
-            .join("exec")
-            .join("tests.rs"),
-    )
-    .expect("read this module");
-    let attributes = attributes_of_test(&source, GUARDED);
-    assert!(
-        attributes.contains(&"#[cfg(target_os = \"linux\")]"),
-        "`{GUARDED}` finds its container's processes through the host's own `/proc`, which a \
-         Docker Desktop or Lima host on macOS does not have, so anywhere but Linux it fails \
-         after its invocation instead of observing anything; its attributes are \
-         {attributes:?} (`PR366-MACOS-PROC-SAMPLER`)"
-    );
-}
-
-/// The attribute lines directly above `fn {name}() {` in `source`, nearest
-/// first, each with its trailing whitespace removed so that a CRLF checkout
-/// (the Windows guest's) reads the same as an LF one: `str::lines` keeps the
-/// `\r` of the last line, because `source[..at]` ends before its `\n`.
-///
-/// The signature and the attribute lines are found in `source` with its
-/// comments and literals blanked (`PR366-CFG-SCAN-LITERAL-SPOOF`), so a
-/// Linux-gated copy of the signature in a block comment or a raw string above
-/// the function cannot stand in for it. The blanker keeps every byte where it
-/// was and every `\n`, so each line it yields is read back from `source` at
-/// the same offsets: the blanked one spells `"linux"` as spaces.
-fn attributes_of_test<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
-    let blanked = crate::effects::blank_comments_and_strings(source);
-    let signature = format!("\nfn {name}() {{");
-    let at = blanked
-        .find(&signature)
-        .unwrap_or_else(|| panic!("`{name}` is not a test here"));
-    blanked[..at]
-        .lines()
-        .rev()
-        .zip(source[..at].lines().rev())
-        .take_while(|(code, _)| code.trim_end().starts_with("#["))
-        .map(|(_, line)| line.trim_end())
-        .collect()
+    resource_and_gate_censuses::real_docker_a_container_descendant_test_is_gated_to_linux();
 }
 
 #[test]
 fn real_docker_a_container_descendant_gate_reads_lf_and_crlf_alike() {
-    let lf = "}\n\n#[test]\n#[cfg(target_os = \"linux\")]\nfn guarded() {\n}\n";
-    let crlf = lf.replace('\n', "\r\n");
-    assert!(crlf.contains("\r\n#[cfg"), "the CRLF fragment is not CRLF");
-    for source in [lf, crlf.as_str()] {
-        assert_eq!(
-            attributes_of_test(source, "guarded"),
-            ["#[cfg(target_os = \"linux\")]", "#[test]"],
-            "the attributes of {source:?}"
-        );
-    }
+    resource_and_gate_censuses::real_docker_a_container_descendant_gate_reads_lf_and_crlf_alike();
 }
 
 #[test]
 fn real_docker_a_container_descendant_gate_reads_past_a_decoy_in_a_comment_or_a_raw_string() {
-    let decoy = "#[test]\n#[cfg(target_os = \"linux\")]\nfn guarded() {\n}\n";
-    let real = "\n#[test]\n#[cfg(unix)]\nfn guarded() {\n}\n";
-    let in_a_comment = format!("/*\n{decoy}*/\n{real}");
-    let in_a_raw_string = format!("const EXAMPLE: &str = r#\"\n{decoy}\"#;\n{real}");
-    for lf in [in_a_comment, in_a_raw_string] {
-        let crlf = lf.replace('\n', "\r\n");
-        for source in [lf.as_str(), crlf.as_str()] {
-            let first = source
-                .find("\nfn guarded() {")
-                .expect("the fixture spells the signature");
-            assert!(
-                source[..first]
-                    .trim_end()
-                    .ends_with("#[cfg(target_os = \"linux\")]"),
-                "the first spelling of the signature in {source:?} is not the decoy's, so a scan \
-                 of the raw text would not be fooled by it"
-            );
-            assert_eq!(
-                attributes_of_test(source, "guarded"),
-                ["#[cfg(unix)]", "#[test]"],
-                "the attributes of {source:?}"
-            );
-        }
-    }
+    resource_and_gate_censuses::real_docker_a_container_descendant_gate_reads_past_a_decoy_in_a_comment_or_a_raw_string();
 }
 
 #[cfg(unix)]
@@ -6850,31 +6015,6 @@ impl MountedReal {
         std::fs::create_dir_all(&workspace).expect("a workspace");
         workspace
     }
-}
-
-#[cfg(unix)]
-fn mount(source: &Path, target: &str, read_only: bool) -> crate::config::RunnerMount {
-    crate::config::RunnerMount {
-        source: source.to_path_buf(),
-        target: target.to_owned(),
-        read_only,
-    }
-}
-
-#[cfg(unix)]
-fn stdout_value(output: &ProcessOutput, key: &str) -> String {
-    output
-        .stdout
-        .lines()
-        .find_map(|line| line.strip_prefix(key))
-        .unwrap_or_else(|| {
-            panic!(
-                "`{key}` is not in stdout {:?} / stderr {:?}",
-                output.stdout, output.stderr
-            )
-        })
-        .trim()
-        .to_owned()
 }
 
 #[cfg(unix)]
@@ -7133,75 +6273,7 @@ fn real_docker_a_resume_with_changed_mount_config_keeps_the_recorded_mounts() {
 
 #[test]
 fn every_gated_test_of_this_lane_is_counted() {
-    const MINE: &[&str] = &[
-        "real_docker_runs_from_the_recorded_image_id_and_composes_over_the_image_environment",
-        "real_docker_refuses_a_reviewer_write_to_its_read_only_mount",
-        "real_docker_confines_a_gate_to_its_mount",
-        "real_docker_a_git_dependent_gate_sees_only_the_role_view",
-        "real_docker_adapter_parsing_matches_the_host_table",
-        "real_docker_a_gate_write_outside_every_declared_mount_fails",
-        "real_docker_the_daemon_holds_exactly_the_specs_mounts_and_a_read_only_root",
-        "real_docker_a_worktree_binary_cannot_shadow_the_certified_cli",
-        "real_docker_withholds_an_image_credential_variable_from_a_role_that_takes_none",
-        "real_docker_a_container_contains_a_daemonised_descendant",
-        "real_docker_a_containerized_agent_reads_its_own_settings_and_cannot_write_them",
-        "real_docker_a_container_runs_as_the_coordinators_user_and_leaves_what_it_can_reclaim",
-        "real_docker_a_containerized_program_reads_its_exact_stdin_then_eof",
-        "real_docker_a_read_only_configured_mount_is_readable_and_not_writable",
-        "real_docker_a_read_write_configured_mount_is_writable_as_the_coordinators_user",
-        "real_docker_a_resume_with_changed_mount_config_keeps_the_recorded_mounts",
-        "real_docker_a_container_slow_to_start_still_reaches_its_timeout",
-    ];
-    assert_eq!(MINE.len(), 17);
-    assert_eq!(GATED_RUNS.len(), MINE.len(), "one run id per gated test");
-    let ids: BTreeSet<&str> = GATED_RUNS.iter().map(|(_, run)| *run).collect();
-    assert_eq!(
-        ids.len(),
-        GATED_RUNS.len(),
-        "two gated tests share a run id, so they would fight over a container name"
-    );
-    let source = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("runner")
-            .join("container")
-            .join("exec")
-            .join("tests.rs"),
-    )
-    .expect("read this module");
-    for name in MINE {
-        assert!(
-            DOCKER_GATED_TESTS.contains(name),
-            "`{name}` is gated and nothing counts it"
-        );
-        assert!(
-            source.contains(&format!("fn {name}(")),
-            "`{name}` is counted and is not a test here"
-        );
-    }
-}
-
-struct CancelAfter {
-    inner: RecordingHooks,
-    cancellation: crate::runner::Cancellation,
-    at: crate::topology::effects::EffectSiteId,
-}
-
-impl ContainerHooks for CancelAfter {
-    fn phase(
-        &mut self,
-        site: crate::topology::effects::EffectSiteId,
-        phase: crate::topology::effects::HookPhase,
-    ) -> crate::topology::effects::Injection {
-        if site == self.at && phase == crate::topology::effects::HookPhase::After {
-            self.cancellation.cancel();
-        }
-        self.inner.phase(site, phase)
-    }
-
-    fn trace(&self) -> ContainerTrace {
-        self.inner.trace()
-    }
+    resource_and_gate_censuses::every_gated_test_of_this_lane_is_counted();
 }
 
 #[test]
@@ -7389,49 +6461,6 @@ fn assert_unresolved_removal_fate(fixture: &Fixture, cancelled: bool) {
 }
 
 #[cfg(unix)]
-const UNRESOLVED_REMOVAL_PATH: &str = "UPSTROKE_TEST_UNRESOLVED_REMOVAL_PATH";
-
-#[cfg(unix)]
-const UNRESOLVED_REMOVAL_ENDING: &str = "UPSTROKE_TEST_UNRESOLVED_REMOVAL_ENDING";
-
-#[cfg(unix)]
-fn unresolved_removal_in_an_owned_helper(cancelled: bool) {
-    let path = if cancelled { "cancelled" } else { "completed" };
-    for ending in ["return", "unwind"] {
-        let ended = crate::agent::proc::test_support::run_test_isolated(
-            "runner::container::exec::tests::unresolved_removal_child",
-            &[
-                (UNRESOLVED_REMOVAL_PATH, std::ffi::OsStr::new(path)),
-                (UNRESOLVED_REMOVAL_ENDING, std::ffi::OsStr::new(ending)),
-            ],
-            FIXTURE_CHILD_BOUND,
-        );
-        assert!(
-            ended.status.is_some_and(|status| status.success())
-                && ended.stdout.contains("1 passed")
-                && ended
-                    .stderr
-                    .matches("collected retained mock reaper ")
-                    .count()
-                    == 1
-                && ended
-                    .stderr
-                    .matches("collected isolated job-control guard ")
-                    .count()
-                    == 1
-                && ended
-                    .stderr
-                    .matches("isolated helper has no direct children (ECHILD)")
-                    .count()
-                    == 1,
-            "{path}/{ending}: the owned helper must prove the unresolved fate and collect its \
-             retained reaper before succeeding: {ended}"
-        );
-        crate::workspace_manager::fixture::say(&format!("removal {path}/{ending}: {ended}"));
-    }
-}
-
-#[cfg(unix)]
 #[test]
 #[ignore = "owned helper for the unresolved-removal guard"]
 fn unresolved_removal_child() {
@@ -7541,459 +6570,15 @@ fn a_call_that_holds_input_open_is_refused_before_any_container_question() {
 }
 
 #[cfg(unix)]
-const UNARMED_LAUNCHERS: &[&str] = &["launch", "create_container", "start_container"];
-
-#[cfg(unix)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Naming {
-    Call,
-    Value,
-    Import,
-    Alias,
-    Reexport,
-    Field,
-    MacroArgument,
-}
-
-#[cfg(unix)]
-fn is_identifier_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
-#[cfg(unix)]
-fn identifier_occurrences(code: &str, name: &str) -> Vec<usize> {
-    let bytes = code.as_bytes();
-    code.match_indices(name)
-        .map(|(at, _)| at)
-        .filter(|at| {
-            let before = at.checked_sub(1).and_then(|index| bytes.get(index));
-            let after = bytes.get(at + name.len());
-            !before.is_some_and(|byte| is_identifier_byte(*byte))
-                && !after.is_some_and(|byte| is_identifier_byte(*byte))
-        })
-        .collect()
-}
-
-#[cfg(unix)]
-fn ends_with_word(text: &str, word: &str) -> bool {
-    text.strip_suffix(word).is_some_and(|before| {
-        !before
-            .as_bytes()
-            .last()
-            .is_some_and(|byte| is_identifier_byte(*byte))
-    })
-}
-
-#[cfg(unix)]
-fn declaration_starts_at(code: &str, at: usize) -> bool {
-    let head = code[..at].trim_end();
-    head.is_empty()
-        || head.ends_with([';', '{', '}', ']'])
-        || ends_with_word(head, "pub")
-        || head.ends_with(')')
-}
-
-#[cfg(unix)]
-fn use_declaration_of(code: &str, at: usize) -> Option<usize> {
-    identifier_occurrences(&code[..at], "use")
-        .into_iter()
-        .rev()
-        .find(|start| !code[*start..at].contains(';') && declaration_starts_at(code, *start))
-}
-
-#[cfg(unix)]
-fn is_public(code: &str, use_at: usize) -> bool {
-    let head = code[..use_at].trim_end();
-    if ends_with_word(head, "pub") {
-        return true;
-    }
-    head.strip_suffix(')')
-        .and_then(|inside| inside.rfind('(').map(|open| &inside[..open]))
-        .is_some_and(|before| ends_with_word(before.trim_end(), "pub"))
-}
-
-#[cfg(unix)]
-fn macro_arguments(code: &str) -> Vec<(usize, usize)> {
-    let bytes = code.as_bytes();
-    let mut spans = Vec::new();
-    for (bang, _) in code.match_indices('!') {
-        let named = bang
-            .checked_sub(1)
-            .and_then(|index| bytes.get(index))
-            .is_some_and(|byte| is_identifier_byte(*byte));
-        let rest = &code[bang + 1..];
-        let open = bang + 1 + (rest.len() - rest.trim_start().len());
-        if !named || !matches!(bytes.get(open), Some(b'(' | b'[' | b'{')) {
-            continue;
-        }
-        let mut depth = 0_usize;
-        for (offset, byte) in bytes.iter().enumerate().skip(open) {
-            match byte {
-                b'(' | b'[' | b'{' => depth += 1,
-                b')' | b']' | b'}' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        spans.push((open, offset));
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    spans
-}
-
-#[cfg(unix)]
-fn inside_a_macro_argument(spans: &[(usize, usize)], at: usize) -> bool {
-    spans.iter().any(|(open, close)| *open < at && at < *close)
-}
-
-#[cfg(unix)]
-fn namings(code: &str, name: &str) -> Vec<(Naming, usize)> {
-    let macros = macro_arguments(code);
-    let mut found = Vec::new();
-    for at in identifier_occurrences(code, name) {
-        if inside_a_macro_argument(&macros, at) {
-            found.push((Naming::MacroArgument, at));
-            continue;
-        }
-        let before = code[..at].trim_end();
-        let after = code[at + name.len()..].trim_start();
-        if ends_with_word(before, "fn") || before.ends_with('.') {
-            continue;
-        }
-        let kind = match use_declaration_of(code, at) {
-            Some(use_at) if is_public(code, use_at) => Naming::Reexport,
-            Some(_) if ends_with_word(after.split_whitespace().next().unwrap_or(""), "as") => {
-                Naming::Alias
-            }
-            Some(_) => Naming::Import,
-            None if after.starts_with('(') => Naming::Call,
-            None if after.starts_with(':') && !after.starts_with("::") => Naming::Field,
-            None => Naming::Value,
-        };
-        found.push((kind, at));
-    }
-    found
-}
-
-#[cfg(unix)]
-fn primitive_namings(code: &str, name: &str) -> Vec<(String, usize)> {
-    let macros = macro_arguments(code);
-    let mut found = Vec::new();
-    for at in identifier_occurrences(code, name) {
-        let before = code[..at].trim_end();
-        let after = code[at + name.len()..].trim_start();
-        let in_a_macro = inside_a_macro_argument(&macros, at);
-        if !in_a_macro && ends_with_word(before, "fn") {
-            continue;
-        }
-        if !in_a_macro && after.starts_with("::") && !after.starts_with("::<") {
-            continue;
-        }
-        let called = after.starts_with('(');
-        let pathed = before.ends_with("::");
-        let colon = after.starts_with(':') && !after.starts_with("::");
-        if !(in_a_macro || colon || called || pathed || use_declaration_of(code, at).is_some()) {
-            continue;
-        }
-        let argument = after
-            .strip_prefix('(')
-            .and_then(|arguments| arguments.split(')').next())
-            .map(str::trim);
-        if !in_a_macro && called && matches!(argument, Some("true" | "false")) {
-            continue;
-        }
-        let separator = if before.ends_with("::") {
-            "::"
-        } else if before.ends_with('.') {
-            "."
-        } else {
-            ""
-        };
-        let path = &before[..before.len() - separator.len()];
-        let receiver = if separator.is_empty() {
-            ""
-        } else {
-            let start = path
-                .rfind(|character: char| !(character.is_alphanumeric() || character == '_'))
-                .map_or(0, |end| end + 1);
-            &path[start..]
-        };
-        let next = after.chars().next().map(String::from).unwrap_or_default();
-        let spelled = format!("{receiver}{separator}{name}{next}");
-        found.push((
-            if in_a_macro {
-                format!("{spelled} in a macro argument")
-            } else {
-                spelled
-            },
-            at,
-        ));
-    }
-    found
-}
-
-#[cfg(unix)]
-fn stated_disallowed_methods(source: &str) -> Option<bool> {
-    let blanked = crate::effects::blank_comments(source);
-    let mut rest = blanked.trim_start();
-    let mut allowed = false;
-    let mut guarded = false;
-    while let Some(after) = rest.strip_prefix("#![") {
-        let mut depth = 1_usize;
-        let mut end = None;
-        for (offset, character) in after.char_indices() {
-            match character {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        end = Some(offset);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(end) = end else {
-            break;
-        };
-        let attribute: String = after[..end].split_whitespace().collect();
-        rest = after[end + 1..].trim_start();
-        if !attribute.contains("clippy::disallowed_methods") {
-            continue;
-        }
-        let (applies, level) = match attribute.strip_prefix("cfg_attr(") {
-            Some(conditional) if conditional.starts_with("test,") => continue,
-            Some(conditional) => match conditional.strip_prefix("not(test),") {
-                Some(level) => (true, level.to_owned()),
-                None => (false, conditional.to_owned()),
-            },
-            None => (true, attribute.clone()),
-        };
-        if level.starts_with("allow(") {
-            allowed = true;
-        } else if applies {
-            guarded = true;
-        }
-    }
-    if allowed {
-        Some(false)
-    } else if guarded {
-        Some(true)
-    } else {
-        None
-    }
-}
-
-#[cfg(unix)]
-fn parent_module(src: &Path, module: &Path) -> Option<PathBuf> {
-    let relative = module.strip_prefix(src).ok()?;
-    let mut segments: Vec<String> = relative
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    if segments.last().is_some_and(|last| last == "mod.rs") {
-        segments.pop();
-    } else if let Some(last) = segments.last_mut() {
-        *last = last.trim_end_matches(".rs").to_owned();
-    }
-    if segments == ["lib"] || segments == ["main"] {
-        return None;
-    }
-    segments.pop();
-    if segments.is_empty() {
-        return Some(src.join("lib.rs"));
-    }
-    let parent = segments.join("/");
-    let found = [
-        src.join(format!("{parent}.rs")),
-        src.join(&parent).join("mod.rs"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file());
-    assert!(
-        found.is_some(),
-        "the parent module of {} is neither {parent}.rs nor {parent}/mod.rs, so its lint level \
-         cannot be read",
-        module.display()
-    );
-    found
-}
-
-#[cfg(unix)]
-fn clippy_refuses_the_primitives_in(src: &Path, file: &Path) -> bool {
-    let mut module = Some(file.to_path_buf());
-    while let Some(current) = module {
-        let source = std::fs::read_to_string(&current).expect("a module source");
-        if let Some(guarded) = stated_disallowed_methods(&source) {
-            return guarded;
-        }
-        module = parent_module(src, &current);
-    }
-    true
-}
-
-#[cfg(unix)]
-fn enclosing_fn(code: &str, at: usize) -> Option<String> {
-    let bytes = code.as_bytes();
-    identifier_occurrences(code, "fn")
-        .into_iter()
-        .filter(|start| *start < at)
-        .rev()
-        .find_map(|start| {
-            let name = code[start + 2..].trim_start();
-            let end = name
-                .find(|character: char| !(character.is_alphanumeric() || character == '_'))
-                .unwrap_or(name.len());
-            if end == 0 {
-                return None;
-            }
-            let open = start + code[start..].find('{')?;
-            let mut depth = 0_usize;
-            let mut close = None;
-            for (offset, byte) in bytes.iter().enumerate().skip(open) {
-                match byte {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth = depth.checked_sub(1)?;
-                        if depth == 0 {
-                            close = Some(offset);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            (open < at && close.is_some_and(|close| at < close)).then(|| name[..end].to_owned())
-        })
-}
-
-#[cfg(unix)]
 #[test]
 fn the_naming_reader_names_an_alias_a_function_value_and_a_re_export_of_an_unarmed_launcher() {
-    let snippet = "\
-use super::launch as start_uncovered;
-pub use super::create_container as create_uncovered;
-pub(crate) use super::start_container;
-use super::{mount_git_view, start_container, write_intent};
-use super::*;
-fn bypass(hooks: &mut dyn ContainerHooks) {
-    let uncovered = super::start_container;
-    uncovered(hooks);
-    launch(hooks, runtime, view, plan);
-    crate::runner::container::create_container(hooks);
-}
-fn launch(&self, plan: &InvocationPlan) {
-    self.launch(hooks);
-    let spec = &plan.launch.spec;
-    let built = InvocationPlan { launch: spec.clone() };
-}
-";
-    let mut read: Vec<(&str, Naming, usize)> = Vec::new();
-    for name in UNARMED_LAUNCHERS {
-        for (kind, at) in namings(snippet, name) {
-            read.push((name, kind, snippet[..at].lines().count()));
-        }
-    }
-    read.sort();
-    let mut expected = vec![
-        ("launch", Naming::Alias, 1),
-        ("create_container", Naming::Reexport, 2),
-        ("start_container", Naming::Reexport, 3),
-        ("start_container", Naming::Import, 4),
-        ("start_container", Naming::Value, 7),
-        ("launch", Naming::Call, 9),
-        ("create_container", Naming::Call, 10),
-        ("launch", Naming::Field, 15),
-    ];
-    expected.sort();
-    assert_eq!(
-        read, expected,
-        "the reader names every alias, re-export, import, function value, call and field \
-         initializer of an unarmed launcher, and no definition, method call or field access"
-    );
-    assert_eq!(
-        enclosing_fn(
-            snippet,
-            snippet.find("launch(hooks, runtime").expect("the call")
-        ),
-        Some("bypass".to_owned())
-    );
+    source_scan::the_naming_reader_names_an_alias_a_function_value_and_a_re_export_of_an_unarmed_launcher();
 }
 
 #[cfg(unix)]
 #[test]
 fn the_naming_reader_names_a_launcher_inside_a_macro_argument_whatever_follows_it() {
-    let snippet = "\
-macro_rules! uncovered_delegate {
-    ($function:ident: $($argument:expr),* $(,)?) => {
-        super::$function($($argument),*)
-    };
-}
-pub fn delta_uncovered(hooks: &mut dyn ContainerHooks, plan: &LaunchPlan) -> bool {
-    uncovered_delegate!(launch: hooks, runtime, view, plan).is_ok()
-}
-fn braces(hooks: &mut dyn ContainerHooks) {
-    uncovered_delegate! { start_container: hooks, site, runtime, intent };
-    spliced![plan.launch, hooks];
-    let unchanged = a != (b);
-}
-struct InvocationPlan {
-    launch: LaunchPlan,
-}
-";
-    let mut read: Vec<(&str, Naming, usize)> = Vec::new();
-    for name in UNARMED_LAUNCHERS {
-        for (kind, at) in namings(snippet, name) {
-            read.push((name, kind, snippet[..at].lines().count()));
-        }
-    }
-    read.sort();
-    let mut expected = vec![
-        ("launch", Naming::MacroArgument, 7),
-        ("start_container", Naming::MacroArgument, 10),
-        ("launch", Naming::MacroArgument, 11),
-        ("launch", Naming::Field, 15),
-    ];
-    expected.sort();
-    assert_eq!(
-        read, expected,
-        "a macro can splice any identifier of its argument anywhere, so the reader names every \
-         occurrence of an unarmed launcher inside a macro's delimiters -- `name:`, `.name` and \
-         all -- and a field declaration outside one; `!=` opens no macro"
-    );
-    assert_eq!(
-        enclosing_fn(
-            snippet,
-            snippet.find("launch: hooks").expect("the macro argument")
-        ),
-        Some("delta_uncovered".to_owned())
-    );
-
-    let primitives = "\
-fn plant(runtime: &dyn ContainerRuntime) {
-    delegate!(start: runtime, \"probe\");
-    let options = OpenOptions::new().create(true);
-}
-struct Span {
-    start: usize,
-}
-";
-    let mut spelled: Vec<String> = ["create", "start"]
-        .into_iter()
-        .flat_map(|name| primitive_namings(primitives, name))
-        .map(|(spelled, _)| spelled)
-        .collect();
-    spelled.sort();
-    assert_eq!(
-        spelled,
-        ["start:", "start: in a macro argument"],
-        "the primitives' reader names a `create` or `start` inside a macro argument and a field \
-         named after one, and still passes over `OpenOptions::create(true)`"
-    );
+    source_scan::the_naming_reader_names_a_launcher_inside_a_macro_argument_whatever_follows_it();
 }
 
 #[cfg(unix)]
@@ -8038,430 +6623,7 @@ fn the_lint_level_walk_reads_a_stated_or_inherited_allowance_and_a_production_fo
 #[cfg(unix)]
 #[test]
 fn every_container_start_in_production_is_reached_only_through_a_covered_launch() {
-    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    let mut stack = vec![src.clone()];
-    while let Some(dir) = stack.pop() {
-        for entry in std::fs::read_dir(&dir).expect("src is readable") {
-            let path = entry.expect("a directory entry").path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    let test_modules = crate::effects::census_domain::whole_file_test_modules(&src, &files, 13);
-    assert!(
-        test_modules.contains(
-            &src.join("runner")
-                .join("container")
-                .join("exec")
-                .join("tests.rs")
-        ),
-        "this file is declared `#[cfg(test)] mod tests;` and the scan has to know it"
-    );
-    let relative = |path: &Path| {
-        path.strip_prefix(env!("CARGO_MANIFEST_DIR"))
-            .unwrap_or(path)
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy())
-            .collect::<Vec<_>>()
-            .join("/")
-    };
-
-    let mut scanned = 0_usize;
-    let mut scanned_bytes = 0_usize;
-    let mut found: Vec<(String, &str, Naming, Option<String>)> = Vec::new();
-    let mut naming_start_container: BTreeSet<String> = BTreeSet::new();
-    let mut primitives: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut operations: Vec<(String, String, Option<String>)> = Vec::new();
-    let mut guarded = 0_usize;
-    let mut unguarded: BTreeSet<String> = BTreeSet::new();
-    let mut covered_launch = None;
-    let mut funnels = None;
-    let mut runtime_trait = None;
-    let mut test_mints: Vec<(String, Option<String>)> = Vec::new();
-    for path in &files {
-        if test_modules.contains(path) {
-            continue;
-        }
-        let source = std::fs::read_to_string(path).expect("a source file");
-        let production = crate::effects::production_code(&source);
-        let dense = production
-            .as_bytes()
-            .iter()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .count();
-        assert!(dense > 0, "{}'s region is empty", path.display());
-        scanned += 1;
-        scanned_bytes += dense;
-        let file = relative(path);
-        for name in UNARMED_LAUNCHERS {
-            for (kind, at) in namings(&production, name) {
-                if *name == "start_container" {
-                    naming_start_container.insert(file.clone());
-                }
-                found.push((file.clone(), name, kind, enclosing_fn(&production, at)));
-            }
-        }
-        if clippy_refuses_the_primitives_in(&src, path) {
-            guarded += 1;
-        } else {
-            unguarded.insert(file.clone());
-            for primitive in ["create", "start"] {
-                for (spelled, at) in primitive_namings(&production, primitive) {
-                    primitives.push((file.clone(), spelled, enclosing_fn(&production, at)));
-                }
-            }
-        }
-        for operation in ["RuntimeOp::Create", "RuntimeOp::Start"] {
-            for (at, _) in production.match_indices(operation) {
-                operations.push((
-                    file.clone(),
-                    operation.to_owned(),
-                    enclosing_fn(&production, at),
-                ));
-            }
-        }
-        for at in identifier_occurrences(&production, "without_a_reaper") {
-            test_mints.push((file.clone(), enclosing_fn(&production, at)));
-        }
-        match file.as_str() {
-            "src/runner/container/exec.rs" => covered_launch = Some(production),
-            "src/runner/container/ops.rs" => funnels = Some(production),
-            "src/runner/container/runtime.rs" => runtime_trait = Some(production),
-            _ => {}
-        }
-    }
-    assert!(scanned > 40, "the walk found only {scanned} source files");
-    assert!(
-        scanned_bytes > 750_000,
-        "the {scanned} regions hold {scanned_bytes} non-whitespace bytes between them"
-    );
-
-    found.sort();
-    let mut expected = vec![
-        (
-            "src/runner/container.rs".to_owned(),
-            "create_container",
-            Naming::Reexport,
-            None,
-        ),
-        (
-            "src/runner/container.rs".to_owned(),
-            "start_container",
-            Naming::Reexport,
-            None,
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "create_container",
-            Naming::Import,
-            None,
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "start_container",
-            Naming::Import,
-            None,
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "create_container",
-            Naming::Call,
-            Some("launch".to_owned()),
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "start_container",
-            Naming::Call,
-            Some("launch".to_owned()),
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "launch",
-            Naming::Field,
-            None,
-        ),
-        (
-            "src/runner/container/exec.rs".to_owned(),
-            "launch",
-            Naming::Field,
-            Some("plan".to_owned()),
-        ),
-    ];
-    expected.sort();
-    assert_eq!(
-        found, expected,
-        "a production region names an unarmed launcher — the free `launch`, `create_container` or \
-         `start_container` — outside the two funnels that may: by a call, an import, an alias, a \
-         function value, a re-export, a field or anywhere inside a macro's argument. Every \
-         container must be started through `ContainerRunner::launch`, which only `contain` calls \
-         with the cover its reaper armed; the free `launch` is test-only, `mod uncovered`"
-    );
-    assert_eq!(
-        naming_start_container,
-        ["src/runner/container.rs", "src/runner/container/exec.rs"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect::<BTreeSet<_>>()
-    );
-
-    primitives.sort();
-    let mut expected_primitives: Vec<(String, String, Option<String>)> = [
-        (
-            "src/agent/codex.rs",
-            "MissingOutputSchema::create(",
-            "validate_effort_config_key",
-        ),
-        (
-            "src/agent/proc.rs",
-            "Drain::start(",
-            "run_with_timeout_and_limit",
-        ),
-        (
-            "src/agent/proc.rs",
-            "Drain::start(",
-            "run_with_timeout_and_limit",
-        ),
-        (
-            "src/agent/proc.rs",
-            "Feeder::start(",
-            "run_with_timeout_and_limit",
-        ),
-        (
-            "src/agent/proc.rs",
-            "Job::create(",
-            "spawn_suspended_in_job_with",
-        ),
-        ("src/agent/proc.rs", "Job::create,", "create_ambient"),
-        ("src/agent/proc.rs", "create(", "create_with"),
-        (
-            "src/engine/resume.rs",
-            "paths.create(",
-            "resume_harness_inner_on",
-        ),
-        ("src/agent/proc.rs", "create:", ""),
-        ("src/export.rs", "start:", ""),
-        ("src/export.rs", "start:", ""),
-        ("src/util.rs", "start. in a macro argument", "tail"),
-        (
-            "src/runner/container/intent_store.rs",
-            "File::create(",
-            "write_synced",
-        ),
-        (
-            "src/runner/container/ops.rs",
-            "runtime.create(",
-            "create_container",
-        ),
-        (
-            "src/runner/container/ops.rs",
-            "runtime.start(",
-            "start_container",
-        ),
-        (
-            "src/runner/container/view.rs",
-            "File::create(",
-            "write_file",
-        ),
-        ("src/workspace.rs", ".create(", "create_private_dir"),
-        (
-            "src/workspace.rs",
-            "PendingGateWorkspace::create(",
-            "gate_snapshot_for_candidate_in_with_mode",
-        ),
-        (
-            "src/workspace.rs",
-            "PrivateHooksDir::create(",
-            "git_output_with_input",
-        ),
-        (
-            "src/workspace.rs",
-            "PrivateHooksDir::create(",
-            "run_git_with_private_hooks",
-        ),
-        (
-            "src/capacity_serve.rs",
-            "builder.create(",
-            "create_private_serve_dir",
-        ),
-        ("src/workspace.rs", "builder.create(", "create_private_dir"),
-    ]
-    .into_iter()
-    .map(|(file, spelled, function)| {
-        (
-            file.to_owned(),
-            spelled.to_owned(),
-            (!function.is_empty()).then(|| function.to_owned()),
-        )
-    })
-    .collect();
-    expected_primitives.sort();
-    assert!(
-        guarded > 100
-            && unguarded.contains("src/runner/container.rs")
-            && unguarded.contains("src/runner/container/intent_store.rs")
-            && unguarded.contains("src/runner/container/ops.rs")
-            && unguarded.contains("src/runner/container/view.rs")
-            && !unguarded.contains("src/runner/container/client.rs")
-            && !unguarded.contains("src/runner/container/codec.rs")
-            && !unguarded.contains("src/runner/container/diagnostics.rs")
-            && !unguarded.contains("src/runner/container/hooks.rs")
-            && !unguarded.contains("src/runner/container/lifecycle.rs")
-            && !unguarded.contains("src/runner/container/exec.rs")
-            && !unguarded.contains("src/runner/container/census.rs")
-            && !unguarded.contains("src/engine/topology/attempt.rs"),
-        "the lint-level walk read {guarded} modules where clippy refuses the runtime's primitives \
-         and these where it cannot: {unguarded:?}; the funnel, intent_store, ops, and Git view \
-         allow the lint, the pure container children, `exec.rs`, and `census.rs` forbid it, and \
-         `engine/topology/attempt.rs` inherits `engine/topology.rs`'s forbid"
-    );
-    assert_eq!(
-        primitives, expected_primitives,
-        "a production module where clippy cannot refuse `ContainerRuntime::create` or `::start` — \
-         its effective `clippy::disallowed_methods` level is `allow`, stated or inherited — names a \
-         `create` or `start` call or path this list does not hold. If it is not a container \
-         runtime's, add it here; if it is, it starts a container no cover dominates"
-    );
-    operations.sort();
-    assert_eq!(
-        operations,
-        vec![
-            (
-                "src/runner/container.rs".to_owned(),
-                "RuntimeOp::Create".to_owned(),
-                Some("create".to_owned())
-            ),
-            (
-                "src/runner/container.rs".to_owned(),
-                "RuntimeOp::Create".to_owned(),
-                Some("create".to_owned())
-            ),
-            (
-                "src/runner/container.rs".to_owned(),
-                "RuntimeOp::Create".to_owned(),
-                Some("create".to_owned())
-            ),
-            (
-                "src/runner/container.rs".to_owned(),
-                "RuntimeOp::Create".to_owned(),
-                Some("create".to_owned())
-            ),
-            (
-                "src/runner/container.rs".to_owned(),
-                "RuntimeOp::Start".to_owned(),
-                Some("start".to_owned())
-            ),
-        ],
-        "the real runtime's `docker create` and `docker start` are reached only from its \
-         `ContainerRuntime::create` and `::start`"
-    );
-
-    assert!(
-        test_mints.is_empty(),
-        "a production region names `without_a_reaper`, the test-only mint of a cover's proofs: \
-         {test_mints:?}"
-    );
-    let signature = |code: &str, definition: &str| {
-        let definitions: Vec<usize> = code.match_indices(definition).map(|(at, _)| at).collect();
-        assert_eq!(definitions.len(), 1, "one `{definition}`");
-        let end = definitions[0]
-            + code[definitions[0]..]
-                .find(['{', ';'])
-                .expect("a signature ends");
-        code[definitions[0]..end].to_owned()
-    };
-    let funnels = funnels.expect("container/ops.rs is scanned");
-    let runtime_trait = runtime_trait.expect("runtime.rs is scanned");
-    for (code, definition, proof) in [
-        (&funnels, "fn create_container(", "CoveredCreate<"),
-        (&funnels, "fn start_container(", "CoveredStart<"),
-        (&runtime_trait, "fn create(", "CoveredCreate<"),
-        (&runtime_trait, "fn start(", "CoveredStart<"),
-    ] {
-        assert!(
-            signature(code, definition).contains(proof),
-            "`{definition}` no longer takes `{proof}…>`: a start primitive that takes no proof \
-             can be called with no cover, whatever spelling reaches it"
-        );
-    }
-
-    let exec = covered_launch.expect("exec.rs is scanned");
-    let launch = signature(&exec, "fn launch(");
-    assert!(
-        launch.contains("CoveredCreate<") && launch.contains("CoveredStart<"),
-        "`ContainerRunner::launch` takes the two proofs the cover minted"
-    );
-    let launches: Vec<usize> = exec
-        .match_indices("self.launch(")
-        .map(|(at, _)| at)
-        .collect();
-    assert_eq!(launches.len(), 1, "one call of the covered launch");
-    assert_eq!(
-        enclosing_fn(&exec, launches[0]).as_deref(),
-        Some("contain"),
-        "the covered launch is called from `contain`"
-    );
-    let covers: Vec<usize> = exec
-        .match_indices(".cover(")
-        .map(|(at, _)| at)
-        .filter(|at| enclosing_fn(&exec, *at).as_deref() == Some("contain"))
-        .collect();
-    assert!(
-        covers.len() == 1 && covers[0] < launches[0],
-        "`contain` covers its invocation before it calls the launch"
-    );
-    for construction in ["Covered {", "CoveredCreate {", "CoveredStart {"] {
-        let made: Vec<usize> = exec.match_indices(construction).map(|(at, _)| at).collect();
-        assert!(
-            made.len() == 1 && enclosing_fn(&exec, made[0]).as_deref() == Some("cover"),
-            "`{construction}…}}` is built only by the cover that armed the reaper, and \
-             exec.rs builds it {} time(s)",
-            made.len()
-        );
-    }
-    let mint = exec.find("mod cover {").expect("the cover's module");
-    let mint_end = block_end(&exec, mint + "mod cover ".len()).expect("the module closes");
-    assert!(
-        identifier_occurrences(&exec[mint..mint_end], "mod").len() == 1,
-        "the module that mints the proofs declares no module of its own in production: a child \
-         module sees its private fields"
-    );
-}
-
-#[cfg(unix)]
-fn reaper_spec(private_root: &Path, incarnation: &str) -> CreateSpec {
-    CreateSpec {
-        name: format!("upstroke-reaper-scope-{incarnation}"),
-        image_id: IMAGE_ID.to_owned(),
-        labels: [
-            (
-                LABEL_PRIVATE_ROOT.to_owned(),
-                crate::runner::container::intent::private_root_label(private_root),
-            ),
-            (LABEL_INCARNATION.to_owned(), incarnation.to_owned()),
-        ]
-        .into_iter()
-        .collect(),
-        mounts: Vec::new(),
-        env: Vec::new(),
-        command: Vec::new(),
-        workdir: None,
-        read_only_root: true,
-        user: None,
-        open_stdin: false,
-    }
-}
-
-#[cfg(unix)]
-fn armed_for(private_root: &Path, incarnation: &str) -> bool {
-    crate::agent::proc::armed_container_reaper_selects(
-        &crate::runner::container::intent::private_root_label(private_root),
-        incarnation,
-    )
+    covered_launch_and_reaper_censuses::every_container_start_in_production_is_reached_only_through_a_covered_launch();
 }
 
 #[cfg(unix)]
@@ -8686,177 +6848,9 @@ fn a_panic_inside_contain_leaves_the_reaper_armed() {
 }
 
 #[cfg(unix)]
-const REAPER_TESTS: &[(&str, &[&str])] = &[
-    (
-        "src/agent/proc.rs",
-        &[
-            "container_reaper_whose_cancellation_fails_child",
-            "container_reaper_stopped_before_its_cancellation_child",
-            "a_stopped_container_reaper_ends_its_caller_rather_than_releasing_it",
-            "container_reaper_lease_child",
-            "container_reaper_stopped_after_its_acknowledgement_child",
-        ],
-    ),
-    (
-        "src/agent/proc/tests/container_reaper.rs",
-        &[
-            "run_isolated",
-            "a_container_reaper_is_armed_only_at_the_terminate_site",
-            "a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor",
-            "an_armed_container_reaper_holds_no_cleanup_lease",
-            "a_container_reaper_stopped_after_acknowledging_its_cancel_does_not_wedge_its_caller",
-        ],
-    ),
-    (
-        "src/engine/topology/coordinator/tests/reaper.rs",
-        &[
-            "reaper_finished",
-            "reclaimed_by_its_reaper",
-            "a_resume_killed_inside_its_pre_flight_probe",
-            "a_resuming_incarnations_pre_flight_probe_container_is_killed_by_its_reaper_when_the_coordinator_dies_inside_it",
-            "the_reapers_scope_is_the_runners_identity_and_selects_its_first_probe",
-            "stranded_child",
-            "a_runner_whose_containers_are_unresolved_keeps_its_reaper_armed_past_its_last_handle_until_the_process_exits",
-            "a_contained_run_with_its_reaper_relayed",
-            "released_by_their_own_runner_and_never_reaped",
-            "a_coordinator_that_ends_disarms_its_reaper_and_kills_nothing_at_width_three",
-            "a_runner_whose_containers_all_ended_disarms_its_reaper_and_the_relay_is_never_called",
-            "every_container_an_incarnation_starts_is_covered_by_an_armed_reaper_with_its_scope",
-        ],
-    ),
-    (
-        "src/engine/topology/create/tests/reaper.rs",
-        &[
-            "fresh_p4_probe_child",
-            "a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started",
-            "every_container_a_fresh_runs_creation_starts_is_covered_by_an_armed_reaper_with_its_scope",
-        ],
-    ),
-    (
-        "src/runner/container/exec/tests.rs",
-        &[
-            "a_scope_that_does_not_select_its_containers_labels_is_refused_with_no_reaper_armed",
-            "a_container_whose_labels_differ_from_the_armed_scope_is_refused_before_its_intent",
-            "a_runner_whose_container_is_unresolved_keeps_its_reaper_armed_past_its_drop",
-            "a_runner_whose_containers_all_ended_disarms_its_reaper_at_its_drop",
-            "a_panic_inside_contain_leaves_the_reaper_armed",
-        ],
-    ),
-];
-
-#[cfg(unix)]
-fn block_end(code: &str, open: usize) -> Option<usize> {
-    let mut depth = 0_usize;
-    for (offset, byte) in code.as_bytes().iter().enumerate().skip(open) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(offset);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn negated_hold_reads_outside_a_bounded_wait(body: &str) -> Vec<String> {
-    let mut unbounded = Vec::new();
-    for read in ["observe_cleanup_hold", "is_running"] {
-        for at in identifier_occurrences(body, read) {
-            if !body[at + read.len()..].trim_start().starts_with('(') {
-                continue;
-            }
-            let path = body[..at].trim_end_matches(|character: char| {
-                character.is_alphanumeric() || character == '_' || character == ':'
-            });
-            if !path.trim_end().ends_with('!') {
-                continue;
-            }
-            let bounded = ["loop", "while"].iter().any(|keyword| {
-                identifier_occurrences(&body[..at], keyword)
-                    .into_iter()
-                    .filter_map(|start| {
-                        let open = start + body[start..].find('{')?;
-                        let end = block_end(body, open)?;
-                        (open < at && at < end).then_some(&body[start..end])
-                    })
-                    .any(|block| block.contains("deadline") || block.contains("elapsed()"))
-            });
-            if !bounded {
-                let line = body[..at].lines().count();
-                unbounded.push(format!("`!{read}(` at line {line} of the body"));
-            }
-        }
-    }
-    unbounded
-}
-
-#[cfg(unix)]
 #[test]
 fn no_reaper_test_reads_a_hold_as_released_once() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut scanned = 0_usize;
-    let mut negated_reads = 0_usize;
-    let mut violations = Vec::new();
-    for (file, functions) in REAPER_TESTS {
-        let source = crate::effects::blank_comments(
-            &std::fs::read_to_string(root.join(file)).expect("a source"),
-        );
-        for function in *functions {
-            let definitions: Vec<usize> = source
-                .match_indices(&format!("fn {function}("))
-                .map(|(at, _)| at)
-                .collect();
-            assert_eq!(
-                definitions.len(),
-                1,
-                "`{function}` is defined once in {file}, so this census reads it"
-            );
-            let open = definitions[0] + source[definitions[0]..].find('{').expect("a body");
-            let end = block_end(&source, open).expect("a closed body");
-            let body = &source[definitions[0]..=end];
-            scanned += 1;
-            negated_reads += ["observe_cleanup_hold", "is_running"]
-                .iter()
-                .map(|read| identifier_occurrences(body, read).len())
-                .sum::<usize>();
-            for unbounded in negated_hold_reads_outside_a_bounded_wait(body) {
-                violations.push(format!("{file}: `{function}`: {unbounded}"));
-            }
-        }
-    }
-    assert!(scanned >= 25, "the census read {scanned} functions");
-    assert!(
-        negated_reads >= 1,
-        "the census found no hold read at all, so it is reading nothing"
-    );
-    assert!(
-        violations.is_empty(),
-        "a reaper test reads a cleanup hold as released with one read: a sibling thread's fork \
-         holds an inherited lease descriptor for a moment \
-         (`PR281-CLEANUP-LEASE-HOLD-OUTLIVED-AND-ITS-UNREADABLE-TWIN`), so every `not held` read \
-         polls within a bound: {violations:#?}"
-    );
-    assert_eq!(
-        negated_hold_reads_outside_a_bounded_wait(
-            "fn once() { assert!(!crate::rundir::observe_cleanup_hold(&public, &mut NoHooks)); }"
-        )
-        .len(),
-        1,
-        "the reader names a one-shot read"
-    );
-    assert!(
-        negated_hold_reads_outside_a_bounded_wait(
-            "fn polled() { loop { if !observe_cleanup_hold(&public, &mut NoHooks) { return; } \
-             if Instant::now() >= deadline { return; } } }"
-        )
-        .is_empty(),
-        "and accepts a read polled within a deadline"
-    );
+    covered_launch_and_reaper_censuses::no_reaper_test_reads_a_hold_as_released_once();
 }
 
 #[test]
@@ -8918,17 +6912,6 @@ fn an_unresolved_credential_volume_inspection_keeps_the_invocation_unresolved_an
     unresolved_process_in_an_owned_helper("volume-inspection");
     #[cfg(not(unix))]
     assert_unresolved_volume_inspection_fate(&Fixture::new("unresolved-volume-inspection", false));
-}
-
-struct ProbeEnd {
-    fate: crate::error::ProcessFate,
-    cancelled: bool,
-    message: String,
-    view_retained: bool,
-    intent_retained: bool,
-    registration_kept: bool,
-    slot_held: bool,
-    spawn_outage: bool,
 }
 
 fn agent_probe_named(ordinal: u32) -> (RunnerRequest, ContainerName) {
@@ -9000,60 +6983,6 @@ fn run_admitted(
         slot_held: ledger.slots().holds(&request.invocation),
         spawn_outage,
     }
-}
-
-fn assert_settled_and_released(case: &str, end: &ProbeEnd) {
-    use crate::error::ProcessFate;
-
-    assert_eq!(
-        end.fate,
-        ProcessFate::NeverStarted,
-        "{case}: {}",
-        end.message
-    );
-    assert!(
-        !end.view_retained && !end.intent_retained,
-        "{case}: the cancel released the R19 view and the R26 intent: {}",
-        end.message
-    );
-    assert!(
-        !end.registration_kept && !end.slot_held,
-        "{case}: the ledger released the registration and its slot"
-    );
-    assert!(
-        end.spawn_outage,
-        "{case}: a settled pre-start failure is the outage verification settles"
-    );
-}
-
-fn assert_unresolved_and_held(case: &str, end: &ProbeEnd) {
-    use crate::error::ProcessFate;
-
-    assert_eq!(end.fate, ProcessFate::Unresolved, "{case}: {}", end.message);
-    assert!(
-        !end.cancelled,
-        "{case}: not a plain cancellation: {}",
-        end.message
-    );
-    assert!(
-        end.view_retained && end.intent_retained,
-        "{case}: the R19 view and the R26 intent are kept for the census: {}",
-        end.message
-    );
-    assert!(
-        end.registration_kept && end.slot_held,
-        "{case}: the ledger keeps the registration and its slot"
-    );
-    assert!(
-        !end.spawn_outage,
-        "{case}: no RunnerSpawnFailure outage is settled over an unresolved process"
-    );
-    assert!(
-        end.message.contains(ProcessFate::Unresolved.describe())
-            && end.message.contains("deliberately retained"),
-        "{case}: the error names the unresolved fate and the residue it keeps: {}",
-        end.message
-    );
 }
 
 fn assert_unresolved_prestart_cleanup_fate(fixture: &Fixture) {
@@ -9177,48 +7106,6 @@ fn assert_unresolved_volume_inspection_fate(fixture: &Fixture) {
         "the runtime established the never-created container absent, which settles nothing \
          about the inspection's process"
     );
-}
-
-#[cfg(unix)]
-const UNRESOLVED_PROCESS_CASE: &str = "UPSTROKE_TEST_UNRESOLVED_PROCESS_CASE";
-
-#[cfg(unix)]
-const UNRESOLVED_PROCESS_ENDING: &str = "UPSTROKE_TEST_UNRESOLVED_PROCESS_ENDING";
-
-#[cfg(unix)]
-fn unresolved_process_in_an_owned_helper(case: &str) {
-    for ending in ["return", "unwind"] {
-        let ended = crate::agent::proc::test_support::run_test_isolated(
-            "runner::container::exec::tests::unresolved_process_child",
-            &[
-                (UNRESOLVED_PROCESS_CASE, std::ffi::OsStr::new(case)),
-                (UNRESOLVED_PROCESS_ENDING, std::ffi::OsStr::new(ending)),
-            ],
-            FIXTURE_CHILD_BOUND,
-        );
-        assert!(
-            ended.status.is_some_and(|status| status.success())
-                && ended.stdout.contains("1 passed")
-                && ended
-                    .stderr
-                    .matches("collected retained mock reaper ")
-                    .count()
-                    == 1
-                && ended
-                    .stderr
-                    .matches("collected isolated job-control guard ")
-                    .count()
-                    == 1
-                && ended
-                    .stderr
-                    .matches("isolated helper has no direct children (ECHILD)")
-                    .count()
-                    == 1,
-            "{case}/{ending}: the owned helper must prove the fate and collect its retained \
-             reaper before succeeding: {ended}"
-        );
-        crate::workspace_manager::fixture::say(&format!("{case}/{ending}: {ended}"));
-    }
 }
 
 #[cfg(unix)]
@@ -9573,36 +7460,7 @@ fn assert_a_stalled_observation_settles(
 
 #[test]
 fn review_timeouts_obey_the_platform_deadline_range() {
-    let tree = repo::scratch("review-deadline-helper");
-    let executable = std::env::current_exe().expect("the test binary");
-    let command = crate::runner::CommandSpec::new(
-        executable
-            .to_str()
-            .expect("the test binary has a UTF-8 path"),
-    )
-    .arg("runner::container::exec::tests::review_deadline_child")
-    .arg("--exact")
-    .arg("--ignored")
-    .arg("--nocapture")
-    .arg("--test-threads=1");
-    let request = gate_request(
-        command,
-        tree.path().to_path_buf(),
-        Duration::from_secs(120),
-        gate_id(0),
-    );
-    let output = host::HostRunner::new()
-        .run_blocking(&request)
-        .expect("supervise the review deadline helper");
-    assert!(
-        !output.timed_out,
-        "the review deadline helper exceeded its bound: {output:?}"
-    );
-    assert_eq!(output.code, Some(0), "{output:?}");
-    assert!(
-        output.stdout.contains("1 passed"),
-        "the helper ran its assertions: {output:?}"
-    );
+    subprocess_guards::review_timeouts_obey_the_platform_deadline_range();
 }
 
 #[test]
@@ -9733,9 +7591,6 @@ fn review_deadline_child() {
 const LEASE_KILL_CASE: &str = "UPSTROKE_TEST_LEASE_KILL_CASE";
 
 #[cfg(target_os = "linux")]
-const LEASE_KILL_ROOT: &str = "UPSTROKE_TEST_LEASE_KILL_ROOT";
-
-#[cfg(target_os = "linux")]
 const LEASE_KILL_ACK: &str = "UPSTROKE_TEST_LEASE_KILL_ACK";
 
 /// How long each Unix reaper of the killed coordinator takes over its
@@ -9788,586 +7643,42 @@ fn lease_kill_stub(case: &str) -> String {
     )
 }
 
-/// One process of the lease-kill fixture, as it was identified when this
-/// harness first found it: its pid, its start time (the clock ticks
-/// `/proc/<pid>/stat` records, which a reused pid would not share), its
-/// command name, and its process group.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Identified {
-    pid: libc::pid_t,
-    start: u64,
-    comm: String,
-    pgrp: libc::pid_t,
-}
-
-/// One `/proc/<pid>/stat` snapshot: the process's identity, its state letter,
-/// and its virtual memory size in bytes (`vsize`, field 23). Every live
-/// user-space process has `vsize > 0`; inside Linux `do_exit()`, `exit_mm()`
-/// detaches `tsk->mm` (`vsize == 0`) strictly before `exit_files()` closes
-/// open descriptors (releasing any `flock` hold) and before `exit_notify()`
-/// marks the task `'Z'`.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ProcStat {
-    id: Identified,
-    state: char,
-    vsize: u64,
-}
-
-/// `/proc/<pid>/stat` of a process this harness found through its own
-/// children lists, or one the kernel named ended: its identity, its state
-/// letter, and its `vsize`. A zombie keeps its record, start time included,
-/// until collected.
-#[cfg(target_os = "linux")]
-fn stat_of(pid: libc::pid_t) -> Result<ProcStat, String> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map_err(|error| format!("/proc/{pid}/stat: {error}"))?;
-    parse_proc_stat(pid, &stat)
-}
-
-#[cfg(target_os = "linux")]
-fn parse_proc_stat(pid: libc::pid_t, stat: &str) -> Result<ProcStat, String> {
-    let open = stat
-        .find('(')
-        .ok_or_else(|| format!("/proc/{pid}/stat: no `(`"))?;
-    let (comm, rest) = stat
-        .get(open + 1..)
-        .and_then(|after| after.rsplit_once(')'))
-        .ok_or_else(|| format!("/proc/{pid}/stat: no `)`"))?;
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    // After the command: state(0) ppid(1) pgrp(2) ... starttime(19) vsize(20).
-    let field = |index: usize| {
-        fields
-            .get(index)
-            .copied()
-            .ok_or_else(|| format!("/proc/{pid}/stat: field {index} is missing"))
-    };
-    let state = field(0)?.chars().next().unwrap_or('?');
-    let pgrp = field(2)?
-        .parse::<libc::pid_t>()
-        .map_err(|error| format!("/proc/{pid}/stat: pgrp: {error}"))?;
-    let start = field(19)?
-        .parse::<u64>()
-        .map_err(|error| format!("/proc/{pid}/stat: starttime: {error}"))?;
-    let vsize = field(20)?
-        .parse::<u64>()
-        .map_err(|error| format!("/proc/{pid}/stat: vsize: {error}"))?;
-    Ok(ProcStat {
-        id: Identified {
-            pid,
-            start,
-            comm: comm.to_owned(),
-            pgrp,
-        },
-        state,
-        vsize,
-    })
-}
-
-/// The children of `pid`, read from the children list of each of its tasks
-/// (`/proc/<pid>/task/<tid>/children`). An unreadable list is an error, never
-/// an answer of "no children"; and a list read empty is discovery only, never
-/// evidence that no child remains.
-#[cfg(target_os = "linux")]
-fn children_of(pid: &str) -> Result<Vec<libc::pid_t>, String> {
-    let task_dir = Path::new("/proc").join(pid).join("task");
-    let gone = |error: &std::io::Error| {
-        error.kind() == std::io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ESRCH)
-    };
-    children_in_passes(
-        || {
-            // A task is its id and its start time, since ids are reused. The
-            // start time is the twentieth field after the command, which
-            // closes at the last `)`. A task whose `stat` is gone is left out.
-            let mut listed = BTreeSet::new();
-            for task in std::fs::read_dir(&task_dir)? {
-                let id = task?.file_name();
-                let stat = task_dir.join(&id).join("stat");
-                let text = match std::fs::read_to_string(&stat) {
-                    Ok(text) => text,
-                    Err(error) if gone(&error) => continue,
-                    Err(error) => return Err(error),
-                };
-                let start = text
-                    .rsplit_once(')')
-                    .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-                    .ok_or_else(|| {
-                        std::io::Error::other(format!("{}: no starttime field", stat.display()))
-                    })?
-                    .parse::<u64>()
-                    .map_err(|error| {
-                        std::io::Error::other(format!("{}: starttime: {error}", stat.display()))
-                    })?;
-                listed.insert((id, start));
-            }
-            Ok(listed)
-        },
-        |(task, _): &(std::ffi::OsString, u64)| {
-            std::fs::read_to_string(task_dir.join(task).join("children"))
-        },
-        |(task, _): &(std::ffi::OsString, u64)| {
-            // The state is the first field after the command, which closes at
-            // the last `)`. A zombie (`Z`) or dead (`X`, `x`) task is ending,
-            // and so is one whose `stat` is gone.
-            let stat = task_dir.join(task).join("stat");
-            match std::fs::read_to_string(&stat) {
-                Ok(text) => {
-                    let state = text
-                        .rsplit_once(')')
-                        .and_then(|(_, rest)| rest.split_whitespace().next())
-                        .ok_or_else(|| {
-                            std::io::Error::other(format!("{}: no state field", stat.display()))
-                        })?;
-                    Ok(!matches!(state, "Z" | "X" | "x"))
-                }
-                Err(error) if gone(&error) => Ok(false),
-                Err(error) => Err(error),
-            }
-        },
-        std::thread::sleep,
-    )
-    .map_err(|error| format!("{}: {error}", task_dir.display()))
-}
-
-/// The rule of [`children_of`], with its readers passed in as testable hooks.
-#[cfg(target_os = "linux")]
-fn children_in_passes<T: Ord + std::fmt::Debug>(
-    mut list_tasks: impl FnMut() -> std::io::Result<BTreeSet<T>>,
-    mut read_children: impl FnMut(&T) -> std::io::Result<String>,
-    mut running_normally: impl FnMut(&T) -> std::io::Result<bool>,
-    mut pause: impl FnMut(std::time::Duration),
-) -> Result<Vec<libc::pid_t>, String> {
-    const PASSES: usize = 5;
-    // The pause before the second pass, the third, the fourth and the fifth:
-    // growing, so that the passes span long enough for a thread that is
-    // ending, and still listed in its dead state, to be released.
-    const PAUSES: [std::time::Duration; PASSES - 1] = [
-        std::time::Duration::from_millis(1),
-        std::time::Duration::from_millis(5),
-        std::time::Duration::from_millis(20),
-        std::time::Duration::from_millis(50),
-    ];
-    let mut last = String::new();
-    for pass in 0..PASSES {
-        if let Some(wait) = pass.checked_sub(1).and_then(|before| PAUSES.get(before)) {
-            pause(*wait);
-        }
-        let before = list_tasks().map_err(|error| error.to_string())?;
-        let mut children = Vec::new();
-        let mut changed = Vec::new();
-        for task in &before {
-            match read_children(task) {
-                Ok(text) => {
-                    for child in text.split_whitespace() {
-                        let pid = child.parse::<libc::pid_t>().map_err(|error| {
-                            format!("the children list of task {task:?}: {child}: {error}")
-                        })?;
-                        children.push(pid);
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    changed.push(format!(
-                        "the children list of task {task:?} was not found ({error})"
-                    ));
-                }
-                Err(error) => return Err(format!("the children list of task {task:?}: {error}")),
-            }
-        }
-        for task in &before {
-            match running_normally(task) {
-                Ok(true) => {}
-                Ok(false) => changed.push(format!(
-                    "task {task:?} was not running normally after the reads"
-                )),
-                Err(error) => return Err(format!("the state of task {task:?}: {error}")),
-            }
-        }
-        let after = list_tasks().map_err(|error| error.to_string())?;
-        if after != before {
-            changed.push(format!(
-                "the tasks listed after the reads, {after:?}, were not those listed before them, \
-                 {before:?}"
-            ));
-        }
-        if changed.is_empty() {
-            children.sort_unstable();
-            children.dedup();
-            return Ok(children);
-        }
-        last = changed.join(", and ");
-    }
-    Err(format!(
-        "none of {PASSES} passes over the tasks counted; in the last, {last}"
-    ))
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_not_lost_when_a_task_ends_after_its_list_was_opened() {
-    // B ends after its list was opened and hands its child to A, already read.
-    let mut listings = [
-        BTreeSet::from(["A", "B"]),
-        BTreeSet::from(["A"]),
-        BTreeSet::from(["A"]),
-        BTreeSet::from(["A"]),
-    ]
-    .into_iter();
-    let mut reads = [("A", ""), ("B", ""), ("A", "4242 ")].into_iter();
-    let mut listed = 0;
-    let answer = children_in_passes(
-        || {
-            listed += 1;
-            listings
-                .next()
-                .ok_or_else(|| std::io::Error::other("no listing is scripted"))
-        },
-        |task| {
-            let (expected, list) = reads.next().expect("a read the script holds");
-            assert_eq!(*task, expected, "the reads follow the listed tasks");
-            Ok(list.to_owned())
-        },
-        |_| Ok(true),
-        |_| {},
-    );
-    assert_eq!(
-        answer,
-        Ok(vec![4242]),
-        "the child B handed to A is found by a second pass, not lost to a first pass that read \
-         B's list empty after B ended"
-    );
-    assert_eq!(
-        listed, 4,
-        "two passes, each listing the tasks before and after its reads"
-    );
-    assert_eq!(reads.next(), None, "every scripted read was made");
+    proc_children::an_engines_children_are_not_lost_when_a_task_ends_after_its_list_was_opened();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_not_lost_when_a_task_id_is_reused_between_the_listings() {
-    // B ends after its list was opened and hands its child to A, already read;
-    // a new thread takes B's id, with a new start time, before the second
-    // listing. Its state, read through the id, is running.
-    let mut listings = [
-        BTreeSet::from([("A", 1), ("B", 1)]),
-        BTreeSet::from([("A", 1), ("B", 2)]),
-        BTreeSet::from([("A", 1), ("B", 2)]),
-        BTreeSet::from([("A", 1), ("B", 2)]),
-    ]
-    .into_iter();
-    let mut reads = [
-        (("A", 1), ""),
-        (("B", 1), ""),
-        (("A", 1), "4242 "),
-        (("B", 2), ""),
-    ]
-    .into_iter();
-    let mut listed = 0;
-    let answer = children_in_passes(
-        || {
-            listed += 1;
-            listings
-                .next()
-                .ok_or_else(|| std::io::Error::other("no listing is scripted"))
-        },
-        |task| {
-            let (expected, list) = reads.next().expect("a read the script holds");
-            assert_eq!(*task, expected, "the reads follow the listed tasks");
-            Ok(list.to_owned())
-        },
-        |_| Ok(true),
-        |_| {},
-    );
-    assert_eq!(
-        answer,
-        Ok(vec![4242]),
-        "the child B handed to A is found by a second pass, not lost to a first pass whose two \
-         listings held the same task ids, B's taken by a new thread"
-    );
-    assert_eq!(
-        listed, 4,
-        "two passes, each listing the tasks before and after its reads"
-    );
-    assert_eq!(reads.next(), None, "every scripted read was made");
+    proc_children::an_engines_children_are_not_lost_when_a_task_id_is_reused_between_the_listings();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_not_lost_when_a_task_still_listed_is_ending() {
-    // B is in both listings of the first pass, but begins to end after its
-    // list was read empty and hands its child to A, already read.
-    let events = std::cell::RefCell::new(Vec::new());
-    let mut listings = [
-        BTreeSet::from(["A", "B"]),
-        BTreeSet::from(["A", "B"]),
-        BTreeSet::from(["A"]),
-        BTreeSet::from(["A"]),
-    ]
-    .into_iter();
-    let mut reads = [("A", ""), ("B", ""), ("A", "4242 ")].into_iter();
-    let mut states = [("A", true), ("B", false), ("A", true)].into_iter();
-    let answer = children_in_passes(
-        || {
-            events.borrow_mut().push("list".to_owned());
-            listings
-                .next()
-                .ok_or_else(|| std::io::Error::other("no listing is scripted"))
-        },
-        |task| {
-            events.borrow_mut().push(format!("read {task}"));
-            let (expected, list) = reads.next().expect("a read the script holds");
-            assert_eq!(*task, expected, "the reads follow the listed tasks");
-            Ok(list.to_owned())
-        },
-        |task| {
-            events.borrow_mut().push(format!("state {task}"));
-            let (expected, running) = states.next().expect("a state the script holds");
-            assert_eq!(*task, expected, "the states asked follow the listed tasks");
-            Ok(running)
-        },
-        |_| {},
-    );
-    assert_eq!(
-        answer,
-        Ok(vec![4242]),
-        "the child B handed to A is found by a second pass, not lost to a first pass whose two \
-         listings agreed while B was ending"
-    );
-    assert_eq!(
-        events.into_inner(),
-        [
-            "list", "read A", "read B", "state A", "state B", "list", "list", "read A", "state A",
-            "list",
-        ],
-        "two passes, each asking every listed task's state after its reads and before its second \
-         listing"
-    );
+    proc_children::an_engines_children_are_not_lost_when_a_task_still_listed_is_ending();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_found_after_pauses_when_a_task_stays_listed_while_ending() {
-    // B has handed its child to A and stays listed, ending, for three passes;
-    // on the fourth it is gone and the child is in A's list.
-    let events = std::cell::RefCell::new(Vec::new());
-    let mut pauses = Vec::new();
-    let ending = || BTreeSet::from(["A", "B"]);
-    let mut listings = [
-        ending(),
-        ending(),
-        ending(),
-        ending(),
-        ending(),
-        ending(),
-        BTreeSet::from(["A"]),
-        BTreeSet::from(["A"]),
-    ]
-    .into_iter();
-    let mut reads = [
-        ("A", ""),
-        ("B", ""),
-        ("A", ""),
-        ("B", ""),
-        ("A", ""),
-        ("B", ""),
-        ("A", "4242 "),
-    ]
-    .into_iter();
-    let mut states = [
-        ("A", true),
-        ("B", false),
-        ("A", true),
-        ("B", false),
-        ("A", true),
-        ("B", false),
-        ("A", true),
-    ]
-    .into_iter();
-    let answer = children_in_passes(
-        || {
-            events.borrow_mut().push("list".to_owned());
-            listings
-                .next()
-                .ok_or_else(|| std::io::Error::other("no listing is scripted"))
-        },
-        |task| {
-            events.borrow_mut().push(format!("read {task}"));
-            let (expected, list) = reads.next().expect("a read the script holds");
-            assert_eq!(*task, expected, "the reads follow the listed tasks");
-            Ok(list.to_owned())
-        },
-        |task| {
-            events.borrow_mut().push(format!("state {task}"));
-            let (expected, running) = states.next().expect("a state the script holds");
-            assert_eq!(*task, expected, "the states asked follow the listed tasks");
-            Ok(running)
-        },
-        |wait| {
-            events.borrow_mut().push("pause".to_owned());
-            pauses.push(wait);
-        },
+    proc_children::an_engines_children_are_found_after_pauses_when_a_task_stays_listed_while_ending(
     );
-    assert_eq!(
-        pauses,
-        [
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(5),
-            std::time::Duration::from_millis(20),
-        ],
-        "a pause after each of the three discarded passes, each longer than the one before"
-    );
-    assert_eq!(
-        answer,
-        Ok(vec![4242]),
-        "the child B handed to A is found by the fourth pass, made after B, ending through three \
-         passes, was released"
-    );
-    let pass_with_b_ending = [
-        "list", "read A", "read B", "state A", "state B", "list", "pause",
-    ];
-    let mut expected = pass_with_b_ending.repeat(3);
-    expected.extend(["list", "read A", "state A", "list"]);
-    assert_eq!(
-        events.into_inner(),
-        expected,
-        "three passes discarded for B ending, each followed by a pause, then a fourth that counts"
-    );
-    assert_eq!(listings.next(), None, "every scripted listing was made");
-    assert_eq!(reads.next(), None, "every scripted read was made");
-    assert_eq!(states.next(), None, "every scripted state was asked");
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_read_in_another_pass_when_a_list_is_not_found() {
-    // The listings agree, so the not-found read alone discards the first pass.
-    let mut listings = [
-        BTreeSet::from(["A", "B"]),
-        BTreeSet::from(["A", "B"]),
-        BTreeSet::from(["A"]),
-        BTreeSet::from(["A"]),
-    ]
-    .into_iter();
-    let mut reads = [("A", Some("7 ")), ("B", None), ("A", Some("8 "))].into_iter();
-    let mut listed = 0;
-    let answer = children_in_passes(
-        || {
-            listed += 1;
-            listings
-                .next()
-                .ok_or_else(|| std::io::Error::other("no listing is scripted"))
-        },
-        |task| {
-            let (expected, list) = reads.next().expect("a read the script holds");
-            assert_eq!(*task, expected, "the reads follow the listed tasks");
-            list.map(str::to_owned)
-                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
-        },
-        |_| Ok(true),
-        |_| {},
-    );
-    assert_eq!(
-        answer,
-        Ok(vec![8]),
-        "a pass in which B's list was not found is discarded whole, its read of A included, and \
-         the next pass's answer is returned"
-    );
-    assert_eq!(
-        listed, 4,
-        "two passes, each listing the tasks before and after its reads"
-    );
-    assert_eq!(reads.next(), None, "every scripted read was made");
+    proc_children::an_engines_children_are_read_in_another_pass_when_a_list_is_not_found();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_tasks_that_change_under_every_pass_end_in_an_error_after_five_passes() {
-    let mut listed = 0;
-    let mut pauses = Vec::new();
-    let answer = children_in_passes(
-        || {
-            listed += 1;
-            if listed > 10 {
-                return Err(std::io::Error::other("a listing after the fifth pass"));
-            }
-            Ok(BTreeSet::from([listed]))
-        },
-        |_| Ok("4242 ".to_owned()),
-        |_| Ok(true),
-        |wait| pauses.push(wait),
+    proc_children::an_engines_tasks_that_change_under_every_pass_end_in_an_error_after_five_passes(
     );
-    assert_eq!(
-        answer,
-        Err(
-            "none of 5 passes over the tasks counted; in the last, the tasks listed after the \
-             reads, {10}, were not those listed before them, {9}"
-                .to_owned()
-        ),
-        "tasks that change under every pass end in an error that says what changed in the last \
-         pass, never in the children its reads found"
-    );
-    assert_eq!(
-        listed, 10,
-        "five passes, each listing the tasks before and after its reads"
-    );
-    assert_eq!(
-        pauses,
-        [
-            std::time::Duration::from_millis(1),
-            std::time::Duration::from_millis(5),
-            std::time::Duration::from_millis(20),
-            std::time::Duration::from_millis(50),
-        ],
-        "a growing pause between each pass and the next, and none after the fifth"
-    );
-}
-
-/// What is established about a process this harness identified. Only
-/// [`Observed::Live`] is a positive premise of liveness; [`Observed::Ended`]
-/// is an owned fact that the process reached zombie/dead or was collected;
-/// [`Observed::Exiting`] is the Linux kernel `do_exit()` window after
-/// `exit_mm()` (`vsize == 0`) and `exit_files()` (which releases `flock`
-/// holds) and before `exit_notify()` marks the task `'Z'`;
-/// [`Observed::Unknown`] is none of these and fails closed.
-#[cfg(target_os = "linux")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Observed {
-    /// Its pid answers the start time it was identified with, with a live
-    /// user-space address space (`vsize > 0`) and a state that is neither
-    /// zombie nor dead.
-    Live,
-    /// Its pid answers the start time it was identified with, is not yet
-    /// zombie or dead, and has already released its user-space address space
-    /// (`vsize == 0`): Linux `do_exit()` has run `exit_mm()` and cannot return
-    /// to user space, even though `exit_notify()` has not yet marked it `'Z'`.
-    Exiting(String),
-    /// Its ending is an owned fact: this harness collected it with that
-    /// identity, or it has exited (a zombie answering that identity) and waits
-    /// for this harness to collect it.
-    Ended(String),
-    /// Nothing establishes any of the above: an observation that could not be
-    /// read, or a pid now naming another process.
-    Unknown(String),
-}
-
-#[cfg(target_os = "linux")]
-fn classify_stat(who: &Identified, stat: Result<ProcStat, String>) -> Observed {
-    match stat {
-        Ok(now) if now.id.start == who.start && matches!(now.state, 'Z' | 'X') => Observed::Ended(
-            format!("exited (state {}) and not yet collected", now.state),
-        ),
-        Ok(now) if now.id.start == who.start && now.vsize == 0 => Observed::Exiting(format!(
-            "exiting in kernel (state {}, mm released) and not yet zombie",
-            now.state
-        )),
-        Ok(now) if now.id.start == who.start => Observed::Live,
-        Ok(now) => Observed::Unknown(format!(
-            "pid {} now names another process: {} started at {} (state {})",
-            who.pid, now.id.comm, now.id.start, now.state
-        )),
-        Err(error) => Observed::Unknown(error),
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -10385,97 +7696,13 @@ fn observed(who: &Identified, owned: &OwnedDescendants) -> Observed {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_proc_stat_parser_reads_comm_pgrp_starttime_and_vsize_across_parentheses() {
-    let synthetic = "4242 (upstroke (attach) 1) R 100 4242 100 0 -1 4194368 \
-                     0 0 0 0 0 0 0 0 20 0 1 0 987654 18780160 2560";
-    let parsed = parse_proc_stat(4242, synthetic).expect("a complete synthetic stat line");
-    assert_eq!(parsed.id.pid, 4242);
-    assert_eq!(parsed.id.comm, "upstroke (attach) 1");
-    assert_eq!(parsed.id.pgrp, 4242);
-    assert_eq!(parsed.id.start, 987_654);
-    assert_eq!(parsed.state, 'R');
-    assert_eq!(parsed.vsize, 18_780_160);
-
-    let missing_vsize = "4242 (upstroke-attach) R 100 4242 100 0 -1 4194368 \
-                         0 0 0 0 0 0 0 0 20 0 1 0 987654";
-    assert!(
-        parse_proc_stat(4242, missing_vsize)
-            .expect_err("a stat line without vsize fails")
-            .contains("field 20 is missing")
-    );
-
-    let self_pid = libc::pid_t::try_from(std::process::id()).expect("current pid fits pid_t");
-    let self_stat = stat_of(self_pid).expect("current process /proc/pid/stat");
-    assert!(
-        self_stat.vsize > 0,
-        "a live user-space process has a nonzero virtual address space: {self_stat:?}"
-    );
-    assert_eq!(
-        classify_stat(&self_stat.id, Ok(self_stat.clone())),
-        Observed::Live
-    );
+    proc_stat::a_proc_stat_parser_reads_comm_pgrp_starttime_and_vsize_across_parentheses();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn a_covered_process_is_exiting_not_live_once_linux_do_exit_releases_its_mm() {
-    let who = Identified {
-        pid: 93117,
-        start: 123_456,
-        comm: "upstroke-attach".to_owned(),
-        pgrp: 93117,
-    };
-    let stat_with = |start, state, vsize| {
-        Ok(ProcStat {
-            id: Identified {
-                start,
-                ..who.clone()
-            },
-            state,
-            vsize,
-        })
-    };
-
-    assert_eq!(
-        classify_stat(&who, stat_with(123_456, 'S', 18_780_160)),
-        Observed::Live,
-        "a process with a live mm and non-zombie state is Live"
-    );
-    assert!(
-        matches!(
-            classify_stat(&who, stat_with(123_456, 'R', 0)),
-            Observed::Exiting(_)
-        ),
-        "a process in Linux do_exit() after exit_mm() (vsize == 0) and before exit_notify() \
-         ('Z') is Exiting, not Live"
-    );
-    assert!(
-        matches!(
-            classify_stat(&who, stat_with(123_456, 'Z', 0)),
-            Observed::Ended(_)
-        ),
-        "a zombie stays Ended even though its vsize is also 0"
-    );
-    assert!(
-        matches!(
-            classify_stat(&who, stat_with(123_456, 'X', 0)),
-            Observed::Ended(_)
-        ),
-        "a dead task stays Ended"
-    );
-    assert!(
-        matches!(
-            classify_stat(&who, stat_with(999_999, 'R', 0)),
-            Observed::Unknown(_)
-        ),
-        "a reused pid with a different start time fails closed as Unknown even if vsize == 0"
-    );
-    assert!(
-        matches!(
-            classify_stat(&who, Err("read error".to_owned())),
-            Observed::Unknown(_)
-        ),
-        "an unreadable stat fails closed as Unknown"
-    );
+    proc_stat::a_covered_process_is_exiting_not_live_once_linux_do_exit_releases_its_mm();
 }
 
 /// What one `waitpid(pid, WNOHANG)` answered.
@@ -10983,51 +8210,6 @@ fn lease_kill_coordinator_child() {
     });
 }
 
-/// The pids written at `path`, once it is there: possibly none.
-#[cfg(target_os = "linux")]
-fn pids_at(path: &Path) -> Option<Vec<libc::pid_t>> {
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(
-        text.split_whitespace()
-            .filter_map(|pid| pid.parse().ok())
-            .collect(),
-    )
-}
-
-/// Every candidate for the command reaper that registered the paused
-/// `helper`'s process group, each paired with the group anchor it forked into
-/// that group: a child of the coordinator (`forks`) that is neither the helper
-/// nor a member of the helper's group, and a child of that candidate's own in
-/// the helper's group that is not the helper. The helper is never its own
-/// candidate: until it execs its `sleep`, the stub's `mv` that publishes its
-/// acknowledgement is a child of the helper in the helper's group. Each is
-/// identified by pid and start time; the caller requires exactly one.
-#[cfg(target_os = "linux")]
-fn helper_reaper_candidates(
-    helper: libc::pid_t,
-    forks: &[libc::pid_t],
-) -> Vec<(Identified, Identified)> {
-    let mut candidates = Vec::new();
-    for fork in forks.iter().copied().filter(|fork| *fork != helper) {
-        let Ok(reaper) = stat_of(fork).map(|stat| stat.id) else {
-            continue;
-        };
-        if reaper.pgrp == helper {
-            continue;
-        }
-        candidates.extend(
-            children_of(&fork.to_string())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|anchor| *anchor != helper)
-                .filter_map(|anchor| stat_of(anchor).ok().map(|stat| stat.id))
-                .filter(|anchor| anchor.pgrp == helper)
-                .map(|anchor| (reaper.clone(), anchor)),
-        );
-    }
-    candidates
-}
-
 /// The owned, bounded harness of the lease-kill guards.
 ///
 /// It adopts every process the coordinator will leave ([`OwnedDescendants`],
@@ -11415,77 +8597,6 @@ const HANDOFF_CASE: &str = "UPSTROKE_TEST_HANDOFF_CASE";
 #[cfg(target_os = "linux")]
 const HANDOFF_STATE: &str = "UPSTROKE_TEST_HANDOFF_STATE";
 
-/// A stateful `docker` the killed coordinator's runner, its container-label
-/// backstop and the contender's real startup census all share, so that every
-/// one of them sees the same containers. Each call is appended to
-/// `$UPSTROKE_TEST_HANDOFF_STATE/calls` as its caller's pid (`$PPID`) and its
-/// arguments, so the harness can attribute each removal to its owner. `create`
-/// records the container's labels under `containers/<name>`; `ps` answers the
-/// backstop's `--quiet` listing with names, an observation by `name=` with its
-/// state, and the census's labelled listing with the six fields its format
-/// asks for, each filtered on every `label=` it is given; `rm` removes the
-/// record; every other verb succeeds with nothing to say.
-#[cfg(target_os = "linux")]
-fn handoff_stub() -> String {
-    format!(
-        "#!/bin/sh\n\
-         state=\"$UPSTROKE_TEST_HANDOFF_STATE\"\n\
-         printf '%s %s\\n' \"$PPID\" \"$*\" >> \"$state/calls\"\n\
-         case \"$1\" in\n\
-         create)\n\
-         \x20 name=''; labels=''; previous=''\n\
-         \x20 for argument in \"$@\"; do\n\
-         \x20   case \"$previous\" in\n\
-         \x20     --name) name=\"$argument\" ;;\n\
-         \x20     --label) labels=\"$labels$argument\n\"\n\
-         \x20   esac\n\
-         \x20   previous=\"$argument\"\n\
-         \x20 done\n\
-         \x20 printf '%s' \"$labels\" > \"$state/containers/$name\"\n\
-         \x20 printf '%s\\n' \"$name\" ;;\n\
-         container)\n\
-         \x20 case \"$*\" in\n\
-         \x20   *'{{{{.Image}}}}'*) printf '%s\\n' '{IMAGE_ID}' ;;\n\
-         \x20 esac ;;\n\
-         ps)\n\
-         \x20 quiet=''; named=''; labelled=''; previous=''\n\
-         \x20 for argument in \"$@\"; do\n\
-         \x20   [ \"$argument\" = --quiet ] && quiet=yes\n\
-         \x20   if [ \"$previous\" = --filter ]; then\n\
-         \x20     case \"$argument\" in\n\
-         \x20       name=*) named=\"${{argument#name=}}\" ;;\n\
-         \x20       label=*) labelled=\"$labelled ${{argument#label=}}\" ;;\n\
-         \x20     esac\n\
-         \x20   fi\n\
-         \x20   previous=\"$argument\"\n\
-         \x20 done\n\
-         \x20 for record in \"$state\"/containers/*; do\n\
-         \x20   [ -f \"$record\" ] || continue\n\
-         \x20   name=$(basename \"$record\")\n\
-         \x20   [ -n \"$named\" ] && [ \"$name\" != \"$named\" ] && continue\n\
-         \x20   selected=yes\n\
-         \x20   for label in $labelled; do grep -qxF \"$label\" \"$record\" || selected=''; done\n\
-         \x20   [ -n \"$selected\" ] || continue\n\
-         \x20   if [ -n \"$quiet\" ]; then printf '%s\\n' \"$name\"\n\
-         \x20   elif [ -n \"$named\" ]; then printf '%s\\037created\\n' \"$name\"\n\
-         \x20   else\n\
-         \x20     value() {{ sed -n \"s/^$1=//p\" \"$record\" | head -n 1; }}\n\
-         \x20     printf '%s\\037%s\\037%s\\037%s\\037%s\\037%s\\n' \"$name\" \
-         \"$(value upstroke.private_root)\" \"$(value upstroke.run)\" \
-         \"$(value upstroke.run_dir)\" \"$(value upstroke.incarnation)\" \
-         \"$(value upstroke.invocation)\"\n\
-         \x20   fi\n\
-         \x20 done ;;\n\
-         rm)\n\
-         \x20 for argument in \"$@\"; do\n\
-         \x20   case \"$argument\" in rm|-*) ;; *) rm -f \"$state/containers/$argument\" ;; esac\n\
-         \x20 done ;;\n\
-         *) ;;\n\
-         esac\n\
-         exit 0\n"
-    )
-}
-
 /// The killed coordinator's runner pauses here: at `Container.Start`'s
 /// `Before`, after the intent, the view and the container exist and every
 /// helper question before the start (the create, its image inspection) has
@@ -11660,40 +8771,6 @@ fn handoff_contender_child() {
     tell("reclaimed", &reclaimed.join("\n"));
     hear("release");
     drop(worktree);
-}
-
-/// Whether the backstop has reached `point` of its ending: it writes one byte to
-/// the point's arrival file, which the harness created empty to arm the point.
-#[cfg(target_os = "linux")]
-fn arrived_at(gate: &Path, point: &str) -> bool {
-    std::fs::metadata(format!("{}.{point}.arrived", gate.display()))
-        .is_ok_and(|metadata| metadata.len() > 0)
-}
-
-/// The calls the stub recorded from `pid`, each as its arguments.
-#[cfg(target_os = "linux")]
-fn calls_of(state: &Path, pid: libc::pid_t) -> Vec<String> {
-    let prefix = format!("{pid} ");
-    std::fs::read_to_string(state.join("calls"))
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
-        .collect()
-}
-
-/// The containers the stub's state holds, by name.
-#[cfg(target_os = "linux")]
-fn stub_containers(state: &Path) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(state.join("containers"))
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
 }
 
 /// The owned, bounded harness of the handoff guards, under the same collection
@@ -12214,12 +9291,12 @@ fn a_backstop_that_holds_the_worktree_refuses_every_admission_until_it_has_remov
     );
 }
 
-/// A child that ends at once, for the focused ownership check of
-/// [`RunningTestChild`]'s cleanup.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "a child that ends at once, for the running-test-child ownership check"]
-fn a_child_that_ends_at_once() {}
+fn a_child_that_ends_at_once() {
+    subprocess_guards::a_child_that_ends_at_once();
+}
 
 /// The isolated harness of that check: it starts the child through a handle,
 /// plays the other waiter itself by collecting the child by its pid, then ends
@@ -12262,30 +9339,27 @@ fn running_test_child_ownership_harness_child() {
     ));
 }
 
-/// [`RunningTestChild`] fails closed: with its child's status already taken by
-/// another waiter, ending the handle signals nothing -- its own `try_wait`
-/// answers `ECHILD`, so the group it would have signalled is not known to be
-/// its own -- records that collection is not established, and answers `None`,
-/// which every harness here reports as no collection.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_running_test_child_whose_status_another_waiter_took_is_neither_signalled_nor_credited() {
-    let tree = repo::scratch("running-test-child-ownership");
-    let ended = crate::agent::proc::test_support::run_test_isolated(
-        "runner::container::exec::tests::running_test_child_ownership_harness_child",
-        &[(LEASE_KILL_ROOT, tree.path().as_os_str())],
-        Duration::from_secs(120),
-    );
-    assert!(
-        ended.status.is_some_and(|status| status.success()) && ended.stdout.contains("1 passed"),
-        "the isolated harness ended: {ended}"
-    );
-    let said = format!("{}{}", ended.stdout, ended.stderr);
-    for line in [
-        "running test child collection: not established for ",
-        "its own wait failed before any signal",
-        "a handle whose child another waiter collected credited nothing: true",
-    ] {
-        assert!(said.contains(line), "missing `{line}`: {ended}");
-    }
+    subprocess_guards::a_running_test_child_whose_status_another_waiter_took_is_neither_signalled_nor_credited();
 }
+
+#[cfg(test)]
+mod confinement_and_env;
+#[cfg(test)]
+mod covered_launch_and_reaper_censuses;
+#[cfg(test)]
+mod helpers;
+#[cfg(test)]
+mod proc_children;
+#[cfg(test)]
+mod proc_stat;
+#[cfg(test)]
+mod pure_builders;
+#[cfg(test)]
+mod resource_and_gate_censuses;
+#[cfg(test)]
+mod source_scan;
+#[cfg(test)]
+mod subprocess_guards;
