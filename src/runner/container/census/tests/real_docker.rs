@@ -43,22 +43,10 @@ pub(super) fn the_gated_censuss_names_are_scoped_to_this_build_slot() {
     );
 }
 
-pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
-    let trace = ContainerTrace::recording();
-    let docker = match crate::runner::container::docker_gate(
-        "real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one",
-        trace.clone(),
-    ) {
-        Ok(docker) => docker,
-        Err(reason) => {
-            assert_eq!(
-                reason,
-                crate::runner::container::fake::absent_reason(),
-                "a Docker-gated test skipped for a reason the gate does not know about"
-            );
-            return;
-        }
-    };
+pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one(
+    docker: &dyn ContainerRuntime,
+    trace: ContainerTrace,
+) {
     let image = ["alpine:3.20", "busybox:latest", "debian:stable-slim"]
         .into_iter()
         .find_map(|reference| docker.image_by_reference(reference).ok().flatten());
@@ -78,7 +66,7 @@ pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one
     liveness.set_live(&live.run_dir);
 
     crate::runner::container::fake::preclean_names(
-        docker.as_ref(),
+        docker,
         &DisposableDirView::new(ContainerTrace::off()),
         &root,
         &[&live.name(&shell_probe()), &dead.name(&shell_probe())],
@@ -122,7 +110,7 @@ pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one
         };
         let view = DisposableDirView::new(ContainerTrace::off());
         let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
+        crate::runner::container::launch(&mut hooks, docker, &view, &plan)
             .expect("launch a real container from the recorded image id");
         names.push(name);
     }
@@ -135,7 +123,7 @@ pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one
         &Census {
             private_root: &root,
             start: &start,
-            runtime: docker.as_ref(),
+            runtime: docker,
             liveness: &liveness,
             view: &view,
         },
@@ -146,7 +134,7 @@ pub(super) fn run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one
         let mut hooks = RecordingHooks::new(ContainerTrace::off());
         let _ = crate::runner::container::reclaim(
             &mut hooks,
-            docker.as_ref(),
+            docker,
             &view,
             &root,
             name,

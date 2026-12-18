@@ -15,7 +15,6 @@ use super::super::{
 use super::artifacts::{SITES_WITHOUT_A_FUNNEL, artifact_content, funnel_module};
 use super::cfg;
 use super::denylist::inline_module_openers;
-use super::fences::is_whole_file_test_module;
 use super::{
     AllowlistEntry, allowlist, clippy_outcome, clippy_outcomes, repo_root, scanned_sources,
     scratch_dir,
@@ -228,38 +227,65 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
 }
 
 pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
-    let container: Vec<(String, String)> = scanned_sources()
+    fn walk_rs(dir: &Path, into: &mut Vec<PathBuf>) {
+        let entries =
+            fs::read_dir(dir).unwrap_or_else(|err| panic!("read_dir {}: {err}", dir.display()));
+        let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("entry").path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.is_dir() {
+                walk_rs(&path, into);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                into.push(path);
+            }
+        }
+    }
+    let src_root = repo_root().join("src");
+    let mut raw_paths = vec![src_root.join("runner").join("container.rs")];
+    walk_rs(&src_root.join("runner").join("container"), &mut raw_paths);
+    let container: Vec<(PathBuf, String)> = raw_paths
         .into_iter()
-        .filter(|(path, _)| {
-            path.starts_with("src/runner/container")
-                && !path.ends_with("/tests.rs")
-                && !path.starts_with("src/runner/container/tests/")
-                && !(path.starts_with("src/runner/container/census/tests/")
-                    && is_whole_file_test_module(path))
-                && !path.starts_with("src/runner/container/exec/tests/")
-                && !path.starts_with("src/runner/container/resolve/tests/")
+        .filter_map(|abs| {
+            let rel = abs
+                .strip_prefix(&src_root)
+                .expect("under src/")
+                .to_path_buf();
+            let excluded = rel.file_name().is_some_and(|name| name == "tests.rs")
+                || rel.starts_with(Path::new("runner/container/tests"))
+                || (rel.starts_with(Path::new("runner/container/census/tests"))
+                    && cfg::WHOLE_FILE_TEST_MODULES
+                        .iter()
+                        .any(|module| module.as_path() == rel.as_path()))
+                || rel.starts_with(Path::new("runner/container/exec/tests"))
+                || rel.starts_with(Path::new("runner/container/resolve/tests"));
+            if excluded {
+                None
+            } else {
+                let source = fs::read_to_string(&abs).expect("read container source");
+                Some((rel, source))
+            }
         })
         .collect();
-    let modules: BTreeSet<&str> = container.iter().map(|(path, _)| path.as_str()).collect();
+    let modules: BTreeSet<PathBuf> = container.iter().map(|(path, _)| path.clone()).collect();
     assert_eq!(
         modules,
         BTreeSet::from([
-            "src/runner/container.rs",
-            "src/runner/container/census.rs",
-            "src/runner/container/client.rs",
-            "src/runner/container/codec.rs",
-            "src/runner/container/diagnostics.rs",
-            "src/runner/container/env.rs",
-            "src/runner/container/exec.rs",
-            "src/runner/container/fake.rs",
-            "src/runner/container/hooks.rs",
-            "src/runner/container/intent.rs",
-            "src/runner/container/intent_store.rs",
-            "src/runner/container/lifecycle.rs",
-            "src/runner/container/ops.rs",
-            "src/runner/container/resolve.rs",
-            "src/runner/container/runtime.rs",
-            "src/runner/container/view.rs",
+            PathBuf::from("runner/container.rs"),
+            PathBuf::from("runner/container/census.rs"),
+            PathBuf::from("runner/container/client.rs"),
+            PathBuf::from("runner/container/codec.rs"),
+            PathBuf::from("runner/container/diagnostics.rs"),
+            PathBuf::from("runner/container/env.rs"),
+            PathBuf::from("runner/container/exec.rs"),
+            PathBuf::from("runner/container/fake.rs"),
+            PathBuf::from("runner/container/hooks.rs"),
+            PathBuf::from("runner/container/intent.rs"),
+            PathBuf::from("runner/container/intent_store.rs"),
+            PathBuf::from("runner/container/lifecycle.rs"),
+            PathBuf::from("runner/container/ops.rs"),
+            PathBuf::from("runner/container/resolve.rs"),
+            PathBuf::from("runner/container/runtime.rs"),
+            PathBuf::from("runner/container/view.rs"),
         ]),
         "the container substrate's production modules moved; the seam this test \
          pins may no longer be inside the scanned set"
@@ -272,12 +298,12 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
         for (index, _) in code.match_indices("\"views\"") {
             let line = code[..index].matches('\n').count() + 1;
             sites.push(path.clone());
-            located.push(format!("{path}:{line}"));
+            located.push(format!("{}:{line}", path.display()));
         }
     }
     assert_eq!(
         sites,
-        vec!["src/runner/container/census.rs".to_owned()],
+        vec![PathBuf::from("runner/container/census.rs")],
         "the R19 view directory segment is declared in more than one production \
          site. `census::VIEWS_DIR` is the one definition and `exec::view_dir` \
          delegates to `census::view_path`; a second literal is a path that can \
@@ -287,7 +313,7 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
 
     let (_, census) = container
         .iter()
-        .find(|(path, _)| path == "src/runner/container/census.rs")
+        .find(|(path, _)| path.as_path() == Path::new("runner/container/census.rs"))
         .expect("the census module is in the scanned set");
     assert!(
         blank_comments(&production_region(census))

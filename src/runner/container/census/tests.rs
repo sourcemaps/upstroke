@@ -1621,7 +1621,25 @@ fn the_gated_censuss_names_are_scoped_to_this_build_slot() {
 
 #[test]
 fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
-    real_docker::run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one();
+    let trace = ContainerTrace::recording();
+    let docker = match crate::runner::container::docker_gate(
+        "real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one",
+        trace.clone(),
+    ) {
+        Ok(docker) => docker,
+        Err(reason) => {
+            assert_eq!(
+                reason,
+                crate::runner::container::fake::absent_reason(),
+                "a Docker-gated test skipped for a reason the gate does not know about"
+            );
+            return;
+        }
+    };
+    real_docker::run_real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one(
+        docker.as_ref(),
+        trace,
+    );
 }
 
 #[cfg(unix)]
