@@ -3936,9 +3936,16 @@ fn the_container_subtree_can_only_inspect_a_volume() {
         [
             "container.rs",
             "census.rs",
+            "client.rs",
+            "codec.rs",
+            "diagnostics.rs",
             "env.rs",
             "exec.rs",
+            "hooks.rs",
             "intent.rs",
+            "intent_store.rs",
+            "lifecycle.rs",
+            "ops.rs",
             "resolve.rs",
             "runtime.rs",
             "view.rs",
@@ -3990,8 +3997,8 @@ fn the_container_subtree_can_only_inspect_a_volume() {
 
     let funnel = &regions
         .iter()
-        .find(|(name, _)| name == "container.rs")
-        .expect("the funnel")
+        .find(|(name, _)| name == "ops.rs")
+        .expect("the container-ops funnel")
         .1;
     assert!(
         funnel.contains("fn expect_mounted_volumes_present"),
@@ -8123,7 +8130,7 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
         }
         match file.as_str() {
             "src/runner/container/exec.rs" => covered_launch = Some(production),
-            "src/runner/container.rs" => funnels = Some(production),
+            "src/runner/container/ops.rs" => funnels = Some(production),
             "src/runner/container/runtime.rs" => runtime_trait = Some(production),
             _ => {}
         }
@@ -8136,6 +8143,18 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
 
     found.sort();
     let mut expected = vec![
+        (
+            "src/runner/container.rs".to_owned(),
+            "create_container",
+            Naming::Reexport,
+            None,
+        ),
+        (
+            "src/runner/container.rs".to_owned(),
+            "start_container",
+            Naming::Reexport,
+            None,
+        ),
         (
             "src/runner/container/exec.rs".to_owned(),
             "create_container",
@@ -8184,7 +8203,7 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
     );
     assert_eq!(
         naming_start_container,
-        ["src/runner/container/exec.rs"]
+        ["src/runner/container.rs", "src/runner/container/exec.rs"]
             .into_iter()
             .map(str::to_owned)
             .collect::<BTreeSet<_>>()
@@ -8228,14 +8247,18 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
         ("src/export.rs", "start:", ""),
         ("src/export.rs", "start:", ""),
         ("src/util.rs", "start. in a macro argument", "tail"),
-        ("src/runner/container.rs", "File::create(", "write_synced"),
         (
-            "src/runner/container.rs",
+            "src/runner/container/intent_store.rs",
+            "File::create(",
+            "write_synced",
+        ),
+        (
+            "src/runner/container/ops.rs",
             "runtime.create(",
             "create_container",
         ),
         (
-            "src/runner/container.rs",
+            "src/runner/container/ops.rs",
             "runtime.start(",
             "start_container",
         ),
@@ -8280,14 +8303,21 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
     assert!(
         guarded > 100
             && unguarded.contains("src/runner/container.rs")
+            && unguarded.contains("src/runner/container/intent_store.rs")
+            && unguarded.contains("src/runner/container/ops.rs")
             && unguarded.contains("src/runner/container/view.rs")
+            && !unguarded.contains("src/runner/container/client.rs")
+            && !unguarded.contains("src/runner/container/codec.rs")
+            && !unguarded.contains("src/runner/container/diagnostics.rs")
+            && !unguarded.contains("src/runner/container/hooks.rs")
+            && !unguarded.contains("src/runner/container/lifecycle.rs")
             && !unguarded.contains("src/runner/container/exec.rs")
             && !unguarded.contains("src/runner/container/census.rs")
             && !unguarded.contains("src/engine/topology/attempt.rs"),
         "the lint-level walk read {guarded} modules where clippy refuses the runtime's primitives \
-         and these where it cannot: {unguarded:?}; the funnel and the Git view allow the lint, \
-         `exec.rs` and `census.rs` forbid it, and `engine/topology/attempt.rs` inherits \
-         `engine/topology.rs`'s forbid"
+         and these where it cannot: {unguarded:?}; the funnel, intent_store, ops, and Git view \
+         allow the lint, the pure container children, `exec.rs`, and `census.rs` forbid it, and \
+         `engine/topology/attempt.rs` inherits `engine/topology.rs`'s forbid"
     );
     assert_eq!(
         primitives, expected_primitives,
@@ -8344,7 +8374,7 @@ fn every_container_start_in_production_is_reached_only_through_a_covered_launch(
                 .expect("a signature ends");
         code[definitions[0]..end].to_owned()
     };
-    let funnels = funnels.expect("container.rs is scanned");
+    let funnels = funnels.expect("container/ops.rs is scanned");
     let runtime_trait = runtime_trait.expect("runtime.rs is scanned");
     for (code, definition, proof) in [
         (&funnels, "fn create_container(", "CoveredCreate<"),
@@ -8660,15 +8690,20 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
     (
         "src/agent/proc.rs",
         &[
-            "run_isolated",
-            "a_container_reaper_is_armed_only_at_the_terminate_site",
             "container_reaper_whose_cancellation_fails_child",
-            "a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor",
             "container_reaper_stopped_before_its_cancellation_child",
             "a_stopped_container_reaper_ends_its_caller_rather_than_releasing_it",
             "container_reaper_lease_child",
-            "an_armed_container_reaper_holds_no_cleanup_lease",
             "container_reaper_stopped_after_its_acknowledgement_child",
+        ],
+    ),
+    (
+        "src/agent/proc/tests/container_reaper.rs",
+        &[
+            "run_isolated",
+            "a_container_reaper_is_armed_only_at_the_terminate_site",
+            "a_container_reapers_failed_cancellation_ends_its_caller_through_the_signal_monitor",
+            "an_armed_container_reaper_holds_no_cleanup_lease",
             "a_container_reaper_stopped_after_acknowledging_its_cancel_does_not_wedge_its_caller",
         ],
     ),
@@ -8690,7 +8725,7 @@ const REAPER_TESTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "src/engine/topology/create/tests.rs",
+        "src/engine/topology/create/tests/reaper.rs",
         &[
             "fresh_p4_probe_child",
             "a_fresh_runs_p4_probe_container_is_killed_by_its_reaper_before_run_started",

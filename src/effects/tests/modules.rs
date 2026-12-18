@@ -199,6 +199,8 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
         "src/workspace_manager/worktree_ops.rs",
         "src/events/log.rs",
         "src/runner/container.rs",
+        "src/runner/container/intent_store.rs",
+        "src/runner/container/ops.rs",
     ];
     for path in FUNNELS {
         let source =
@@ -240,10 +242,17 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
         BTreeSet::from([
             "src/runner/container.rs",
             "src/runner/container/census.rs",
+            "src/runner/container/client.rs",
+            "src/runner/container/codec.rs",
+            "src/runner/container/diagnostics.rs",
             "src/runner/container/env.rs",
             "src/runner/container/exec.rs",
             "src/runner/container/fake.rs",
+            "src/runner/container/hooks.rs",
             "src/runner/container/intent.rs",
+            "src/runner/container/intent_store.rs",
+            "src/runner/container/lifecycle.rs",
+            "src/runner/container/ops.rs",
             "src/runner/container/resolve.rs",
             "src/runner/container/runtime.rs",
             "src/runner/container/view.rs",

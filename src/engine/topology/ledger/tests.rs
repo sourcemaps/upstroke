@@ -29,7 +29,8 @@ mod late_instances;
 // earlier incarnation's still-running Git writer creates after terminal
 // finalization's final sweep has scanned — is accounted `ResumablyOpen` in its
 // slot's row. The end-to-end tests in `late_instances` run at the level of C's own
-// final-sweep tests (T-FIN1, `src/workspace_manager/tests.rs`): a real
+// final-sweep tests (T-FIN1,
+// `src/workspace_manager/tests/incarnations_and_scrub_helpers.rs`): a real
 // repository and execution root, instances and registrations made by managers
 // of other incarnations, the frozen finalizer's cleanup replayed step by step
 // through the manager's public calls, and an observer at the `Before` phase of

@@ -17,7 +17,7 @@ pub(super) fn assert_every_container_effect_in_the_tree_goes_through_the_funnel(
         ".materialize(",
         ".discard(",
     ];
-    const FUNNEL: &str = "src/runner/container.rs";
+    const FUNNEL: &str = "src/runner/container/ops.rs";
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut offenders = Vec::new();

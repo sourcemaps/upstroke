@@ -18,7 +18,22 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
         "container::write_intent",
     ];
     const ALLOWED: &[(&str, &str)] = &[
-        ("src/runner/container.rs", "the funnel that writes them"),
+        (
+            "src/runner/container.rs",
+            "the Container funnel facade (re-exports `intent_store` and holds `#[cfg(test)]` helpers)",
+        ),
+        (
+            "src/runner/container/intent_store.rs",
+            "the durable intent-persistence funnel that writes, lists, and removes them",
+        ),
+        (
+            "src/runner/container/ops.rs",
+            "the runtime/view Container funnel bodies that take `ContainerName`",
+        ),
+        (
+            "src/runner/container/lifecycle.rs",
+            "the container release/cancel/reclaim orchestration that passes `ContainerName` to the funnels",
+        ),
         ("src/runner/container/intent.rs", "the record itself"),
         (
             "src/runner/container/census.rs",
@@ -40,7 +55,7 @@ fn no_module_outside_the_container_runner_writes_a_container_intent() {
     const EXCLUDED: &[&str] = &[
         "src/effects/tests/modules.rs",
         "src/engine/topology/coverage/tests.rs",
-        "src/engine/topology/create/tests.rs",
+        "src/engine/topology/create/tests/containers.rs",
         "src/engine/topology/recover/tests.rs",
         "src/engine/topology/recover/tests/publication.rs",
         "src/engine/topology/recover/tests/resume_core.rs",

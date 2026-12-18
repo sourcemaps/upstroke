@@ -5,7 +5,7 @@ disposition: deferred
 category: portability
 pr: 313
 reviewed_sha: 25edf23801a85ce1f46457a8266ab8d99228ae25
-location: src/workspace_manager/tests.rs:3214
+location: src/workspace_manager/tests/discovery_and_substitution.rs:503
 provenance: introduced_by_feature
 first_bad: 25edf238
 guard: none yet; a remedy may change where the witness runs but not what it requires where it runs, because a run that cannot build the 8.3 case has to end red or be counted as ignored, never as passed, and the remedy this file first proposed breaks that (see below); any remedy reaches the workflow, an instrument, so it is the owner's
