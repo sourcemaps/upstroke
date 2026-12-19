@@ -55,9 +55,13 @@ use std::collections::{BTreeMap, VecDeque};
 
 use thiserror::Error;
 
+use super::PoolKind;
+use super::calibrate::{
+    self, BucketPeriod, BucketScope, ClosedGrantView, LedgerView, OpenGrantView, PoolStandingSpec,
+};
 use super::protocol::{
     Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Name, Outcome, Refusal,
-    Request, Time, Token, Wait, parse_close, parse_request,
+    Request, Time, Token, UsdMicros, Wait, parse_close, parse_request,
 };
 
 /// Fallback hold of 600 seconds (10 minutes) for a bound pool after a `limited`
@@ -78,6 +82,146 @@ pub struct Listed {
     pub agent: Token,
     /// Listed pool and its optional profile.
     pub binding: Binding,
+}
+
+/// Account identity shared by aliases of the same pool account.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct AccountSlotKey {
+    /// Agent adapter that owns the account.
+    pub agent: Token,
+    /// Digest of the account key, absent for the agent's default account.
+    pub account_key_sha256: Option<String>,
+}
+
+/// Policy governing use of a listed pool for new work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolRoutePolicy {
+    /// Subscription quota.
+    Subscription,
+    /// Metered pool with a configured allowance.
+    Budgeted,
+    /// Metered pool without a fixed allowance.
+    Payg {
+        /// Explicit permission to route new work to this pool.
+        paid_authorized: bool,
+    },
+    /// Pool without a usage meter.
+    Unmetered,
+    /// Pool metered by requests rather than burn.
+    RequestPool,
+}
+
+/// Current meter reading and routing capacity for one quota bucket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BucketStanding {
+    /// Reset cadence.
+    pub period: BucketPeriod,
+    /// Models or usage covered by the bucket.
+    pub scope: BucketScope,
+    /// Used share in basis points.
+    pub used_bp: u32,
+    /// Next reset when known.
+    pub resets_at: Option<Time>,
+    /// Conservative bucket size in API-equivalent micro-dollars.
+    pub route_capacity_micros: u64,
+}
+
+/// Meter readings available to route work on one pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StandingReading {
+    /// At least one fresh bucket.
+    Fresh {
+        /// Earliest provider timestamp among the buckets when every included reading is dated.
+        as_of: Option<Time>,
+        /// Earliest actual receipt time among the fresh buckets.
+        received_at: Time,
+        /// Fresh bucket readings.
+        buckets: Vec<BucketStanding>,
+    },
+    /// The pool has no fresh meter reading.
+    Unavailable,
+}
+
+/// Routing state for the listed pool at the same position in the pool slice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolStanding {
+    /// Account shared by this pool and its aliases.
+    pub slot: AccountSlotKey,
+    /// Policy used for new placements.
+    pub policy: PoolRoutePolicy,
+    /// Basis points withheld from new placements.
+    pub reserve_bp: u32,
+    /// Current pool observation.
+    pub reading: StandingReading,
+}
+
+impl PoolStanding {
+    /// Projects a calibrated standing. Returns `None` if its agent token or any
+    /// receipt, dated observation, or reset cannot be represented in the protocol.
+    /// A metered pool without an allowance requires separate spending authorization.
+    pub fn from_calibrated(spec: &PoolStandingSpec) -> Option<Self> {
+        let slot = AccountSlotKey {
+            agent: Token::new(&spec.slot.agent)?,
+            // The standing owns its account identity independently of the poll output.
+            account_key_sha256: spec.slot.account_key_sha256.clone(),
+        };
+        let policy = match spec.pool.kind {
+            PoolKind::SubscriptionWindow => PoolRoutePolicy::Subscription,
+            PoolKind::Credits | PoolKind::ApiKey
+                if spec.pool.monthly_allowance_micros.is_some() =>
+            {
+                PoolRoutePolicy::Budgeted
+            }
+            PoolKind::Credits | PoolKind::ApiKey => PoolRoutePolicy::Payg {
+                paid_authorized: false,
+            },
+            PoolKind::Unmetered => PoolRoutePolicy::Unmetered,
+            PoolKind::RequestPool => PoolRoutePolicy::RequestPool,
+        };
+        let mut received_at = None;
+        let mut as_of = None;
+        let mut all_dated = true;
+        let mut buckets = Vec::new();
+        for bucket in &spec.buckets {
+            let Some(reading) = bucket.reading else {
+                continue;
+            };
+            received_at = Some(earlier_time(
+                received_at,
+                Time::from_unix(reading.received_at)?,
+            ));
+            if reading.as_of_present {
+                as_of = Some(earlier_time(as_of, Time::from_unix(reading.obs_time)?));
+            } else {
+                all_dated = false;
+            }
+            let resets_at = match reading.resets_at {
+                Some(reset) => Some(Time::from_unix(reset)?),
+                None => None,
+            };
+            buckets.push(BucketStanding {
+                period: bucket.period,
+                scope: bucket.scope,
+                used_bp: reading.used_bp,
+                resets_at,
+                route_capacity_micros: bucket.estimate.route_capacity_micros,
+            });
+        }
+        let reading = match received_at {
+            Some(received_at) => StandingReading::Fresh {
+                as_of: as_of.filter(|_| all_dated),
+                received_at,
+                buckets,
+            },
+            None => StandingReading::Unavailable,
+        };
+        Some(Self {
+            slot,
+            policy,
+            reserve_bp: spec.pool.reserve_bp,
+            reading,
+        })
+    }
 }
 
 /// Outcome of one [`Ledger::decide`] call and the unit of history persisted
@@ -210,6 +354,53 @@ impl Ledger {
             ledger.apply(record)?;
         }
         Ok(ledger)
+    }
+
+    /// Returns an owned calibration snapshot of the open and retained closed grants,
+    /// with model and burn evidence derived from each grant's chosen candidate.
+    pub fn calibration_view(&self) -> LedgerView {
+        let open = self
+            .open
+            .iter()
+            .filter_map(|entry| {
+                let model = granted_model(&entry.request, &entry.grant)?;
+                Some(OpenGrantView {
+                    seq: entry.seq,
+                    agent: entry.grant.agent.as_str().to_owned(),
+                    pool_sha256: binding_digest(&entry.grant),
+                    model: model.clone(),
+                    grant_at: entry.grant.at.unix_seconds(),
+                    expected_micros: entry.request.expected().map(UsdMicros::get),
+                })
+            })
+            .collect();
+        let mut last_closed_seq = 0;
+        let closed = self
+            .closed
+            .iter()
+            .filter_map(|entry| {
+                last_closed_seq = last_closed_seq.max(entry.seq);
+                let model = granted_model(&entry.request, &entry.grant)?;
+                let agent = entry.grant.agent.as_str();
+                Some(ClosedGrantView {
+                    seq: entry.seq,
+                    agent: agent.to_owned(),
+                    pool_sha256: binding_digest(&entry.grant),
+                    model: model.clone(),
+                    grant_at: entry.grant.at.unix_seconds(),
+                    closed_at: entry.closed.at.unix_seconds(),
+                    expected_micros: entry.request.expected().map(UsdMicros::get),
+                    evidence: calibrate::burn_evidence(agent, model, &entry.close),
+                    outcome: entry.close.outcome(),
+                })
+            })
+            .collect();
+        LedgerView {
+            grants_given: self.grants_given,
+            last_closed_seq,
+            open,
+            closed,
+        }
     }
 
     /// Decides one protocol line at `now` against `pools` without mutating the ledger.
@@ -545,6 +736,25 @@ impl Ledger {
             None => SessionLookup::None,
         }
     }
+}
+
+fn earlier_time(current: Option<Time>, time: Time) -> Time {
+    current
+        .filter(|old| old.unix_seconds() <= time.unix_seconds())
+        .unwrap_or(time)
+}
+
+fn binding_digest(grant: &Grant) -> Option<String> {
+    grant.binding.as_ref().map(|binding| binding.pool.sha256())
+}
+
+fn granted_model<'a>(request: &'a Request, grant: &Grant) -> Option<&'a Name> {
+    // Applying a grant checks that its agent identifies one of the request's candidates.
+    request
+        .candidates()
+        .iter()
+        .find(|candidate| candidate.agent == grant.agent)
+        .map(|candidate| &candidate.model)
 }
 
 fn same_name(a: &Name, b: &Name) -> bool {
