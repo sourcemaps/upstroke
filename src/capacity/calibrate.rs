@@ -83,7 +83,7 @@ pub const CACHE_WARM_OTHER_SECS: u64 = 300;
 pub const MAX_RATE_NANO_PER_TOKEN: u64 = 1_000_000;
 /// Upper bound on any single grant's derived burn in micro-dollars (`$1,000,000`).
 pub const MAX_GRANT_BURN_MICROS: u64 = 1_000_000_000_000;
-/// Lower bound on any bucket capacity estimate in micro-dollars (`$1.00`).
+/// Lower bound on subscription routing capacity in micro-dollars (`$1.00`).
 pub const MIN_CAPACITY_MICROS: u64 = 1_000_000;
 /// Upper bound on any bucket capacity estimate in micro-dollars (`$1,000,000`).
 pub const MAX_CAPACITY_MICROS: u64 = 1_000_000_000_000;
@@ -820,23 +820,61 @@ fn default_slot_for_grant(agent: &str, pool_sha256: Option<&str>) -> AccountSlot
     }
 }
 
-fn grant_matches_bucket<F>(
+struct BoundGrantPool<'a> {
+    pool: &'a PoolSpec,
+    slot: AccountSlot,
+}
+
+type GrantSlots<'a> = BTreeMap<&'a str, BTreeMap<String, BoundGrantPool<'a>>>;
+type SlotResolver<'a> = dyn Fn(&str, Option<&str>) -> AccountSlot + 'a;
+
+#[derive(Clone, Copy)]
+enum GrantResolver<'a> {
+    SlotOnly(&'a SlotResolver<'a>),
+    Configured(&'a GrantSlots<'a>),
+}
+
+fn grant_matches_bucket(
     key: &BucketKey,
     agent: &str,
     pool_sha256: Option<&str>,
     model: &Name,
-    slot_of: &F,
-) -> bool
-where
-    F: Fn(&str, Option<&str>) -> AccountSlot,
-{
+    resolver: GrantResolver<'_>,
+) -> bool {
     if agent != key.slot.agent {
         return false;
     }
-    if slot_of(agent, pool_sha256) != key.slot {
-        return false;
+    let bucket = (key.period, key.scope);
+    let draws_subscription = || {
+        is_subscription_bucket(key.period, key.scope)
+            && buckets_for_model(agent, model).contains(&bucket)
+    };
+    match (resolver, pool_sha256) {
+        (GrantResolver::SlotOnly(slot_of), _) => {
+            slot_of(agent, pool_sha256) == key.slot && draws_subscription()
+        }
+        (GrantResolver::Configured(_), None) => {
+            key.slot.account_key_sha256.is_none() && draws_subscription()
+        }
+        (GrantResolver::Configured(slots), Some(digest)) => {
+            // A binding names a pool. Its digest may also be the account key
+            // of a different pool, so resolve the binding before using a slot.
+            let Some(bound) = slots
+                .get(agent)
+                .and_then(|by_digest| by_digest.get(digest))
+                .filter(|bound| bound.slot == key.slot)
+            else {
+                return false;
+            };
+            match bound.pool.kind {
+                PoolKind::SubscriptionWindow => draws_subscription(),
+                _ => {
+                    bucket == (BucketPeriod::Month, BucketScope::Budget)
+                        && monthly_budget_allowance(bound.pool).is_some()
+                }
+            }
+        }
     }
-    buckets_for_model(agent, model).contains(&(key.period, key.scope))
 }
 
 fn open_grant_timed_out(grant_at: u64, now: u64) -> bool {
@@ -844,8 +882,8 @@ fn open_grant_timed_out(grant_at: u64, now: u64) -> bool {
         .is_some_and(|age| age >= OPEN_GRANT_CAP_SECS)
 }
 
-/// Returns the earliest `grant_at` among live (non-timed-out) open grants
-/// matching `key` at `now`, or `None` when no live open grant holds back `key`.
+/// Returns the earliest `grant_at` among live open grants matching a
+/// subscription window `key`, or `None` when no live grant holds it back.
 ///
 /// Any open grant with `now - grant_at >= OPEN_GRANT_CAP_SECS` is treated as
 /// timed out for sampling purposes without mutating `ledger.open`.
@@ -854,8 +892,7 @@ pub fn live_open_horizon(key: &BucketKey, ledger: &LedgerView, now: u64) -> Opti
     live_open_horizon_with(key, ledger, now, default_slot_for_grant)
 }
 
-/// Variant of [`live_open_horizon`] accepting a custom `(agent, pool_sha256) -> AccountSlot`
-/// resolver (for multi-pool account aliasing).
+/// Variant of [`live_open_horizon`] with a custom slot resolver for subscription windows.
 #[must_use]
 pub fn live_open_horizon_with<F>(
     key: &BucketKey,
@@ -866,6 +903,15 @@ pub fn live_open_horizon_with<F>(
 where
     F: Fn(&str, Option<&str>) -> AccountSlot,
 {
+    live_open_horizon_resolved(key, ledger, now, GrantResolver::SlotOnly(&slot_of))
+}
+
+fn live_open_horizon_resolved(
+    key: &BucketKey,
+    ledger: &LedgerView,
+    now: u64,
+    resolver: GrantResolver<'_>,
+) -> Option<u64> {
     let mut earliest: Option<u64> = None;
     for open in &ledger.open {
         if !grant_matches_bucket(
@@ -873,7 +919,7 @@ where
             &open.agent,
             open.pool_sha256.as_deref(),
             &open.model,
-            &slot_of,
+            resolver,
         ) {
             continue;
         }
@@ -888,8 +934,8 @@ where
     earliest
 }
 
-/// Computes `(lo, mid, hi, censored)` grant burn attribution for `key` over
-/// `[from, to]` against `ledger` at `now`.
+/// Computes `(lo, mid, hi, censored)` grant burn attribution for subscription
+/// window `key` over `[from, to]` against `ledger` at `now`.
 ///
 /// - Grants wholly inside `[from, to - Λ]` (non-reversed clocks) contribute
 ///   100% of their known burn to `lo`, `mid`, and `hi`.
@@ -911,8 +957,7 @@ pub fn interval_burn(
     interval_burn_with(key, from, to, ledger, now, default_slot_for_grant)
 }
 
-/// Variant of [`interval_burn`] accepting a custom `(agent, pool_sha256) -> AccountSlot`
-/// resolver.
+/// Variant of [`interval_burn`] with a custom slot resolver for subscription windows.
 #[must_use]
 pub fn interval_burn_with<F>(
     key: &BucketKey,
@@ -925,6 +970,47 @@ pub fn interval_burn_with<F>(
 where
     F: Fn(&str, Option<&str>) -> AccountSlot,
 {
+    interval_burn_resolved(
+        key,
+        from,
+        to,
+        ledger,
+        now,
+        GrantResolver::SlotOnly(&slot_of),
+    )
+}
+
+/// Computes interval burn for `key` using bindings resolved against `pools`.
+/// Each eligible grant contributes once to its account slot and bucket.
+/// Uses the settlement and overflow rules of [`interval_burn`].
+#[must_use]
+pub fn interval_burn_for_pools(
+    key: &BucketKey,
+    from: u64,
+    to: u64,
+    ledger: &LedgerView,
+    now: u64,
+    pools: &[PoolSpec],
+) -> Option<IntervalBurn> {
+    let slots = grant_slots(pools);
+    interval_burn_resolved(
+        key,
+        from,
+        to,
+        ledger,
+        now,
+        GrantResolver::Configured(&slots),
+    )
+}
+
+fn interval_burn_resolved(
+    key: &BucketKey,
+    from: u64,
+    to: u64,
+    ledger: &LedgerView,
+    now: u64,
+    resolver: GrantResolver<'_>,
+) -> Option<IntervalBurn> {
     if to <= from {
         return None;
     }
@@ -942,7 +1028,7 @@ where
             &closed.agent,
             closed.pool_sha256.as_deref(),
             &closed.model,
-            &slot_of,
+            resolver,
         ) {
             continue;
         }
@@ -988,7 +1074,7 @@ where
             &open.agent,
             open.pool_sha256.as_deref(),
             &open.model,
-            &slot_of,
+            resolver,
         ) {
             continue;
         }
@@ -1025,16 +1111,13 @@ fn overlap_mid_share(burn: u64, s: u64, e: u64, from: u64, to: u64) -> Option<u6
     u64::try_from(share).ok()
 }
 
-fn has_boundary_activity<F>(
+fn has_boundary_activity(
     key: &BucketKey,
     at: u64,
     ledger: &LedgerView,
     now: u64,
-    slot_of: &F,
-) -> bool
-where
-    F: Fn(&str, Option<&str>) -> AccountSlot,
-{
+    resolver: GrantResolver<'_>,
+) -> bool {
     let start = at.saturating_sub(SETTLE_LAG_SECS);
     for closed in &ledger.closed {
         if closed.evidence == BurnEvidence::NotStarted {
@@ -1045,7 +1128,7 @@ where
             &closed.agent,
             closed.pool_sha256.as_deref(),
             &closed.model,
-            slot_of,
+            resolver,
         ) {
             continue;
         }
@@ -1064,7 +1147,7 @@ where
             &open.agent,
             open.pool_sha256.as_deref(),
             &open.model,
-            slot_of,
+            resolver,
         ) {
             continue;
         }
@@ -1145,7 +1228,7 @@ impl BucketSampler {
         self.ingest_reading_with(key, input, ledger, now, default_slot_for_grant)
     }
 
-    /// Variant of [`Self::ingest_reading`] accepting a custom slot resolver.
+    /// Variant of [`Self::ingest_reading`] with a custom slot resolver for subscription windows.
     pub fn ingest_reading_with<F>(
         &mut self,
         key: &BucketKey,
@@ -1157,6 +1240,17 @@ impl BucketSampler {
     where
         F: Fn(&str, Option<&str>) -> AccountSlot,
     {
+        self.ingest_reading_resolved(key, input, ledger, now, GrantResolver::SlotOnly(&slot_of))
+    }
+
+    fn ingest_reading_resolved(
+        &mut self,
+        key: &BucketKey,
+        input: ReadingInput,
+        ledger: &LedgerView,
+        now: u64,
+        resolver: GrantResolver<'_>,
+    ) -> Vec<CalibrationSample> {
         if input.used_bp > BP_SCALE {
             return Vec::new();
         }
@@ -1188,7 +1282,7 @@ impl BucketSampler {
 
         let mut emitted = Vec::new();
         if epoch_changed && self.anchor.is_some() {
-            emitted.extend(self.harvest_samples_with(key, ledger, now, &slot_of));
+            emitted.extend(self.harvest_samples_resolved(key, ledger, now, resolver));
         }
 
         let reading = BucketReading {
@@ -1212,7 +1306,7 @@ impl BucketSampler {
             };
         }
 
-        emitted.extend(self.harvest_samples_with(key, ledger, now, &slot_of));
+        emitted.extend(self.harvest_samples_resolved(key, ledger, now, resolver));
         emitted
     }
 
@@ -1227,7 +1321,7 @@ impl BucketSampler {
         self.harvest_samples_with(key, ledger, now, default_slot_for_grant)
     }
 
-    /// Variant of [`Self::harvest_samples`] accepting a custom slot resolver.
+    /// Variant of [`Self::harvest_samples`] with a custom slot resolver for subscription windows.
     pub fn harvest_samples_with<F>(
         &mut self,
         key: &BucketKey,
@@ -1238,13 +1332,23 @@ impl BucketSampler {
     where
         F: Fn(&str, Option<&str>) -> AccountSlot,
     {
+        self.harvest_samples_resolved(key, ledger, now, GrantResolver::SlotOnly(&slot_of))
+    }
+
+    fn harvest_samples_resolved(
+        &mut self,
+        key: &BucketKey,
+        ledger: &LedgerView,
+        now: u64,
+        resolver: GrantResolver<'_>,
+    ) -> Vec<CalibrationSample> {
         let Some(mut anchor) = self.anchor else {
             return Vec::new();
         };
         let quantum = WindowQuantum::for_agent(&key.slot.agent);
         let delta_p_min = quantum.min_movement_bp();
         let two_delta_p_min = delta_p_min.saturating_mul(2);
-        let horizon = live_open_horizon_with(key, ledger, now, &slot_of);
+        let horizon = live_open_horizon_resolved(key, ledger, now, resolver);
 
         let candidates: Vec<BucketReading> = self
             .readings
@@ -1271,7 +1375,7 @@ impl BucketSampler {
                 && anchor.resets_at.is_none()
                 && r2.used_bp == 0
                 && r2.resets_at.is_none()
-                && !has_boundary_activity(key, r2.obs_time, ledger, now, &slot_of)
+                && !has_boundary_activity(key, r2.obs_time, ledger, now, resolver)
             {
                 anchor = r2;
                 self.anchor = Some(r2);
@@ -1279,7 +1383,7 @@ impl BucketSampler {
             }
 
             let Some(burn) =
-                interval_burn_with(key, anchor.obs_time, r2.obs_time, ledger, now, &slot_of)
+                interval_burn_resolved(key, anchor.obs_time, r2.obs_time, ledger, now, resolver)
             else {
                 continue;
             };
@@ -1358,7 +1462,7 @@ pub struct BucketEstimate {
     pub upper_micros: Option<u64>,
     /// Recent yield `Y` in micro-dollars from the newest `<= 3` uncensored samples.
     pub recent_yield_micros: Option<u64>,
-    /// Conservative capacity figure used for routing weights, floored by [`MIN_CAPACITY_MICROS`].
+    /// Capacity used for routing. The floor applies to subscription estimates.
     pub route_capacity_micros: u64,
     /// Count of valid active samples considered.
     pub active_samples: u32,
@@ -1381,7 +1485,7 @@ impl BucketEstimate {
             lower_micros: Some(clamped),
             upper_micros: Some(clamped),
             recent_yield_micros: Some(clamped),
-            route_capacity_micros: clamped.max(MIN_CAPACITY_MICROS),
+            route_capacity_micros: clamped,
             active_samples: 0,
             uncensored_samples: 0,
             agreeing_samples: 0,
@@ -3108,16 +3212,7 @@ impl Calibrator {
             self.latest_readings.clear();
         }
         let slots = grant_slots(pools);
-        let slot_of = |agent: &str, digest: Option<&str>| {
-            let Some(digest) = digest else {
-                return AccountSlot::default_for_agent(agent);
-            };
-            slots
-                .get(agent)
-                .and_then(|by_digest| by_digest.get(digest))
-                .cloned()
-                .unwrap_or_else(|| default_slot_for_grant(agent, Some(digest)))
-        };
+        let resolver = GrantResolver::Configured(&slots);
         // Move sampler state into an index for this fold. The index owns a key
         // independently of the persisted key carried by each bucket.
         let mut buckets: BTreeMap<_, _> = std::mem::take(&mut self.document.buckets)
@@ -3132,7 +3227,7 @@ impl Calibrator {
             poll_readings(capture, pools, now),
             ledger,
             now,
-            slot_of,
+            resolver,
             &mut buckets,
         );
         update_poll_ratios(&accepted, &buckets, &mut ratios);
@@ -3140,7 +3235,7 @@ impl Calibrator {
             if !accepted.contains(key) {
                 bucket
                     .sampler
-                    .harvest_samples_with(key, ledger, now, slot_of);
+                    .harvest_samples_resolved(key, ledger, now, resolver);
             }
         }
 
@@ -3168,17 +3263,14 @@ impl Calibrator {
         }
     }
 
-    fn ingest_readings<F>(
+    fn ingest_readings(
         &mut self,
         readings: BTreeMap<BucketKey, ReadingInput>,
         ledger: &LedgerView,
         now: u64,
-        slot_of: F,
+        resolver: GrantResolver<'_>,
         buckets: &mut BTreeMap<BucketKey, CalibrationBucket>,
-    ) -> BTreeSet<BucketKey>
-    where
-        F: Fn(&str, Option<&str>) -> AccountSlot,
-    {
+    ) -> BTreeSet<BucketKey> {
         let mut accepted = BTreeSet::new();
         for (key, input) in readings {
             if self
@@ -3188,6 +3280,7 @@ impl Calibrator {
             {
                 continue;
             }
+            // The index, persisted bucket, and latest-reading table own their keys.
             let bucket = buckets
                 .entry(key.clone())
                 .or_insert_with(|| CalibrationBucket {
@@ -3203,7 +3296,7 @@ impl Calibrator {
                 .map(|reading| reading.obs_time);
             bucket
                 .sampler
-                .ingest_reading_with(&key, input, ledger, now, &slot_of);
+                .ingest_reading_resolved(&key, input, ledger, now, resolver);
             if let Some(reading) = bucket
                 .sampler
                 .last_reading()
@@ -3218,13 +3311,16 @@ impl Calibrator {
     }
 }
 
-fn grant_slots(pools: &[PoolSpec]) -> BTreeMap<&str, BTreeMap<String, AccountSlot>> {
-    let mut slots = BTreeMap::<_, BTreeMap<_, _>>::new();
+fn grant_slots(pools: &[PoolSpec]) -> GrantSlots<'_> {
+    let mut slots = GrantSlots::new();
     for pool in pools {
-        slots
-            .entry(pool.agent.as_str())
-            .or_default()
-            .insert(Name::of(&pool.name).sha256(), pool.account_slot());
+        slots.entry(pool.agent.as_str()).or_default().insert(
+            Name::of(&pool.name).sha256(),
+            BoundGrantPool {
+                pool,
+                slot: pool.account_slot(),
+            },
+        );
     }
     slots
 }
@@ -3489,6 +3585,13 @@ fn prior_standing(
     }
 }
 
+fn monthly_budget_allowance(pool: &PoolSpec) -> Option<u64> {
+    match pool.kind {
+        PoolKind::Credits | PoolKind::ApiKey => pool.monthly_allowance_micros,
+        _ => None,
+    }
+}
+
 fn pool_standing(pool: &PoolSpec, by_slot: &AccountStandings, now: u64) -> PoolStandingSpec {
     let slot = pool.account_slot();
     let mut buckets = Vec::new();
@@ -3507,7 +3610,7 @@ fn pool_standing(pool: &PoolSpec, by_slot: &AccountStandings, now: u64) -> PoolS
         }
         buckets.sort_unstable_by_key(|bucket| (bucket.period, bucket.scope));
     }
-    if let Some(allowance) = pool.monthly_allowance_micros {
+    if let Some(allowance) = monthly_budget_allowance(pool) {
         let estimate = BucketEstimate::exact(allowance);
         let reading = pool.monthly_spent_micros.map(|spent| StandingReadingSpec {
             obs_time: now,
@@ -6283,6 +6386,292 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn metered_standings_use_exact_sub_dollar_allowances_for_every_adapter() {
+        let allowance = 300_000;
+        let now = 2_000;
+        for (agent, model, breadth) in [
+            ("claude-code", "claude-opus-5-5", 35),
+            ("codex", "gpt-6-astra", 20),
+            ("copilot", "claude-opus-5", 25),
+            ("antigravity", "gemini-4-neon", 11),
+        ] {
+            for kind in [PoolKind::Credits, PoolKind::ApiKey] {
+                let pools = [PoolSpec {
+                    agent: agent.to_owned(),
+                    kind,
+                    monthly_allowance_micros: Some(allowance),
+                    monthly_spent_micros: Some(100_000),
+                    ..test_pool("budget", None)
+                }];
+                let outcome = Calibrator::new().ingest_poll(
+                    &PollCapture::default(),
+                    &LedgerView::default(),
+                    &pools,
+                    now,
+                );
+                let [standing] = outcome.standings.as_slice() else {
+                    panic!("expected one standing for {agent} {kind}");
+                };
+                let [budget] = standing.buckets.as_slice() else {
+                    panic!("expected one bucket for {agent} {kind}");
+                };
+                assert_eq!(
+                    (budget.period, budget.scope),
+                    (BucketPeriod::Month, BucketScope::Budget)
+                );
+                assert_eq!(budget.estimate.status, CalibrationStatus::Exact);
+                assert_eq!(budget.estimate.size_micros, Some(allowance));
+                assert_eq!(budget.estimate.lower_micros, Some(allowance));
+                assert_eq!(budget.estimate.upper_micros, Some(allowance));
+                assert_eq!(budget.estimate.recent_yield_micros, Some(allowance));
+                assert_eq!(budget.estimate.route_capacity_micros, allowance);
+                assert_eq!(budget.published_weight_micros, allowance);
+                assert_eq!(
+                    budget.reading,
+                    Some(StandingReadingSpec {
+                        obs_time: now,
+                        received_at: now,
+                        as_of_present: false,
+                        used_bp: 3_334,
+                        resets_at: None,
+                    }),
+                );
+            }
+            assert_eq!(capability_breadth(agent, &Name::of(model)), breadth);
+        }
+        assert_eq!(
+            BucketEstimate::exact(u64::MAX).route_capacity_micros,
+            MAX_CAPACITY_MICROS
+        );
+        assert_eq!(
+            compute_frontier(
+                &[],
+                WindowQuantum::WholePercent,
+                allowance,
+                BucketPeriod::FiveHour,
+                now
+            )
+            .route_capacity_micros,
+            MIN_CAPACITY_MICROS
+        );
+    }
+
+    #[test]
+    fn monthly_standings_require_both_a_metered_kind_and_an_allowance() {
+        let pool = |name, kind, monthly_allowance_micros| PoolSpec {
+            agent: "codex".to_owned(),
+            kind,
+            monthly_allowance_micros,
+            monthly_spent_micros: Some(100_000),
+            ..test_pool(name, None)
+        };
+        let pools = [
+            pool("subscription", PoolKind::SubscriptionWindow, Some(300_000)),
+            pool("requests", PoolKind::RequestPool, Some(300_000)),
+            pool("unmetered", PoolKind::Unmetered, Some(300_000)),
+            pool("credits-payg", PoolKind::Credits, None),
+            pool("api-payg", PoolKind::ApiKey, None),
+        ];
+        let outcome = Calibrator::new().ingest_poll(
+            &PollCapture::default(),
+            &LedgerView::default(),
+            &pools,
+            2_000,
+        );
+        let (subscription, others) = outcome
+            .standings
+            .split_first()
+            .expect("subscription standing");
+        assert_eq!(
+            subscription
+                .buckets
+                .iter()
+                .map(|b| (b.period, b.scope))
+                .collect::<Vec<_>>(),
+            [
+                (BucketPeriod::FiveHour, BucketScope::All),
+                (BucketPeriod::Week, BucketScope::All)
+            ]
+        );
+        for standing in others {
+            assert!(
+                standing.buckets.is_empty(),
+                "{} has no budget",
+                standing.pool.name
+            );
+        }
+    }
+
+    fn bound_open_grant(pool: &PoolSpec, model: &str, seq: u64, grant_at: u64) -> OpenGrantView {
+        OpenGrantView {
+            seq,
+            agent: pool.agent.to_owned(),
+            pool_sha256: Some(Name::of(&pool.name).sha256()),
+            model: Name::of(model),
+            grant_at,
+            expected_micros: None,
+        }
+    }
+
+    fn complete_grant(open: OpenGrantView, closed_at: u64, burn: u64) -> ClosedGrantView {
+        ClosedGrantView {
+            seq: open.seq,
+            agent: open.agent,
+            pool_sha256: open.pool_sha256,
+            model: open.model,
+            grant_at: open.grant_at,
+            closed_at,
+            expected_micros: open.expected_micros,
+            evidence: BurnEvidence::Complete(burn),
+            outcome: Outcome::Held,
+        }
+    }
+
+    #[test]
+    fn budget_burn_counts_eligible_bindings_once_across_same_slot_aliases() {
+        for (agent, model) in [
+            ("claude-code", "claude-opus-5-5"),
+            ("codex", "gpt-6-astra"),
+            ("copilot", "claude-opus-5"),
+        ] {
+            let pool = |name, kind, monthly_allowance_micros| PoolSpec {
+                agent: agent.to_owned(),
+                kind,
+                monthly_allowance_micros,
+                ..test_pool(name, Some("/shared-profile"))
+            };
+            let pools = [
+                pool("subscription", PoolKind::SubscriptionWindow, Some(500_000)),
+                pool("payg", PoolKind::ApiKey, None),
+                pool("credits", PoolKind::Credits, Some(500_000)),
+                pool("api-key", PoolKind::ApiKey, Some(750_000)),
+            ];
+            let [subscription, payg, credits, api_key] = &pools;
+            let key = BucketKey {
+                slot: credits.account_slot(),
+                period: BucketPeriod::Month,
+                scope: BucketScope::Budget,
+            };
+            assert!(pools.iter().all(|pool| pool.account_slot() == key.slot));
+            let open = |pool, seq, at| bound_open_grant(pool, model, seq, at);
+            let ledger = LedgerView {
+                grants_given: 8,
+                last_closed_seq: 8,
+                open: vec![
+                    open(subscription, 1, 1_100),
+                    open(payg, 2, 1_130),
+                    open(credits, 3, 1_200),
+                    open(api_key, 4, 1_220),
+                ],
+                closed: vec![
+                    complete_grant(open(subscription, 5, 1_250), 1_500, 60_000),
+                    complete_grant(open(payg, 6, 1_270), 1_500, 70_000),
+                    complete_grant(open(credits, 7, 1_300), 1_500, 123_000),
+                    complete_grant(open(api_key, 8, 1_320), 1_700, 82_000),
+                ],
+            };
+            let slots = grant_slots(&pools);
+            let resolver = GrantResolver::Configured(&slots);
+            assert_eq!(
+                live_open_horizon_resolved(&key, &ledger, 2_000, resolver),
+                Some(1_200)
+            );
+            assert_eq!(
+                interval_burn_for_pools(&key, 1_000, 2_000, &ledger, 2_000, &pools),
+                Some(IntervalBurn {
+                    lo_micros: 205_000,
+                    mid_micros: 205_000,
+                    hi_micros: 205_000,
+                    censored: false,
+                }),
+                "{agent} budget draws",
+            );
+        }
+    }
+
+    #[test]
+    fn removed_binding_cannot_draw_from_a_matching_profile_digest() {
+        let retired = PoolSpec {
+            kind: PoolKind::Credits,
+            monthly_allowance_micros: Some(500_000),
+            ..test_pool("retired-budget", None)
+        };
+        let pools = [
+            test_pool("subscription", Some(&retired.name)),
+            PoolSpec {
+                kind: PoolKind::ApiKey,
+                monthly_allowance_micros: Some(750_000),
+                ..test_pool("current-budget", Some(&retired.name))
+            },
+        ];
+        let [subscription, budget] = &pools;
+        let slot = subscription.account_slot();
+        assert_eq!(slot, budget.account_slot());
+        let open = |pool, seq, at| bound_open_grant(pool, "claude-opus-5-5", seq, at);
+        let removed_open = open(&retired, 1, 1_100);
+        assert_eq!(removed_open.pool_sha256, slot.account_key_sha256);
+        let ledger = LedgerView {
+            grants_given: 4,
+            last_closed_seq: 4,
+            open: vec![removed_open],
+            closed: vec![
+                complete_grant(open(&retired, 2, 1_200), 1_400, 180_000),
+                complete_grant(open(subscription, 3, 1_300), 1_700, 100_000),
+                complete_grant(open(budget, 4, 1_350), 1_650, 50_000),
+            ],
+        };
+
+        let poll = |at, used_bp| {
+            let windows = [(
+                BucketPeriod::Week,
+                BucketScope::Model(ModelScope::Opus),
+                used_bp,
+            )];
+            capture_at(at, vec![poll_reply(subscription, at, &windows)])
+        };
+        let mut calibrator = Calibrator::new();
+        calibrator.ingest_poll(&poll(1_000, 1_000), &ledger, &pools, 1_000);
+        let outcome = calibrator.ingest_poll(&poll(2_000, 2_000), &ledger, &pools, 2_000);
+        let [bucket] = outcome.calibration.buckets.as_slice() else {
+            panic!("expected the sampled Opus subscription window");
+        };
+        assert_eq!(
+            bucket.sampler.samples_vec(),
+            [CalibrationSample {
+                from: 1_000,
+                to: 2_000,
+                moved_bp: 1_000,
+                lo_micros: 100_000,
+                mid_micros: 100_000,
+                hi_micros: 100_000,
+                censored: false,
+                calc_version: CALC_VERSION,
+            }],
+        );
+
+        let key = BucketKey {
+            slot,
+            period: BucketPeriod::Month,
+            scope: BucketScope::Budget,
+        };
+        let slots = grant_slots(&pools);
+        let resolver = GrantResolver::Configured(&slots);
+        assert_eq!(
+            live_open_horizon_resolved(&key, &ledger, 2_000, resolver),
+            None
+        );
+        assert_eq!(
+            interval_burn_for_pools(&key, 1_000, 2_000, &ledger, 2_000, &pools),
+            Some(IntervalBurn {
+                lo_micros: 50_000,
+                mid_micros: 50_000,
+                hi_micros: 50_000,
+                censored: false,
+            }),
+        );
     }
 
     fn poll_filters_aliases_and_keeps_only_accepted_readings() {
