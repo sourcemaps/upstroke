@@ -6,4 +6,4 @@
 4. **Every state transition is an event.** State is derived by replaying `events.jsonl`. Resume = replay + continue.
 5. **Official CLIs only.** No ToS-violating proxies, ever — the trust wedge is part of the product.
 6. **Questions never stop the runnable frontier.** A question parks exactly the tasks it affects; the run hard-blocks only when nothing remains runnable.
-7. **Capacity is estimated conservatively.** Safety margins on every pool, a reserve floor for the user's own interactive use, and rate-limit signals treated as ground truth over any estimate.
+7. **Capacity is estimated conservatively.** Local and self-metered estimates carry a per-pool safety margin and a reserve floor for the user's own interactive use. Live server-reported subscription windows (which already include cross-machine use) apply the reserve floor directly without double-discounting a safety margin. Rate-limit signals stay ground truth over any estimate.
