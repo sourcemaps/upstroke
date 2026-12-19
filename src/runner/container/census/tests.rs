@@ -6,204 +6,35 @@
 #[cfg(test)]
 mod this_file_is_test_only {}
 
-use crate::runner::container::runtime::QuestionBound;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Barrier, Mutex, PoisonError};
+use std::sync::{Arc, Barrier};
 
 use super::{
-    Boundary, Census, CensusComplete, CensusStart, DiscoveredBy, LABEL_FILTER, Ownership,
-    PrefixBytes, PrefixReplay, PrefixReread, PrefixSync, StablePrefixBarrier, WriteCommand,
+    Boundary, Census, CensusStart, DiscoveredBy, LABEL_FILTER, Ownership, WriteCommand,
     private_root_label, run_startup_census, view_path,
 };
+#[cfg(unix)]
 use crate::error::UpstrokeError;
-use crate::rundir::scratch_tree::ScratchTree;
 use crate::runner::container::intent::{
-    ContainerIntent, ContainerName, LABEL_INCARNATION, LABEL_PRIVATE_ROOT, LABEL_RUN,
-    LABEL_RUN_DIR, containers_dir, decode_path_label, owner_run_dir, path_label,
+    ContainerName, LABEL_INCARNATION, LABEL_PRIVATE_ROOT, containers_dir,
 };
 use crate::runner::container::runtime::{
-    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, RuntimeOp,
+    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, QuestionBound, RuntimeOp,
 };
 use crate::runner::container::{
     ContainerHooks, DisposableDirView, FakeRuntime, RecordingHooks, TERMINATION_OBSERVATIONS,
     write_intent,
 };
-use crate::runner::{AgentId, InvocationId, ProbeTarget};
+use crate::runner::{InvocationId, ProbeTarget};
 use crate::topology::effects::ContainerSite;
 
-/// A scratch tree for one test, guarded by the token that authorises its
-/// deletion.
-///
-/// The helper here built `temp_dir()/upstroke-census-<tag>-<pid>-<thread>` and pre-cleaned it with a
-/// discarded `remove_dir_all` before it had any claim on the name, then
-/// returned a root nothing reclaimed (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`,
-/// `PR7-SCRATCH-FIXTURE-LEAK`). A thread id distinguishes two fixtures inside
-/// one process and nothing else: a second process, or a second run of this one
-/// under a pid Windows recycled, reaches the same name. `acquire` refuses an
-/// occupied root rather than emptying it, keys on a ULID no recycled pid can
-/// supply, and reclaims on drop.
-///
-/// **Bind the guard to a live local**: `let _ = scratch("x")` drops it at the
-/// end of that statement and deletes the fixture.
-fn scratch(tag: &str) -> ScratchTree {
-    let parent = std::env::temp_dir();
-    match crate::rundir::scratch_tree::acquire(&parent, tag) {
-        Ok(tree) => tree,
-        Err(refusal) => panic!(
-            "a scratch tree for `{tag}` under {}: {refusal:?}",
-            parent.display()
-        ),
-    }
-}
-
-const REPO_KEY_A: &str = "0123456789abcdef";
-const REPO_KEY_B: &str = "fedcba9876543210";
-const RUN_A: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
-const RUN_B: &str = "01KZS7R0V1ZD6MC290MG350QXF";
-const RUN_C: &str = "01KZSCCCCCCCCCCCCCCCCCCCCC";
-const INC_1: &str = "01KZTAAAAAAAAAAAAAAAAAAAAA";
-const INC_2: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
-const INC_3: &str = "01KZTCCCCCCCCCCCCCCCCCCCCC";
-const POLICY_A: &str = "sha256:4444444444444444444444444444444444444444444444444444444444444444";
-const POLICY_B: &str = "sha256:5555555555555555555555555555555555555555555555555555555555555555";
-const IMAGE_ID: &str = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
-
-fn shell_probe() -> InvocationId {
-    InvocationId::probe(ProbeTarget::Shell, 0).expect("the shell probe identity")
-}
-
-fn agent_probe() -> InvocationId {
-    InvocationId::probe(ProbeTarget::Agent(AgentId::new("claude-code")), 0).expect("an agent probe")
-}
-
-#[derive(Debug, Clone)]
-struct Owner {
-    run_id: &'static str,
-    incarnation: &'static str,
-    repo_key: &'static str,
-    run_dir: PathBuf,
-    policy: &'static str,
-}
-
-impl Owner {
-    fn new(run_id: &'static str, incarnation: &'static str, repo_key: &'static str) -> Self {
-        Self {
-            run_id,
-            incarnation,
-            repo_key,
-            run_dir: PathBuf::from(format!("/repo/.upstroke/runs/{run_id}")),
-            policy: POLICY_A,
-        }
-    }
-
-    fn with_policy(mut self, policy: &'static str) -> Self {
-        self.policy = policy;
-        self
-    }
-
-    fn name(&self, invocation: &InvocationId) -> ContainerName {
-        ContainerName::new(self.repo_key, self.run_id, self.incarnation, invocation)
-            .expect("a container name")
-    }
-
-    fn with_run_dir(mut self, run_dir: PathBuf) -> Self {
-        self.run_dir = run_dir;
-        self
-    }
-
-    fn record(&self, invocation: &InvocationId) -> ContainerIntent {
-        ContainerIntent::new(
-            self.run_id.to_owned(),
-            &self.run_dir,
-            self.incarnation.to_owned(),
-            self.repo_key.to_owned(),
-            invocation.render(),
-            self.policy.to_owned(),
-        )
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Present {
-    Both,
-    IntentOnly,
-    IntentAndViewAfterReaper,
-    LabelOnly,
-}
-
-fn seed(
-    root: &Path,
-    runtime: &FakeRuntime,
-    owner: &Owner,
-    invocation: &InvocationId,
-    present: Present,
-    state: Liveness,
-) -> ContainerName {
-    let name = owner.name(invocation);
-    let record = owner.record(invocation);
-    if present != Present::LabelOnly {
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(&mut hooks, ContainerSite::WriteIntent, root, &name, &record)
-            .expect("write the intent");
-    }
-    if !matches!(
-        present,
-        Present::IntentOnly | Present::IntentAndViewAfterReaper
-    ) {
-        runtime.seed_container(
-            name.as_str(),
-            record.labels(root),
-            IMAGE_ID,
-            IMAGE_ID,
-            state,
-        );
-    }
-    if present != Present::IntentOnly {
-        fs::create_dir_all(view_path(root, &name)).expect("an orphan view directory");
-    }
-    name
-}
-
-#[derive(Debug, Default)]
-struct RecordingLiveness {
-    live: Mutex<BTreeSet<PathBuf>>,
-    asked: Mutex<Vec<PathBuf>>,
-}
-
-impl RecordingLiveness {
-    fn new() -> Self {
-        Self::default()
-    }
-
-    fn set_live(&self, run_dir: &Path) {
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(run_dir.to_path_buf());
-    }
-
-    fn asked(&self) -> Vec<PathBuf> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
-    }
-}
-
-impl OwnerLiveness for RecordingLiveness {
-    fn is_running(&self, public_run_dir: &Path) -> bool {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(public_run_dir.to_path_buf());
-        self.live
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .contains(public_run_dir)
-    }
-}
+use helpers::{
+    Harness, IMAGE_ID, INC_1, INC_2, INC_3, Owner, POLICY_A, POLICY_B, REPO_KEY_A, REPO_KEY_B,
+    RUN_A, RUN_B, RUN_C, RecordingLiveness, agent_probe, at, fresh, refusal, resume, scratch,
+    shell_probe,
+};
 
 struct WedgedRuntime {
     inner: Arc<FakeRuntime>,
@@ -299,331 +130,61 @@ impl ContainerRuntime for WedgedRuntime {
     }
 }
 
-fn barrier() -> StablePrefixBarrier {
-    let bytes = b"{\"event\":\"run_started\"}\n";
-    let measured = PrefixBytes::of(bytes);
-    StablePrefixBarrier::establish(
-        PrefixSync {
-            synced_len: measured.len,
-        },
-        &PrefixReread {
-            first: measured.clone(),
-            second: measured.clone(),
-        },
-        &PrefixReplay { replayed: measured },
-    )
-    .expect("a barrier over a stable prefix")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Present {
+    Both,
+    IntentOnly,
+    IntentAndViewAfterReaper,
+    LabelOnly,
 }
 
-fn fresh(incarnation: &str) -> CensusStart {
-    CensusStart::FreshRun {
-        incarnation: incarnation.to_owned(),
+fn seed(
+    root: &Path,
+    runtime: &FakeRuntime,
+    owner: &Owner,
+    invocation: &InvocationId,
+    present: Present,
+    state: Liveness,
+) -> ContainerName {
+    let name = owner.name(invocation);
+    let record = owner.record(invocation);
+    if present != Present::LabelOnly {
+        let mut hooks = RecordingHooks::new(ContainerTrace::off());
+        write_intent(&mut hooks, ContainerSite::WriteIntent, root, &name, &record)
+            .expect("write the intent");
     }
-}
-
-fn resume(run_id: &str, incarnation: &str) -> CensusStart {
-    CensusStart::Resume {
-        run_id: run_id.to_owned(),
-        incarnation: incarnation.to_owned(),
-        barrier: barrier(),
+    if !matches!(
+        present,
+        Present::IntentOnly | Present::IntentAndViewAfterReaper
+    ) {
+        runtime.seed_container(
+            name.as_str(),
+            record.labels(root),
+            IMAGE_ID,
+            IMAGE_ID,
+            state,
+        );
     }
-}
-
-struct Harness {
-    /// The guard over the root [`Harness::new`] acquired, kept for the
-    /// harness's whole life so the tree is reclaimed when it drops -- on a
-    /// panicking assertion as much as on a normal return.
-    _tree: ScratchTree,
-    root: PathBuf,
-    trace: ContainerTrace,
-    runtime: Arc<FakeRuntime>,
-    liveness: RecordingLiveness,
-    view: DisposableDirView,
-}
-
-impl Harness {
-    fn new(tag: &str) -> Self {
-        let tree = scratch(tag);
-        let root = tree.path().to_path_buf();
-        let trace = ContainerTrace::recording();
-        Self {
-            _tree: tree,
-            root,
-            runtime: Arc::new(FakeRuntime::new(trace.clone())),
-            liveness: RecordingLiveness::new(),
-            view: DisposableDirView::new(trace.clone()),
-            trace,
-        }
+    if present != Present::IntentOnly {
+        fs::create_dir_all(view_path(root, &name)).expect("an orphan view directory");
     }
-
-    fn census(&self, start: &CensusStart) -> Result<CensusComplete, UpstrokeError> {
-        let mut hooks = RecordingHooks::new(self.trace.clone());
-        self.run_with(&mut hooks, start)
-    }
-
-    fn run_with(
-        &self,
-        hooks: &mut dyn ContainerHooks,
-        start: &CensusStart,
-    ) -> Result<CensusComplete, UpstrokeError> {
-        run_startup_census(
-            hooks,
-            &Census {
-                private_root: &self.root,
-                start,
-                runtime: self.runtime.as_ref(),
-                liveness: &self.liveness,
-                view: &self.view,
-            },
-        )
-    }
-
-    fn holds(&self, name: &ContainerName) -> bool {
-        self.runtime.container(name.as_str()).is_some()
-    }
-
-    fn intent_exists(&self, name: &ContainerName) -> bool {
-        name.intent_path(&self.root).exists()
-    }
-
-    fn view_exists(&self, name: &ContainerName) -> bool {
-        view_path(&self.root, name).exists()
-    }
-}
-
-fn at(trace: &ContainerTrace, needle: &str) -> usize {
-    trace.position(needle).unwrap_or_else(|| {
-        panic!(
-            "`{needle}` is not in the trace, which is {:#?}",
-            trace.rendered()
-        )
-    })
-}
-
-fn refusal(error: &UpstrokeError) -> String {
-    match error {
-        UpstrokeError::Refused { message } => message.clone(),
-        other => panic!("expected a refusal, got {other:?}"),
-    }
+    name
 }
 
 #[test]
 fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnation_by_lock() {
-    let liveness = RecordingLiveness::new();
-    let live_dir = PathBuf::from("/repo/.upstroke/runs/live");
-    let dead_dir = PathBuf::from("/repo/.upstroke/runs/dead");
-    liveness.set_live(&live_dir);
-
-    let mine = resume(RUN_A, INC_1);
-    let cells: Vec<(&str, &str, &str, &Path, Ownership, bool)> = vec![
-        (
-            "own run, this incarnation, owner dir free",
-            RUN_A,
-            INC_1,
-            dead_dir.as_path(),
-            Ownership::OwnRunThisIncarnation,
-            false,
-        ),
-        (
-            "own run, this incarnation, owner dir held",
-            RUN_A,
-            INC_1,
-            live_dir.as_path(),
-            Ownership::OwnRunThisIncarnation,
-            false,
-        ),
-        (
-            "own run, earlier incarnation",
-            RUN_A,
-            INC_2,
-            dead_dir.as_path(),
-            Ownership::OwnRunEarlierIncarnation,
-            false,
-        ),
-        (
-            "own run, another earlier incarnation",
-            RUN_A,
-            INC_3,
-            live_dir.as_path(),
-            Ownership::OwnRunEarlierIncarnation,
-            false,
-        ),
-        (
-            "foreign run, lock held, my own incarnation",
-            RUN_B,
-            INC_1,
-            live_dir.as_path(),
-            Ownership::ForeignRunLiveOwner,
-            true,
-        ),
-        (
-            "foreign run, lock free, my own incarnation",
-            RUN_B,
-            INC_1,
-            dead_dir.as_path(),
-            Ownership::ForeignRunDeadOwner,
-            true,
-        ),
-        (
-            "foreign run, lock held, another incarnation",
-            RUN_B,
-            INC_2,
-            live_dir.as_path(),
-            Ownership::ForeignRunLiveOwner,
-            true,
-        ),
-        (
-            "foreign run, lock held, a third incarnation",
-            RUN_B,
-            INC_3,
-            live_dir.as_path(),
-            Ownership::ForeignRunLiveOwner,
-            true,
-        ),
-        (
-            "foreign run, lock free, another incarnation",
-            RUN_B,
-            INC_2,
-            dead_dir.as_path(),
-            Ownership::ForeignRunDeadOwner,
-            true,
-        ),
-        (
-            "foreign run, lock free, a third incarnation",
-            RUN_B,
-            INC_3,
-            dead_dir.as_path(),
-            Ownership::ForeignRunDeadOwner,
-            true,
-        ),
-    ];
-
-    let mut seen = BTreeSet::new();
-    let mut probes = 0;
-    for (what, run_id, incarnation, run_dir, expected, probed) in &cells {
-        let before = liveness.asked().len();
-        let got = super::classify_ownership(&mine, run_id, incarnation, run_dir, &liveness);
-        assert_eq!(got, *expected, "{what}");
-        let asked = liveness.asked().len() - before;
-        assert_eq!(
-            asked,
-            usize::from(*probed),
-            "{what}: the owner's lock was probed {asked} time(s) and the rule probes {}",
-            usize::from(*probed)
-        );
-        if *probed {
-            assert_eq!(
-                liveness.asked().last(),
-                Some(&run_dir.to_path_buf()),
-                "{what}: arm (ii) probed a directory that is not the owner's"
-            );
-            probes += 1;
-        }
-        seen.insert(got);
-    }
-    assert_eq!(
-        seen.len(),
-        4,
-        "the grid must reach all four classifications, not the three a one-axis fixture reaches"
-    );
-    assert_eq!(
-        seen.into_iter().collect::<Vec<_>>(),
-        Ownership::ALL.to_vec(),
-        "the classifications the grid reaches are exactly the ones the enum declares"
-    );
-    assert_eq!(liveness.asked().len(), probes);
-
-    assert_eq!(
-        Ownership::ALL
-            .iter()
-            .filter(|ownership| ownership.refuses())
-            .copied()
-            .collect::<Vec<_>>(),
-        vec![Ownership::OwnRunThisIncarnation]
-    );
-    for ownership in Ownership::ALL {
-        assert!(
-            !(ownership.refuses() && ownership.reclaims()),
-            "{} both refuses and reclaims",
-            ownership.name()
-        );
-    }
-    assert_eq!(
-        Ownership::ALL
-            .iter()
-            .map(|ownership| ownership.name())
-            .collect::<BTreeSet<_>>()
-            .len(),
-        Ownership::ALL.len(),
-        "two classifications share one reported name"
-    );
-
-    let brand_new = fresh(INC_1);
-    let fresh_liveness = RecordingLiveness::new();
-    fresh_liveness.set_live(&live_dir);
-    let mut own_incarnation_cells = 0;
-    for (what, run_id, incarnation, run_dir, _, _) in &cells {
-        let got =
-            super::classify_ownership(&brand_new, run_id, incarnation, run_dir, &fresh_liveness);
-        assert_ne!(
-            got,
-            Ownership::OwnRunEarlierIncarnation,
-            "{what}: a fresh run drives no run, so nothing can be its earlier incarnation"
-        );
-        assert_ne!(got, Ownership::OwnRunThisIncarnation, "{what}");
-        assert!(
-            !got.refuses(),
-            "{what}: a fresh run holds no run lock, so arm (i)'s refusal is unreachable for it \
-             and every candidate is classified by the owner's lock"
-        );
-        let expected = if run_dir == &live_dir.as_path() {
-            Ownership::ForeignRunLiveOwner
-        } else {
-            Ownership::ForeignRunDeadOwner
-        };
-        assert_eq!(got, expected, "{what}");
-        if *incarnation == INC_1 {
-            own_incarnation_cells += 1;
-        }
-    }
-    assert!(
-        own_incarnation_cells >= 4,
-        "the grid must carry more than one cell naming this process's incarnation"
-    );
-    assert_eq!(
-        fresh_liveness.asked().len(),
-        cells.len(),
-        "a fresh run's census left a candidate's owner lock unprobed: {:?}",
-        fresh_liveness.asked()
-    );
+    ownership_and_barrier::the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnation_by_lock();
 }
 
 #[test]
 fn the_owner_lock_is_probed_exactly_once_per_candidate() {
-    let held = PathBuf::from("/repo/.upstroke/runs/held");
-    let free = PathBuf::from("/repo/.upstroke/runs/free");
-    for (what, owner_dir, expected) in [
-        ("held", &held, Ownership::ForeignRunLiveOwner),
-        ("free", &free, Ownership::ForeignRunDeadOwner),
-    ] {
-        let liveness = RecordingLiveness::new();
-        liveness.set_live(&held);
-        let got =
-            super::classify_ownership(&resume(RUN_A, INC_1), RUN_B, INC_2, owner_dir, &liveness);
-        assert_eq!(got, expected, "{what}");
-        assert_eq!(
-            liveness.asked(),
-            vec![owner_dir.clone()],
-            "{what}: the owner's run.lock is probed once, non-blocking; a retry loop around a \
-             held lock is a census that waits on a live neighbour"
-        );
-    }
+    ownership_and_barrier::the_owner_lock_is_probed_exactly_once_per_candidate();
 }
 
 #[test]
 fn a_live_runs_dead_earlier_incarnation_is_untouched_by_a_foreign_census() {
     for owner_is_live in [true, false] {
-        let harness = Harness::new(if owner_is_live {
+        let mut harness = Harness::new(if owner_is_live {
             "crossed-live"
         } else {
             "crossed-dead"
@@ -697,58 +258,7 @@ fn a_live_runs_dead_earlier_incarnation_is_untouched_by_a_foreign_census() {
 
 #[test]
 fn arm_two_gives_one_answer_whatever_the_incarnation_that_reaches_it() {
-    let liveness = RecordingLiveness::new();
-    let held = PathBuf::from("/repo/.upstroke/runs/held");
-    let free = PathBuf::from("/repo/.upstroke/runs/free");
-    liveness.set_live(&held);
-    let me = resume(RUN_A, INC_1);
-    let incarnations = [INC_2, INC_3, "01KZTDDDDDDDDDDDDDDDDDDDDD", INC_1];
-    assert_eq!(
-        incarnations.iter().collect::<BTreeSet<_>>().len(),
-        4,
-        "four distinct incarnations, one of them this process's own"
-    );
-    assert!(
-        incarnations.contains(&INC_1),
-        "the domain must include this process's own incarnation: that is the value the rule was \
-         wrongly reading before arm (ii) ever saw it"
-    );
-
-    let mut held_answers = BTreeSet::new();
-    let mut free_answers = BTreeSet::new();
-    for incarnation in incarnations {
-        held_answers.insert(super::classify_ownership(
-            &me,
-            RUN_B,
-            incarnation,
-            &held,
-            &liveness,
-        ));
-        free_answers.insert(super::classify_ownership(
-            &me,
-            RUN_B,
-            incarnation,
-            &free,
-            &liveness,
-        ));
-    }
-    assert_eq!(
-        held_answers.into_iter().collect::<Vec<_>>(),
-        vec![Ownership::ForeignRunLiveOwner],
-        "four incarnations of a live foreign owner, one answer"
-    );
-    assert_eq!(
-        free_answers.into_iter().collect::<Vec<_>>(),
-        vec![Ownership::ForeignRunDeadOwner],
-        "four incarnations of a dead foreign owner, one answer"
-    );
-
-    assert_eq!(
-        liveness.asked().len(),
-        8,
-        "a foreign candidate was classified without its owner's lock being probed: {:?}",
-        liveness.asked()
-    );
+    ownership_and_barrier::arm_two_gives_one_answer_whatever_the_incarnation_that_reaches_it();
 }
 
 #[test]
@@ -767,7 +277,9 @@ fn the_census_learns_no_incarnation_from_the_owner_liveness_seam() {
         .census(&resume(RUN_A, INC_1))
         .expect("a census of a dead foreign owner");
 
-    assert_eq!(harness.liveness.asked(), vec![dead.run_dir.clone()]);
+    harness.liveness.with_probe_log(|log| {
+        assert_eq!(log, std::slice::from_ref(&dead.run_dir));
+    });
     let one_bit: bool = harness.liveness.is_running(&dead.run_dir);
     assert!(!one_bit);
 
@@ -882,7 +394,7 @@ fn orphan_reclaimed_before_slot_reset() {
 
 #[test]
 fn live_owner_untouched_while_dead_orphan_reclaimed() {
-    let harness = Harness::new("live-and-dead");
+    let mut harness = Harness::new("live-and-dead");
     let live = Owner::new(RUN_A, INC_1, REPO_KEY_A);
     let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B);
     assert_ne!(live.repo_key, dead.repo_key, "different repositories");
@@ -1053,11 +565,12 @@ fn same_run_resume_reclaims_earlier_incarnation_orphan() {
         Ownership::OwnRunEarlierIncarnation,
         "dead by construction: the run lock is exclusive and this process holds it"
     );
-    assert!(
-        harness.liveness.asked().is_empty(),
-        "arm (i) probed the lock of the run this process is itself driving: {:?}",
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.is_empty(),
+            "arm (i) probed the lock of the run this process is itself driving: {log:?}"
+        );
+    });
     assert!(!harness.holds(&orphan) && !harness.intent_exists(&orphan));
 
     assert!(
@@ -1436,7 +949,7 @@ fn a_reclaimer_suspended_mid_sequence_converges_with_one_that_finished() {
 
 #[test]
 fn schema4_probe_container_owned_during_preflight_untouched_by_foreign_census() {
-    let harness = Harness::new("preflight-probes");
+    let mut harness = Harness::new("preflight-probes");
     let preflighting = Owner::new(RUN_A, INC_1, REPO_KEY_A).with_policy(POLICY_A);
     let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B).with_policy(POLICY_B);
     harness.liveness.set_live(&preflighting.run_dir);
@@ -1527,53 +1040,12 @@ fn census_refuses_when_intents_exist_without_reachable_runtime() {
 
 #[test]
 fn census_proceeds_without_runtime_when_no_intent_exists() {
-    for (tag, command) in [("run", WriteCommand::Run), ("resume", WriteCommand::Resume)] {
-        let harness = Harness::new(&format!("no-intent-no-runtime-{tag}"));
-        harness.runtime.set_all_unreachable();
-        assert!(
-            harness.runtime.probe().is_err(),
-            "the whole daemon is unreachable"
-        );
-        assert!(
-            !containers_dir(&harness.root).exists(),
-            "an empty namespace"
-        );
-
-        let start = match command {
-            WriteCommand::Run => fresh(INC_1),
-            WriteCommand::Resume => resume(RUN_A, INC_1),
-        };
-        let complete = harness
-            .census(&start)
-            .expect("with no intent and no reachable runtime it proceeds");
-        let report = complete.report();
-        assert_eq!(report.runtime_use, super::RuntimeUse::NotRequired);
-        assert_eq!(report.command, command);
-        assert!(report.reclaimed.is_empty() && report.untouched.is_empty());
-        assert!(
-            harness.trace.sites().is_empty(),
-            "a census with nothing to do performed an effect"
-        );
-    }
+    evidence_and_reachability::census_proceeds_without_runtime_when_no_intent_exists();
 }
 
 #[test]
 fn a_reachable_runtime_that_refuses_to_list_refuses_the_write_command() {
-    let unreachable = Harness::new("list-unreachable");
-    unreachable.runtime.set_unreachable(RuntimeOp::ListByLabel);
-    assert!(
-        unreachable.census(&fresh(INC_1)).is_ok(),
-        "no intent, unreachable runtime: proceeds"
-    );
-
-    let failing = Harness::new("list-failing");
-    failing.runtime.set_failing(RuntimeOp::ListByLabel);
-    let error = failing
-        .census(&fresh(INC_1))
-        .expect_err("no intent, and a runtime that answered and would not list");
-    let message = refusal(&error);
-    assert!(message.contains("reached and refused"), "{message}");
-    assert!(message.contains("cannot prove"), "{message}");
+    evidence_and_reachability::a_reachable_runtime_that_refuses_to_list_refuses_the_write_command();
 }
 
 #[test]
@@ -1690,7 +1162,7 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
     );
 
     for (tag, run_id, incarnation, lock_held, refuses) in cells {
-        let harness = Harness::new(&format!("own-incarnation-{tag}"));
+        let mut harness = Harness::new(&format!("own-incarnation-{tag}"));
         let orphan_owner = Owner::new(RUN_B, INC_3, REPO_KEY_B);
         let orphan = seed(
             &harness.root,
@@ -1715,7 +1187,8 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
 
         let outcome = harness.census(&resume(RUN_A, INC_1));
         if refuses {
-            let message = refusal(&outcome.expect_err("refused"));
+            let error = outcome.expect_err("refused");
+            let message = refusal(&error);
             assert!(message.contains("own incarnation"), "[{tag}] {message}");
             assert!(
                 message.contains("cannot exist at census time"),
@@ -1754,7 +1227,7 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
 #[test]
 fn a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_killed() {
     for (tag, incarnation) in [("own", INC_1), ("earlier", INC_2)] {
-        let harness = Harness::new(&format!("held-foreign-{tag}"));
+        let mut harness = Harness::new(&format!("held-foreign-{tag}"));
         let owner = Owner::new(RUN_C, incarnation, REPO_KEY_B);
         harness.liveness.set_live(&owner.run_dir);
         let container = seed(
@@ -1797,7 +1270,7 @@ fn a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_ki
 #[test]
 fn a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed() {
     for (tag, lock_held) in [("free", false), ("held", true)] {
-        let harness = Harness::new(&format!("dead-foreign-own-incarnation-{tag}"));
+        let mut harness = Harness::new(&format!("dead-foreign-own-incarnation-{tag}"));
         let owner = Owner::new(RUN_C, INC_1, REPO_KEY_B);
         if lock_held {
             harness.liveness.set_live(&owner.run_dir);
@@ -1843,292 +1316,34 @@ fn a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed() {
             },
             "[{tag}]"
         );
-        assert_eq!(
-            harness.liveness.asked(),
-            vec![owner.run_dir.clone()],
-            "[{tag}] arm (ii) reached without probing the owner's run.lock"
-        );
+        harness.liveness.with_probe_log(|log| {
+            assert_eq!(
+                log,
+                std::slice::from_ref(&owner.run_dir),
+                "[{tag}] arm (ii) reached without probing the owner's run.lock"
+            );
+        });
     }
 }
 
 #[test]
 fn a_labeled_container_this_census_cannot_own_blocks_admission() {
-    use crate::runner::container::runtime::DiscoveredContainer;
-    use std::collections::BTreeMap;
-
-    let owner = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    let good = owner.name(&shell_probe());
-
-    let cases: [(&str, &str, Option<&str>, &str); 4] = [
-        (
-            "a name no funnel could have written",
-            "someone-elses-container",
-            None,
-            "not a upstroke container name",
-        ),
-        (
-            LABEL_RUN,
-            good.as_str(),
-            Some(LABEL_RUN),
-            "blocks admission",
-        ),
-        (
-            LABEL_INCARNATION,
-            good.as_str(),
-            Some(LABEL_INCARNATION),
-            "blocks admission",
-        ),
-        (
-            LABEL_RUN_DIR,
-            good.as_str(),
-            Some(LABEL_RUN_DIR),
-            "blocks admission",
-        ),
-    ];
-
-    let mut messages = BTreeSet::new();
-    for (what, name, withheld, needle) in cases {
-        let harness = Harness::new(&format!("unownable-{}", what.replace('.', "-")));
-        let mut labels = BTreeMap::new();
-        labels.insert(
-            LABEL_PRIVATE_ROOT.to_owned(),
-            private_root_label(&harness.root),
-        );
-        labels.insert(LABEL_RUN.to_owned(), RUN_B.to_owned());
-        labels.insert(LABEL_INCARNATION.to_owned(), INC_1.to_owned());
-        labels.insert(
-            LABEL_RUN_DIR.to_owned(),
-            "/repo/.upstroke/runs/x".to_owned(),
-        );
-        if let Some(key) = withheld {
-            labels.remove(key);
-        }
-        let container = DiscoveredContainer {
-            name: name.to_owned(),
-            labels,
-        };
-        harness.runtime.seed_container(
-            &container.name,
-            container.labels.clone(),
-            IMAGE_ID,
-            IMAGE_ID,
-            Liveness::Running,
-        );
-        let error = harness
-            .census(&fresh(INC_2))
-            .expect_err("an unownable labeled container blocks admission");
-        let message = refusal(&error);
-        assert!(message.contains(needle), "{what}: {message}");
-        assert!(
-            harness.trace.sites().is_empty(),
-            "{what}: the refusal came after an effect"
-        );
-        messages.insert(message);
-    }
-    assert_eq!(
-        messages.len(),
-        4,
-        "four distinct causes must give four distinct diagnostics, or the operator cannot \
-         tell which label is missing"
-    );
+    evidence_and_reachability::a_labeled_container_this_census_cannot_own_blocks_admission();
 }
 
 #[test]
 fn a_name_that_disagrees_with_its_own_record_refuses() {
-    let owner = Owner::new(RUN_A, INC_1, REPO_KEY_A);
-    let name = owner.name(&shell_probe());
-    let cases: [(&str, ContainerIntent, &str); 3] = [
-        (
-            "run id",
-            {
-                let mut record = owner.record(&shell_probe());
-                record.run_id = RUN_B.to_owned();
-                record
-            },
-            "named for run",
-        ),
-        (
-            "incarnation",
-            {
-                let mut record = owner.record(&shell_probe());
-                record.incarnation = INC_2.to_owned();
-                record
-            },
-            "named for incarnation",
-        ),
-        (
-            "repo key",
-            {
-                let mut record = owner.record(&shell_probe());
-                record.repo_key = REPO_KEY_B.to_owned();
-                record
-            },
-            "named for repo key",
-        ),
-    ];
-
-    let mut seen = BTreeSet::new();
-    for (what, record, needle) in cases {
-        let harness = Harness::new(&format!("name-disagrees-{}", what.replace(' ', "-")));
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(
-            &mut hooks,
-            ContainerSite::WriteIntent,
-            &harness.root,
-            &name,
-            &record,
-        )
-        .expect("a record that disagrees with the name it is filed under");
-        let error = harness
-            .census(&fresh(INC_3))
-            .expect_err("a record disagreeing with its own name is not ownership evidence");
-        let message = refusal(&error);
-        assert!(message.contains(needle), "{what}: {message}");
-        seen.insert(needle);
-    }
-    assert_eq!(seen.len(), 3, "three components, three diagnostics");
+    evidence_and_reachability::a_name_that_disagrees_with_its_own_record_refuses();
 }
 
 #[test]
 fn labels_and_a_record_that_disagree_about_the_owner_refuse() {
-    let owner = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    for (key, forged) in [(LABEL_RUN, RUN_C), (LABEL_INCARNATION, INC_2)] {
-        let harness = Harness::new(&format!("label-disagrees-{}", key.replace('.', "-")));
-        let name = owner.name(&shell_probe());
-        let record = owner.record(&shell_probe());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(
-            &mut hooks,
-            ContainerSite::WriteIntent,
-            &harness.root,
-            &name,
-            &record,
-        )
-        .expect("write the intent");
-        let mut labels = record.labels(&harness.root);
-        labels.insert(key.to_owned(), forged.to_owned());
-        harness.runtime.seed_container(
-            name.as_str(),
-            labels,
-            IMAGE_ID,
-            IMAGE_ID,
-            Liveness::Running,
-        );
-
-        let error = harness
-            .census(&fresh(INC_3))
-            .expect_err("labels and record disagree");
-        let message = refusal(&error);
-        assert!(message.contains(key), "{message}");
-        assert!(message.contains("will not choose"), "{message}");
-        assert!(
-            harness.trace.sites().is_empty(),
-            "refused before any effect"
-        );
-    }
+    evidence_and_reachability::labels_and_a_record_that_disagree_about_the_owner_refuse();
 }
 
 #[test]
 fn the_stable_prefix_barrier_refuses_each_of_its_four_predicates_independently() {
-    const PREFIX: &[u8] = b"{\"event\":\"run_started\"}\n";
-    const PREFIX_SHA: &str = "2f9864f5b2e0acc40bf4a8b9fb5ae52b142cdcd0870db42ddcac489991b5206d";
-    const LONGER: &[u8] = b"{\"event\":\"run_started\"}\n{\"event\":\"attempt_started\"}\n";
-    const LONGER_SHA: &str = "9f6a5ec6a50778f18bc1fc9b3ff2286a43c4130479cf391cf321743450e5acc8";
-    const EMPTY_SHA: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-
-    let measured = PrefixBytes::of(PREFIX);
-    assert_eq!(measured.len, 24);
-    assert_eq!(measured.sha256, PREFIX_SHA);
-    assert_eq!(PrefixBytes::of(LONGER).sha256, LONGER_SHA);
-    assert_eq!(PrefixBytes::of(b"").sha256, EMPTY_SHA);
-
-    let healthy = || PrefixReread {
-        first: measured.clone(),
-        second: measured.clone(),
-    };
-    let synced = PrefixSync {
-        synced_len: measured.len,
-    };
-    let replayed = || PrefixReplay {
-        replayed: measured.clone(),
-    };
-
-    let established =
-        StablePrefixBarrier::establish(synced, &healthy(), &replayed()).expect("a healthy barrier");
-    assert_eq!(established.boundary(), 24);
-    assert_eq!(established.digest(), PREFIX_SHA);
-
-    let mut reasons = BTreeSet::new();
-
-    let mut moved = healthy();
-    moved.second = PrefixBytes::of(LONGER);
-    let message = refusal(
-        &StablePrefixBarrier::establish(synced, &moved, &replayed()).expect_err("boundary moved"),
-    );
-    assert!(
-        message.contains("bytes AND boundary unchanged"),
-        "{message}"
-    );
-    reasons.insert("boundary");
-
-    let mut rewritten = healthy();
-    rewritten.second = PrefixBytes {
-        len: measured.len,
-        sha256: LONGER_SHA.to_owned(),
-    };
-    let message = refusal(
-        &StablePrefixBarrier::establish(synced, &rewritten, &replayed())
-            .expect_err("bytes changed under a stable boundary"),
-    );
-    assert!(message.contains("proves the prefix stable"), "{message}");
-    reasons.insert("bytes");
-
-    let message = refusal(
-        &StablePrefixBarrier::establish(
-            PrefixSync {
-                synced_len: measured.len - 1,
-            },
-            &healthy(),
-            &replayed(),
-        )
-        .expect_err("the prefix is not synced to its boundary"),
-    );
-    assert!(message.contains("is not durable"), "{message}");
-    reasons.insert("synced");
-
-    let message = refusal(
-        &StablePrefixBarrier::establish(
-            synced,
-            &healthy(),
-            &PrefixReplay {
-                replayed: PrefixBytes::of(LONGER),
-            },
-        )
-        .expect_err("the replay was of other bytes"),
-    );
-    assert!(message.contains("exactly the reread bytes"), "{message}");
-    reasons.insert("replayed");
-
-    assert_eq!(
-        reasons.len(),
-        4,
-        "four predicates, four distinct refusals; a barrier that checked three would pass a \
-         suite that only counted that it refused"
-    );
-
-    assert!(
-        StablePrefixBarrier::establish(
-            synced,
-            &healthy(),
-            &PrefixReplay {
-                replayed: PrefixBytes {
-                    len: measured.len,
-                    sha256: EMPTY_SHA.to_owned(),
-                },
-            },
-        )
-        .is_err()
-    );
+    ownership_and_barrier::the_stable_prefix_barrier_refuses_each_of_its_four_predicates_independently();
 }
 
 #[test]
@@ -2191,137 +1406,12 @@ fn both_halves_of_discovery_are_scanned_and_every_cell_is_classified() {
 
 #[test]
 fn the_private_root_label_this_census_filters_on_is_the_one_the_intent_writes() {
-    const EXPECTED: &[(&str, &str)] = &[
-        ("/srv/upstroke/private", "/srv/upstroke/private"),
-        ("/tmp/a b/c", "/tmp/a%20b/c"),
-        ("/srv/a;b", "/srv/a%3Bb"),
-        ("/srv/a,b", "/srv/a%2Cb"),
-        ("/srv/a=b", "/srv/a%3Db"),
-        ("/srv/a%b", "/srv/a%25b"),
-        ("/srv/a%5Cb", "/srv/a%255Cb"),
-        ("/srv/caf\u{e9}", "/srv/caf%C3%A9"),
-    ];
-    for (root, expected) in EXPECTED {
-        let root = PathBuf::from(root);
-        assert_eq!(
-            private_root_label(&root),
-            *expected,
-            "the label encoding of {} moved",
-            root.display()
-        );
-        let record = Owner::new(RUN_A, INC_1, REPO_KEY_A).record(&shell_probe());
-        let written = record.labels(&root);
-        assert_eq!(
-            written.get(LABEL_PRIVATE_ROOT).map(String::as_str),
-            Some(*expected),
-            "the census's filter value and the funnel's label disagree for {}",
-            root.display()
-        );
-    }
-
-    let backslash = private_root_label(Path::new(r"/srv/a\b"));
-    if cfg!(windows) {
-        assert_eq!(backslash, "/srv/a/b");
-    } else {
-        assert_eq!(backslash, "/srv/a%5Cb");
-    }
-    let record = Owner::new(RUN_A, INC_1, REPO_KEY_A).record(&shell_probe());
-    assert_eq!(
-        record
-            .labels(Path::new(r"/srv/a\b"))
-            .get(LABEL_PRIVATE_ROOT)
-            .map(String::as_str),
-        Some(backslash.as_str())
-    );
+    path_labels::the_private_root_label_this_census_filters_on_is_the_one_the_intent_writes();
 }
 
 #[test]
 fn the_private_root_label_is_injective_over_hostile_roots() {
-    let base = Path::new("/srv/private");
-
-    let universal = [
-        "a/b",
-        "a%5Cb",
-        "a%2Fb",
-        "a;b",
-        "a,b",
-        "a=b",
-        "a b",
-        "a%b",
-        "a%25b",
-        "caf\u{e9}",
-        "a\u{fffd}b",
-        "ab",
-    ];
-    let roots: Vec<PathBuf> = universal.iter().map(|leaf| base.join(leaf)).collect();
-    assert_eq!(
-        roots.iter().collect::<BTreeSet<_>>().len(),
-        universal.len(),
-        "the fixture itself must carry {} distinct roots",
-        universal.len()
-    );
-    let labels: BTreeSet<String> = roots.iter().map(|root| private_root_label(root)).collect();
-    assert_eq!(
-        labels.len(),
-        universal.len(),
-        "{} distinct roots rendered to {} distinct labels; a census authorized for one of the \
-         colliding roots queries and reclaims the other's containers: {:#?}",
-        universal.len(),
-        labels.len(),
-        roots
-            .iter()
-            .map(|root| (root.display().to_string(), private_root_label(root)))
-            .collect::<Vec<_>>()
-    );
-
-    #[cfg(unix)]
-    {
-        let with_backslash = base.join(r"a\b");
-        let with_slash = base.join("a").join("b");
-        assert_ne!(with_backslash, with_slash);
-        assert_ne!(
-            private_root_label(&with_backslash),
-            private_root_label(&with_slash),
-            "`<base>/a\\b` and `<base>/a/b` are different directories on Unix and must not be \
-             one world"
-        );
-    }
-    #[cfg(windows)]
-    {
-        assert_eq!(
-            private_root_label(&base.join(r"a\b")),
-            private_root_label(&base.join("a").join("b")),
-            "on Windows both spellings name one directory, so one label is correct"
-        );
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt as _;
-        let ill_formed: Vec<PathBuf> = [b"/srv/private/a\xffb".as_slice(), b"/srv/private/a\xfeb"]
-            .iter()
-            .map(|bytes| PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
-            .collect();
-        let mut rendered: BTreeSet<String> = ill_formed
-            .iter()
-            .map(|root| private_root_label(root))
-            .collect();
-        assert_eq!(rendered.len(), 2, "two ill-formed roots, two labels");
-        rendered.insert(private_root_label(&base.join("a\u{fffd}b")));
-        assert_eq!(
-            rendered.len(),
-            3,
-            "an ill-formed root and a root that really contains U+FFFD are different roots"
-        );
-    }
-
-    for root in &roots {
-        let label = private_root_label(root);
-        assert!(
-            !label.contains([',', '=', '\n', '\r']),
-            "`{label}` would change what `--filter label=…` selects"
-        );
-    }
+    path_labels::the_private_root_label_is_injective_over_hostile_roots();
 }
 
 #[test]
@@ -2354,110 +1444,30 @@ fn every_topology_write_command_performs_the_census() {
 
 #[test]
 fn census_returns_the_only_token_that_reaches_a_consumer() {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let census_module = root.join("src/runner/container/census.rs");
-    let mut offenders = Vec::new();
-    let mut scanned = 0;
-    let mut scanned_bytes = 0_usize;
-    for path in walk(&root.join("src")) {
-        let source = fs::read_to_string(&path).expect("read source");
-        let production = crate::effects::production_code(&source);
-        let dense = production
-            .as_bytes()
-            .iter()
-            .filter(|byte| !byte.is_ascii_whitespace())
-            .count();
-        assert!(
-            dense > 0,
-            "{}'s region is empty, so it contributes nothing to the count below",
-            path.display()
-        );
-        scanned += 1;
-        scanned_bytes += dense;
-        if path == census_module {
-            continue;
-        }
-        if constructs_the_token(&production) {
-            offenders.push(path.display().to_string());
-        }
-    }
-    assert!(scanned > 20, "the walk found the tree: {scanned}");
-    assert!(
-        scanned_bytes > 1_000_000,
-        "the {scanned} regions hold {scanned_bytes} non-whitespace bytes between them; a file \
-         count passes with every region empty and this is what does not"
-    );
-    assert!(
-        offenders.is_empty(),
-        "`CensusComplete` is constructed outside the census: {offenders:#?}"
-    );
-
-    let production = crate::effects::production_code(
-        &fs::read_to_string(&census_module).expect("the census module"),
-    );
-    assert_eq!(
-        production.matches("Ok(CensusComplete {").count(),
-        1,
-        "the census constructs its token exactly once, so the scan above is measuring \
-         something"
-    );
-    assert_eq!(production.matches("CensusComplete {").count(), 3);
-
-    let harness = Harness::new("token-shape");
-    let complete = harness.census(&fresh(INC_1)).expect("an empty census");
-    assert_eq!(complete.report().incarnation, INC_1);
-    assert_eq!(complete.report().orphan_window, super::orphan_window());
-}
-
-fn constructs_the_token(production: &str) -> bool {
-    production.match_indices("CensusComplete {").any(|(at, _)| {
-        let before = production[..at].trim_end();
-        let before = before.strip_suffix('&').unwrap_or(before);
-        !before.trim_end().ends_with("->")
-    })
+    token_census::census_returns_the_only_token_that_reaches_a_consumer();
 }
 
 #[test]
 fn the_token_scan_excuses_a_return_position_and_nothing_else() {
-    for excused in [
-        "fn containers(&self) -> &CensusComplete {",
-        "fn into_inner(self) -> CensusComplete {",
-        "    pub fn report(&self) -> &CensusComplete  {",
-    ] {
-        assert!(
-            !constructs_the_token(excused),
-            "a return position was read as a construction: {excused}"
+    token_census::the_token_scan_excuses_a_return_position_and_nothing_else();
+
+    #[cfg(unix)]
+    {
+        let tree = scratch("token-census-metadata");
+        let unavailable = tree.path().join("unavailable");
+        std::os::unix::fs::symlink(tree.path().join("missing-target"), &unavailable)
+            .expect("metadata failure fixture");
+        let expected_error = fs::metadata(&unavailable).expect_err("the link target is absent");
+        let failure = std::panic::catch_unwind(|| token_census::walk(tree.path()))
+            .expect_err("the token census reports source metadata failures");
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("the metadata failure includes a diagnostic");
+        assert_eq!(
+            message,
+            &format!("metadata {}: {expected_error}", unavailable.display())
         );
     }
-
-    for construction in [
-        "let token = CensusComplete { report };",
-        "consume(&CensusComplete { report });",
-        "Ok(CensusComplete { report })",
-        "Self::CensusComplete { report }",
-    ] {
-        assert!(
-            constructs_the_token(construction),
-            "a construction was excused: {construction}"
-        );
-    }
-}
-
-fn walk(dir: &Path) -> Vec<PathBuf> {
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("read src")
-        .map(|entry| entry.expect("entry").path())
-        .collect();
-    entries.sort();
-    let mut found = Vec::new();
-    for path in entries {
-        if path.is_dir() {
-            found.extend(walk(&path));
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
-            found.push(path);
-        }
-    }
-    found
 }
 
 #[test]
@@ -2768,10 +1778,21 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
             return;
         }
     };
+    let mut image_errors = Vec::new();
     let image = ["alpine:3.20", "busybox:latest", "debian:stable-slim"]
         .into_iter()
-        .find_map(|reference| docker.image_by_reference(reference).ok().flatten());
+        .find_map(|reference| match docker.image_by_reference(reference) {
+            Ok(image) => image,
+            Err(error) => {
+                image_errors.push(format!("{reference}: {error}"));
+                None
+            }
+        });
     let Some(image) = image else {
+        assert!(
+            image_errors.is_empty(),
+            "Docker fixture image lookup failures: {image_errors:?}"
+        );
         assert!(
             std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
             "UPSTROKE_REQUIRE_DOCKER is set and the runtime holds none of the images these \
@@ -2781,116 +1802,127 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
     };
 
     let tree = scratch("real-docker-census");
-    let root = tree.path().to_path_buf();
+    let root = tree.path();
     let (live, dead) = real_docker_census_owners();
-    let liveness = RecordingLiveness::new();
+    let live_name = live.name(&shell_probe());
+    let dead_name = dead.name(&shell_probe());
+    let mut liveness = RecordingLiveness::new();
     liveness.set_live(&live.run_dir);
 
     crate::runner::container::fake::preclean_names(
         docker.as_ref(),
         &DisposableDirView::new(ContainerTrace::off()),
-        &root,
-        &[&live.name(&shell_probe()), &dead.name(&shell_probe())],
+        root,
+        &[&live_name, &dead_name],
     );
 
-    let mut names = Vec::new();
-    for owner in [&live, &dead] {
-        let name = owner.name(&shell_probe());
-        let record = owner.record(&shell_probe());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(
+    let run = || -> Result<_, String> {
+        for (owner, name) in [(&live, &live_name), (&dead, &dead_name)] {
+            let record = owner.record(&shell_probe());
+            let mut hooks = RecordingHooks::new(ContainerTrace::off());
+            write_intent(&mut hooks, ContainerSite::WriteIntent, root, name, &record)
+                .map_err(|error| format!("write the intent for {name}: {error}"))?;
+            let plan = crate::runner::container::LaunchPlan {
+                private_root: root.to_path_buf(),
+                name: name.clone(),
+                invocation: shell_probe(),
+                spec: crate::runner::container::runtime::CreateSpec {
+                    name: name.as_str().to_owned(),
+                    image_id: image.id.clone(),
+                    labels: record.labels(root),
+                    mounts: Vec::new(),
+                    env: Vec::new(),
+                    command: vec!["sleep".to_owned(), "120".to_owned()],
+                    workdir: None,
+                    read_only_root: true,
+                    user: None,
+                    open_stdin: false,
+                },
+                intent: record,
+                view: crate::runner::container::GitViewRequest {
+                    path: view_path(root, name),
+                    workspace: root.to_path_buf(),
+                    head: None,
+                },
+            };
+            let view = DisposableDirView::new(ContainerTrace::off());
+            let mut hooks = RecordingHooks::new(ContainerTrace::off());
+            crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
+                .map_err(|error| format!("launch Docker fixture {name}: {error}"))?;
+        }
+
+        let view = DisposableDirView::new(trace.clone());
+        let mut hooks = RecordingHooks::new(trace.clone());
+        let start = fresh(INC_3);
+        let complete = run_startup_census(
             &mut hooks,
-            ContainerSite::WriteIntent,
-            &root,
-            &name,
-            &record,
+            &Census {
+                private_root: root,
+                start: &start,
+                runtime: docker.as_ref(),
+                liveness: &liveness,
+                view: &view,
+            },
         )
-        .expect("write the intent");
-        let plan = crate::runner::container::LaunchPlan {
-            private_root: root.clone(),
-            name: name.clone(),
-            invocation: shell_probe(),
-            intent: record.clone(),
-            spec: crate::runner::container::runtime::CreateSpec {
-                name: name.as_str().to_owned(),
-                image_id: image.id.clone(),
-                labels: record.labels(&root),
-                mounts: Vec::new(),
-                env: Vec::new(),
-                command: vec!["sleep".to_owned(), "120".to_owned()],
-                workdir: None,
-                read_only_root: true,
-                user: None,
-                open_stdin: false,
-            },
-            view: crate::runner::container::GitViewRequest {
-                path: view_path(&root, &name),
-                workspace: root.clone(),
-                head: None,
-            },
-        };
+        .map_err(|error| format!("the census refused against real Docker: {error}"))?;
+        let live_state = docker
+            .observe(live_name.as_str(), QuestionBound::Runtime)
+            .map_err(|error| format!("observe the live owner's container: {error}"))?;
+        let dead_state = docker
+            .observe(dead_name.as_str(), QuestionBound::Runtime)
+            .map_err(|error| format!("observe the dead owner's container: {error}"))?;
+        Ok((complete, live_state, dead_state))
+    };
+    let outcome = run();
+    let cleanup = |name: &ContainerName| -> Result<(), String> {
         let view = DisposableDirView::new(ContainerTrace::off());
         let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
-            .expect("launch a real container from the recorded image id");
-        names.push(name);
-    }
-
-    let view = DisposableDirView::new(trace.clone());
-    let mut hooks = RecordingHooks::new(trace.clone());
-    let start = fresh(INC_3);
-    let outcome = run_startup_census(
-        &mut hooks,
-        &Census {
-            private_root: &root,
-            start: &start,
-            runtime: docker.as_ref(),
-            liveness: &liveness,
-            view: &view,
-        },
-    );
-
-    let cleanup = |name: &ContainerName| {
-        let view = DisposableDirView::new(ContainerTrace::off());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        let _ = crate::runner::container::reclaim(
+        crate::runner::container::reclaim(
             &mut hooks,
             docker.as_ref(),
             &view,
-            &root,
+            root,
             name,
-            Some(&view_path(&root, name)),
-        );
-    };
-    let report = match &outcome {
-        Ok(complete) => complete.report().clone(),
-        Err(error) => {
-            for name in &names {
-                cleanup(name);
+            Some(&view_path(root, name)),
+        )
+        .map_err(|error| format!("reclaim Docker fixture {name}: {error}"))?;
+        for _ in 0..TERMINATION_OBSERVATIONS {
+            let state = docker
+                .observe(name.as_str(), QuestionBound::Runtime)
+                .map_err(|error| format!("observe Docker fixture {name} after reclaim: {error}"))?;
+            if state == Liveness::Gone {
+                return Ok(());
             }
-            panic!("the census refused against real Docker: {error}");
         }
+        Err(format!(
+            "Docker fixture {name} remained after {TERMINATION_OBSERVATIONS} observations"
+        ))
     };
-    let live_name = names[0].clone();
-    let dead_name = names[1].clone();
-    let live_still_there = docker
-        .observe(live_name.as_str(), QuestionBound::Runtime)
-        .expect("observe the live owner's container");
-    let dead_gone = docker
-        .observe(dead_name.as_str(), QuestionBound::Runtime)
-        .expect("observe the dead owner's container");
-    for name in &names {
-        cleanup(name);
-    }
+    let cleanup_failures: Vec<_> = [&live_name, &dead_name]
+        .into_iter()
+        .filter_map(|name| cleanup(name).err())
+        .collect();
+    let (complete, live_still_there, dead_gone) = outcome.unwrap_or_else(|error| {
+        panic!("{error}. Docker fixture cleanup failures: {cleanup_failures:?}")
+    });
+    assert!(
+        cleanup_failures.is_empty(),
+        "Docker fixture cleanup failures: {cleanup_failures:?}"
+    );
 
-    assert_eq!(report.reclaimed.len(), 1, "{report:#?}");
-    assert_eq!(report.reclaimed[0].name, dead_name);
+    let report = complete.report();
+    let [reclaimed] = report.reclaimed.as_slice() else {
+        panic!("expected one reclaimed container: {report:#?}");
+    };
+    let [untouched] = report.untouched.as_slice() else {
+        panic!("expected one untouched container: {report:#?}");
+    };
+    assert_eq!(reclaimed.name, dead_name);
     assert_eq!(
-        report.reclaimed[0].boundary,
+        reclaimed.boundary,
         Boundary::FromIntent(POLICY_A.to_owned())
     );
-    assert_eq!(report.untouched.len(), 1);
-    assert_eq!(report.untouched[0].name, live_name);
+    assert_eq!(untouched.name, live_name);
     assert_eq!(
         dead_gone,
         Liveness::Gone,
@@ -2969,122 +2001,21 @@ fn a_record_that_vanishes_between_the_scan_and_the_read_is_skipped() {
     );
 }
 
-fn colliding_run_dir_pairs() -> Vec<(&'static str, PathBuf, PathBuf)> {
-    let mut pairs: Vec<(&'static str, PathBuf, PathBuf)> = Vec::new();
-    pairs.extend([
-        (
-            "a colon, which the reviewer's mutation rewrote next",
-            PathBuf::from("/repo/.upstroke/runs/A:B"),
-            PathBuf::from("/repo/.upstroke/runs/A/B"),
-        ),
-        (
-            "a comma beside its own escape: `%` must escape itself",
-            PathBuf::from("/repo/a,b/.upstroke/runs/X"),
-            PathBuf::from("/repo/a%2Cb/.upstroke/runs/X"),
-        ),
-        (
-            "a literal percent beside its escape",
-            PathBuf::from("/repo/a%b/.upstroke/runs/X"),
-            PathBuf::from("/repo/a%25b/.upstroke/runs/X"),
-        ),
-    ]);
-    #[cfg(unix)]
-    {
-        use std::ffi::OsStr;
-        use std::os::unix::ffi::OsStrExt as _;
-        pairs.extend([
-            (
-                "a backslash is an ordinary filename byte on Unix",
-                PathBuf::from(r"/repo\a/.upstroke/runs/X"),
-                PathBuf::from("/repo/a/.upstroke/runs/X"),
-            ),
-            (
-                "and so is a backslash in the run id's own component",
-                PathBuf::from(r"/repo/.upstroke/runs/A\B"),
-                PathBuf::from("/repo/.upstroke/runs/A/B"),
-            ),
-            (
-                "two ill-formed byte sequences, both `U+FFFD` under to_string_lossy",
-                PathBuf::from(OsStr::from_bytes(b"/repo/.upstroke/runs/\xff")),
-                PathBuf::from(OsStr::from_bytes(b"/repo/.upstroke/runs/\xfe")),
-            ),
-            (
-                "an ill-formed sequence and a literal replacement character",
-                PathBuf::from(OsStr::from_bytes(b"/repo/.upstroke/runs/\xff")),
-                PathBuf::from("/repo/.upstroke/runs/\u{fffd}"),
-            ),
-        ]);
-    }
-    pairs
-}
-
 #[test]
 fn the_recorded_run_directory_distinguishes_directories_a_lossy_rendering_merged() {
-    let pairs = colliding_run_dir_pairs();
-    let mut recorded: Vec<(String, PathBuf)> = Vec::new();
-    for (what, left, right) in &pairs {
-        assert_ne!(left, right, "{what}: the fixture's own pair is one path");
-        let left_record = Owner::new(RUN_A, INC_1, REPO_KEY_A)
-            .with_run_dir(left.clone())
-            .record(&shell_probe());
-        let right_record = Owner::new(RUN_A, INC_1, REPO_KEY_A)
-            .with_run_dir(right.clone())
-            .record(&shell_probe());
-        assert_ne!(
-            left_record.run_dir, right_record.run_dir,
-            "{what}: two run directories recorded one string, so a census probes one run's lock \
-             and reclaims the other's containers"
-        );
-        assert_eq!(
-            &left_record.run_dir_path().expect("decodes"),
-            left,
-            "{what}"
-        );
-        assert_eq!(
-            &right_record.run_dir_path().expect("decodes"),
-            right,
-            "{what}"
-        );
-        recorded.push((left_record.run_dir, left.clone()));
-        recorded.push((right_record.run_dir, right.clone()));
-    }
-    let by_path: BTreeMap<&PathBuf, &String> = recorded
-        .iter()
-        .map(|(encoded, path)| (path, encoded))
-        .collect();
-    let distinct: BTreeSet<&&String> = by_path.values().collect();
-    assert_eq!(
-        distinct.len(),
-        by_path.len(),
-        "{} distinct run directories recorded {} distinct values: {:#?}",
-        by_path.len(),
-        distinct.len(),
-        recorded
-    );
-    assert!(
-        by_path.len() >= 6,
-        "the table must carry more than one shape of collision, and it carries {}",
-        by_path.len()
-    );
-    for (encoded, path) in &recorded {
-        assert_eq!(
-            &path_label(path),
-            encoded,
-            "the record and `intent::path_label` render one path two ways"
-        );
-    }
+    path_labels::the_recorded_run_directory_distinguishes_directories_a_lossy_rendering_merged();
 }
 
 #[test]
 #[cfg(unix)]
 fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
-    let harness = Harness::new("hostile-run-dir-live-owner");
+    let mut harness = Harness::new("hostile-run-dir-live-owner");
     let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
     let lossy = PathBuf::from("/repo/a/.upstroke/runs/B");
     assert_ne!(real, lossy);
 
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real.clone());
-    harness.liveness.set_live(&real);
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
     let held = seed(
         &harness.root,
         &harness.runtime,
@@ -3104,17 +2035,17 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
     );
 
     let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    assert!(
-        harness.liveness.asked().contains(&real),
-        "the census never asked about the directory the owner actually locked: {:?}",
-        harness.liveness.asked()
-    );
-    assert!(
-        !harness.liveness.asked().contains(&lossy),
-        "the census probed `{}`, a different real directory, where there is no lock: {:?}",
-        lossy.display(),
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.contains(&live.run_dir),
+            "the census never asked about the directory the owner actually locked: {log:?}"
+        );
+        assert!(
+            !log.contains(&lossy),
+            "the census probed `{}`, a different real directory, where there is no lock: {log:?}",
+            lossy.display()
+        );
+    });
     assert!(
         complete.report().was_untouched(&held),
         "a live owner's container was reclaimed"
@@ -3129,10 +2060,10 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
 #[test]
 #[cfg(unix)]
 fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() {
-    let harness = Harness::new("hostile-run-dir-label-only");
+    let mut harness = Harness::new("hostile-run-dir-label-only");
     let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real.clone());
-    harness.liveness.set_live(&real);
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
     let held = seed(
         &harness.root,
         &harness.runtime,
@@ -3143,11 +2074,13 @@ fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() 
     );
 
     let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    assert_eq!(
-        harness.liveness.asked(),
-        vec![real.clone()],
-        "the label half of discovery probed a different directory than the record half"
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert_eq!(
+            log,
+            std::slice::from_ref(&live.run_dir),
+            "the label half of discovery probed a different directory than the record half"
+        );
+    });
     assert!(complete.report().was_untouched(&held));
     assert_eq!(
         complete.report().untouched[0].discovered_by,
@@ -3158,126 +2091,12 @@ fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() 
 
 #[test]
 fn a_path_label_decodes_exactly_or_refuses() {
-    let exact: &[(&str, &str)] = &[
-        ("/repo/.upstroke/runs/X", "/repo/.upstroke/runs/X"),
-        ("/repo%5Ca/runs/X", r"/repo\a/runs/X"),
-        ("/repo/a%2Cb", "/repo/a,b"),
-        ("/repo/a%3Db", "/repo/a=b"),
-        ("/repo/a%25b", "/repo/a%b"),
-        ("/repo/a%20b", "/repo/a b"),
-        ("C:/repo/runs", "C:/repo/runs"),
-        ("/repo/caf%C3%A9", "/repo/caf\u{e9}"),
-    ];
-    for (value, expected) in exact {
-        assert_eq!(
-            decode_path_label(value).expect("well formed"),
-            PathBuf::from(expected),
-            "`{value}`"
-        );
-        let backslash = expected.contains('\\');
-        if !backslash || cfg!(unix) {
-            assert_eq!(
-                &path_label(Path::new(expected)).as_str(),
-                value,
-                "`{value}`"
-            );
-        } else {
-            assert_eq!(
-                path_label(Path::new(expected)),
-                expected.replace('\\', "/"),
-                "on Windows both spellings name one directory, so one label is correct"
-            );
-        }
-    }
-
-    for value in ["%", "%5", "%zz", "/repo/%g0/x", "/repo/x%", "/repo/%5c/x"] {
-        let error = decode_path_label(value)
-            .expect_err("a value no funnel could have written must be refused, not guessed at");
-        assert!(
-            error.to_string().contains(value),
-            "the refusal must name the value: {error}"
-        );
-    }
-    assert!(decode_path_label("/repo/%5c/x").is_err());
-    assert!(decode_path_label("/repo/%5C/x").is_ok());
+    path_labels::a_path_label_decodes_exactly_or_refuses();
 }
 
 #[test]
 fn a_run_directory_that_names_no_lock_blocks_admission_from_either_source() {
-    let bad: [(&str, &str); 4] = [
-        ("empty", ""),
-        ("relative", "runs/B"),
-        ("bare file name", "run.lock"),
-        ("malformed encoding", "/repo/%zz/runs/B"),
-    ];
-    assert_eq!(
-        bad.iter()
-            .map(|(_, value)| value)
-            .collect::<BTreeSet<_>>()
-            .len(),
-        bad.len(),
-        "four distinct values"
-    );
-
-    for (tag, value) in bad {
-        let harness = Harness::new(&format!("unownable-run-dir-label-{tag}"));
-        let owner = Owner::new(RUN_B, INC_2, REPO_KEY_A);
-        let name = owner.name(&shell_probe());
-        let mut labels = owner.record(&shell_probe()).labels(&harness.root);
-        labels.insert(LABEL_RUN_DIR.to_owned(), value.to_owned());
-        harness.runtime.seed_container(
-            name.as_str(),
-            labels,
-            IMAGE_ID,
-            IMAGE_ID,
-            Liveness::Running,
-        );
-        let error = harness.census(&fresh(INC_1)).expect_err(&format!(
-            "[{tag}] labels: unownable evidence blocks admission"
-        ));
-        let message = refusal(&error);
-        assert!(message.contains(LABEL_RUN_DIR), "[{tag}] labels: {message}");
-        assert!(
-            harness.holds(&name),
-            "[{tag}] labels: the census killed the container it could not classify"
-        );
-        assert!(
-            harness.liveness.asked().is_empty(),
-            "[{tag}] labels: a lock was probed for a candidate whose owner directory is \
-             unreadable: {:?}",
-            harness.liveness.asked()
-        );
-
-        let harness = Harness::new(&format!("unownable-run-dir-record-{tag}"));
-        let mut record = owner.record(&shell_probe());
-        record.run_dir = value.to_owned();
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(
-            &mut hooks,
-            ContainerSite::WriteIntent,
-            &harness.root,
-            &name,
-            &record,
-        )
-        .expect("write the intent");
-        let error = harness.census(&fresh(INC_1)).expect_err(&format!(
-            "[{tag}] record: unownable evidence blocks admission"
-        ));
-        assert!(
-            refusal(&error).contains(LABEL_RUN_DIR),
-            "[{tag}] record: {}",
-            refusal(&error)
-        );
-        assert!(
-            harness.trace.sites().is_empty(),
-            "[{tag}] record: the census performed an effect and then refused: {:#?}",
-            harness.trace.rendered()
-        );
-    }
-
-    for good in ["/repo/.upstroke/runs/B", "/repo/a%5Cb/runs/B"] {
-        owner_run_dir(good, "test").unwrap_or_else(|error| panic!("`{good}`: {error}"));
-    }
+    evidence_and_reachability::a_run_directory_that_names_no_lock_blocks_admission_from_either_source();
 }
 
 #[test]
@@ -3328,8 +2147,8 @@ fn a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachabl
             );
             assert!(complete.report().reclaimed.is_empty(), "[{what}]");
         } else {
-            let message =
-                refusal(&outcome.expect_err("a runtime that answered and would not list"));
+            let error = outcome.expect_err("a runtime that answered and would not list");
+            let message = refusal(&error);
             assert!(
                 message.contains("reached and refused"),
                 "[{what}] {message}"
@@ -3349,11 +2168,10 @@ fn a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachabl
         harness
             .runtime
             .set_docker_stderr(RuntimeOp::ListByLabel, stderr);
-        let message = refusal(
-            &harness
-                .census(&fresh(INC_1))
-                .expect_err("an intent exists and the runtime did not list"),
-        );
+        let error = harness
+            .census(&fresh(INC_1))
+            .expect_err("an intent exists and the runtime did not list");
+        let message = refusal(&error);
         assert!(
             message.contains(stderr.split(':').next().unwrap_or(stderr)),
             "[{what}] the refusal must quote what the runtime said: {message}"
@@ -3536,11 +2354,12 @@ fn st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery(
         harness.intent_exists(&name),
         "the record was touched before the refusal"
     );
-    assert!(
-        harness.liveness.asked().is_empty(),
-        "an owner's lock was probed on behalf of a write command that refused: {:?}",
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.is_empty(),
+            "an owner's lock was probed on behalf of a write command that refused: {log:?}"
+        );
+    });
 
     assert!(
         outcome.is_err(),
@@ -3851,3 +2670,14 @@ fn a_view_removal_that_never_succeeds_blocks_admission() {
     assert_eq!(complete.report().reclaimed.len(), 1);
     assert!(!view.exists() && !harness.intent_exists(&name));
 }
+
+#[cfg(test)]
+mod evidence_and_reachability;
+#[cfg(test)]
+mod helpers;
+#[cfg(test)]
+mod ownership_and_barrier;
+#[cfg(test)]
+mod path_labels;
+#[cfg(test)]
+mod token_census;

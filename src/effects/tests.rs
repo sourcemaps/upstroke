@@ -1072,6 +1072,60 @@ fn the_container_fault_row_predicate_refuses_a_name_that_is_only_prose() {
 #[test]
 fn the_view_directory_has_one_definition_in_the_tree() {
     modules::the_view_directory_has_one_definition_in_the_tree();
+
+    let tree = scratch_dir("view-census-inventory");
+    let src = tree.path();
+    let runner = src.join("runner");
+    let container = runner.join("container");
+    let unrelated = runner.join("unrelated");
+    fs::create_dir_all(&container).expect("container fixture directory");
+    fs::create_dir(&unrelated).expect("unrelated fixture directory");
+    fs::write(runner.join("container.rs"), "").expect("container fixture file");
+    fs::write(container.join("census.rs"), "").expect("nested container fixture file");
+    fs::write(unrelated.join("module.rs"), "").expect("unrelated runner fixture file");
+
+    let check_inventory = |expected: &BTreeSet<PathBuf>| {
+        let mut opened = Vec::new();
+        let result = modules::check_view_census_module_inventory(src, expected, |path| {
+            opened.push(path.to_path_buf());
+            fs::read_dir(path)
+        });
+        assert_eq!(
+            opened.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            [runner.as_path(), container.as_path()],
+            "the census should open the runner root and its container subtree"
+        );
+        result
+    };
+    let expected = BTreeSet::from([
+        PathBuf::from("runner/container.rs"),
+        PathBuf::from("runner/container/census.rs"),
+    ]);
+    assert_eq!(check_inventory(&expected), Ok(()));
+
+    fs::write(runner.join("container_fixture.rs"), "").expect("extra container fixture file");
+    let mut actual = expected.clone();
+    actual.insert(PathBuf::from("runner/container_fixture.rs"));
+    assert_eq!(check_inventory(&expected).as_ref(), Err(&actual));
+
+    #[cfg(unix)]
+    {
+        let unavailable = container.join("unavailable");
+        std::os::unix::fs::symlink(container.join("missing-target"), &unavailable)
+            .expect("metadata failure fixture");
+        let expected_error = fs::metadata(&unavailable).expect_err("the link target is absent");
+        let failure = std::panic::catch_unwind(|| {
+            modules::check_view_census_module_inventory(src, &actual, |path| fs::read_dir(path))
+        })
+        .expect_err("the census reports metadata failures inside a selected directory");
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("the metadata failure includes a diagnostic");
+        assert_eq!(
+            message,
+            &format!("metadata {}: {expected_error}", unavailable.display())
+        );
+    }
 }
 
 #[test]

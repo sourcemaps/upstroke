@@ -5,8 +5,8 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use super::super::{
     USED_GOVERNED_LINTS, blank_comments, blank_comments_and_strings, governed_allows,
@@ -226,55 +226,119 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
     );
 }
 
-pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
-    let container: Vec<(String, String)> = scanned_sources()
+pub(super) fn check_view_census_module_inventory(
+    src_root: &Path,
+    expected: &BTreeSet<PathBuf>,
+    mut read_dir: impl FnMut(&Path) -> io::Result<fs::ReadDir>,
+) -> Result<(), BTreeSet<PathBuf>> {
+    fn walk_rs(
+        path: &Path,
+        into: &mut Vec<PathBuf>,
+        read_dir: &mut impl FnMut(&Path) -> io::Result<fs::ReadDir>,
+    ) {
+        let metadata =
+            fs::metadata(path).unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()));
+        if metadata.is_dir() {
+            let entries =
+                read_dir(path).unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+            for entry in entries {
+                walk_rs(
+                    &entry.expect("container source entry").path(),
+                    into,
+                    read_dir,
+                );
+            }
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            into.push(path.to_path_buf());
+        }
+    }
+
+    let runner = src_root.join("runner");
+    let mut raw_paths = Vec::new();
+    for entry in read_dir(&runner).expect("read runner source directory") {
+        let entry = entry.expect("runner source entry");
+        if entry
+            .file_name()
+            .as_encoded_bytes()
+            .starts_with(b"container")
+        {
+            walk_rs(&entry.path(), &mut raw_paths, &mut read_dir);
+        }
+    }
+    let modules: BTreeSet<_> = raw_paths
         .into_iter()
-        .filter(|(path, _)| {
-            path.starts_with("src/runner/container")
-                && !path.ends_with("/tests.rs")
-                && !path.starts_with("src/runner/container/tests/")
-                && !path.starts_with("src/runner/container/exec/tests/")
-                && !path.starts_with("src/runner/container/resolve/tests/")
+        .map(|path| {
+            path.strip_prefix(src_root)
+                .expect("under src/")
+                .to_path_buf()
+        })
+        .filter(|path| {
+            path == Path::new("runner/container/fake.rs")
+                || !cfg::WHOLE_FILE_TEST_MODULES.contains(path)
         })
         .collect();
-    let modules: BTreeSet<&str> = container.iter().map(|(path, _)| path.as_str()).collect();
-    assert_eq!(
-        modules,
-        BTreeSet::from([
-            "src/runner/container.rs",
-            "src/runner/container/census.rs",
-            "src/runner/container/client.rs",
-            "src/runner/container/codec.rs",
-            "src/runner/container/diagnostics.rs",
-            "src/runner/container/env.rs",
-            "src/runner/container/exec.rs",
-            "src/runner/container/fake.rs",
-            "src/runner/container/hooks.rs",
-            "src/runner/container/intent.rs",
-            "src/runner/container/intent_store.rs",
-            "src/runner/container/lifecycle.rs",
-            "src/runner/container/ops.rs",
-            "src/runner/container/resolve.rs",
-            "src/runner/container/runtime.rs",
-            "src/runner/container/view.rs",
-        ]),
-        "the container substrate's production modules moved; the seam this test \
-         pins may no longer be inside the scanned set"
-    );
+    if &modules == expected {
+        Ok(())
+    } else {
+        Err(modules)
+    }
+}
+
+pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
+    let src_root = repo_root().join("src");
+    let expected = BTreeSet::from([
+        PathBuf::from("runner/container.rs"),
+        PathBuf::from("runner/container/census.rs"),
+        PathBuf::from("runner/container/client.rs"),
+        PathBuf::from("runner/container/codec.rs"),
+        PathBuf::from("runner/container/diagnostics.rs"),
+        PathBuf::from("runner/container/env.rs"),
+        PathBuf::from("runner/container/exec.rs"),
+        PathBuf::from("runner/container/fake.rs"),
+        PathBuf::from("runner/container/hooks.rs"),
+        PathBuf::from("runner/container/intent.rs"),
+        PathBuf::from("runner/container/intent_store.rs"),
+        PathBuf::from("runner/container/lifecycle.rs"),
+        PathBuf::from("runner/container/ops.rs"),
+        PathBuf::from("runner/container/resolve.rs"),
+        PathBuf::from("runner/container/runtime.rs"),
+        PathBuf::from("runner/container/view.rs"),
+    ]);
+    if let Err(modules) =
+        check_view_census_module_inventory(&src_root, &expected, |path| fs::read_dir(path))
+    {
+        panic!(
+            "the container substrate's production modules moved; the seam this test \
+             pins may no longer be inside the scanned set. Expected {expected:?}; scanned {modules:?}"
+        );
+    }
+    let container: Vec<_> = expected
+        .into_iter()
+        .map(|path| {
+            let source = fs::read_to_string(src_root.join(&path))
+                .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+            (path, source)
+        })
+        .collect();
 
     let mut sites = Vec::new();
     let mut located = Vec::new();
     for (path, source) in &container {
         let code = blank_comments(&production_region(source));
         for (index, _) in code.match_indices("\"views\"") {
-            let line = code[..index].matches('\n').count() + 1;
-            sites.push(path.clone());
-            located.push(format!("{path}:{line}"));
+            let line = code
+                .get(..index)
+                .expect("a string match starts at a character boundary")
+                .matches('\n')
+                .count()
+                + 1;
+            sites.push(path.as_path());
+            located.push(format!("{}:{line}", path.display()));
         }
     }
     assert_eq!(
         sites,
-        vec!["src/runner/container/census.rs".to_owned()],
+        [Path::new("runner/container/census.rs")],
         "the R19 view directory segment is declared in more than one production \
          site. `census::VIEWS_DIR` is the one definition and `exec::view_dir` \
          delegates to `census::view_path`; a second literal is a path that can \
@@ -284,7 +348,7 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
 
     let (_, census) = container
         .iter()
-        .find(|(path, _)| path == "src/runner/container/census.rs")
+        .find(|(path, _)| path.as_path() == Path::new("runner/container/census.rs"))
         .expect("the census module is in the scanned set");
     assert!(
         blank_comments(&production_region(census))
