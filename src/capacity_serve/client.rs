@@ -192,6 +192,13 @@ impl CapacityPermit {
     pub fn binding(&self) -> Option<&Binding> {
         self.grant.binding.as_ref()
     }
+
+    /// Consumes the permit and returns its underlying [`Grant`].
+    #[cfg(any(unix, test))]
+    #[must_use]
+    pub(crate) fn into_grant(self) -> Grant {
+        self.grant
+    }
 }
 
 /// Correlated outcome of asking the capacity handler for a [`Request`].
@@ -793,14 +800,6 @@ mod tests {
     use crate::capacity::protocol::{
         CloseDeny, Closed, Profile, parse_close, parse_close_answer, parse_request,
     };
-
-    impl CapacityPermit {
-        /// Consumes the permit and returns its underlying [`Grant`].
-        #[must_use]
-        pub(crate) fn into_grant(self) -> Grant {
-            self.grant
-        }
-    }
 
     fn tok(text: &str) -> Token {
         Token::new(text).expect("valid test token")

@@ -14,6 +14,8 @@ use crate::util::terminal::one_line;
 
 pub(super) const MAX_CONCURRENT_CONNECTIONS: usize = 64;
 
+pub(super) const MAX_ACCEPTS_PER_POLL_BATCH: usize = MAX_CONCURRENT_CONNECTIONS;
+
 pub(super) const ACCEPT_ERROR_BACKOFF_MS: libc::c_int = 50;
 
 pub(super) enum AcceptOutcome {
@@ -97,7 +99,7 @@ pub(super) fn drain_pending_connections<S, G>(
     state: &mut DrainState<'_>,
     on_warning: &mut dyn FnMut(&str),
 ) -> AcceptOutcome {
-    loop {
+    for _ in 0..MAX_ACCEPTS_PER_POLL_BATCH {
         if state.shutting_down.load(Ordering::Acquire) {
             return AcceptOutcome::Drained;
         }
@@ -119,14 +121,19 @@ pub(super) fn drain_pending_connections<S, G>(
                     drop(stream);
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
                 return AcceptOutcome::Drained;
             }
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) => {
                 record_accept_error(&err, state.accept_error_warned, on_warning);
                 return AcceptOutcome::TransientError;
             }
         }
     }
+    AcceptOutcome::Drained
 }

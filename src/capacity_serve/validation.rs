@@ -22,6 +22,9 @@ use crate::capacity::protocol::{self, Binding, Name, Profile, Token};
 use crate::error::UpstrokeError;
 use crate::util::terminal::one_line;
 
+#[cfg(unix)]
+use super::Unreached;
+
 pub(super) fn pools_to_listed(pools: &[Pool]) -> Result<Vec<Listed>, UpstrokeError> {
     let mut listed = Vec::with_capacity(pools.len());
     for pool in pools {
@@ -81,6 +84,143 @@ pub(super) fn verify_sun_path(socket_path: &Path) -> Result<(), UpstrokeError> {
                 one_line(socket_path.display().to_string()),
                 bytes.len(),
                 max_bytes,
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_client_socket_path(socket: &Path) -> Result<&Path, Unreached> {
+    let bytes = socket.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(Unreached::InvalidSocketPath {
+            reason: "socket path is empty".to_owned(),
+        });
+    }
+    if bytes.contains(&0) {
+        return Err(Unreached::InvalidSocketPath {
+            reason: "socket path contains an interior NUL byte".to_owned(),
+        });
+    }
+    if bytes.ends_with(b"/") {
+        return Err(Unreached::InvalidSocketPath {
+            reason: format!(
+                "socket path `{}` ends with a trailing `/`",
+                one_line(socket.display().to_string()),
+            ),
+        });
+    }
+    let Some(parent) = socket.parent().filter(|path| !path.as_os_str().is_empty()) else {
+        return Err(Unreached::InvalidSocketPath {
+            reason: format!(
+                "socket path `{}` has no parent directory",
+                one_line(socket.display().to_string()),
+            ),
+        });
+    };
+    if socket.file_name().is_none_or(|name| name.is_empty()) {
+        return Err(Unreached::InvalidSocketPath {
+            reason: format!(
+                "socket path `{}` has no file name",
+                one_line(socket.display().to_string()),
+            ),
+        });
+    }
+    let max_bytes = max_sun_path_bytes();
+    if bytes.len() > max_bytes {
+        return Err(Unreached::InvalidSocketPath {
+            reason: format!(
+                "socket path `{}` is {} bytes, exceeding the {max_bytes}-byte Unix domain socket \
+                 path limit",
+                one_line(socket.display().to_string()),
+                bytes.len(),
+            ),
+        });
+    }
+    Ok(parent)
+}
+
+#[cfg(unix)]
+pub(super) fn verify_client_parent_metadata(
+    parent: &Path,
+    parent_meta: &Metadata,
+    euid: u32,
+) -> Result<(), Unreached> {
+    if !parent_meta.file_type().is_dir() {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "parent `{}` is not a directory",
+                one_line(parent.display().to_string()),
+            ),
+        });
+    }
+    if parent_meta.uid() != euid {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "parent directory `{}` is owned by uid {}, not effective uid {euid}",
+                one_line(parent.display().to_string()),
+                parent_meta.uid(),
+            ),
+        });
+    }
+    let parent_mode = parent_meta.mode() & 0o7777;
+    if parent_mode & 0o077 != 0 {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "parent directory `{}` has mode {parent_mode:04o}, granting group or other access",
+                one_line(parent.display().to_string()),
+            ),
+        });
+    }
+    if parent_mode & 0o7000 != 0 {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "parent directory `{}` has special mode bits set ({parent_mode:04o})",
+                one_line(parent.display().to_string()),
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_client_socket_metadata(
+    socket: &Path,
+    sock_meta: &Metadata,
+    euid: u32,
+) -> Result<(), Unreached> {
+    if sock_meta.file_type().is_symlink() {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "socket path `{}` is a symlink",
+                one_line(socket.display().to_string()),
+            ),
+        });
+    }
+    if !sock_meta.file_type().is_socket() {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "socket path `{}` is not a Unix domain socket",
+                one_line(socket.display().to_string()),
+            ),
+        });
+    }
+    if sock_meta.uid() != euid {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "socket `{}` is owned by uid {}, not effective uid {euid}",
+                one_line(socket.display().to_string()),
+                sock_meta.uid(),
+            ),
+        });
+    }
+    let sock_mode = sock_meta.mode() & 0o7777;
+    if sock_mode & 0o077 != 0 {
+        return Err(Unreached::InsecureSocket {
+            reason: format!(
+                "socket `{}` has mode {sock_mode:04o}, granting group or other access",
+                one_line(socket.display().to_string()),
             ),
         });
     }
@@ -210,7 +350,7 @@ pub(super) fn verify_parent_metadata(
 }
 
 #[cfg(unix)]
-pub(super) fn verify_serve_dir_metadata(
+pub(super) fn verify_serve_dir_type_and_owner(
     serve_dir: &Path,
     dir_meta: &Metadata,
     euid: u32,
@@ -234,6 +374,14 @@ pub(super) fn verify_serve_dir_metadata(
             ),
         });
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub(super) fn verify_serve_dir_mode(
+    serve_dir: &Path,
+    dir_meta: &Metadata,
+) -> Result<(), UpstrokeError> {
     let dir_mode = dir_meta.mode() & 0o7777;
     if dir_mode & 0o077 != 0 {
         return Err(UpstrokeError::Refused {
