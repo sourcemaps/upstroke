@@ -12,6 +12,7 @@ use crate::events::{AttemptRecord, Event, PoolExhausted, ReviewPassOutcome, Revi
 use crate::ladder::{AttemptFailure, FailureKind, FailureOrigin};
 use crate::topology::events::TopologyEvent;
 
+pub mod calibrate;
 pub mod evidence;
 pub mod handler;
 pub mod machine;
@@ -919,6 +920,8 @@ pub struct CapacityReport {
     pub scope: Scope,
     pub gathered: Gathered,
     pub warnings: Vec<String>,
+    pub verbose: bool,
+    pub pooled: Option<calibrate::PooledReport>,
 }
 
 #[derive(Debug)]
@@ -942,13 +945,14 @@ pub fn report(
     )?;
 
     let scope = opts.scope.unwrap_or(config.capacity_scope);
+    let now_unix = opts.now_unix.unwrap_or_else(crate::util::unix_seconds_now);
     let gathered = machine::gather(
         &machine::GatherOptions {
             scope,
             repo_root: &opts.repo_root,
             machine_dir: config.machine_dir.as_deref(),
             pools: &config.pools,
-            now_unix: opts.now_unix.unwrap_or_else(crate::util::unix_seconds_now),
+            now_unix,
         },
         &mut warnings,
     );
@@ -1001,6 +1005,72 @@ pub fn report(
     }
 
     let estimates = estimate_gathered(&config.pools, &gathered);
+    let pool_specs: Vec<calibrate::PoolSpec> = config
+        .pools
+        .iter()
+        .zip(&estimates)
+        .map(|(pool, estimate)| {
+            let reserve_bp = if pool.reserve.is_finite() {
+                // Clamping before scaling bounds the rounded integer by BP_SCALE.
+                (pool.reserve.clamp(0.0, 1.0) * f64::from(calibrate::BP_SCALE)).round() as u32
+            } else {
+                calibrate::BP_SCALE
+            };
+            let (monthly_allowance_micros, monthly_spent_micros) =
+                match (pool.kind, pool.monthly_allowance) {
+                    (PoolKind::Credits | PoolKind::ApiKey, Allowance::Units(units)) => {
+                        let allowance =
+                            protocol::UsdMicros::from_usd(units).map(protocol::UsdMicros::get);
+                        let spent = allowance.and_then(|cap| {
+                            if estimate.remaining == Remaining::Exhausted {
+                                return Some(cap);
+                            }
+                            let self_usd = estimate
+                                .self_spend
+                                .as_ref()
+                                .and_then(|spend| spend.usd)
+                                .filter(|usd| usd.is_finite() && *usd >= 0.0);
+                            let reported_usd = gathered
+                                .reported
+                                .get(&pool.name)
+                                .map(|report| units * (1.0 - report.remaining))
+                                .filter(|usd| usd.is_finite() && *usd >= 0.0);
+                            let spend = match (self_usd, reported_usd) {
+                                (Some(local), Some(reported)) => Some(local.max(reported)),
+                                (Some(usd), None) | (None, Some(usd)) => Some(usd),
+                                (None, None) => None,
+                            };
+                            spend
+                                .and_then(|usd| protocol::UsdMicros::from_usd(usd.min(units)))
+                                .map(protocol::UsdMicros::get)
+                        });
+                        (allowance, spent)
+                    }
+                    (PoolKind::Credits | PoolKind::ApiKey, Allowance::Auto)
+                    | (
+                        PoolKind::SubscriptionWindow | PoolKind::RequestPool | PoolKind::Unmetered,
+                        _,
+                    ) => (None, None),
+                };
+            calibrate::PoolSpec {
+                // The fingerprint input owns its names independently of the report.
+                name: pool.name.clone(),
+                agent: pool.agent.clone(),
+                kind: pool.kind,
+                profile: pool.profile.clone(),
+                reserve_bp,
+                monthly_allowance_micros,
+                monthly_spent_micros,
+                usable: pool.usable,
+            }
+        })
+        .collect();
+    let serve_dir = config
+        .machine_dir
+        .as_deref()
+        .map(|d| d.join("capacity").join("serve"));
+    let pooled =
+        calibrate::load_pooled_report(serve_dir.as_deref(), &pool_specs, now_unix, &mut warnings);
     Ok(CapacityReport {
         pools: config.pools,
         estimates,
@@ -1009,6 +1079,8 @@ pub fn report(
         scope,
         gathered,
         warnings,
+        verbose: false,
+        pooled,
     })
 }
 
@@ -1020,7 +1092,8 @@ impl CapacityReport {
         for warning in &self.warnings {
             let _ = writeln!(out, "warning: {warning}");
         }
-        if self.pools.is_empty() {
+        let pooled = self.pooled.as_ref().filter(|p| p.has_live_windows);
+        if self.pools.is_empty() && pooled.is_none() {
             out.push_str(
                 "no pools connected. Run `upstroke connect` to discover the agent CLIs on this \
                  machine and write ~/.upstroke/pools.toml.\n",
@@ -1040,11 +1113,23 @@ impl CapacityReport {
             }
         }
         out.push('\n');
-        for (pool, estimate) in self.pools.iter().zip(&self.estimates) {
-            let _ = writeln!(out, "{}", pool.describe());
-            let _ = writeln!(out, "  {}", estimate.describe());
-            for note in &estimate.notes {
-                let _ = writeln!(out, "  - {note}");
+        if let Some(pooled) = pooled {
+            let _ = writeln!(
+                out,
+                "{}",
+                calibrate::render_pooled_summary(pooled, self.verbose)
+            );
+            if self.verbose {
+                out.push('\n');
+            }
+        }
+        if pooled.is_none() || self.verbose {
+            for (pool, estimate) in self.pools.iter().zip(&self.estimates) {
+                let _ = writeln!(out, "{}", pool.describe());
+                let _ = writeln!(out, "  {}", estimate.describe());
+                for note in &estimate.notes {
+                    let _ = writeln!(out, "  - {note}");
+                }
             }
         }
         out.push('\n');
