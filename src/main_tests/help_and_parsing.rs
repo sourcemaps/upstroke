@@ -182,6 +182,827 @@ fn rendered_cli_help(argv: &[&str]) -> String {
 }
 
 #[test]
+fn capacity_ask_and_close_help_preserves_descriptions_and_argument_meanings() {
+    for flag in ["-h", "--help"] {
+        let capacity_help = rendered_cli_help(&["upstroke", "capacity", flag]);
+        for expected in [
+            "serve Run the local capacity handler over a Unix socket until stopped",
+            "ask Request a capacity permit from the local capacity handler",
+            "close Close a capacity grant and report its outcome and usage",
+        ] {
+            assert!(
+                capacity_help.contains(expected),
+                "`capacity {flag}` must preserve {expected:?}: {capacity_help}"
+            );
+        }
+
+        let ask_help = rendered_cli_help(&["upstroke", "capacity", "ask", flag]);
+        for expected in [
+            "Request a capacity permit from the local capacity handler",
+            "--work <TOKEN>",
+            "--class <TOKEN>",
+            "--agent <AGENT>",
+            "--model <MODEL>",
+            "--model-sha256 <HEX>",
+            "--candidate <AGENT:MODEL>",
+            "Splits on the first `:` so colons inside <MODEL> are preserved; if <AGENT> contains `:`, use single-candidate --agent <AGENT> --model <MODEL> instead",
+            "--candidate-sha256 <AGENT:HEX>",
+            "Splits on the first `:`; if <AGENT> contains `:`, use single-candidate --agent <AGENT> --model-sha256 <HEX> instead",
+            "--expected-usd-micros <U64>",
+            "whole micro-dollars",
+            "--session <NAME>",
+            "--session-sha256 <HEX>",
+            "--socket <PATH>",
+            "--dir <PATH>",
+        ] {
+            assert!(
+                ask_help.contains(expected),
+                "`capacity ask {flag}` must contain {expected:?}: {ask_help}"
+            );
+        }
+
+        let close_help = rendered_cli_help(&["upstroke", "capacity", "close", flag]);
+        for expected in [
+            "Close a capacity grant and report its outcome and usage",
+            "--grant <TOKEN>",
+            "--outcome <OUTCOME>",
+            "held, not-held, limited, not-started, or unknown",
+            "--cost-usd-micros <U64>",
+            "report only this grant's increment, never a cumulative session total",
+            "--input-tokens <U64>",
+            "--output-tokens <U64>",
+            "--cache-creation-input-tokens <U64>",
+            "--cache-read-input-tokens <U64>",
+            "--reasoning-output-tokens <U64>",
+            "must not exceed --output-tokens",
+            "--session <NAME>",
+            "--session-sha256 <HEX>",
+            "--resets-at <RFC3339|EPOCH>",
+            "allowed only when --outcome is limited",
+            "--socket <PATH>",
+            "--dir <PATH>",
+        ] {
+            assert!(
+                close_help.contains(expected),
+                "`capacity close {flag}` must contain {expected:?}: {close_help}"
+            );
+        }
+    }
+}
+
+#[test]
+fn capacity_ask_merges_interleaved_candidate_and_candidate_sha256_in_cli_order() {
+    use clap::{Args as _, FromArgMatches as _};
+    use upstroke::capacity::protocol;
+
+    let digest_a = protocol::Name::of("gpt-5:2026:high").sha256();
+    let digest_b = protocol::Name::of("copilot:swe:v2").sha256();
+    let cand_sha_a = format!("codex:{digest_a}");
+    let cand_sha_b = format!("copilot:{digest_b}");
+
+    let parsed = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "ask",
+        "--work",
+        "run-01:t1",
+        "--class",
+        "implement/rust",
+        "--candidate",
+        "claude-code:claude-opus:5-5",
+        "--candidate-sha256",
+        &cand_sha_a,
+        "--candidate",
+        "antigravity:gemini:2.5:pro",
+        "--candidate-sha256",
+        &cand_sha_b,
+        "--expected-usd-micros",
+        "2500000",
+        "--dir",
+        "/tmp/cap-dir",
+    ])
+    .expect("parse interleaved capacity ask")
+    .command;
+    assert_eq!(command_class(&parsed), CommandClass::ReadOnly);
+    let Command::Capacity {
+        action: Some(CapacityCommand::Ask(args)),
+        ..
+    } = parsed
+    else {
+        panic!("expected CapacityCommand::Ask");
+    };
+    let args = *args;
+    assert_eq!(
+        args.candidates,
+        vec![
+            OrderedCandidateSpec::Named("claude-code:claude-opus:5-5".to_owned()),
+            OrderedCandidateSpec::Sha256(cand_sha_a.clone()),
+            OrderedCandidateSpec::Named("antigravity:gemini:2.5:pro".to_owned()),
+            OrderedCandidateSpec::Sha256(cand_sha_b.clone()),
+        ]
+    );
+    assert_eq!(args.expected_usd_micros, Some(2_500_000));
+    assert_eq!(args.dir, Some(PathBuf::from("/tmp/cap-dir")));
+    assert_eq!(args.socket, None);
+
+    let request = build_ask_request(AskRequestInput {
+        work: args.work.clone(),
+        class: args.class.clone(),
+        agent: args.agent.clone(),
+        model: args.model.clone(),
+        model_sha256: args.model_sha256.clone(),
+        candidates: args.candidates.clone(),
+        expected_usd_micros: args.expected_usd_micros,
+        session: args.session.clone(),
+        session_sha256: args.session_sha256.clone(),
+    })
+    .expect("interleaved ask args build a valid Request");
+    let agents: Vec<&str> = request
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.agent.as_str())
+        .collect();
+    assert_eq!(agents, ["claude-code", "codex", "antigravity", "copilot"]);
+    let models: Vec<protocol::Name> = request
+        .candidates()
+        .iter()
+        .map(|candidate| candidate.model.clone())
+        .collect();
+    assert_eq!(
+        models,
+        vec![
+            protocol::Name::of("claude-opus:5-5"),
+            protocol::Name::from_sha256(&digest_a).expect("digest_a"),
+            protocol::Name::of("gemini:2.5:pro"),
+            protocol::Name::from_sha256(&digest_b).expect("digest_b"),
+        ]
+    );
+
+    // Reverse interleaving with mixed `--flag=value` and `--flag value` syntax,
+    // plus `augment_args_for_update` / `update_from_arg_matches`.
+    let rev_sha_a = format!("--candidate-sha256={cand_sha_a}");
+    let rev_named = "--candidate=claude-code:claude-sonnet-5";
+    let rev_parsed = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "ask",
+        "--work",
+        "run-01:t2",
+        "--class",
+        "review",
+        &rev_sha_a,
+        rev_named,
+        "--candidate-sha256",
+        &cand_sha_b,
+    ])
+    .expect("parse reverse-interleaved capacity ask")
+    .command;
+    let Command::Capacity {
+        action: Some(CapacityCommand::Ask(rev_args)),
+        ..
+    } = rev_parsed
+    else {
+        panic!("expected reverse CapacityCommand::Ask");
+    };
+    let rev_args = *rev_args;
+    assert_eq!(
+        rev_args.candidates,
+        vec![
+            OrderedCandidateSpec::Sha256(cand_sha_a.clone()),
+            OrderedCandidateSpec::Named("claude-code:claude-sonnet-5".to_owned()),
+            OrderedCandidateSpec::Sha256(cand_sha_b.clone()),
+        ]
+    );
+
+    let update_cmd = CapacityAskArgs::augment_args_for_update(clap::Command::new("ask"));
+    let update_matches = update_cmd
+        .try_get_matches_from([
+            "ask",
+            "--work",
+            "run-01:t2",
+            "--class",
+            "review",
+            &rev_sha_a,
+            rev_named,
+            "--candidate-sha256",
+            &cand_sha_b,
+        ])
+        .expect("matches for update_from_arg_matches");
+    let mut updated = args;
+    updated
+        .update_from_arg_matches(&update_matches)
+        .expect("update_from_arg_matches preserves interleaved order");
+    assert_eq!(updated, rev_args);
+
+    // SPEC-14 escape hatch: single candidate with colons in both agent and model.
+    let single = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "ask",
+        "--work",
+        "run-01:t3",
+        "--class",
+        "implement",
+        "--agent",
+        "custom:agent:v1",
+        "--model",
+        "vendor:model:2026",
+        "--session",
+        "sess-1",
+        "--socket",
+        "/tmp/custom.sock",
+    ])
+    .expect("parse single-candidate ask")
+    .command;
+    let Command::Capacity {
+        action: Some(CapacityCommand::Ask(single_args)),
+        ..
+    } = single
+    else {
+        panic!("expected single CapacityCommand::Ask");
+    };
+    assert!(single_args.candidates.is_empty());
+    assert_eq!(single_args.agent.as_deref(), Some("custom:agent:v1"));
+    assert_eq!(single_args.model.as_deref(), Some("vendor:model:2026"));
+    assert_eq!(single_args.session.as_deref(), Some("sess-1"));
+    assert_eq!(single_args.socket, Some(PathBuf::from("/tmp/custom.sock")));
+
+    // Single-candidate SHA-256 escape hatch.
+    let single_sha = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "ask",
+        "--work",
+        "run-01:t4",
+        "--class",
+        "implement",
+        "--agent",
+        "custom:agent:v2",
+        "--model-sha256",
+        &digest_a,
+        "--session-sha256",
+        &digest_b,
+    ])
+    .expect("parse single-candidate sha256 ask")
+    .command;
+    let Command::Capacity {
+        action: Some(CapacityCommand::Ask(single_sha_args)),
+        ..
+    } = single_sha
+    else {
+        panic!("expected single sha256 CapacityCommand::Ask");
+    };
+    assert_eq!(
+        single_sha_args.model_sha256.as_deref(),
+        Some(digest_a.as_str())
+    );
+    assert_eq!(
+        single_sha_args.session_sha256.as_deref(),
+        Some(digest_b.as_str())
+    );
+
+    // CapacityCloseArgs parses every outcome word and optional usage field.
+    for (word, expected_variant) in [
+        ("held", CloseOutcomeArg::Held),
+        ("not-held", CloseOutcomeArg::NotHeld),
+        ("limited", CloseOutcomeArg::Limited),
+        ("not-started", CloseOutcomeArg::NotStarted),
+        ("unknown", CloseOutcomeArg::Unknown),
+    ] {
+        let parsed = Cli::try_parse_from([
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-0001",
+            "--outcome",
+            word,
+        ])
+        .expect("parse close outcome")
+        .command;
+        assert_eq!(command_class(&parsed), CommandClass::ReadOnly);
+        let Command::Capacity {
+            action: Some(CapacityCommand::Close(close_args)),
+            ..
+        } = parsed
+        else {
+            panic!("expected CapacityCommand::Close for `{word}`");
+        };
+        assert_eq!(close_args.outcome, expected_variant);
+        assert_eq!(close_args.outcome.into_outcome(), word);
+    }
+
+    let full_close = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "close",
+        "--grant",
+        "g-0009",
+        "--outcome",
+        "limited",
+        "--cost-usd-micros",
+        "2193900",
+        "--input-tokens",
+        "42000",
+        "--output-tokens",
+        "8500",
+        "--cache-creation-input-tokens",
+        "12000",
+        "--cache-read-input-tokens",
+        "310000",
+        "--reasoning-output-tokens",
+        "4000",
+        "--session",
+        "sess-9",
+        "--resets-at",
+        "2026-12-08T09:00:00Z",
+        "--socket",
+        "/tmp/cap.sock",
+    ])
+    .expect("parse full capacity close")
+    .command;
+    let Command::Capacity {
+        action: Some(CapacityCommand::Close(full_close_args)),
+        ..
+    } = full_close
+    else {
+        panic!("expected full CapacityCommand::Close");
+    };
+    let full_close_args = *full_close_args;
+    let built_close = build_close_request(CloseRequestInput {
+        grant: full_close_args.grant,
+        outcome: full_close_args.outcome.into_outcome().to_owned(),
+        cost_usd_micros: full_close_args.cost_usd_micros,
+        tokens_input: full_close_args.input_tokens,
+        tokens_output: full_close_args.output_tokens,
+        tokens_cache_creation_input: full_close_args.cache_creation_input_tokens,
+        tokens_cache_read_input: full_close_args.cache_read_input_tokens,
+        tokens_reasoning_output: full_close_args.reasoning_output_tokens,
+        session: full_close_args.session,
+        session_sha256: full_close_args.session_sha256,
+        resets_at: full_close_args.resets_at,
+    })
+    .expect("full capacity close args build a valid Close");
+    assert_eq!(
+        built_close.outcome(),
+        protocol::Outcome::Limited {
+            resets_at: Some(protocol::Time::from_unix(1_796_720_400).expect("valid time")),
+        }
+    );
+    assert_eq!(
+        built_close.cost().map(protocol::UsdMicros::get),
+        Some(2_193_900)
+    );
+}
+
+#[test]
+fn capacity_ask_and_close_enforce_socket_dir_mutual_exclusion() {
+    let digest = upstroke::capacity::protocol::Name::of("m").sha256();
+    let cand_sha = format!("codex:{digest}");
+
+    // Mutual exclusions that Clap rejects with ArgumentConflict.
+    let conflict_cases: Vec<Vec<&str>> = vec![
+        // --socket vs --dir on ask and close
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+            "--socket",
+            "/tmp/a.sock",
+            "--dir",
+            "/tmp/dir",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+            "--socket",
+            "/tmp/a.sock",
+            "--dir",
+            "/tmp/dir",
+        ],
+        // --session vs --session-sha256 on ask and close
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+            "--session",
+            "s-1",
+            "--session-sha256",
+            &digest,
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+            "--session",
+            "s-1",
+            "--session-sha256",
+            &digest,
+        ],
+        // --agent / --model / --model-sha256 vs --candidate / --candidate-sha256
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--agent",
+            "claude",
+            "--model",
+            "opus",
+            "--candidate",
+            "codex:gpt-5",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--agent",
+            "claude",
+            "--model",
+            "opus",
+            "--candidate-sha256",
+            &cand_sha,
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--agent",
+            "claude",
+            "--model",
+            "opus",
+            "--model-sha256",
+            &digest,
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--model",
+            "opus",
+            "--candidate",
+            "codex:gpt-5",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--model-sha256",
+            &digest,
+            "--candidate-sha256",
+            &cand_sha,
+        ],
+    ];
+    for argv in &conflict_cases {
+        let err = Cli::try_parse_from(argv)
+            .err()
+            .unwrap_or_else(|| panic!("{argv:?} should have been refused as a conflict"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{argv:?} must fail with ArgumentConflict, got {err}"
+        );
+    }
+
+    // Missing required arguments on ask.
+    let missing_cases: Vec<Vec<&str>> = vec![
+        // No candidates at all
+        vec![
+            "upstroke", "capacity", "ask", "--work", "w-1", "--class", "build",
+        ],
+        // --agent without --model or --model-sha256
+        vec![
+            "upstroke", "capacity", "ask", "--work", "w-1", "--class", "build", "--agent", "claude",
+        ],
+        // --model without --agent
+        vec![
+            "upstroke", "capacity", "ask", "--work", "w-1", "--class", "build", "--model", "opus",
+        ],
+        // --model-sha256 without --agent
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--model-sha256",
+            &digest,
+        ],
+    ];
+    for argv in &missing_cases {
+        let err = Cli::try_parse_from(argv)
+            .err()
+            .unwrap_or_else(|| panic!("{argv:?} should have been refused as missing required"));
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument,
+            "{argv:?} must fail with MissingRequiredArgument, got {err}"
+        );
+    }
+
+    // Parent `capacity` flags conflict with `ask` and `close` in either position.
+    for argv in [
+        vec![
+            "upstroke",
+            "capacity",
+            "--refresh",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--windows",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--scope",
+            "repo",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--config",
+            "c.toml",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--pools",
+            "p.toml",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+            "--refresh",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+            "--windows",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "build",
+            "--candidate",
+            "claude:opus",
+            "--scope",
+            "repo",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--refresh",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--windows",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--scope",
+            "repo",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--config",
+            "c.toml",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "--pools",
+            "p.toml",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+            "--refresh",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+            "--windows",
+        ],
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            "held",
+            "--scope",
+            "repo",
+        ],
+    ] {
+        assert!(
+            Cli::try_parse_from(&argv).is_err(),
+            "{argv:?} parsed: parent capacity flags must conflict with `ask` and `close`"
+        );
+    }
+
+    // SPEC-6: `--resets-at` with any non-`limited` outcome is refused locally with exit 1
+    // strictly before touching the socket.
+    let missing_socket = "/upstroke-no-such-capacity-socket-91d4a2/serve.sock";
+    for non_limited in ["held", "not-held", "not-started", "unknown"] {
+        let cmd = Cli::try_parse_from([
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-1",
+            "--outcome",
+            non_limited,
+            "--resets-at",
+            "2026-12-08T09:00:00Z",
+            "--socket",
+            missing_socket,
+        ])
+        .expect("non-limited --resets-at parses for local refusal")
+        .command;
+        let err = dispatch(cmd, || panic!("capacity close must not join ambient job"))
+            .expect_err("non-limited --resets-at must refuse locally");
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("--resets-at") && text.contains("limited"),
+            "refusal for `{non_limited}` must diagnose --resets-at: {text}"
+        );
+        assert!(
+            !text.contains(missing_socket),
+            "refusal for `{non_limited}` reached socket before local check: {text}"
+        );
+        assert_eq!(report_exit(Err(err)), ExitCode::FAILURE);
+    }
+
+    // Reasoning tokens exceeding output tokens refuses locally naming the real CLI flags.
+    let bad_tokens = Cli::try_parse_from([
+        "upstroke",
+        "capacity",
+        "close",
+        "--grant",
+        "g-1",
+        "--outcome",
+        "held",
+        "--output-tokens",
+        "100",
+        "--reasoning-output-tokens",
+        "101",
+        "--socket",
+        missing_socket,
+    ])
+    .expect("parse invalid token ordering")
+    .command;
+    let err = dispatch(bad_tokens, || {
+        panic!("capacity close must not join ambient job")
+    })
+    .expect_err("reasoning > output must refuse locally");
+    let text = format!("{err:#}");
+    assert!(
+        text.contains("--reasoning-output-tokens") && text.contains("--output-tokens"),
+        "refusal must name the actual CLI flags: {text}"
+    );
+    assert!(
+        !text.contains(missing_socket),
+        "refusal reached socket before local check: {text}"
+    );
+    assert_eq!(report_exit(Err(err)), ExitCode::FAILURE);
+}
+
+#[test]
 fn capacity_takes_a_refresh_and_a_scope_and_asks_no_provider_unless_told_to() {
     let plain = Cli::try_parse_from(["upstroke", "capacity"])
         .expect("parse")

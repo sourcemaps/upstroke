@@ -2335,12 +2335,15 @@ effect_free = [
 path = "src/capacity_serve.rs"
 crate_path = "upstroke::capacity_serve"
 funnel = []
-# Capacity handler startup storage and listener entry point; denied by path in
-# `clippy.toml` for modules without an allowance, and fenced for frozen legacy
-# modules that allow `clippy::disallowed_methods` by
+# Capacity handler startup storage, listener, and hardened Unix socket client
+# entry points; denied by path in `clippy.toml` for modules without an
+# allowance, and fenced for frozen legacy modules that allow
+# `clippy::disallowed_methods` by
 # `capacity_serve::tests::only_the_cli_reaches_capacity_serve`, so only
-# `upstroke capacity serve` (or allowlisted tests) may invoke it.
+# `upstroke capacity` CLI commands (or allowlisted tests) may invoke them.
 effectful = [
+    "ask",
+    "close",
     "serve",
 ]
 # `CleanupGuard::drop` consolidates RAII teardown for `LockClaim`, `SocketFile`,
@@ -2371,8 +2374,14 @@ funnel = []
 effectful = []
 effectful_unnameable = []
 effect_free = [
+    # Pure Clap CLI argument parsers for `CapacityAskArgs` (`clap::Args` and
+    # `clap::FromArgMatches`), preserving interleaved candidate flag order.
+    "augment_args",
+    "augment_args_for_update",
     "establish",
     "from",
+    "from_arg_matches",
+    "update_from_arg_matches",
 ]
 
 [[module]]
@@ -2718,6 +2727,10 @@ not_an_effect = [
     "SIG_IGN",
     "SIG_SETMASK",
     "SIG_UNBLOCK",
+    # Socket level and peer-credential option for read-only `getsockopt`
+    # peer-UID verification in the Linux `capacity_serve` Unix socket client.
+    "SOL_SOCKET",
+    "SO_PEERCRED",
     "SRUN",
     "SSTOP",
     "STDERR_FILENO",
@@ -2789,6 +2802,9 @@ not_an_effect = [
     # Reads the process's own supplementary groups and writes nothing outside
     # the buffer it is handed; the report-group test picks a second group with it.
     "getgroups",
+    # Read-only peer-UID/GID query on a connected AF_UNIX socket on macOS
+    # (`capacity_serve` client peer authentication).
+    "getpeereid",
     "getpgid",
     "getpgrp",
     # The identity of what a descriptor is open on, asked of the kernel through the
@@ -2798,6 +2814,9 @@ not_an_effect = [
     "getpid",
     "getppid",
     "getrlimit",
+    # Read-only socket option query (`SO_PEERCRED`) on a connected AF_UNIX
+    # socket on Linux (`capacity_serve` client peer authentication).
+    "getsockopt",
     "gid_t",
     "id_t",
     "nanosleep",
@@ -2821,6 +2840,8 @@ not_an_effect = [
     "sleep",
     "sock_filter",
     "sock_fprog",
+    # Buffer-length integer type passed to read-only `getsockopt` (`SO_PEERCRED`).
+    "socklen_t",
     # The struct `fstat` and `stat` write, and the `stat` of a path the identity
     # scan compares each descriptor's identity against; metadata reads.
     "stat",
@@ -2828,5 +2849,9 @@ not_an_effect = [
     "sysconf",
     "timespec",
     "timeval",
+    # Output struct filled by read-only `getsockopt(SO_PEERCRED)` on Linux.
+    "ucred",
+    # User-ID integer type populated by read-only `getpeereid` on macOS.
+    "uid_t",
 ]
 

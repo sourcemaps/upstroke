@@ -1,10 +1,11 @@
-//! Local capacity handler (`upstroke capacity serve`, DESIGN.md §13, §18, §20, §27).
+//! Local capacity handler (`upstroke capacity serve`, DESIGN.md §13, §18, §20, §27)
+//! and hardened Unix-socket Protocol v1 client transport (`ask`, `close`).
 //!
 //! Owns startup serve-directory permission verification, single-instance advisory
 //! locking, the durable `log_version: 1` JSONL replay log, the `0600` Unix domain
 //! socket listener with bounded framing and serialized write-before-send
-//! persistence, and clean `SIGINT`/`SIGTERM` self-pipe shutdown. Spawns no child
-//! processes and exports no writable handles.
+//! persistence, clean `SIGINT`/`SIGTERM` self-pipe shutdown, and peer-UID-verified
+//! client exchanges. Spawns no child processes and exports no writable handles.
 
 // Allowlist placement: the funnel section of `effects/allowlist.toml`, which
 // carries this module's review clause.
@@ -22,15 +23,22 @@ mod validation;
 #[cfg(unix)]
 mod workers;
 
-use std::path::PathBuf;
+pub mod client;
 
+pub use client::{
+    CapacityClient, CapacityPermit, FnClient, PermitOutcome, Unreached, acquire, settle,
+};
+
+use std::path::{Path, PathBuf};
+
+use crate::capacity::protocol::{Answer, Close, CloseAnswer, Request};
 use crate::error::UpstrokeError;
 use crate::util;
 
 #[cfg(unix)]
 use framing::{
     DEFAULT_IDLE_POLL_SLICE, DEFAULT_READ_LINE_TIMEOUT, DEFAULT_WRITE_TIMEOUT, LineRead,
-    ReadTimeouts,
+    MAX_FRAME_BYTES, ReadTimeouts,
 };
 #[cfg(unix)]
 use validation::{normalize_serve_dir, verify_private_regular_file, verify_sun_path};
@@ -55,18 +63,18 @@ use std::os::unix::fs::{
 #[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
-use std::path::Path;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(unix)]
 use std::thread;
 #[cfg(unix)]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use crate::capacity::handler::{Ledger, Listed, Record};
+#[cfg(unix)]
+use crate::capacity::protocol;
 #[cfg(unix)]
 use crate::config;
 #[cfg(unix)]
@@ -80,6 +88,12 @@ const LOCK_FILE_NAME: &str = "serve.lock";
 
 #[cfg(unix)]
 const LOG_FILE_NAME: &str = "serve.log";
+
+#[cfg(unix)]
+const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[cfg(unix)]
+const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 static WAKE_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
@@ -139,6 +153,46 @@ pub fn serve(
     #[cfg(not(unix))]
     {
         serve_non_unix(options, &mut on_warning)
+    }
+}
+
+/// Sends one Protocol v1 [`Request`] to the local capacity handler at `socket`
+/// and returns the correlated [`Answer`].
+///
+/// # Errors
+///
+/// Returns [`Unreached`] if `socket` fails path, parent-directory, socket-entry,
+/// or peer-UID verification, the handler is not running, the exchange times out,
+/// the reply is missing, truncated, or refused by the Protocol v1 reader, the
+/// answer does not correlate with `request`, or the platform is unsupported.
+pub fn ask(socket: &Path, request: &Request) -> Result<Answer, Unreached> {
+    #[cfg(unix)]
+    {
+        ask_unix(socket, request)
+    }
+    #[cfg(not(unix))]
+    {
+        ask_non_unix(socket, request)
+    }
+}
+
+/// Sends one Protocol v1 [`Close`] to the local capacity handler at `socket`
+/// and returns the correlated [`CloseAnswer`].
+///
+/// # Errors
+///
+/// Returns [`Unreached`] if `socket` fails path, parent-directory, socket-entry,
+/// or peer-UID verification, the handler is not running, the exchange times out,
+/// the reply is missing, truncated, or refused by the Protocol v1 reader, the
+/// answer does not correlate with `close`, or the platform is unsupported.
+pub fn close(socket: &Path, close: &Close) -> Result<CloseAnswer, Unreached> {
+    #[cfg(unix)]
+    {
+        close_unix(socket, close)
+    }
+    #[cfg(not(unix))]
+    {
+        close_non_unix(socket, close)
     }
 }
 
@@ -405,6 +459,384 @@ fn serve_non_unix(
     })
 }
 
+#[cfg(not(unix))]
+fn ask_non_unix(_socket: &Path, _request: &Request) -> Result<Answer, Unreached> {
+    Err(Unreached::UnsupportedPlatform)
+}
+
+#[cfg(not(unix))]
+fn close_non_unix(_socket: &Path, _close: &Close) -> Result<CloseAnswer, Unreached> {
+    Err(Unreached::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+fn ask_unix(socket: &Path, request: &Request) -> Result<Answer, Unreached> {
+    ask_unix_with_timeouts(socket, request, CLIENT_WRITE_TIMEOUT, CLIENT_READ_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn ask_unix_with_timeouts(
+    socket: &Path,
+    request: &Request,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Answer, Unreached> {
+    let line = request.render();
+    let reply = exchange_line_unix(socket, &line, write_timeout, read_timeout)?;
+    let answer = protocol::parse_answer(&reply).map_err(Unreached::ProtocolRefused)?;
+    match client::correlate_answer(request, answer)? {
+        PermitOutcome::Granted(permit) => Ok(Answer::Grant(permit.into_grant())),
+        PermitOutcome::Wait(wait) => Ok(Answer::Wait(wait)),
+        PermitOutcome::Deny(deny) => Ok(Answer::Deny(deny)),
+    }
+}
+
+#[cfg(unix)]
+fn close_unix(socket: &Path, close: &Close) -> Result<CloseAnswer, Unreached> {
+    close_unix_with_timeouts(socket, close, CLIENT_WRITE_TIMEOUT, CLIENT_READ_TIMEOUT)
+}
+
+#[cfg(unix)]
+fn close_unix_with_timeouts(
+    socket: &Path,
+    close: &Close,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<CloseAnswer, Unreached> {
+    let line = close.render();
+    let reply = exchange_line_unix(socket, &line, write_timeout, read_timeout)?;
+    let answer = protocol::parse_close_answer(&reply).map_err(Unreached::ProtocolRefused)?;
+    client::correlate_close_answer(close, answer)
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_uid(stream: &UnixStream, euid: u32) -> Result<(), Unreached> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let Ok(mut len) = libc::socklen_t::try_from(std::mem::size_of::<libc::ucred>()) else {
+        return Err(Unreached::PeerAuthFailed {
+            reason: "SO_PEERCRED buffer size exceeds socklen_t".to_owned(),
+        });
+    };
+    // SAFETY: `stream` owns a live AF_UNIX socket descriptor, `cred` is a
+    // valid writable `libc::ucred` buffer of size `len`, and `len` is valid
+    // writable `libc::socklen_t` storage initialized to `size_of::<libc::ucred>()`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            std::ptr::from_mut(&mut cred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Unreached::PeerAuthFailed {
+            reason: format!("SO_PEERCRED query failed: {err}"),
+        });
+    }
+    if len as usize != std::mem::size_of::<libc::ucred>() {
+        return Err(Unreached::PeerAuthFailed {
+            reason: format!(
+                "SO_PEERCRED returned {len} bytes, expected {}",
+                std::mem::size_of::<libc::ucred>(),
+            ),
+        });
+    }
+    if cred.uid != euid {
+        return Err(Unreached::PeerAuthFailed {
+            reason: format!(
+                "capacity handler peer uid {} does not match effective uid {euid}",
+                cred.uid,
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn verify_peer_uid(stream: &UnixStream, euid: u32) -> Result<(), Unreached> {
+    let mut peer_uid: libc::uid_t = libc::uid_t::MAX;
+    let mut peer_gid: libc::gid_t = libc::gid_t::MAX;
+    // SAFETY: `stream` owns a live AF_UNIX socket descriptor, and `peer_uid`
+    // and `peer_gid` are valid writable stack locations for `libc::getpeereid`.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(Unreached::PeerAuthFailed {
+            reason: format!("getpeereid query failed: {err}"),
+        });
+    }
+    if peer_uid != euid {
+        return Err(Unreached::PeerAuthFailed {
+            reason: format!(
+                "capacity handler peer uid {peer_uid} does not match effective uid {euid}"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn verify_peer_uid(_stream: &UnixStream, _euid: u32) -> Result<(), Unreached> {
+    Err(Unreached::UnsupportedPlatform)
+}
+
+#[cfg(unix)]
+fn timeout_reports_peer_closed(result: std::io::Result<()>) -> std::io::Result<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        // XNU can reject timeout setters after both directions close, even with a reply queued.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
+fn exchange_line_unix(
+    socket: &Path,
+    line: &str,
+    write_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Vec<u8>, Unreached> {
+    // 1. Path & `sun_path` bounds.
+    let parent = validation::verify_client_socket_path(socket)?;
+
+    // 2. Parent directory TOCTOU-hardened fd check.
+    // SAFETY: `geteuid` is a thread-safe read-only process query that cannot fail.
+    let euid = unsafe { libc::geteuid() };
+    let parent_file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)
+    {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Unreached::NotRunning {
+                socket: socket.to_path_buf(),
+            });
+        }
+        Err(err) => {
+            return Err(Unreached::InsecureSocket {
+                reason: format!(
+                    "parent directory `{}` could not be opened as a real non-symlink directory: \
+                     {err}",
+                    one_line(parent.display().to_string()),
+                ),
+            });
+        }
+    };
+    let parent_meta = parent_file.metadata().map_err(|err| Unreached::Io {
+        reason: format!(
+            "stat parent directory `{}` failed: {err}",
+            one_line(parent.display().to_string()),
+        ),
+    })?;
+    validation::verify_client_parent_metadata(parent, &parent_meta, euid)?;
+    drop(parent_file);
+
+    // 3. Socket entry `lstat` check.
+    let sock_meta = match std::fs::symlink_metadata(socket) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Unreached::NotRunning {
+                socket: socket.to_path_buf(),
+            });
+        }
+        Err(err) => {
+            return Err(Unreached::Io {
+                reason: format!(
+                    "inspect socket `{}` failed: {err}",
+                    one_line(socket.display().to_string()),
+                ),
+            });
+        }
+    };
+    validation::verify_client_socket_metadata(socket, &sock_meta, euid)?;
+
+    // 4. Connect and verify kernel-authenticated peer UID == `euid`.
+    let mut stream = match UnixStream::connect(socket) {
+        Ok(stream) => stream,
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            return Err(Unreached::NotRunning {
+                socket: socket.to_path_buf(),
+            });
+        }
+        Err(err)
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            return Err(Unreached::TimedOut);
+        }
+        Err(err) => {
+            return Err(Unreached::Io {
+                reason: format!(
+                    "connect to `{}` failed: {err}",
+                    one_line(socket.display().to_string()),
+                ),
+            });
+        }
+    };
+    verify_peer_uid(&stream, euid)?;
+
+    // 5. Monotonic-deadline bounded write + half-close + bounded read.
+    if line.len() > protocol::MAX_LINE_BYTES {
+        return Err(Unreached::RequestTooLong);
+    }
+
+    let min_timeout = Duration::from_millis(1);
+    let read_timeout_error = |err| Unreached::Io {
+        reason: format!("set socket read timeout failed: {err}"),
+    };
+    let write_timeout_error = |err| Unreached::Io {
+        reason: format!("set socket write timeout failed: {err}"),
+    };
+    let mut peer_closed =
+        timeout_reports_peer_closed(stream.set_read_timeout(Some(read_timeout.max(min_timeout))))
+            .map_err(read_timeout_error)?;
+    if !peer_closed {
+        peer_closed = timeout_reports_peer_closed(
+            stream.set_write_timeout(Some(write_timeout.max(min_timeout))),
+        )
+        .map_err(write_timeout_error)?;
+    }
+
+    let mut wire = Vec::with_capacity(line.len() + 1);
+    wire.extend_from_slice(line.as_bytes());
+    wire.push(b'\n');
+
+    let write_deadline = Instant::now() + write_timeout;
+    let mut written = 0usize;
+    while !peer_closed && written < wire.len() {
+        let now = Instant::now();
+        if now >= write_deadline {
+            return Err(Unreached::TimedOut);
+        }
+        let remaining = write_deadline.saturating_duration_since(now);
+        peer_closed =
+            timeout_reports_peer_closed(stream.set_write_timeout(Some(remaining.max(min_timeout))))
+                .map_err(write_timeout_error)?;
+        if peer_closed {
+            break;
+        }
+        let Some(pending) = wire.get(written..) else {
+            break;
+        };
+        match stream.write(pending) {
+            Ok(0) => {
+                return Err(Unreached::Io {
+                    reason: "socket write returned 0 bytes before request completed".to_owned(),
+                });
+            }
+            Ok(n) => {
+                written = written.saturating_add(n);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(Unreached::TimedOut);
+            }
+            Err(err) => {
+                return Err(Unreached::Io {
+                    reason: format!("write request to capacity handler failed: {err}"),
+                });
+            }
+        }
+    }
+    if !peer_closed {
+        stream.flush().map_err(|err| {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                Unreached::TimedOut
+            } else {
+                Unreached::Io {
+                    reason: format!("flush request to capacity handler failed: {err}"),
+                }
+            }
+        })?;
+        match stream.shutdown(Shutdown::Write) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotConnected => {}
+            Err(err) => {
+                return Err(Unreached::Io {
+                    reason: format!("shutdown write half of capacity handler socket failed: {err}"),
+                });
+            }
+        }
+    }
+
+    let read_deadline = Instant::now() + read_timeout;
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 8_192];
+    loop {
+        // A closed peer has only buffered bytes and EOF left to read.
+        if !peer_closed {
+            let now = Instant::now();
+            if now >= read_deadline {
+                return Err(Unreached::TimedOut);
+            }
+            let remaining = read_deadline.saturating_duration_since(now);
+            peer_closed = timeout_reports_peer_closed(
+                stream.set_read_timeout(Some(remaining.max(min_timeout))),
+            )
+            .map_err(read_timeout_error)?;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => {
+                if buf.is_empty() {
+                    return Err(Unreached::NoReply);
+                }
+                return Err(Unreached::TruncatedReply);
+            }
+            Ok(n) => {
+                let budget = MAX_FRAME_BYTES.saturating_sub(buf.len());
+                let take_max = n.min(budget);
+                let window = chunk.get(..take_max).unwrap_or_default();
+                if let Some(lf_pos) = window.iter().position(|&byte| byte == b'\n') {
+                    let before_lf = window.get(..lf_pos).unwrap_or_default();
+                    buf.extend_from_slice(before_lf);
+                    return Ok(buf);
+                }
+                buf.extend_from_slice(window);
+                if buf.len() >= MAX_FRAME_BYTES {
+                    return Err(Unreached::ProtocolRefused(protocol::Refusal::LineTooLong));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(Unreached::TimedOut);
+            }
+            Err(err) => {
+                return Err(Unreached::Io {
+                    reason: format!("read reply from capacity handler failed: {err}"),
+                });
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn create_private_serve_dir(serve_dir: &Path) -> std::io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
@@ -477,14 +909,14 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
                 one_line(serve_dir.display().to_string()),
             ),
         })?;
-    let dir_meta = dir_file
+    let mut dir_meta = dir_file
         .metadata()
         .map_err(|source| UpstrokeError::Filesystem {
             operation: "stat capacity serve directory",
             path: serve_dir.clone(),
             source,
         })?;
-    validation::verify_serve_dir_metadata(&serve_dir, &dir_meta, euid)?;
+    validation::verify_serve_dir_type_and_owner(&serve_dir, &dir_meta, euid)?;
 
     // SAFETY: `dir_file` owns a live directory descriptor (`O_DIRECTORY`), and
     // `c".."` is a valid NUL-terminated static C string.
@@ -522,6 +954,30 @@ fn verify_serve_dir(serve_dir: &Path) -> Result<PathBuf, UpstrokeError> {
         euid,
         egid,
     )?;
+
+    // If this call freshly created `serve_dir` under a verified setgid parent
+    // and Linux inherited `S_ISGID` (`02700`, with zero group/other bits),
+    // clear only the inherited setgid bit directly on the open
+    // `O_DIRECTORY | O_NOFOLLOW` descriptor (`fchmod`). Pre-existing
+    // directories (`made_dir == false`) are never chmodded.
+    if made_dir && (dir_meta.mode() & 0o7777) == 0o2700 {
+        dir_file
+            .set_permissions(Permissions::from_mode(0o700))
+            .map_err(|source| UpstrokeError::Filesystem {
+                operation: "clear inherited setgid bit on new capacity serve directory",
+                path: serve_dir.clone(),
+                source,
+            })?;
+        dir_meta = dir_file
+            .metadata()
+            .map_err(|source| UpstrokeError::Filesystem {
+                operation: "re-stat capacity serve directory after clearing setgid bit",
+                path: serve_dir.clone(),
+                source,
+            })?;
+    }
+
+    validation::verify_serve_dir_mode(&serve_dir, &dir_meta)?;
 
     Ok(serve_dir)
 }
@@ -1474,7 +1930,9 @@ mod tests {
     #[cfg(unix)]
     use super::validation::{max_sun_path_bytes, parent_mode_is_safe};
     #[cfg(unix)]
-    use super::workers::{MAX_CONCURRENT_CONNECTIONS, reap_finished_workers};
+    use super::workers::{
+        MAX_ACCEPTS_PER_POLL_BATCH, MAX_CONCURRENT_CONNECTIONS, reap_finished_workers,
+    };
     use super::*;
 
     #[cfg(unix)]
@@ -1727,12 +2185,13 @@ mod tests {
     #[cfg(unix)]
     fn connect_client(socket_path: &Path) -> UnixStream {
         let stream = UnixStream::connect(socket_path).expect("connect to capacity serve socket");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set client read timeout");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("set client write timeout");
+        let timeout = Some(Duration::from_secs(5));
+        if !timeout_reports_peer_closed(stream.set_read_timeout(timeout))
+            .expect("set client read timeout")
+        {
+            timeout_reports_peer_closed(stream.set_write_timeout(timeout))
+                .expect("set client write timeout");
+        }
         stream
     }
 
@@ -4148,27 +4607,28 @@ mod tests {
                 }
                 Err(err) => panic!("unexpected connect error on 66th connection: {err}"),
             };
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set 66th client read timeout");
-            client
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .expect("set 66th client write timeout");
-            match client
-                .write_all(wire_66.as_bytes())
-                .and_then(|()| client.flush())
-            {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                    ) =>
+            let timeout = Some(Duration::from_secs(2));
+            let peer_closed = timeout_reports_peer_closed(client.set_read_timeout(timeout))
+                .expect("set 66th client read timeout")
+                || timeout_reports_peer_closed(client.set_write_timeout(timeout))
+                    .expect("set 66th client write timeout");
+            if !peer_closed {
+                match client
+                    .write_all(wire_66.as_bytes())
+                    .and_then(|()| client.flush())
                 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(err) => panic!("unexpected write error on 66th connection: {err}"),
                 }
-                Err(err) => panic!("unexpected write error on 66th connection: {err}"),
             }
 
             let mut raw = Vec::new();
@@ -4366,6 +4826,855 @@ mod tests {
             warnings.is_empty(),
             "write timeout test must emit no warnings: {warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fresh_serve_dir_under_setgid_parent_clears_inherited_setgid_to_0700() {
+        let tree = scratch("cs-sgd");
+        let pools_path = tree.path().join("p.toml");
+        std::fs::write(&pools_path, "").expect("empty pools");
+
+        let sgid_parent = tree.path().join("p");
+        std::fs::create_dir(&sgid_parent).expect("create setgid parent");
+        std::fs::set_permissions(&sgid_parent, Permissions::from_mode(0o2755))
+            .expect("chmod 02755");
+        assert_eq!(
+            std::fs::metadata(&sgid_parent)
+                .expect("stat setgid parent")
+                .mode()
+                & 0o7777,
+            0o2755,
+            "setgid bit must be active on parent directory"
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            let raw_probe = sgid_parent.join("r");
+            create_private_serve_dir(&raw_probe).expect("create raw probe under setgid parent");
+            assert_eq!(
+                std::fs::metadata(&raw_probe)
+                    .expect("stat raw probe")
+                    .mode()
+                    & 0o7777,
+                0o2700,
+                "raw 0700 mkdir under Linux setgid parent must inherit S_ISGID (02700)"
+            );
+        }
+
+        // Fresh child verified via `verify_serve_dir` clears only inherited setgid -> exact 0700.
+        let fresh_verified = sgid_parent.join("v");
+        assert_short_socket_path(&fresh_verified.join(SOCKET_FILE_NAME));
+        verify_serve_dir(&fresh_verified)
+            .expect("fresh serve dir under setgid parent clears inherited setgid");
+        assert_eq!(
+            std::fs::metadata(&fresh_verified)
+                .expect("stat fresh verified dir")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+
+        // Fresh child started via live `serve` also reaches exact 0700 and serves requests.
+        let fresh_live = sgid_parent.join("s");
+        assert_short_socket_path(&fresh_live.join(SOCKET_FILE_NAME));
+        let server = spawn_server(ServeOptions {
+            pools_path: Some(pools_path.clone()),
+            dir: Some(fresh_live.clone()),
+        });
+        assert_eq!(
+            std::fs::metadata(&fresh_live)
+                .expect("stat fresh live dir")
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        let req = make_request("w-sgd", &[("claude-code", "claude-opus-5-5")], None, None);
+        assert!(matches!(
+            ask(&server.socket_path, &req).expect("ask live server under setgid parent"),
+            Answer::Grant(_)
+        ));
+        let (res, warnings) = server.stop_and_join();
+        res.expect("live server under setgid parent shuts down cleanly");
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Pre-existing 02700 serve directory remains refused WITHOUT chmod.
+        let existing_sgid = sgid_parent.join("e");
+        assert_short_socket_path(&existing_sgid.join(SOCKET_FILE_NAME));
+        std::fs::create_dir(&existing_sgid).expect("create pre-existing sgid dir");
+        std::fs::set_permissions(&existing_sgid, Permissions::from_mode(0o2700))
+            .expect("chmod 02700");
+        assert_eq!(
+            std::fs::metadata(&existing_sgid)
+                .expect("stat pre-existing sgid dir")
+                .mode()
+                & 0o7777,
+            0o2700
+        );
+        let err = serve(
+            &ServeOptions {
+                pools_path: Some(pools_path),
+                dir: Some(existing_sgid.clone()),
+            },
+            |_| {},
+        )
+        .expect_err("pre-existing 02700 serve dir must stay refused");
+        assert_refused_contains(&err, "special mode bits");
+        assert_refused_contains(&err, "2700");
+        assert_eq!(
+            std::fs::metadata(&existing_sgid)
+                .expect("stat pre-existing sgid dir after refusal")
+                .mode()
+                & 0o7777,
+            0o2700,
+            "serve must never chmod a pre-existing 02700 serve directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accept_batch_limit_returns_drained_so_poll_rechecks_shutdown() {
+        let tree = scratch("cs-bat");
+        let serve_dir = checked_serve_dir(&tree, "s");
+        verify_serve_dir(&serve_dir).expect("create private serve dir");
+        let log_path = serve_dir.join(LOG_FILE_NAME);
+        let mut replay_warnings = Vec::new();
+        let (ledger, log) = open_and_replay_log(&serve_dir, &log_path, &mut |msg| {
+            replay_warnings.push(msg.to_owned());
+        })
+        .expect("open and replay fresh serve log");
+        assert!(replay_warnings.is_empty(), "{replay_warnings:?}");
+
+        let (_wake_read, wake_write) = create_self_pipe(&serve_dir).expect("create self-pipe");
+        // Shared with `ServeShared` for this accept-loop test harness.
+        let wake_pipe = Arc::new(WakePipe {
+            write_fd: wake_write,
+        });
+        // Shared between the test driver and `ServeShared`.
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        // Saturated at `MAX_CONCURRENT_CONNECTIONS` so the continuous accept flood
+        // tests the batch ceiling without spawning 64 background worker threads.
+        let active_connections = Arc::new(AtomicUsize::new(MAX_CONCURRENT_CONNECTIONS));
+        // Shared with `AcceptLoopContext` for the bounded-batch drive.
+        let shared = Arc::new(ServeShared {
+            pools: Vec::new(),
+            state: Mutex::new(HandlerState {
+                ledger,
+                log,
+                poisoned: false,
+                fatal_error: None,
+            }),
+            shutting_down: Arc::clone(&shutting_down),
+            wake_pipe: Arc::clone(&wake_pipe),
+            read_line_timeout: DEFAULT_READ_LINE_TIMEOUT,
+            idle_poll_slice: DEFAULT_IDLE_POLL_SLICE,
+            write_timeout: DEFAULT_WRITE_TIMEOUT,
+        });
+
+        let mut workers = Vec::new();
+        let mut worker_panicked = false;
+        let mut accept_error_warned = false;
+        let mut spawn_error_warned = false;
+        let mut warnings = Vec::new();
+
+        let mut accept_calls = 0usize;
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let outcome = accept_pending_connections_with(
+            || {
+                accept_calls += 1;
+                assert!(
+                    accept_calls <= MAX_ACCEPTS_PER_POLL_BATCH,
+                    "accept_pending_connections_with must stop at MAX_ACCEPTS_PER_POLL_BATCH \
+                     ({MAX_ACCEPTS_PER_POLL_BATCH}), got call {accept_calls}"
+                );
+                let (_client, server) = UnixStream::pair().expect("unix stream pair");
+                Ok(server)
+            },
+            |_task| panic!("no worker should spawn while all slots are reserved"),
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(outcome, AcceptOutcome::Drained),
+            "accept flood must return Drained after one bounded batch"
+        );
+        assert_eq!(
+            accept_calls, MAX_ACCEPTS_PER_POLL_BATCH,
+            "accept batch must execute exactly MAX_ACCEPTS_PER_POLL_BATCH accepts"
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // `Interrupted` also returns `Drained` immediately so the outer `poll` re-checks `wake_pfd`.
+        let mut interrupted_calls = 0usize;
+        let mut accept_ctx = AcceptLoopContext {
+            shared: &shared,
+            active_connections: &active_connections,
+            workers: &mut workers,
+            worker_panicked: &mut worker_panicked,
+            accept_error_warned: &mut accept_error_warned,
+            spawn_error_warned: &mut spawn_error_warned,
+        };
+        let intr_outcome = accept_pending_connections_with(
+            || {
+                interrupted_calls += 1;
+                assert_eq!(
+                    interrupted_calls, 1,
+                    "Interrupted must return Drained immediately instead of looping"
+                );
+                Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
+            },
+            |_task| panic!("no worker should spawn on Interrupted"),
+            &mut accept_ctx,
+            &mut |msg| warnings.push(msg.to_owned()),
+        );
+        assert!(
+            matches!(intr_outcome, AcceptOutcome::Drained),
+            "Interrupted must return Drained so the outer poll loop re-checks shutdown"
+        );
+        assert_eq!(interrupted_calls, 1);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_refuses_missing_symlink_non_socket_and_open_mode_parent_or_socket() {
+        let tree = scratch("cs-sec");
+        let req = make_request("w-sec", &[("claude-code", "claude-opus-5-5")], None, None);
+        let close_msg = protocol::Close::new(
+            Token::new("g-0001").expect("grant token"),
+            protocol::Outcome::Held,
+            None,
+            None,
+            None,
+        )
+        .expect("valid close");
+
+        // 1. Invalid paths: empty, NUL, trailing `/`, no parent, no file_name, overlong `sun_path`.
+        let nul_path = Path::new(std::ffi::OsStr::from_bytes(b"/tmp/a\0b"));
+        let overlong = PathBuf::from("/".to_owned() + &"a".repeat(max_sun_path_bytes()));
+        for bad in [
+            Path::new(""),
+            nul_path,
+            Path::new("/"),
+            Path::new("/tmp/dir/"),
+            Path::new("serve.sock"),
+            Path::new("/tmp/.."),
+            overlong.as_path(),
+        ] {
+            let res = ask(bad, &req);
+            assert!(
+                matches!(res, Err(Unreached::InvalidSocketPath { .. })),
+                "expected InvalidSocketPath for ask({bad:?}), got {res:?}",
+            );
+        }
+        assert!(matches!(
+            close(Path::new(""), &close_msg),
+            Err(Unreached::InvalidSocketPath { .. })
+        ));
+
+        // 2. Missing parent, missing socket in safe parent, and stale (unlistening) 0600 socket -> NotRunning.
+        let missing_parent_sock = tree.path().join("no-p").join(SOCKET_FILE_NAME);
+        assert_eq!(
+            ask(&missing_parent_sock, &req),
+            Err(Unreached::NotRunning {
+                socket: missing_parent_sock,
+            })
+        );
+
+        let dir_miss = checked_serve_dir(&tree, "m");
+        verify_serve_dir(&dir_miss).expect("create 0700 dir_miss");
+        let missing_sock = dir_miss.join(SOCKET_FILE_NAME);
+        assert_eq!(
+            ask(&missing_sock, &req),
+            Err(Unreached::NotRunning {
+                socket: missing_sock.clone(),
+            })
+        );
+        assert_eq!(
+            close(&missing_sock, &close_msg),
+            Err(Unreached::NotRunning {
+                socket: missing_sock,
+            })
+        );
+
+        let dir_stale = checked_serve_dir(&tree, "t");
+        verify_serve_dir(&dir_stale).expect("create 0700 dir_stale");
+        let stale_sock = dir_stale.join(SOCKET_FILE_NAME);
+        let stale_listener = UnixListener::bind(&stale_sock).expect("bind stale socket");
+        std::fs::set_permissions(&stale_sock, Permissions::from_mode(0o600)).expect("chmod 0600");
+        drop(stale_listener);
+        assert_eq!(
+            ask(&stale_sock, &req),
+            Err(Unreached::NotRunning { socket: stale_sock })
+        );
+
+        // Real 0700 parent + live 0600 socket for symlink target fixtures.
+        let real_dir = checked_serve_dir(&tree, "r");
+        verify_serve_dir(&real_dir).expect("create 0700 real_dir");
+        let real_sock = real_dir.join(SOCKET_FILE_NAME);
+        let _real_listener = UnixListener::bind(&real_sock).expect("bind real socket");
+        std::fs::set_permissions(&real_sock, Permissions::from_mode(0o600)).expect("chmod 0600");
+
+        // 3. Symlinked parent -> InsecureSocket.
+        let link_parent = checked_serve_dir(&tree, "lp");
+        std::os::unix::fs::symlink(&real_dir, &link_parent).expect("symlink parent");
+        assert!(matches!(
+            ask(&link_parent.join(SOCKET_FILE_NAME), &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 4. Non-directory (regular file) parent -> InsecureSocket.
+        let file_parent = tree.path().join("fp");
+        std::fs::write(&file_parent, b"not a dir").expect("write file parent");
+        assert!(matches!(
+            ask(&file_parent.join(SOCKET_FILE_NAME), &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 5. Open-mode 0755 parent -> InsecureSocket.
+        let dir_755 = checked_serve_dir(&tree, "o");
+        std::fs::create_dir(&dir_755).expect("create 0755 parent");
+        std::fs::set_permissions(&dir_755, Permissions::from_mode(0o755)).expect("chmod 0755");
+        let sock_755 = dir_755.join(SOCKET_FILE_NAME);
+        let _listener_755 = UnixListener::bind(&sock_755).expect("bind sock under 0755");
+        std::fs::set_permissions(&sock_755, Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(matches!(
+            ask(&sock_755, &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 6. Special-mode 02700 parent -> InsecureSocket.
+        let dir_2700 = checked_serve_dir(&tree, "g");
+        std::fs::create_dir(&dir_2700).expect("create 02700 parent");
+        std::fs::set_permissions(&dir_2700, Permissions::from_mode(0o2700)).expect("chmod 02700");
+        let sock_2700 = dir_2700.join(SOCKET_FILE_NAME);
+        let _listener_2700 = UnixListener::bind(&sock_2700).expect("bind sock under 02700");
+        std::fs::set_permissions(&sock_2700, Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(matches!(
+            ask(&sock_2700, &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 7. Symlinked socket inside 0700 parent -> InsecureSocket.
+        let dir_ls = checked_serve_dir(&tree, "ls");
+        verify_serve_dir(&dir_ls).expect("create 0700 dir_ls");
+        let sym_sock = dir_ls.join(SOCKET_FILE_NAME);
+        std::os::unix::fs::symlink(&real_sock, &sym_sock).expect("symlink socket");
+        assert!(matches!(
+            ask(&sym_sock, &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 8. Regular file at socket path inside 0700 parent -> InsecureSocket.
+        let dir_rf = checked_serve_dir(&tree, "rf");
+        verify_serve_dir(&dir_rf).expect("create 0700 dir_rf");
+        let reg_sock = dir_rf.join(SOCKET_FILE_NAME);
+        std::fs::write(&reg_sock, b"regular").expect("write regular file at socket path");
+        std::fs::set_permissions(&reg_sock, Permissions::from_mode(0o600)).expect("chmod 0600");
+        assert!(matches!(
+            ask(&reg_sock, &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+
+        // 9. Open-mode 0666 socket inside 0700 parent -> InsecureSocket for both ask and close.
+        let dir_666 = checked_serve_dir(&tree, "w");
+        verify_serve_dir(&dir_666).expect("create 0700 dir_666");
+        let sock_666 = dir_666.join(SOCKET_FILE_NAME);
+        let _listener_666 = UnixListener::bind(&sock_666).expect("bind 0666 socket");
+        std::fs::set_permissions(&sock_666, Permissions::from_mode(0o666)).expect("chmod 0666");
+        assert!(matches!(
+            ask(&sock_666, &req),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+        assert!(matches!(
+            close(&sock_666, &close_msg),
+            Err(Unreached::InsecureSocket { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_authenticates_peer_uid_and_roundtrips_ask_and_close_against_live_server() {
+        let tree = scratch("cs-cli");
+        let pools_path = tree.path().join("p.toml");
+        std::fs::write(
+            &pools_path,
+            concat!(
+                "[pools.pool-c]\n",
+                "kind = \"subscription-window\"\n",
+                "agent = \"claude-code\"\n",
+                "profile = \"/p/c\"\n\n",
+                "[pools.pool-x]\n",
+                "kind = \"subscription-window\"\n",
+                "agent = \"codex\"\n",
+                "profile = \"/p/x\"\n",
+            ),
+        )
+        .expect("write pools");
+        let serve_dir = checked_serve_dir(&tree, "s");
+        let server = spawn_server(ServeOptions {
+            pools_path: Some(pools_path),
+            dir: Some(serve_dir),
+        });
+        let sock = server.socket_path.clone();
+
+        // Verify kernel peer-UID check directly against the live server socket:
+        // own euid succeeds, mismatched expected uid fails closed with PeerAuthFailed.
+        {
+            let stream = connect_client(&sock);
+            // SAFETY: `geteuid` is a thread-safe read-only process query that cannot fail.
+            let euid = unsafe { libc::geteuid() };
+            verify_peer_uid(&stream, euid).expect("same-user server peer UID authenticates");
+            assert!(matches!(
+                verify_peer_uid(&stream, euid.wrapping_add(1)),
+                Err(Unreached::PeerAuthFailed { .. })
+            ));
+        }
+
+        // 1. Direct `capacity_serve::ask` with multi-candidate request -> Grant on claude-code/pool-c.
+        let req1 = make_request(
+            "w-cli-1",
+            &[
+                ("antigravity", "claude-opus-5-5"),
+                ("claude-code", "claude-opus-5-5"),
+                ("codex", "gpt-5-codex"),
+            ],
+            Some(2_000_000),
+            None,
+        );
+        let grant1 = match ask(&sock, &req1).expect("ask multi-candidate succeeds") {
+            Answer::Grant(grant) => grant,
+            other => panic!("expected Grant for req1, got {other:?}"),
+        };
+        assert_eq!(grant1.grant.as_str(), "g-0001");
+        assert_eq!(grant1.agent.as_str(), "claude-code");
+        let bind1 = grant1.binding.as_ref().expect("bound to pool-c");
+        assert!(bind1.pool.names("pool-c"));
+        assert_eq!(bind1.profile.as_ref().map(Profile::as_str), Some("/p/c"));
+
+        // 2. Direct `capacity_serve::close` with Limited + resets_at + tokens + session -> Closed.
+        let future_reset = Time::from_unix(util::unix_seconds_now() + 3_600).expect("future reset");
+        let tokens1 = protocol::TokenUsage::new(
+            protocol::TokenCount::new(10_000),
+            protocol::TokenCount::new(2_500),
+            protocol::TokenCount::new(4_000),
+            protocol::TokenCount::new(90_000),
+            protocol::TokenCount::new(500),
+        )
+        .expect("valid token usage");
+        let close1 = protocol::Close::new(
+            grant1.grant,
+            protocol::Outcome::Limited {
+                resets_at: Some(future_reset),
+            },
+            protocol::UsdMicros::new(750_000),
+            Some(tokens1),
+            Some(Name::of("sess-cli-1")),
+        )
+        .expect("valid close1");
+        match close(&sock, &close1).expect("close g-0001 succeeds") {
+            CloseAnswer::Closed(closed) => assert_eq!(closed.grant.as_str(), "g-0001"),
+            other => panic!("expected Closed for g-0001, got {other:?}"),
+        }
+
+        // 3. Direct `capacity_serve::close` for unknown grant -> CloseAnswer::Deny(unknown-grant).
+        let close_unknown = protocol::Close::new(
+            Token::new("g-9999").expect("unknown grant token"),
+            protocol::Outcome::Held,
+            None,
+            None,
+            None,
+        )
+        .expect("valid unknown close");
+        match close(&sock, &close_unknown).expect("unknown grant close returns CloseDeny") {
+            CloseAnswer::Deny(deny) => assert_eq!(deny.reason.as_str(), "unknown-grant"),
+            other => panic!("expected CloseAnswer::Deny, got {other:?}"),
+        }
+
+        // 4. `FnClient` + `acquire` / `settle` covering Wait, Deny, Granted, Closed, and CloseDeny.
+        let ask_sock = sock.clone();
+        let close_sock = sock;
+        let client = FnClient::new(
+            move |request| ask(&ask_sock, request),
+            move |close_req| close(&close_sock, close_req),
+        );
+
+        let req_wait = make_request(
+            "w-cli-wait",
+            &[("claude-code", "claude-opus-5-5")],
+            None,
+            None,
+        );
+        match acquire(&client, &req_wait).expect("acquire Wait succeeds") {
+            PermitOutcome::Wait(wait) => {
+                assert_eq!(wait.work.as_str(), "w-cli-wait");
+                assert_eq!(wait.reason.as_str(), "pools-busy");
+                assert_eq!(wait.until, future_reset);
+            }
+            other => panic!("expected PermitOutcome::Wait, got {other:?}"),
+        }
+
+        let req_deny = make_request(
+            "w-cli-deny",
+            &[("codex", "gpt-5-codex")],
+            None,
+            Some("sess-cli-1"),
+        );
+        match acquire(&client, &req_deny).expect("acquire Deny succeeds") {
+            PermitOutcome::Deny(deny) => {
+                assert_eq!(deny.work.as_ref().map(Token::as_str), Some("w-cli-deny"));
+                assert_eq!(deny.reason.as_str(), "session-agent-mismatch");
+            }
+            other => panic!("expected PermitOutcome::Deny, got {other:?}"),
+        }
+
+        let req2 = make_request(
+            "w-cli-2",
+            &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-5-codex")],
+            None,
+            None,
+        );
+        let permit = match acquire(&client, &req2).expect("acquire multi-candidate succeeds") {
+            PermitOutcome::Granted(permit) => permit,
+            other => panic!("expected PermitOutcome::Granted, got {other:?}"),
+        };
+        assert_eq!(permit.grant().grant.as_str(), "g-0002");
+        assert_eq!(permit.agent().as_str(), "codex");
+        assert_eq!(permit.chosen_candidate().model, Name::of("gpt-5-codex"));
+        let bind2 = permit.binding().expect("bound to pool-x");
+        assert!(bind2.pool.names("pool-x"));
+        assert_eq!(bind2.profile.as_ref().map(Profile::as_str), Some("/p/x"));
+
+        let tokens2 = protocol::TokenUsage::new(
+            protocol::TokenCount::new(5_000),
+            protocol::TokenCount::new(1_200),
+            None,
+            None,
+            protocol::TokenCount::new(300),
+        )
+        .expect("valid token usage 2");
+        let close2 = protocol::Close::new(
+            permit.grant().grant.clone(),
+            protocol::Outcome::Held,
+            protocol::UsdMicros::new(250_000),
+            Some(tokens2),
+            Some(Name::of("sess-cli-2")),
+        )
+        .expect("valid close2");
+        match settle(&client, &close2).expect("settle g-0002 succeeds") {
+            CloseAnswer::Closed(closed) => assert_eq!(closed.grant.as_str(), "g-0002"),
+            other => panic!("expected Closed for g-0002, got {other:?}"),
+        }
+
+        match settle(&client, &close_unknown).expect("settle unknown grant returns CloseDeny") {
+            CloseAnswer::Deny(deny) => assert_eq!(deny.reason.as_str(), "unknown-grant"),
+            other => panic!("expected CloseAnswer::Deny from settle, got {other:?}"),
+        }
+
+        let (result, warnings) = server.stop_and_join();
+        result.expect("live client test server stops cleanly");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_raw_einval_from_timeout_setup_reports_a_closed_peer() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(!timeout_reports_peer_closed(Ok(())).expect("timeout setter succeeded"));
+        assert!(
+            timeout_reports_peer_closed(Err(Error::from_raw_os_error(22)))
+                .expect("raw EINVAL indicates a closed peer")
+        );
+
+        let other_errno = timeout_reports_peer_closed(Err(Error::from_raw_os_error(libc::EBADF)))
+            .expect_err("other raw timeout errors propagate");
+        assert_eq!(other_errno.raw_os_error(), Some(libc::EBADF));
+
+        let invalid_input = timeout_reports_peer_closed(Err(ErrorKind::InvalidInput.into()))
+            .expect_err("invalid input without raw EINVAL propagates");
+        assert_eq!(invalid_input.kind(), ErrorKind::InvalidInput);
+        assert_eq!(invalid_input.raw_os_error(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_maps_no_reply_truncated_overlong_malformed_uncorrelated_and_timeout_to_unreached() {
+        let tree = scratch("cs-bad");
+        let dir = checked_serve_dir(&tree, "s");
+        verify_serve_dir(&dir).expect("create 0700 dir");
+        let sock = dir.join(SOCKET_FILE_NAME);
+        assert_short_socket_path(&sock);
+
+        let with_scripted_peer = |sock_path: &Path,
+                                  reply_fn: Box<dyn FnOnce(UnixStream) + Send>,
+                                  drive: &dyn Fn(&Path)| {
+            let _ = std::fs::remove_file(sock_path);
+            let listener = UnixListener::bind(sock_path).expect("bind scripted listener");
+            std::fs::set_permissions(sock_path, Permissions::from_mode(0o600)).expect("chmod 0600");
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let timeout = Some(Duration::from_secs(5));
+                if timeout_reports_peer_closed(stream.set_read_timeout(timeout))
+                    .expect("set peer read timeout")
+                {
+                    return;
+                }
+                if timeout_reports_peer_closed(stream.set_write_timeout(timeout))
+                    .expect("set peer write timeout")
+                {
+                    return;
+                }
+                let mut req_buf = Vec::new();
+                // EOF from the client's request half-close is expected.
+                if stream.read_to_end(&mut req_buf).is_ok() {
+                    reply_fn(stream);
+                }
+            });
+            drive(sock_path);
+            peer.join().expect("scripted peer thread must not panic");
+        };
+
+        let req = make_request("w-cli", &[("claude-code", "claude-opus-5-5")], None, None);
+        let close_msg = protocol::Close::new(
+            Token::new("g-0001").expect("grant token"),
+            protocol::Outcome::Held,
+            None,
+            None,
+            None,
+        )
+        .expect("valid close");
+
+        // 1. Immediate close without reply -> NoReply (both ask and close).
+        with_scripted_peer(&sock, Box::new(drop), &|path| {
+            assert_eq!(ask(path, &req), Err(Unreached::NoReply))
+        });
+        with_scripted_peer(&sock, Box::new(drop), &|path| {
+            assert_eq!(close(path, &close_msg), Err(Unreached::NoReply))
+        });
+
+        // 2. Partial bytes without LF -> TruncatedReply.
+        with_scripted_peer(
+            &sock,
+            Box::new(|mut stream| {
+                let _ = stream.write_all(br#"{"protocol":1,"type":"grant""#);
+                let _ = stream.flush();
+            }),
+            &|path| assert_eq!(ask(path, &req), Err(Unreached::TruncatedReply)),
+        );
+
+        // 3. MAX_LINE_BYTES + 1 bytes without LF -> ProtocolRefused(LineTooLong).
+        with_scripted_peer(
+            &sock,
+            Box::new(|mut stream| {
+                let overlong = vec![b'x'; protocol::MAX_LINE_BYTES + 1];
+                let _ = stream.write_all(&overlong);
+                let _ = stream.flush();
+            }),
+            &|path| {
+                assert_eq!(
+                    ask(path, &req),
+                    Err(Unreached::ProtocolRefused(protocol::Refusal::LineTooLong))
+                );
+            },
+        );
+
+        // 4. Invalid JSON -> ProtocolRefused(Unreadable) with zero raw bytes leaked.
+        with_scripted_peer(
+            &sock,
+            Box::new(|mut stream| {
+                let _ = stream.write_all(b"NOT-JSON-SECRET-RAW-991\n");
+                let _ = stream.flush();
+            }),
+            &|path| {
+                let err = ask(path, &req).expect_err("invalid JSON must fail");
+                assert_eq!(
+                    err,
+                    Unreached::ProtocolRefused(protocol::Refusal::Unreadable)
+                );
+                assert!(
+                    !err.to_string().contains("SECRET-RAW-991"),
+                    "Display must not leak raw reply bytes: {err}"
+                );
+                assert!(
+                    !format!("{err:?}").contains("SECRET-RAW-991"),
+                    "Debug must not leak raw reply bytes: {err:?}"
+                );
+            },
+        );
+
+        // 5. Wrong Grant.work -> Uncorrelated.
+        let wrong_work_reply = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-other","grant":"g-0001","#,
+            r#""agent":"claude-code","pool":null,"pool_sha256":null,"profile":null,"#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+            "\n"
+        );
+        with_scripted_peer(
+            &sock,
+            Box::new(move |mut stream| {
+                let _ = stream.write_all(wrong_work_reply.as_bytes());
+                let _ = stream.flush();
+            }),
+            &|path| {
+                assert!(matches!(
+                    ask(path, &req),
+                    Err(Unreached::Uncorrelated { .. })
+                ));
+            },
+        );
+
+        // 6. Unoffered Grant.agent -> Uncorrelated.
+        let unoffered_agent_reply = concat!(
+            r#"{"protocol":1,"type":"grant","work":"w-cli","grant":"g-0001","#,
+            r#""agent":"antigravity","pool":null,"pool_sha256":null,"profile":null,"#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+            "\n"
+        );
+        with_scripted_peer(
+            &sock,
+            Box::new(move |mut stream| {
+                let _ = stream.write_all(unoffered_agent_reply.as_bytes());
+                let _ = stream.flush();
+            }),
+            &|path| {
+                assert!(matches!(
+                    ask(path, &req),
+                    Err(Unreached::Uncorrelated { .. })
+                ));
+            },
+        );
+
+        // 7. Non-reader Deny { work: None, reason: "unknown-grant" } -> Uncorrelated.
+        let non_reader_deny_reply = concat!(
+            r#"{"protocol":1,"type":"deny","work":null,"reason":"unknown-grant","#,
+            r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
+            "\n"
+        );
+        with_scripted_peer(
+            &sock,
+            Box::new(move |mut stream| {
+                let _ = stream.write_all(non_reader_deny_reply.as_bytes());
+                let _ = stream.flush();
+            }),
+            &|path| {
+                assert!(matches!(
+                    ask(path, &req),
+                    Err(Unreached::Uncorrelated { .. })
+                ));
+            },
+        );
+
+        // 8. Wrong Closed.grant -> Uncorrelated.
+        let wrong_closed_grant_reply = "{\"protocol\":1,\"type\":\"closed\",\"grant\":\"g-other\",\"at\":\"2026-12-08T05:10:00Z\"}\n";
+        with_scripted_peer(
+            &sock,
+            Box::new(move |mut stream| {
+                let _ = stream.write_all(wrong_closed_grant_reply.as_bytes());
+                let _ = stream.flush();
+            }),
+            &|path| {
+                assert!(matches!(
+                    close(path, &close_msg),
+                    Err(Unreached::Uncorrelated { .. })
+                ));
+            },
+        );
+
+        // 9. Stalled server -> TimedOut using short test read timeout.
+        {
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            with_scripted_peer(
+                &sock,
+                Box::new(move |_stream| {
+                    let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                }),
+                &|path| {
+                    let start = Instant::now();
+                    let result = ask_unix_with_timeouts(
+                        path,
+                        &req,
+                        Duration::from_secs(2),
+                        Duration::from_millis(120),
+                    );
+                    let elapsed = start.elapsed();
+                    let _ = release_tx.send(());
+                    assert_eq!(result, Err(Unreached::TimedOut));
+                    assert!(
+                        elapsed < Duration::from_secs(2),
+                        "stalled server timeout took too long: {elapsed:?}"
+                    );
+                },
+            );
+        }
+
+        // 10. Slowloris byte-dripping server -> TimedOut by monotonic overall read deadline.
+        {
+            let (stop_tx, stop_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            with_scripted_peer(
+                &sock,
+                Box::new(move |mut stream| {
+                    for &byte in b"{\"protocol\":1,\"type\":\"grant\",\"slow\":\"drip\"}" {
+                        if stream.write_all(&[byte]).is_err() || stream.flush().is_err() {
+                            break;
+                        }
+                        if stop_rx.recv_timeout(Duration::from_millis(35)).is_ok() {
+                            break;
+                        }
+                    }
+                }),
+                &|path| {
+                    let start = Instant::now();
+                    let result = ask_unix_with_timeouts(
+                        path,
+                        &req,
+                        Duration::from_secs(2),
+                        Duration::from_millis(150),
+                    );
+                    let elapsed = start.elapsed();
+                    let _ = stop_tx.send(());
+                    assert_eq!(result, Err(Unreached::TimedOut));
+                    assert!(
+                        elapsed < Duration::from_secs(2),
+                        "slowloris read deadline took too long: {elapsed:?}"
+                    );
+                },
+            );
+        }
+
+        // 11. Request exceeding MAX_LINE_BYTES -> RequestTooLong before writing any bytes.
+        {
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).expect("bind request-too-long listener");
+            std::fs::set_permissions(&sock, Permissions::from_mode(0o600)).expect("chmod 0600");
+            let peer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).expect("read eof");
+                assert!(
+                    received.is_empty(),
+                    "overlong request must be rejected before writing any bytes"
+                );
+            });
+            let overlong_req = "a".repeat(protocol::MAX_LINE_BYTES + 1);
+            assert_eq!(
+                exchange_line_unix(
+                    &sock,
+                    &overlong_req,
+                    Duration::from_secs(2),
+                    Duration::from_secs(2),
+                ),
+                Err(Unreached::RequestTooLong)
+            );
+            peer.join().expect("request-too-long peer joins");
+        }
     }
 
     /// Production source files, by repository-relative path.

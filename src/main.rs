@@ -21,7 +21,12 @@ use clap::{Parser, Subcommand, ValueEnum};
 use upstroke::amend;
 use upstroke::answer::{self, Reply};
 use upstroke::capacity;
-use upstroke::capacity_serve::{self, ServeOptions};
+use upstroke::capacity::protocol::{Answer, CloseAnswer};
+use upstroke::capacity_serve::client::{
+    AskRequestInput, CloseRequestInput, OrderedCandidateSpec, build_ask_request,
+    build_close_request, merge_ordered_candidate_specs, resolve_socket_path,
+};
+use upstroke::capacity_serve::{self, ServeOptions, Unreached};
 use upstroke::connect;
 use upstroke::engine::{self, RunOutcome};
 use upstroke::error::UpstrokeError;
@@ -35,6 +40,10 @@ use upstroke::validate::{self, ValidateOptions};
 const EXIT_PARKED: u8 = 2;
 
 const EXIT_BUDGET: u8 = 3;
+
+const EXIT_CAPACITY_WAIT: u8 = 3;
+
+const EXIT_CAPACITY_DENY: u8 = 4;
 
 #[derive(Parser)]
 #[command(name = "upstroke", version, about = "Conductor for AI coding agents")]
@@ -202,6 +211,288 @@ enum CapacityCommand {
         )]
         dir: Option<PathBuf>,
     },
+    #[command(about = "Request a capacity permit from the local capacity handler")]
+    Ask(Box<CapacityAskArgs>),
+    #[command(about = "Close a capacity grant and report its outcome and usage")]
+    Close(Box<CapacityCloseArgs>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+#[command(
+    group(
+        clap::ArgGroup::new("candidate_source")
+            .args(["agent", "candidate", "candidate_sha256"])
+            .required(true)
+            .multiple(true)
+    ),
+    group(
+        clap::ArgGroup::new("single_model")
+            .args(["model", "model_sha256"])
+            .multiple(false)
+    )
+)]
+struct RawCapacityAskArgs {
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        help = "Work identifier token (Protocol v1 token; reused across repeats for the same work)"
+    )]
+    work: String,
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        help = "Work class token (Protocol v1 token; may contain `/`)"
+    )]
+    class: String,
+    #[arg(
+        long,
+        value_name = "AGENT",
+        requires = "single_model",
+        conflicts_with_all = ["candidate", "candidate_sha256"],
+        help = "Single-candidate agent token; requires --model or --model-sha256 (escape hatch when <AGENT> contains `:`)"
+    )]
+    agent: Option<String>,
+    #[arg(
+        long,
+        value_name = "MODEL",
+        requires = "agent",
+        conflicts_with_all = ["model_sha256", "candidate", "candidate_sha256"],
+        help = "Single-candidate model name (requires --agent)"
+    )]
+    model: Option<String>,
+    #[arg(
+        long,
+        value_name = "HEX",
+        requires = "agent",
+        conflicts_with_all = ["model", "candidate", "candidate_sha256"],
+        help = "Single-candidate 64-character lowercase SHA-256 model digest (requires --agent)"
+    )]
+    model_sha256: Option<String>,
+    #[arg(
+        long,
+        action = clap::ArgAction::Append,
+        value_name = "AGENT:MODEL",
+        conflicts_with_all = ["agent", "model", "model_sha256"],
+        help = "Offered candidate as <AGENT>:<MODEL> (repeatable; order breaks ties only). Splits on the first `:` so colons inside <MODEL> are preserved; if <AGENT> contains `:`, use single-candidate --agent <AGENT> --model <MODEL> instead"
+    )]
+    candidate: Vec<String>,
+    #[arg(
+        long,
+        action = clap::ArgAction::Append,
+        value_name = "AGENT:HEX",
+        conflicts_with_all = ["agent", "model", "model_sha256"],
+        help = "Offered candidate as <AGENT>:<HEX> with a 64-character lowercase SHA-256 model digest (repeatable; order breaks ties only). Splits on the first `:`; if <AGENT> contains `:`, use single-candidate --agent <AGENT> --model-sha256 <HEX> instead"
+    )]
+    candidate_sha256: Vec<String>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local API-equivalent cost forecast hint in whole micro-dollars (integer only, 0..=1000000000000)"
+    )]
+    expected_usd_micros: Option<u64>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with = "session_sha256",
+        help = "Existing agent session name to resume (requires exactly one candidate)"
+    )]
+    session: Option<String>,
+    #[arg(
+        long,
+        value_name = "HEX",
+        conflicts_with = "session",
+        help = "64-character lowercase SHA-256 digest of an existing agent session to resume (requires exactly one candidate)"
+    )]
+    session_sha256: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "dir",
+        help = "Capacity handler Unix socket path (default: <dir>/serve.sock)"
+    )]
+    socket: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "socket",
+        help = "Capacity handler state directory containing serve.sock (default: ~/.upstroke/capacity/serve)"
+    )]
+    dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CapacityAskArgs {
+    work: String,
+    class: String,
+    agent: Option<String>,
+    model: Option<String>,
+    model_sha256: Option<String>,
+    candidates: Vec<OrderedCandidateSpec>,
+    expected_usd_micros: Option<u64>,
+    session: Option<String>,
+    session_sha256: Option<String>,
+    socket: Option<PathBuf>,
+    dir: Option<PathBuf>,
+}
+
+fn extract_ordered_candidates(
+    matches: &clap::ArgMatches,
+    named: Vec<String>,
+    sha256: Vec<String>,
+) -> Vec<OrderedCandidateSpec> {
+    let named_with_indices = matches
+        .indices_of("candidate")
+        .into_iter()
+        .flatten()
+        .zip(named);
+    let sha256_with_indices = matches
+        .indices_of("candidate_sha256")
+        .into_iter()
+        .flatten()
+        .zip(sha256);
+    merge_ordered_candidate_specs(named_with_indices, sha256_with_indices)
+}
+
+impl clap::Args for CapacityAskArgs {
+    fn augment_args(cmd: clap::Command) -> clap::Command {
+        <RawCapacityAskArgs as clap::Args>::augment_args(cmd)
+    }
+
+    fn augment_args_for_update(cmd: clap::Command) -> clap::Command {
+        <RawCapacityAskArgs as clap::Args>::augment_args_for_update(cmd)
+    }
+}
+
+impl clap::FromArgMatches for CapacityAskArgs {
+    fn from_arg_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let raw = <RawCapacityAskArgs as clap::FromArgMatches>::from_arg_matches(matches)?;
+        let candidates = extract_ordered_candidates(matches, raw.candidate, raw.candidate_sha256);
+        Ok(Self {
+            work: raw.work,
+            class: raw.class,
+            agent: raw.agent,
+            model: raw.model,
+            model_sha256: raw.model_sha256,
+            candidates,
+            expected_usd_micros: raw.expected_usd_micros,
+            session: raw.session,
+            session_sha256: raw.session_sha256,
+            socket: raw.socket,
+            dir: raw.dir,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &clap::ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CloseOutcomeArg {
+    Held,
+    NotHeld,
+    Limited,
+    NotStarted,
+    Unknown,
+}
+
+impl CloseOutcomeArg {
+    const fn into_outcome(self) -> &'static str {
+        match self {
+            Self::Held => "held",
+            Self::NotHeld => "not-held",
+            Self::Limited => "limited",
+            Self::NotStarted => "not-started",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, clap::Args)]
+struct CapacityCloseArgs {
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        help = "Grant identifier token being closed"
+    )]
+    grant: String,
+    #[arg(
+        long,
+        value_enum,
+        help = "How the work under the grant ended: held, not-held, limited, not-started, or unknown"
+    )]
+    outcome: CloseOutcomeArg,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local API-equivalent cost in whole micro-dollars (integer only, 0..=1000000000000); report only this grant's increment, never a cumulative session total"
+    )]
+    cost_usd_micros: Option<u64>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local input token count (0..=1000000000000)"
+    )]
+    input_tokens: Option<u64>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local output token count (0..=1000000000000)"
+    )]
+    output_tokens: Option<u64>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local cache-creation input token count (0..=1000000000000)"
+    )]
+    cache_creation_input_tokens: Option<u64>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional grant-local cache-read input token count (0..=1000000000000)"
+    )]
+    cache_read_input_tokens: Option<u64>,
+    #[arg(
+        long,
+        value_name = "U64",
+        help = "Optional informational reasoning subset of output tokens (must not exceed --output-tokens when both are given)"
+    )]
+    reasoning_output_tokens: Option<u64>,
+    #[arg(
+        long,
+        value_name = "NAME",
+        conflicts_with = "session_sha256",
+        help = "Optional resulting agent session name (disallowed when --outcome is not-started)"
+    )]
+    session: Option<String>,
+    #[arg(
+        long,
+        value_name = "HEX",
+        conflicts_with = "session",
+        help = "Optional 64-character lowercase SHA-256 digest of the resulting agent session (disallowed when --outcome is not-started)"
+    )]
+    session_sha256: Option<String>,
+    #[arg(
+        long,
+        value_name = "RFC3339|EPOCH",
+        help = "Optional pool reset time as an RFC 3339 timestamp or Unix epoch seconds (allowed only when --outcome is limited)"
+    )]
+    resets_at: Option<String>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "dir",
+        help = "Capacity handler Unix socket path (default: <dir>/serve.sock)"
+    )]
+    socket: Option<PathBuf>,
+    #[arg(
+        long,
+        value_name = "PATH",
+        conflicts_with = "socket",
+        help = "Capacity handler state directory containing serve.sock (default: ~/.upstroke/capacity/serve)"
+    )]
+    dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -251,7 +542,10 @@ const fn command_class(command: &Command) -> CommandClass {
             ..
         } => CommandClass::Write,
         Command::Connect { .. }
-        | Command::Capacity { action: None, .. }
+        | Command::Capacity {
+            action: None | Some(CapacityCommand::Ask(_) | CapacityCommand::Close(_)),
+            ..
+        }
         | Command::Validate { .. }
         | Command::Status { .. }
         | Command::ExportDecisions { .. }
@@ -354,6 +648,69 @@ fn write_serve_warning(err: &mut dyn std::io::Write, warning: &str) {
     let _ = err.flush();
 }
 
+fn print_protocol_line(out: &mut dyn std::io::Write, line: &str) -> anyhow::Result<()> {
+    out.write_all(line.as_bytes())
+        .context("printing capacity protocol answer")?;
+    out.write_all(b"\n")
+        .context("printing capacity protocol answer")?;
+    out.flush().context("printing capacity protocol answer")
+}
+
+fn finish_ask(
+    out: &mut dyn std::io::Write,
+    result: Result<Answer, Unreached>,
+) -> anyhow::Result<ExitCode> {
+    match result {
+        Ok(answer) => {
+            let line = answer.render();
+            let exit = match &answer {
+                Answer::Grant(_) => ExitCode::SUCCESS,
+                Answer::Wait(_) => ExitCode::of(EXIT_CAPACITY_WAIT),
+                Answer::Deny(_) => ExitCode::of(EXIT_CAPACITY_DENY),
+            };
+            print_protocol_line(out, &line)?;
+            Ok(exit)
+        }
+        Err(Unreached::UnsupportedPlatform) => Err(UpstrokeError::Refused {
+            message: "capacity ask is supported on Unix (Linux and macOS) only; Windows \
+                      named-pipe support is not built yet. Nothing was requested"
+                .to_owned(),
+        }
+        .into()),
+        Err(unreached) => Err(UpstrokeError::Refused {
+            message: format!("capacity ask failed: {unreached}"),
+        }
+        .into()),
+    }
+}
+
+fn finish_close(
+    out: &mut dyn std::io::Write,
+    result: Result<CloseAnswer, Unreached>,
+) -> anyhow::Result<ExitCode> {
+    match result {
+        Ok(answer) => {
+            let line = answer.render();
+            let exit = match &answer {
+                CloseAnswer::Closed(_) => ExitCode::SUCCESS,
+                CloseAnswer::Deny(_) => ExitCode::of(EXIT_CAPACITY_DENY),
+            };
+            print_protocol_line(out, &line)?;
+            Ok(exit)
+        }
+        Err(Unreached::UnsupportedPlatform) => Err(UpstrokeError::Refused {
+            message: "capacity close is supported on Unix (Linux and macOS) only; Windows \
+                      named-pipe support is not built yet. Nothing was closed"
+                .to_owned(),
+        }
+        .into()),
+        Err(unreached) => Err(UpstrokeError::Refused {
+            message: format!("capacity close failed: {unreached}"),
+        }
+        .into()),
+    }
+}
+
 fn validate_options(plan: PathBuf, config: Option<PathBuf>) -> anyhow::Result<ValidateOptions> {
     Ok(ValidateOptions {
         plan_path: plan,
@@ -411,6 +768,58 @@ fn execute(command: Command, _contained: Contained) -> anyhow::Result<ExitCode> 
                     |warning| write_serve_warning(&mut std::io::stderr(), warning),
                 )?;
                 Ok(ExitCode::SUCCESS)
+            }
+            CapacityCommand::Ask(args) => {
+                let args = *args;
+                let request = build_ask_request(AskRequestInput {
+                    work: args.work,
+                    class: args.class,
+                    agent: args.agent,
+                    model: args.model,
+                    model_sha256: args.model_sha256,
+                    candidates: args.candidates,
+                    expected_usd_micros: args.expected_usd_micros,
+                    session: args.session,
+                    session_sha256: args.session_sha256,
+                })?;
+                let result = if cfg!(unix) {
+                    let socket = resolve_socket_path(
+                        args.socket.as_deref(),
+                        args.dir.as_deref(),
+                        capacity_serve::default_socket_path,
+                    )?;
+                    capacity_serve::ask(&socket, &request)
+                } else {
+                    capacity_serve::ask(std::path::Path::new(""), &request)
+                };
+                finish_ask(&mut std::io::stdout(), result)
+            }
+            CapacityCommand::Close(args) => {
+                let args = *args;
+                let close = build_close_request(CloseRequestInput {
+                    grant: args.grant,
+                    outcome: args.outcome.into_outcome().to_owned(),
+                    cost_usd_micros: args.cost_usd_micros,
+                    tokens_input: args.input_tokens,
+                    tokens_output: args.output_tokens,
+                    tokens_cache_creation_input: args.cache_creation_input_tokens,
+                    tokens_cache_read_input: args.cache_read_input_tokens,
+                    tokens_reasoning_output: args.reasoning_output_tokens,
+                    session: args.session,
+                    session_sha256: args.session_sha256,
+                    resets_at: args.resets_at,
+                })?;
+                let result = if cfg!(unix) {
+                    let socket = resolve_socket_path(
+                        args.socket.as_deref(),
+                        args.dir.as_deref(),
+                        capacity_serve::default_socket_path,
+                    )?;
+                    capacity_serve::close(&socket, &close)
+                } else {
+                    capacity_serve::close(std::path::Path::new(""), &close)
+                };
+                finish_close(&mut std::io::stdout(), result)
             }
         },
         Command::Capacity {

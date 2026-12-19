@@ -147,6 +147,299 @@ fn the_offer_is_printed_through_a_write_that_can_fail() {
     }
 }
 
+#[test]
+fn capacity_ask_and_close_map_outcomes_and_unreached_to_exact_exit_codes() {
+    use upstroke::capacity::protocol::{
+        self, Binding, CloseDeny, Closed, Deny, Grant, Name, Profile, Refusal, Time, Token, Wait,
+    };
+
+    let tok = |s: &str| Token::new(s).expect("valid token");
+    let ts = |s: u64| Time::from_unix(s).expect("valid time");
+    let at = ts(1_796_704_200);
+    let until = ts(1_796_720_400);
+
+    // ask: Grant -> exit 0 + single-line JSON + LF.
+    let grant = Answer::Grant(Grant {
+        work: tok("w-1"),
+        grant: tok("g-0001"),
+        agent: tok("claude-code"),
+        binding: Some(Binding {
+            pool: Name::of("claude-main"),
+            profile: Some(Profile::new("/profiles/claude").expect("valid profile")),
+        }),
+        at,
+        as_of: None,
+    });
+    let mut out = Vec::new();
+    let code = finish_ask(&mut out, Ok(grant.clone())).expect("grant exits cleanly");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(code.code(), 0);
+    let written = String::from_utf8(out).expect("utf8");
+    assert!(written.ends_with('\n'));
+    let line = written.strip_suffix('\n').expect("trailing LF");
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert_eq!(line, grant.render());
+    assert_eq!(protocol::parse_answer(line.as_bytes()), Ok(grant));
+
+    // ask: Wait -> exit 3 (EXIT_CAPACITY_WAIT) + single-line JSON + LF.
+    let wait = Answer::Wait(Wait {
+        work: tok("w-1"),
+        until,
+        reason: tok("pools-busy"),
+        at,
+        as_of: None,
+    });
+    let mut out = Vec::new();
+    let code = finish_ask(&mut out, Ok(wait.clone())).expect("wait exits with code 3");
+    assert_eq!(code, ExitCode::of(EXIT_CAPACITY_WAIT));
+    assert_eq!(code.code(), 3);
+    let written = String::from_utf8(out).expect("utf8");
+    let line = written.strip_suffix('\n').expect("trailing LF");
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert_eq!(line, wait.render());
+    assert_eq!(protocol::parse_answer(line.as_bytes()), Ok(wait));
+
+    // ask: Deny (both with work and reader-refusal work: None) -> exit 4 (EXIT_CAPACITY_DENY).
+    for deny in [
+        Answer::Deny(Deny {
+            work: Some(tok("w-1")),
+            reason: tok("work-open"),
+            at,
+            as_of: None,
+        }),
+        Answer::Deny(Deny {
+            work: None,
+            reason: tok("malformed"),
+            at,
+            as_of: None,
+        }),
+    ] {
+        let mut out = Vec::new();
+        let code = finish_ask(&mut out, Ok(deny.clone())).expect("deny exits with code 4");
+        assert_eq!(code, ExitCode::of(EXIT_CAPACITY_DENY));
+        assert_eq!(code.code(), 4);
+        let written = String::from_utf8(out).expect("utf8");
+        let line = written.strip_suffix('\n').expect("trailing LF");
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line, deny.render());
+        assert_eq!(protocol::parse_answer(line.as_bytes()), Ok(deny));
+    }
+
+    // close: Closed -> exit 0 + single-line JSON + LF.
+    let closed = CloseAnswer::Closed(Closed {
+        grant: tok("g-0001"),
+        at,
+    });
+    let mut out = Vec::new();
+    let code = finish_close(&mut out, Ok(closed.clone())).expect("closed exits cleanly");
+    assert_eq!(code, ExitCode::SUCCESS);
+    assert_eq!(code.code(), 0);
+    let written = String::from_utf8(out).expect("utf8");
+    let line = written.strip_suffix('\n').expect("trailing LF");
+    assert!(!line.contains('\n') && !line.contains('\r'));
+    assert_eq!(line, closed.render());
+    assert_eq!(protocol::parse_close_answer(line.as_bytes()), Ok(closed));
+
+    // close: ANY valid CloseAnswer::Deny(_) -> exit 4 (EXIT_CAPACITY_DENY), never Uncorrelated.
+    for reason in [
+        "unknown-grant",
+        "closed-otherwise",
+        "malformed",
+        "custom:deny",
+    ] {
+        let deny = CloseAnswer::Deny(CloseDeny {
+            reason: tok(reason),
+            at,
+            as_of: None,
+        });
+        let mut out = Vec::new();
+        let code = finish_close(&mut out, Ok(deny.clone())).expect("close deny exits with code 4");
+        assert_eq!(code, ExitCode::of(EXIT_CAPACITY_DENY));
+        assert_eq!(code.code(), 4);
+        let written = String::from_utf8(out).expect("utf8");
+        let line = written.strip_suffix('\n').expect("trailing LF");
+        assert!(!line.contains('\n') && !line.contains('\r'));
+        assert_eq!(line, deny.render());
+        assert_eq!(protocol::parse_close_answer(line.as_bytes()), Ok(deny));
+    }
+
+    // UnsupportedPlatform (Windows) -> exact refusal message, empty stdout, exit 1.
+    let mut out = Vec::new();
+    let ask_win = finish_ask(&mut out, Err(Unreached::UnsupportedPlatform))
+        .expect_err("ask UnsupportedPlatform refuses");
+    assert!(out.is_empty(), "stdout must stay empty on ask refusal");
+    assert!(matches!(
+        ask_win.downcast_ref::<UpstrokeError>(),
+        Some(UpstrokeError::Refused { message })
+            if message == "capacity ask is supported on Unix (Linux and macOS) only; Windows named-pipe support is not built yet. Nothing was requested"
+    ));
+    assert_eq!(report_exit(Err(ask_win)), ExitCode::FAILURE);
+
+    let mut out = Vec::new();
+    let close_win = finish_close(&mut out, Err(Unreached::UnsupportedPlatform))
+        .expect_err("close UnsupportedPlatform refuses");
+    assert!(out.is_empty(), "stdout must stay empty on close refusal");
+    assert!(matches!(
+        close_win.downcast_ref::<UpstrokeError>(),
+        Some(UpstrokeError::Refused { message })
+            if message == "capacity close is supported on Unix (Linux and macOS) only; Windows named-pipe support is not built yet. Nothing was closed"
+    ));
+    assert_eq!(report_exit(Err(close_win)), ExitCode::FAILURE);
+
+    // Every other Unreached variant -> exit 1 (Refused) and empty stdout.
+    let other_unreached = [
+        Unreached::InvalidSocketPath {
+            reason: "empty".to_owned(),
+        },
+        Unreached::NotRunning {
+            socket: PathBuf::from("/tmp/serve.sock"),
+        },
+        Unreached::InsecureSocket {
+            reason: "mode 0666".to_owned(),
+        },
+        Unreached::PeerAuthFailed {
+            reason: "uid mismatch".to_owned(),
+        },
+        Unreached::RequestTooLong,
+        Unreached::TimedOut,
+        Unreached::NoReply,
+        Unreached::TruncatedReply,
+        Unreached::ProtocolRefused(Refusal::UnsupportedVersion { found: 2 }),
+        Unreached::Uncorrelated {
+            reason: "wrong work".to_owned(),
+        },
+        Unreached::Io {
+            reason: "broken pipe".to_owned(),
+        },
+    ];
+    for unreached in other_unreached {
+        let mut ask_out = Vec::new();
+        let ask_err = finish_ask(&mut ask_out, Err(unreached.clone()))
+            .expect_err("Unreached must refuse on ask");
+        assert!(
+            ask_out.is_empty(),
+            "stdout must stay empty on ask Unreached: {unreached:?}"
+        );
+        assert!(matches!(
+            ask_err.downcast_ref::<UpstrokeError>(),
+            Some(UpstrokeError::Refused { .. })
+        ));
+        assert_eq!(report_exit(Err(ask_err)), ExitCode::FAILURE);
+
+        let mut close_out = Vec::new();
+        let close_err = finish_close(&mut close_out, Err(unreached.clone()))
+            .expect_err("Unreached must refuse on close");
+        assert!(
+            close_out.is_empty(),
+            "stdout must stay empty on close Unreached: {unreached:?}"
+        );
+        assert!(matches!(
+            close_err.downcast_ref::<UpstrokeError>(),
+            Some(UpstrokeError::Refused { .. })
+        ));
+        assert_eq!(report_exit(Err(close_err)), ExitCode::FAILURE);
+    }
+}
+
+#[test]
+fn print_protocol_line_fails_closed_on_write_or_flush_error() {
+    struct OneByte(Vec<u8>);
+
+    impl std::io::Write for OneByte {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match buf.first() {
+                Some(byte) => {
+                    self.0.push(*byte);
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    enum FailMode {
+        FirstWrite,
+        SecondWrite,
+        Flush,
+    }
+
+    struct FaultyWriter {
+        mode: FailMode,
+        writes: usize,
+    }
+
+    impl std::io::Write for FaultyWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.writes += 1;
+            match self.mode {
+                FailMode::FirstWrite if self.writes == 1 => {
+                    Err(std::io::Error::other("stdout pipe broke on body"))
+                }
+                FailMode::SecondWrite if self.writes == 2 => {
+                    Err(std::io::Error::other("stdout pipe broke on newline"))
+                }
+                _ => Ok(buf.len()),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            match self.mode {
+                FailMode::Flush => Err(std::io::Error::other("stdout pipe broke on flush")),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    let line = r#"{"protocol":1,"type":"closed","grant":"g-0001","at":"2026-12-08T05:10:00Z"}"#;
+    let expected = format!("{line}\n");
+
+    let mut buf = Vec::new();
+    print_protocol_line(&mut buf, line).expect("buffer takes protocol line");
+    assert_eq!(buf, expected.as_bytes());
+
+    let mut one_byte = OneByte(Vec::new());
+    print_protocol_line(&mut one_byte, line).expect("one-byte writer takes protocol line");
+    assert_eq!(one_byte.0, expected.as_bytes());
+
+    for (mode, expected_msg) in [
+        (
+            FailMode::FirstWrite,
+            "error: printing capacity protocol answer: stdout pipe broke on body",
+        ),
+        (
+            FailMode::SecondWrite,
+            "error: printing capacity protocol answer: stdout pipe broke on newline",
+        ),
+        (
+            FailMode::Flush,
+            "error: printing capacity protocol answer: stdout pipe broke on flush",
+        ),
+    ] {
+        let mut writer = FaultyWriter { mode, writes: 0 };
+        let err = print_protocol_line(&mut writer, line)
+            .expect_err("write or flush error must fail closed");
+        assert_eq!(error_text(&err), expected_msg);
+    }
+
+    // Also verify finish_ask and finish_close propagate stdout failure (exit 1, not 0/3/4).
+    let at = upstroke::capacity::protocol::Time::from_unix(1_796_704_200).expect("time");
+    let closed = CloseAnswer::Closed(upstroke::capacity::protocol::Closed {
+        grant: upstroke::capacity::protocol::Token::new("g-0001").expect("tok"),
+        at,
+    });
+    let mut failing = FaultyWriter {
+        mode: FailMode::Flush,
+        writes: 0,
+    };
+    let err = finish_close(&mut failing, Ok(closed))
+        .expect_err("flush error in finish_close must fail closed");
+    assert_eq!(report_exit(Err(err)), ExitCode::FAILURE);
+}
+
 fn write_serve_warnings(err: &mut dyn std::io::Write, warnings: &[String]) {
     for warning in warnings {
         write_serve_warning(err, warning);
