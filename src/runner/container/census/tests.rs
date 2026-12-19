@@ -1444,6 +1444,24 @@ fn census_returns_the_only_token_that_reaches_a_consumer() {
 #[test]
 fn the_token_scan_excuses_a_return_position_and_nothing_else() {
     token_census::the_token_scan_excuses_a_return_position_and_nothing_else();
+
+    #[cfg(unix)]
+    {
+        let tree = scratch("token-census-metadata");
+        let unavailable = tree.path().join("unavailable");
+        std::os::unix::fs::symlink(tree.path().join("missing-target"), &unavailable)
+            .expect("metadata failure fixture");
+        let expected_error = fs::metadata(&unavailable).expect_err("the link target is absent");
+        let failure = std::panic::catch_unwind(|| token_census::walk(tree.path()))
+            .expect_err("the token census reports source metadata failures");
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("the metadata failure includes a diagnostic");
+        assert_eq!(
+            message,
+            &format!("metadata {}: {expected_error}", unavailable.display())
+        );
+    }
 }
 
 #[test]
@@ -1756,7 +1774,11 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
     };
     let image = ["alpine:3.20", "busybox:latest", "debian:stable-slim"]
         .into_iter()
-        .find_map(|reference| docker.image_by_reference(reference).ok().flatten());
+        .find_map(|reference| {
+            docker
+                .image_by_reference(reference)
+                .unwrap_or_else(|error| panic!("look up Docker fixture image {reference}: {error}"))
+        });
     let Some(image) = image else {
         assert!(
             std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
@@ -1767,116 +1789,116 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
     };
 
     let tree = scratch("real-docker-census");
-    let root = tree.path().to_path_buf();
+    let root = tree.path();
     let (live, dead) = real_docker_census_owners();
+    let live_name = live.name(&shell_probe());
+    let dead_name = dead.name(&shell_probe());
     let mut liveness = RecordingLiveness::new();
     liveness.set_live(&live.run_dir);
 
     crate::runner::container::fake::preclean_names(
         docker.as_ref(),
         &DisposableDirView::new(ContainerTrace::off()),
-        &root,
-        &[&live.name(&shell_probe()), &dead.name(&shell_probe())],
+        root,
+        &[&live_name, &dead_name],
     );
 
-    let mut names = Vec::new();
-    for owner in [&live, &dead] {
-        let name = owner.name(&shell_probe());
-        let record = owner.record(&shell_probe());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        write_intent(
-            &mut hooks,
-            ContainerSite::WriteIntent,
-            &root,
-            &name,
-            &record,
-        )
-        .expect("write the intent");
-        let plan = crate::runner::container::LaunchPlan {
-            private_root: root.clone(),
-            name: name.clone(),
-            invocation: shell_probe(),
-            intent: record.clone(),
-            spec: crate::runner::container::runtime::CreateSpec {
-                name: name.as_str().to_owned(),
-                image_id: image.id.clone(),
-                labels: record.labels(&root),
-                mounts: Vec::new(),
-                env: Vec::new(),
-                command: vec!["sleep".to_owned(), "120".to_owned()],
-                workdir: None,
-                read_only_root: true,
-                user: None,
-                open_stdin: false,
-            },
-            view: crate::runner::container::GitViewRequest {
-                path: view_path(&root, &name),
-                workspace: root.clone(),
-                head: None,
-            },
-        };
-        let view = DisposableDirView::new(ContainerTrace::off());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
-            .expect("launch a real container from the recorded image id");
-        names.push(name);
-    }
-
-    let view = DisposableDirView::new(trace.clone());
-    let mut hooks = RecordingHooks::new(trace.clone());
-    let start = fresh(INC_3);
-    let outcome = run_startup_census(
-        &mut hooks,
-        &Census {
-            private_root: &root,
-            start: &start,
-            runtime: docker.as_ref(),
-            liveness: &liveness,
-            view: &view,
-        },
-    );
-
-    let cleanup = |name: &ContainerName| {
-        let view = DisposableDirView::new(ContainerTrace::off());
-        let mut hooks = RecordingHooks::new(ContainerTrace::off());
-        let _ = crate::runner::container::reclaim(
-            &mut hooks,
-            docker.as_ref(),
-            &view,
-            &root,
-            name,
-            Some(&view_path(&root, name)),
-        );
-    };
-    let report = match &outcome {
-        Ok(complete) => complete.report().clone(),
-        Err(error) => {
-            for name in &names {
-                cleanup(name);
-            }
-            panic!("the census refused against real Docker: {error}");
+    let run = || -> Result<_, String> {
+        for (owner, name) in [(&live, &live_name), (&dead, &dead_name)] {
+            let record = owner.record(&shell_probe());
+            let mut hooks = RecordingHooks::new(ContainerTrace::off());
+            write_intent(&mut hooks, ContainerSite::WriteIntent, root, name, &record)
+                .map_err(|error| format!("write the intent for {name}: {error}"))?;
+            let plan = crate::runner::container::LaunchPlan {
+                private_root: root.to_path_buf(),
+                name: name.clone(),
+                invocation: shell_probe(),
+                spec: crate::runner::container::runtime::CreateSpec {
+                    name: name.as_str().to_owned(),
+                    image_id: image.id.clone(),
+                    labels: record.labels(root),
+                    mounts: Vec::new(),
+                    env: Vec::new(),
+                    command: vec!["sleep".to_owned(), "120".to_owned()],
+                    workdir: None,
+                    read_only_root: true,
+                    user: None,
+                    open_stdin: false,
+                },
+                intent: record,
+                view: crate::runner::container::GitViewRequest {
+                    path: view_path(root, name),
+                    workspace: root.to_path_buf(),
+                    head: None,
+                },
+            };
+            let view = DisposableDirView::new(ContainerTrace::off());
+            let mut hooks = RecordingHooks::new(ContainerTrace::off());
+            crate::runner::container::launch(&mut hooks, docker.as_ref(), &view, &plan)
+                .map_err(|error| format!("launch Docker fixture {name}: {error}"))?;
         }
-    };
-    let live_name = names[0].clone();
-    let dead_name = names[1].clone();
-    let live_still_there = docker
-        .observe(live_name.as_str(), QuestionBound::Runtime)
-        .expect("observe the live owner's container");
-    let dead_gone = docker
-        .observe(dead_name.as_str(), QuestionBound::Runtime)
-        .expect("observe the dead owner's container");
-    for name in &names {
-        cleanup(name);
-    }
 
-    assert_eq!(report.reclaimed.len(), 1, "{report:#?}");
-    assert_eq!(report.reclaimed[0].name, dead_name);
+        let view = DisposableDirView::new(trace.clone());
+        let mut hooks = RecordingHooks::new(trace.clone());
+        let start = fresh(INC_3);
+        let complete = run_startup_census(
+            &mut hooks,
+            &Census {
+                private_root: root,
+                start: &start,
+                runtime: docker.as_ref(),
+                liveness: &liveness,
+                view: &view,
+            },
+        )
+        .map_err(|error| format!("the census refused against real Docker: {error}"))?;
+        let live_state = docker
+            .observe(live_name.as_str(), QuestionBound::Runtime)
+            .map_err(|error| format!("observe the live owner's container: {error}"))?;
+        let dead_state = docker
+            .observe(dead_name.as_str(), QuestionBound::Runtime)
+            .map_err(|error| format!("observe the dead owner's container: {error}"))?;
+        Ok((complete, live_state, dead_state))
+    };
+    let outcome = run();
+    let cleanup_failures: Vec<_> = [&live_name, &dead_name]
+        .into_iter()
+        .filter_map(|name| {
+            let view = DisposableDirView::new(ContainerTrace::off());
+            let mut hooks = RecordingHooks::new(ContainerTrace::off());
+            crate::runner::container::reclaim(
+                &mut hooks,
+                docker.as_ref(),
+                &view,
+                root,
+                name,
+                Some(&view_path(root, name)),
+            )
+            .err()
+            .map(|error| format!("{name}: {error}"))
+        })
+        .collect();
+    let (complete, live_still_there, dead_gone) = outcome.unwrap_or_else(|error| {
+        panic!("{error}. Docker fixture cleanup failures: {cleanup_failures:?}")
+    });
+    assert!(
+        cleanup_failures.is_empty(),
+        "Docker fixture cleanup failures: {cleanup_failures:?}"
+    );
+
+    let report = complete.report();
+    let [reclaimed] = report.reclaimed.as_slice() else {
+        panic!("expected one reclaimed container: {report:#?}");
+    };
+    let [untouched] = report.untouched.as_slice() else {
+        panic!("expected one untouched container: {report:#?}");
+    };
+    assert_eq!(reclaimed.name, dead_name);
     assert_eq!(
-        report.reclaimed[0].boundary,
+        reclaimed.boundary,
         Boundary::FromIntent(POLICY_A.to_owned())
     );
-    assert_eq!(report.untouched.len(), 1);
-    assert_eq!(report.untouched[0].name, live_name);
+    assert_eq!(untouched.name, live_name);
     assert_eq!(
         dead_gone,
         Liveness::Gone,

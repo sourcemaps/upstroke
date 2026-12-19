@@ -194,33 +194,30 @@ fn colliding_run_dir_pairs() -> Vec<(&'static str, PathBuf, PathBuf)> {
 }
 
 pub(super) fn the_recorded_run_directory_distinguishes_directories_a_lossy_rendering_merged() {
-    let pairs = colliding_run_dir_pairs();
     let mut recorded: Vec<(String, PathBuf)> = Vec::new();
-    for (what, left, right) in &pairs {
+    for (what, left, right) in colliding_run_dir_pairs() {
         assert_ne!(left, right, "{what}: the fixture's own pair is one path");
-        let left_record = Owner::new(RUN_A, INC_1, REPO_KEY_A)
-            .with_run_dir(left.clone())
-            .record(&shell_probe());
-        let right_record = Owner::new(RUN_A, INC_1, REPO_KEY_A)
-            .with_run_dir(right.clone())
-            .record(&shell_probe());
+        let left_owner = Owner::new(RUN_A, INC_1, REPO_KEY_A).with_run_dir(left);
+        let right_owner = Owner::new(RUN_A, INC_1, REPO_KEY_A).with_run_dir(right);
+        let left_record = left_owner.record(&shell_probe());
+        let right_record = right_owner.record(&shell_probe());
         assert_ne!(
             left_record.run_dir, right_record.run_dir,
             "{what}: two run directories recorded one string, so a census probes one run's lock \
              and reclaims the other's containers"
         );
         assert_eq!(
-            &left_record.run_dir_path().expect("decodes"),
-            left,
+            left_record.run_dir_path().expect("decodes"),
+            left_owner.run_dir,
             "{what}"
         );
         assert_eq!(
-            &right_record.run_dir_path().expect("decodes"),
-            right,
+            right_record.run_dir_path().expect("decodes"),
+            right_owner.run_dir,
             "{what}"
         );
-        recorded.push((left_record.run_dir, left.clone()));
-        recorded.push((right_record.run_dir, right.clone()));
+        recorded.push((left_record.run_dir, left_owner.run_dir));
+        recorded.push((right_record.run_dir, right_owner.run_dir));
     }
     let by_path: BTreeMap<&PathBuf, &String> = recorded
         .iter()

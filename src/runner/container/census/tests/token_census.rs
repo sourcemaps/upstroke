@@ -70,7 +70,10 @@ pub(super) fn census_returns_the_only_token_that_reaches_a_consumer() {
 
 fn constructs_the_token(production: &str) -> bool {
     production.match_indices("CensusComplete {").any(|(at, _)| {
-        let before = production[..at].trim_end();
+        let before = production
+            .get(..at)
+            .expect("a string match starts at a character boundary")
+            .trim_end();
         let before = before.strip_suffix('&').unwrap_or(before);
         !before.trim_end().ends_with("->")
     })
@@ -101,15 +104,17 @@ pub(super) fn the_token_scan_excuses_a_return_position_and_nothing_else() {
     }
 }
 
-fn walk(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut entries: Vec<PathBuf> = fs::read_dir(dir)
-        .expect("read src")
+        .unwrap_or_else(|error| panic!("read_dir {}: {error}", dir.display()))
         .map(|entry| entry.expect("entry").path())
         .collect();
     entries.sort();
     let mut found = Vec::new();
     for path in entries {
-        if path.is_dir() {
+        let metadata = fs::metadata(&path)
+            .unwrap_or_else(|error| panic!("metadata {}: {error}", path.display()));
+        if metadata.is_dir() {
             found.extend(walk(&path));
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             found.push(path);

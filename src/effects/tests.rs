@@ -2486,7 +2486,26 @@ fn the_view_directory_has_one_definition_in_the_tree() {
     fs::write(runner.join("container_fixture.rs"), "").expect("extra container fixture file");
     let mut actual = expected.clone();
     actual.insert(PathBuf::from("runner/container_fixture.rs"));
-    assert_eq!(check_inventory(&expected), Err(actual));
+    assert_eq!(check_inventory(&expected).as_ref(), Err(&actual));
+
+    #[cfg(unix)]
+    {
+        let unavailable = container.join("unavailable");
+        std::os::unix::fs::symlink(container.join("missing-target"), &unavailable)
+            .expect("metadata failure fixture");
+        let expected_error = fs::metadata(&unavailable).expect_err("the link target is absent");
+        let failure = std::panic::catch_unwind(|| {
+            modules::check_view_census_module_inventory(src, &actual, |path| fs::read_dir(path))
+        })
+        .expect_err("the census reports metadata failures inside a selected directory");
+        let message = failure
+            .downcast_ref::<String>()
+            .expect("the metadata failure includes a diagnostic");
+        assert_eq!(
+            message,
+            &format!("metadata {}: {expected_error}", unavailable.display())
+        );
+    }
 }
 
 #[test]
