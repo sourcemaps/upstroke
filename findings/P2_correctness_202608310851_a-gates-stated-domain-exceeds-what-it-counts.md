@@ -5,7 +5,7 @@ disposition: deferred
 category: correctness
 pr: 
 reviewed_sha:
-location: src/effects/tests/source_oracles.rs:401
+location: src/effects/tests/source_oracles/row_mappings.rs:290
 provenance: undetermined
 first_bad:
 guard: project owner
