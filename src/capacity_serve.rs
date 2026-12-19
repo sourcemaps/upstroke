@@ -587,6 +587,16 @@ fn verify_peer_uid(_stream: &UnixStream, _euid: u32) -> Result<(), Unreached> {
 }
 
 #[cfg(unix)]
+fn timeout_reports_peer_closed(result: std::io::Result<()>) -> std::io::Result<bool> {
+    match result {
+        Ok(()) => Ok(false),
+        // XNU can reject timeout setters after both directions close, even with a reply queued.
+        Err(err) if err.raw_os_error() == Some(libc::EINVAL) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(unix)]
 fn exchange_line_unix(
     socket: &Path,
     line: &str,
@@ -684,23 +694,42 @@ fn exchange_line_unix(
     if line.len() > protocol::MAX_LINE_BYTES {
         return Err(Unreached::RequestTooLong);
     }
+
+    let min_timeout = Duration::from_millis(1);
+    let read_timeout_error = |err| Unreached::Io {
+        reason: format!("set socket read timeout failed: {err}"),
+    };
+    let write_timeout_error = |err| Unreached::Io {
+        reason: format!("set socket write timeout failed: {err}"),
+    };
+    let mut peer_closed =
+        timeout_reports_peer_closed(stream.set_read_timeout(Some(read_timeout.max(min_timeout))))
+            .map_err(read_timeout_error)?;
+    if !peer_closed {
+        peer_closed = timeout_reports_peer_closed(
+            stream.set_write_timeout(Some(write_timeout.max(min_timeout))),
+        )
+        .map_err(write_timeout_error)?;
+    }
+
     let mut wire = Vec::with_capacity(line.len() + 1);
     wire.extend_from_slice(line.as_bytes());
     wire.push(b'\n');
 
     let write_deadline = Instant::now() + write_timeout;
     let mut written = 0usize;
-    while written < wire.len() {
+    while !peer_closed && written < wire.len() {
         let now = Instant::now();
         if now >= write_deadline {
             return Err(Unreached::TimedOut);
         }
         let remaining = write_deadline.saturating_duration_since(now);
-        stream
-            .set_write_timeout(Some(remaining.max(Duration::from_millis(1))))
-            .map_err(|err| Unreached::Io {
-                reason: format!("set socket write timeout failed: {err}"),
-            })?;
+        peer_closed =
+            timeout_reports_peer_closed(stream.set_write_timeout(Some(remaining.max(min_timeout))))
+                .map_err(write_timeout_error)?;
+        if peer_closed {
+            break;
+        }
         let Some(pending) = wire.get(written..) else {
             break;
         };
@@ -729,25 +758,27 @@ fn exchange_line_unix(
             }
         }
     }
-    stream.flush().map_err(|err| {
-        if matches!(
-            err.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        ) {
-            Unreached::TimedOut
-        } else {
-            Unreached::Io {
-                reason: format!("flush request to capacity handler failed: {err}"),
+    if !peer_closed {
+        stream.flush().map_err(|err| {
+            if matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) {
+                Unreached::TimedOut
+            } else {
+                Unreached::Io {
+                    reason: format!("flush request to capacity handler failed: {err}"),
+                }
             }
-        }
-    })?;
-    match stream.shutdown(Shutdown::Write) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotConnected => {}
-        Err(err) => {
-            return Err(Unreached::Io {
-                reason: format!("shutdown write half of capacity handler socket failed: {err}"),
-            });
+        })?;
+        match stream.shutdown(Shutdown::Write) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotConnected => {}
+            Err(err) => {
+                return Err(Unreached::Io {
+                    reason: format!("shutdown write half of capacity handler socket failed: {err}"),
+                });
+            }
         }
     }
 
@@ -755,16 +786,18 @@ fn exchange_line_unix(
     let mut buf = Vec::new();
     let mut chunk = [0_u8; 8_192];
     loop {
-        let now = Instant::now();
-        if now >= read_deadline {
-            return Err(Unreached::TimedOut);
+        // A closed peer has only buffered bytes and EOF left to read.
+        if !peer_closed {
+            let now = Instant::now();
+            if now >= read_deadline {
+                return Err(Unreached::TimedOut);
+            }
+            let remaining = read_deadline.saturating_duration_since(now);
+            peer_closed = timeout_reports_peer_closed(
+                stream.set_read_timeout(Some(remaining.max(min_timeout))),
+            )
+            .map_err(read_timeout_error)?;
         }
-        let remaining = read_deadline.saturating_duration_since(now);
-        stream
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
-            .map_err(|err| Unreached::Io {
-                reason: format!("set socket read timeout failed: {err}"),
-            })?;
         match stream.read(&mut chunk) {
             Ok(0) => {
                 if buf.is_empty() {
@@ -2152,12 +2185,13 @@ mod tests {
     #[cfg(unix)]
     fn connect_client(socket_path: &Path) -> UnixStream {
         let stream = UnixStream::connect(socket_path).expect("connect to capacity serve socket");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("set client read timeout");
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .expect("set client write timeout");
+        let timeout = Some(Duration::from_secs(5));
+        if !timeout_reports_peer_closed(stream.set_read_timeout(timeout))
+            .expect("set client read timeout")
+        {
+            timeout_reports_peer_closed(stream.set_write_timeout(timeout))
+                .expect("set client write timeout");
+        }
         stream
     }
 
@@ -4573,27 +4607,28 @@ mod tests {
                 }
                 Err(err) => panic!("unexpected connect error on 66th connection: {err}"),
             };
-            client
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .expect("set 66th client read timeout");
-            client
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .expect("set 66th client write timeout");
-            match client
-                .write_all(wire_66.as_bytes())
-                .and_then(|()| client.flush())
-            {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
-                    ) =>
+            let timeout = Some(Duration::from_secs(2));
+            let peer_closed = timeout_reports_peer_closed(client.set_read_timeout(timeout))
+                .expect("set 66th client read timeout")
+                || timeout_reports_peer_closed(client.set_write_timeout(timeout))
+                    .expect("set 66th client write timeout");
+            if !peer_closed {
+                match client
+                    .write_all(wire_66.as_bytes())
+                    .and_then(|()| client.flush())
                 {
-                    std::thread::sleep(Duration::from_millis(20));
-                    continue;
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue;
+                    }
+                    Err(err) => panic!("unexpected write error on 66th connection: {err}"),
                 }
-                Err(err) => panic!("unexpected write error on 66th connection: {err}"),
             }
 
             let mut raw = Vec::new();
@@ -5346,6 +5381,27 @@ mod tests {
         let (result, warnings) = server.stop_and_join();
         result.expect("live client test server stops cleanly");
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_raw_einval_from_timeout_setup_reports_a_closed_peer() {
+        use std::io::{Error, ErrorKind};
+
+        assert!(!timeout_reports_peer_closed(Ok(())).expect("timeout setter succeeded"));
+        assert!(
+            timeout_reports_peer_closed(Err(Error::from_raw_os_error(22)))
+                .expect("raw EINVAL indicates a closed peer")
+        );
+
+        let other_errno = timeout_reports_peer_closed(Err(Error::from_raw_os_error(libc::EBADF)))
+            .expect_err("other raw timeout errors propagate");
+        assert_eq!(other_errno.raw_os_error(), Some(libc::EBADF));
+
+        let invalid_input = timeout_reports_peer_closed(Err(ErrorKind::InvalidInput.into()))
+            .expect_err("invalid input without raw EINVAL propagates");
+        assert_eq!(invalid_input.kind(), ErrorKind::InvalidInput);
+        assert_eq!(invalid_input.raw_os_error(), None);
     }
 
     #[cfg(unix)]
