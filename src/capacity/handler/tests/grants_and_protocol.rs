@@ -1569,7 +1569,11 @@ fn monthly_answer(
 fn sub_dollar_spend_and_unsettled_draw_can_exhaust_both_admission_paths() {
     for (agent, model, kind) in [
         ("codex", "gpt-6-astra", PoolKind::Credits),
+        ("codex", "gpt-6-astra", PoolKind::ApiKey),
+        ("claude-code", "claude-opus-5-5", PoolKind::Credits),
         ("claude-code", "claude-opus-5-5", PoolKind::ApiKey),
+        ("copilot", "gpt-5-mini", PoolKind::Credits),
+        ("copilot", "gpt-5-mini", PoolKind::ApiKey),
     ] {
         let pools = [listed(agent, "budget", None)];
         let [pool] = &pools;
@@ -1585,44 +1589,68 @@ fn sub_dollar_spend_and_unsettled_draw_can_exhaust_both_admission_paths() {
             UsdMicros::new(draw),
             Some(session.clone()),
         );
-        let ordinary = request_with("ordinary", "build", agent, model, None, None);
-        let resume = request_with("resume", "build", agent, model, None, Some(session));
+        let next_cost = UsdMicros::new(1);
+        let ordinary = request_with("ordinary", "build", agent, model, next_cost, None);
+        let resume = request_with("resume", "build", agent, model, next_cost, Some(session));
         let mut open = Ledger::new();
-        let _ = decide_and_apply(&mut open, &first.render(), T1, &pools);
+        spec.monthly_spent_micros = Some(draw);
+        let standings = monthly_test_standings(&open, std::slice::from_ref(&spec), T1);
+        let initial = route(&open, &first, T1, &pools, &standings);
+        let grant = assert_bound(&initial, "budget");
+        assert_eq!(
+            grant.binding.as_ref(),
+            Some(&pool.binding),
+            "{agent} {kind}"
+        );
+        open.apply(&initial)
+            .expect("record the affordable prior grant");
 
-        let mut closed = open.clone();
-        let close = close_of("g-0001", Outcome::Held, UsdMicros::new(draw));
-        let closed_at = T2 - SETTLE_LAG_SECS + 1;
-        closed
-            .apply(&closed_record(close, "g-0001", closed_at))
-            .expect("close the budget grant");
+        // Both closes use the same poll receipt as their settlement reference.
+        let cutoff = T2 - SETTLE_LAG_SECS;
+        let [settled, retained] = [cutoff, cutoff + 1].map(|closed_at| {
+            // Each snapshot closes the same initial grant at a different time.
+            let mut closed = open.clone();
+            let id = grant.grant.as_str();
+            let close = close_of(id, Outcome::Held, UsdMicros::new(draw));
+            closed
+                .apply(&closed_record(close, id, closed_at))
+                .expect("close the budget grant");
+            closed
+        });
 
-        for (case, ledger, now, spent, exhausted) in [
-            ("spend alone", &closed, T2 + 1, allowance, true),
-            ("open draw", &open, T2, draw, true),
-            ("close after cutoff", &closed, T2, draw, true),
-            ("close at cutoff", &closed, T2 + 1, draw, false),
+        // The affordable draws leave one micro of headroom after a single charge.
+        for (case, ledger, spent, exhausted) in [
+            ("spend alone", &settled, allowance, true),
+            ("open draw", &open, draw, true),
+            ("affordable open draw", &open, draw - 1, false),
+            ("close after cutoff", &retained, draw, true),
+            ("close at cutoff", &settled, draw, false),
+            ("affordable retained close", &retained, draw - 1, false),
         ] {
             spec.monthly_spent_micros = Some(spent);
-            let standings = monthly_test_standings(ledger, std::slice::from_ref(&spec), now);
+            let standings = monthly_test_standings(ledger, std::slice::from_ref(&spec), T2);
             for (request, reason) in [
                 (&ordinary, "pools-exhausted"),
                 (&resume, "session-pool-exhausted"),
             ] {
-                match monthly_answer(ledger, request, now, &pools, &standings) {
+                match monthly_answer(ledger, request, T3, &pools, &standings) {
                     Answer::Deny(deny) if exhausted => {
-                        assert_eq!(deny.reason.as_str(), reason, "{agent} {case}");
-                        assert_eq!(deny.as_of, None);
+                        assert_eq!(deny.reason.as_str(), reason, "{agent} {kind} {case}");
+                        assert_eq!(deny.as_of, None, "{agent} {kind} {case}");
                     }
                     Answer::Grant(grant) if !exhausted => {
                         assert_eq!(
                             grant.binding.as_ref(),
                             Some(&pool.binding),
-                            "{agent} {case}"
+                            "{agent} {kind} {case}"
                         );
+                        assert_eq!(grant.as_of, None, "{agent} {kind} {case}");
                     }
                     answer => {
-                        panic!("{agent} {case} for {}: {answer:?}", request.work().as_str())
+                        panic!(
+                            "{agent} {kind} {case} for {}, expected exhaustion {exhausted}, got {answer:?}",
+                            request.work().as_str()
+                        );
                     }
                 }
             }
@@ -1634,8 +1662,9 @@ fn sub_dollar_spend_and_unsettled_draw_can_exhaust_both_admission_paths() {
 fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
     let agent = "copilot";
     let profile = "retired-budget";
-    let pools = ["budget", "alias", "subscription"].map(|name| listed(agent, name, Some(profile)));
-    let [budget, alias, subscription] = &pools;
+    let pools =
+        ["budget", "alias", "subscription", "payg"].map(|name| listed(agent, name, Some(profile)));
+    let [budget, alias, subscription, payg] = &pools;
     let retired = listed(agent, profile, None);
     let mut specs = [
         monthly_test_pool(agent, "budget", PoolKind::Credits, Some(profile)),
@@ -1646,11 +1675,13 @@ fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
             PoolKind::SubscriptionWindow,
             Some(profile),
         ),
+        monthly_test_pool(agent, "payg", PoolKind::ApiKey, Some(profile)),
     ];
-    let [budget_spec, alias_spec, subscription_spec] = &specs;
+    let [budget_spec, alias_spec, subscription_spec, payg_spec] = &specs;
     let slot = subscription_spec.account_slot();
     assert_eq!(slot, budget_spec.account_slot());
     assert_eq!(slot, alias_spec.account_slot());
+    assert_eq!(slot, payg_spec.account_slot());
     assert_eq!(slot.account_key_sha256, Some(retired.binding.pool.sha256()));
 
     let retired_spec = monthly_test_pool(agent, profile, PoolKind::Credits, None);
@@ -1667,6 +1698,7 @@ fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
         (budget, budget_spec, "metered", draw, None),
         (subscription, subscription_spec, "sub", excluded_draw, None),
         (&retired, &retired_spec, "retired", excluded_draw, None),
+        (payg, payg_spec, "before-payg", excluded_draw, None),
     ] {
         let standings = monthly_test_standings(&open, std::slice::from_ref(spec), T1);
         let placement = open.decide_with_standings(
@@ -1687,6 +1719,7 @@ fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
         ("g-0002", draw),
         ("g-0003", excluded_draw),
         ("g-0004", excluded_draw),
+        ("g-0005", excluded_draw),
     ] {
         let close = close_of(id, Outcome::Held, UsdMicros::new(burn));
         closed
@@ -1694,14 +1727,19 @@ fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
             .expect("close the grant");
     }
 
+    // This listed alias loses its allowance while its grant is still in the ledger.
+    let [_, _, _, payg_spec] = &mut specs;
+    payg_spec.monthly_allowance_micros = None;
+    payg_spec.monthly_spent_micros = None;
     let ordinary = request("ordinary", 1, None);
     let resume = request("resume", 1, Some(session));
     for ledger in [&open, &closed] {
-        // The 120,000 draw leaves headroom at the first spend and exhausts both aliases at the second.
+        // At the first spend, one 120,000 draw leaves room. Charging it twice
+        // or adding any excluded draw would exhaust both budget aliases.
         for (spent, ordinary_pool, resumes) in
             [(200_000, budget, true), (280_000, subscription, false)]
         {
-            let [budget_spec, alias_spec, _] = &mut specs;
+            let [budget_spec, alias_spec, _, _] = &mut specs;
             budget_spec.monthly_spent_micros = Some(spent);
             alias_spec.monthly_spent_micros = Some(spent);
             let standings = monthly_test_standings(ledger, &specs, T2);
@@ -1751,6 +1789,7 @@ fn monthly_admission_preserves_the_last_micro_of_exact_headroom() {
             (spent_with_headroom, 0, true, true),
             (spent_with_headroom + 1, 0, false, false),
             (spent_with_headroom, 1, false, true),
+            (spent_with_headroom + 1, 1, false, false),
         ] {
             spec.monthly_spent_micros = Some(spent);
             spec.reserve_bp = reserve;
@@ -1775,4 +1814,28 @@ fn monthly_admission_preserves_the_last_micro_of_exact_headroom() {
             }
         }
     }
+}
+
+#[test]
+fn equally_affordable_monthly_pools_still_rank_by_model_breadth() {
+    let pools = [
+        listed("claude-code", "broader", None),
+        listed("codex", "narrower", None),
+    ];
+    let specs = [
+        monthly_test_pool("claude-code", "broader", PoolKind::Credits, None),
+        monthly_test_pool("codex", "narrower", PoolKind::ApiKey, None),
+    ]
+    .map(|spec| PoolSpec {
+        monthly_allowance_micros: Some(DEFAULT_NEED_MICROS),
+        ..spec
+    });
+    let ask = request_candidates(
+        "breadth",
+        &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-6-astra")],
+        None,
+    );
+    let ledger = Ledger::new();
+    let standings = monthly_test_standings(&ledger, &specs, T1);
+    assert_bound(&route(&ledger, &ask, T2, &pools, &standings), "narrower");
 }
