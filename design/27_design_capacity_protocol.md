@@ -163,6 +163,18 @@ A deny while 4,096 grants are open:
 {"protocol":1,"type":"deny","work":"run-01m9:next","reason":"grants-full","at":"2026-12-08T04:30:00Z","as_of":null}
 ```
 
+A deny when standings leave every listed pool ineligible with no known time to retry:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:test","reason":"pools-exhausted","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
+```
+
+A deny when the session's pool has a fully used applicable bucket with no known future reset:
+
+```json
+{"protocol":1,"type":"deny","work":"run-01m9:resume","reason":"session-pool-exhausted","at":"2026-12-08T04:30:00Z","as_of":"2026-12-08T04:25:12Z"}
+```
+
 A deny of a close of a grant the ledger holds no record of, such as a dropped one:
 
 ```json

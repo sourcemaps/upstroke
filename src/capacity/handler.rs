@@ -1,9 +1,9 @@
-//! Pure, deterministic decision ledger for the first stage of the capacity handler
+//! Pure, deterministic decision ledger and standings router for the capacity handler
 //! (design §13 and §27). It performs no I/O, reads no clock or environment, and
 //! uses no interior mutability.
 //!
 //! Feed one protocol line at a time in single-line serialized order into
-//! [`Ledger::decide`], then pass the returned [`Record`] to [`Ledger::apply`].
+//! [`Ledger::decide_with_standings`], then pass the returned [`Record`] to [`Ledger::apply`].
 //! On `Err(Unfollowed)`, send nothing and decide again against the current ledger.
 //! On `Ok(())`, durably persist the record (required for every state-changing grant
 //! or `closed` record; waits, denials, refusals, and exact repeats do not mutate
@@ -20,12 +20,10 @@
 //! rather than trimming dropped grants.
 //!
 //! Requests carry an ordered list of `(agent, model)` candidates, and every
-//! [`Grant`] records the chosen `grant.agent` as the authoritative agent. For
-//! ordinary placement, [`Ledger::decide`] walks candidates in caller order and
-//! each candidate's listed pools in file order, granting the first non-held pool,
-//! waiting `pools-busy` on the earliest hold if any candidate has listed pools and
-//! all matching pools are held, or granting unbound on the first candidate only
-//! when no candidate has a listed pool. Closes may carry token usage
+//! [`Grant`] records the chosen `grant.agent` as the authoritative agent. Ordinary
+//! placement ranks eligible pools by fit, exact reset time, capability breadth,
+//! cache warmth, and finally candidate and pool order. It grants unbound on the
+//! first candidate only when no candidate has a listed pool. Closes may carry token usage
 //! (`Close::tokens`) and a newly reported session (`Close::session`, disallowed on
 //! `not-started`). Session placement searches open and non-`not-started` closed
 //! grants globally across all agents by session SHA-256 (matching both request and
@@ -37,8 +35,9 @@
 //!
 //! The ledger and its records own their values independently (CODING_STANDARDS.md §6).
 //! Applying a record clones the `Request`, `Grant`, `Close`, and `Closed` values
-//! the ledger keeps, and clones `grant.agent` when inserting a new agent key into
-//! `active_holds`. Closing moves the existing request and grant from `open` to
+//! the ledger keeps. On every bound `limited` close that computes a hold,
+//! `apply_closed` clones `grant.agent` to update `active_holds`.
+//! Closing moves the existing request and grant from `open` to
 //! `closed`. Deciding clones repeat grants and close answers, bindings borrowed
 //! from `Listed`, and tokens shared by a request or close and its answer.
 //! Internally, `session_place` clones the matched grant's `agent` and
@@ -51,17 +50,18 @@
     clippy::disallowed_macros
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use thiserror::Error;
 
 use super::PoolKind;
 use super::calibrate::{
-    self, BucketPeriod, BucketScope, ClosedGrantView, LedgerView, OpenGrantView, PoolStandingSpec,
+    self, BP_SCALE, BucketPeriod, BucketScope, BurnEvidence, ClosedGrantView, DEFAULT_NEED_MICROS,
+    LedgerView, OpenGrantView, PoolStandingSpec, SETTLE_LAG_SECS,
 };
 use super::protocol::{
-    Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Name, Outcome, Refusal,
-    Request, Time, Token, UsdMicros, Wait, parse_close, parse_request,
+    Answer, Binding, Close, CloseAnswer, CloseDeny, Closed, Deny, Grant, Name, Outcome, Profile,
+    Refusal, Request, Time, Token, UsdMicros, Wait, parse_close, parse_request,
 };
 
 /// Fallback hold of 600 seconds (10 minutes) for a bound pool after a `limited`
@@ -120,6 +120,8 @@ pub struct BucketStanding {
     pub scope: BucketScope,
     /// Used share in basis points.
     pub used_bp: u32,
+    /// Exact spend when a monthly bucket uses its full configured allowance for routing.
+    pub monthly_spent_micros: Option<u64>,
     /// Next reset when known.
     pub resets_at: Option<Time>,
     /// Conservative bucket size in API-equivalent micro-dollars.
@@ -199,12 +201,19 @@ impl PoolStanding {
                 Some(reset) => Some(Time::from_unix(reset)?),
                 None => None,
             };
+            let route_capacity_micros = bucket.estimate.route_capacity_micros;
+            let monthly_spent_micros = spec.pool.monthly_spent_micros.filter(|_| {
+                policy == PoolRoutePolicy::Budgeted
+                    && (bucket.period, bucket.scope) == MONTHLY_BUDGET_BUCKET
+                    && spec.pool.monthly_allowance_micros == Some(route_capacity_micros)
+            });
             buckets.push(BucketStanding {
                 period: bucket.period,
                 scope: bucket.scope,
                 used_bp: reading.used_bp,
+                monthly_spent_micros,
                 resets_at,
-                route_capacity_micros: bucket.estimate.route_capacity_micros,
+                route_capacity_micros,
             });
         }
         let reading = match received_at {
@@ -321,8 +330,8 @@ impl Ledger {
     /// - A grant repeats open work with a different `Request` or `Grant`.
     /// - A new grant arrives when `grants_given == u64::MAX` or `open.len() >= MAX_OPEN_GRANTS`.
     /// - A new grant has `grant.work != *request.work()`, a `grant.grant` other than
-    ///   `g-{next:04}` for `next = grants_given + 1`, `grant.as_of.is_some()`, a
-    ///   `grant.agent` not present in `request.candidates()`, or an unbound grant
+    ///   `g-{next:04}` for `next = grants_given + 1`, a `grant.agent` not
+    ///   present in `request.candidates()`, or an unbound grant
     ///   whose `grant.agent` is not `request.candidates().first().agent`.
     /// - A new grant binds a pool held in `active_holds` at `grant.at`, fails
     ///   session agent matching, or disagrees with the existing session placement.
@@ -403,18 +412,21 @@ impl Ledger {
         }
     }
 
-    /// Decides one protocol line at `now` against `pools` without mutating the ledger.
-    /// Tries `parse_request` first and calls `parse_close` only on `Refusal::UnknownType`.
-    /// For a request, checks open-work repeats, then [`MAX_OPEN_GRANTS`], then
-    /// session placement (failing closed with `session-agent-mismatch` if the
-    /// session belongs to another agent). Otherwise it walks `request.candidates()`
-    /// in caller order and matching `pools` in file order, granting the first
-    /// non-held pool, waiting with `pools-busy` on the earliest hold if any
-    /// candidate has listed pools and all are held, or granting unbound on the
-    /// first candidate if no candidate has a listed pool. Never panics. Both
-    /// `reason_token` and `grant_id` fall back to `Refusal::Malformed.reason()`
-    /// if token construction fails.
+    /// Decides one protocol line with no meter readings, using the supplied time and pools.
     pub fn decide(&self, line: &[u8], now: Time, pools: &[Listed]) -> Record {
+        self.decide_with_standings(line, now, pools, &[])
+    }
+
+    /// Decides one protocol line without mutating the ledger. Standings correspond
+    /// to `pools` by index. Missing standings give the pool its own slot and no
+    /// reading. Open-work and session placement take precedence over ranking.
+    pub fn decide_with_standings(
+        &self,
+        line: &[u8],
+        now: Time,
+        pools: &[Listed],
+        standings: &[PoolStanding],
+    ) -> Record {
         let request = match parse_request(line) {
             Ok(request) => request,
             Err(Refusal::UnknownType) => return self.decide_close(line, now),
@@ -443,7 +455,7 @@ impl Ledger {
             });
             return Record::Asked { request, answer };
         }
-        match self.session_place(&request) {
+        let place = match self.session_place(&request) {
             SessionLookup::AgentMismatch => {
                 let answer = Answer::Deny(Deny {
                     work: Some(work.clone()),
@@ -453,41 +465,95 @@ impl Ledger {
                 });
                 return Record::Asked { request, answer };
             }
-            SessionLookup::Placed(place) => {
-                let answer = self.decide_session(&request, place, now, pools);
-                return Record::Asked { request, answer };
-            }
-            SessionLookup::None => {}
-        }
-        let mut earliest_hold: Option<Time> = None;
-        for candidate in request.candidates() {
-            for entry in pools.iter().filter(|entry| entry.agent == candidate.agent) {
-                match self.held_until(&candidate.agent, &entry.binding.pool, now) {
-                    None => {
-                        let binding = Some(entry.binding.clone());
-                        let answer = self.next_grant(work, &candidate.agent, binding, now);
-                        return Record::Asked { request, answer };
-                    }
-                    Some(end) => {
-                        if earliest_hold.is_none_or(|best| end.unix_seconds() < best.unix_seconds())
-                        {
-                            earliest_hold = Some(end);
-                        }
-                    }
+            SessionLookup::Placed(place) => Some(place),
+            SessionLookup::None => None,
+        };
+        let pools = RoutePools::new(pools, standings);
+        let mut slot_holds = BTreeMap::<&AccountSlotKey, Time>::new();
+        for (_, pool) in pools.iter() {
+            if let Some(end) = self.held_digest_until(&pool.listed.agent, pool.digest, now) {
+                let latest = slot_holds.entry(pool.slot).or_insert(end);
+                if end.unix_seconds() > latest.unix_seconds() {
+                    *latest = end;
                 }
             }
         }
-        let answer = match earliest_hold {
-            Some(until) => Answer::Wait(Wait {
-                work: work.clone(),
-                until,
-                reason: reason_token("pools-busy"),
-                at: now,
-                as_of: None,
-            }),
-            None => self.next_grant(work, &request.candidates().first().agent, None, now),
+        let answer = match place {
+            Some(place) => self.decide_session(&request, place, now, &pools, &slot_holds),
+            None => self.decide_route(&request, now, &pools, &slot_holds),
         };
         Record::Asked { request, answer }
+    }
+
+    fn decide_route(
+        &self,
+        request: &Request,
+        now: Time,
+        pools: &RoutePools<'_>,
+        slot_holds: &BTreeMap<&AccountSlotKey, Time>,
+    ) -> Answer {
+        let (activity, need) = self.routing_activity(request, now, pools);
+        let mut best: Option<(RouteRank, &Listed)> = None;
+        let mut any_listed = false;
+        let mut all_dated = true;
+        let mut as_of = None;
+        let mut earliest_wait = None;
+        for (cand_idx, candidate) in request.candidates().iter().enumerate() {
+            let agent = &candidate.agent;
+            let capability_breadth =
+                calibrate::capability_breadth(agent.as_str(), &candidate.model);
+            let model_digest = candidate.model.sha256();
+            for (pool_idx, pool) in pools.iter().filter(|(_, pool)| pool.listed.agent == *agent) {
+                any_listed = true;
+                if pool.standing.is_some_and(|standing| {
+                    matches!(
+                        standing.policy,
+                        PoolRoutePolicy::Payg {
+                            paid_authorized: false
+                        }
+                    )
+                }) {
+                    continue;
+                }
+                match pool.as_of() {
+                    Some(date) => as_of = Some(earlier_time(as_of, date)),
+                    None => all_dated = false,
+                }
+                let hold = slot_holds.get(pool.slot).copied();
+                let applicable = pool.applicable_buckets(&candidate.model);
+                let (rank, reset) = match route_fit(&pool, &applicable, &activity, need, now, hold)
+                {
+                    RouteFit::Eligible { rank, reset } => (rank, reset),
+                    RouteFit::Blocked(Some(until)) => {
+                        earliest_wait = Some(earlier_time(earliest_wait, until));
+                        continue;
+                    }
+                    RouteFit::Blocked(None) => continue,
+                };
+                let cold = !activity.is_warm(pool.slot, agent, &model_digest);
+                let rank = (rank, reset, capability_breadth, cold, cand_idx, pool_idx);
+                if best.is_none_or(|(current, _)| rank < current) {
+                    best = Some((rank, pool.listed));
+                }
+            }
+        }
+        let as_of = as_of.filter(|_| all_dated);
+        if let Some((_, entry)) = best {
+            let binding = Some(entry.binding.clone());
+            self.next_grant(request.work(), &entry.agent, binding, now, as_of)
+        } else if !any_listed {
+            self.next_grant(
+                request.work(),
+                &request.candidates().first().agent,
+                None,
+                now,
+                None,
+            )
+        } else if let Some(until) = earliest_wait {
+            wait_request(request, "pools-busy", until, now, as_of)
+        } else {
+            deny_request(request, "pools-exhausted", now, as_of)
+        }
     }
 
     fn decide_session(
@@ -495,45 +561,74 @@ impl Ledger {
         request: &Request,
         place: SessionPlace,
         now: Time,
-        pools: &[Listed],
+        pools: &RoutePools<'_>,
+        slot_holds: &BTreeMap<&AccountSlotKey, Time>,
     ) -> Answer {
-        let req_agent = &request.candidates().first().agent;
+        let candidate = request.candidates().first();
+        let req_agent = &candidate.agent;
         if place.agent != *req_agent {
-            return Answer::Deny(Deny {
-                work: Some(request.work().clone()),
-                reason: reason_token("session-agent-mismatch"),
-                at: now,
-                as_of: None,
-            });
+            return deny_request(request, "session-agent-mismatch", now, None);
         }
         let Some(placed) = place.binding else {
-            return self.next_grant(request.work(), req_agent, None, now);
+            return self.next_grant(request.work(), req_agent, None, now, None);
         };
-        let same_pool = |entry: &&Listed| {
-            let pool = &entry.binding.pool;
-            entry.agent == *req_agent && same_name(pool, &placed.pool)
+        let digest = placed.pool.sha256();
+        let first = pools
+            .iter()
+            .map(|(_, entry)| entry)
+            .find(|entry| entry.listed.agent == *req_agent && entry.digest == digest);
+        // The first entry with this agent and pool decides even if its profile differs.
+        let found = first.filter(|entry| entry.listed.binding.profile == placed.profile);
+        let Some(pool) = found else {
+            return deny_request(request, "session-pool-gone", now, None);
         };
-        let first = pools.iter().find(same_pool);
-        let found = first.filter(|entry| entry.binding.profile == placed.profile);
-        let Some(entry) = found else {
-            return Answer::Deny(Deny {
-                work: Some(request.work().clone()),
-                reason: reason_token("session-pool-gone"),
-                at: now,
-                as_of: None,
-            });
-        };
-        if let Some(until) = self.held_until(req_agent, &entry.binding.pool, now) {
-            return Answer::Wait(Wait {
-                work: request.work().clone(),
-                until,
-                reason: reason_token("session-pool-busy"),
-                at: now,
-                as_of: None,
-            });
+        if let Some(&until) = slot_holds.get(pool.slot) {
+            return wait_request(request, "session-pool-busy", until, now, None);
         }
-        let binding = Some(entry.binding.clone());
-        self.next_grant(request.work(), req_agent, binding, now)
+        let as_of = pool.as_of();
+        if let Some(StandingReading::Fresh {
+            received_at,
+            buckets,
+            ..
+        }) = pool.reading()
+        {
+            let applicable = pool.applicable_buckets(&candidate.model);
+            let budget_activity = applicable
+                .contains(&MONTHLY_BUDGET_BUCKET)
+                .then(|| self.routing_activity(request, now, pools).0);
+            let cutoff = settlement_cutoff(as_of, *received_at);
+            let mut blockers = Blockers::Clear;
+            for bucket in buckets
+                .iter()
+                .filter(|bucket| applicable.contains(&bucket.key()))
+            {
+                // A bound session's monthly budget uses the full unspent allowance.
+                let exhausted = if let Some(activity) = &budget_activity {
+                    activity.effective_open(
+                        pool.slot,
+                        bucket.key(),
+                        bucket.remaining_micros(0),
+                        cutoff,
+                    ) == 0
+                } else {
+                    bucket.used_bp >= BP_SCALE
+                };
+                if exhausted {
+                    blockers.add_reset(bucket.resets_at, now);
+                }
+            }
+            match blockers {
+                Blockers::Clear => {}
+                Blockers::Until(until) => {
+                    return wait_request(request, "session-pool-busy", until, now, as_of);
+                }
+                Blockers::Indefinite => {
+                    return deny_request(request, "session-pool-exhausted", now, as_of);
+                }
+            }
+        }
+        let binding = Some(pool.listed.binding.clone());
+        self.next_grant(request.work(), req_agent, binding, now, as_of)
     }
 
     fn next_grant(
@@ -542,6 +637,7 @@ impl Ledger {
         agent: &Token,
         binding: Option<Binding>,
         at: Time,
+        as_of: Option<Time>,
     ) -> Answer {
         let next = self.grants_given.saturating_add(1);
         Answer::Grant(Grant {
@@ -550,7 +646,7 @@ impl Ledger {
             agent: agent.clone(),
             binding,
             at,
-            as_of: None,
+            as_of,
         })
     }
 
@@ -647,7 +743,6 @@ impl Ledger {
         let follows = self.open.len() < MAX_OPEN_GRANTS
             && grant.work == *work
             && grant.grant.as_str() == format!("g-{next:04}")
-            && grant.as_of.is_none()
             && request.candidates().contains_agent(&grant.agent)
             && (grant.binding.is_some() || grant.agent == request.candidates().first().agent);
         if !follows {
@@ -678,12 +773,12 @@ impl Ledger {
     }
 
     fn held_until(&self, agent: &Token, pool: &Name, at: Time) -> Option<Time> {
-        let end = self.hold_end(agent, pool)?;
-        (end.unix_seconds() > at.unix_seconds()).then_some(end)
+        self.held_digest_until(agent, &pool.sha256(), at)
     }
 
-    fn hold_end(&self, agent: &Token, pool: &Name) -> Option<Time> {
-        self.active_holds.get(agent)?.get(&pool.sha256()).copied()
+    fn held_digest_until(&self, agent: &Token, digest: &str, at: Time) -> Option<Time> {
+        let end = *self.active_holds.get(agent)?.get(digest)?;
+        (end.unix_seconds() > at.unix_seconds()).then_some(end)
     }
 
     fn session_place(&self, request: &Request) -> SessionLookup {
@@ -736,12 +831,405 @@ impl Ledger {
             None => SessionLookup::None,
         }
     }
+
+    fn routing_activity<'a>(
+        &'a self,
+        request: &Request,
+        now: Time,
+        pools: &'a RoutePools<'_>,
+    ) -> (RoutingActivity<'a>, u64) {
+        // Resolve the grant's binding before using the shared slot and bucket policy.
+        let mut pool_by_binding = BTreeMap::new();
+        for (_, pool) in pools.iter() {
+            let profile = pool.listed.binding.profile.as_ref().map(Profile::as_str);
+            pool_by_binding
+                .entry((&pool.listed.agent, pool.digest, profile))
+                .or_insert(pool);
+        }
+        let pool_for = |grant: &Grant| {
+            let binding = grant.binding.as_ref()?;
+            let digest = binding.pool.sha256();
+            let profile = binding.profile.as_ref().map(Profile::as_str);
+            pool_by_binding
+                .get(&(&grant.agent, digest.as_str(), profile))
+                .copied()
+        };
+        let mut activity = RoutingActivity::default();
+        for open in &self.open {
+            let (Some(pool), Some(model)) = (
+                pool_for(&open.grant),
+                granted_model(&open.request, &open.grant),
+            ) else {
+                continue;
+            };
+            let agent = &open.grant.agent;
+            activity.record_warmth(pool.slot, agent, model, open.grant.at, now);
+            let draw = u128::from(expected_burn(&open.request));
+            for bucket in pool.applicable_buckets(model) {
+                let pending = activity.draws.entry((pool.slot, bucket)).or_default();
+                pending.open = add_draw(pending.open, Some(draw));
+            }
+        }
+        let mut class_burns = Vec::new();
+        for closed in &self.closed {
+            if closed.close.outcome() == Outcome::NotStarted {
+                continue;
+            }
+            let for_median =
+                request.expected().is_none() && closed.request.class() == request.class();
+            let pool = pool_for(&closed.grant);
+            if pool.is_none() && !for_median {
+                continue;
+            }
+            let Some(model) = granted_model(&closed.request, &closed.grant) else {
+                continue;
+            };
+            let agent = &closed.grant.agent;
+            let known = match calibrate::burn_evidence(agent.as_str(), model, &closed.close) {
+                BurnEvidence::Complete(burn) | BurnEvidence::LowerBound(burn) => Some(burn),
+                BurnEvidence::Unknown => None,
+                BurnEvidence::NotStarted => continue,
+            };
+            if let Some(burn) = known.filter(|&burn| for_median && burn > 0) {
+                class_burns.push(burn);
+            }
+            if let Some(pool) = pool {
+                let at = closed.closed.at;
+                activity.record_warmth(pool.slot, agent, model, at, now);
+                let burn = known.unwrap_or_else(|| expected_burn(&closed.request));
+                for bucket in pool.applicable_buckets(model) {
+                    let pending = activity.draws.entry((pool.slot, bucket)).or_default();
+                    pending
+                        .closed
+                        .push((at.unix_seconds(), Some(u128::from(burn))));
+                }
+            }
+        }
+        for pending in activity.draws.values_mut() {
+            pending.sum_closed();
+        }
+        let need = request
+            .expected()
+            .map(UsdMicros::get)
+            .unwrap_or_else(|| median_closed_burn(&mut class_burns).unwrap_or(DEFAULT_NEED_MICROS));
+        (activity, need)
+    }
+}
+
+type BucketId = (BucketPeriod, BucketScope);
+type RouteRank = (u8, u64, u32, bool, usize, usize);
+
+const MONTHLY_BUDGET_BUCKET: BucketId = (BucketPeriod::Month, BucketScope::Budget);
+
+struct RoutePools<'a> {
+    listed: &'a [Listed],
+    standings: &'a [PoolStanding],
+    pool_digests: Vec<String>,
+    slot_of_pool: Vec<AccountSlotKey>,
+}
+
+impl<'a> RoutePools<'a> {
+    fn new(listed: &'a [Listed], standings: &'a [PoolStanding]) -> Self {
+        let pool_digests: Vec<_> = listed
+            .iter()
+            .map(|pool| pool.binding.pool.sha256())
+            .collect();
+        let slot_of_pool = listed
+            .iter()
+            .zip(&pool_digests)
+            .enumerate()
+            .map(|(idx, (pool, digest))| {
+                // This per-decision index owns the slot for every listed pool.
+                standings.get(idx).map_or_else(
+                    || AccountSlotKey {
+                        agent: pool.agent.clone(),
+                        account_key_sha256: Some(digest.clone()),
+                    },
+                    |standing| standing.slot.clone(),
+                )
+            })
+            .collect();
+        Self {
+            listed,
+            standings,
+            pool_digests,
+            slot_of_pool,
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (usize, RoutePool<'_>)> {
+        self.listed
+            .iter()
+            .zip(&self.pool_digests)
+            .zip(&self.slot_of_pool)
+            .enumerate()
+            .map(move |(idx, ((listed, digest), slot))| {
+                let pool = RoutePool {
+                    listed,
+                    digest,
+                    slot,
+                    standing: self.standings.get(idx),
+                };
+                (idx, pool)
+            })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RoutePool<'a> {
+    listed: &'a Listed,
+    digest: &'a str,
+    slot: &'a AccountSlotKey,
+    standing: Option<&'a PoolStanding>,
+}
+
+impl RoutePool<'_> {
+    fn applicable_buckets(&self, model: &Name) -> Vec<BucketId> {
+        match self.standing.map(|standing| standing.policy) {
+            Some(PoolRoutePolicy::Budgeted) => vec![MONTHLY_BUDGET_BUCKET],
+            Some(PoolRoutePolicy::Subscription) => {
+                let mut buckets = calibrate::buckets_for_model(self.listed.agent.as_str(), model);
+                buckets.retain(|&(period, scope)| {
+                    period != BucketPeriod::Month && scope != BucketScope::Budget
+                });
+                buckets
+            }
+            Some(
+                PoolRoutePolicy::Payg { .. }
+                | PoolRoutePolicy::Unmetered
+                | PoolRoutePolicy::RequestPool,
+            )
+            | None => Vec::new(),
+        }
+    }
+
+    fn reading(&self) -> Option<&StandingReading> {
+        self.standing.map(|standing| &standing.reading)
+    }
+
+    fn as_of(&self) -> Option<Time> {
+        match self.reading() {
+            Some(StandingReading::Fresh { as_of, .. }) => *as_of,
+            Some(StandingReading::Unavailable) | None => None,
+        }
+    }
+}
+
+impl BucketStanding {
+    fn key(&self) -> BucketId {
+        (self.period, self.scope)
+    }
+
+    fn remaining_micros(&self, reserve_bp: u32) -> u128 {
+        let spendable_bp = BP_SCALE.saturating_sub(reserve_bp);
+        let capacity = u128::from(self.route_capacity_micros);
+        let scale = u128::from(BP_SCALE);
+        if let Some(spent) = self.monthly_spent_micros {
+            let spendable_micros = capacity * u128::from(spendable_bp) / scale;
+            return spendable_micros.saturating_sub(u128::from(spent));
+        }
+        let open_bp = spendable_bp.saturating_sub(self.used_bp);
+        capacity * u128::from(open_bp) / scale
+    }
+}
+
+#[derive(Default)]
+struct RoutingActivity<'a> {
+    draws: BTreeMap<(&'a AccountSlotKey, BucketId), BucketDraw>,
+    warm: BTreeMap<(&'a AccountSlotKey, &'a Token), BTreeSet<String>>,
+}
+
+impl<'a> RoutingActivity<'a> {
+    fn record_warmth(
+        &mut self,
+        slot: &'a AccountSlotKey,
+        agent: &'a Token,
+        model: &Name,
+        at: Time,
+        now: Time,
+    ) {
+        let cache_window = if agent.as_str() == "claude-code" {
+            3_600
+        } else {
+            300
+        };
+        let now = now.unix_seconds();
+        let at = at.unix_seconds();
+        if at <= now && now.saturating_sub(at) <= cache_window {
+            self.warm
+                .entry((slot, agent))
+                .or_default()
+                .insert(model.sha256());
+        }
+    }
+
+    fn is_warm(&self, slot: &AccountSlotKey, agent: &Token, model_digest: &str) -> bool {
+        self.warm
+            .get(&(slot, agent))
+            .is_some_and(|models| models.contains(model_digest))
+    }
+
+    fn effective_open(&self, slot: &AccountSlotKey, key: BucketId, raw: u128, cutoff: u64) -> u128 {
+        let pending = self
+            .draws
+            .get(&(slot, key))
+            .map_or(Some(0), |draw| draw.unsettled_draw(cutoff));
+        // Overflow exceeds every possible finite bucket capacity.
+        pending.map_or(0, |amount| raw.saturating_sub(amount))
+    }
+}
+
+struct BucketDraw {
+    // None in an amount means the sum overflowed.
+    open: Option<u128>,
+    closed: Vec<(u64, Option<u128>)>,
+}
+
+impl Default for BucketDraw {
+    fn default() -> Self {
+        Self {
+            open: Some(0),
+            closed: Vec::new(),
+        }
+    }
+}
+
+impl BucketDraw {
+    fn sum_closed(&mut self) {
+        // Close timestamps can be out of order. Convert individual amounts to
+        // suffix sums so each pool's cutoff needs only a binary search.
+        self.closed.sort_unstable_by_key(|&(at, _)| at);
+        let mut suffix = Some(0);
+        for (_, burn) in self.closed.iter_mut().rev() {
+            suffix = add_draw(suffix, *burn);
+            *burn = suffix;
+        }
+    }
+
+    fn unsettled_draw(&self, cutoff: u64) -> Option<u128> {
+        let first = self.closed.partition_point(|&(at, _)| at <= cutoff);
+        let closed = self.closed.get(first).map_or(Some(0), |&(_, total)| total);
+        add_draw(self.open, closed)
+    }
+}
+
+fn add_draw(left: Option<u128>, right: Option<u128>) -> Option<u128> {
+    left.zip(right)
+        .and_then(|(left, right)| left.checked_add(right))
+}
+
+#[derive(Clone, Copy)]
+enum Blockers {
+    Clear,
+    Until(Time),
+    Indefinite,
+}
+
+impl Blockers {
+    fn add_reset(&mut self, reset: Option<Time>, now: Time) {
+        let future = reset.filter(|reset| reset.unix_seconds() > now.unix_seconds());
+        *self = match (*self, future) {
+            (Self::Indefinite, _) | (_, None) => Self::Indefinite,
+            (Self::Until(end), Some(reset)) if end.unix_seconds() > reset.unix_seconds() => {
+                Self::Until(end)
+            }
+            (_, Some(reset)) => Self::Until(reset),
+        };
+    }
+}
+
+enum RouteFit {
+    Eligible { rank: u8, reset: u64 },
+    Blocked(Option<Time>),
+}
+
+fn route_fit(
+    pool: &RoutePool<'_>,
+    applicable: &[BucketId],
+    activity: &RoutingActivity<'_>,
+    need: u64,
+    now: Time,
+    hold: Option<Time>,
+) -> RouteFit {
+    let mut blockers = hold.map_or(Blockers::Clear, Blockers::Until);
+    let mut min_open: Option<u128> = None;
+    let mut first_reset = None;
+    let mut long_reset = None;
+    if let Some(PoolStanding {
+        reserve_bp,
+        reading:
+            StandingReading::Fresh {
+                as_of,
+                received_at,
+                buckets,
+            },
+        ..
+    }) = pool.standing
+    {
+        let cutoff = settlement_cutoff(*as_of, *received_at);
+        for bucket in buckets
+            .iter()
+            .filter(|bucket| applicable.contains(&bucket.key()))
+        {
+            let raw = bucket.remaining_micros(*reserve_bp);
+            let open = activity.effective_open(pool.slot, bucket.key(), raw, cutoff);
+            if open == 0 {
+                blockers.add_reset(bucket.resets_at, now);
+            }
+            min_open = Some(min_open.map_or(open, |best| best.min(open)));
+            if let Some(reset) = bucket.resets_at {
+                first_reset = Some(earlier_time(first_reset, reset));
+                if matches!(bucket.period, BucketPeriod::Week | BucketPeriod::Month) {
+                    long_reset = Some(earlier_time(long_reset, reset));
+                }
+            }
+        }
+    }
+    match (blockers, min_open) {
+        (Blockers::Until(until), _) => RouteFit::Blocked(Some(until)),
+        (Blockers::Indefinite, _) => RouteFit::Blocked(None),
+        (Blockers::Clear, Some(open)) => RouteFit::Eligible {
+            rank: u8::from(open < u128::from(need)),
+            reset: long_reset
+                .or(first_reset)
+                .map_or(u64::MAX, Time::unix_seconds),
+        },
+        (Blockers::Clear, None) => RouteFit::Eligible {
+            rank: 2,
+            reset: u64::MAX,
+        },
+    }
+}
+
+fn settlement_cutoff(as_of: Option<Time>, received_at: Time) -> u64 {
+    as_of
+        .unwrap_or(received_at)
+        .unix_seconds()
+        .saturating_sub(SETTLE_LAG_SECS)
 }
 
 fn earlier_time(current: Option<Time>, time: Time) -> Time {
     current
         .filter(|old| old.unix_seconds() <= time.unix_seconds())
         .unwrap_or(time)
+}
+
+fn expected_burn(request: &Request) -> u64 {
+    request
+        .expected()
+        .map_or(DEFAULT_NEED_MICROS, UsdMicros::get)
+}
+
+fn median_closed_burn(burns: &mut [u64]) -> Option<u64> {
+    burns.sort_unstable();
+    let mid = burns.len() / 2;
+    let hi = *burns.get(mid)?;
+    if burns.len() % 2 == 0 {
+        let lo = *burns.get(mid.checked_sub(1)?)?;
+        Some(lo + (hi - lo) / 2)
+    } else {
+        Some(hi)
+    }
 }
 
 fn binding_digest(grant: &Grant) -> Option<String> {
@@ -755,6 +1243,31 @@ fn granted_model<'a>(request: &'a Request, grant: &Grant) -> Option<&'a Name> {
         .iter()
         .find(|candidate| candidate.agent == grant.agent)
         .map(|candidate| &candidate.model)
+}
+
+fn wait_request(
+    request: &Request,
+    reason: &str,
+    until: Time,
+    at: Time,
+    as_of: Option<Time>,
+) -> Answer {
+    Answer::Wait(Wait {
+        work: request.work().clone(),
+        until,
+        reason: reason_token(reason),
+        at,
+        as_of,
+    })
+}
+
+fn deny_request(request: &Request, reason: &str, at: Time, as_of: Option<Time>) -> Answer {
+    Answer::Deny(Deny {
+        work: Some(request.work().clone()),
+        reason: reason_token(reason),
+        at,
+        as_of,
+    })
 }
 
 fn same_name(a: &Name, b: &Name) -> bool {

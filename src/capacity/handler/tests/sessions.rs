@@ -51,8 +51,8 @@ fn a_session_named_before_keeps_its_pool() {
 fn a_session_first_named_takes_its_works_last_pool() {
     let pool_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
     let pool_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
-    let pools = [pool_a.clone(), pool_b.clone()];
-    let b_first = [pool_b, pool_a];
+    let pools = [pool_a, pool_b];
+    let b_only = &pools[1..];
     let named = request_for_session("w-2", "claude", Name::of("s-1"));
     let mut ledger = Ledger::new();
     let line = request_line("w-1", "claude");
@@ -121,7 +121,7 @@ fn a_session_first_named_takes_its_works_last_pool() {
         r#""at":"2026-12-08T05:10:00Z"}"#,
     );
     assert_eq!(closed, expected);
-    let granted = decide_and_apply(&mut ledger, &line, T2, &b_first);
+    let granted = decide_and_apply(&mut ledger, &line, T2, b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"grant","work":"w-last","grant":"g-10000","agent":"claude","#,
         r#""pool":"pool-b","pool_sha256":null,"profile":"/home/u/.claude-b","#,
@@ -253,12 +253,12 @@ fn a_grant_closed_not_started_places_no_session() {
     let pool_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
     let pool_c = listed("claude", "pool-c", Some("/home/u/.claude-c"));
     let a_first = [pool_a.clone(), pool_b.clone()];
-    let b_first = [pool_b.clone(), pool_a.clone()];
+    let b_only = [pool_b.clone()];
     let c_first = [pool_c, pool_a, pool_b];
     let named = request_for_session("w-1", "claude", Name::of("s-1"));
     let named_line = named.render();
     let mut ledger = Ledger::new();
-    let granted = decide_and_apply(&mut ledger, &named_line, T1, &b_first);
+    let granted = decide_and_apply(&mut ledger, &named_line, T1, &b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
         r#""pool":"pool-b","pool_sha256":null,"profile":"/home/u/.claude-b","#,
@@ -297,7 +297,7 @@ fn a_grant_closed_not_started_places_no_session() {
         r#""at":"2026-12-08T05:10:00Z"}"#,
     );
     assert_eq!(closed, expected);
-    let granted = decide_and_apply(&mut ledger, &line, T2, &b_first);
+    let granted = decide_and_apply(&mut ledger, &line, T2, &b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0002","agent":"claude","#,
         r#""pool":"pool-b","pool_sha256":null,"profile":"/home/u/.claude-b","#,
@@ -305,14 +305,14 @@ fn a_grant_closed_not_started_places_no_session() {
     );
     assert_eq!(granted, expected);
     let close = close_line("g-0002", Outcome::NotStarted);
-    let closed = decide_and_apply(&mut ledger, &close, T2 + 60, &b_first);
+    let closed = decide_and_apply(&mut ledger, &close, T2 + 60, &b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"closed","grant":"g-0002","#,
         r#""at":"2026-12-08T05:11:00Z"}"#,
     );
     assert_eq!(closed, expected);
     let unstarted = request_line("w-2", "claude");
-    let granted = decide_and_apply(&mut ledger, &unstarted, T2 + 60, &b_first);
+    let granted = decide_and_apply(&mut ledger, &unstarted, T2 + 60, &b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0003","agent":"claude","#,
         r#""pool":"pool-b","pool_sha256":null,"profile":"/home/u/.claude-b","#,
@@ -320,7 +320,7 @@ fn a_grant_closed_not_started_places_no_session() {
     );
     assert_eq!(granted, expected);
     let close = close_line("g-0003", Outcome::NotStarted);
-    let closed = decide_and_apply(&mut ledger, &close, T2 + 120, &b_first);
+    let closed = decide_and_apply(&mut ledger, &close, T2 + 120, &b_only);
     let expected = concat!(
         r#"{"protocol":1,"type":"closed","grant":"g-0003","#,
         r#""at":"2026-12-08T05:12:00Z"}"#,
