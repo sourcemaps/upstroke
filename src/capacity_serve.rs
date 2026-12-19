@@ -22,6 +22,12 @@ mod validation;
 #[cfg(unix)]
 mod workers;
 
+pub mod client;
+
+pub use client::{
+    CapacityClient, CapacityPermit, FnClient, PermitOutcome, Unreached, acquire, settle,
+};
+
 use std::path::PathBuf;
 
 use crate::error::UpstrokeError;
