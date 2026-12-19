@@ -5,7 +5,10 @@
 )]
 
 use super::*;
-use crate::capacity::calibrate::{Calibrator, ModelScope, PollCapture, PoolSpec};
+use crate::capacity::calibrate::{
+    BucketEstimate, BucketStandingSpec, Calibrator, ModelScope, PollCapture, PoolSpec,
+    StandingReadingSpec,
+};
 
 fn route(
     ledger: &Ledger,
@@ -512,6 +515,583 @@ fn a_session_uses_the_first_matching_pool_entry_even_with_a_different_profile() 
         &route(&ledger, &resumed, T2, &pools, &standings),
         "session-pool-gone",
         None,
+    );
+}
+
+fn offline_unit_optimum(deadlines: &[u64; 3], arrivals: &[u64], used: u8) -> usize {
+    let Some((&at, rest)) = arrivals.split_first() else {
+        return 0;
+    };
+    let mut best = offline_unit_optimum(deadlines, rest, used);
+    for (pool, &deadline) in deadlines.iter().enumerate() {
+        let bit = 1 << pool;
+        if at < deadline && used & bit == 0 {
+            best = best.max(1 + offline_unit_optimum(deadlines, rest, used | bit));
+        }
+    }
+    best
+}
+
+#[test]
+fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_7200_instances() {
+    let pools = [
+        listed("codex", "pool-a", None),
+        listed("codex", "pool-b", None),
+        listed("codex", "pool-c", None),
+    ];
+    let requests = ["unit-1", "unit-2", "unit-3", "unit-4"].map(|work| {
+        request_with(
+            work,
+            "build",
+            "codex",
+            "gpt-6-astra",
+            UsdMicros::new(1),
+            None,
+        )
+    });
+    let mut timelines = Vec::new();
+    for a in 0..5 {
+        for b in a..5 {
+            for c in b..5 {
+                for d in c..5 {
+                    timelines.push([a, b, c, d]);
+                }
+            }
+        }
+    }
+    let mut instances = 0;
+    for a in 1..=5 {
+        for b in 1..=5 {
+            for c in 1..=5 {
+                let deadlines = [a, b, c];
+                for arrivals in &timelines {
+                    let [first_arrival, ..] = *arrivals;
+                    // These cases duplicate retained minute-zero starts with all times shifted equally.
+                    if (1..=2).contains(&first_arrival)
+                        && deadlines.iter().all(|&deadline| deadline > first_arrival)
+                    {
+                        continue;
+                    }
+                    let raw = offline_unit_optimum(&deadlines, arrivals, 0);
+                    let mut ledger = Ledger::new();
+                    let mut accepted = 0;
+                    for (request, &arrival) in requests.iter().zip(arrivals) {
+                        let standings: Vec<_> = pools
+                            .iter()
+                            .zip(deadlines)
+                            .map(|(pool, deadline)| {
+                                let used = u32::from(arrival >= deadline) * BP_SCALE;
+                                let bucket = meter(
+                                    BucketPeriod::Week,
+                                    BucketScope::All,
+                                    used,
+                                    1,
+                                    Some(T1 + deadline * 60),
+                                );
+                                fresh_standing(pool, vec![bucket], Some(T1), T1)
+                            })
+                            .collect();
+                        let record = route(&ledger, request, T1 + arrival * 60, &pools, &standings);
+                        if let Answer::Grant(grant) = route_answer(&record) {
+                            assert!(grant.binding.is_some());
+                            ledger.apply(&record).expect("unit grant applies");
+                            accepted += 1;
+                        }
+                    }
+                    assert_eq!(
+                        accepted, raw,
+                        "deadlines={deadlines:?}, arrivals={arrivals:?}"
+                    );
+                    instances += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(instances, 7_200);
+
+    let standings: Vec<_> = pools
+        .iter()
+        .zip([(30, 120), (40, 60)])
+        .map(|(pool, (short, long))| {
+            fresh_standing(
+                pool,
+                vec![
+                    meter(
+                        BucketPeriod::FiveHour,
+                        BucketScope::All,
+                        0,
+                        1,
+                        Some(T1 + short),
+                    ),
+                    meter(BucketPeriod::Week, BucketScope::All, 0, 1, Some(T1 + long)),
+                ],
+                Some(T1),
+                T1,
+            )
+        })
+        .collect();
+    assert_bound(
+        &route(&Ledger::new(), &requests[0], T1, &pools[..2], &standings),
+        "pool-b",
+    );
+}
+
+#[test]
+fn prop_18_breadth_and_warmth_break_exact_deadline_ties() {
+    let model = "claude-opus-5-5";
+    let ask = request_candidates(
+        "ask",
+        &[("claude-code", model), ("antigravity", model)],
+        None,
+    );
+    let pools = [
+        listed("claude-code", "broad", None),
+        listed("antigravity", "narrow", None),
+    ];
+    let end = Some(T3 + 120);
+    let readings = [
+        fresh_standing(
+            &pools[0],
+            vec![meter(
+                BucketPeriod::Week,
+                BucketScope::All,
+                0,
+                DEFAULT_NEED_MICROS,
+                end,
+            )],
+            Some(T2),
+            T2,
+        ),
+        fresh_standing(
+            &pools[1],
+            vec![meter(
+                BucketPeriod::Week,
+                BucketScope::Model(ModelScope::ThirdParty),
+                0,
+                DEFAULT_NEED_MICROS,
+                end,
+            )],
+            Some(T2),
+            T2,
+        ),
+    ];
+    assert_bound(
+        &route(&Ledger::new(), &ask, T3, &pools, &readings),
+        "narrow",
+    );
+
+    for (agent, model, window) in [
+        ("claude-code", "claude-opus-5-5", 3_600),
+        ("codex", "gpt-6-astra", 300),
+    ] {
+        let pools = [listed(agent, "first", None), listed(agent, "later", None)];
+        let standings = pools.each_ref().map(|pool| {
+            fresh_standing(
+                pool,
+                vec![meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS * 4,
+                    end,
+                )],
+                Some(T2),
+                T2,
+            )
+        });
+        let ask = request_with("ask", "build", agent, model, None, None);
+        let seed = request_with("seed", "build", agent, model, None, None);
+        for (at, winner) in [
+            (T3 - window, "later"),
+            (T3 - window - 1, "first"),
+            (T3 + 1, "first"),
+        ] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, &pools[1], at);
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+        for (outcome, winner) in [(Outcome::Held, "later"), (Outcome::NotStarted, "first")] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, &pools[1], T3 - window - 10);
+            let close = close_of("g-0001", outcome, UsdMicros::new(0));
+            ledger
+                .apply(&closed_record(close, "g-0001", T3 - window))
+                .expect("seed close");
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+    }
+}
+
+#[test]
+fn prop_21_determinism_bucket_order_independence_as_of_and_replay_with_non_null_as_of() {
+    let pools = [
+        listed("codex", "longer", None),
+        listed("codex", "earlier", None),
+    ];
+    let mut readings = [
+        fresh_standing(
+            &pools[0],
+            vec![
+                meter(
+                    BucketPeriod::FiveHour,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 30),
+                ),
+                meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 120),
+                ),
+            ],
+            Some(T1),
+            T3,
+        ),
+        fresh_standing(
+            &pools[1],
+            vec![
+                meter(
+                    BucketPeriod::FiveHour,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 45),
+                ),
+                meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 60),
+                ),
+            ],
+            Some(T2),
+            T3,
+        ),
+    ];
+    let ask = request("next", "codex");
+    let mut ledger = Ledger::new();
+    let record = route(&ledger, &ask, T3, &pools, &readings);
+    assert_eq!(assert_bound(&record, "earlier").as_of, Some(ts(T1)));
+    for standing in &mut readings {
+        if let StandingReading::Fresh { buckets, .. } = &mut standing.reading {
+            buckets.reverse();
+        }
+    }
+    assert_eq!(route(&ledger, &ask, T3, &pools, &readings), record);
+    let mut mixed = readings;
+    if let StandingReading::Fresh { as_of, .. } = &mut mixed[0].reading {
+        *as_of = None;
+    }
+    assert_eq!(
+        assert_bound(&route(&ledger, &ask, T3, &pools, &mixed), "earlier").as_of,
+        None
+    );
+    mixed[0].reading = StandingReading::Unavailable;
+    assert_eq!(
+        assert_bound(&route(&ledger, &ask, T3, &pools, &mixed), "earlier").as_of,
+        None
+    );
+
+    ledger.apply(&record).expect("the dated grant applies");
+    let replayed = Ledger::replay(std::slice::from_ref(&record)).expect("the dated grant replays");
+    assert_eq!(replayed, ledger);
+    assert_eq!(route(&replayed, &ask, T3 + 1, &[], &[]), record);
+}
+
+#[test]
+fn calibrated_readings_preserve_receipt_time_and_use_the_pool_settlement_cutoff() {
+    let pools = [listed("codex", "calibrated", None)];
+    let pool = PoolSpec {
+        name: "calibrated".to_owned(),
+        agent: "codex".to_owned(),
+        kind: PoolKind::SubscriptionWindow,
+        profile: None,
+        reserve_bp: 0,
+        monthly_allowance_micros: None,
+        monthly_spent_micros: None,
+        usable: true,
+        held: false,
+    };
+    let mut spec = PoolStandingSpec {
+        slot: pool.account_slot(),
+        pool,
+        buckets: Vec::new(),
+    };
+    let mut ledger = Ledger::new();
+    let ask = request("next", "codex");
+    seed_bound(&mut ledger, &request("prior", "codex"), &pools[0], T1);
+    let size = calibrate::MIN_CAPACITY_MICROS;
+    let close = close_of("g-0001", Outcome::Held, UsdMicros::new(size));
+    ledger
+        .apply(&closed_record(close, "g-0001", T2))
+        .expect("record the burn");
+
+    let receipt = T2 + SETTLE_LAG_SECS;
+    let dated = receipt - 1;
+    spec.buckets = vec![
+        BucketStandingSpec {
+            period: BucketPeriod::FiveHour,
+            scope: BucketScope::All,
+            reading: Some(StandingReadingSpec {
+                used_bp: 0,
+                obs_time: dated,
+                received_at: receipt + 1,
+                as_of_present: true,
+                resets_at: None,
+            }),
+            estimate: BucketEstimate::exact(size),
+            published_weight_micros: size,
+        },
+        BucketStandingSpec {
+            period: BucketPeriod::Week,
+            scope: BucketScope::All,
+            reading: Some(StandingReadingSpec {
+                used_bp: 0,
+                obs_time: receipt,
+                received_at: receipt,
+                as_of_present: true,
+                resets_at: None,
+            }),
+            estimate: BucketEstimate::exact(size),
+            published_weight_micros: size,
+        },
+    ];
+    let both_dated = PoolStanding::from_calibrated(&spec).expect("two dated readings convert");
+    let StandingReading::Fresh {
+        as_of,
+        received_at,
+        buckets,
+    } = &both_dated.reading
+    else {
+        panic!("expected dated buckets");
+    };
+    assert_eq!((*as_of, *received_at), (Some(ts(dated)), ts(receipt)));
+    assert_eq!(buckets.len(), 2);
+    assert_denied(
+        &route(&ledger, &ask, T3, &pools, &[both_dated]),
+        "pools-exhausted",
+        Some(ts(dated)),
+    );
+
+    for idx in [1, 0] {
+        let reading = spec.buckets[idx].reading.as_mut().expect("fresh bucket");
+        reading.as_of_present = false;
+        reading.obs_time = reading.received_at;
+        let standing = PoolStanding::from_calibrated(&spec).expect("undated buckets convert");
+        let StandingReading::Fresh {
+            as_of,
+            received_at,
+            buckets,
+        } = &standing.reading
+        else {
+            panic!("expected fresh undated buckets");
+        };
+        assert_eq!((*as_of, *received_at), (None, ts(receipt)));
+        assert_eq!(buckets.len(), 2);
+        // A close exactly at received_at minus the settle lag is settled.
+        let grant = route(&ledger, &ask, T3, &pools, &[standing]);
+        assert_eq!(assert_bound(&grant, "calibrated").as_of, None);
+    }
+
+    let valid = spec.buckets[0].reading.expect("fresh bucket");
+    for invalid in [
+        StandingReadingSpec {
+            received_at: u64::MAX,
+            ..valid
+        },
+        StandingReadingSpec {
+            obs_time: u64::MAX,
+            as_of_present: true,
+            ..valid
+        },
+        StandingReadingSpec {
+            resets_at: Some(u64::MAX),
+            ..valid
+        },
+    ] {
+        spec.buckets[0].reading = Some(invalid);
+        assert_eq!(PoolStanding::from_calibrated(&spec), None);
+    }
+    for bucket in &mut spec.buckets {
+        bucket.reading = None;
+    }
+    assert!(matches!(
+        PoolStanding::from_calibrated(&spec),
+        Some(PoolStanding {
+            reading: StandingReading::Unavailable,
+            ..
+        })
+    ));
+    spec.pool.kind = PoolKind::ApiKey;
+    let payg = PoolStanding::from_calibrated(&spec).expect("unbudgeted API pool converts");
+    assert_eq!(
+        payg.policy,
+        PoolRoutePolicy::Payg {
+            paid_authorized: false
+        }
+    );
+    spec.pool.monthly_allowance_micros = Some(size);
+    let budgeted = PoolStanding::from_calibrated(&spec).expect("budgeted API pool converts");
+    assert_eq!(budgeted.policy, PoolRoutePolicy::Budgeted);
+    spec.slot.agent = "invalid agent".to_owned();
+    assert_eq!(PoolStanding::from_calibrated(&spec), None);
+}
+
+#[test]
+fn checked_pending_draw_overflow_blocks_the_bucket() {
+    let pools = [listed("codex", "pool", None)];
+    let key = (BucketPeriod::Week, BucketScope::All);
+    let standings = [fresh_standing(
+        &pools[0],
+        vec![meter(key.0, key.1, 0, u64::MAX, None)],
+        Some(T1),
+        T1,
+    )];
+    let tested = RoutePools::new(&pools, &standings);
+    let cutoff = T1 - SETTLE_LAG_SECS;
+    for mut draw in [
+        BucketDraw {
+            open: add_draw(Some(u128::MAX), Some(1)),
+            closed: Vec::new(),
+        },
+        BucketDraw {
+            open: Some(u128::MAX),
+            closed: vec![(T1, Some(1))],
+        },
+        BucketDraw {
+            open: Some(0),
+            closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+        },
+    ] {
+        draw.sum_closed();
+        assert_eq!(draw.unsettled_draw(cutoff), None);
+        let (_, pool) = tested.iter().next().expect("one listed pool");
+        let mut activity = RoutingActivity::default();
+        activity.draws.insert((pool.slot, key), draw);
+        assert!(matches!(
+            route_fit(&pool, &[key], &activity, 1, ts(T1), None),
+            RouteFit::Blocked(None)
+        ));
+    }
+
+    let mut out_of_order = BucketDraw {
+        open: Some(0),
+        closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+    };
+    out_of_order.sum_closed();
+    assert_eq!(out_of_order.unsettled_draw(T1), Some(1));
+    assert_eq!(out_of_order.unsettled_draw(T2), Some(0));
+}
+
+#[test]
+fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
+    let mut ledger = Ledger::new();
+    let model = "claude-opus-5-5";
+    let class = "build";
+    let first = request_with("first", class, "claude-code", model, None, None);
+    let second = request_with("second", class, "claude-code", model, None, None);
+    for request in [&first, &second] {
+        let grant = route(&ledger, request, T1, &[], &[]);
+        ledger.apply(&grant).expect("unbound source of class burn");
+    }
+    let complete = 1_000_000;
+    let first_close = close_of("g-0001", Outcome::Held, UsdMicros::new(complete));
+    ledger
+        .apply(&closed_record(first_close, "g-0001", T1))
+        .expect("complete burn");
+    let tokens = TokenUsage::new(TokenCount::new(1_000_000), None, None, None, None)
+        .expect("partial input count");
+    let second_close = close_full("g-0002", Outcome::Held, None, Some(tokens), None);
+    let BurnEvidence::LowerBound(lower) =
+        calibrate::burn_evidence("claude-code", &Name::of(model), &second_close)
+    else {
+        panic!("partial priced tokens must give a lower bound");
+    };
+    ledger
+        .apply(&closed_record(second_close, "g-0002", T1))
+        .expect("lower-bound burn");
+    let midpoint = (complete + lower) / 2;
+    assert!(midpoint > DEFAULT_NEED_MICROS);
+
+    let pools = [
+        listed("codex", "early", None),
+        listed("codex", "large", None),
+    ];
+    let ask = request_with("fit", class, "codex", "gpt-6-astra", None, None);
+    for (capacity, winner) in [(midpoint - 1, "large"), (midpoint, "early")] {
+        let standings: Vec<_> = pools
+            .iter()
+            .zip([(capacity, T3 + 60), (lower, T3 + 120)])
+            .map(|(pool, (size, reset))| {
+                fresh_standing(
+                    pool,
+                    vec![meter(
+                        BucketPeriod::Week,
+                        BucketScope::All,
+                        0,
+                        size,
+                        Some(reset),
+                    )],
+                    Some(T2),
+                    T2,
+                )
+            })
+            .collect();
+        assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
+fn a_pool_reopens_only_after_every_blocker_and_wait_uses_the_earliest_pool() {
+    let pools = [
+        listed("codex", "held", None),
+        listed("codex", "other", None),
+    ];
+    let mut ledger = Ledger::new();
+    seed_bound(&mut ledger, &request("limit", "codex"), &pools[0], T1);
+    let close = close_of("g-0001", limited(Some(T3 + 150)), None);
+    ledger
+        .apply(&closed_record(close, "g-0001", T1))
+        .expect("record source 1 hold");
+    let five = meter(
+        BucketPeriod::FiveHour,
+        BucketScope::All,
+        BP_SCALE,
+        1,
+        Some(T3 + 60),
+    );
+    let week = meter(
+        BucketPeriod::Week,
+        BucketScope::All,
+        BP_SCALE,
+        1,
+        Some(T3 + 120),
+    );
+    let mut standings = [
+        fresh_standing(&pools[0], vec![five, week], Some(T2), T2),
+        fresh_standing(&pools[1], vec![week], Some(T2), T2),
+    ];
+    let ask = request("new", "codex");
+    let waited = route(&ledger, &ask, T3, &pools, &standings);
+    assert_wait(&waited, "pools-busy", T3 + 120, Some(ts(T2)));
+    standings[1].policy = PoolRoutePolicy::Payg {
+        paid_authorized: false,
+    };
+    let waited = route(&ledger, &ask, T3, &pools, &standings);
+    assert_wait(&waited, "pools-busy", T3 + 150, Some(ts(T2)));
+    let no_reset = BucketStanding {
+        resets_at: None,
+        ..week
+    };
+    standings[0].reading = fresh_standing(&pools[0], vec![five, no_reset], Some(T2), T2).reading;
+    assert_denied(
+        &route(&ledger, &ask, T3, &pools, &standings),
+        "pools-exhausted",
+        Some(ts(T2)),
     );
 }
 
