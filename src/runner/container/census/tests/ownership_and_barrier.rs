@@ -227,8 +227,8 @@ pub(super) fn the_owner_lock_is_probed_exactly_once_per_candidate() {
         );
         assert_eq!(got, expected, "{what}");
         assert_eq!(
-            liveness.asked(),
-            vec![owner_dir.clone()],
+            liveness.asked().as_slice(),
+            std::slice::from_ref(owner_dir),
             "{what}: the owner's run.lock is probed once, non-blocking; a retry loop around a \
              held lock is a census that waits on a live neighbour"
         );
@@ -323,9 +323,9 @@ pub(super) fn the_stable_prefix_barrier_refuses_each_of_its_four_predicates_inde
 
     let mut moved = healthy();
     moved.second = PrefixBytes::of(LONGER);
-    let message = refusal(
-        &StablePrefixBarrier::establish(synced, &moved, &replayed()).expect_err("boundary moved"),
-    );
+    let error =
+        StablePrefixBarrier::establish(synced, &moved, &replayed()).expect_err("boundary moved");
+    let message = refusal(&error);
     assert!(
         message.contains("bytes AND boundary unchanged"),
         "{message}"
@@ -337,36 +337,33 @@ pub(super) fn the_stable_prefix_barrier_refuses_each_of_its_four_predicates_inde
         len: measured.len,
         sha256: LONGER_SHA.to_owned(),
     };
-    let message = refusal(
-        &StablePrefixBarrier::establish(synced, &rewritten, &replayed())
-            .expect_err("bytes changed under a stable boundary"),
-    );
+    let error = StablePrefixBarrier::establish(synced, &rewritten, &replayed())
+        .expect_err("bytes changed under a stable boundary");
+    let message = refusal(&error);
     assert!(message.contains("proves the prefix stable"), "{message}");
     reasons.insert("bytes");
 
-    let message = refusal(
-        &StablePrefixBarrier::establish(
-            PrefixSync {
-                synced_len: measured.len - 1,
-            },
-            &healthy(),
-            &replayed(),
-        )
-        .expect_err("the prefix is not synced to its boundary"),
-    );
+    let error = StablePrefixBarrier::establish(
+        PrefixSync {
+            synced_len: measured.len - 1,
+        },
+        &healthy(),
+        &replayed(),
+    )
+    .expect_err("the prefix is not synced to its boundary");
+    let message = refusal(&error);
     assert!(message.contains("is not durable"), "{message}");
     reasons.insert("synced");
 
-    let message = refusal(
-        &StablePrefixBarrier::establish(
-            synced,
-            &healthy(),
-            &PrefixReplay {
-                replayed: PrefixBytes::of(LONGER),
-            },
-        )
-        .expect_err("the replay was of other bytes"),
-    );
+    let error = StablePrefixBarrier::establish(
+        synced,
+        &healthy(),
+        &PrefixReplay {
+            replayed: PrefixBytes::of(LONGER),
+        },
+    )
+    .expect_err("the replay was of other bytes");
+    let message = refusal(&error);
     assert!(message.contains("exactly the reread bytes"), "{message}");
     reasons.insert("replayed");
 

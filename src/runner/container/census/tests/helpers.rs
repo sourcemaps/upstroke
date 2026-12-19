@@ -253,9 +253,9 @@ pub(super) fn at(trace: &ContainerTrace, needle: &str) -> usize {
     })
 }
 
-pub(super) fn refusal(error: &UpstrokeError) -> String {
+pub(super) fn refusal(error: &UpstrokeError) -> &str {
     match error {
-        UpstrokeError::Refused { message } => message.clone(),
+        UpstrokeError::Refused { message } => message,
         other => panic!("expected a refusal, got {other:?}"),
     }
 }

@@ -326,14 +326,19 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
     for (path, source) in &container {
         let code = blank_comments(&production_region(source));
         for (index, _) in code.match_indices("\"views\"") {
-            let line = code[..index].matches('\n').count() + 1;
-            sites.push(path.clone());
+            let line = code
+                .get(..index)
+                .expect("a string match starts at a character boundary")
+                .matches('\n')
+                .count()
+                + 1;
+            sites.push(path.as_path());
             located.push(format!("{}:{line}", path.display()));
         }
     }
     assert_eq!(
         sites,
-        vec![PathBuf::from("runner/container/census.rs")],
+        [Path::new("runner/container/census.rs")],
         "the R19 view directory segment is declared in more than one production \
          site. `census::VIEWS_DIR` is the one definition and `exec::view_dir` \
          delegates to `census::view_path`; a second literal is a path that can \

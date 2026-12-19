@@ -1184,7 +1184,8 @@ fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect()
 
         let outcome = harness.census(&resume(RUN_A, INC_1));
         if refuses {
-            let message = refusal(&outcome.expect_err("refused"));
+            let error = outcome.expect_err("refused");
+            let message = refusal(&error);
             assert!(message.contains("own incarnation"), "[{tag}] {message}");
             assert!(
                 message.contains("cannot exist at census time"),
@@ -1772,14 +1773,21 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
             return;
         }
     };
+    let mut image_errors = Vec::new();
     let image = ["alpine:3.20", "busybox:latest", "debian:stable-slim"]
         .into_iter()
-        .find_map(|reference| {
-            docker
-                .image_by_reference(reference)
-                .unwrap_or_else(|error| panic!("look up Docker fixture image {reference}: {error}"))
+        .find_map(|reference| match docker.image_by_reference(reference) {
+            Ok(image) => image,
+            Err(error) => {
+                image_errors.push(format!("{reference}: {error}"));
+                None
+            }
         });
     let Some(image) = image else {
+        assert!(
+            image_errors.is_empty(),
+            "Docker fixture image lookup failures: {image_errors:?}"
+        );
         assert!(
             std::env::var_os(crate::runner::container::fake::REQUIRE_DOCKER).is_none(),
             "UPSTROKE_REQUIRE_DOCKER is set and the runtime holds none of the images these \
@@ -1861,22 +1869,33 @@ fn real_docker_census_reclaims_a_dead_owner_and_spares_a_live_one() {
         Ok((complete, live_state, dead_state))
     };
     let outcome = run();
+    let cleanup = |name: &ContainerName| -> Result<(), String> {
+        let view = DisposableDirView::new(ContainerTrace::off());
+        let mut hooks = RecordingHooks::new(ContainerTrace::off());
+        crate::runner::container::reclaim(
+            &mut hooks,
+            docker.as_ref(),
+            &view,
+            root,
+            name,
+            Some(&view_path(root, name)),
+        )
+        .map_err(|error| format!("reclaim Docker fixture {name}: {error}"))?;
+        for _ in 0..TERMINATION_OBSERVATIONS {
+            let state = docker
+                .observe(name.as_str(), QuestionBound::Runtime)
+                .map_err(|error| format!("observe Docker fixture {name} after reclaim: {error}"))?;
+            if state == Liveness::Gone {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "Docker fixture {name} remained after {TERMINATION_OBSERVATIONS} observations"
+        ))
+    };
     let cleanup_failures: Vec<_> = [&live_name, &dead_name]
         .into_iter()
-        .filter_map(|name| {
-            let view = DisposableDirView::new(ContainerTrace::off());
-            let mut hooks = RecordingHooks::new(ContainerTrace::off());
-            crate::runner::container::reclaim(
-                &mut hooks,
-                docker.as_ref(),
-                &view,
-                root,
-                name,
-                Some(&view_path(root, name)),
-            )
-            .err()
-            .map(|error| format!("{name}: {error}"))
-        })
+        .filter_map(|name| cleanup(name).err())
         .collect();
     let (complete, live_still_there, dead_gone) = outcome.unwrap_or_else(|error| {
         panic!("{error}. Docker fixture cleanup failures: {cleanup_failures:?}")
@@ -2121,8 +2140,8 @@ fn a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachabl
             );
             assert!(complete.report().reclaimed.is_empty(), "[{what}]");
         } else {
-            let message =
-                refusal(&outcome.expect_err("a runtime that answered and would not list"));
+            let error = outcome.expect_err("a runtime that answered and would not list");
+            let message = refusal(&error);
             assert!(
                 message.contains("reached and refused"),
                 "[{what}] {message}"
@@ -2142,11 +2161,10 @@ fn a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachabl
         harness
             .runtime
             .set_docker_stderr(RuntimeOp::ListByLabel, stderr);
-        let message = refusal(
-            &harness
-                .census(&fresh(INC_1))
-                .expect_err("an intent exists and the runtime did not list"),
-        );
+        let error = harness
+            .census(&fresh(INC_1))
+            .expect_err("an intent exists and the runtime did not list");
+        let message = refusal(&error);
         assert!(
             message.contains(stderr.split(':').next().unwrap_or(stderr)),
             "[{what}] the refusal must quote what the runtime said: {message}"

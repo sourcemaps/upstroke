@@ -101,7 +101,7 @@ pub(super) fn a_labeled_container_this_census_cannot_own_blocks_admission() {
         ),
     ];
 
-    let mut messages = BTreeSet::new();
+    let mut errors = Vec::new();
     for (what, name, withheld, needle) in cases {
         let harness = Harness::new(&format!("unownable-{}", what.replace('.', "-")));
         let mut labels = BTreeMap::new();
@@ -130,8 +130,9 @@ pub(super) fn a_labeled_container_this_census_cannot_own_blocks_admission() {
             harness.trace.sites().is_empty(),
             "{what}: the refusal came after an effect"
         );
-        messages.insert(message);
+        errors.push(error);
     }
+    let messages: BTreeSet<_> = errors.iter().map(refusal).collect();
     assert_eq!(
         messages.len(),
         4,
