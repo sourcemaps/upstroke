@@ -12,6 +12,8 @@ upstroke amend <run-id> <file> --dry-run              # whether the run would ad
 upstroke capacity [--refresh] [--scope machine|repo]  # all pools: remaining, resets, active strategy effect
 upstroke capacity --windows [--config <path>] [--pools <path>]
 upstroke capacity serve [--pools <path>] [--dir <path>] # Unix, stage 1 built: local capacity handler over a Unix socket
+upstroke capacity ask --work <token> --class <token> ((--candidate <agent:model> | --candidate-sha256 <agent:hex>)... | --agent <agent> (--model <model> | --model-sha256 <hex>)) [--expected-usd-micros <u64>] [--session <name> | --session-sha256 <hex>] [--socket <path> | --dir <path>] # Unix: request a capacity permit
+upstroke capacity close --grant <token> --outcome held|not-held|limited|not-started|unknown [--cost-usd-micros <u64>] [--input-tokens <u64>] [--output-tokens <u64>] [--cache-creation-input-tokens <u64>] [--cache-read-input-tokens <u64>] [--reasoning-output-tokens <u64>] [--session <name> | --session-sha256 <hex>] [--resets-at <rfc3339|epoch>] [--socket <path> | --dir <path>] # Unix: close a capacity grant
 upstroke export-decisions <run-id> [--format jsonl|csv] # landed 2026-08-12: local versioned attempt projection to stdout
 ```
 
@@ -185,11 +187,14 @@ safe (requiring `parent_uid == euid || parent_uid == 0` — refusing parents own
 unprivileged user even at `0755` or sticky `1777` — in addition to refusing world-writable
 non-sticky parents unconditionally and group-writable non-sticky parents when
 `parent_uid != euid || parent_gid != egid`, permitting Linux UPG `umask 0002` `0775` parents owned
-by the same effective user and group), ensures `<serve_dir>` is a real non-symlink directory owned
-by the effective user with exact mode `0700` (creating it atomically at `0700` when absent and
-never chmodding an existing directory), and re-verifies `<serve_dir>`'s actual kernel parent via
-`openat("..")` against both `(dev, ino)` equality and the same parent owner/mode rule (stage 1
-verifies only the immediate parent directory, not higher ancestors above it; §20). Permitting a
+by the same effective user and group), creates `<serve_dir>` atomically at `0700` when absent,
+opens it with `O_DIRECTORY | O_NOFOLLOW`, verifies that it is a real non-symlink directory owned by
+the effective user, re-verifies `<serve_dir>`'s actual kernel parent via `openat("..")` against
+both `(dev, ino)` equality and the same parent owner/mode rule (stage 1 verifies only the immediate
+parent directory, not higher ancestors above it; §20), and enforces exact mode `0700` — when a
+freshly created `<serve_dir>` inherits its parent's setgid bit (`2700`, with zero group/other
+bits), `serve` clears only that inherited setgid bit on the open directory descriptor to exact
+`0700` and re-stats it, while still never chmodding any pre-existing directory. Permitting a
 group-writable `0775` non-sticky parent owned by `(euid, egid)` assumes `egid` is a private user
 group; on hosts with a shared primary group (such as macOS `staff` with `umask 0002`), other members
 of `egid` who can traverse to `<parent>` could rename `<serve_dir>`, so operators on shared-group
@@ -197,7 +202,9 @@ hosts should keep `<parent>` mode `0755`/`0700` or sticky. It then acquires
 the single-instance advisory lock on `serve.lock`, replays the append-only `serve.log` (truncating
 an unterminated torn trailing line with a warning on stderr), and binds `serve.sock` (`0600`). At
 runtime it serves up to 64 concurrent connections (excess connections arriving while 64 are active
-are closed immediately with no reply), enforces a 5-second line read deadline (measured from the
+are closed immediately with no reply), bounds each `poll` wakeup to at most 64 `accept` calls
+before returning to check the shutdown self-pipe so `SIGINT`/`SIGTERM` remain responsive under a
+burst of connections, enforces a 5-second line read deadline (measured from the
 first byte of an incomplete line until its LF) and a 5-second reply write timeout (closing
 connections silently with no reply on timeout or EOF before LF, which clients treat as `Unreached`,
 §27), handles persistent non-`WouldBlock` `accept` errors (such as `EMFILE`/`ENFILE`) by emitting
@@ -214,6 +221,79 @@ serve directory, held `serve.lock`, overlong socket path, missing home directory
 corrupt or unfollowable `serve.log` replay, or fatal runtime append/sync error refuses with an
 `error:` line on stderr and exits `1`. On Windows (and other non-Unix targets), it refuses with a
 one-line `error:` message on stderr stating that Unix-only support is built and exits `1`.
+
+**`capacity ask` and `capacity close` (Unix client built; refused on Windows).** The CLI client
+subcommands for `capacity serve` are `upstroke capacity ask` and `upstroke capacity close`; like
+the read-only `capacity` report and unlike `capacity serve`, both are classed
+`CommandClass::ReadOnly` and conflict with top-level `capacity` flags (`--config`, `--pools`,
+`--refresh`, `--windows`, `--scope`). On Unix, both resolve the target socket in precedence order:
+explicit `--socket <PATH>`, else `--dir <PATH>` joined with `serve.sock`, else
+`~/.upstroke/capacity/serve/serve.sock` (`--socket` and `--dir` are mutually exclusive).
+
+`upstroke capacity ask` builds and validates a Protocol v1 `request` locally before touching any
+socket: `--work <TOKEN>` and `--class <TOKEN>` (Protocol v1 tokens), an optional integer-only
+`--expected-usd-micros <U64>` (`0..=1_000_000_000_000`), an optional `--session <NAME>` or
+mutually exclusive `--session-sha256 <HEX>` (64 lowercase hex digits; either requires exactly one
+candidate), and a required candidate specification in one of two mutually exclusive forms:
+(1) repeatable `--candidate <AGENT:MODEL>` and/or `--candidate-sha256 <AGENT:HEX>` (1 to 16
+candidates with unique exact `<AGENT>` tokens), preserving exact CLI argv interleaving order across
+both flags (order breaks ties only in the handler, §27) and splitting each value on the **first**
+`:` so arbitrary colons inside `<MODEL>` are preserved without escaping; or (2) single-candidate
+`--agent <AGENT>` paired with `--model <MODEL>` or `--model-sha256 <HEX>`, which also serves as the
+single-candidate escape hatch when a custom `<AGENT>` token itself contains `:`. Model and
+session text longer than 1,024 UTF-8 bytes is hashed to its SHA-256 form on the wire (§27).
+
+`upstroke capacity close` builds and validates a Protocol v1 `close` locally before touching any
+socket: `--grant <TOKEN>`, `--outcome` (`held`, `not-held`, `limited`, `not-started`, or
+`unknown`), an optional integer-only `--cost-usd-micros <U64>` (`0..=1_000_000_000_000`;
+grant-local increment, never a cumulative session total), five optional integer-only token-count
+flags (`--input-tokens`, `--output-tokens`, `--cache-creation-input-tokens`,
+`--cache-read-input-tokens`, `--reasoning-output-tokens`, each `0..=1_000_000_000_000`, with
+`--reasoning-output-tokens <= --output-tokens` enforced locally when both are given and `tokens`
+sent as `null` when all five are omitted), an optional `--session <NAME>` or mutually exclusive
+`--session-sha256 <HEX>` (text longer than 1,024 UTF-8 bytes hashed to SHA-256 on the wire; refused
+locally with exit `1` when `--outcome` is `not-started`), and an optional
+`--resets-at <RFC3339|EPOCH>` accepting non-empty all-ASCII-digit Unix epoch seconds (no signs,
+decimals, exponents, or whitespace) or an RFC 3339 timestamp whose UTC instant falls within
+`1970-01-01T00:00:00Z..=9999-12-31T23:59:59Z` (any RFC 3339 fractional seconds are dropped and
+timezone offsets converted to whole UTC seconds; leap seconds, whitespace padding, and out-of-range
+values are refused locally). Passing `--resets-at` with any non-`limited` outcome (`held`,
+`not-held`, `not-started`, or `unknown`) is refused locally with exit `1` strictly before opening
+any socket.
+
+On Unix, the client transport (`src/capacity_serve.rs`) validates the socket path (non-empty, no
+interior NUL, no trailing `/`, has parent directory and file name, and fits the platform's
+`sun_path` limit: 107 bytes on Linux, 103 on macOS), opens the socket's immediate parent directory
+with `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` and verifies via `fstat` that it is a real non-symlink
+directory owned by `euid` with no group, other, or special mode bits (`mode & 0o7077 == 0`,
+matching `serve`'s `0700` directory), runs `lstat` on the socket path to verify a non-symlink Unix
+domain socket owned by `euid` with no group or other permission bits (`mode & 0o077 == 0`),
+connects and immediately verifies the kernel-authenticated peer UID equals `euid` via `SO_PEERCRED`
+on Linux or `getpeereid` on macOS (other Unix targets return `Unreached::UnsupportedPlatform`),
+writes the line plus LF under a 5-second monotonic write deadline, half-closes the write side,
+reads one LF-terminated reply line up to 1,048,576 bytes (§27) under a 10-second monotonic read
+deadline, parses the Protocol v1 answer, and enforces strict response correlation (§27).
+
+Whenever a correlated Protocol v1 answer is received, stdout always carries that answer's single
+printable-ASCII JSON line followed by one LF (flushed), and nothing is written to stderr. Exit
+codes are deterministic: `0` for `Grant` (`ask`) or `Closed` (`close`); `3` for `Wait` (`ask`);
+`4` for `Deny` (`ask`, matching `work` or one of the five protocol reader refusal codes with
+`work: null`) or any valid parsed `CloseAnswer::Deny(_)` (`close`, since Protocol v1 close denies
+carry `work: null` and no `grant` field); `2` for Clap CLI usage/parse errors (missing required
+flags, unknown flags, invalid `--outcome`, non-`u64` integer values, or mutually exclusive flags);
+and `1` for local validation refusals, any `Unreached` failure (including handler not running,
+insecure socket or parent, peer-UID mismatch, timeout, silent close, protocol refusal, or
+uncorrelated reply), Windows/non-Unix refusal, or a reported stdout write or flush error. On local
+validation refusals, `Unreached`, and Windows refusals (which run after local request validation
+and state that Unix-only support is built and nothing was requested/closed), stdout stays empty and
+stderr carries a single `error:` line; on a reported stdout write or flush error, stdout may hold
+nothing, a partial line, all bytes except the trailing LF, or the complete line if flush fails
+(none of it is to be used), stderr carries an `error:` line, and exit is `1`. As with `--windows`
+above, exit `0` (or `3`/`4`) does not guarantee delivery on a broken descriptor: on Linux, Rust's
+`std::io::stdout()` treats a closed or read-only descriptor as written (`Ok`), so the command exits
+with the answer's status code (`0` on `Grant`/`Closed`, rather than `1`) having written nothing;
+callers should act on stdout only when it holds one whole Protocol v1 JSON line, and Protocol v1
+repeat idempotency (§27) makes re-sending the identical `ask` or `close` safe.
 
 `upstroke run --dry-run` executes everything except agents: parse, route, and print task → kind → chain (with source of each decision: config/annotation/override) → gates → pool + strategy effect, at zero spend. It exists from day one; it is both the config-iteration loop and the sales demo.
 
