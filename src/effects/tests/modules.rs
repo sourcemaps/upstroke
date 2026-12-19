@@ -5,8 +5,8 @@
 )]
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use super::super::{
     USED_GOVERNED_LINTS, blank_comments, blank_comments_and_strings, governed_allows,
@@ -229,13 +229,24 @@ pub(super) fn every_file_durability_barrier_in_a_funnel_module_goes_through_one_
 pub(super) fn check_view_census_module_inventory(
     src_root: &Path,
     expected: &BTreeSet<PathBuf>,
+    mut read_dir: impl FnMut(&Path) -> io::Result<fs::ReadDir>,
 ) -> Result<(), BTreeSet<PathBuf>> {
-    fn walk_rs(path: &Path, into: &mut Vec<PathBuf>) {
-        if path.is_dir() {
-            let entries = fs::read_dir(path)
-                .unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
+    fn walk_rs(
+        path: &Path,
+        into: &mut Vec<PathBuf>,
+        read_dir: &mut impl FnMut(&Path) -> io::Result<fs::ReadDir>,
+    ) {
+        let metadata =
+            fs::metadata(path).unwrap_or_else(|err| panic!("metadata {}: {err}", path.display()));
+        if metadata.is_dir() {
+            let entries =
+                read_dir(path).unwrap_or_else(|err| panic!("read_dir {}: {err}", path.display()));
             for entry in entries {
-                walk_rs(&entry.expect("container source entry").path(), into);
+                walk_rs(
+                    &entry.expect("container source entry").path(),
+                    into,
+                    read_dir,
+                );
             }
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             into.push(path.to_path_buf());
@@ -244,14 +255,14 @@ pub(super) fn check_view_census_module_inventory(
 
     let runner = src_root.join("runner");
     let mut raw_paths = Vec::new();
-    for entry in fs::read_dir(&runner).expect("read runner source directory") {
+    for entry in read_dir(&runner).expect("read runner source directory") {
         let entry = entry.expect("runner source entry");
         if entry
             .file_name()
             .as_encoded_bytes()
             .starts_with(b"container")
         {
-            walk_rs(&entry.path(), &mut raw_paths);
+            walk_rs(&entry.path(), &mut raw_paths, &mut read_dir);
         }
     }
     let modules: BTreeSet<_> = raw_paths
@@ -293,7 +304,9 @@ pub(super) fn the_view_directory_has_one_definition_in_the_tree() {
         PathBuf::from("runner/container/runtime.rs"),
         PathBuf::from("runner/container/view.rs"),
     ]);
-    if let Err(modules) = check_view_census_module_inventory(&src_root, &expected) {
+    if let Err(modules) =
+        check_view_census_module_inventory(&src_root, &expected, |path| fs::read_dir(path))
+    {
         panic!(
             "the container substrate's production modules moved; the seam this test \
              pins may no longer be inside the scanned set. Expected {expected:?}; scanned {modules:?}"

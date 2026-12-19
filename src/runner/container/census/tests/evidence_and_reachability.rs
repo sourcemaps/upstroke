@@ -69,7 +69,6 @@ pub(super) fn a_reachable_runtime_that_refuses_to_list_refuses_the_write_command
 }
 
 pub(super) fn a_labeled_container_this_census_cannot_own_blocks_admission() {
-    use crate::runner::container::runtime::DiscoveredContainer;
     use std::collections::BTreeMap;
 
     let owner = Owner::new(RUN_B, INC_1, REPO_KEY_A);
@@ -119,17 +118,9 @@ pub(super) fn a_labeled_container_this_census_cannot_own_blocks_admission() {
         if let Some(key) = withheld {
             labels.remove(key);
         }
-        let container = DiscoveredContainer {
-            name: name.to_owned(),
-            labels,
-        };
-        harness.runtime.seed_container(
-            &container.name,
-            container.labels.clone(),
-            IMAGE_ID,
-            IMAGE_ID,
-            Liveness::Running,
-        );
+        harness
+            .runtime
+            .seed_container(name, labels, IMAGE_ID, IMAGE_ID, Liveness::Running);
         let error = harness
             .census(&fresh(INC_2))
             .expect_err("an unownable labeled container blocks admission");

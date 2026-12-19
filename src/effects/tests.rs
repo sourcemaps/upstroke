@@ -2456,25 +2456,37 @@ fn the_view_directory_has_one_definition_in_the_tree() {
     let tree = scratch_dir("view-census-inventory");
     let src = tree.path();
     let runner = src.join("runner");
-    fs::create_dir(&runner).expect("runner fixture directory");
+    let container = runner.join("container");
+    let unrelated = runner.join("unrelated");
+    fs::create_dir_all(&container).expect("container fixture directory");
+    fs::create_dir(&unrelated).expect("unrelated fixture directory");
     fs::write(runner.join("container.rs"), "").expect("container fixture file");
-    fs::write(runner.join("unrelated.rs"), "").expect("unrelated runner fixture file");
+    fs::write(container.join("census.rs"), "").expect("nested container fixture file");
+    fs::write(unrelated.join("module.rs"), "").expect("unrelated runner fixture file");
 
-    let base_module = PathBuf::from("runner/container.rs");
-    let expected = BTreeSet::from([base_module.clone()]);
-    assert_eq!(
-        modules::check_view_census_module_inventory(src, &expected),
-        Ok(())
-    );
+    let check_inventory = |expected: &BTreeSet<PathBuf>| {
+        let mut opened = Vec::new();
+        let result = modules::check_view_census_module_inventory(src, expected, |path| {
+            opened.push(path.to_path_buf());
+            fs::read_dir(path)
+        });
+        assert_eq!(
+            opened.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+            [runner.as_path(), container.as_path()],
+            "the census should open the runner root and its container subtree"
+        );
+        result
+    };
+    let expected = BTreeSet::from([
+        PathBuf::from("runner/container.rs"),
+        PathBuf::from("runner/container/census.rs"),
+    ]);
+    assert_eq!(check_inventory(&expected), Ok(()));
 
     fs::write(runner.join("container_fixture.rs"), "").expect("extra container fixture file");
-    assert_eq!(
-        modules::check_view_census_module_inventory(src, &expected),
-        Err(BTreeSet::from([
-            base_module,
-            PathBuf::from("runner/container_fixture.rs"),
-        ]))
-    );
+    let mut actual = expected.clone();
+    actual.insert(PathBuf::from("runner/container_fixture.rs"));
+    assert_eq!(check_inventory(&expected), Err(actual));
 }
 
 #[test]
