@@ -277,7 +277,9 @@ fn the_census_learns_no_incarnation_from_the_owner_liveness_seam() {
         .census(&resume(RUN_A, INC_1))
         .expect("a census of a dead foreign owner");
 
-    assert_eq!(harness.liveness.asked(), vec![dead.run_dir.clone()]);
+    harness.liveness.with_probe_log(|log| {
+        assert_eq!(log, std::slice::from_ref(&dead.run_dir));
+    });
     let one_bit: bool = harness.liveness.is_running(&dead.run_dir);
     assert!(!one_bit);
 
@@ -563,11 +565,12 @@ fn same_run_resume_reclaims_earlier_incarnation_orphan() {
         Ownership::OwnRunEarlierIncarnation,
         "dead by construction: the run lock is exclusive and this process holds it"
     );
-    assert!(
-        harness.liveness.asked().is_empty(),
-        "arm (i) probed the lock of the run this process is itself driving: {:?}",
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.is_empty(),
+            "arm (i) probed the lock of the run this process is itself driving: {log:?}"
+        );
+    });
     assert!(!harness.holds(&orphan) && !harness.intent_exists(&orphan));
 
     assert!(
@@ -1313,11 +1316,13 @@ fn a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed() {
             },
             "[{tag}]"
         );
-        assert_eq!(
-            harness.liveness.asked(),
-            vec![owner.run_dir.clone()],
-            "[{tag}] arm (ii) reached without probing the owner's run.lock"
-        );
+        harness.liveness.with_probe_log(|log| {
+            assert_eq!(
+                log,
+                std::slice::from_ref(&owner.run_dir),
+                "[{tag}] arm (ii) reached without probing the owner's run.lock"
+            );
+        });
     }
 }
 
@@ -2009,8 +2014,8 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
     let lossy = PathBuf::from("/repo/a/.upstroke/runs/B");
     assert_ne!(real, lossy);
 
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real.clone());
-    harness.liveness.set_live(&real);
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
     let held = seed(
         &harness.root,
         &harness.runtime,
@@ -2030,17 +2035,17 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
     );
 
     let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    assert!(
-        harness.liveness.asked().contains(&real),
-        "the census never asked about the directory the owner actually locked: {:?}",
-        harness.liveness.asked()
-    );
-    assert!(
-        !harness.liveness.asked().contains(&lossy),
-        "the census probed `{}`, a different real directory, where there is no lock: {:?}",
-        lossy.display(),
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.contains(&live.run_dir),
+            "the census never asked about the directory the owner actually locked: {log:?}"
+        );
+        assert!(
+            !log.contains(&lossy),
+            "the census probed `{}`, a different real directory, where there is no lock: {log:?}",
+            lossy.display()
+        );
+    });
     assert!(
         complete.report().was_untouched(&held),
         "a live owner's container was reclaimed"
@@ -2057,8 +2062,8 @@ fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
 fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() {
     let mut harness = Harness::new("hostile-run-dir-label-only");
     let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real.clone());
-    harness.liveness.set_live(&real);
+    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
+    harness.liveness.set_live(&live.run_dir);
     let held = seed(
         &harness.root,
         &harness.runtime,
@@ -2069,11 +2074,13 @@ fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() 
     );
 
     let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    assert_eq!(
-        harness.liveness.asked(),
-        vec![real.clone()],
-        "the label half of discovery probed a different directory than the record half"
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert_eq!(
+            log,
+            std::slice::from_ref(&live.run_dir),
+            "the label half of discovery probed a different directory than the record half"
+        );
+    });
     assert!(complete.report().was_untouched(&held));
     assert_eq!(
         complete.report().untouched[0].discovered_by,
@@ -2347,11 +2354,12 @@ fn st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery(
         harness.intent_exists(&name),
         "the record was touched before the refusal"
     );
-    assert!(
-        harness.liveness.asked().is_empty(),
-        "an owner's lock was probed on behalf of a write command that refused: {:?}",
-        harness.liveness.asked()
-    );
+    harness.liveness.with_probe_log(|log| {
+        assert!(
+            log.is_empty(),
+            "an owner's lock was probed on behalf of a write command that refused: {log:?}"
+        );
+    });
 
     assert!(
         outcome.is_err(),

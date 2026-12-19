@@ -272,12 +272,13 @@ pub(super) fn a_run_directory_that_names_no_lock_blocks_admission_from_either_so
             harness.holds(&name),
             "[{tag}] labels: the census killed the container it could not classify"
         );
-        assert!(
-            harness.liveness.asked().is_empty(),
-            "[{tag}] labels: a lock was probed for a candidate whose owner directory is \
-             unreadable: {:?}",
-            harness.liveness.asked()
-        );
+        harness.liveness.with_probe_log(|log| {
+            assert!(
+                log.is_empty(),
+                "[{tag}] labels: a lock was probed for a candidate whose owner directory is \
+                 unreadable: {log:?}"
+            );
+        });
 
         let harness = Harness::new(&format!("unownable-run-dir-record-{tag}"));
         let mut record = owner.record(&shell_probe());

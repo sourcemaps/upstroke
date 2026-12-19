@@ -121,7 +121,7 @@ impl Owner {
 #[derive(Debug, Default)]
 pub(super) struct RecordingLiveness {
     live: BTreeSet<PathBuf>,
-    // OwnerLiveness takes shared, Sync probes. Serialize appends and snapshots of their log.
+    // OwnerLiveness takes shared, Sync probes. Serialize appends and reads of their log.
     asked: Mutex<Vec<PathBuf>>,
 }
 
@@ -134,11 +134,9 @@ impl RecordingLiveness {
         self.live.insert(run_dir.to_path_buf());
     }
 
-    pub(super) fn asked(&self) -> Vec<PathBuf> {
-        self.asked
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub(super) fn with_probe_log<T>(&self, inspect: impl FnOnce(&[PathBuf]) -> T) -> T {
+        let asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        inspect(&asked)
     }
 }
 

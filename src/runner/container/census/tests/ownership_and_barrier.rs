@@ -107,24 +107,26 @@ pub(super) fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnatio
     let mut seen = BTreeSet::new();
     let mut probes = 0;
     for (what, run_id, incarnation, run_dir, expected, probed) in &cells {
-        let before = liveness.asked().len();
+        let before = liveness.with_probe_log(<[PathBuf]>::len);
         let got = super::super::classify_ownership(&mine, run_id, incarnation, run_dir, &liveness);
         assert_eq!(got, *expected, "{what}");
-        let asked = liveness.asked().len() - before;
-        assert_eq!(
-            asked,
-            usize::from(*probed),
-            "{what}: the owner's lock was probed {asked} time(s) and the rule probes {}",
-            usize::from(*probed)
-        );
-        if *probed {
+        liveness.with_probe_log(|log| {
+            let asked = log.len() - before;
             assert_eq!(
-                liveness.asked().last(),
-                Some(&run_dir.to_path_buf()),
-                "{what}: arm (ii) probed a directory that is not the owner's"
+                asked,
+                usize::from(*probed),
+                "{what}: the owner's lock was probed {asked} time(s) and the rule probes {}",
+                usize::from(*probed)
             );
-            probes += 1;
-        }
+            if *probed {
+                assert_eq!(
+                    log.last().map(PathBuf::as_path),
+                    Some(*run_dir),
+                    "{what}: arm (ii) probed a directory that is not the owner's"
+                );
+            }
+        });
+        probes += usize::from(*probed);
         seen.insert(got);
     }
     assert_eq!(
@@ -137,7 +139,7 @@ pub(super) fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnatio
         Ownership::ALL.to_vec(),
         "the classifications the grid reaches are exactly the ones the enum declares"
     );
-    assert_eq!(liveness.asked().len(), probes);
+    assert_eq!(liveness.with_probe_log(<[PathBuf]>::len), probes);
 
     assert_eq!(
         Ownership::ALL
@@ -201,12 +203,13 @@ pub(super) fn the_liveness_rule_classifies_every_cell_of_owner_run_by_incarnatio
         own_incarnation_cells >= 4,
         "the grid must carry more than one cell naming this process's incarnation"
     );
-    assert_eq!(
-        fresh_liveness.asked().len(),
-        cells.len(),
-        "a fresh run's census left a candidate's owner lock unprobed: {:?}",
-        fresh_liveness.asked()
-    );
+    fresh_liveness.with_probe_log(|log| {
+        assert_eq!(
+            log.len(),
+            cells.len(),
+            "a fresh run's census left a candidate's owner lock unprobed: {log:?}"
+        );
+    });
 }
 
 pub(super) fn the_owner_lock_is_probed_exactly_once_per_candidate() {
@@ -226,12 +229,13 @@ pub(super) fn the_owner_lock_is_probed_exactly_once_per_candidate() {
             &liveness,
         );
         assert_eq!(got, expected, "{what}");
-        assert_eq!(
-            liveness.asked().as_slice(),
-            std::slice::from_ref(owner_dir),
-            "{what}: the owner's run.lock is probed once, non-blocking; a retry loop around a \
-             held lock is a census that waits on a live neighbour"
-        );
+        liveness.with_probe_log(|log| {
+            assert_eq!(
+                log,
+                std::slice::from_ref(owner_dir),
+                "{what}: a held lock must be probed exactly once without waiting"
+            );
+        });
     }
 }
 
@@ -282,12 +286,13 @@ pub(super) fn arm_two_gives_one_answer_whatever_the_incarnation_that_reaches_it(
         "four incarnations of a dead foreign owner, one answer"
     );
 
-    assert_eq!(
-        liveness.asked().len(),
-        8,
-        "a foreign candidate was classified without its owner's lock being probed: {:?}",
-        liveness.asked()
-    );
+    liveness.with_probe_log(|log| {
+        assert_eq!(
+            log.len(),
+            8,
+            "a foreign candidate was classified without its owner's lock being probed: {log:?}"
+        );
+    });
 }
 
 pub(super) fn the_stable_prefix_barrier_refuses_each_of_its_four_predicates_independently() {
