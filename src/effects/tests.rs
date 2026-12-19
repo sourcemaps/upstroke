@@ -3,36 +3,41 @@
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 #![forbid(clippy::disallowed_macros)]
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{OsStr, OsString};
+use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
-
 use super::census_domain::{CrateRoots, InventoryRefusal};
 use super::{
-    ALLOWLIST_TOML, CLIPPY_TOML, EFFECT_SITES_JSON, FUNNEL_MODULES_JSON, REGENERATE,
-    RESIDUE_CLASSES_JSON, USED_GOVERNED_LINTS, WRAPPERS_TOML, governed_allows, normalize_lint,
-    topology_modules_among,
+    CLIPPY_TOML, EFFECT_SITES_JSON, FUNNEL_MODULES_JSON, REGENERATE, RESIDUE_CLASSES_JSON,
 };
 use crate::rundir::scratch_tree::ScratchTree;
 use crate::topology::effects::{EffectSiteId, effect_sites, effect_sites_json};
 
+mod ci_cases;
 mod ci_workflow;
+mod crate_roots;
+mod crate_under_test;
 mod denylist;
+mod facade_fences;
 mod fences;
 mod macros;
 mod modules;
+mod records;
 mod tokens;
 
 use ci_workflow::host_unit_complaints;
-use denylist::{
-    ENGINE_FACADE, EngineModule, FACADE_ALLOW_OF_306, engine_module_tree, governed_lints_in_use,
-    items_beyond_declarations, recorded_allows,
+pub(crate) use crate_under_test::{CrateUnderTest, crate_under_test};
+use crate_under_test::{
+    dependency_arg, extern_dependencies, extern_upstroke_arg, has_arg_pair, scratch_dir,
 };
-use fences::file_level_denies;
+use denylist::FACADE_ALLOW_OF_306;
 use modules::is_the_literal_mod_tests_form;
+use records::{
+    Allowlist, AllowlistEntry, ClippyToml, ModuleClassification, Wrappers, allowlist, denylist,
+    denylist_from, repo_root, scanned_sources, wrappers, wrappers_from,
+};
 
 mod policy;
 
@@ -41,10 +46,6 @@ use policy::host_conditional_paths;
 mod classification;
 
 use classification::checks;
-
-pub(super) fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-}
 
 pub(in crate::effects) fn crate_roots() -> &'static CrateRoots {
     static ROOTS: std::sync::OnceLock<CrateRoots> = std::sync::OnceLock::new();
@@ -88,265 +89,14 @@ fn cargo_metadata_json(manifest: &Path) -> Result<String, InventoryRefusal> {
     })
 }
 
-pub(super) fn scanned_sources() -> Vec<(String, String)> {
-    fn walk(dir: &Path, into: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        let mut paths: Vec<PathBuf> = entries.map(|e| e.expect("entry").path()).collect();
-        paths.sort();
-        for path in paths {
-            if path.is_dir() {
-                walk(&path, into);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                into.push(path);
-            }
-        }
-    }
-    let root = repo_root();
-    let mut files = Vec::new();
-    walk(&root.join("src"), &mut files);
-    walk(&root.join("examples"), &mut files);
-    assert!(files.len() > 30, "the walk found the tree: {}", files.len());
-    files
-        .into_iter()
-        .map(|path| {
-            let relative = path
-                .strip_prefix(&root)
-                .expect("under the manifest")
-                .to_string_lossy()
-                .replace('\\', "/");
-            (relative, fs::read_to_string(&path).expect("read source"))
-        })
-        .collect()
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Allowlist {
-    #[serde(default)]
-    pub(super) funnel: Vec<AllowlistEntry>,
-    #[serde(default)]
-    pub(super) legacy: Vec<AllowlistEntry>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AllowlistEntry {
-    pub(super) path: String,
-    #[serde(default)]
-    pub(super) allows: Vec<String>,
-    #[serde(default)]
-    pub(super) expect_sites: usize,
-    #[serde(default)]
-    pub(super) absent: bool,
-    pub(super) packet: String,
-    #[serde(default)]
-    pub(super) review: String,
-    #[serde(default)]
-    pub(super) legacy_effect: String,
-    #[serde(default)]
-    pub(super) shrinks_when: String,
-}
-
-pub(super) fn allowlist() -> Allowlist {
-    let text =
-        fs::read_to_string(repo_root().join(ALLOWLIST_TOML)).expect("effects/allowlist.toml");
-    toml::from_str(&text).expect("the allowlist parses")
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ClippyToml {
-    #[serde(default, rename = "disallowed-methods")]
-    pub(super) disallowed_methods: Vec<DeniedPath>,
-    #[serde(default, rename = "disallowed-types")]
-    pub(super) disallowed_types: Vec<DeniedPath>,
-    #[serde(default, rename = "disallowed-macros")]
-    pub(super) disallowed_macros: Vec<DeniedPath>,
-    #[serde(default, rename = "allow-expect-in-tests")]
-    pub(super) allow_expect_in_tests: bool,
-    #[serde(default, rename = "allow-panic-in-tests")]
-    pub(super) allow_panic_in_tests: bool,
-    #[serde(default, rename = "allow-print-in-tests")]
-    pub(super) allow_print_in_tests: bool,
-}
-
 #[test]
 fn clippy_toml_turns_the_allowances_on_and_gives_unwrap_none() {
-    let clippy = denylist();
-    assert!(
-        clippy.allow_expect_in_tests,
-        "§7 allows .expect( with a message in tests"
-    );
-    assert!(
-        clippy.allow_panic_in_tests,
-        "§7 allows panic! in a test's own assertion helpers"
-    );
-    assert!(clippy.allow_print_in_tests, "§7 allows printing from tests");
-    let text = fs::read_to_string(repo_root().join(CLIPPY_TOML)).expect("clippy.toml");
-    assert!(
-        !text.contains("allow-unwrap-in-tests"),
-        "§7: .unwrap() has no allowance -- it is denied everywhere, tests included"
-    );
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct DeniedPath {
-    pub(super) path: String,
-    pub(super) reason: String,
-    #[serde(default, rename = "allow-invalid")]
-    pub(super) allow_invalid: bool,
-}
-
-impl ClippyToml {
-    pub(super) fn all(&self) -> impl Iterator<Item = &DeniedPath> {
-        self.disallowed_methods
-            .iter()
-            .chain(&self.disallowed_types)
-            .chain(&self.disallowed_macros)
-    }
-
-    fn paths(&self) -> BTreeSet<&str> {
-        self.all().map(|entry| entry.path.as_str()).collect()
-    }
-}
-
-pub(super) fn denylist() -> ClippyToml {
-    let text = fs::read_to_string(repo_root().join(CLIPPY_TOML)).expect("clippy.toml");
-    denylist_from(&text)
-}
-
-pub(super) fn denylist_from(text: &str) -> ClippyToml {
-    toml::from_str(text).expect("clippy.toml parses")
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Wrappers {
-    pub(super) module: Vec<ModuleClassification>,
-    pub(super) libc: LibcClassification,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct ModuleClassification {
-    pub(super) path: String,
-    pub(super) crate_path: String,
-    #[serde(default)]
-    pub(super) funnel: Vec<String>,
-    #[serde(default)]
-    pub(super) effectful: Vec<String>,
-    #[serde(default)]
-    pub(super) effectful_unnameable: Vec<String>,
-    #[serde(default)]
-    pub(super) effect_free: Vec<String>,
-    #[serde(default)]
-    pub(super) shared: BTreeMap<String, usize>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct LibcClassification {
-    pub(super) effect: Vec<String>,
-    pub(super) not_an_effect: Vec<String>,
-}
-
-pub(super) fn wrappers() -> Wrappers {
-    let text = fs::read_to_string(repo_root().join(WRAPPERS_TOML)).expect("effects/wrappers.toml");
-    wrappers_from(&text)
-}
-
-pub(super) fn wrappers_from(text: &str) -> Wrappers {
-    toml::from_str(text).expect("the wrapper classification parses")
+    records::clippy_toml_turns_the_allowances_on_and_gives_unwrap_none();
 }
 
 #[test]
 fn the_readiness_expectations_are_per_site_and_both_records_say_so() {
-    const READINESS: &str = "src/agent/proc/test_support/readiness.rs";
-    const LINT: &str = "clippy::disallowed_methods";
-    const SITES: usize = 6;
-    const DECISION: &str = "standards/02_standards_automated_baseline.md";
-    const SPELLED: [&str; 8] = [
-        "one", "two", "three", "four", "five", "six", "seven", "eight",
-    ];
-    let sites_in_words = SPELLED[SITES - 1];
-
-    let source = fs::read_to_string(repo_root().join(READINESS)).expect("the readiness module");
-
-    for lint in USED_GOVERNED_LINTS {
-        let level = if *lint == LINT { "deny" } else { "forbid" };
-        assert_eq!(
-            crate::effects::lint_levels::file_level_lint_state(&source, lint),
-            Some(level),
-            "{READINESS} must {level} `{lint}` at file-module level: `deny` for the one lint its \
-             per-site expectations narrow, where `forbid` is E0453 at each of them, and `forbid` \
-             for every other, which nothing in the file lowers"
-        );
-    }
-
-    let found = governed_allows(&source);
-    let per_site: Vec<&crate::effects::GovernedAllow> =
-        found.iter().filter(|allow| !allow.module_level).collect();
-    assert_eq!(
-        per_site.len(),
-        SITES,
-        "{READINESS} carries {} per-site governed attributes: {per_site:#?}",
-        per_site.len()
-    );
-    assert!(
-        found.len() == SITES,
-        "a governed attribute at module level is a file-scope allowance and this file has \
-         none: {found:#?}"
-    );
-    for allow in &per_site {
-        assert_eq!(allow.keywords, ["expect"], "{READINESS}:{}", allow.line);
-        assert_eq!(allow.written, [LINT], "{READINESS}:{}", allow.line);
-        assert!(allow.reasoned, "{READINESS}:{} has no reason", allow.line);
-    }
-    let indices: BTreeSet<usize> = (1..=SITES)
-        .filter(|index| source.contains(&format!("site {index} of {SITES}")))
-        .collect();
-    assert_eq!(
-        indices,
-        (1..=SITES).collect::<BTreeSet<usize>>(),
-        "each expectation's reason names which of the {SITES} sites it is"
-    );
-
-    let list = allowlist();
-    let row = list
-        .funnel
-        .iter()
-        .find(|entry| entry.path == READINESS)
-        .expect("the readiness row is in the funnel section");
-    assert_eq!(row.allows, vec![LINT.to_owned()]);
-    assert_eq!(row.expect_sites, SITES);
-
-    let phrase = format!("five distinct denied paths across {sites_in_words} sites");
-    let shouted = phrase.to_uppercase();
-    let allowlist_text =
-        fs::read_to_string(repo_root().join(ALLOWLIST_TOML)).expect("the allowlist");
-    for (record, text, needle) in [
-        (READINESS, source.as_str(), phrase.as_str()),
-        (ALLOWLIST_TOML, allowlist_text.as_str(), shouted.as_str()),
-    ] {
-        for spelling in [text.to_owned(), text.replace('\n', "\r\n")] {
-            assert!(
-                spelling.lines().any(|line| line.contains(needle)),
-                "{record} no longer states `{needle}` on a line of its own"
-            );
-        }
-        assert!(
-            text.contains(DECISION),
-            "{record} does not cite `{DECISION}`, which is what admits the placement"
-        );
-    }
-
-    assert!(
-        repo_root().join(DECISION).is_file(),
-        "`{DECISION}` is cited by both records and is not in the tree"
-    );
+    records::the_readiness_expectations_are_per_site_and_both_records_say_so();
 }
 
 #[test]
@@ -551,43 +301,6 @@ fn unresolved_paths(dir: &Path, tag: &str) -> BTreeSet<String> {
         .collect()
 }
 
-fn extern_dependencies(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
-    let mut best: BTreeMap<String, (std::time::SystemTime, PathBuf)> = BTreeMap::new();
-    let entries = dirs
-        .iter()
-        .filter_map(|dir| fs::read_dir(dir).ok())
-        .flatten();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(stem) = name
-            .strip_prefix("lib")
-            .and_then(|n| n.strip_suffix(".rlib"))
-        else {
-            continue;
-        };
-        let Some((crate_name, _)) = stem.rsplit_once('-') else {
-            continue;
-        };
-        if crate_name == "upstroke" {
-            continue;
-        }
-        let stamp = path
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .unwrap_or(std::time::UNIX_EPOCH);
-        let key = crate_name.replace('-', "_");
-        if best.get(&key).is_none_or(|(seen, _)| stamp >= *seen) {
-            best.insert(key, (stamp, path));
-        }
-    }
-    best.into_iter()
-        .map(|(name, (_, path))| (name, path))
-        .collect()
-}
-
 #[test]
 fn every_platform_conditional_denial_names_something_real() {
     denylist::every_platform_conditional_denial_names_something_real();
@@ -605,604 +318,130 @@ fn socket_denials_refuse_types_and_constructors() {
 
 #[test]
 fn the_topology_root_re_denies_every_lint_the_engine_facade_allows() {
-    // #306 (`PR7-WRAPPERS-EMPTY-DOMAIN`) put `#![allow(clippy::disallowed_methods)]`
-    // on `src/engine/mod.rs` so the v0.1 facade could call two conductor entry
-    // points denied by path. A lint level is scoped by the module tree, so
-    // that allow reached every module under `engine::topology` -- forty files,
-    // none writing an attribute of its own -- and the placement scan could not
-    // see it: `governed_allows` records what a file WRITES, and a child
-    // exempted by inheritance writes nothing. What stopped it was
-    // `#![deny(..)]` on `src/engine/topology.rs`, the one root every topology
-    // child descends from. The facade's allow is gone since 2026-09-20
-    // (`PR306-FACADE-INLINE-ESCAPE`: its entry points moved into the conductor
-    // modules, and `the_engine_facade_allows_no_governed_lint_and_refuses_both_escape_routes`
-    // holds that), and the root's deny stays: it is what keeps the topology
-    // closed against an allow written above it, by the facade again or by
-    // anything else, and an attribute somebody can delete is a weaker
-    // guarantee than the absence of an allow ever was. So this test holds it
-    // twice: lexically, from the two files, and executed, by compiling the
-    // same shape -- an ancestor with the allow #306 wrote, a topology root
-    // with this tree's deny, a child reaching one denied primitive per
-    // governed lint -- against the real denylist, beside the shape without
-    // the deny, which is what removing it would leave.
-    const FACADE: &str = "src/engine/mod.rs";
-    const TOPOLOGY_ROOT: &str = "src/engine/topology.rs";
-    const GOVERNED: [&str; 3] = [
-        "clippy::disallowed_methods",
-        "clippy::disallowed_types",
-        "clippy::disallowed_macros",
-    ];
-    const MODELLED_ANCESTOR_ALLOW: [&str; 1] = ["clippy::disallowed_methods"];
-
-    let facade = fs::read_to_string(repo_root().join(FACADE)).expect(FACADE);
-    let written_by_the_facade: BTreeSet<String> = governed_allows(&facade)
-        .iter()
-        .flat_map(|allow| allow.lints.iter().cloned())
-        .collect();
-    let allowed: BTreeSet<String> = MODELLED_ANCESTOR_ALLOW
-        .iter()
-        .filter_map(|lint| normalize_lint(lint))
-        .map(str::to_owned)
-        .collect();
-    assert!(
-        written_by_the_facade.is_subset(&allowed),
-        "{FACADE} allows {written_by_the_facade:?}, which is more than the ancestor allow this \
-         test models ({allowed:?}); the fixtures below would no longer show what the topology \
-         root's deny is held against"
-    );
-
-    let topology = fs::read_to_string(repo_root().join(TOPOLOGY_ROOT)).expect(TOPOLOGY_ROOT);
-    let denied: Vec<&str> = GOVERNED
-        .iter()
-        .copied()
-        .filter(|lint| file_level_denies(&topology, lint))
-        .collect();
-    assert_eq!(
-        denied, GOVERNED,
-        "{TOPOLOGY_ROOT} no longer denies every governed lint at file level, so every module \
-         under `engine::topology` inherits whatever a module above it allows -- as it inherited \
-         {FACADE}'s allow on #306 -- and the placement scan cannot see it \
-         (`PR7-WRAPPERS-EMPTY-DOMAIN`)"
-    );
-    let mut children = 0;
-    for (path, source) in scanned_sources() {
-        if !path.starts_with("src/engine/topology/") {
-            continue;
-        }
-        children += 1;
-        assert!(
-            governed_allows(&source).is_empty(),
-            "{path} allows a governed lint below the topology root's deny; that deny is the \
-             guarantee this test holds and a child's allow re-opens it"
-        );
-    }
-    assert!(children > 30, "only {children} topology children scanned");
-
+    let denied = facade_fences::assert_topology_root_source_fence();
     let tree = scratch_dir("facade");
     let scratch = tree.path();
     fs::write(
         scratch.join("facade-child.rs"),
-        "pub fn probe(p: &std::path::Path) -> bool {\n\
-         \x20   let _ = upstroke::util::write_text(p, \"x\");\n\
-         \x20   println!(\"{}\", p.display());\n\
-         \x20   p.exists()\n\
-         }\n\
-         pub fn takes(_command: std::process::Command) {}\n",
+        facade_fences::TOPOLOGY_CHILD_FIXTURE,
     )
     .expect("the child fixture");
     fs::write(
         scratch.join("facade-topology-open.rs"),
-        "#[path = \"facade-child.rs\"]\npub mod child;\n",
+        facade_fences::TOPOLOGY_OPEN_FIXTURE,
     )
     .expect("the open topology fixture");
     fs::write(
         scratch.join("facade-topology-denying.rs"),
-        format!(
-            "#![deny({})]\n#[path = \"facade-child.rs\"]\npub mod child;\n",
-            denied.join(", ")
-        ),
+        facade_fences::topology_denying_fixture(&denied),
     )
     .expect("the denying topology fixture");
-    let facade_allow = format!("#![allow({})]\n", MODELLED_ANCESTOR_ALLOW.join(", "));
-    let root = |allow: &str, topology_file: &str| {
-        format!(
-            "{allow}#[path = \"{topology_file}\"]\npub mod topology;\n\
-             pub fn conductor(p: &std::path::Path) {{\n\
-             \x20   let _ = upstroke::util::write_json(p, &1_u8);\n\
-             }}\n"
-        )
-    };
-    let codes = |diagnostics: &[(String, String)]| -> Vec<String> {
-        let mut codes: Vec<String> = diagnostics.iter().map(|(code, _)| code.clone()).collect();
-        codes.sort();
-        codes
-    };
-    let naming = |diagnostics: &[(String, String)], needle: &str| -> usize {
-        diagnostics
-            .iter()
-            .filter(|(_, message)| message.contains(needle))
-            .count()
-    };
+    let facade_allow = facade_fences::topology_facade_allow();
 
-    // No attribute anywhere: all four reaches are refused, so the fixture
-    // sees everything the two shapes below can hide.
-    let (ok, control) = lint_fixture(
+    let (control_ok, control) = lint_fixture(
         scratch,
         "facade_control",
-        &root("", "facade-topology-open.rs"),
+        &facade_fences::topology_root_source("", "facade-topology-open.rs"),
     );
-    assert!(
-        ok,
-        "the control shape must compile with warnings only: {control:#?}"
-    );
-    assert_eq!(
-        codes(&control),
-        vec![
-            "clippy::disallowed_macros",
-            "clippy::disallowed_methods",
-            "clippy::disallowed_methods",
-            "clippy::disallowed_types",
-        ],
-        "{control:#?}"
-    );
-    assert_eq!(
-        naming(&control, "upstroke::util::write_json"),
-        1,
-        "{control:#?}"
-    );
-    assert_eq!(
-        naming(&control, "upstroke::util::write_text"),
-        1,
-        "{control:#?}"
-    );
-
-    // An ancestor's allow with nothing below it: the child's reach into a
-    // denied wrapper goes unrefused, and no file wrote the allow that let it.
-    let (ok, inherited) = lint_fixture(
+    let (inherited_ok, inherited) = lint_fixture(
         scratch,
         "facade_inherit",
-        &root(&facade_allow, "facade-topology-open.rs"),
+        &facade_fences::topology_root_source(&facade_allow, "facade-topology-open.rs"),
     );
-    assert!(
-        ok,
-        "the inherited shape must compile with warnings only: {inherited:#?}"
-    );
-    assert_eq!(
-        codes(&inherited),
-        vec!["clippy::disallowed_macros", "clippy::disallowed_types"],
-        "a module-level allow on an ancestor did not reach the topology child, so the deny \
-         this test holds guards nothing: {inherited:#?}"
-    );
-    assert_eq!(
-        naming(&inherited, "upstroke::util::write_text"),
-        0,
-        "{inherited:#?}"
-    );
-
-    // This tree's root under that ancestor: the root's deny makes the child's
-    // three reaches build errors again, and the ancestor's own call stays
-    // under the allow it wrote.
-    let (ok, tree) = lint_fixture(
+    let (tree_ok, tree) = lint_fixture(
         scratch,
         "facade_tree",
-        &root(&facade_allow, "facade-topology-denying.rs"),
+        &facade_fences::topology_root_source(&facade_allow, "facade-topology-denying.rs"),
     );
-    assert!(
-        !ok,
-        "the topology root's deny must make the child's reach a build error: {tree:#?}"
-    );
-    assert_eq!(
-        codes(&tree),
-        vec![
-            "clippy::disallowed_macros",
-            "clippy::disallowed_methods",
-            "clippy::disallowed_types",
-        ],
-        "{tree:#?}"
-    );
-    assert_eq!(
-        naming(&tree, "upstroke::util::write_text"),
-        1,
-        "the topology child reached a denied wrapper under an ancestor's allow and was not \
-         refused: {tree:#?}"
-    );
-    assert_eq!(
-        naming(&tree, "upstroke::util::write_json"),
-        0,
-        "the ancestor's own call is what its allow is for: {tree:#?}"
+    facade_fences::assert_topology_root_compiled_outcomes(
+        (control_ok, &control),
+        (inherited_ok, &inherited),
+        (tree_ok, &tree),
     );
 }
 
 #[test]
 fn every_child_the_engine_facade_declares_re_denies_or_records_what_it_inherits() {
-    // #306, round 3 (`PR306-FACADE-ALLOW-ESCAPES-TO-SIBLINGS`): the guard
-    // above holds the deny on `src/engine/topology.rs` and walks only the
-    // files under it. `src/engine/mod.rs` declares nine other children, and a
-    // lint level inherits into each of them just the same: when the facade
-    // allowed `disallowed_methods`, `assembly`, `classify`, `options`,
-    // `preflight` and `report` wrote no attribute, so they inherited the
-    // allow, the placement scan recorded nothing, and the third review proved
-    // it -- a `pub(super) fn` in `engine/assembly.rs` calling `std::fs::write`,
-    // referenced from a production body of `engine::topology::integrate`,
-    // passed clippy and the whole suite. So the boundary is walked from the
-    // facade's own `mod` declarations, recursively, never from a list
-    // (`engine_module_tree`): every module carries forward the allows in
-    // effect at its parent, and for each lint it inherits it must deny that
-    // lint at file level or write its own module-level allow that
-    // `effects/allowlist.toml` records. The facade's allow is gone since
-    // 2026-09-20, and the fences #306 wrote are held anyway, whatever the
-    // facade writes: a module the facade declares itself states its own level
-    // -- the whole three-lint fence the topology root wrote first, or a
-    // recorded allow of its own -- so that the day an allow is written above
-    // them again, by anyone, it reaches nothing. Then the review's witness is
-    // compiled: an ancestor with the allow #306 wrote, a sibling reaching
-    // `std::fs::write`, a denying topology module referencing the sibling --
-    // open, the reach is unreported and the crate builds; fenced with the
-    // attribute the children write, it is a build error again.
-    const FACADE: &str = ENGINE_FACADE;
-    const GOVERNED: [&str; 3] = [
-        "clippy::disallowed_methods",
-        "clippy::disallowed_types",
-        "clippy::disallowed_macros",
-    ];
-    const SIBLING: &str = "pub(crate) fn r2_unrecorded_inherited_effect(\n\
-         \x20   p: &std::path::Path,\n\
-         ) -> std::io::Result<()> {\n\
-         \x20   std::fs::write(p, b\"r2 effect\")\n\
-         }\n";
+    facade_fences::assert_engine_facade_children_source_fences();
 
-    let governed = governed_lints_in_use();
-    let list = allowlist();
-    let recorded = recorded_allows(&list);
-
-    let tree = engine_module_tree();
-    let mut fenced: Vec<&str> = Vec::new();
-    let mut recording: Vec<&str> = Vec::new();
-    for module in &tree {
-        let EngineModule {
-            path,
-            parent,
-            inherited,
-            own,
-            denied,
-            ..
-        } = module;
-        let rows = recorded.get(path.as_str());
-        for lint in inherited {
-            let records = own.contains(lint) && rows.is_some_and(|allows| allows.contains(lint));
-            assert!(
-                denied.contains(lint) || records,
-                "{path}, declared by {parent}, neither denies `{lint}` at file level nor records its \
-                 own allow of it in {ALLOWLIST_TOML}, so it is exempt by inheritance from {parent}'s \
-                 allow and the placement scan cannot see it -- the third review's sibling witness \
-                 (`PR306-FACADE-ALLOW-ESCAPES-TO-SIBLINGS`, #306); it writes {own:?} and the \
-                 allowlist records {rows:?}"
-            );
-        }
-        let declared_by_the_facade = parent == FACADE;
-        if inherited.is_empty() && !declared_by_the_facade {
-            continue;
-        }
-        if own.is_empty() {
-            assert_eq!(
-                denied, &governed,
-                "{path}, declared by {parent}, writes no allow of its own, so it must carry the \
-                 whole fence `src/engine/topology.rs` wrote first -- every governed lint denied at \
-                 file level -- whether or not {parent} allows anything today: it inherits \
-                 {inherited:?}, and a module that leans on its parent's level is exempt the day \
-                 that level changes, which is what #306 did to it"
-            );
-            fenced.push(path);
-        } else {
-            assert!(
-                rows.is_some_and(|allows| own.is_subset(allows)),
-                "{path}, declared by {parent}, writes {own:?} and {ALLOWLIST_TOML} records {rows:?}"
-            );
-            recording.push(path);
-        }
-    }
-    assert!(
-        tree.len() > 40,
-        "only {} modules walked from {FACADE}: {:?}",
-        tree.len(),
-        tree.iter().map(|module| &module.path).collect::<Vec<_>>()
-    );
-    assert!(
-        fenced.len() > 1 && recording.len() > 1,
-        "the walk from {FACADE} found {fenced:?} fenced and {recording:?} recording, which is not \
-         the tree this guard was written against"
-    );
-
-    // The review's witness, compiled: a sibling reaching `std::fs::write`, a
-    // topology module carrying the root's deny and referencing the sibling,
-    // and an ancestor allowing what this tree's facade allowed on #306.
     let tree = scratch_dir("siblings");
     let scratch = tree.path();
-    let fence = format!("#![deny({})]\n", GOVERNED.join(", "));
-    fs::write(scratch.join("sibling-open.rs"), SIBLING).expect("the open sibling fixture");
+    let fence = facade_fences::sibling_fence();
+    fs::write(
+        scratch.join("sibling-open.rs"),
+        facade_fences::SIBLING_FIXTURE,
+    )
+    .expect("the open sibling fixture");
     fs::write(
         scratch.join("sibling-fenced.rs"),
-        format!("{fence}{SIBLING}"),
+        format!("{fence}{}", facade_fences::SIBLING_FIXTURE),
     )
     .expect("the fenced sibling fixture");
     fs::write(
         scratch.join("sibling-topology.rs"),
-        format!(
-            "{fence}pub fn park(p: &std::path::Path) -> bool {{\n\
-             \x20   crate::sibling::r2_unrecorded_inherited_effect(p).is_ok()\n\
-             }}\n"
-        ),
+        facade_fences::sibling_topology_fixture(),
     )
     .expect("the topology fixture");
-    let facade_allow = FACADE_ALLOW_OF_306;
-    let root_of = |allow: &str, sibling: &str| {
-        format!(
-            "{allow}#[path = \"{sibling}\"]\nmod sibling;\n\
-             #[path = \"sibling-topology.rs\"]\npub mod topology;\n\
-             pub fn conductor(p: &std::path::Path) {{\n\
-             \x20   let _ = upstroke::util::write_json(p, &1_u8);\n\
-             }}\n"
-        )
-    };
-    let codes = |diagnostics: &[(String, String)]| -> Vec<String> {
-        let mut codes: Vec<String> = diagnostics.iter().map(|(code, _)| code.clone()).collect();
-        codes.sort();
-        codes
-    };
-    let naming = |diagnostics: &[(String, String)], needle: &str| -> usize {
-        diagnostics
-            .iter()
-            .filter(|(_, message)| message.contains(needle))
-            .count()
-    };
 
-    // No attribute anywhere: the sibling's reach and the facade's own are
-    // both reported, so the fixture sees what the two shapes below can hide.
-    let (ok, control) = lint_fixture(scratch, "siblings_control", &root_of("", "sibling-open.rs"));
-    assert!(
-        ok,
-        "the control shape must compile with warnings only: {control:#?}"
+    let (control_ok, control) = lint_fixture(
+        scratch,
+        "siblings_control",
+        &facade_fences::sibling_root_source("", "sibling-open.rs"),
     );
-    assert_eq!(
-        codes(&control),
-        vec!["clippy::disallowed_methods", "clippy::disallowed_methods"],
-        "{control:#?}"
-    );
-    assert_eq!(naming(&control, "std::fs::write"), 1, "{control:#?}");
-    assert_eq!(
-        naming(&control, "upstroke::util::write_json"),
-        1,
-        "{control:#?}"
-    );
-
-    // The allow #306 wrote over an open sibling, the topology root denying: the
-    // sibling's reach goes unreported, the crate builds, and no file wrote the
-    // allow that let it -- the hole the third review executed.
-    let (ok, hole) = lint_fixture(
+    let (hole_ok, hole) = lint_fixture(
         scratch,
         "siblings_inherited",
-        &root_of(facade_allow, "sibling-open.rs"),
+        &facade_fences::sibling_root_source(FACADE_ALLOW_OF_306, "sibling-open.rs"),
     );
-    assert!(
-        ok,
-        "the inherited shape must compile with warnings only: {hole:#?}"
-    );
-    assert!(
-        hole.is_empty(),
-        "an allow above the open sibling did not reach it, so the fence this test holds guards \
-         nothing: {hole:#?}"
-    );
-
-    // The same ancestor over this tree's sibling: it carries the fence the
-    // children write, its reach is a build error again, and the ancestor's own
-    // call stays under the allow it wrote.
-    let (ok, tree) = lint_fixture(
+    let (tree_ok, tree) = lint_fixture(
         scratch,
         "siblings_fenced",
-        &root_of(facade_allow, "sibling-fenced.rs"),
+        &facade_fences::sibling_root_source(FACADE_ALLOW_OF_306, "sibling-fenced.rs"),
     );
-    assert!(
-        !ok,
-        "the sibling's fence must make its reach a build error: {tree:#?}"
-    );
-    assert_eq!(
-        codes(&tree),
-        vec!["clippy::disallowed_methods"],
-        "{tree:#?}"
-    );
-    assert_eq!(
-        naming(&tree, "std::fs::write"),
-        1,
-        "the sibling reached a denied primitive under an ancestor's allow and was not refused: \
-         {tree:#?}"
-    );
-    assert_eq!(
-        naming(&tree, "upstroke::util::write_json"),
-        0,
-        "the ancestor's own call is what its allow is for: {tree:#?}"
+    facade_fences::assert_engine_facade_sibling_outcomes(
+        (control_ok, &control),
+        (hole_ok, &hole),
+        (tree_ok, &tree),
     );
 }
 
 #[test]
 fn the_engine_facade_allows_no_governed_lint_and_refuses_both_escape_routes() {
-    use crate::effects::lint_levels::leading_inner_attributes;
-
-    const INLINE_ROUTE: &str = "mod r3_inline_child {\n\
-         \x20   pub(super) fn r3_inline_inherited_effect(\n\
-         \x20       p: &std::path::Path,\n\
-         \x20   ) -> std::io::Result<()> {\n\
-         \x20       std::fs::write(p, b\"r3 inline effect\")\n\
-         \x20   }\n\
-         }\n";
-    const DIRECT_ROUTE: &str = "fn r3_unclassified_facade_effect(\n\
-         \x20   p: &std::path::Path,\n\
-         ) -> std::io::Result<()> {\n\
-         \x20   std::fs::write(p, b\"r3 facade effect\")\n\
-         }\n";
-
-    let governed = governed_lints_in_use();
-    let tree = engine_module_tree();
-    let by_path: BTreeMap<&str, &EngineModule> = tree
-        .iter()
-        .map(|module| (module.path.as_str(), module))
-        .collect();
-
-    let mut above_topology: BTreeSet<&str> = BTreeSet::new();
-    let mut topology_modules = 0;
-    for module in &tree {
-        if topology_modules_among(&[module.path.as_str()]).is_empty() {
-            continue;
-        }
-        topology_modules += 1;
-        let mut at = module.parent.as_str();
-        while let Some(parent) = by_path.get(at) {
-            above_topology.insert(at);
-            at = parent.parent.as_str();
-        }
-    }
-    assert!(
-        topology_modules > 30,
-        "only {topology_modules} topology modules were walked from {ENGINE_FACADE}"
-    );
-    assert!(
-        above_topology.contains(ENGINE_FACADE)
-            && above_topology
-                .iter()
-                .any(|path| topology_modules_among(&[*path]).is_empty()),
-        "the walk found no module outside the topology that a topology module descends from, \
-         which is the one thing this test exists to hold: {above_topology:?}"
-    );
-    for path in &above_topology {
-        let module = by_path.get(path).expect("a walked module");
-        let written = governed_allows(&module.source);
-        assert!(
-            written.is_empty(),
-            "{path} writes an allow of a governed lint, and a topology module descends from it. \
-             Everything in that file -- a private fn, an inline `mod x {{ .. }}` at any depth -- is \
-             visible to that topology module and covered by the allow, and nothing classifies \
-             it: the two routes the fourth review of #306 executed \
-             (`PR306-FACADE-INLINE-ESCAPE`). Move what needs the allow into a module that may \
-             carry one; found {written:#?}"
-        );
-        assert!(
-            module.in_effect().is_empty(),
-            "{path} has {:?} allowed in effect by inheritance from {}, and a topology module \
-             descends from it",
-            module.in_effect(),
-            module.parent
-        );
-    }
-    for path in &above_topology {
-        if !topology_modules_among(&[*path]).is_empty() {
-            continue;
-        }
-        let module = by_path.get(path).expect("a walked module");
-        let beyond = items_beyond_declarations(&module.source);
-        assert!(
-            beyond.is_empty(),
-            "{path} holds something other than its leading attributes, `mod x;` declarations and \
-             `use` re-exports, and a topology module descends from it. Whatever it holds is \
-             visible to that topology module; an inline module, a function, a macro or an \
-             `include!` can carry an allow that no scan of this file reads -- the review of \
-             409a6138 brought one in through `include!` and one through a macro that substitutes \
-             `mod` and `allow` (`PR309-FACADE-EXPANSION-ESCAPE`). Put it in a module this one \
-             declares; found (line, item): {beyond:#?}"
-        );
-    }
-    let facade = by_path
-        .get(ENGINE_FACADE)
-        .expect("the walk starts at the facade");
-    assert_eq!(
-        facade.denied, governed,
-        "{ENGINE_FACADE} no longer denies every governed lint at file level. No walked module \
-         stands above it, so without that deny its level -- and the level of every inline module \
-         and item in it -- is whatever the crate root and the command line say"
-    );
+    let header = facade_fences::assert_engine_facade_source_fences();
 
     let tree = scratch_dir("routes");
     let scratch = tree.path();
-    let fence = format!("#![deny({})]\n", USED_GOVERNED_LINTS.join(", "));
-    let header = leading_inner_attributes(&facade.source);
-    assert!(
-        header.contains("#![deny("),
-        "the facade's leading attributes were read as {header:?}, which carries no deny; the \
-         compiled shape below would not be this tree's"
-    );
-    let routes = [
-        (
-            "inline",
-            INLINE_ROUTE,
-            "crate::r3_inline_child::r3_inline_inherited_effect",
-        ),
-        (
-            "direct",
-            DIRECT_ROUTE,
-            "crate::r3_unclassified_facade_effect",
-        ),
-    ];
-    for (route, held_by_the_facade, reach) in routes {
+    for (route, held_by_the_facade, reach) in facade_fences::ESCAPE_ROUTES {
         fs::write(
             scratch.join(format!("routes-topology-{route}.rs")),
-            format!(
-                "{fence}pub fn park(p: &std::path::Path) -> bool {{\n\
-                 \x20   {reach}(p).is_ok()\n\
-                 }}\n"
-            ),
+            facade_fences::escape_route_topology_fixture(reach),
         )
         .expect("the topology fixture");
-        let facade_of = |attributes: &str| {
-            format!(
-                "{attributes}\n{held_by_the_facade}\
-                 #[path = \"routes-topology-{route}.rs\"]\npub mod topology;\n"
-            )
-        };
-        let naming = |diagnostics: &[(String, String)]| -> usize {
-            diagnostics
-                .iter()
-                .filter(|(code, message)| {
-                    code == "clippy::disallowed_methods" && message.contains("std::fs::write")
-                })
-                .count()
-        };
 
-        let (ok, control) =
-            lint_fixture(scratch, &format!("routes_{route}_control"), &facade_of(""));
-        assert!(
-            ok,
-            "{route}: the control shape must compile with warnings only: {control:#?}"
+        let (control_ok, control) = lint_fixture(
+            scratch,
+            &format!("routes_{route}_control"),
+            &facade_fences::escape_route_facade_source("", held_by_the_facade, route),
         );
-        assert_eq!(
-            (control.len(), naming(&control)),
-            (1, 1),
-            "{route}: {control:#?}"
-        );
-
-        let (ok, hole) = lint_fixture(
+        let (hole_ok, hole) = lint_fixture(
             scratch,
             &format!("routes_{route}_under_the_allow_of_306"),
-            &facade_of(FACADE_ALLOW_OF_306),
+            &facade_fences::escape_route_facade_source(
+                FACADE_ALLOW_OF_306,
+                held_by_the_facade,
+                route,
+            ),
         );
-        assert!(
-            ok && hole.is_empty(),
-            "{route}: the allow #306 wrote on the facade did not cover what the facade holds, so \
-             the refusal below proves nothing: ok={ok} {hole:#?}"
-        );
-
-        let (ok, tree_shape) = lint_fixture(
+        let (tree_ok, tree_shape) = lint_fixture(
             scratch,
             &format!("routes_{route}_this_tree"),
-            &facade_of(header),
+            &facade_fences::escape_route_facade_source(&header, held_by_the_facade, route),
         );
-        assert!(
-            !ok,
-            "{route}: under {ENGINE_FACADE}'s own attributes the reach must be a build error, and \
-             the fixture built: {tree_shape:#?}"
-        );
-        assert_eq!(
-            (tree_shape.len(), naming(&tree_shape)),
-            (1, 1),
-            "{route}: a topology module reached `std::fs::write` through what the facade holds \
-             and was not refused for exactly that: {tree_shape:#?}"
+        facade_fences::assert_engine_facade_escape_route_outcomes(
+            route,
+            (control_ok, &control),
+            (hole_ok, &hole),
+            (tree_ok, &tree_shape),
         );
     }
 }
@@ -1506,8 +745,6 @@ fn no_repository_file_adds_a_host_unit_the_macos_cross_checks_cannot_reach() {
 
 #[test]
 fn no_repository_file_host_unit_check_names_each_host_unit() {
-    const PACKAGE: &str =
-        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n";
     let fixture = |tag: &str, manifest: &str, build_file: bool| -> ScratchTree {
         let tree = scratch_dir(tag);
         fs::write(tree.path().join("Cargo.toml"), manifest).expect("the fixture's manifest");
@@ -1517,83 +754,10 @@ fn no_repository_file_host_unit_check_names_each_host_unit() {
         }
         tree
     };
-    let cases: [(&str, String, bool, Option<&str>); 10] = [
-        ("host-unit-plain", PACKAGE.to_owned(), false, None),
-        (
-            "host-unit-build-file",
-            PACKAGE.to_owned(),
-            true,
-            Some("build.rs"),
-        ),
-        (
-            "host-unit-named-build",
-            format!("{PACKAGE}build = \"gen.rs\"\n"),
-            false,
-            Some("[package] build = \"gen.rs\""),
-        ),
-        (
-            "host-unit-build-disabled",
-            format!("{PACKAGE}build = false\n"),
-            true,
-            None,
-        ),
-        (
-            "host-unit-proc-macro",
-            format!("{PACKAGE}\n[lib]\nproc-macro = true\n"),
-            false,
-            Some("proc-macro"),
-        ),
-        (
-            "host-unit-proc-macro-underscore",
-            format!("{PACKAGE}\n[lib]\nproc_macro = true\n"),
-            false,
-            Some("proc_macro"),
-        ),
-        (
-            "host-unit-crate-type-proc-macro",
-            format!("{PACKAGE}\n[lib]\ncrate-type = [\"proc-macro\"]\n"),
-            false,
-            Some("crate-type"),
-        ),
-        (
-            "host-unit-crate-type-underscore-proc-macro",
-            format!("{PACKAGE}\n[lib]\ncrate_type = [\"proc-macro\"]\n"),
-            false,
-            Some("crate_type"),
-        ),
-        (
-            "host-unit-crate-type-library",
-            format!("{PACKAGE}\n[lib]\ncrate-type = [\"cdylib\", \"rlib\"]\n"),
-            false,
-            None,
-        ),
-        (
-            "host-unit-workspace",
-            format!("{PACKAGE}\n[workspace]\n"),
-            false,
-            Some("workspace"),
-        ),
-    ];
-    for (tag, manifest, build_file, cause) in cases {
+    for (tag, manifest, build_file, cause) in ci_cases::host_unit_cases() {
         let tree = fixture(tag, &manifest, build_file);
         let complaints = host_unit_complaints(tree.path());
-        match cause {
-            None => assert!(
-                complaints.is_empty(),
-                "{tag}: the package declares no host unit, yet: {complaints:?}"
-            ),
-            Some(cause) => {
-                assert_eq!(
-                    complaints.len(),
-                    1,
-                    "{tag}: one host unit, so one complaint naming `{cause}`: {complaints:?}"
-                );
-                assert!(
-                    complaints.iter().all(|complaint| complaint.contains(cause)),
-                    "{tag}: the complaint does not name `{cause}`: {complaints:?}"
-                );
-            }
-        }
+        ci_cases::assert_host_unit_complaints(tag, &complaints, cause);
     }
 }
 
@@ -1622,12 +786,10 @@ mod merge_gate_answers {
     use std::fs;
     use std::process::Command;
 
+    use super::ci_cases;
     use super::ci_model::{AGGREGATE_JOB, CI_WORKFLOW};
     use super::scratch_dir;
     use super::workflow::{ci_workflow_text, field, field_names, parse_workflow, scalar, steps_of};
-
-    const HOSTED: &str = "TEST_WINDOWS_HOSTED_RESULT";
-    const NOT_SUCCESS: [&str; 4] = ["failure", "cancelled", "skipped", "abandoned"];
 
     #[test]
     fn the_aggregate_requires_the_hosted_windows_shards_and_every_other_gate() {
@@ -1640,7 +802,7 @@ mod merge_gate_answers {
         let script = scalar(step, "run").expect("the aggregate's step has a script");
         let variables = field(step, "env").map(field_names).unwrap_or_default();
         assert!(
-            variables.contains(HOSTED) && variables.len() > 1,
+            variables.contains(ci_cases::HOSTED) && variables.len() > 1,
             "the aggregate does not read the hosted Windows shards' result and another gate's: \
              {variables:?}"
         );
@@ -1662,143 +824,7 @@ mod merge_gate_answers {
                 .success()
         };
 
-        let mut wrong = Vec::new();
-        let heavy_gates: Vec<&str> = gates
-            .iter()
-            .copied()
-            .filter(|name| {
-                name.ends_with("_RESULT")
-                    && *name != "CLASSIFY_RESULT"
-                    && *name != "FINDINGS_GATES_RESULT"
-            })
-            .collect();
-        assert!(
-            heavy_gates.contains(&HOSTED) && heavy_gates.len() > 1,
-            "the aggregate does not read the hosted Windows shards and sibling heavy gates: \
-             {heavy_gates:?}"
-        );
-
-        for (event, mode) in [
-            ("merge_group", "full"),
-            ("push", "full"),
-            ("pull_request", "full"),
-            ("pull_request", ""),
-            ("pull_request", "unknown"),
-        ] {
-            let mut env: Vec<(&str, &str)> = vec![
-                ("EVENT_NAME", event),
-                ("CLASSIFY_MODE", mode),
-                ("CLASSIFY_RESULT", "success"),
-                ("FINDINGS_GATES_RESULT", "skipped"),
-            ];
-            for gate in &heavy_gates {
-                env.push((*gate, "success"));
-            }
-            if !passes(&env) {
-                wrong.push(format!(
-                    "event={event} mode={mode}: classify and every heavy gate succeeded, but the \
-                     aggregate failed"
-                ));
-            }
-            for result in NOT_SUCCESS {
-                let mut bad = env.clone();
-                bad[2].1 = result;
-                if passes(&bad) {
-                    wrong.push(format!(
-                        "event={event} mode={mode}: CLASSIFY_RESULT={result} passed the aggregate"
-                    ));
-                }
-            }
-            for gate in &heavy_gates {
-                for result in NOT_SUCCESS {
-                    let mut bad = env.clone();
-                    for (k, v) in &mut bad {
-                        if k == gate {
-                            *v = result;
-                        }
-                    }
-                    if passes(&bad) {
-                        wrong.push(format!(
-                            "event={event} mode={mode}: `{gate}` was `{result}` and every other \
-                             gate succeeded: the aggregate passed"
-                        ));
-                    }
-                }
-            }
-        }
-
-        for event in ["merge_group", "push"] {
-            let mut env: Vec<(&str, &str)> = vec![
-                ("EVENT_NAME", event),
-                ("CLASSIFY_MODE", "findings_only"),
-                ("CLASSIFY_RESULT", "success"),
-                ("FINDINGS_GATES_RESULT", "success"),
-            ];
-            for gate in &heavy_gates {
-                env.push((*gate, "skipped"));
-            }
-            if passes(&env) {
-                wrong.push(format!(
-                    "event={event} with CLASSIFY_MODE=findings_only and skipped heavy gates \
-                     passed the aggregate"
-                ));
-            }
-        }
-
-        let mut fast_env: Vec<(&str, &str)> = vec![
-            ("EVENT_NAME", "pull_request"),
-            ("CLASSIFY_MODE", "findings_only"),
-            ("CLASSIFY_RESULT", "success"),
-            ("FINDINGS_GATES_RESULT", "success"),
-        ];
-        for gate in &heavy_gates {
-            fast_env.push((*gate, "skipped"));
-        }
-        if !passes(&fast_env) {
-            wrong.push(
-                "findings_only pull_request with classify+findings-gates green and heavy gates \
-                 skipped failed the aggregate"
-                    .to_owned(),
-            );
-        }
-        for result in NOT_SUCCESS {
-            let mut bad_classify = fast_env.clone();
-            bad_classify[2].1 = result;
-            if passes(&bad_classify) {
-                wrong.push(format!(
-                    "findings_only pull_request: CLASSIFY_RESULT={result} passed the aggregate"
-                ));
-            }
-            let mut bad_fg = fast_env.clone();
-            bad_fg[3].1 = result;
-            if passes(&bad_fg) {
-                wrong.push(format!(
-                    "findings_only pull_request: FINDINGS_GATES_RESULT={result} passed the \
-                     aggregate"
-                ));
-            }
-        }
-        for gate in &heavy_gates {
-            for result in ["failure", "cancelled", "abandoned"] {
-                let mut bad = fast_env.clone();
-                for (k, v) in &mut bad {
-                    if k == gate {
-                        *v = result;
-                    }
-                }
-                if passes(&bad) {
-                    wrong.push(format!(
-                        "findings_only pull_request: `{gate}` was `{result}` and passed the \
-                         aggregate"
-                    ));
-                }
-            }
-        }
-        assert!(
-            wrong.is_empty(),
-            "the aggregate does not enforce the full and findings_only gate contracts:\n{}",
-            wrong.join("\n")
-        );
+        ci_cases::assert_aggregate_gate_matrix(&gates, passes);
     }
 }
 
@@ -1834,319 +860,6 @@ fn cfg_regions_propagates_inherited_guards_through_unattributed_child_modules() 
 fn cfg_regions_catches_uncompilable_platform_conflicts_through_unattributed_children() {
     ci_workflow::cfg_regions_catches_uncompilable_platform_conflicts_through_unattributed_children(
     );
-}
-
-pub(crate) struct CrateUnderTest {
-    pub(crate) rlib: PathBuf,
-    pub(crate) dependency_dirs: Vec<PathBuf>,
-}
-
-impl CrateUnderTest {
-    pub(crate) fn rustc_args(&self) -> Vec<OsString> {
-        let explicit = explicit_target_context(&self.rlib);
-        let host_dirs = explicit
-            .as_ref()
-            .and_then(|context| context.host_profile.as_deref())
-            .map_or_else(Vec::new, |host_profile| {
-                self.host_dependency_dirs(host_profile)
-            });
-        let target_slots = usize::from(explicit.is_some()) * 2;
-        let search_slots = 2 * (self.dependency_dirs.len() + host_dirs.len());
-        let mut args = Vec::with_capacity(target_slots + search_slots + 2);
-        if let Some(context) = explicit {
-            args.push(OsString::from("--target"));
-            args.push(context.triple.to_os_string());
-        }
-        for dir in self.dependency_dirs.iter().chain(&host_dirs) {
-            let mut search = OsString::from("dependency=");
-            search.push(dir);
-            args.push(OsString::from("-L"));
-            args.push(search);
-        }
-        let mut upstroke = OsString::from("upstroke=");
-        upstroke.push(&self.rlib);
-        args.push(OsString::from("--extern"));
-        args.push(upstroke);
-        args
-    }
-
-    fn host_dependency_dirs(&self, host_profile: &Path) -> Vec<PathBuf> {
-        let existing: BTreeSet<&Path> = self.dependency_dirs.iter().map(PathBuf::as_path).collect();
-        let mut dirs = Vec::new();
-        let host_deps = host_profile.join("deps");
-        if host_deps.is_dir() && !existing.contains(host_deps.as_path()) {
-            dirs.push(host_deps);
-        }
-        let host_build = host_profile.join("build");
-        if host_build.is_dir() {
-            for out in unit_out_dirs(&host_build) {
-                if !existing.contains(out.as_path()) {
-                    dirs.push(out);
-                }
-            }
-        }
-        dirs
-    }
-}
-
-struct ExplicitTargetContext<'a> {
-    triple: &'a OsStr,
-    host_profile: Option<PathBuf>,
-}
-
-fn explicit_target_context(rlib: &Path) -> Option<ExplicitTargetContext<'_>> {
-    let profile_dir = profile_dir_of(rlib)?;
-    let profile_name = profile_dir.file_name()?;
-    let candidate_dir = profile_dir
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())?;
-    let target_root = candidate_dir
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty());
-    let parent_is_cargo_root = target_root.is_some_and(is_cargo_target_root);
-    let candidate_is_host_root =
-        has_rustc_info(candidate_dir) || (has_cachedir_tag(candidate_dir) && !parent_is_cargo_root);
-    if candidate_is_host_root {
-        return None;
-    }
-    let triple = candidate_dir.file_name()?;
-    let is_explicit = parent_is_cargo_root || triple.to_str().is_some_and(looks_like_target_triple);
-    if !is_explicit {
-        return None;
-    }
-    Some(ExplicitTargetContext {
-        triple,
-        host_profile: target_root.map(|root| root.join(profile_name)),
-    })
-}
-
-fn profile_dir_of(rlib: &Path) -> Option<&Path> {
-    let dir = rlib.parent()?;
-    let dir_name = dir.file_name()?;
-    if dir_name == "deps" {
-        return dir.parent();
-    }
-    if dir_name == "out" {
-        let unit = dir.parent()?;
-        unit.file_name()?;
-        let package = unit.parent()?;
-        package.file_name()?;
-        let build = package.parent()?;
-        if build.file_name()? == "build" {
-            return build.parent();
-        }
-    }
-    None
-}
-
-fn has_rustc_info(dir: &Path) -> bool {
-    dir.join(".rustc_info.json").is_file()
-}
-
-fn has_cachedir_tag(dir: &Path) -> bool {
-    dir.join("CACHEDIR.TAG").is_file()
-}
-
-fn is_cargo_target_root(dir: &Path) -> bool {
-    has_rustc_info(dir) || has_cachedir_tag(dir)
-}
-
-fn looks_like_target_triple(name: &str) -> bool {
-    let mut segments = name.split('-');
-    let (Some(arch), Some(vendor), Some(os), env, None) = (
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-        segments.next(),
-    ) else {
-        return false;
-    };
-    let valid_segment = |segment: &str| {
-        !segment.is_empty()
-            && segment
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-    };
-    if !valid_segment(arch)
-        || !valid_segment(vendor)
-        || !valid_segment(os)
-        || env.is_some_and(|env| !valid_segment(env))
-    {
-        return false;
-    }
-    is_recognized_arch(arch) && is_recognized_os(os)
-}
-
-fn is_recognized_arch(arch: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "arm", "i386", "i486", "i586", "i686", "s390x", "wasm32", "wasm64",
-    ];
-    const PREFIXES: &[&str] = &[
-        "x86_64",
-        "aarch64",
-        "arm64",
-        "armeb",
-        "armv",
-        "loongarch",
-        "mips",
-        "powerpc",
-        "riscv32",
-        "riscv64",
-        "sparc",
-        "thumbv",
-    ];
-    EXACT.contains(&arch) || PREFIXES.iter().any(|prefix| arch.starts_with(prefix))
-}
-
-fn is_recognized_os(os: &str) -> bool {
-    const KNOWN_OS: &[&str] = &[
-        "aix",
-        "android",
-        "darwin",
-        "dragonfly",
-        "emscripten",
-        "freebsd",
-        "fuchsia",
-        "haiku",
-        "hermit",
-        "hurd",
-        "illumos",
-        "ios",
-        "linux",
-        "netbsd",
-        "none",
-        "openbsd",
-        "redox",
-        "solaris",
-        "tvos",
-        "uefi",
-        "visionos",
-        "wasi",
-        "watchos",
-        "windows",
-    ];
-    KNOWN_OS.contains(&os)
-}
-
-pub(crate) fn crate_under_test() -> CrateUnderTest {
-    let exe = std::env::current_exe().expect("the test executable");
-    let beside = exe
-        .parent()
-        .expect("the test executable is in a directory")
-        .to_path_buf();
-    if let Some(rlib) = newest_upstroke_rlib(&[beside.as_path()]) {
-        return CrateUnderTest {
-            rlib,
-            dependency_dirs: vec![beside],
-        };
-    }
-    let Some(package) = per_unit_package(&beside) else {
-        panic!(
-            "no libupstroke-*.rlib beside the test executable in {}, and that directory is not a \
-             per-unit `<package>/<unit>/out` directory with `<unit>/fingerprint` beside it, so no \
-             other layout was searched. A `cargo test --lib` build compiles no rlib of the \
-             library; `cargo build` or `cargo test --all-targets` does",
-            beside.display()
-        );
-    };
-    let build = package
-        .parent()
-        .expect("a per-unit package directory is in the build directory");
-    let dependency_dirs = unit_out_dirs(build);
-    let own: Vec<&Path> = dependency_dirs
-        .iter()
-        .filter(|out| out.parent().and_then(Path::parent) == Some(package))
-        .map(PathBuf::as_path)
-        .collect();
-    let Some(rlib) = newest_upstroke_rlib(&own) else {
-        panic!(
-            "no libupstroke-*.rlib beside the test executable in {}, nor in any of the {} unit \
-             output directories {} of its package. A `cargo test --lib` build compiles no rlib of \
-             the library; `cargo build` or `cargo test --all-targets` does",
-            beside.display(),
-            own.len(),
-            package.join("*").join("out").display()
-        );
-    };
-    CrateUnderTest {
-        rlib,
-        dependency_dirs,
-    }
-}
-
-fn per_unit_package(beside: &Path) -> Option<&Path> {
-    if beside.file_name()? != "out" {
-        return None;
-    }
-    let unit = beside.parent()?;
-    if !unit.join("fingerprint").is_dir() {
-        return None;
-    }
-    unit.parent()
-}
-
-fn unit_out_dirs(build: &Path) -> Vec<PathBuf> {
-    let packages = fs::read_dir(build)
-        .unwrap_or_else(|error| panic!("the build directory {}: {error}", build.display()));
-    let mut dirs = Vec::new();
-    for package in packages.flatten() {
-        let Ok(units) = fs::read_dir(package.path()) else {
-            continue;
-        };
-        for unit in units.flatten() {
-            let out = unit.path().join("out");
-            if out.is_dir() {
-                dirs.push(out);
-            }
-        }
-    }
-    dirs.sort();
-    dirs
-}
-
-fn newest_upstroke_rlib(dirs: &[&Path]) -> Option<PathBuf> {
-    let mut rlibs: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for dir in dirs {
-        let entries = fs::read_dir(dir)
-            .unwrap_or_else(|error| panic!("the artifact directory {}: {error}", dir.display()));
-        rlibs.extend(entries.filter_map(|entry| {
-            let path = entry.ok()?.path();
-            let name = path.file_name()?.to_str()?;
-            (name.starts_with("libupstroke-") && name.ends_with(".rlib")).then(|| {
-                let stamp = path
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .unwrap_or(std::time::UNIX_EPOCH);
-                (stamp, path)
-            })
-        }));
-    }
-    rlibs.sort();
-    rlibs.pop().map(|(_, rlib)| rlib)
-}
-
-/// A scratch tree for one test, guarded by the token that authorises its
-/// deletion.
-///
-/// The helper here built `temp_dir()/upstroke-effects-<tag>-<pid>` and pre-cleaned it with a
-/// discarded `remove_dir_all` before it had any claim on the name, then
-/// returned a root nothing reclaimed (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`,
-/// `PR7-SCRATCH-FIXTURE-LEAK`). `acquire` refuses an occupied root rather
-/// than emptying it, keys on a ULID no recycled pid can supply, and
-/// reclaims on drop.
-///
-/// **Bind the guard to a live local**: `let _ = scratch_dir("x")` drops it at the
-/// end of that statement and deletes the fixture.
-pub(super) fn scratch_dir(tag: &str) -> ScratchTree {
-    let parent = std::env::temp_dir();
-    match crate::rundir::scratch_tree::acquire(&parent, tag) {
-        Ok(tree) => tree,
-        Err(refusal) => panic!(
-            "a scratch tree for `{tag}` under {}: {refusal:?}",
-            parent.display()
-        ),
-    }
 }
 
 #[test]
@@ -2246,100 +959,7 @@ fn the_checked_in_funnel_module_record_states_where_the_bodies_are() {
         "{FUNNEL_MODULES_JSON} is stale; regenerate with {REGENERATE}=1"
     );
 
-    let parsed: serde_json::Value = serde_json::from_str(&on_disk).expect("the record parses");
-    assert_eq!(
-        parsed["sites_checked"].as_u64().expect("a count"),
-        EffectSiteId::all().len() as u64,
-        "the record must cover the whole inventory; a record over a corner of it          would report agreement it never looked for"
-    );
-    let disagreements: Vec<&str> = parsed["disagreements"]
-        .as_array()
-        .expect("an array")
-        .iter()
-        .map(|entry| entry["site"].as_str().expect("a site name"))
-        .collect();
-    assert_eq!(
-        disagreements,
-        [
-            "Worktree.CreateExecutionRoot",
-            "Worktree.RemoveExecutionRoot",
-            "Worktree.WriteIntent",
-            "Worktree.Add",
-            "Worktree.Verify",
-            "Worktree.Remove",
-            "Worktree.RemoveIntent",
-            "Worktree.WriteStagingIntent",
-            "Worktree.AddStaging",
-            "Worktree.RemoveStaging",
-            "Worktree.RemoveStagingIntent",
-            "Snapshot.WriteIntent",
-            "Snapshot.Add",
-            "Snapshot.Remove",
-            "Snapshot.RemoveIntent",
-            "Ref.CreateIntegration",
-            "Ref.CompareAndSwapIntegration",
-            "Ref.CreateCandidates",
-            "Ref.DeleteCandidatesRef",
-            "Ref.PinCandidatePrepared",
-            "Ref.DeleteCandidatePin",
-            "Ref.PinPrepared",
-            "Ref.DeletePreparedPin",
-            "Object.CandidateStage",
-            "Object.CandidateWriteTree",
-            "Object.SnapshotCommitTree",
-            "Object.CandidateCommitTree",
-            "Object.ProposalCherryPick",
-            "Object.RepairMaterialize",
-            "RunDir.CreatePublicDir",
-            "RunDir.StageMarker",
-            "RunDir.PublishMarker",
-            "RunDir.RemoveMarker",
-            "RunDir.CreatePrivateDir",
-            "RunDir.StageOwnerRecord",
-            "RunDir.PublishOwnerRecord",
-            "RunDir.StageCommitRecord",
-            "RunDir.PublishCommitRecord",
-            "RunDir.WritePlan",
-            "RunDir.WriteReport",
-            "RunDir.WriteQuestionPayload",
-            "RunDir.RemovePrivateHusk",
-            "RunDir.RemovePublicHusk",
-            "Answer.StageWrite",
-            "Answer.PublishRename",
-            "Answer.Ingest",
-            "Lock.AcquireRun",
-            "Lock.AcquireWorktree",
-            "Lock.ProbeCleanupExclusive",
-            "Lock.Release",
-            "Lock.CreateWorktreeLockFile",
-            "Lock.ObserveCleanupHold",
-            "Report.Write",
-            "Container.WriteIntent",
-            "Container.Create",
-            "Container.Start",
-            "Container.MountGitView",
-            "Container.Stop",
-            "Container.Remove",
-            "Container.UnmountGitView",
-            "Container.RemoveIntent",
-        ],
-        "the set of sites whose funnel bodies are not where the inventory says \
-         moved. Each one is a claim a gate report carries about this tree."
-    );
-    let sites_by_name: BTreeMap<String, EffectSiteId> = EffectSiteId::all()
-        .into_iter()
-        .map(|site| (site.name(), site))
-        .collect();
-    for entry in parsed["disagreements"].as_array().expect("an array") {
-        let name = entry["site"].as_str().expect("a site name");
-        let site = sites_by_name[name];
-        assert_eq!(entry["inventory_module"], site.module());
-        assert_eq!(entry["funnel_module"], artifacts::funnel_module(site));
-        assert_ne!(
-            entry["inventory_module"], entry["funnel_module"],
-            "disagreement entry {name} must record a genuine module difference"
-        );
-    }
+    artifacts::assert_funnel_module_record(&on_disk);
 }
 
 #[test]
@@ -2482,8 +1102,7 @@ fn the_module_resolver_refuses_every_shape_it_cannot_resolve() {
 #[test]
 #[should_panic(expected = "does not describe the tree this census was handed")]
 fn a_census_handed_a_source_root_the_manifest_does_not_describe_is_refused() {
-    let elsewhere = std::env::temp_dir().join("upstroke-not-this-package");
-    let _ = crate::effects::census_domain::declared_whole_file_test_modules(&elsewhere, &[]);
+    crate_roots::a_census_handed_a_source_root_the_manifest_does_not_describe_is_refused();
 }
 
 #[test]
@@ -2493,159 +1112,16 @@ fn the_cfg_census_resolves_module_directories_through_the_target_inventory() {
 
 #[test]
 fn the_crate_roots_come_from_the_manifest_and_an_arbitrary_bin_path_is_one() {
-    use crate::effects::census_domain::{CrateRoots, InventoryRefusal, module_directory};
-
-    fn by_stem(file: &Path) -> PathBuf {
-        let parent = file.parent().expect("a directory").to_path_buf();
-        let stem = file.file_stem().expect("a name");
-        if stem == "mod" || stem == "lib" || stem == "main" {
-            parent
-        } else {
-            parent.join(stem)
-        }
-    }
-
     let tree = scratch_dir("inventory");
     let scratch = tree.path();
-    fs::write(
-        scratch.join("Cargo.toml"),
-        "[package]\n\
-         name = \"upstroke-inventory-fixture\"\n\
-         version = \"0.0.0\"\n\
-         edition = \"2021\"\n\
-         \n\
-         [lib]\n\
-         path = \"src/lib.rs\"\n\
-         \n\
-         [[bin]]\n\
-         name = \"odd\"\n\
-         path = \"src/tools/odd.rs\"\n\
-         \n\
-         [[bin]]\n\
-         name = \"nested\"\n\
-         path = \"src/deep/nest/main.rs\"\n\
-         \n\
-         [workspace]\n",
-    )
-    .expect("the fixture manifest");
+    fs::write(scratch.join("Cargo.toml"), crate_roots::FIXTURE_MANIFEST)
+        .expect("the fixture manifest");
 
     let inventory = crate_roots_of(scratch).expect("cargo reads the fixture manifest");
-    assert_eq!(inventory.package_dir(), scratch);
-    assert_eq!(
-        inventory.roots().collect::<Vec<_>>(),
-        vec![
-            scratch.join("src/deep/nest/main.rs").as_path(),
-            scratch.join("src/lib.rs").as_path(),
-            scratch.join("src/tools/odd.rs").as_path(),
-        ],
-        "the inventory is exactly the manifest's three targets"
-    );
-
-    for (file, owns, stem_says) in [
-        ("src/tools/odd.rs", "src/tools", "src/tools/odd"),
-        ("src/deep/nest/main.rs", "src/deep/nest", "src/deep/nest"),
-        ("src/a/lib.rs", "src/a/lib", "src/a"),
-    ] {
-        let declared_in = scratch.join(file);
-        assert_eq!(
-            module_directory(&inventory, &declared_in),
-            Ok(scratch.join(owns)),
-            "`{file}` owns `{owns}`"
-        );
-        assert_eq!(
-            by_stem(&declared_in),
-            scratch.join(stem_says),
-            "the stem rule's answer for `{file}` is recorded, not guessed"
-        );
-    }
-    let disagreements = ["src/tools/odd.rs", "src/a/lib.rs"]
-        .into_iter()
-        .filter(|file| {
-            let declared_in = scratch.join(file);
-            module_directory(&inventory, &declared_in) != Ok(by_stem(&declared_in))
-        })
-        .count();
-    assert_eq!(
-        disagreements, 2,
-        "the manifest and the stem rule must disagree on the arbitrary bin path and on the \
-         nested `lib.rs`, or this control measures nothing"
-    );
-
     let missing = scratch.join("no-such-package");
-    assert!(
-        matches!(
-            crate_roots_of(&missing),
-            Err(InventoryRefusal::Failed { .. })
-        ),
-        "a manifest that does not exist is a refusal, not an empty inventory"
-    );
-    let manifest = scratch.join("Cargo.toml");
-    let refusals: Vec<InventoryRefusal> = [
-        "this is not json",
-        "{}",
-        "{\"packages\":[]}",
-        "{\"packages\":[{\"manifest_path\":\"/somewhere/else/Cargo.toml\",\"targets\":[{\"src_path\":\"/somewhere/else/src/lib.rs\"}]}]}",
-        "{\"packages\":[{\"manifest_path\":\"PLACEHOLDER\",\"targets\":[]}]}",
-        "{\"packages\":[{\"manifest_path\":\"PLACEHOLDER\",\"targets\":[{\"name\":\"x\"}]}]}",
-    ]
-    .into_iter()
-    .map(|document| {
-        let document = document.replace(
-            "PLACEHOLDER",
-            &manifest.display().to_string().replace('\\', "\\\\"),
-        );
-        CrateRoots::from_metadata_json(&document, &manifest).expect_err("this document is refused")
-    })
-    .collect();
-    assert!(
-        matches!(refusals[0], InventoryRefusal::Unreadable { .. }),
-        "{:?}",
-        refusals[0]
-    );
-    assert!(
-        matches!(refusals[1], InventoryRefusal::Unreadable { .. }),
-        "{:?}",
-        refusals[1]
-    );
-    assert!(
-        matches!(refusals[2], InventoryRefusal::NoPackage { .. }),
-        "{:?}",
-        refusals[2]
-    );
-    assert!(
-        matches!(refusals[3], InventoryRefusal::NoPackage { .. }),
-        "a document describing a different package is refused rather than adopted: {:?}",
-        refusals[3]
-    );
-    assert!(
-        matches!(refusals[4], InventoryRefusal::NoTargets { .. }),
-        "{:?}",
-        refusals[4]
-    );
-    assert!(
-        matches!(refusals[5], InventoryRefusal::Unreadable { .. }),
-        "a target with no `src_path` is unreadable rather than skipped: {:?}",
-        refusals[5]
-    );
-    for refusal in &refusals {
-        assert!(
-            refusal.to_string().contains("cargo metadata")
-                || refusal.to_string().contains("declares no target"),
-            "the refusal names the authority it could not reach: {refusal}"
-        );
-    }
-
+    let missing_result = crate_roots_of(&missing);
     let live = crate::effects::tests::crate_roots();
-    assert_eq!(live.package_dir(), repo_root().as_path());
-    assert_eq!(
-        live.roots().collect::<Vec<_>>(),
-        vec![
-            repo_root().join("examples/probe.rs").as_path(),
-            repo_root().join("src/lib.rs").as_path(),
-            repo_root().join("src/main.rs").as_path(),
-        ],
-        "this package's exact target inventory"
-    );
+    crate_roots::assert_crate_roots_inventory(scratch, &inventory, missing_result, live);
 }
 
 #[test]
@@ -2693,171 +1169,20 @@ fn every_pr6_refusal_st16_variant_and_invariant_clause_names_a_test_or_an_owner(
     mappings::every_promised_mapping_names_a_test_or_an_owner();
 }
 
-fn has_arg_pair(args: &[OsString], flag: &str, value: impl AsRef<OsStr>) -> bool {
-    let flag = OsStr::new(flag);
-    let value = value.as_ref();
-    args.windows(2)
-        .any(|pair| matches!(pair, [a, b] if a.as_os_str() == flag && b.as_os_str() == value))
-}
-
-fn dependency_arg(dir: &Path) -> OsString {
-    let mut value = OsString::from("dependency=");
-    value.push(dir);
-    value
-}
-
-fn extern_upstroke_arg(rlib: &Path) -> OsString {
-    let mut value = OsString::from("upstroke=");
-    value.push(rlib);
-    value
-}
-
 #[test]
 fn crate_under_test_rustc_args_omits_target_for_host_and_hyphenated_target_roots() {
-    let host_deps = PathBuf::from("root").join("debug").join("deps");
-    let host_rlib = host_deps.join("libupstroke-abc.rlib");
-    let host_args = CrateUnderTest {
-        rlib: host_rlib.clone(),
-        dependency_dirs: vec![host_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        !host_args.iter().any(|arg| arg == "--target"),
-        "host classic layout must omit --target: {host_args:?}"
+    crate_under_test::crate_under_test_rustc_args_omits_target_for_host_and_hyphenated_target_roots(
     );
-    assert!(has_arg_pair(&host_args, "-L", dependency_arg(&host_deps)));
-    assert!(has_arg_pair(
-        &host_args,
-        "--extern",
-        extern_upstroke_arg(&host_rlib)
-    ));
-
-    let custom_deps = PathBuf::from("iso-release-d0-20261216")
-        .join("debug")
-        .join("deps");
-    let custom_rlib = custom_deps.join("libupstroke-abc.rlib");
-    let custom_args = CrateUnderTest {
-        rlib: custom_rlib.clone(),
-        dependency_dirs: vec![custom_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        !custom_args.iter().any(|arg| arg == "--target"),
-        "hyphenated custom target root must omit --target: {custom_args:?}"
-    );
-    assert!(has_arg_pair(
-        &custom_args,
-        "-L",
-        dependency_arg(&custom_deps)
-    ));
-    assert!(has_arg_pair(
-        &custom_args,
-        "--extern",
-        extern_upstroke_arg(&custom_rlib)
-    ));
 }
 
 #[test]
 fn crate_under_test_rustc_args_emits_target_for_explicit_classic_layouts() {
-    let musl_deps = PathBuf::from("root")
-        .join("x86_64-unknown-linux-musl")
-        .join("debug")
-        .join("deps");
-    let musl_rlib = musl_deps.join("libupstroke-abc.rlib");
-    let musl_args = CrateUnderTest {
-        rlib: musl_rlib.clone(),
-        dependency_dirs: vec![musl_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&musl_args, "--target", "x86_64-unknown-linux-musl"),
-        "explicit 4-segment target layout must emit --target: {musl_args:?}"
-    );
-    assert!(has_arg_pair(&musl_args, "-L", dependency_arg(&musl_deps)));
-    assert!(has_arg_pair(
-        &musl_args,
-        "--extern",
-        extern_upstroke_arg(&musl_rlib)
-    ));
-
-    let darwin_deps = PathBuf::from("root")
-        .join("aarch64-apple-darwin")
-        .join("debug")
-        .join("deps");
-    let darwin_rlib = darwin_deps.join("libupstroke-abc.rlib");
-    let darwin_args = CrateUnderTest {
-        rlib: darwin_rlib.clone(),
-        dependency_dirs: vec![darwin_deps.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&darwin_args, "--target", "aarch64-apple-darwin"),
-        "explicit 3-segment target layout must emit --target: {darwin_args:?}"
-    );
-    assert!(has_arg_pair(
-        &darwin_args,
-        "-L",
-        dependency_arg(&darwin_deps)
-    ));
-    assert!(has_arg_pair(
-        &darwin_args,
-        "--extern",
-        extern_upstroke_arg(&darwin_rlib)
-    ));
+    crate_under_test::crate_under_test_rustc_args_emits_target_for_explicit_classic_layouts();
 }
 
 #[test]
 fn crate_under_test_rustc_args_handles_host_and_explicit_per_unit_layouts() {
-    let host_out = PathBuf::from("root")
-        .join("debug")
-        .join("build")
-        .join("upstroke")
-        .join("u1")
-        .join("out");
-    let host_rlib = host_out.join("libupstroke-abc.rlib");
-    let host_args = CrateUnderTest {
-        rlib: host_rlib.clone(),
-        dependency_dirs: vec![host_out.clone()],
-    }
-    .rustc_args();
-    assert!(
-        !host_args.iter().any(|arg| arg == "--target"),
-        "host per-unit layout must omit --target: {host_args:?}"
-    );
-    assert!(has_arg_pair(&host_args, "-L", dependency_arg(&host_out)));
-    assert!(has_arg_pair(
-        &host_args,
-        "--extern",
-        extern_upstroke_arg(&host_rlib)
-    ));
-
-    let target_out = PathBuf::from("root")
-        .join("aarch64-unknown-linux-musl")
-        .join("debug")
-        .join("build")
-        .join("upstroke")
-        .join("u1")
-        .join("out");
-    let target_rlib = target_out.join("libupstroke-abc.rlib");
-    let target_args = CrateUnderTest {
-        rlib: target_rlib.clone(),
-        dependency_dirs: vec![target_out.clone()],
-    }
-    .rustc_args();
-    assert!(
-        has_arg_pair(&target_args, "--target", "aarch64-unknown-linux-musl"),
-        "explicit per-unit layout must emit --target: {target_args:?}"
-    );
-    assert!(has_arg_pair(
-        &target_args,
-        "-L",
-        dependency_arg(&target_out)
-    ));
-    assert!(has_arg_pair(
-        &target_args,
-        "--extern",
-        extern_upstroke_arg(&target_rlib)
-    ));
+    crate_under_test::crate_under_test_rustc_args_handles_host_and_explicit_per_unit_layouts();
 }
 
 #[test]

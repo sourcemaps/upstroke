@@ -4,6 +4,8 @@
     clippy::disallowed_macros
 )]
 
+use std::collections::BTreeMap;
+
 use crate::topology::effects::{
     ContainerSite, EffectSiteId, RunDirSite, SnapshotSite, WorktreeSite,
 };
@@ -159,4 +161,102 @@ pub(super) fn residue_record() -> String {
         }))
         .expect("the residue record serializes")
     )
+}
+
+pub(super) fn assert_funnel_module_record(on_disk: &str) {
+    let parsed: serde_json::Value = serde_json::from_str(on_disk).expect("the record parses");
+    assert_eq!(
+        parsed["sites_checked"].as_u64().expect("a count"),
+        EffectSiteId::all().len() as u64,
+        "the record must cover the whole inventory; a record over a corner of it \
+         would report agreement it never looked for"
+    );
+    let disagreements: Vec<&str> = parsed["disagreements"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|entry| entry["site"].as_str().expect("a site name"))
+        .collect();
+    assert_eq!(
+        disagreements,
+        [
+            "Worktree.CreateExecutionRoot",
+            "Worktree.RemoveExecutionRoot",
+            "Worktree.WriteIntent",
+            "Worktree.Add",
+            "Worktree.Verify",
+            "Worktree.Remove",
+            "Worktree.RemoveIntent",
+            "Worktree.WriteStagingIntent",
+            "Worktree.AddStaging",
+            "Worktree.RemoveStaging",
+            "Worktree.RemoveStagingIntent",
+            "Snapshot.WriteIntent",
+            "Snapshot.Add",
+            "Snapshot.Remove",
+            "Snapshot.RemoveIntent",
+            "Ref.CreateIntegration",
+            "Ref.CompareAndSwapIntegration",
+            "Ref.CreateCandidates",
+            "Ref.DeleteCandidatesRef",
+            "Ref.PinCandidatePrepared",
+            "Ref.DeleteCandidatePin",
+            "Ref.PinPrepared",
+            "Ref.DeletePreparedPin",
+            "Object.CandidateStage",
+            "Object.CandidateWriteTree",
+            "Object.SnapshotCommitTree",
+            "Object.CandidateCommitTree",
+            "Object.ProposalCherryPick",
+            "Object.RepairMaterialize",
+            "RunDir.CreatePublicDir",
+            "RunDir.StageMarker",
+            "RunDir.PublishMarker",
+            "RunDir.RemoveMarker",
+            "RunDir.CreatePrivateDir",
+            "RunDir.StageOwnerRecord",
+            "RunDir.PublishOwnerRecord",
+            "RunDir.StageCommitRecord",
+            "RunDir.PublishCommitRecord",
+            "RunDir.WritePlan",
+            "RunDir.WriteReport",
+            "RunDir.WriteQuestionPayload",
+            "RunDir.RemovePrivateHusk",
+            "RunDir.RemovePublicHusk",
+            "Answer.StageWrite",
+            "Answer.PublishRename",
+            "Answer.Ingest",
+            "Lock.AcquireRun",
+            "Lock.AcquireWorktree",
+            "Lock.ProbeCleanupExclusive",
+            "Lock.Release",
+            "Lock.CreateWorktreeLockFile",
+            "Lock.ObserveCleanupHold",
+            "Report.Write",
+            "Container.WriteIntent",
+            "Container.Create",
+            "Container.Start",
+            "Container.MountGitView",
+            "Container.Stop",
+            "Container.Remove",
+            "Container.UnmountGitView",
+            "Container.RemoveIntent",
+        ],
+        "the set of sites whose funnel bodies are not where the inventory says \
+         moved. Each one is a claim a gate report carries about this tree."
+    );
+    let sites_by_name: BTreeMap<String, EffectSiteId> = EffectSiteId::all()
+        .into_iter()
+        .map(|site| (site.name(), site))
+        .collect();
+    for entry in parsed["disagreements"].as_array().expect("an array") {
+        let name = entry["site"].as_str().expect("a site name");
+        let site = sites_by_name[name];
+        assert_eq!(entry["inventory_module"], site.module());
+        assert_eq!(entry["funnel_module"], funnel_module(site));
+        assert_ne!(
+            entry["inventory_module"], entry["funnel_module"],
+            "disagreement entry {name} must record a genuine module difference"
+        );
+    }
 }
