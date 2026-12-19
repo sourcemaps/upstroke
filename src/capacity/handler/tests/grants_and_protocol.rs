@@ -533,7 +533,7 @@ fn offline_unit_optimum(deadlines: &[u64; 3], arrivals: &[u64], used: u8) -> usi
 }
 
 #[test]
-fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_7200_instances() {
+fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_8750_instances() {
     let pools = [
         listed("codex", "pool-a", None),
         listed("codex", "pool-b", None),
@@ -565,13 +565,6 @@ fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_7200_insta
             for c in 1..=5 {
                 let deadlines = [a, b, c];
                 for arrivals in &timelines {
-                    let [first_arrival, ..] = *arrivals;
-                    // These cases duplicate retained minute-zero starts with all times shifted equally.
-                    if (1..=2).contains(&first_arrival)
-                        && deadlines.iter().all(|&deadline| deadline > first_arrival)
-                    {
-                        continue;
-                    }
                     let raw = offline_unit_optimum(&deadlines, arrivals, 0);
                     let mut ledger = Ledger::new();
                     let mut accepted = 0;
@@ -607,7 +600,7 @@ fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_7200_insta
             }
         }
     }
-    assert_eq!(instances, 7_200);
+    assert_eq!(instances, 8_750);
 
     let standings: Vec<_> = pools
         .iter()
