@@ -777,6 +777,87 @@ fn report_hold_through_an_alias_closes_the_slot_on_one_stamped_snapshot() {
 }
 
 #[test]
+fn report_hold_on_one_codex_slot_preserves_the_other_slots_headroom_and_readiness() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-hold-other-profile");
+    let (opts, windows_path, mut windows, _) = pooled_capacity_files(tree.path(), "", vec![]);
+    let load = || {
+        let report = report(&opts, &NoAdapters).expect("capacity report");
+        *codex_slot_standing(&report)
+    };
+
+    let default_index = windows
+        .pools
+        .iter()
+        .position(|pool| pool.pool == "codex-pro")
+        .expect("the default slot window");
+    let mut default_window = windows.pools.remove(default_index);
+    let five_hour = default_window
+        .windows
+        .iter_mut()
+        .find(|window| window.period == calibrate::BucketPeriod::FiveHour)
+        .expect("the default slot's five-hour reading");
+    five_hour.used_bp = Some(2_500);
+
+    // Keep both pools configured and measure codex-team with only its window present.
+    write_windows(&windows_path, &windows);
+    let team = load();
+    let team_open_bp = team.budget.expect("team weekly budget").open_bp;
+    assert_eq!(team_open_bp, 3_000);
+    assert_eq!(team.burst.ready_accounts, 1);
+    assert_eq!(team.burst.total_accounts, 1);
+
+    windows.pools.push(default_window);
+    write_windows(&windows_path, &windows);
+    let unheld = load();
+    assert_eq!(unheld.budget.expect("both weekly budgets").open_bp, 3_327);
+    assert_eq!(unheld.burst.ready_accounts, 2);
+
+    write_alias_hold_log(&opts, None, Some("codex-pro"));
+    let held = load();
+    assert_eq!(held.burst.total_accounts, 2);
+    // Both weekly budgets have equal prior weights. The held default slot contributes zero open.
+    let held_open_bp = held
+        .budget
+        .expect("both weekly budgets after the hold")
+        .open_bp;
+    assert_eq!(
+        held_open_bp * 2,
+        team_open_bp,
+        "holding codex-pro changed codex-team's open headroom"
+    );
+    assert_eq!(
+        held.burst.ready_accounts, team.burst.ready_accounts,
+        "holding codex-pro changed codex-team's burst readiness"
+    );
+
+    // Keep the default hold in place and bring the team's five-hour remainder,
+    // then its weekly remainder, below reserve with both slots still live.
+    for (period, expected_open_bp) in [
+        (calibrate::BucketPeriod::FiveHour, held_open_bp),
+        (calibrate::BucketPeriod::Week, 0),
+    ] {
+        let reading = windows
+            .pools
+            .iter_mut()
+            .find(|pool| pool.pool == "codex-team")
+            .and_then(|pool| {
+                pool.windows
+                    .iter_mut()
+                    .find(|window| window.period == period)
+            })
+            .expect("the team profile's reading");
+        reading.used_bp = Some(9_000);
+        write_windows(&windows_path, &windows);
+        let control = load();
+        let budget = control.budget.expect("both weekly budgets in the control");
+        assert_eq!(control.burst.total_accounts, 2, "{period:?} control");
+        assert_eq!(control.burst.ready_accounts, 0, "{period:?} control");
+        assert_eq!(budget.open_bp, expected_open_bp, "{period:?} control");
+        assert!(!budget.sub_bp_open, "{period:?} control");
+    }
+}
+
+#[test]
 fn report_budgeted_alias_hold_moves_the_fingerprint() {
     let tree = crate::workspace_manager::fixture::scratch("capacity-budgeted-slot-hold");
     let (opts, windows_path, mut windows, mut specs) =
