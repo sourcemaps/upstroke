@@ -5421,15 +5421,22 @@ mod tests {
             std::fs::set_permissions(sock_path, Permissions::from_mode(0o600)).expect("chmod 0600");
             let peer = thread::spawn(move || {
                 let (mut stream, _) = listener.accept().expect("accept client");
-                stream
-                    .set_read_timeout(Some(Duration::from_secs(5)))
-                    .expect("set peer read timeout");
-                stream
-                    .set_write_timeout(Some(Duration::from_secs(5)))
-                    .expect("set peer write timeout");
+                let timeout = Some(Duration::from_secs(5));
+                if timeout_reports_peer_closed(stream.set_read_timeout(timeout))
+                    .expect("set peer read timeout")
+                {
+                    return;
+                }
+                if timeout_reports_peer_closed(stream.set_write_timeout(timeout))
+                    .expect("set peer write timeout")
+                {
+                    return;
+                }
                 let mut req_buf = Vec::new();
-                let _ = stream.read_to_end(&mut req_buf);
-                reply_fn(stream);
+                // EOF from the client's request half-close is expected.
+                if stream.read_to_end(&mut req_buf).is_ok() {
+                    reply_fn(stream);
+                }
             });
             drive(sock_path);
             peer.join().expect("scripted peer thread must not panic");
