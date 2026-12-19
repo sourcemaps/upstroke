@@ -5,6 +5,1088 @@
 )]
 
 use super::*;
+use crate::capacity::calibrate::{
+    BucketEstimate, BucketStandingSpec, Calibrator, ModelScope, PollCapture, PoolSpec,
+    StandingReadingSpec,
+};
+
+fn route(
+    ledger: &Ledger,
+    request: &Request,
+    now: u64,
+    pools: &[Listed],
+    standings: &[PoolStanding],
+) -> Record {
+    ledger.decide_with_standings(request.render().as_bytes(), ts(now), pools, standings)
+}
+
+fn route_answer(record: &Record) -> &Answer {
+    let Record::Asked { answer, .. } = record else {
+        panic!("expected an answer to a request, got {record:?}");
+    };
+    answer
+}
+
+fn assert_bound<'a>(record: &'a Record, pool: &str) -> &'a Grant {
+    let Answer::Grant(grant) = route_answer(record) else {
+        panic!("expected a grant on {pool}, got {record:?}");
+    };
+    assert!(
+        grant
+            .binding
+            .as_ref()
+            .is_some_and(|binding| binding.pool.names(pool))
+    );
+    grant
+}
+
+fn assert_denied(record: &Record, reason: &str, as_of: Option<Time>) {
+    let Answer::Deny(deny) = route_answer(record) else {
+        panic!("expected {reason}, got {record:?}");
+    };
+    assert_eq!(deny.reason.as_str(), reason);
+    assert_eq!(deny.as_of, as_of);
+}
+
+fn assert_wait(record: &Record, reason: &str, until: u64, as_of: Option<Time>) {
+    let Answer::Wait(wait) = route_answer(record) else {
+        panic!("expected {reason} until {until}, got {record:?}");
+    };
+    assert_eq!(wait.reason.as_str(), reason);
+    assert_eq!(wait.until, ts(until));
+    assert_eq!(wait.as_of, as_of);
+}
+
+fn fresh_standing(
+    pool: &Listed,
+    buckets: Vec<BucketStanding>,
+    as_of: Option<u64>,
+    received_at: u64,
+) -> PoolStanding {
+    PoolStanding {
+        slot: AccountSlotKey {
+            agent: pool.agent.clone(),
+            account_key_sha256: Some(pool.binding.pool.sha256()),
+        },
+        policy: PoolRoutePolicy::Subscription,
+        reserve_bp: 0,
+        reading: StandingReading::Fresh {
+            as_of: as_of.map(ts),
+            received_at: ts(received_at),
+            buckets,
+        },
+    }
+}
+
+fn meter(
+    period: BucketPeriod,
+    scope: BucketScope,
+    used_bp: u32,
+    route_capacity_micros: u64,
+    reset: Option<u64>,
+) -> BucketStanding {
+    BucketStanding {
+        period,
+        scope,
+        used_bp,
+        monthly_spent_micros: None,
+        resets_at: reset.map(ts),
+        route_capacity_micros,
+    }
+}
+
+fn seed_bound(ledger: &mut Ledger, request: &Request, pool: &Listed, at: u64) {
+    let grant = grant_of(
+        request.work().as_str(),
+        &format!("g-{:04}", ledger.grants_given + 1),
+        pool.agent.as_str(),
+        Some(pool.binding.clone()),
+        at,
+    );
+    ledger
+        .apply(&grant_record(request, grant))
+        .expect("seed bound grant");
+}
+
+#[test]
+fn decide_delegates_to_decide_with_standings_and_calibration_view_reflects_open_and_closed() {
+    let pools = [listed("codex", "pool-x", None)];
+    let [pool] = &pools;
+    let mut ledger = Ledger::new();
+    let open = request_candidates(
+        "open",
+        &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-6-astra")],
+        None,
+    );
+    let record = route(&ledger, &open, T1, &pools, &[]);
+    assert_eq!(
+        ledger.decide(open.render().as_bytes(), ts(T1), &pools),
+        record
+    );
+    assert_bound(&record, "pool-x");
+    ledger.apply(&record).expect("first grant applies");
+
+    let unbound = request_with("unbound", "build", "copilot", "gpt-5-mini", None, None);
+    let given = route(&ledger, &unbound, T1, &pools, &[]);
+    ledger.apply(&given).expect("unbound grant applies");
+    let closed_request = request_with(
+        "closed",
+        "review",
+        "codex",
+        "gpt-5-codex",
+        UsdMicros::new(73),
+        None,
+    );
+    seed_bound(&mut ledger, &closed_request, pool, T1);
+    let closed = close_of("g-0003", Outcome::Held, UsdMicros::new(50));
+    ledger
+        .apply(&closed_record(closed, "g-0003", T2))
+        .expect("bound close applies");
+    let not_started = close_of("g-0002", Outcome::NotStarted, UsdMicros::new(23));
+    ledger
+        .apply(&closed_record(not_started, "g-0002", T3))
+        .expect("unbound close applies");
+
+    let digest = pool.binding.pool.sha256();
+    assert_eq!(
+        ledger.calibration_view(),
+        LedgerView {
+            grants_given: 3,
+            last_closed_seq: 3,
+            open: vec![OpenGrantView {
+                seq: 1,
+                agent: "codex".to_owned(),
+                pool_sha256: Some(digest.clone()),
+                model: Name::of("gpt-6-astra"),
+                grant_at: T1,
+                expected_micros: None,
+            }],
+            closed: vec![
+                ClosedGrantView {
+                    seq: 3,
+                    agent: "codex".to_owned(),
+                    pool_sha256: Some(digest),
+                    model: Name::of("gpt-5-codex"),
+                    grant_at: T1,
+                    closed_at: T2,
+                    expected_micros: Some(73),
+                    evidence: BurnEvidence::Complete(50),
+                    outcome: Outcome::Held,
+                },
+                ClosedGrantView {
+                    seq: 2,
+                    agent: "copilot".to_owned(),
+                    pool_sha256: None,
+                    model: Name::of("gpt-5-mini"),
+                    grant_at: T1,
+                    closed_at: T3,
+                    expected_micros: None,
+                    evidence: BurnEvidence::NotStarted,
+                    outcome: Outcome::NotStarted,
+                },
+            ],
+        }
+    );
+
+    // Keep fit and reset times equal so warmth alone can override pool order.
+    for (agent, model, window) in [
+        ("claude-code", "claude-opus-5-5", 3_600),
+        ("codex", "gpt-6-astra", 300),
+    ] {
+        let pools = [listed(agent, "first", None), listed(agent, "later", None)];
+        let [_, later] = &pools;
+        let standings = pools.each_ref().map(|pool| {
+            fresh_standing(
+                pool,
+                vec![meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS * 4,
+                    Some(T3 + 120),
+                )],
+                Some(T2),
+                T2,
+            )
+        });
+        let ask = request_with("ask", "build", agent, model, None, None);
+        let seed = request_with("seed", "build", agent, model, None, None);
+        for (at, winner) in [
+            (T3 - window, "later"),
+            (T3 - window - 1, "first"),
+            (T3 + 1, "first"),
+        ] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, later, at);
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+        for (outcome, winner) in [(Outcome::Held, "later"), (Outcome::NotStarted, "first")] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, later, T3 - window - 10);
+            let close = close_of("g-0001", outcome, UsdMicros::new(0));
+            ledger
+                .apply(&closed_record(close, "g-0001", T3 - window))
+                .expect("seed close");
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+    }
+}
+
+#[test]
+fn source1_hold_propagates_across_aliases_sharing_an_account_slot() {
+    let pools = [
+        listed("codex", "held-first", None),
+        listed("codex", "held-last", None),
+        listed("codex", "alias", None),
+    ];
+    let mut ledger = Ledger::new();
+    let session = Name::of("alias-session");
+    let initial = request_for_session("initial", "codex", session.clone());
+    seed_bound(&mut ledger, &initial, &pools[2], T1);
+    let mut standings = pools
+        .each_ref()
+        .map(|pool| fresh_standing(pool, Vec::new(), None, T1));
+    let shared_slot = standings[0].slot.clone();
+    let longest = T3 + 120;
+    for (index, until) in [(0, T3 + 60), (1, longest)] {
+        let work = format!("held-{index}");
+        seed_bound(&mut ledger, &request(&work, "codex"), &pools[index], T1);
+        let id = format!("g-{:04}", ledger.grants_given);
+        let close = close_of(&id, limited(Some(until)), None);
+        ledger
+            .apply(&closed_record(close, &id, T2))
+            .expect("record the hold");
+    }
+    for standing in &mut standings {
+        standing.slot = shared_slot.clone();
+        standing.reading = StandingReading::Unavailable;
+    }
+    let ordinary = request("next", "codex");
+    let resumed = request_for_session("resumed", "codex", session);
+    assert_wait(
+        &route(&ledger, &ordinary, T3, &pools, &standings),
+        "pools-busy",
+        longest,
+        None,
+    );
+    assert_wait(
+        &route(&ledger, &resumed, T3, &pools, &standings),
+        "session-pool-busy",
+        longest,
+        None,
+    );
+    assert_bound(
+        &route(&ledger, &resumed, longest, &pools, &standings),
+        "alias",
+    );
+
+    // A pool on another account is eligible while the shared account is held.
+    standings[2].slot.account_key_sha256 = Some("separate-account".to_owned());
+    assert_bound(&route(&ledger, &ordinary, T3, &pools, &standings), "alias");
+}
+
+#[test]
+fn prop_15_16_reserve_floor_scale_invariance_all_bucket_pending_draw_and_payg_gate() {
+    let pools = [
+        listed("claude-code", "first", None),
+        listed("claude-code", "second", None),
+    ];
+    let agent = "claude-code";
+    let model = "claude-opus-5-5";
+    let candidate_buckets = [
+        (BucketPeriod::FiveHour, BucketScope::All),
+        (BucketPeriod::Week, BucketScope::All),
+        (BucketPeriod::Week, BucketScope::Model(ModelScope::Opus)),
+    ];
+    let empty = Ledger::new();
+    let one_micro = request_with("ask", "build", agent, model, UsdMicros::new(1), None);
+    for scale in [1, 100, 1_000] {
+        let ask = request_with(
+            "ask",
+            "build",
+            agent,
+            model,
+            UsdMicros::new(250 * scale),
+            None,
+        );
+        let mut standings = [2_000, 3_000].map(|size| {
+            fresh_standing(
+                &pools[0],
+                vec![meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    6_000,
+                    size * scale,
+                    None,
+                )],
+                Some(T1),
+                T1,
+            )
+        });
+        standings[1].slot.account_key_sha256 = Some(pools[1].binding.pool.sha256());
+        for standing in &mut standings {
+            standing.reserve_bp = 3_000;
+        }
+        assert_bound(&route(&empty, &ask, T2, &pools, &standings), "second");
+        // Even a positive basis-point remainder can floor to zero micro-dollars.
+        standings[0].reading = fresh_standing(
+            &pools[0],
+            vec![meter(BucketPeriod::Week, BucketScope::All, 6_999, 1, None)],
+            Some(T1),
+            T1,
+        )
+        .reading;
+        assert_denied(
+            &route(&empty, &one_micro, T2, &pools[..1], &standings[..1]),
+            "pools-exhausted",
+            Some(ts(T1)),
+        );
+    }
+
+    let ask = request_with("ask", "build", agent, model, None, None);
+    let [first, second] = pools;
+    let alias_pools = [second, first];
+    let [alias_pool, original_pool] = &alias_pools;
+    for expected in [None, UsdMicros::new(50)] {
+        let mut ledger = Ledger::new();
+        let in_flight = request_with("in-flight", "build", agent, model, expected, None);
+        seed_bound(&mut ledger, &in_flight, original_pool, T1);
+        let reset = T3 + 60;
+        let burn = expected.map_or(DEFAULT_NEED_MICROS, UsdMicros::get);
+        // Keep separate ledger snapshots for the open, unknown-burn and known-burn cases.
+        let mut closed = ledger.clone();
+        let close = close_of("g-0001", Outcome::Held, None);
+        closed
+            .apply(&closed_record(close, "g-0001", T2))
+            .expect("unknown burn close");
+        let mut known = ledger.clone();
+        let close = close_of("g-0001", Outcome::Held, UsdMicros::new(burn));
+        known
+            .apply(&closed_record(close, "g-0001", T2))
+            .expect("known burn close");
+        for limiting_bucket in candidate_buckets {
+            let buckets = candidate_buckets
+                .into_iter()
+                .map(|(period, scope)| {
+                    let size = if (period, scope) == limiting_bucket {
+                        burn
+                    } else {
+                        burn + 1
+                    };
+                    meter(period, scope, 0, size, Some(reset))
+                })
+                .collect();
+            let alias = fresh_standing(alias_pool, buckets, Some(T2), T2);
+            // Both subscriptions share a slot. Exhaust the original so only the alias can grant.
+            let original = fresh_standing(
+                alias_pool,
+                vec![meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    BP_SCALE,
+                    1,
+                    None,
+                )],
+                Some(T2),
+                T2,
+            );
+            let standings = [alias, original];
+            for source in [&ledger, &closed, &known] {
+                assert_wait(
+                    &route(source, &ask, T3, &alias_pools, &standings),
+                    "pools-busy",
+                    reset,
+                    Some(ts(T2)),
+                );
+            }
+        }
+    }
+
+    let paid_pools = std::slice::from_ref(original_pool);
+    let mut paid = fresh_standing(
+        original_pool,
+        vec![meter(
+            BucketPeriod::Week,
+            BucketScope::All,
+            0,
+            DEFAULT_NEED_MICROS,
+            None,
+        )],
+        Some(T1),
+        T1,
+    );
+    paid.policy = PoolRoutePolicy::Payg {
+        paid_authorized: false,
+    };
+    assert_denied(
+        &route(&empty, &ask, T2, paid_pools, std::slice::from_ref(&paid)),
+        "pools-exhausted",
+        None,
+    );
+    paid.policy = PoolRoutePolicy::Payg {
+        paid_authorized: true,
+    };
+    assert_bound(&route(&empty, &ask, T2, paid_pools, &[paid]), "first");
+}
+
+#[test]
+fn resumed_sessions_ignore_reserve_and_exhausted_listed_pools_never_grant_unbound() {
+    let pools = [listed("codex", "sticky", Some("/profile"))];
+    let session = Name::of("sticky-session");
+    let mut ledger = Ledger::new();
+    let prior = request_for_session("prior", "codex", session.clone());
+    seed_bound(&mut ledger, &prior, &pools[0], T1);
+    let resume = request_for_session("resume", "codex", session);
+    let next = request_candidates(
+        "next",
+        &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-5-codex")],
+        None,
+    );
+    let five = meter(
+        BucketPeriod::FiveHour,
+        BucketScope::All,
+        BP_SCALE - 1,
+        1,
+        None,
+    );
+    let unrelated = meter(BucketPeriod::Month, BucketScope::Budget, BP_SCALE, 1, None);
+    let mut standings = [fresh_standing(
+        &pools[0],
+        vec![five, unrelated],
+        Some(T1),
+        T1,
+    )];
+    standings[0].reserve_bp = 100;
+    let bound = route(&ledger, &resume, T2, &pools, &standings);
+    assert_eq!(assert_bound(&bound, "sticky").as_of, Some(ts(T1)));
+    assert_denied(
+        &route(&ledger, &next, T2, &pools, &standings),
+        "pools-exhausted",
+        Some(ts(T1)),
+    );
+
+    let mut five = BucketStanding {
+        used_bp: BP_SCALE,
+        resets_at: Some(ts(T3 + 60)),
+        ..five
+    };
+    let week = meter(BucketPeriod::Week, BucketScope::All, BP_SCALE, 1, Some(T3));
+    standings[0].reading = fresh_standing(&pools[0], vec![five, week], Some(T1), T1).reading;
+    assert_wait(
+        &route(&ledger, &resume, T2, &pools, &standings),
+        "session-pool-busy",
+        T3 + 60,
+        Some(ts(T1)),
+    );
+    five.resets_at = Some(ts(T2));
+    standings[0].reading = fresh_standing(&pools[0], vec![five, week], Some(T1), T1).reading;
+    assert_denied(
+        &route(&ledger, &resume, T2, &pools, &standings),
+        "session-pool-exhausted",
+        Some(ts(T1)),
+    );
+    assert_denied(
+        &route(&ledger, &next, T2, &pools, &standings),
+        "pools-exhausted",
+        Some(ts(T1)),
+    );
+}
+
+#[test]
+fn a_session_uses_the_first_matching_pool_entry_even_with_a_different_profile() {
+    let original = listed("codex", "shared-pool", Some("/original"));
+    let mut ledger = Ledger::new();
+    let session = Name::of("prior-session");
+    seed_bound(
+        &mut ledger,
+        &request_for_session("prior", "codex", session.clone()),
+        &original,
+        T1,
+    );
+    let mut other_profile = listed("codex", "shared-pool", Some("/other"));
+    other_profile.binding.pool =
+        Name::from_sha256(&original.binding.pool.sha256()).expect("pool digest is valid");
+    let pools = [other_profile, original];
+    let standings = pools
+        .each_ref()
+        .map(|pool| fresh_standing(pool, Vec::new(), Some(T1), T1));
+    let resumed = request_for_session("resumed", "codex", session);
+    assert_denied(
+        &route(&ledger, &resumed, T2, &pools, &standings),
+        "session-pool-gone",
+        None,
+    );
+}
+
+fn offline_unit_optimum(deadlines: &[u64; 3], arrivals: &[u64], used: u8) -> usize {
+    let Some((&at, rest)) = arrivals.split_first() else {
+        return 0;
+    };
+    let mut best = offline_unit_optimum(deadlines, rest, used);
+    for (pool, &deadline) in deadlines.iter().enumerate() {
+        let bit = 1 << pool;
+        if at < deadline && used & bit == 0 {
+            best = best.max(1 + offline_unit_optimum(deadlines, rest, used | bit));
+        }
+    }
+    best
+}
+
+#[test]
+fn prop_17_unrounded_t11_earliest_expiry_matches_offline_optimum_over_8750_instances() {
+    let pools = [
+        listed("codex", "pool-a", None),
+        listed("codex", "pool-b", None),
+        listed("codex", "pool-c", None),
+    ];
+    let requests = ["unit-1", "unit-2", "unit-3", "unit-4"].map(|work| {
+        request_with(
+            work,
+            "build",
+            "codex",
+            "gpt-6-astra",
+            UsdMicros::new(1),
+            None,
+        )
+    });
+    let mut timelines = Vec::new();
+    for a in 0..5 {
+        for b in a..5 {
+            for c in b..5 {
+                for d in c..5 {
+                    timelines.push([a, b, c, d]);
+                }
+            }
+        }
+    }
+    let mut instances = 0;
+    for a in 1..=5 {
+        for b in 1..=5 {
+            for c in 1..=5 {
+                let deadlines = [a, b, c];
+                for arrivals in &timelines {
+                    let raw = offline_unit_optimum(&deadlines, arrivals, 0);
+                    let mut ledger = Ledger::new();
+                    let mut accepted = 0;
+                    for (request, &arrival) in requests.iter().zip(arrivals) {
+                        let standings: Vec<_> = pools
+                            .iter()
+                            .zip(deadlines)
+                            .map(|(pool, deadline)| {
+                                let used = u32::from(arrival >= deadline) * BP_SCALE;
+                                let bucket = meter(
+                                    BucketPeriod::Week,
+                                    BucketScope::All,
+                                    used,
+                                    1,
+                                    Some(T1 + deadline * 60),
+                                );
+                                fresh_standing(pool, vec![bucket], Some(T1), T1)
+                            })
+                            .collect();
+                        let record = route(&ledger, request, T1 + arrival * 60, &pools, &standings);
+                        if let Answer::Grant(grant) = route_answer(&record) {
+                            assert!(grant.binding.is_some());
+                            ledger.apply(&record).expect("unit grant applies");
+                            accepted += 1;
+                        }
+                    }
+                    assert_eq!(
+                        accepted, raw,
+                        "deadlines={deadlines:?}, arrivals={arrivals:?}"
+                    );
+                    instances += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(instances, 8_750);
+
+    let standings: Vec<_> = pools
+        .iter()
+        .zip([(30, 120), (40, 60)])
+        .map(|(pool, (short, long))| {
+            fresh_standing(
+                pool,
+                vec![
+                    meter(
+                        BucketPeriod::FiveHour,
+                        BucketScope::All,
+                        0,
+                        1,
+                        Some(T1 + short),
+                    ),
+                    meter(BucketPeriod::Week, BucketScope::All, 0, 1, Some(T1 + long)),
+                ],
+                Some(T1),
+                T1,
+            )
+        })
+        .collect();
+    assert_bound(
+        &route(&Ledger::new(), &requests[0], T1, &pools[..2], &standings),
+        "pool-b",
+    );
+}
+
+#[test]
+fn prop_18_breadth_and_warmth_break_exact_deadline_ties() {
+    let model = "claude-opus-5-5";
+    let ask = request_candidates(
+        "ask",
+        &[("claude-code", model), ("antigravity", model)],
+        None,
+    );
+    let pools = [
+        listed("claude-code", "broad", None),
+        listed("antigravity", "narrow", None),
+    ];
+    let end = Some(T3 + 120);
+    let readings = [
+        fresh_standing(
+            &pools[0],
+            vec![meter(
+                BucketPeriod::Week,
+                BucketScope::All,
+                0,
+                DEFAULT_NEED_MICROS,
+                end,
+            )],
+            Some(T2),
+            T2,
+        ),
+        fresh_standing(
+            &pools[1],
+            vec![meter(
+                BucketPeriod::Week,
+                BucketScope::Model(ModelScope::ThirdParty),
+                0,
+                DEFAULT_NEED_MICROS,
+                end,
+            )],
+            Some(T2),
+            T2,
+        ),
+    ];
+    assert_bound(
+        &route(&Ledger::new(), &ask, T3, &pools, &readings),
+        "narrow",
+    );
+
+    for (agent, model, window) in [
+        ("claude-code", "claude-opus-5-5", 3_600),
+        ("codex", "gpt-6-astra", 300),
+    ] {
+        let pools = [listed(agent, "first", None), listed(agent, "later", None)];
+        let standings = pools.each_ref().map(|pool| {
+            fresh_standing(
+                pool,
+                vec![meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS * 4,
+                    end,
+                )],
+                Some(T2),
+                T2,
+            )
+        });
+        let ask = request_with("ask", "build", agent, model, None, None);
+        let seed = request_with("seed", "build", agent, model, None, None);
+        for (at, winner) in [
+            (T3 - window, "later"),
+            (T3 - window - 1, "first"),
+            (T3 + 1, "first"),
+        ] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, &pools[1], at);
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+        for (outcome, winner) in [(Outcome::Held, "later"), (Outcome::NotStarted, "first")] {
+            let mut ledger = Ledger::new();
+            seed_bound(&mut ledger, &seed, &pools[1], T3 - window - 10);
+            let close = close_of("g-0001", outcome, UsdMicros::new(0));
+            ledger
+                .apply(&closed_record(close, "g-0001", T3 - window))
+                .expect("seed close");
+            assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+        }
+    }
+}
+
+#[test]
+fn prop_21_determinism_bucket_order_independence_as_of_and_replay_with_non_null_as_of() {
+    let pools = [
+        listed("codex", "longer", None),
+        listed("codex", "earlier", None),
+    ];
+    let mut readings = [
+        fresh_standing(
+            &pools[0],
+            vec![
+                meter(
+                    BucketPeriod::FiveHour,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 30),
+                ),
+                meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 120),
+                ),
+            ],
+            Some(T1),
+            T3,
+        ),
+        fresh_standing(
+            &pools[1],
+            vec![
+                meter(
+                    BucketPeriod::FiveHour,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 45),
+                ),
+                meter(
+                    BucketPeriod::Week,
+                    BucketScope::All,
+                    0,
+                    DEFAULT_NEED_MICROS,
+                    Some(T3 + 60),
+                ),
+            ],
+            Some(T2),
+            T3,
+        ),
+    ];
+    let ask = request("next", "codex");
+    let mut ledger = Ledger::new();
+    let record = route(&ledger, &ask, T3, &pools, &readings);
+    assert_eq!(assert_bound(&record, "earlier").as_of, Some(ts(T1)));
+    for standing in &mut readings {
+        if let StandingReading::Fresh { buckets, .. } = &mut standing.reading {
+            buckets.reverse();
+        }
+    }
+    assert_eq!(route(&ledger, &ask, T3, &pools, &readings), record);
+    let mut mixed = readings;
+    if let StandingReading::Fresh { as_of, .. } = &mut mixed[0].reading {
+        *as_of = None;
+    }
+    assert_eq!(
+        assert_bound(&route(&ledger, &ask, T3, &pools, &mixed), "earlier").as_of,
+        None
+    );
+    mixed[0].reading = StandingReading::Unavailable;
+    assert_eq!(
+        assert_bound(&route(&ledger, &ask, T3, &pools, &mixed), "earlier").as_of,
+        None
+    );
+
+    ledger.apply(&record).expect("the dated grant applies");
+    let replayed = Ledger::replay(std::slice::from_ref(&record)).expect("the dated grant replays");
+    assert_eq!(replayed, ledger);
+    assert_eq!(route(&replayed, &ask, T3 + 1, &[], &[]), record);
+}
+
+#[test]
+fn calibrated_readings_preserve_receipt_time_and_use_the_pool_settlement_cutoff() {
+    let pools = [listed("codex", "calibrated", None)];
+    let pool = PoolSpec {
+        name: "calibrated".to_owned(),
+        agent: "codex".to_owned(),
+        kind: PoolKind::SubscriptionWindow,
+        profile: None,
+        reserve_bp: 0,
+        monthly_allowance_micros: None,
+        monthly_spent_micros: None,
+        usable: true,
+        held: false,
+    };
+    let mut spec = PoolStandingSpec {
+        slot: pool.account_slot(),
+        pool,
+        buckets: Vec::new(),
+    };
+    let mut ledger = Ledger::new();
+    let ask = request("next", "codex");
+    seed_bound(&mut ledger, &request("prior", "codex"), &pools[0], T1);
+    let size = calibrate::MIN_CAPACITY_MICROS;
+    let close = close_of("g-0001", Outcome::Held, UsdMicros::new(size));
+    ledger
+        .apply(&closed_record(close, "g-0001", T2))
+        .expect("record the burn");
+
+    let receipt = T2 + SETTLE_LAG_SECS;
+    let dated = receipt - 1;
+    spec.buckets = vec![
+        BucketStandingSpec {
+            period: BucketPeriod::FiveHour,
+            scope: BucketScope::All,
+            reading: Some(StandingReadingSpec {
+                used_bp: 0,
+                obs_time: dated,
+                received_at: receipt + 1,
+                as_of_present: true,
+                resets_at: None,
+            }),
+            estimate: BucketEstimate::exact(size),
+            published_weight_micros: size,
+        },
+        BucketStandingSpec {
+            period: BucketPeriod::Week,
+            scope: BucketScope::All,
+            reading: Some(StandingReadingSpec {
+                used_bp: 0,
+                obs_time: receipt,
+                received_at: receipt,
+                as_of_present: true,
+                resets_at: None,
+            }),
+            estimate: BucketEstimate::exact(size),
+            published_weight_micros: size,
+        },
+    ];
+    let both_dated = PoolStanding::from_calibrated(&spec).expect("two dated readings convert");
+    let StandingReading::Fresh {
+        as_of,
+        received_at,
+        buckets,
+    } = &both_dated.reading
+    else {
+        panic!("expected dated buckets");
+    };
+    assert_eq!((*as_of, *received_at), (Some(ts(dated)), ts(receipt)));
+    assert_eq!(buckets.len(), 2);
+    assert_denied(
+        &route(&ledger, &ask, T3, &pools, &[both_dated]),
+        "pools-exhausted",
+        Some(ts(dated)),
+    );
+
+    for idx in [1, 0] {
+        let reading = spec.buckets[idx].reading.as_mut().expect("fresh bucket");
+        reading.as_of_present = false;
+        reading.obs_time = reading.received_at;
+        let standing = PoolStanding::from_calibrated(&spec).expect("undated buckets convert");
+        let StandingReading::Fresh {
+            as_of,
+            received_at,
+            buckets,
+        } = &standing.reading
+        else {
+            panic!("expected fresh undated buckets");
+        };
+        assert_eq!((*as_of, *received_at), (None, ts(receipt)));
+        assert_eq!(buckets.len(), 2);
+        // A close exactly at received_at minus the settle lag is settled.
+        let grant = route(&ledger, &ask, T3, &pools, &[standing]);
+        assert_eq!(assert_bound(&grant, "calibrated").as_of, None);
+    }
+
+    let valid = spec.buckets[0].reading.expect("fresh bucket");
+    for invalid in [
+        StandingReadingSpec {
+            received_at: u64::MAX,
+            ..valid
+        },
+        StandingReadingSpec {
+            obs_time: u64::MAX,
+            as_of_present: true,
+            ..valid
+        },
+        StandingReadingSpec {
+            resets_at: Some(u64::MAX),
+            ..valid
+        },
+    ] {
+        spec.buckets[0].reading = Some(invalid);
+        assert_eq!(PoolStanding::from_calibrated(&spec), None);
+    }
+    for bucket in &mut spec.buckets {
+        bucket.reading = None;
+    }
+    assert!(matches!(
+        PoolStanding::from_calibrated(&spec),
+        Some(PoolStanding {
+            reading: StandingReading::Unavailable,
+            ..
+        })
+    ));
+    spec.pool.kind = PoolKind::ApiKey;
+    let payg = PoolStanding::from_calibrated(&spec).expect("unbudgeted API pool converts");
+    assert_eq!(
+        payg.policy,
+        PoolRoutePolicy::Payg {
+            paid_authorized: false
+        }
+    );
+    spec.pool.monthly_allowance_micros = Some(size);
+    let budgeted = PoolStanding::from_calibrated(&spec).expect("budgeted API pool converts");
+    assert_eq!(budgeted.policy, PoolRoutePolicy::Budgeted);
+    spec.slot.agent = "invalid agent".to_owned();
+    assert_eq!(PoolStanding::from_calibrated(&spec), None);
+}
+
+#[test]
+fn checked_pending_draw_overflow_blocks_the_bucket() {
+    let pools = [listed("codex", "pool", None)];
+    let key = (BucketPeriod::Week, BucketScope::All);
+    let standings = [fresh_standing(
+        &pools[0],
+        vec![meter(key.0, key.1, 0, u64::MAX, None)],
+        Some(T1),
+        T1,
+    )];
+    let tested = RoutePools::new(&pools, &standings);
+    let cutoff = T1 - SETTLE_LAG_SECS;
+    for mut draw in [
+        BucketDraw {
+            open: add_draw(Some(u128::MAX), Some(1)),
+            closed: Vec::new(),
+        },
+        BucketDraw {
+            open: Some(u128::MAX),
+            closed: vec![(T1, Some(1))],
+        },
+        BucketDraw {
+            open: Some(0),
+            closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+        },
+    ] {
+        draw.sum_closed();
+        assert_eq!(draw.unsettled_draw(cutoff), None);
+        let (_, pool) = tested.iter().next().expect("one listed pool");
+        let mut activity = RoutingActivity::default();
+        activity.draws.insert((pool.slot, key), draw);
+        assert!(matches!(
+            route_fit(&pool, &[key], &activity, 1, ts(T1), None),
+            RouteFit::Blocked(None)
+        ));
+    }
+
+    let mut out_of_order = BucketDraw {
+        open: Some(0),
+        closed: vec![(T2, Some(1)), (T1, Some(u128::MAX))],
+    };
+    out_of_order.sum_closed();
+    assert_eq!(out_of_order.unsettled_draw(T1), Some(1));
+    assert_eq!(out_of_order.unsettled_draw(T2), Some(0));
+}
+
+#[test]
+fn median_of_positive_complete_and_lower_bound_burn_changes_fit_rank() {
+    let mut ledger = Ledger::new();
+    let model = "claude-opus-5-5";
+    let class = "build";
+    let first = request_with("first", class, "claude-code", model, None, None);
+    let second = request_with("second", class, "claude-code", model, None, None);
+    for request in [&first, &second] {
+        let grant = route(&ledger, request, T1, &[], &[]);
+        ledger.apply(&grant).expect("unbound source of class burn");
+    }
+    let complete = 1_000_000;
+    let first_close = close_of("g-0001", Outcome::Held, UsdMicros::new(complete));
+    ledger
+        .apply(&closed_record(first_close, "g-0001", T1))
+        .expect("complete burn");
+    let tokens = TokenUsage::new(TokenCount::new(1_000_000), None, None, None, None)
+        .expect("partial input count");
+    let second_close = close_full("g-0002", Outcome::Held, None, Some(tokens), None);
+    let BurnEvidence::LowerBound(lower) =
+        calibrate::burn_evidence("claude-code", &Name::of(model), &second_close)
+    else {
+        panic!("partial priced tokens must give a lower bound");
+    };
+    ledger
+        .apply(&closed_record(second_close, "g-0002", T1))
+        .expect("lower-bound burn");
+    let midpoint = (complete + lower) / 2;
+    assert!(midpoint > DEFAULT_NEED_MICROS);
+
+    let pools = [
+        listed("codex", "early", None),
+        listed("codex", "large", None),
+    ];
+    let ask = request_with("fit", class, "codex", "gpt-6-astra", None, None);
+    for (capacity, winner) in [(midpoint - 1, "large"), (midpoint, "early")] {
+        let standings: Vec<_> = pools
+            .iter()
+            .zip([(capacity, T3 + 60), (lower, T3 + 120)])
+            .map(|(pool, (size, reset))| {
+                fresh_standing(
+                    pool,
+                    vec![meter(
+                        BucketPeriod::Week,
+                        BucketScope::All,
+                        0,
+                        size,
+                        Some(reset),
+                    )],
+                    Some(T2),
+                    T2,
+                )
+            })
+            .collect();
+        assert_bound(&route(&ledger, &ask, T3, &pools, &standings), winner);
+    }
+}
+
+#[test]
+fn a_pool_reopens_only_after_every_blocker_and_wait_uses_the_earliest_pool() {
+    let pools = [
+        listed("codex", "held", None),
+        listed("codex", "other", None),
+    ];
+    let mut ledger = Ledger::new();
+    seed_bound(&mut ledger, &request("limit", "codex"), &pools[0], T1);
+    let close = close_of("g-0001", limited(Some(T3 + 150)), None);
+    ledger
+        .apply(&closed_record(close, "g-0001", T1))
+        .expect("record source 1 hold");
+    let five = meter(
+        BucketPeriod::FiveHour,
+        BucketScope::All,
+        BP_SCALE,
+        1,
+        Some(T3 + 60),
+    );
+    let week = meter(
+        BucketPeriod::Week,
+        BucketScope::All,
+        BP_SCALE,
+        1,
+        Some(T3 + 120),
+    );
+    let mut standings = [
+        fresh_standing(&pools[0], vec![five, week], Some(T2), T2),
+        fresh_standing(&pools[1], vec![week], Some(T2), T2),
+    ];
+    let ask = request("new", "codex");
+    let waited = route(&ledger, &ask, T3, &pools, &standings);
+    assert_wait(&waited, "pools-busy", T3 + 120, Some(ts(T2)));
+    standings[1].policy = PoolRoutePolicy::Payg {
+        paid_authorized: false,
+    };
+    let waited = route(&ledger, &ask, T3, &pools, &standings);
+    assert_wait(&waited, "pools-busy", T3 + 150, Some(ts(T2)));
+    let no_reset = BucketStanding {
+        resets_at: None,
+        ..week
+    };
+    standings[0].reading = fresh_standing(&pools[0], vec![five, no_reset], Some(T2), T2).reading;
+    assert_denied(
+        &route(&ledger, &ask, T3, &pools, &standings),
+        "pools-exhausted",
+        Some(ts(T2)),
+    );
+}
 
 #[test]
 fn the_first_listed_pool_of_the_agent_is_granted() {
@@ -386,6 +1468,41 @@ fn the_handlers_lines_are_the_ones_section_27_gives() {
     in_section("unknown-grant close deny", &unknown);
     let read = parse_close_answer(unknown.as_bytes());
     assert!(read.is_ok(), "unknown-grant close deny: {read:?}");
+
+    let dated_pools = [listed("claude-code", "pool-a", Some("/home/u/.claude-a"))];
+    let mut dated = Ledger::new();
+    let build = request_for_session("run-01m9:build", "claude-code", Name::of("s-1"));
+    let initial = route(&dated, &build, at, &dated_pools, &[]);
+    dated
+        .apply(&initial)
+        .expect("seed session for the dated deny");
+    let [pool] = &dated_pools;
+    let observed = at - 288;
+    let standings = [fresh_standing(
+        pool,
+        vec![meter(
+            BucketPeriod::Week,
+            BucketScope::All,
+            BP_SCALE,
+            1,
+            None,
+        )],
+        Some(observed),
+        at,
+    )];
+    let ordinary = request("run-01m9:test", "claude-code");
+    let sticky = request_for_session("run-01m9:resume", "claude-code", Name::of("s-1"));
+    for (request, reason) in [
+        (&ordinary, "pools-exhausted"),
+        (&sticky, "session-pool-exhausted"),
+    ] {
+        let record = route(&dated, request, at, &dated_pools, &standings);
+        assert_denied(&record, reason, Some(ts(observed)));
+        let denied = record.line();
+        in_section(reason, &denied);
+        assert!(parse_answer(denied.as_bytes()).is_ok(), "{denied}");
+    }
+
     for seq in 2..=4_097 {
         open_unbound(&mut ledger, seq, at);
     }
@@ -394,4 +1511,324 @@ fn the_handlers_lines_are_the_ones_section_27_gives() {
     in_section("grants-full deny", &full);
     let read = parse_answer(full.as_bytes());
     assert!(read.is_ok(), "grants-full deny: {read:?}");
+}
+
+const SUB_DOLLAR_ALLOWANCE_MICROS: u64 = 400_000;
+
+fn monthly_test_pool(agent: &str, name: &str, kind: PoolKind, profile: Option<&str>) -> PoolSpec {
+    PoolSpec {
+        agent: agent.to_owned(),
+        name: name.to_owned(),
+        kind,
+        profile: profile.map(str::to_owned),
+        reserve_bp: 0,
+        monthly_allowance_micros: Some(SUB_DOLLAR_ALLOWANCE_MICROS),
+        monthly_spent_micros: Some(0),
+        usable: true,
+        held: false,
+    }
+}
+
+fn monthly_test_standings(ledger: &Ledger, specs: &[PoolSpec], now: u64) -> Vec<PoolStanding> {
+    Calibrator::new()
+        .ingest_poll(
+            &PollCapture::default(),
+            &ledger.calibration_view(),
+            specs,
+            now,
+        )
+        .standings
+        .iter()
+        .map(|spec| PoolStanding::from_calibrated(spec).expect("a calibrated standing"))
+        .collect()
+}
+
+fn monthly_answer(
+    ledger: &Ledger,
+    request: &Request,
+    now: u64,
+    pools: &[Listed],
+    standings: &[PoolStanding],
+) -> Answer {
+    let record =
+        ledger.decide_with_standings(request.render().as_bytes(), ts(now), pools, standings);
+    let Record::Asked { answer, .. } = record else {
+        panic!("expected an answer to a budget request, got {record:?}");
+    };
+    answer
+}
+
+#[test]
+fn sub_dollar_spend_and_unsettled_draw_can_exhaust_both_admission_paths() {
+    for (agent, model, kind) in [
+        ("codex", "gpt-6-astra", PoolKind::Credits),
+        ("codex", "gpt-6-astra", PoolKind::ApiKey),
+        ("claude-code", "claude-opus-5-5", PoolKind::Credits),
+        ("claude-code", "claude-opus-5-5", PoolKind::ApiKey),
+        ("copilot", "gpt-5-mini", PoolKind::Credits),
+        ("copilot", "gpt-5-mini", PoolKind::ApiKey),
+    ] {
+        let pools = [listed(agent, "budget", None)];
+        let [pool] = &pools;
+        let mut spec = monthly_test_pool(agent, "budget", kind, None);
+        let session = Name::of("budget-session");
+        let allowance = SUB_DOLLAR_ALLOWANCE_MICROS;
+        let draw = allowance / 2;
+        let first = request_with(
+            "first",
+            "build",
+            agent,
+            model,
+            UsdMicros::new(draw),
+            Some(session.clone()),
+        );
+        let next_cost = UsdMicros::new(1);
+        let ordinary = request_with("ordinary", "build", agent, model, next_cost, None);
+        let resume = request_with("resume", "build", agent, model, next_cost, Some(session));
+        let mut open = Ledger::new();
+        spec.monthly_spent_micros = Some(draw);
+        let standings = monthly_test_standings(&open, std::slice::from_ref(&spec), T1);
+        let initial = route(&open, &first, T1, &pools, &standings);
+        let grant = assert_bound(&initial, "budget");
+        assert_eq!(
+            grant.binding.as_ref(),
+            Some(&pool.binding),
+            "{agent} {kind}"
+        );
+        open.apply(&initial)
+            .expect("record the affordable prior grant");
+
+        // Both closes use the same poll receipt as their settlement reference.
+        let cutoff = T2 - SETTLE_LAG_SECS;
+        let [settled, retained] = [cutoff, cutoff + 1].map(|closed_at| {
+            // Each snapshot closes the same initial grant at a different time.
+            let mut closed = open.clone();
+            let id = grant.grant.as_str();
+            let close = close_of(id, Outcome::Held, UsdMicros::new(draw));
+            closed
+                .apply(&closed_record(close, id, closed_at))
+                .expect("close the budget grant");
+            closed
+        });
+
+        // The affordable draws leave one micro of headroom after a single charge.
+        for (case, ledger, spent, exhausted) in [
+            ("spend alone", &settled, allowance, true),
+            ("open draw", &open, draw, true),
+            ("affordable open draw", &open, draw - 1, false),
+            ("close after cutoff", &retained, draw, true),
+            ("close at cutoff", &settled, draw, false),
+            ("affordable retained close", &retained, draw - 1, false),
+        ] {
+            spec.monthly_spent_micros = Some(spent);
+            let standings = monthly_test_standings(ledger, std::slice::from_ref(&spec), T2);
+            for (request, reason) in [
+                (&ordinary, "pools-exhausted"),
+                (&resume, "session-pool-exhausted"),
+            ] {
+                match monthly_answer(ledger, request, T3, &pools, &standings) {
+                    Answer::Deny(deny) if exhausted => {
+                        assert_eq!(deny.reason.as_str(), reason, "{agent} {kind} {case}");
+                        assert_eq!(deny.as_of, None, "{agent} {kind} {case}");
+                    }
+                    Answer::Grant(grant) if !exhausted => {
+                        assert_eq!(
+                            grant.binding.as_ref(),
+                            Some(&pool.binding),
+                            "{agent} {kind} {case}"
+                        );
+                        assert_eq!(grant.as_of, None, "{agent} {kind} {case}");
+                    }
+                    answer => {
+                        panic!(
+                            "{agent} {kind} {case} for {}, expected exhaustion {exhausted}, got {answer:?}",
+                            request.work().as_str()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn monthly_draw_follows_the_grants_bound_pool_once_across_aliases() {
+    let agent = "copilot";
+    let profile = "retired-budget";
+    let pools =
+        ["budget", "alias", "subscription", "payg"].map(|name| listed(agent, name, Some(profile)));
+    let [budget, alias, subscription, payg] = &pools;
+    let retired = listed(agent, profile, None);
+    let mut specs = [
+        monthly_test_pool(agent, "budget", PoolKind::Credits, Some(profile)),
+        monthly_test_pool(agent, "alias", PoolKind::ApiKey, Some(profile)),
+        monthly_test_pool(
+            agent,
+            "subscription",
+            PoolKind::SubscriptionWindow,
+            Some(profile),
+        ),
+        monthly_test_pool(agent, "payg", PoolKind::ApiKey, Some(profile)),
+    ];
+    let [budget_spec, alias_spec, subscription_spec, payg_spec] = &specs;
+    let slot = subscription_spec.account_slot();
+    assert_eq!(slot, budget_spec.account_slot());
+    assert_eq!(slot, alias_spec.account_slot());
+    assert_eq!(slot, payg_spec.account_slot());
+    assert_eq!(slot.account_key_sha256, Some(retired.binding.pool.sha256()));
+
+    let retired_spec = monthly_test_pool(agent, profile, PoolKind::Credits, None);
+    let session = Name::of("alias-session");
+    let model = "claude-opus-5";
+    let request = |work, burn, session| {
+        request_with(work, "build", agent, model, UsdMicros::new(burn), session)
+    };
+    let draw = 120_000;
+    let excluded_draw = 200_000;
+    let mut open = Ledger::new();
+    for (pool, spec, work, burn, named) in [
+        (alias, alias_spec, "place", 0, Some(session.clone())),
+        (budget, budget_spec, "metered", draw, None),
+        (subscription, subscription_spec, "sub", excluded_draw, None),
+        (&retired, &retired_spec, "retired", excluded_draw, None),
+        (payg, payg_spec, "before-payg", excluded_draw, None),
+    ] {
+        let standings = monthly_test_standings(&open, std::slice::from_ref(spec), T1);
+        let placement = open.decide_with_standings(
+            request(work, burn, named).render().as_bytes(),
+            ts(T1),
+            std::slice::from_ref(pool),
+            &standings,
+        );
+        assert!(
+            matches!(&placement, Record::Asked { answer: Answer::Grant(grant), .. }
+            if grant.binding.as_ref() == Some(&pool.binding)),
+            "{placement:?}"
+        );
+        open.apply(&placement).expect("seed a bound grant");
+    }
+    let mut closed = open.clone();
+    for (id, burn) in [
+        ("g-0002", draw),
+        ("g-0003", excluded_draw),
+        ("g-0004", excluded_draw),
+        ("g-0005", excluded_draw),
+    ] {
+        let close = close_of(id, Outcome::Held, UsdMicros::new(burn));
+        closed
+            .apply(&closed_record(close, id, T2))
+            .expect("close the grant");
+    }
+
+    // This listed alias loses its allowance while its grant is still in the ledger.
+    let [_, _, _, payg_spec] = &mut specs;
+    payg_spec.monthly_allowance_micros = None;
+    payg_spec.monthly_spent_micros = None;
+    let ordinary = request("ordinary", 1, None);
+    let resume = request("resume", 1, Some(session));
+    for ledger in [&open, &closed] {
+        // At the first spend, one 120,000 draw leaves room. Charging it twice
+        // or adding any excluded draw would exhaust both budget aliases.
+        for (spent, ordinary_pool, resumes) in
+            [(200_000, budget, true), (280_000, subscription, false)]
+        {
+            let [budget_spec, alias_spec, _, _] = &mut specs;
+            budget_spec.monthly_spent_micros = Some(spent);
+            alias_spec.monthly_spent_micros = Some(spent);
+            let standings = monthly_test_standings(ledger, &specs, T2);
+            let answer = monthly_answer(ledger, &ordinary, T2, &pools, &standings);
+            let Answer::Grant(grant) = answer else {
+                panic!("expected an ordinary grant at spend {spent}, got {answer:?}");
+            };
+            assert_eq!(
+                grant.binding.as_ref(),
+                Some(&ordinary_pool.binding),
+                "spend {spent}"
+            );
+            match monthly_answer(ledger, &resume, T2, &pools, &standings) {
+                Answer::Grant(grant) if resumes => {
+                    assert_eq!(grant.binding.as_ref(), Some(&alias.binding));
+                }
+                Answer::Deny(deny) if !resumes => {
+                    assert_eq!(deny.reason.as_str(), "session-pool-exhausted");
+                    assert_eq!(deny.as_of, None);
+                }
+                answer => panic!("unexpected session answer at spend {spent}: {answer:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn monthly_admission_preserves_the_last_micro_of_exact_headroom() {
+    let agent = "codex";
+    let model = "gpt-6-astra";
+    let pools = [listed(agent, "budget", None)];
+    let [pool] = &pools;
+    let mut spec = monthly_test_pool(agent, "budget", PoolKind::Credits, None);
+    let session = Name::of("budget-session");
+    let ask = |work, cost, session| {
+        request_with(work, "build", agent, model, UsdMicros::new(cost), session)
+    };
+    let ordinary = ask("ordinary", 1, None);
+    let resume = ask("resume", 1, Some(session.clone()));
+
+    for (spent_with_headroom, draw) in [(200_001, 199_998), (399_999, 0)] {
+        let prior = ask("prior", draw, Some(session.clone()));
+        let mut ledger = Ledger::new();
+        let _ = decide_and_apply(&mut ledger, &prior.render(), T1, &pools);
+
+        for (spent, reserve, ordinary_fits, resume_fits) in [
+            (spent_with_headroom, 0, true, true),
+            (spent_with_headroom + 1, 0, false, false),
+            (spent_with_headroom, 1, false, true),
+            (spent_with_headroom + 1, 1, false, false),
+        ] {
+            spec.monthly_spent_micros = Some(spent);
+            spec.reserve_bp = reserve;
+            let standings = monthly_test_standings(&ledger, std::slice::from_ref(&spec), T2);
+            for (request, fits, reason) in [
+                (&ordinary, ordinary_fits, "pools-exhausted"),
+                (&resume, resume_fits, "session-pool-exhausted"),
+            ] {
+                match monthly_answer(&ledger, request, T2, &pools, &standings) {
+                    Answer::Grant(grant) if fits => {
+                        assert_eq!(grant.binding.as_ref(), Some(&pool.binding));
+                    }
+                    Answer::Deny(deny) if !fits => {
+                        assert_eq!(deny.reason.as_str(), reason);
+                        assert_eq!(deny.as_of, None);
+                    }
+                    answer => panic!(
+                        "{} at spend {spent}, draw {draw}, and reserve {reserve}, expected grant {fits}, got {answer:?}",
+                        request.work().as_str()
+                    ),
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn equally_affordable_monthly_pools_still_rank_by_model_breadth() {
+    let pools = [
+        listed("claude-code", "broader", None),
+        listed("codex", "narrower", None),
+    ];
+    let specs = [
+        monthly_test_pool("claude-code", "broader", PoolKind::Credits, None),
+        monthly_test_pool("codex", "narrower", PoolKind::ApiKey, None),
+    ]
+    .map(|spec| PoolSpec {
+        monthly_allowance_micros: Some(DEFAULT_NEED_MICROS),
+        ..spec
+    });
+    let ask = request_candidates(
+        "breadth",
+        &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-6-astra")],
+        None,
+    );
+    let ledger = Ledger::new();
+    let standings = monthly_test_standings(&ledger, &specs, T1);
+    assert_bound(&route(&ledger, &ask, T2, &pools, &standings), "narrower");
 }

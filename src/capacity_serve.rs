@@ -2771,7 +2771,7 @@ mod tests {
 
         let mut client = connect_client(&server.socket_path);
 
-        // 1. Multi-candidate ask: antigravity has no listed pool, so claude-code's pool-c wins.
+        // 1. Antigravity has no listed pool. Codex has narrower capability breadth.
         let req1 = make_request(
             "w-1",
             &[
@@ -2790,10 +2790,10 @@ mod tests {
             other => panic!("expected Grant for req1, got {other:?}"),
         };
         assert_eq!(grant1.grant.as_str(), "g-0001");
-        assert_eq!(grant1.agent.as_str(), "claude-code");
-        let bind1 = grant1.binding.as_ref().expect("bound to pool-c");
-        assert!(bind1.pool.names("pool-c"));
-        assert_eq!(bind1.profile.as_ref().map(Profile::as_str), Some("/p/c"));
+        assert_eq!(grant1.agent.as_str(), "codex");
+        let bind1 = grant1.binding.as_ref().expect("bound to pool-x");
+        assert!(bind1.pool.names("pool-x"));
+        assert_eq!(bind1.profile.as_ref().map(Profile::as_str), Some("/p/x"));
 
         // 2. Close g-0001 with Limited + resets_at + TokenUsage + close.session.
         let future_reset = Time::from_unix(util::unix_seconds_now() + 3_600).expect("future time");
@@ -2824,7 +2824,7 @@ mod tests {
             other => panic!("expected Closed for g-0001, got {other:?}"),
         }
 
-        // 3. Multi-candidate ask while claude-code's pool-c is held -> grants codex/pool-x.
+        // 3. While Codex's pool-x is held, grant Claude Code's pool-c.
         let req2 = make_request(
             "w-2",
             &[("claude-code", "claude-opus-5-5"), ("codex", "gpt-5-codex")],
@@ -2836,21 +2836,21 @@ mod tests {
                 .expect("parse ans2");
         let grant2 = match ans2 {
             protocol::Answer::Grant(g) => g,
-            other => panic!("expected Grant on codex, got {other:?}"),
+            other => panic!("expected Grant on claude-code, got {other:?}"),
         };
         assert_eq!(grant2.grant.as_str(), "g-0002");
-        assert_eq!(grant2.agent.as_str(), "codex");
+        assert_eq!(grant2.agent.as_str(), "claude-code");
         assert!(
             grant2
                 .binding
                 .as_ref()
-                .is_some_and(|b| b.pool.names("pool-x"))
+                .is_some_and(|b| b.pool.names("pool-c"))
         );
 
-        // 4. Cross-work resume via close.session for claude-code -> session-pool-busy.
+        // 4. Codex's cross-work resume waits on the original pool.
         let req3 = make_request(
             "w-3",
-            &[("claude-code", "claude-opus-5-5")],
+            &[("codex", "gpt-5-codex")],
             None,
             Some("sess-path-b"),
         );
@@ -2868,7 +2868,7 @@ mod tests {
         // 5. Cross-agent session mismatch via close.session -> session-agent-mismatch.
         let req4 = make_request(
             "w-4",
-            &[("codex", "gpt-5-codex")],
+            &[("claude-code", "claude-opus-5-5")],
             None,
             Some("sess-path-b"),
         );
@@ -2882,13 +2882,13 @@ mod tests {
             other => panic!("expected session-agent-mismatch Deny, got {other:?}"),
         }
 
-        // 6. Close g-0002 with Held + close.session and resume across a new work id on codex.
+        // 6. Close g-0002 with Held + close.session and resume across a new work id on Claude Code.
         let close2 = protocol::Close::new(
             grant2.grant,
             protocol::Outcome::Held,
             protocol::UsdMicros::new(0),
             None,
-            Some(Name::of("sess-codex-2")),
+            Some(Name::of("sess-claude-2")),
         )
         .expect("valid close2");
         let c_ans2 = protocol::parse_close_answer(
@@ -2899,9 +2899,9 @@ mod tests {
 
         let req5 = make_request(
             "w-5",
-            &[("codex", "gpt-5-codex")],
+            &[("claude-code", "claude-opus-5-5")],
             None,
-            Some("sess-codex-2"),
+            Some("sess-claude-2"),
         );
         let ans5 =
             protocol::parse_answer(send_and_read_line(&mut client, &req5.render()).as_bytes())
@@ -2909,10 +2909,10 @@ mod tests {
         match ans5 {
             protocol::Answer::Grant(g) => {
                 assert_eq!(g.grant.as_str(), "g-0003");
-                assert_eq!(g.agent.as_str(), "codex");
-                assert!(g.binding.as_ref().is_some_and(|b| b.pool.names("pool-x")));
+                assert_eq!(g.agent.as_str(), "claude-code");
+                assert!(g.binding.as_ref().is_some_and(|b| b.pool.names("pool-c")));
             }
-            other => panic!("expected resumed Grant g-0003 on codex, got {other:?}"),
+            other => panic!("expected resumed Grant g-0003 on claude-code, got {other:?}"),
         }
 
         drop(client);
@@ -5244,7 +5244,6 @@ mod tests {
             &[
                 ("antigravity", "claude-opus-5-5"),
                 ("claude-code", "claude-opus-5-5"),
-                ("codex", "gpt-5-codex"),
             ],
             Some(2_000_000),
             None,

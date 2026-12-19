@@ -184,7 +184,7 @@ fn multi_candidate_failover_does_not_block_resuming_earlier_agent_session() {
             None,
         );
         let multi_line = multi.render();
-        let g1 = decide_and_apply(&mut ledger, &multi_line, T1, &failover_pools);
+        let g1 = decide_and_apply(&mut ledger, &multi_line, T1, &failover_pools[..1]);
         let expected_g1 = concat!(
             r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
             r#""pool":"pool-a","pool_sha256":null,"profile":"/home/u/.claude-a","#,
@@ -253,20 +253,21 @@ fn multi_candidate_failover_does_not_block_resuming_earlier_agent_session() {
 
 #[test]
 fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
+    // Both synthetic agents have the same capability breadth.
     let claude_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
     let claude_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
-    let codex_x = listed("codex", "pool-x", Some("/home/u/.codex-x"));
-    let claude_first_pools = [claude_a.clone(), codex_x.clone()];
-    let codex_first_pools = [codex_x.clone(), claude_a.clone()];
+    let other_x = listed("other", "pool-x", Some("/home/u/.other-x"));
+    let claude_first_pools = [claude_a.clone(), other_x.clone()];
+    let other_first_pools = [other_x.clone(), claude_a.clone()];
 
-    let claude_codex = request_candidates(
+    let claude_other = request_candidates(
         "w-1",
-        &[("claude", "claude-opus"), ("codex", "gpt-5")],
+        &[("claude", "claude-opus"), ("other", "model-x")],
         None,
     );
-    let codex_claude = request_candidates(
+    let other_claude = request_candidates(
         "w-1",
-        &[("codex", "gpt-5"), ("claude", "claude-opus")],
+        &[("other", "model-x"), ("claude", "claude-opus")],
         None,
     );
     let expected_claude = concat!(
@@ -274,35 +275,35 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
         r#""pool":"pool-a","pool_sha256":null,"profile":"/home/u/.claude-a","#,
         r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
     );
-    let expected_codex = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"codex","#,
-        r#""pool":"pool-x","pool_sha256":null,"profile":"/home/u/.codex-x","#,
+    let expected_other = concat!(
+        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"other","#,
+        r#""pool":"pool-x","pool_sha256":null,"profile":"/home/u/.other-x","#,
         r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
     );
     let empty = Ledger::new();
-    for pools in [&claude_first_pools, &codex_first_pools] {
+    for pools in [&claude_first_pools, &other_first_pools] {
         assert_eq!(
             empty
-                .decide(claude_codex.render().as_bytes(), ts(T1), pools)
+                .decide(claude_other.render().as_bytes(), ts(T1), pools)
                 .line(),
             expected_claude,
             "{pools:?}"
         );
         assert_eq!(
             empty
-                .decide(codex_claude.render().as_bytes(), ts(T1), pools)
+                .decide(other_claude.render().as_bytes(), ts(T1), pools)
                 .line(),
-            expected_codex,
+            expected_other,
             "{pools:?}"
         );
     }
 
-    let all_pools = [claude_a.clone(), claude_b, codex_x.clone()];
+    let all_pools = [claude_a.clone(), claude_b, other_x.clone()];
     let earlier = T1 + 3_600;
     let mid = T1 + 5_400;
     let later = T1 + 7_200;
     let mut ledger = Ledger::new();
-    let _ = decide_and_apply(&mut ledger, &claude_codex.render(), T1, &all_pools);
+    let _ = decide_and_apply(&mut ledger, &claude_other.render(), T1, &all_pools);
     let _ = decide_and_apply(
         &mut ledger,
         &close_line("g-0001", limited(Some(later))),
@@ -312,7 +313,7 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
 
     let w2 = request_candidates(
         "w-2",
-        &[("claude", "claude-opus"), ("codex", "gpt-5")],
+        &[("claude", "claude-opus"), ("other", "model-x")],
         None,
     );
     let g2 = decide_and_apply(&mut ledger, &w2.render(), T2, &all_pools);
@@ -331,13 +332,13 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
 
     let w3 = request_candidates(
         "w-3",
-        &[("claude", "claude-opus"), ("codex", "gpt-5")],
+        &[("claude", "claude-opus"), ("other", "model-x")],
         None,
     );
     let g3 = decide_and_apply(&mut ledger, &w3.render(), T2 + 60, &all_pools);
     let expected_g3 = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-3","grant":"g-0003","agent":"codex","#,
-        r#""pool":"pool-x","pool_sha256":null,"profile":"/home/u/.codex-x","#,
+        r#"{"protocol":1,"type":"grant","work":"w-3","grant":"g-0003","agent":"other","#,
+        r#""pool":"pool-x","pool_sha256":null,"profile":"/home/u/.other-x","#,
         r#""at":"2026-12-08T05:11:00Z","as_of":null}"#,
     );
     assert_eq!(g3, expected_g3);
@@ -354,12 +355,12 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
     );
     let w4_ab = request_candidates(
         "w-4",
-        &[("claude", "claude-opus"), ("codex", "gpt-5")],
+        &[("claude", "claude-opus"), ("other", "model-x")],
         None,
     );
     let w4_ba = request_candidates(
         "w-4",
-        &[("codex", "gpt-5"), ("claude", "claude-opus")],
+        &[("other", "model-x"), ("claude", "claude-opus")],
         None,
     );
     for req in [&w4_ab, &w4_ba] {
@@ -367,7 +368,7 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
         assert_eq!(waited.line(), expected_wait);
     }
 
-    let two_pools = [claude_a, codex_x];
+    let two_pools = [claude_a, other_x];
     let mut reverse = Ledger::new();
     let _ = decide_and_apply(&mut reverse, &request_line("w-1", "claude"), T1, &two_pools);
     let _ = decide_and_apply(
@@ -376,7 +377,7 @@ fn multi_candidate_placement_uses_caller_order_and_fails_over_when_held() {
         T2,
         &two_pools,
     );
-    let _ = decide_and_apply(&mut reverse, &request_line("w-2", "codex"), T1, &two_pools);
+    let _ = decide_and_apply(&mut reverse, &request_line("w-2", "other"), T1, &two_pools);
     let _ = decide_and_apply(
         &mut reverse,
         &close_line("g-0002", limited(Some(later))),

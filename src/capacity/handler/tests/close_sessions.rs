@@ -177,12 +177,12 @@ fn latest_same_agent_grant_wins_a_shared_session() {
     let pool_a = listed("claude", "pool-a", Some("/home/u/.claude-a"));
     let pool_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
     let a_first = [pool_a.clone(), pool_b.clone()];
-    let b_first = [pool_b.clone(), pool_a.clone()];
+    let b_only = [pool_b];
 
     for close_first_then_second in [true, false] {
         let mut ledger = Ledger::new();
         let _ = decide_and_apply(&mut ledger, &request_line("w-1", "claude"), T1, &a_first);
-        let _ = decide_and_apply(&mut ledger, &request_line("w-2", "claude"), T1, &b_first);
+        let _ = decide_and_apply(&mut ledger, &request_line("w-2", "claude"), T1, &b_only);
         let close_1 = close_full(
             "g-0001",
             Outcome::Held,
@@ -228,7 +228,7 @@ fn latest_same_agent_grant_wins_a_shared_session() {
     let mut open_wins = Ledger::new();
     let _ = decide_and_apply(&mut open_wins, &request_line("w-1", "claude"), T1, &a_first);
     let open_req = request_for_session("w-2", "claude", Name::of("s-open"));
-    let _ = decide_and_apply(&mut open_wins, &open_req.render(), T1, &b_first);
+    let _ = decide_and_apply(&mut open_wins, &open_req.render(), T1, &b_only);
     let close_1 = close_full(
         "g-0001",
         Outcome::Held,
@@ -273,12 +273,13 @@ fn close_reported_session_outranks_work_fallback_for_same_agent() {
     let pool_b = listed("claude", "pool-b", Some("/home/u/.claude-b"));
     let a_first = [pool_a.clone(), pool_b.clone()];
     let b_first = [pool_b.clone(), pool_a.clone()];
+    let b_only = &b_first[..1];
 
     let mut ledger_a = Ledger::new();
     let _ = decide_and_apply(&mut ledger_a, &request_line("w-1", "claude"), T1, &a_first);
     let close_1 = close_full("g-0001", Outcome::Held, None, None, Some(Name::of("s-1")));
     let _ = decide_and_apply(&mut ledger_a, &close_1.render(), T2, &a_first);
-    let _ = decide_and_apply(&mut ledger_a, &request_line("w-1", "claude"), T2, &b_first);
+    let _ = decide_and_apply(&mut ledger_a, &request_line("w-1", "claude"), T2, b_only);
     let _ = decide_and_apply(
         &mut ledger_a,
         &close_line("g-0002", Outcome::Held),
@@ -311,7 +312,7 @@ fn close_reported_session_outranks_work_fallback_for_same_agent() {
         T2,
         &a_first,
     );
-    let _ = decide_and_apply(&mut ledger_b, &request_line("w-2", "claude"), T2, &b_first);
+    let _ = decide_and_apply(&mut ledger_b, &request_line("w-2", "claude"), T2, b_only);
     let close_2 = close_full("g-0002", Outcome::Held, None, None, Some(Name::of("s-2")));
     let _ = decide_and_apply(&mut ledger_b, &close_2.render(), T2 + 60, &b_first);
     let resume_s2 = request_for_session("w-1", "claude", Name::of("s-2"));

@@ -299,9 +299,17 @@ fn a_grant_record_the_ledger_could_not_write_is_refused() {
         as_of: Some(ts(T1)),
         ..base
     };
-    for grant in [reused, skipped, other_work, dated] {
+    for grant in [reused, skipped, other_work] {
         assert_unfollowed(&mut live, &history, &grant_record(&plain, grant));
     }
+    let dated_record = grant_record(&plain, dated);
+    let mut dated_live = live.clone();
+    dated_live
+        .apply(&dated_record)
+        .expect("a dated grant applies");
+    let mut dated_history = history.clone();
+    dated_history.push(dated_record);
+    assert_eq!(Ledger::replay(&dated_history), Ok(dated_live));
     let close = close_line("g-0001", Outcome::Held);
     let closed = step_and_replay(&mut live, &mut history, &close, T2, &pools);
     let expected = concat!(
