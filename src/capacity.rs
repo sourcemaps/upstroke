@@ -1010,6 +1010,7 @@ pub fn report(
         .iter()
         .zip(&estimates)
         .map(|(pool, estimate)| {
+            let held = estimate.remaining == Remaining::Exhausted;
             let reserve_bp = if pool.reserve.is_finite() {
                 // Clamping before scaling bounds the rounded integer by BP_SCALE.
                 (pool.reserve.clamp(0.0, 1.0) * f64::from(calibrate::BP_SCALE)).round() as u32
@@ -1022,7 +1023,7 @@ pub fn report(
                         let allowance =
                             protocol::UsdMicros::from_usd(units).map(protocol::UsdMicros::get);
                         let spent = allowance.and_then(|cap| {
-                            if estimate.remaining == Remaining::Exhausted {
+                            if held {
                                 return Some(cap);
                             }
                             let self_usd = estimate
@@ -1062,6 +1063,7 @@ pub fn report(
                 monthly_allowance_micros,
                 monthly_spent_micros,
                 usable: pool.usable,
+                held,
             }
         })
         .collect();

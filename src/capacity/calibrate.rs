@@ -357,7 +357,7 @@ pub fn burn_evidence(agent: &str, model: &Name, close: &Close) -> BurnEvidence {
 // Account slots, bucket keys, quantizer, & capability breadth
 // ---------------------------------------------------------------------------
 
-/// Integer configuration needed to calibrate and project a pool's standing.
+/// Pool inputs for calibration and capacity projection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolSpec {
     pub name: String,
@@ -368,6 +368,8 @@ pub struct PoolSpec {
     pub monthly_allowance_micros: Option<u64>,
     pub monthly_spent_micros: Option<u64>,
     pub usable: bool,
+    /// An exhaustion signal on this alias closes its slot in the pooled report.
+    pub held: bool,
 }
 
 /// Whether a window was read under the agent default or a named profile.
@@ -402,7 +404,7 @@ impl PoolSpec {
     }
 }
 
-/// Hashes all pool fields in canonical order, independent of input order.
+/// Hashes pool identity, reserve, monthly allowance, spend, and usability in canonical order.
 ///
 /// Strings have big-endian `u64` byte lengths and optional values carry a
 /// presence byte, so adjacent fields and absent values have distinct encodings.
@@ -4434,7 +4436,9 @@ fn build_pooled_report(
     let mut verbose_pools = Vec::new();
     for pool in pools {
         let aliases = accounts.entry(pool.account_slot()).or_default();
-        aliases.reserve_bp = aliases.reserve_bp.max(pool.reserve_bp);
+        // A full reserve closes both open headroom and burst readiness for every alias.
+        let reserve_bp = if pool.held { BP_SCALE } else { pool.reserve_bp };
+        aliases.reserve_bp = aliases.reserve_bp.max(reserve_bp);
         let snapshot = find_pool_snapshot(windows, pool, current_pools_sha256);
         if let Some(snapshot) = snapshot {
             verbose_pools.push(render_pool_windows(snapshot));
@@ -6238,6 +6242,7 @@ mod tests {
             monthly_allowance_micros: None,
             monthly_spent_micros: None,
             usable: true,
+            held: false,
         }
     }
 

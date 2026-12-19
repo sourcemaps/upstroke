@@ -218,6 +218,7 @@ fn pooled_capacity_files(
     CapacityOptions,
     std::path::PathBuf,
     calibrate::WindowsSnapshot,
+    Vec<calibrate::PoolSpec>,
 ) {
     use crate::workspace_manager::fixture::write_file;
     use calibrate::{
@@ -259,6 +260,7 @@ profile = "team"
             monthly_allowance_micros: None,
             monthly_spent_micros: None,
             usable: true,
+            held: false,
         });
         let windows = [
             (BucketPeriod::FiveHour, five_hour, 3_600),
@@ -313,6 +315,7 @@ profile = "team"
         },
         serve_dir.join("windows-latest.json"),
         windows,
+        specs,
     )
 }
 
@@ -321,7 +324,7 @@ fn report_renders_pooled_summary_verbose_breakdown_and_corrupt_snapshot_fallback
     use crate::workspace_manager::fixture::{scratch, write_file};
 
     let tree = scratch("capacity-pooled-report");
-    let (opts, windows_path, mut windows) = pooled_capacity_files(tree.path(), "", vec![]);
+    let (opts, windows_path, mut windows, _) = pooled_capacity_files(tree.path(), "", vec![]);
     let load = || report(&opts, &NoAdapters).expect("capacity report");
     let write_snapshot = |snapshot: &calibrate::WindowsSnapshot| {
         write_file(
@@ -484,6 +487,7 @@ monthly_allowance = 100
             monthly_allowance_micros: Some(CAP),
             monthly_spent_micros: Some(CAP),
             usable: true,
+            held: true,
         },
         calibrate::PoolSpec {
             name: "credits".to_owned(),
@@ -494,6 +498,7 @@ monthly_allowance = 100
             monthly_allowance_micros: Some(CAP),
             monthly_spent_micros: Some(CAP),
             usable: true,
+            held: false,
         },
         calibrate::PoolSpec {
             name: "requests".to_owned(),
@@ -504,9 +509,10 @@ monthly_allowance = 100
             monthly_allowance_micros: None,
             monthly_spent_micros: None,
             usable: true,
+            held: false,
         },
     ];
-    let (opts, windows_path, windows) = pooled_capacity_files(tree.path(), extra_pools, specs);
+    let (opts, windows_path, windows, _) = pooled_capacity_files(tree.path(), extra_pools, specs);
     write_file(
         &windows_path,
         &calibrate::encode_persisted_windows_json(&windows).expect("valid windows"),
@@ -616,4 +622,205 @@ monthly_allowance = 100
         rendered.contains("gpt-5-mini: 100% used (0% left)"),
         "{rendered}"
     );
+}
+
+fn alias_hold_files(
+    root: &std::path::Path,
+    monthly_budget_usd: Option<(u32, u32)>,
+) -> (
+    CapacityOptions,
+    std::path::PathBuf,
+    calibrate::WindowsSnapshot,
+    Vec<calibrate::PoolSpec>,
+) {
+    let allowance = monthly_budget_usd.map_or_else(
+        || "\"auto\"".to_owned(),
+        |(allowance, _)| allowance.to_string(),
+    );
+    let extra_pools = format!(
+        r#"[pools.codex-api]
+kind = "api-key"
+agent = "codex"
+monthly_allowance = {allowance}
+"#
+    );
+    let (monthly_allowance_micros, monthly_spent_micros) = monthly_budget_usd
+        .map(|(allowance, spent)| {
+            (
+                u64::from(allowance) * 1_000_000,
+                u64::from(spent) * 1_000_000,
+            )
+        })
+        .unzip();
+    let alias = calibrate::PoolSpec {
+        name: "codex-api".to_owned(),
+        agent: "codex".to_owned(),
+        kind: PoolKind::ApiKey,
+        profile: None,
+        reserve_bp: 2_000,
+        monthly_allowance_micros,
+        monthly_spent_micros,
+        usable: true,
+        held: false,
+    };
+    let (opts, windows_path, mut windows, specs) =
+        pooled_capacity_files(root, &extra_pools, vec![alias]);
+    // Keep one live slot with room in both its weekly and five-hour windows.
+    windows.pools.retain(|pool| pool.pool == "codex-pro");
+    let five_hour = windows
+        .pools
+        .first_mut()
+        .and_then(|pool| pool.windows.first_mut())
+        .expect("the slot's five-hour reading");
+    five_hour.used_bp = Some(2_500);
+    (opts, windows_path, windows, specs)
+}
+
+fn write_alias_hold_log(opts: &CapacityOptions, spent_usd: Option<f64>, held: Option<&str>) {
+    let mut log = legacy_line(&Event {
+        ts: STAMPED_AT.to_owned(),
+        ..legacy_run_started(LEGACY_RUN)
+    });
+    if let Some(usd) = spent_usd {
+        log.extend(legacy_line(&Event {
+            ts: STAMPED_AT.to_owned(),
+            body: EventBody::AttemptFinished {
+                task: "api-draw".to_owned(),
+                attempt: 1,
+                rung: 0,
+                profile: "p".to_owned(),
+                parking: None,
+                transition: None,
+                prepared_commit: None,
+                data: Box::new(priced(settled(Some("codex-api"), Vec::new()), usd)),
+            },
+        }));
+    }
+    if let Some(pool) = held {
+        log.extend(legacy_line(&Event {
+            ts: "2026-11-11T03:01:00Z".to_owned(),
+            body: EventBody::PoolExhausted {
+                task: "limited".to_owned(),
+                data: PoolExhausted {
+                    pool: pool.to_owned(),
+                    agent: "codex".to_owned(),
+                    reset_at: None,
+                    detail: FIVE_HOUR_LIMIT.to_owned(),
+                },
+            },
+        }));
+    }
+    crate::workspace_manager::fixture::write_file(
+        &crate::rundir::public_dir(&opts.repo_root, LEGACY_RUN).join(crate::rundir::EVENT_LOG),
+        &log,
+    );
+}
+
+fn write_windows(path: &std::path::Path, snapshot: &calibrate::WindowsSnapshot) {
+    crate::workspace_manager::fixture::write_file(
+        path,
+        &calibrate::encode_persisted_windows_json(snapshot).expect("valid windows"),
+    );
+}
+
+fn codex_slot_standing(report: &CapacityReport) -> &calibrate::PooledStanding {
+    &report
+        .pooled
+        .as_ref()
+        .expect("matching pooled report")
+        .models
+        .iter()
+        .find(|row| row.model == "gpt-6.2-sol")
+        .expect("the slot's model row")
+        .standing
+}
+
+#[test]
+fn report_hold_through_an_alias_closes_the_slot_on_one_stamped_snapshot() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-slot-hold");
+    let (opts, windows_path, windows, _) = alias_hold_files(tree.path(), None);
+    write_windows(&windows_path, &windows);
+    let load = || report(&opts, &NoAdapters).expect("capacity report");
+
+    let unheld = load();
+    let standing = codex_slot_standing(&unheld);
+    let budget = standing.budget.expect("live weekly budget");
+    assert_eq!((budget.used_bp, budget.left_bp), (4_000, 6_000));
+    assert!(budget.open_bp > 0);
+    assert_eq!(standing.burst.ready_accounts, 1);
+    let rendered = unheld.render();
+    assert!(
+        rendered.contains("gpt-6.2-sol: 40% used (60% left: 37% open to upstroke, 23% held back) | burst 1 of 1 ready"),
+        "{rendered}"
+    );
+
+    // Equality checks the exact weighted remainder as well as the displayed shares.
+    let mut expected_held_budget = budget;
+    expected_held_budget.open_bp = 0;
+    expected_held_budget.held_bp = budget.left_bp;
+    for alias in ["codex-pro", "codex-api"] {
+        write_alias_hold_log(&opts, None, Some(alias));
+        let mut held = load();
+        let standing = codex_slot_standing(&held);
+        assert_eq!(standing.budget, Some(expected_held_budget), "{alias}");
+        assert_eq!(standing.burst.ready_accounts, 0, "{alias}");
+        assert_eq!(standing.burst.total_accounts, 1, "{alias}");
+        for verbose in [false, true] {
+            held.verbose = verbose;
+            let rendered = held.render();
+            assert!(
+                rendered.contains("gpt-6.2-sol: 40% used (60% left: 0% open to upstroke, 60% held back) | burst 0 of 1 ready"),
+                "{alias}: {rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn report_budgeted_alias_hold_moves_the_fingerprint() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-budgeted-slot-hold");
+    let (opts, windows_path, mut windows, mut specs) =
+        alias_hold_files(tree.path(), Some((100, 40)));
+    write_windows(&windows_path, &windows);
+    write_alias_hold_log(&opts, Some(40.0), None);
+    let load = || report(&opts, &NoAdapters).expect("capacity report");
+
+    let unheld = load();
+    let standing = codex_slot_standing(&unheld);
+    assert!(standing.budget.expect("live weekly budget").open_bp > 0);
+    assert_eq!(standing.burst.ready_accounts, 1);
+
+    write_alias_hold_log(&opts, Some(40.0), Some("codex-api"));
+    let fallback = load();
+    assert!(fallback.pooled.is_none());
+    assert_eq!(
+        fallback.warnings,
+        ["windows-latest.json: pool fingerprint differs"]
+    );
+    let rendered = fallback.render();
+    assert!(
+        rendered.contains("codex-pro [subscription-window]"),
+        "{rendered}"
+    );
+
+    let alias = specs
+        .iter_mut()
+        .find(|pool| pool.name == "codex-api")
+        .expect("the budgeted alias");
+    alias.monthly_spent_micros = Some(100_000_000);
+    alias.held = true;
+    windows.pools_sha256 = Some(calibrate::pools_fingerprint_sha256(&specs));
+    write_windows(&windows_path, &windows);
+    let mut held = load();
+    let standing = codex_slot_standing(&held);
+    let budget = standing.budget.expect("live weekly budget");
+    assert_eq!(budget.open_bp, 0);
+    assert!(!budget.sub_bp_open);
+    assert_eq!(standing.burst.ready_accounts, 0);
+    assert_eq!(standing.burst.total_accounts, 1);
+    held.verbose = true;
+    let rendered = held.render();
+    let note =
+        "snapshot generations and calibration pool fingerprint differ; using capacity priors";
+    assert!(rendered.contains(note), "{rendered}");
 }
