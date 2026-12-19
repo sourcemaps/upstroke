@@ -2336,10 +2336,11 @@ path = "src/capacity_serve.rs"
 crate_path = "upstroke::capacity_serve"
 funnel = []
 # Capacity handler startup storage, listener, and hardened Unix socket client
-# entry points. The `clippy.toml` denials restrict calls to allowlisted modules.
-# `capacity_serve::tests::only_the_cli_reaches_capacity_serve` also fences frozen
-# legacy modules that allow `clippy::disallowed_methods`. Calls belong to the
-# `upstroke capacity` CLI and allowlisted tests.
+# entry points; denied by path in `clippy.toml` for modules without an
+# allowance, and fenced for frozen legacy modules that allow
+# `clippy::disallowed_methods` by
+# `capacity_serve::tests::only_the_cli_reaches_capacity_serve`, so only
+# `upstroke capacity` CLI commands (or allowlisted tests) may invoke them.
 effectful = [
     "ask",
     "close",

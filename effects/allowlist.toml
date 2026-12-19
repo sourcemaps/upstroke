@@ -1127,23 +1127,24 @@ path = "src/capacity_serve.rs"
 allows = ["clippy::disallowed_methods", "clippy::disallowed_types"]
 packet = "none: not a module the retired packet names. Added with the capacity serve handler foundation (DESIGN.md §13, §18, §20, §27; r252/r319/r319 c1), as CODING_STANDARDS.md §2 requires of a new effect: reviewed into this file in the change that introduces it"
 review = """
-The capacity handler (`upstroke capacity serve`) owns serve-directory \
-permission verification, single-instance advisory locking, the durable \
-`log_version: 1` JSONL replay log, the `0600` Unix domain socket listener, \
-bounded framing, serialized write-before-send persistence, and \
-`SIGINT`/`SIGTERM` self-pipe shutdown. The Unix client transport (`ask`, \
-`close`) performs peer-UID-authenticated single-line exchanges. \
+The capacity handler (`upstroke capacity serve`) and its hardened Unix domain \
+socket client transport (`ask`, `close`): private serve-directory permission \
+verification, single-instance advisory locking, the durable `log_version: 1` \
+JSONL replay log, the `0600` Unix domain socket listener with bounded framing \
+and serialized write-before-send persistence, the `SIGINT`/`SIGTERM` self-pipe \
+shutdown loop, and peer-UID-authenticated single-line client exchanges. It is \
+not an engine path: `run` and `resume` never call it. Its entry points \
 `upstroke::capacity_serve::ask`, `upstroke::capacity_serve::close`, and \
 `upstroke::capacity_serve::serve` are effectful rows of `effects/wrappers.toml` \
-and denied by path in `clippy.toml` outside allowlisted modules. \
-`capacity_serve::tests::only_the_cli_reaches_capacity_serve` scans production \
-source for `capacity_serve` to enforce the CLI boundary even in frozen legacy \
-modules such as `src/engine/coordinator.rs` and `src/engine/resume.rs`, which \
-allow `clippy::disallowed_methods`. \
-WHAT IT NEEDS EACH ALLOWANCE FOR. Linux Clippy reports 50 production sites on \
-`--lib` and 247 total on `--all-targets --all-features`, including 197 \
-test-only sites. Counts cover every parent-module diagnostic under \
-`--force-warn clippy::disallowed_types --force-warn clippy::disallowed_methods`. \
+and entries of `clippy.toml`, so a module that states no allowance cannot call \
+them; `capacity_serve::tests::only_the_cli_reaches_capacity_serve` covers \
+frozen legacy engine modules such as `src/engine/coordinator.rs` and \
+`src/engine/resume.rs`, which allow `clippy::disallowed_methods`, by scanning \
+every production source file for `capacity_serve`. \
+WHAT IT NEEDS EACH ALLOWANCE FOR, measured on Linux by counting every \
+`clippy::disallowed_types` and `clippy::disallowed_methods` diagnostic in \
+`src/capacity_serve.rs` (50 production sites on `--lib`, plus 197 test-only \
+sites for 247 total under `--all-targets`): \
 PRODUCTION `clippy::disallowed_types` (19 sites) -- `std::fs::OpenOptions` 8 \
 (import plus client parent, server parent, serve_dir, lock, log create_new, \
 log reopen, log append), `std::fs::DirBuilder` 1 (race-free `0700` serve_dir \
@@ -1198,64 +1199,69 @@ all confined to short-tagged scratch trees acquired via \
 stderr. \
 ZERO PROCESSES ARE SPAWNED HERE: it names no `std::process::Command` and starts \
 no child processes. \
-CHILD MODULE FENCING. The `client`, `dispatch`, `framing`, `log_codec`, \
-`validation`, and `workers` modules under `src/capacity_serve/` each declare \
-`#![forbid(clippy::disallowed_methods, clippy::disallowed_types, \
-clippy::disallowed_macros)]` at file level, which prevents them from \
-inheriting the parent allowances. \
-CONTAINMENT. Server filesystem effects are confined to the resolved serve \
+CHILD MODULE FENCING: all six pure child modules -- `dispatch`, `framing`, \
+`validation`, `workers`, the JSONL codec \
+`src/capacity_serve/log_codec.rs` and the client seam / correlation / CLI \
+request builder module `src/capacity_serve/client.rs` -- are unclassified and \
+state `#![forbid(clippy::disallowed_methods, clippy::disallowed_types, \
+clippy::disallowed_macros)]` at file level, so none inherits any allowance \
+from this file. \
+CONTAINMENT: every server filesystem effect is confined to the resolved serve \
 directory (`~/.upstroke/capacity/serve` by default or explicit `--dir`) and \
-missing ancestors created above it. `normalize_serve_dir` validates raw Unix \
-path bytes before filesystem access, rejecting empty, NUL-containing, and \
-root-only paths and `.` or `..` path components. It strips trailing `/` bytes \
-so `O_NOFOLLOW` applies to the leaf component. The immediate parent is \
-opened with `O_DIRECTORY | O_CLOEXEC` and verified by `fstat` against \
-`parent_mode_is_safe`, which requires `parent_uid == euid || parent_uid == 0` \
-and safe mode bits. The serve directory is opened with `O_DIRECTORY | \
-O_NOFOLLOW | O_CLOEXEC` and checked by `fstat` for directory type and \
-effective UID ownership. `libc::openat(dir_file, "..", O_RDONLY | O_DIRECTORY | \
-O_CLOEXEC)` opens its actual kernel parent and `OwnedFd` -> `File` owns the \
-descriptor. Its `fstat` must match the verified parent's `(dev, ino)` and \
-pass `parent_mode_is_safe` before any permission change. \
-`verify_serve_dir` uses `File::set_permissions(Permissions::from_mode(0o700))` \
-on the checked descriptor only when it created the directory and its mode \
-is exactly `02700`. It re-stats the descriptor after clearing inherited \
-setgid. The serve directory must pass exact `0700` mode validation. \
-Lock/log files are opened `0600` with `O_NOFOLLOW | O_CLOEXEC` and verified \
-by `fstat`. `symlink_metadata` must identify a Unix socket before stale \
-`serve.sock` cleanup. The server binds and chmods `serve.sock` to `0600` \
-while holding `serve.lock`. `CleanupGuard::SocketFile` unlinks it before \
-releasing `serve.lock` only when `symlink_metadata` still identifies a Unix \
-socket matching the bound `(dev, ino)`. \
-Transient `accept` errors emit a throttled warning and back off via read-only \
-`libc::poll` on the shutdown self-pipe in `wait_accept_backoff`, which \
-`SIGINT`/`SIGTERM` or fatal-error wakeups can interrupt immediately. \
-`workers::drain_pending_connections` limits each poll turn to \
-`MAX_ACCEPTS_PER_POLL_BATCH` (`64`) attempts and returns `Drained` on \
-`WouldBlock`, `Interrupted`, or budget exhaustion so the outer loop re-checks \
-shutdown. Worker thread-spawn failures emit a throttled warning on a \
-dedicated latch cleared on successful start, and drop the accepted stream \
-and connection slot guard. \
-`ask` and `close` perform read-only filesystem operations and validate the \
-path and `sun_path` bounds before access. \
-`exchange_line_unix` opens the immediate parent with `O_DIRECTORY | \
-O_NOFOLLOW | O_CLOEXEC` and checks by `fstat` that it is a directory owned by \
-the effective UID with `mode & 0o077 == 0` and `mode & 0o7000 == 0`. \
-`std::fs::symlink_metadata` must identify a Unix socket owned by the \
-effective UID with `mode & 0o077 == 0`. After `UnixStream::connect`, the \
-client authenticates the peer UID via `SO_PEERCRED` on Linux or `getpeereid` \
-on macOS before sending request bytes. Other Unix targets return \
-`UnsupportedPlatform` during peer verification. Non-Unix clients return it \
-at the entry point. \
-The client applies absolute monotonic write and read deadlines across \
-`set_write_timeout`/`set_read_timeout` and `EINTR` retries. It sends a single \
-Protocol v1 line, flushes, and calls `shutdown(Shutdown::Write)`. It bounds the \
-reply buffer to `MAX_LINE_BYTES + 1` bytes, parses the Protocol v1 reply up to \
-the first LF, and correlates it before returning. \
-HANDLES. The public surface consists of plain data and constants \
-(`SOCKET_FILE_NAME`, `ServeOptions`), pure client seam re-exports, and \
-lowercase free functions (`default_serve_dir`, `default_socket_path`, \
-`serve`, `ask`, `close`)."""
+missing ancestors created above it; `normalize_serve_dir` validates the raw \
+Unix path bytes before any filesystem touch (refusing empty/NUL/root-only \
+inputs, stripping trailing `/` bytes so `O_NOFOLLOW` applies to the leaf \
+component, and rejecting any `.` or `..` segment before `Path::components()` \
+can elide `.` or traverse out of a checked parent); existing parent directories \
+and existing serve directories are never chmodded, the immediate parent is \
+verified via `O_DIRECTORY | O_CLOEXEC` + `fstat` against `parent_mode_is_safe` \
+(requiring parent owner `parent_uid == euid || parent_uid == 0` as well as safe \
+mode bits), the serve directory is opened via `O_DIRECTORY | O_NOFOLLOW | \
+O_CLOEXEC` and verified via `fstat` for effective uid \
+(`validation::verify_serve_dir_type_and_owner`), `dir_file`'s actual \
+kernel parent is opened via `libc::openat(dir_file, "..", O_RDONLY | \
+O_DIRECTORY | O_CLOEXEC)` (wrapped in `OwnedFd` -> `File`) and verified via \
+`fstat` to match the checked parent's `(dev, ino)` and pass \
+`parent_mode_is_safe`, and only when `verify_serve_dir` freshly created the \
+directory (`made_dir == true`) and Linux inherited `S_ISGID` (`02700`, zero \
+group/other bits) does it clear the inherited setgid bit directly on the open \
+`dir_file` descriptor via `File::set_permissions(Permissions::from_mode(0o700))` \
+(`fchmod`, zero path race) and re-stat before enforcing exact mode `0700` \
+(`validation::verify_serve_dir_mode`) \
+(pre-existing directories are never chmodded); lock/log files are opened `0600` \
+with `O_NOFOLLOW | O_CLOEXEC` and verified via `fstat`, and `serve.sock` is \
+inspected via `symlink_metadata` (refusing non-sockets without unlinking), \
+bound and chmodded `0600` strictly under `serve.lock`, and unlinked by \
+`CleanupGuard::SocketFile` strictly before `serve.lock` is released only when \
+`symlink_metadata` still reports a Unix socket matching the bound `(dev, ino)` \
+captured at bind time. Transient `accept` errors emit a throttled warning and \
+back off via read-only `libc::poll` on the shutdown self-pipe \
+(`wait_accept_backoff`) so `SIGINT`/`SIGTERM` or fatal-error wakeups interrupt \
+backoff immediately, and `workers::drain_pending_connections` caps each poll turn \
+at `MAX_ACCEPTS_PER_POLL_BATCH` (`64`) accepts and returns `Drained` on \
+`Interrupted` so the outer `poll` loop always re-checks shutdown promptly under \
+an accept flood. Worker thread-spawn failures emit a throttled warning on a \
+dedicated latch (cleared on successful worker thread start) while dropping the \
+accepted stream and connection slot guard cleanly. On the client side, `ask` \
+and `close` (`exchange_line_unix`) perform zero filesystem writes: they \
+validate path and `sun_path` bounds (`validation::verify_client_socket_path`), verify the immediate parent directory via \
+`O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` + `fstat` (`validation::verify_client_parent_metadata`) (`euid`, `mode & 0o077 == 0`, \
+`mode & 0o7000 == 0`), inspect the socket entry via `std::fs::symlink_metadata` \
+(`validation::verify_client_socket_metadata`) \
+(non-symlink Unix socket, `euid`, `mode & 0o077 == 0`), connect via \
+`UnixStream::connect`, authenticate the peer UID via `SO_PEERCRED` (Linux) or \
+`getpeereid` (macOS; other Unix targets fail closed with `UnsupportedPlatform`), \
+enforce monotonic `Instant` write (`CLIENT_WRITE_TIMEOUT`) and read \
+(`CLIENT_READ_TIMEOUT`) deadlines across `set_write_timeout`/`set_read_timeout` \
+and `EINTR` retries, send one Protocol v1 line + `flush` + \
+`shutdown(Shutdown::Write)`, read at most `MAX_LINE_BYTES + 1` bytes up to the \
+first LF, and run strict Protocol v1 parsing and reply correlation before \
+returning. \
+HANDLES: no public function returns a `File`, an `OpenOptions`, a `DirBuilder`, \
+a `Command`, or a socket handle; the public surface exports only plain data/const \
+items (`SOCKET_FILE_NAME`, `ServeOptions`), pure client seam re-exports from \
+`client`, and lowercase free functions (`default_serve_dir`, \
+`default_socket_path`, `serve`, `ask`, `close`)."""
 
 # ---------------------------------------------------------------------------
 # Legacy modules, FROZEN AT PR5
