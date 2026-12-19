@@ -2373,8 +2373,14 @@ funnel = []
 effectful = []
 effectful_unnameable = []
 effect_free = [
+    # Pure Clap CLI argument parsers for `CapacityAskArgs` (`clap::Args` and
+    # `clap::FromArgMatches`), preserving interleaved candidate flag order.
+    "augment_args",
+    "augment_args_for_update",
     "establish",
     "from",
+    "from_arg_matches",
+    "update_from_arg_matches",
 ]
 
 [[module]]

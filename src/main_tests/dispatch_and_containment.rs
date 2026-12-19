@@ -128,10 +128,36 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
         CommandClass::Write,
     ));
     argvs.push((vec!["upstroke", "capacity", "serve"], CommandClass::Write));
+    argvs.push((
+        vec![
+            "upstroke",
+            "capacity",
+            "ask",
+            "--work",
+            "w-1",
+            "--class",
+            "implement",
+            "--candidate",
+            "claude-code:claude-sonnet-5",
+        ],
+        CommandClass::ReadOnly,
+    ));
+    argvs.push((
+        vec![
+            "upstroke",
+            "capacity",
+            "close",
+            "--grant",
+            "g-0001",
+            "--outcome",
+            "held",
+        ],
+        CommandClass::ReadOnly,
+    ));
     assert_eq!(
         argvs.len(),
-        11,
-        "nine subcommands, the dry-run preview, and `capacity serve`"
+        13,
+        "nine subcommands, the dry-run preview, and `capacity serve`/`ask`/`close`"
     );
 
     let mut joined = 0_usize;
@@ -174,7 +200,10 @@ fn every_write_command_establishes_containment_and_no_read_only_one_does() {
         joined, 4,
         "`run`, `resume`, the dry-run preview, and `capacity serve`"
     );
-    assert_eq!(skipped, 7, "the seven read-only subcommands");
+    assert_eq!(
+        skipped, 9,
+        "the seven read-only subcommands plus `capacity ask` and `capacity close`"
+    );
 }
 
 #[test]
