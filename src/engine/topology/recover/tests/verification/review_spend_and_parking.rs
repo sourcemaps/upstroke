@@ -79,6 +79,87 @@ pub(super) fn run_a_paid_review_that_parks_is_charged_live_and_its_cost_replays(
     );
 }
 
+/// PR8-R2-SPEND-REPLAY's own sequence, across the restart that is the whole of
+/// it: the paid park charges the run live, the answer returns the candidate,
+/// and a second incarnation replaying that log must refuse the integration the
+/// first one refused. Before the terminal carried its reviews the replayed
+/// total came back without the 2.50 and the restarted selector admitted it.
+pub(in super::super) fn run_the_cost_of_a_parked_verification_still_refuses_the_next_integration_after_a_restart()
+ {
+    let options =
+        crate::engine::coordinator::topology_question_options(crate::ir::QuestionKind::Clarify);
+    let fixture = Fixture::two_tasks("paid-park-restart");
+    plant_stale_verification(&fixture);
+    let paid = DriveSeams {
+        review_needs_human: true,
+        review_cost_usd: Some(2.5),
+        run_ceiling_usd: Some(2.2),
+        answer: Some(crate::ir::Answer::Answered {
+            text: options[0].clone(),
+        }),
+        ..DriveSeams::default()
+    };
+    let first = drive_as(
+        &fixture,
+        "resumer-park",
+        &runtime_holding_the_record(),
+        &paid,
+        2,
+        &driven_runner(&paid),
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    let shapes: Vec<String> = first
+        .progress
+        .iter()
+        .map(|step| match step {
+            Ok(Progress::Unavailable { parked, .. }) => format!("unavailable(parked={parked})"),
+            Ok(Progress::Answered { declined, .. }) => format!("answered(declined={declined})"),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        shapes,
+        vec!["unavailable(parked=true)", "answered(declined=false)"],
+        "the paid review parks and the answer returns the candidate to the queue"
+    );
+    assert!(
+        first.spend_before < 2.2 && first.spend_after > 2.2,
+        "the ceiling sits between the first incarnation's opening and closing total: {} < 2.2 < {}",
+        first.spend_before,
+        first.spend_after
+    );
+
+    let restarted = DriveSeams {
+        run_ceiling_usd: Some(2.2),
+        ..DriveSeams::default()
+    };
+    let second = drive_as(
+        &fixture,
+        "resumer-restart",
+        &runtime_holding_the_record(),
+        &restarted,
+        1,
+        &driven_runner(&restarted),
+        &mut HarnessTopologyHooks::new(harness()),
+    );
+    assert!(
+        matches!(second.progress.first(), Some(Ok(Progress::BudgetExceeded))),
+        "the restarted incarnation refuses the integration the one before it refused: {:?}",
+        second.progress
+    );
+    assert!(
+        second.reviewer_models.is_empty(),
+        "so no reviewer was invoked by it: {:?}",
+        second.reviewer_models
+    );
+    assert!(
+        (second.spend_before - first.spend_after).abs() < 1e-9,
+        "and its replayed total is the one the parked incarnation reached: {} vs {}",
+        second.spend_before,
+        first.spend_after
+    );
+}
+
 pub(super) fn run_an_integration_reviews_cost_reaches_the_run_spend() {
     let fixture = Fixture::two_tasks("integration-spend");
     plant_stale_verification(&fixture);

@@ -452,3 +452,237 @@ pub(in super::super) fn run_two_lineages_publish_in_lineage_order_and_the_younge
     assert!(driven.invocations_balance);
     assert_eq!(driven.entitlements_held, 0);
 }
+
+/// `ST-11` for a repair: a fresh incarnation closes the retained generation
+/// with `LineageHeld` (the lineage keeps its region; the generation held no
+/// lease of its own) and the loop opens the next generation, which is
+/// materialized again from the same recorded source.
+pub(in super::super) fn run_a_fresh_incarnation_closes_a_retained_repair_generation_lineage_held_and_the_next_materializes_again()
+ {
+    let fixture = Fixture::build(
+        "retained-repair",
+        Damage {
+            two_tasks: true,
+            ..Damage::default()
+        },
+    );
+    let (rejection, repair) = plant_rejected_repair(&fixture);
+    let retained_worktree =
+        plant_repair_worktree(&fixture, repair, rejection.rejecting_head.as_str());
+    let retained_slot = crate::engine::topology::dispatch::task_slot(repair, GEN);
+    append_events(
+        &fixture,
+        &[
+            repair_dispatched(&rejection, repair, GEN),
+            repair_attempt_started(repair, 1),
+            for_task(
+                repair,
+                "repair",
+                attempt_finished(1, retained_by_the_creator("the-repairs-session")),
+            ),
+        ],
+    );
+    assert!(
+        replayed(&fixture).ready_retry(repair),
+        "the retained repair generation is retryable by its own incarnation, or the close \
+         below closes nothing"
+    );
+    assert!(
+        retained_worktree.exists()
+            && fixture
+                .manager()
+                .intents()
+                .expect("intents")
+                .contains(&retained_slot),
+        "the dead incarnation left the retained generation's worktree and intent, or the \
+         reclaim below reclaims nothing"
+    );
+
+    let harness = harness();
+    let mut hooks = HarnessTopologyHooks::new(Arc::clone(&harness));
+    let (recovered, handle) =
+        resume_as(&fixture, RESUMER, &runtime_holding_the_record(), &mut hooks)
+            .expect("a run with a retained repair session resumes");
+    assert_eq!(
+        recovered.retained_closed, 1,
+        "(e) closes the retained repair generation"
+    );
+    assert!(
+        !retained_worktree.exists(),
+        "PR #249's crash review, finding 2: a generation (e) closes owns nothing (R9), so \
+         its worktree is reclaimed with the close rather than kept for the life of the run"
+    );
+    assert!(
+        !fixture
+            .manager()
+            .intents()
+            .expect("intents")
+            .contains(&retained_slot),
+        "and its durable intent with it"
+    );
+    let closed = TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("parses")
+        .into_iter()
+        .find_map(|event| match event.body {
+            TopologyEventBody::GenerationClosed { data } if data.key == repair => Some(data),
+            _ => None,
+        })
+        .expect("the repair's generation is closed");
+    assert_eq!(
+        closed.reason,
+        crate::topology::events::GenerationCloseReason::ResumeDiscardsRetainedSession
+    );
+    assert_eq!(
+        closed.lease,
+        crate::topology::events::LeaseDisposition::LineageHeld,
+        "a lineage member's generation closes with the lineage still holding its region"
+    );
+    assert!(
+        !replayed(&fixture).ready_retry(repair),
+        "the retained session is gone with the incarnation that held it"
+    );
+
+    let seams = DriveSeams::default();
+    let runner = driven_runner(&seams);
+    let driven = drive_handle(&fixture, handle, &seams, 2, &runner, &mut hooks);
+    assert!(
+        matches!(
+            driven.progress.first(),
+            Some(Ok(Progress::Settled {
+                key,
+                accepted: true,
+                ..
+            })) if *key == repair
+        ),
+        "the next generation of the repair runs to a candidate: {:?}",
+        driven.progress
+    );
+    assert!(
+        matches!(
+            driven.progress.get(1),
+            Some(Ok(Progress::Integrated { key, .. })) if *key == repair
+        ),
+        "and merges: {:?}",
+        driven.progress
+    );
+    let dispatches = repair_dispatches(&driven.log, repair);
+    assert_eq!(
+        dispatches
+            .iter()
+            .map(|dispatched| dispatched.generation)
+            .collect::<Vec<_>>(),
+        vec![GEN, GenerationId(1)],
+        "a closed generation is never recreated; the repair opens its next one"
+    );
+    for dispatched in &dispatches {
+        assert_eq!(
+            dispatched.source_candidate.as_ref(),
+            Some(&rejection.candidate),
+            "every generation of the repair is materialized from the rejected candidate"
+        );
+        assert_eq!(
+            dispatched.lease,
+            LeaseGrant::InheritedLineage { root: ALPHA }
+        );
+    }
+    let starts = attempt_starts_of(&driven.log, repair);
+    assert_eq!(
+        starts.len(),
+        2,
+        "the planted attempt and the fresh generation's"
+    );
+    let fresh = starts[1];
+    assert_eq!(fresh.generation, GenerationId(1));
+    assert_eq!(fresh.attempt, AttemptNumber(1));
+    assert_eq!(
+        fresh.resume_session, None,
+        "a fresh generation resumes no session: the retained one died with its incarnation"
+    );
+    assert_eq!(
+        fresh.materialization_observed,
+        Some(crate::topology::events::Materialization::Clean),
+        "and it is materialized again, observing the pick onto its base"
+    );
+    assert_eq!(
+        harness
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .count(REPAIR_MATERIALIZE, HookPhase::Before),
+        1,
+        "the closed generation is never re-materialized; the fresh one is, once"
+    );
+    let worker = runner
+        .runs()
+        .into_iter()
+        .find(|run| run.role == crate::runner::ExecutionRole::Implement)
+        .expect("the fresh generation's worker was invoked");
+    assert_eq!(
+        worker.checkout.get("candidate.txt").map(String::as_str),
+        Some("the candidate edit\n"),
+        "the fresh generation hands its worker the protected source's bytes: {:?}",
+        worker.checkout
+    );
+    let fold = replayed(&fixture);
+    assert_eq!(fold.task_state(ALPHA), Some(TaskState::Merged));
+    assert_eq!(fold.task_state(repair), Some(TaskState::Merged));
+    assert!(driven.invocations_balance);
+    assert_eq!(driven.entitlements_held, 0);
+    {
+        let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("parses");
+        let report =
+            crate::engine::topology::report::TopologyReport::derive(RUN_ID, &fold, &events)
+                .expect("derives");
+        let projected = report
+            .tasks
+            .iter()
+            .find(|task| task.key == repair.0)
+            .expect("the repair is projected");
+        assert_eq!(projected.origin, "merge_repair");
+        let registered = rejection
+            .repair
+            .entry
+            .lineage
+            .expect("a repair descends from its root");
+        assert_eq!(
+            (registered.root, registered.parent, registered.index),
+            (ALPHA, ALPHA, 0)
+        );
+        assert_eq!(
+            projected.lineage,
+            Some(crate::engine::topology::report::TaskLineage {
+                root: registered.root.0,
+                parent: registered.parent.0,
+                index: registered.index,
+            })
+        );
+        assert_eq!(projected.lineage_root, Some(ALPHA.0));
+        let original = report
+            .tasks
+            .iter()
+            .find(|task| task.key == ALPHA.0)
+            .expect("the original is projected");
+        assert_eq!(original.origin, "original");
+        assert!(original.lineage.is_none());
+    }
+    let (again, _handle) = resume_as(
+        &fixture,
+        "01KZTCCCCCCCCCCCCCCCCCCCCC",
+        &runtime_holding_the_record(),
+        &mut hooks,
+    )
+    .expect("another complete resume after the replacement generation merged");
+    assert_eq!(
+        again.retained_closed, 0,
+        "the prior generation is already closed in the log"
+    );
+    assert!(
+        !retained_worktree.exists()
+            && !fixture
+                .manager()
+                .intents()
+                .expect("intents")
+                .contains(&retained_slot),
+        "the closed generation stays reclaimed across a later resume"
+    );
+    assert_replays_twice_equal(&fixture, "retained-repair");
+}

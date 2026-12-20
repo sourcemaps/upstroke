@@ -19,6 +19,79 @@ mod resume_bounds_and_census;
 #[cfg(test)]
 mod review_spend_and_parking;
 
+pub(super) use self::outages_and_entitlements::{
+    run_a_gate_spawn_failure_during_integration_verification_defers_inside_max_defers,
+    run_a_lost_gate_container_is_reclaimed_by_the_next_resume_before_the_verification_is_settled,
+    run_repeated_container_launch_outages_before_start_consume_defers_through_the_production_runner,
+};
+pub(super) use self::review_spend_and_parking::run_the_cost_of_a_parked_verification_still_refuses_the_next_integration_after_a_restart;
+
+// Callers can drop the parsed log before checking the terminal records.
+pub(super) fn unavailable_terminals(
+    log: &[TopologyEvent],
+) -> Vec<crate::topology::events::MergeVerificationUnavailable> {
+    log.iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::MergeVerificationUnavailable { data } => Some(data.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+// The runner owns its policy and paths. Its runtime handle must see the
+// same containers and outages as the test across resumes.
+pub(super) fn production_container_runner(
+    fixture: &Fixture,
+    fake: &FakeRuntime,
+) -> crate::runner::container::exec::ContainerRunner {
+    crate::runner::container::exec::ContainerRunner::new(
+        fixture.started.runner.clone(),
+        crate::runner::container::exec::RunIdentity {
+            private_root: fixture.private_root.clone(),
+            run_id: RUN_ID.to_owned(),
+            run_dir: fixture.public(),
+            incarnation: RESUMER.to_owned(),
+            repo_key: fixture.repo_key.as_str().to_owned(),
+        },
+        &fixture.repo_root,
+        crate::runner::container::resolve::fixtures::plain_checkout(
+            &fixture.repo_root.join(".git"),
+        ),
+        crate::runner::container::env::ContainerEnvironment::from_image(vec![
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ("HOME".to_owned(), "/root".to_owned()),
+        ]),
+        Box::new(fake.clone()),
+    )
+    .expect("the fixture records a container policy")
+    .with_view(Box::new(DisposableDirView::new(ContainerTrace::default())))
+    .with_poll(Duration::ZERO)
+}
+
+pub(super) const RUNTIME_LOST_MID_GATE: [crate::runner::container::runtime::RuntimeOp; 3] = [
+    crate::runner::container::runtime::RuntimeOp::Observe,
+    crate::runner::container::runtime::RuntimeOp::Stop,
+    crate::runner::container::runtime::RuntimeOp::Remove,
+];
+
+pub(super) fn last_event_kind(fixture: &Fixture) -> String {
+    TopologyFold::parse_log(&fixture.log_bytes())
+        .expect("the log parses")
+        .last()
+        .map(|event| event.body.kind().to_owned())
+        .expect("the log has events")
+}
+
+pub(super) fn snapshot_intents(fixture: &Fixture) -> Vec<crate::workspace_manager::Slot> {
+    fixture
+        .manager()
+        .intents()
+        .expect("intents")
+        .into_iter()
+        .filter(|slot| matches!(slot, crate::workspace_manager::Slot::Snapshot { .. }))
+        .collect()
+}
+
 #[cfg(target_os = "linux")]
 pub(super) fn assert_a_later_resume_whose_every_rest_is_refused_reaches_production(trunk: &str) {
     let status = crate::workspace_manager::fixture::run_kill_child_within(
