@@ -59,6 +59,74 @@ fn a_refused_transition_is_never_appended_and_a_successful_one_is_applied_after_
     assert!(after.ends_with(b"\n"));
 }
 
+pub(super) fn run_a_refusal_before_the_append_was_entered_does_not_run_the_protocol() {
+    let mut fixture = Fixture::started("not-entered");
+    let sealed = fixture.log_bytes();
+
+    // Poison the handle without poisoning the fold, which is exactly the state
+    // the funnel is in after an entered failure and the fold is not.
+    fixture.arm(
+        EventSite::Append,
+        SubEffectPoint::Synced,
+        InjectionMode::ErrorReturn,
+    );
+    let error = fixture.emit(budget_body()).expect_err("the sync fails");
+    assert!(error.append_error().is_some());
+    assert!(fixture.log.poisoned_at().is_some());
+    fixture.disarm();
+
+    // Now un-poison the fold, leaving the handle poisoned. A real coordinator
+    // never reaches this state; the point is that if it did, the protocol would
+    // not run a second time on an append that was refused at the door.
+    fixture.fold = resume(&fixture.paths).into_log_and_fold().3;
+    let after_reopen = fixture.log_bytes();
+    let error = fixture
+        .emit(pool_body())
+        .expect_err("a poisoned handle appends nothing");
+    match &error {
+        EmitError::NotEntered(cause) => {
+            assert!(cause.to_string().contains("handle is poisoned"), "{cause}")
+        }
+        other => panic!("a pre-entry refusal ran the protocol: {other}"),
+    }
+    assert!(error.wrote_nothing());
+    assert_eq!(
+        fixture.log_bytes(),
+        after_reopen,
+        "a refusal at the door still wrote"
+    );
+    assert!(
+        after_reopen.starts_with(&sealed) && after_reopen.len() > sealed.len(),
+        "the first failure's line is durable, so the second emit really is a later one"
+    );
+    assert!(
+        !fixture.fold.is_poisoned(),
+        "the protocol ran for an append that was never entered"
+    );
+    // And nothing else the protocol does happened either.
+    assert!(fixture.reservations.is_empty() && fixture.invocations.balances());
+    assert!(
+        fixture.non_event_sites().is_empty(),
+        "{:?}",
+        fixture.non_event_sites()
+    );
+}
+
+/// The gate timeout a replay of the fixture yields.
+/// Written out rather than computed from the codec, which would make the codec
+/// its own oracle.
+const LOSSY_AS_READ_BACK: Duration = Duration::from_millis(60_000);
+
+/// The gate timeout a run record — live or replayed — actually holds.
+#[track_caller]
+fn gate_timeout(started: &RunStarted4) -> Duration {
+    started
+        .gate_cmds
+        .first()
+        .expect("the fixture records one gate")
+        .timeout
+}
+
 /// INV-02, first clause: "live state and replay use **one checked transition
 /// over the exact wire event**".
 ///
