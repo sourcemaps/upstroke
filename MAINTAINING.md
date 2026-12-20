@@ -403,6 +403,15 @@ files and listing every retired ID in the sweep pull request body (preserving th
 in git history; retired rows leave the `findings/` queue, the release tech-debt sweep, and
 release-notes enumeration alongside ledger-only P3 nits).
 
+**One-time retirement on 2026-12-20.** The owner accepted the risk of retiring all 253
+non-`security-trust` P3 records present at `c19318639b0d57eb6501765f727a3e6a8c653cee`.
+For this snapshot alone, severity and category determine eligibility in place of the exclusions
+above. Each review checks every deletion against the filename and frontmatter at that commit.
+The pull request lists every retired ID and requires direct owner merge. The six
+`security-trust` P3s and all higher-severity findings remain in the queue. Retirement changes
+tracking only. It leaves evidence, pending decisions, mandatory standards, recurring failure
+repairs and release obligations in force. The usual criteria apply to every later sweep.
+
 ### Review finding ledger
 
 Every actionable finding gets a stable id and one row in the pull request's ledger:

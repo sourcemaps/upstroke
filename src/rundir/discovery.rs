@@ -1483,7 +1483,7 @@ mod tests {
     /// listed, as `find_question`'s doc states: it names one file. This holds
     /// that contract against #402's first repair, which returned early on such
     /// a run and was withdrawn. What a prefix or an absent id should do beside
-    /// one is left to the open finding `PR402-QUESTION-SEARCH-SWALLOWS-READ-ERRORS`.
+    /// one remains undecided (see `PR402-QUESTION-SEARCH-SWALLOWS-READ-ERRORS` at `c1931863`).
     #[test]
     fn a_full_question_id_answers_beside_runs_whose_questions_cannot_be_listed() {
         const BEFORE: &str = "01Q00000000000000000000000";

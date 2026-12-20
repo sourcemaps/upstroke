@@ -83,7 +83,7 @@
 //! holds a file called `committed.json`; a proof built on the new name would
 //! stat it, find it absent, mint a deletion token on that absence and delete a
 //! private half that had crossed the deletion boundary. The missing
-//! compatibility contract is `SWEEP-NAMES-008`, deferred: it belongs in §15 and
+//! compatibility contract is `SWEEP-NAMES-008` at `c1931863`. It belongs in §15 and
 //! `DESIGN.md` is the owner's.
 //!
 //! One test stands between that and a green suite today, and it is not in this
