@@ -2193,14 +2193,12 @@ pub(crate) fn write_include_path(file: &Path, included: &Path) {
 /// on the child **after** every ambient control is taken away.
 ///
 /// **Every replacement witness in the crate goes through here** (PR #271,
-/// round 4) — either via [`run_replacement_witness_child`]
-/// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`,
-/// `src/workspace.rs`, `src/engine/tests.rs`, `src/runner/host/tests.rs`) or
-/// directly (`src/workspace_manager/tests/staging_and_scrub.rs`,
-/// `src/engine/tests.rs`), with workspace-manager child helpers retained in
-/// `src/workspace_manager/tests.rs`. Rounds 1, 2 and 3 each shipped one witness
-/// that could pass without its fix, and each repair reached only the witness a
-/// reviewer had named; there is now one door and no witness beside it.
+/// round 4). Rounds 1, 2 and 3 each shipped a witness that could pass without
+/// its fix, and each repair reached only the witness a reviewer had named.
+///
+/// Witnesses that supply extra environment variables call this launcher
+/// directly. See [`run_replacement_witness_child`] for the remaining callers
+/// and the locations of their ignored helpers.
 ///
 /// For witnesses that must beat a configured `core.useReplaceRefs = true`,
 /// setting `challenge` before neutralisation would let neutralisation strip it
