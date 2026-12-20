@@ -36,8 +36,8 @@ use helpers::{INCARNATION_1, RUN_ID, VOLUMES, gate_id, repo_key};
 use proc_children::children_of;
 #[cfg(target_os = "linux")]
 use proc_stat::{
-    Identified, Observed, arrived_at, calls_of, classify_stat, handoff_stub,
-    helper_reaper_candidates, pids_at, stat_of, stub_containers,
+    Identified, Observed, arrived_at, calls_of, classify_stat, handoff_stub, pids_at, stat_of,
+    stub_containers,
 };
 #[cfg(target_os = "linux")]
 use pure_builders::effective_ids;
@@ -54,6 +54,8 @@ use pure_builders::{
 use pure_builders::{armed_for, mount, reaper_spec, recorded_directory, stdout_value};
 #[cfg(unix)]
 use source_scan::clippy_refuses_the_primitives_in;
+#[cfg(target_os = "linux")]
+use subprocess_guards::lease_kill_stub;
 #[cfg(not(unix))]
 use subprocess_guards::{
     assert_unresolved_observation_fate, assert_unresolved_prestart_cleanup_fate,
@@ -5906,56 +5908,6 @@ const LEASE_KILL_CASE: &str = "UPSTROKE_TEST_LEASE_KILL_CASE";
 #[cfg(target_os = "linux")]
 const LEASE_KILL_ACK: &str = "UPSTROKE_TEST_LEASE_KILL_ACK";
 
-/// How long each Unix reaper of the killed coordinator takes over its
-/// settlement after it has ended its group (the reaper's own test-build delay,
-/// `UPSTROKE_TEST_CLEANUP_DELAY_MS`): the window in which the contender must
-/// find admission refused while the killed coordinator's reapers are still
-/// settling.
-#[cfg(target_os = "linux")]
-const LEASE_KILL_SETTLEMENT_DELAY_MS: &str = "3000";
-
-/// The `docker` on the killed coordinator's `PATH`. It pauses at an
-/// acknowledged boundary of one bounded runtime question of the worker's
-/// invocation -- the synchronous `docker create` (`worker-create`); the
-/// attached client's `docker start --attach`, on the thread the attached start
-/// spawns (`attached-start`); the credential volume's `docker volume inspect`,
-/// which `create_container` asks before any create and so before any
-/// container name exists (`credential-volume`); or the `docker stop` of the
-/// cancellation that follows a create refused before it was asked
-/// (`pre-create-cancel`, whose volume inspection the stub will not answer) --
-/// by writing its pid to the acknowledgement path (a temporary name, then
-/// `mv`) and becoming a long `sleep`. Otherwise `container inspect` answers the
-/// recorded image id, `ps` answers `created` for the observed name and nothing
-/// for a backstop's label listing, and every other verb succeeds with nothing
-/// to say.
-#[cfg(target_os = "linux")]
-fn lease_kill_stub(case: &str) -> String {
-    let pause = "printf '%s' \"$$\" > \"$UPSTROKE_TEST_LEASE_KILL_ACK.tmp\" && \
-                 mv \"$UPSTROKE_TEST_LEASE_KILL_ACK.tmp\" \"$UPSTROKE_TEST_LEASE_KILL_ACK\" && \
-                 exec sleep 600";
-    let unanswered = "printf '%s\\n' 'Error response from daemon: the lease-kill stub does not \
-                      answer this question' >&2; exit 1";
-    let (volume, create, start, stop) = match case {
-        "worker-create" => ("exit 0", pause, "exit 0", "exit 0"),
-        "attached-start" => ("exit 0", "exit 0", pause, "exit 0"),
-        "credential-volume" => (pause, "exit 0", "exit 0", "exit 0"),
-        "pre-create-cancel" => (unanswered, "exit 0", "exit 0", pause),
-        other => panic!("unknown lease-kill case `{other}`"),
-    };
-    format!(
-        "#!/bin/sh\n\
-         case \"$1\" in\n\
-         volume) {volume} ;;\n\
-         create) {create} ;;\n\
-         start) {start} ;;\n\
-         stop) {stop} ;;\n\
-         container) printf '%s\\n' '{IMAGE_ID}' ;;\n\
-         ps) for argument in \"$@\"; do case \"$argument\" in name=*) printf '%s\\037created\\n' \"${{argument#name=}}\" ;; esac; done ;;\n\
-         *) exit 0 ;;\n\
-         esac\n"
-    )
-}
-
 #[cfg(target_os = "linux")]
 #[test]
 fn an_engines_children_are_not_lost_when_a_task_ends_after_its_list_was_opened() {
@@ -6523,276 +6475,11 @@ fn lease_kill_coordinator_child() {
     });
 }
 
-/// The owned, bounded harness of the lease-kill guards.
-///
-/// It adopts every process the coordinator will leave ([`OwnedDescendants`],
-/// ended at the drop of [`OwnedCollection`]) and has the kernel confirm it has
-/// no child of its own; starts the coordinator over the fixture its parent
-/// built, with the stub `docker` first on its `PATH`; and waits for the paused
-/// helper's acknowledgement and the backstop reports. While the coordinator is
-/// alive it identifies, through the coordinator's children lists, the covered
-/// processes: the paused helper, the command reaper that registered the
-/// helper's process group (the parent of the group's anchor), and the
-/// container-label backstop, which lists its labels at its coordinator's death and,
-/// finding nothing, ends having taken nothing. Then it kills the coordinator and
-/// collects it, and asks for the run's admission -- the exclusive cleanup probe of
-/// `RunLock::acquire` -- and for a different run's admission to the worktree --
-/// `WorktreeLock`'s scan of every run's cleanup hold -- requiring both refused
-/// while the helper's reaper is live, owing its settlement, both before and
-/// after the ask; asks again until admitted, requiring every covered
-/// process's ending established by then by an owned fact; and lets every
-/// process the coordinator left end on its own and collects it, to the kernel's
-/// own account that none remains. Every wait has its own deadline inside the
-/// parent's isolation bound.
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "the isolated harness of the cleanup-lease kill guards"]
 fn lease_kill_harness_child() {
-    use crate::agent::proc::test_support::RunningTestChild;
-    use std::ffi::OsStr;
-
-    let case = std::env::var(LEASE_KILL_CASE).expect("the parent names the case");
-    let root =
-        PathBuf::from(std::env::var_os(LEASE_KILL_ROOT).expect("the parent names the fixture"));
-    let Layout {
-        repo, paths: run, ..
-    } = Layout::of(&root);
-    let public = run.public;
-    let git_dir = repo.join(".git");
-    let bin = root.join("bin");
-    let ack = root.join("paused-helper.pid");
-    let backstops = root.join("backstops.pid");
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
-    let path =
-        std::env::join_paths(std::iter::once(bin.clone()).chain(std::env::split_paths(&inherited)))
-            .expect("a PATH with the stub first");
-    let (out, err) = (
-        root.join("coordinator.stdout"),
-        root.join("coordinator.stderr"),
-    );
-    let mut owned = OwnedCollection {
-        owned: OwnedDescendants::adopt(),
-    };
-    assert!(
-        owned.owned.has_no_child(),
-        "{case}: before its coordinator starts this harness has no child of its own: {:?}",
-        owned.owned.errors
-    );
-    let mut coordinator = RunningTestChild::start(
-        "runner::container::exec::tests::lease_kill_coordinator_child",
-        &[
-            ("PATH", path.as_os_str()),
-            (LEASE_KILL_CASE, OsStr::new(&case)),
-            (LEASE_KILL_ROOT, root.as_os_str()),
-            (LEASE_KILL_ACK, ack.as_os_str()),
-            (LEASE_KILL_BACKSTOPS, backstops.as_os_str()),
-            (
-                "UPSTROKE_TEST_CLEANUP_DELAY_MS",
-                OsStr::new(LEASE_KILL_SETTLEMENT_DELAY_MS),
-            ),
-        ],
-        &out,
-        &err,
-    );
-    let told = || {
-        format!(
-            "stdout:\n{}\nstderr:\n{}",
-            std::fs::read_to_string(&out).unwrap_or_default(),
-            std::fs::read_to_string(&err).unwrap_or_default()
-        )
-    };
-    let paused_by = Instant::now() + Duration::from_secs(60);
-    let (helper, backstop_pids) = loop {
-        if let (Some(helper), Some(armed)) = (pids_at(&ack), pids_at(&backstops)) {
-            if let Some(helper) = helper.first() {
-                break (*helper, armed);
-            }
-        }
-        if let Some(status) = coordinator.exited() {
-            panic!(
-                "{case}: the coordinator ended ({status:?}) before its helper paused: {}",
-                told()
-            );
-        }
-        assert!(
-            Instant::now() < paused_by,
-            "{case}: the helper never acknowledged its pause, or the backstops were not reported: \
-             {}",
-            told()
-        );
-        crate::workspace_manager::fixture::rest(Duration::from_millis(10));
-    };
-
-    // The covered processes, identified while the coordinator still lives.
-    let coordinator_pid = coordinator
-        .pid()
-        .expect("the coordinator's pid")
-        .to_string();
-    let forks = children_of(&coordinator_pid).expect("the coordinator's children lists");
-    let helper_id = stat_of(helper).expect("the paused helper's identity").id;
-    assert!(
-        forks.contains(&helper),
-        "{case}: the paused helper is the coordinator's child"
-    );
-    // The helper's reaper: the one child of the coordinator, neither the helper
-    // nor in its group, whose own child anchors the helper's group, found alike
-    // by a second scan. None or several is refused, never resolved by the order
-    // of a scan.
-    let candidates = helper_reaper_candidates(helper, &forks);
-    let [(helper_reaper, anchor)] = candidates.as_slice() else {
-        panic!(
-            "{case}: not exactly one child of the coordinator other than the paused helper \
-             {helper}, and outside its group, anchors the helper's group: {candidates:?} among \
-             {forks:?}"
-        );
-    };
-    let rescanned = helper_reaper_candidates(
-        helper,
-        &children_of(&coordinator_pid).expect("the coordinator's children lists"),
-    );
-    assert_eq!(
-        rescanned, candidates,
-        "{case}: a second scan did not find the same reaper and anchor of the paused helper"
-    );
-    crate::workspace_manager::fixture::say(&format!(
-        "{case}: the paused helper {} ({}) is anchored by {} ({}), a child of its reaper {} ({})",
-        helper_id.pid,
-        helper_id.comm,
-        anchor.pid,
-        anchor.comm,
-        helper_reaper.pid,
-        helper_reaper.comm
-    ));
-    let helper_reaper = helper_reaper.clone();
-    for pid in &backstop_pids {
-        assert!(
-            forks.contains(pid),
-            "{case}: the backstop {pid} is the coordinator's child"
-        );
-    }
-    let backstop_ids: Vec<Identified> = backstop_pids
-        .iter()
-        .map(|pid| stat_of(*pid).expect("the backstop's identity").id)
-        .collect();
-    let covered: Vec<Identified> = std::iter::once(helper_id.clone())
-        .chain(std::iter::once(helper_reaper.clone()))
-        .chain(backstop_ids.iter().cloned())
-        .collect();
-
-    assert!(
-        coordinator.kill_and_collect().is_some(),
-        "{case}: the coordinator was killed and collected"
-    );
-    let before = observed(&helper_reaper, &owned.owned);
-    let refused = crate::rundir::RunLock::acquire(&public).err();
-    let refused_worktree = crate::rundir::WorktreeLock::acquire_in(&repo, &git_dir).err();
-    let after = observed(&helper_reaper, &owned.owned);
-    let owing = before == Observed::Live && after == Observed::Live;
-    crate::workspace_manager::fixture::say(&format!(
-        "{case}: admission refused while the paused helper's reaper still owed its settlement: \
-         {} (reaper {} before the ask {before:?}, after it {after:?}; the run refused {}; a \
-         different run's worktree admission refused {})",
-        owing && refused.is_some() && refused_worktree.is_some(),
-        helper_reaper.pid,
-        refused.is_some(),
-        refused_worktree.is_some()
-    ));
-    assert!(
-        owing && refused.is_some() && refused_worktree.is_some(),
-        "{case}: with the killed coordinator's helper reaper still settling, the run's admission \
-         and a different run's worktree admission refused (before {before:?}, after {after:?}, \
-         refusals {refused:?} and {refused_worktree:?})"
-    );
-
-    let admitted_by = Instant::now() + Duration::from_secs(60);
-    let admitted = loop {
-        let _ = owned.owned.collect_ended();
-        let admitted =
-            crate::rundir::WorktreeLock::acquire_in(&repo, &git_dir).and_then(|worktree| {
-                crate::rundir::RunLock::acquire(&public).map(|run| (worktree, run))
-            });
-        match admitted {
-            Ok(locks) => break locks,
-            Err(error) => {
-                assert!(
-                    Instant::now() < admitted_by,
-                    "{case}: admission never came once the settlement ended: {error}"
-                );
-                crate::workspace_manager::fixture::rest(Duration::from_millis(20));
-            }
-        }
-    };
-    let at_admission: Vec<(libc::pid_t, String, Observed)> = covered
-        .iter()
-        .map(|who| (who.pid, who.comm.clone(), observed(who, &owned.owned)))
-        .collect();
-    drop(admitted);
-    // Linux `do_exit()` runs `exit_mm()` (`vsize == 0`) and `exit_files()`
-    // (closing the reaper's `cleanup.lock` descriptor and releasing its `flock`)
-    // strictly before `exit_notify()` marks the task `'Z'`. A covered process
-    // whose `flock` release just admitted the contender can therefore read as
-    // `Observed::Exiting` until `exit_notify()` completes; `settle_naturally_within`
-    // immediately below collects it with zero signals sent and verifies its
-    // identity was collected here.
-    let not_ended: Vec<&(libc::pid_t, String, Observed)> = at_admission
-        .iter()
-        .filter(|(_, _, observed)| !matches!(observed, Observed::Ended(_) | Observed::Exiting(_)))
-        .collect();
-    crate::workspace_manager::fixture::say(&format!(
-        "{case}: admitted only after every covered helper, reaper and backstop had ended: {} \
-         (at admission {at_admission:?})",
-        not_ended.is_empty()
-    ));
-    assert!(
-        not_ended.is_empty(),
-        "{case}: at admission a covered process was live, or its ending was not established: \
-         {not_ended:?}"
-    );
-
-    let settled = owned.owned.settle_naturally_within(Duration::from_secs(30));
-    let remaining: Vec<String> = owned
-        .owned
-        .own_children()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|pid| {
-            stat_of(pid).map_or_else(
-                |error| format!("{pid}: {error}"),
-                |stat| {
-                    format!(
-                        "{pid} {} {} pgrp {}",
-                        stat.id.comm, stat.state, stat.id.pgrp
-                    )
-                },
-            )
-        })
-        .collect();
-    crate::workspace_manager::fixture::say(&format!(
-        "{case}: every process the killed coordinator left ended on its own and was collected \
-         here: {settled} ({} collected; remaining {remaining:?}; errors {:?})",
-        owned.owned.collected.len(),
-        owned.owned.errors
-    ));
-    assert!(
-        settled,
-        "{case}: after admission every process the killed coordinator left ended on its own and \
-         this harness collected it, to the kernel's own account (remaining {remaining:?})"
-    );
-    let uncollected: Vec<&Identified> = covered
-        .iter()
-        .filter(|who| {
-            !owned
-                .owned
-                .collected
-                .iter()
-                .any(|(collected, _)| collected.pid == who.pid && collected.start == who.start)
-        })
-        .collect();
-    assert!(
-        uncollected.is_empty(),
-        "{case}: after natural settlement every covered process was collected here with its \
-         identity (uncollected {uncollected:?})"
-    );
+    subprocess_guards::lease_kill_harness_child();
 }
 
 #[cfg(target_os = "linux")]
