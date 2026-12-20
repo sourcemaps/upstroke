@@ -12,6 +12,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use self::kept_index::{CheckoutCapture, TreeChange, controlled, rendered_paths, stopped_part_way};
 use crate::error::UpstrokeError;
 use crate::events::PreparedCommit;
 use crate::runner::host::{GitdirRule, ManagedRepository, RECORDED_OBJECTS_INCLUDE};
@@ -1908,37 +1909,10 @@ pub(crate) struct KeptDiscard {
     pub(crate) left_in_place: Vec<String>,
 }
 
-struct CheckoutCapture {
-    view: Workspace,
-    tree: String,
-    footprint: Vec<Vec<u8>>,
-}
-
-struct TreeChange {
-    path: Vec<u8>,
-    status: u8,
-    submodule: bool,
-    old_mode: Vec<u8>,
-    old_oid: Vec<u8>,
-}
-
 impl CheckoutCapture {
-    fn footprint_holds(&self, path: &[u8]) -> bool {
-        self.footprint.iter().any(|way| {
-            path.strip_prefix(way.as_slice())
-                .is_some_and(|rest| rest.is_empty() || rest.first() == Some(&b'/'))
-        })
-    }
-
     fn remove(&self) {
         self.view.remove_private_index();
     }
-}
-
-fn controlled<'a>(command: &[&'a str]) -> Vec<&'a str> {
-    let mut args: Vec<&'a str> = CAPTURE_CONTROLS.to_vec();
-    args.extend_from_slice(command);
-    args
 }
 
 fn is_attempt_copy(name: &str, stem: &str) -> bool {
@@ -1951,22 +1925,6 @@ fn is_attempt_copy(name: &str, stem: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || byte.is_ascii_uppercase())
         })
-}
-
-fn stopped_part_way(pin_ref: &str, detail: &str) -> UpstrokeError {
-    UpstrokeError::Git {
-        message: format!(
-            "the discard of what `{pin_ref}` and its copy hold stopped part-way: {detail}"
-        ),
-    }
-}
-
-fn rendered_paths(paths: &[Vec<u8>]) -> String {
-    paths
-        .iter()
-        .map(|path| format!("`{}`", String::from_utf8_lossy(path)))
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 const GIT_FLOOR: (u32, u32) = (2, 41);
