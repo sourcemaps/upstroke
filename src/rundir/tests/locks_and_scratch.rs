@@ -1276,17 +1276,27 @@ fn assert_late_eof_after_synchronous_close() {
     assert_eq!(held.observations, 0, "the first read answered EOF: {held}");
 }
 
-/// An end closed before the observation answers EOF at the first read, well
-/// within the bound, and is accepted: the refusal above is the EOF's
-/// lateness, not the reader's.
+/// Shutting down the sender before observation gives EOF on the first read,
+/// even if a sibling fork inherited the sender. Holding a duplicate through
+/// the read exercises that case without relying on fork timing.
 #[cfg(unix)]
 pub(super) fn a_sentinel_eof_read_within_the_bound_on_a_real_socket_is_accepted() {
-    let (sentinel, mut observer) = sentinel_pair();
-    drop(sentinel);
-    let (_, observations) =
-        sentinel_closed_within(&mut observer, Duration::from_secs(5), &mut |_| {})
+    for keep_copy in [false, true] {
+        let (sentinel, mut observer) = sentinel_pair();
+        let copy = keep_copy.then(|| sentinel.try_clone().expect("duplicate the sentinel"));
+        sentinel
+            .shutdown(std::net::Shutdown::Write)
+            .expect("close the sentinel's write half across all copies");
+        drop(sentinel);
+
+        let (_, observations) =
+            sentinel_closed_within(&mut observer, Duration::from_secs(5), &mut |_| {
+                panic!("the first read found a copy open (keep_copy={keep_copy})");
+            })
             .expect("an EOF read within the bound is a close within it");
-    assert_eq!(observations, 1, "the first read answered EOF");
+        drop(copy);
+        assert_eq!(observations, 1, "the first read answered EOF");
+    }
 }
 
 /// A writer whose every write answers what `answer` says: the seam through
