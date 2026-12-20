@@ -2530,8 +2530,8 @@ mod tests;
 // clippy::disallowed_types, clippy::disallowed_macros)]` so no file in `src/`
 // silently inherits `src/workspace.rs`'s frozen `[[legacy]]` allowlist
 // (`PR6-LANEF-004`). Placing these narrow `#[cfg(test)]` helpers after
-// `#[cfg(test)] mod tests;` keeps `effects::production_region` and all 2,713
-// production lines of `src/workspace.rs` unchanged while confining test-only
+// `#[cfg(test)] mod tests;` keeps them out of the source returned by
+// `effects::production_region` while confining test-only
 // filesystem mutations to this allowlisted parent file (never constructing a
 // `std::process::Command` here, preserving the `git_command` census).
 #[cfg(test)]
