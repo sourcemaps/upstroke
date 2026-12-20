@@ -58,6 +58,48 @@ pub(super) fn each_account_is_asked_once_and_pools_on_one_directory_share_the_re
     assert_eq!(document.asked_at, ASKED_AT);
 }
 
+pub(super) fn alias_order_survives_an_unasked_profile() {
+    let src = directory(&["src"]);
+    let docs = directory(&["docs"]);
+    let a = ("A", src.as_str());
+    let a2 = ("A2", src.as_str());
+    let b = ("B", docs.as_str());
+    let x = ("X", "src");
+
+    let read = |inputs: [(&str, &str); 4], requested: [&str; 2]| {
+        let pools = inputs.map(|(name, profile)| claude_pool(name, Some(profile)));
+        let asked = ask_with(&pools, &[], KeyCase::Sensitive, answered(2), 1);
+        let document = asked.result.expect("the reader lists all four pools");
+        assert_eq!(document.asked_at, ASKED_AT);
+        assert_eq!(credential_profiles(&asked.requests), under(&requested));
+
+        let rows: [PoolReading; 4] = document.pools.try_into().expect("one row per pool");
+        for (row, (name, _)) in rows.iter().zip(inputs) {
+            assert_eq!(row.pool, name);
+            assert_eq!(row.agent, ADAPTER_ID);
+            assert_eq!(row.account, Some(Account::Profile));
+        }
+        let [first, skipped, third, fourth] = rows;
+        assert_eq!(
+            skipped.state,
+            PoolState::NotAsked(Reason::ProfileNotAbsolute)
+        );
+        [first, third, fourth]
+    };
+
+    let [a_row, b_row, a2_row] = read([a, x, b, a2], ["src", "docs"]);
+    assert_eq!(a_row.state, a2_row.state);
+    assert_eq!(received_at(&a_row), ASKED_AT + 1);
+    assert_eq!(received_at(&b_row), ASKED_AT + 2);
+    assert_eq!(received_at(&a2_row), ASKED_AT + 1);
+
+    let [b_row, a2_row, a_row] = read([b, x, a2, a], ["docs", "src"]);
+    assert_eq!(a2_row.state, a_row.state);
+    assert_eq!(received_at(&b_row), ASKED_AT + 1);
+    assert_eq!(received_at(&a2_row), ASKED_AT + 2);
+    assert_eq!(received_at(&a_row), ASKED_AT + 2);
+}
+
 pub(super) fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none()
  {
     let src = directory(&["src"]);
