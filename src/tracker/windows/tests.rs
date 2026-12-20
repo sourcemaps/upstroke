@@ -92,6 +92,11 @@ fn each_account_is_asked_once_and_pools_on_one_directory_share_the_reading() {
 }
 
 #[test]
+fn alias_order_survives_an_unasked_profile() {
+    claude_accounts::alias_order_survives_an_unasked_profile();
+}
+
+#[test]
 fn a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none() {
     claude_accounts::a_pool_is_asked_under_its_profile_and_a_default_pool_under_the_inherited_directory_or_none();
 }
