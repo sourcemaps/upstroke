@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use super::super::*;
+use super::*;
 
 fn budget_stopped_with_two_in_flight(
     tag: &str,

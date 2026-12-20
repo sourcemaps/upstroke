@@ -4,7 +4,7 @@
     clippy::disallowed_macros
 )]
 
-use super::super::*;
+use super::*;
 
 fn deferring_alpha(tasks: &[WideTask], asking: &[u32]) -> RecordingRunner {
     let base = crate::engine::topology::scaffold::wide_responder_asking(tasks, &[], asking);

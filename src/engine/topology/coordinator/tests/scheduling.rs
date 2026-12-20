@@ -4,6 +4,8 @@
     clippy::disallowed_macros
 )]
 
+use super::*;
+
 #[cfg(test)]
 mod completions;
 #[cfg(test)]
@@ -16,6 +18,316 @@ mod torn_dispatch_and_probers;
 mod torn_repair_and_stale_integration;
 #[cfg(test)]
 mod torn_settlement_and_scrub;
+
+pub(super) struct Seeded(pub(super) u64);
+
+impl Seeded {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub(super) fn below(&mut self, bound: usize) -> usize {
+        let bound = u64::try_from(bound.max(1)).expect("a small bound");
+        usize::try_from(self.next() % bound).expect("below a usize bound")
+    }
+}
+
+pub(super) type Script<'r> = Box<dyn FnMut(&Quiescent<'_>) -> Option<Release> + 'r>;
+
+enum Order<'r> {
+    First,
+    Seeded(Seeded),
+    Script(Script<'r>),
+}
+
+pub(in super::super) struct Scheduler<'r> {
+    runner: &'r RecordingRunner,
+    order: Order<'r>,
+    pub(super) released: Vec<InvocationId>,
+    pub(super) points: usize,
+    pub(super) widest: usize,
+    pub(super) widest_slotted: usize,
+}
+
+impl<'r> Scheduler<'r> {
+    pub(super) fn first(runner: &'r RecordingRunner) -> Self {
+        Self::with(runner, Order::First)
+    }
+
+    pub(super) fn seeded(runner: &'r RecordingRunner, seed: u64) -> Self {
+        Self::with(runner, Order::Seeded(Seeded(seed)))
+    }
+
+    pub(super) fn scripted(runner: &'r RecordingRunner, script: Script<'r>) -> Self {
+        Self::with(runner, Order::Script(script))
+    }
+
+    fn with(runner: &'r RecordingRunner, order: Order<'r>) -> Self {
+        runner.enter_late();
+        Self {
+            runner,
+            order,
+            released: Vec::new(),
+            points: 0,
+            widest: 0,
+            widest_slotted: 0,
+        }
+    }
+}
+
+impl Quiescence for Scheduler<'_> {
+    fn granted(&mut self, invocation: &InvocationId) {
+        assert!(
+            self.runner.admit(invocation, BOUND),
+            "`{invocation}` was granted and did not reach the runner within {BOUND:?}"
+        );
+    }
+
+    fn quiescent(&mut self, view: &Quiescent<'_>) -> Release {
+        for invocation in &view.invoking {
+            assert!(
+                self.runner.inside(invocation),
+                "`{invocation}` is granted and not inside the runner at a quiescent point"
+            );
+        }
+        self.points += 1;
+        self.widest = self.widest.max(view.invoking.len());
+        self.widest_slotted = self.widest_slotted.max(
+            view.invoking
+                .iter()
+                .filter(|invocation| crate::engine::topology::identity::is_slotted(invocation))
+                .count(),
+        );
+        // Sort a snapshot so scripted observers still see the original invocation order.
+        let mut invoking = view.invoking.clone();
+        invoking.sort();
+        let choice = match &mut self.order {
+            Order::First => invoking.first().cloned().map(Release::Invocation),
+            Order::Seeded(seeded) => {
+                let index = seeded.below(invoking.len());
+                invoking.get(index).cloned().map(Release::Invocation)
+            }
+            Order::Script(script) => {
+                script(view).or_else(|| invoking.first().cloned().map(Release::Invocation))
+            }
+        };
+        match choice {
+            Some(Release::Invocation(invocation)) => {
+                self.runner
+                    .release(&invocation, BOUND)
+                    .unwrap_or_else(|error| panic!("releasing `{invocation}`: {error}"));
+                // The trace retains the identity after the coordinator takes the release.
+                self.released.push(invocation.clone());
+                Release::Invocation(invocation)
+            }
+            Some(other) => other,
+            None => Release::Nothing,
+        }
+    }
+}
+
+pub(super) fn holding(tasks: &[WideTask], failing_gates: &[(u32, u32)]) -> RecordingRunner {
+    let runner = RecordingRunner::new().answering(wide_responder(tasks, failing_gates));
+    runner.hold();
+    runner
+}
+
+pub(super) fn worker(invocation: &InvocationId) -> Option<TaskKey> {
+    match invocation {
+        InvocationId::Attempt {
+            key,
+            role: AttemptRole::Worker,
+            ..
+        } => Some(*key),
+        _ => None,
+    }
+}
+
+pub(super) fn attempt_key(invocation: &InvocationId) -> Option<u32> {
+    match invocation {
+        InvocationId::Attempt { key, .. } => Some(key.0),
+        _ => None,
+    }
+}
+
+pub(super) fn role_of(invocation: &InvocationId) -> Option<AttemptRole> {
+    match invocation {
+        InvocationId::Attempt { role, .. } => Some(*role),
+        _ => None,
+    }
+}
+
+pub(super) fn released(
+    view: &Quiescent<'_>,
+    wanted: impl Fn(&InvocationId) -> bool,
+) -> Option<Release> {
+    // Pick from a sorted snapshot without reordering the observed invocations.
+    let mut invoking = view.invoking.clone();
+    invoking.sort();
+    invoking
+        .into_iter()
+        .find(|invocation| wanted(invocation))
+        .map(Release::Invocation)
+}
+
+pub(super) fn scheduled_here(every: std::ops::Range<u64>, on_windows: &[u64]) -> Vec<u64> {
+    assert!(
+        !on_windows.is_empty() && on_windows.iter().all(|seed| every.contains(seed)),
+        "the Windows schedules {on_windows:?} are a subset of {every:?}"
+    );
+    if cfg!(windows) {
+        on_windows.to_vec()
+    } else {
+        every.collect()
+    }
+}
+
+pub(super) const BINDING: &str = "whose identity is";
+
+pub(super) fn forged() -> Box<Judged> {
+    Box::new(Judged {
+        capture: crate::engine::topology::attempt::Capture {
+            tree: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+            parent: "4b825dc642cb6eb9a060e54bf8d69288fbee4904".to_owned(),
+            unresolved: Vec::new(),
+        },
+        assessed: crate::engine::topology::attempt::Assessment {
+            outcome: crate::ir::Outcome {
+                status: crate::ir::OutcomeStatus::Completed,
+                diff: "diff --git a/forged b/forged\n".to_owned(),
+                detail: None,
+                session_id: None,
+                usage: None,
+                cost_usd: None,
+                transcript_path: std::path::PathBuf::new(),
+                duration: Duration::from_millis(1),
+            },
+            failure: None,
+        },
+        judgement: Judgement {
+            gates: Vec::new(),
+            reviews: Vec::new(),
+            failure: None,
+        },
+    })
+}
+
+pub(super) fn shutdown_at_first_point(runner: &RecordingRunner) -> Scheduler<'_> {
+    let mut shut = false;
+    Scheduler::scripted(
+        runner,
+        Box::new(move |view: &Quiescent<'_>| {
+            if shut {
+                return None;
+            }
+            shut = true;
+            assert!(view.injector.inject(ToCoordinator::Shutdown));
+            Some(Release::Injected)
+        }),
+    )
+}
+
+pub(super) struct Watching {
+    inner: crate::engine::topology::seams::HarnessTopologyHooks,
+    manager: crate::workspace_manager::WorkspaceManager,
+    seen: Vec<(&'static str, Vec<crate::workspace_manager::Slot>)>,
+}
+
+impl Watching {
+    fn over(wide: &Wide) -> Self {
+        Self {
+            inner: wide.env.hooks(),
+            // The returned observer keeps the manager for the incarnation it watched.
+            manager: wide.env.fixture.manager.clone(),
+            seen: Vec::new(),
+        }
+    }
+
+    pub(super) fn intents_when(&self, kind: &str) -> &[crate::workspace_manager::Slot] {
+        self.seen
+            .iter()
+            .find(|(seen, _)| *seen == kind)
+            .map(|(_, intents)| intents.as_slice())
+            .unwrap_or_else(|| panic!("no `{kind}` was appended"))
+    }
+}
+
+impl TopologyHooks for Watching {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        self.inner.effects()
+    }
+
+    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
+        self.inner.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.inner.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.inner.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        self.inner.spawn()
+    }
+
+    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
+        self.inner.folded(fold, events);
+        if let Some(last) = events.last() {
+            let intents = self.manager.intents().expect("the intents are listable");
+            self.seen.push((last.body.kind(), intents));
+        }
+    }
+}
+
+pub(super) fn drive_watching(
+    wide: &mut Wide,
+    observer: &mut dyn Quiescence,
+) -> (Result<Progress, UpstrokeError>, Watching) {
+    let mut watching = Watching::over(wide);
+    let pipelines = wide.env.pipelines();
+    let progress =
+        wide.run
+            .run_concurrently(&wide.env.seams(), &pipelines, &mut watching, Some(observer));
+    (progress, watching)
+}
+
+pub(super) fn gate_snapshot_names(
+    manager: &WorkspaceManager,
+    key: u32,
+    generation: u32,
+    attempts: &[u32],
+) -> Vec<String> {
+    attempts
+        .iter()
+        .map(|attempt| {
+            manager
+                .slot_path(&crate::workspace_manager::Slot::Snapshot {
+                    name: crate::workspace_manager::SnapshotName::gates(key, generation, *attempt),
+                })
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned)
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+pub(super) fn snapshot_names(intents: &[crate::workspace_manager::Slot]) -> Vec<String> {
+    intents
+        .iter()
+        .filter_map(|slot| match slot {
+            crate::workspace_manager::Slot::Snapshot { name } => Some(name.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
 
 #[test]
 fn two_independent_tasks_overlap_merge_through_one_queue_and_the_dependent_starts_on_both() {
