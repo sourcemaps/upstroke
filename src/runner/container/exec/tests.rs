@@ -24,7 +24,7 @@ use crate::runner::invocation::AttemptRole;
 use crate::runner::{
     AgentId, InvocationId, RunnerRequest, gate_request, review_request, worker_request,
 };
-use crate::topology::events::{AttemptNumber, GenerationId, ImageIdentity};
+use crate::topology::events::{AttemptNumber, GenerationId};
 use crate::topology::registry::TaskKey;
 
 #[cfg(unix)]
@@ -39,27 +39,29 @@ use proc_stat::{
     Identified, Observed, arrived_at, calls_of, classify_stat, handoff_stub,
     helper_reaper_candidates, pids_at, stat_of, stub_containers,
 };
+#[cfg(target_os = "linux")]
+use pure_builders::effective_ids;
 use pure_builders::{
-    CREDENTIAL_ENV_CONTROL, CREDENTIAL_ENV_IMAGE, CWD_RELATIVE_PATH, CancelAfter, EVENT_LOG_MARKER,
-    FailingView, GIT_IMAGES, IMAGE_ID, IMAGE_MARKER_VALUE, IMAGE_PATH, IMAGE_REFERENCE,
-    INCARNATION_2, MANIFEST_DIGEST, MARKER_IMAGE, OTHER_IMAGE_ID, PREFERRED_IMAGES, PROMPT_MARKER,
-    ProbeEnd, ROOM_FOR_A_SLOW_CONTAINER_START, agent_probe_id, assert_settled_and_released,
-    assert_unresolved_and_held, container_policy, discover, gated_run, hostile_bindings,
+    CREDENTIAL_ENV_CONTROL, CREDENTIAL_ENV_IMAGE, CancelAfter, EVENT_LOG_MARKER, FailingView,
+    GIT_IMAGES, IMAGE_ID, IMAGE_MARKER_VALUE, IMAGE_PATH, IMAGE_REFERENCE, INCARNATION_2,
+    MANIFEST_DIGEST, MARKER_IMAGE, OTHER_IMAGE_ID, PREFERRED_IMAGES, PROMPT_MARKER, ProbeEnd,
+    ROOM_FOR_A_SLOW_CONTAINER_START, agent_probe_id, container_policy, discover, gated_run,
     image_environment, naming_its_settings, no_image, prompt, real_policy,
-    removal_in_progress_diagnostic, requests, review_pass_id, settings_mounts, shell_probe_id,
-    skipped, sources, target_of, worker_id,
+    removal_in_progress_diagnostic, requests, review_pass_id, shell_probe_id, skipped, target_of,
+    worker_id,
 };
 #[cfg(unix)]
-use pure_builders::{
-    armed_for, effective_ids, mount, reaper_spec, recorded_directory, stdout_value,
-};
+use pure_builders::{armed_for, mount, reaper_spec, recorded_directory, stdout_value};
 #[cfg(unix)]
 use source_scan::clippy_refuses_the_primitives_in;
+#[cfg(not(unix))]
+use subprocess_guards::{
+    assert_unresolved_observation_fate, assert_unresolved_prestart_cleanup_fate,
+    assert_unresolved_start_fate, assert_unresolved_volume_inspection_fate,
+};
 #[cfg(unix)]
 use subprocess_guards::{
-    UNRESOLVED_PROCESS_CASE, UNRESOLVED_PROCESS_ENDING, UNRESOLVED_REMOVAL_ENDING,
-    UNRESOLVED_REMOVAL_PATH, unresolved_process_in_an_owned_helper,
-    unresolved_removal_in_an_owned_helper,
+    unresolved_process_in_an_owned_helper, unresolved_removal_in_an_owned_helper,
 };
 
 #[test]
@@ -796,39 +798,6 @@ fn a_start_that_left_a_process_unresolved_stays_unresolved_after_a_clean_cancel(
     assert_unresolved_start_fate(&Fixture::new("unresolved-start", false));
 }
 
-fn assert_unresolved_start_fate(fixture: &Fixture) {
-    use crate::error::ProcessFate;
-
-    fixture.runtime.leaves_its_start_unresolved();
-    let request = gate_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        Duration::from_secs(10),
-        gate_id(0),
-    );
-
-    let error = fixture
-        .runner()
-        .run_blocking(&request)
-        .expect_err("the start left a process unresolved");
-    assert_eq!(error.fate, ProcessFate::Unresolved, "{error}");
-    let message = error.to_string();
-    assert!(
-        message.contains(ProcessFate::Unresolved.describe()),
-        "{message}"
-    );
-    let ops = fixture.trace.ops();
-    assert!(
-        ops.contains(&RuntimeOp::Start) && ops.contains(&RuntimeOp::Remove),
-        "the start ran and the cancel removed the container: {ops:?}"
-    );
-    assert_eq!(
-        fixture.runtime.fake().container_names(),
-        Vec::<String>::new(),
-        "the cancel completed"
-    );
-}
-
 #[test]
 fn a_container_the_runtime_cannot_confirm_stopped_keeps_its_mounted_git_view_and_intent() {
     use crate::error::ProcessFate;
@@ -914,137 +883,12 @@ fn a_container_the_runtime_cannot_confirm_stopped_keeps_its_mounted_git_view_and
 
 #[test]
 fn the_view_path_the_census_prunes_is_the_one_the_invocation_mounts() {
-    let fixture = Fixture::new("view-path-convention", true);
-    let runner = fixture.runner();
-    let mut seen = std::collections::BTreeSet::new();
-    for ordinal in 0..3 {
-        let request = worker_request(
-            ShellKind::Sh.spec("exit 0"),
-            fixture.task_a.clone(),
-            AgentId::new("claude-code"),
-            Duration::from_secs(10),
-            worker_id(ordinal),
-        );
-        let plan = runner.plan(&request).expect("plans");
-        let name = plan.launch.name.clone();
-
-        let expected = fixture.private_root.join("views").join(name.as_str());
-        assert_eq!(
-            plan.launch.view.path, expected,
-            "the invocation mounts a view the census would not look for"
-        );
-        assert_eq!(
-            crate::runner::container::census::view_path(&fixture.private_root, &name),
-            expected,
-            "the census prunes a view the invocation would not have mounted"
-        );
-        assert!(
-            plan.mounts().iter().any(|mount| matches!(
-                mount,
-                Mount::Path { source, .. } if source == &expected
-            )),
-            "{:?}",
-            plan.mounts()
-        );
-        seen.insert(expected);
-    }
-    assert_eq!(
-        seen.len(),
-        3,
-        "three invocations must give three view paths; a convention that ignored the \
-         container name would give one"
-    );
+    confinement_and_env::the_view_path_the_census_prunes_is_the_one_the_invocation_mounts();
 }
 
 #[test]
 fn the_mount_set_is_the_roles_own_and_reaches_nothing_of_the_coordinators() {
-    let fixture = Fixture::new("mounts", true);
-    let runner = fixture.runner();
-    let request = worker_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        AgentId::new("claude-code"),
-        Duration::from_secs(10),
-        worker_id(0),
-    );
-    let plan = runner.plan(&request).expect("plans");
-
-    let mounts = plan.mounts();
-    let targets: Vec<&str> = mounts.iter().map(Mount::target).collect();
-    assert_eq!(
-        targets,
-        vec![
-            "/upstroke/workspace",
-            "/upstroke/gitview",
-            "/upstroke/gitobjects",
-            "/upstroke/workspace/.git",
-            "/upstroke/credentials/claude-code",
-            "/tmp",
-        ],
-        "the mount set moved"
-    );
-    assert_eq!(
-        target_of(mounts, "/upstroke/gitobjects").map(Mount::read_only),
-        Some(true),
-        "the borrowed object store is read-only (DESIGN.md:612)"
-    );
-    assert_eq!(
-        target_of(mounts, "/upstroke/workspace").map(Mount::read_only),
-        Some(false),
-        "an implementer writes to its worktree"
-    );
-    assert_eq!(
-        target_of(mounts, "/tmp"),
-        Some(&Mount::Tmpfs {
-            target: "/tmp".to_owned()
-        }),
-        "the scratch surface is not a tmpfs"
-    );
-    assert!(
-        plan.launch.spec.read_only_root,
-        "the container layer is writable, so `gate write outside mount fails` does not hold"
-    );
-
-    let withheld = fixture.withheld();
-    assert!(withheld.len() >= 8, "the fixture withholds {withheld:?}");
-    for (category, path) in &withheld {
-        assert!(
-            path.exists(),
-            "{path:?} does not exist, so withholding it proves nothing"
-        );
-        for source in sources(mounts) {
-            assert!(
-                !path.starts_with(&source),
-                "the mount `{}` hands the container `{}` ({})",
-                source.display(),
-                path.display(),
-                category.passage()
-            );
-        }
-    }
-    assert!(
-        fixture.confinement().violations(mounts).is_empty(),
-        "{:?}",
-        fixture.confinement().violations(mounts)
-    );
-
-    let hostile = vec![Mount::Path {
-        source: fixture.root.clone(),
-        target: "/everything".to_owned(),
-        read_only: false,
-    }];
-    let found = fixture.confinement().violations(&hostile);
-    let categories: BTreeSet<&str> = Withheld::ALL
-        .iter()
-        .filter(|category| found.iter().any(|entry| entry.contains(category.passage())))
-        .map(|category| category.passage())
-        .collect();
-    assert_eq!(
-        categories.len(),
-        Withheld::ALL.len(),
-        "a mount of the whole tree did not name every withheld category: {found:#?}"
-    );
-    assert_eq!(Withheld::ALL.len(), 4);
+    confinement_and_env::the_mount_set_is_the_roles_own_and_reaches_nothing_of_the_coordinators();
 }
 
 fn materialized_settings(fixture: &Fixture) -> (PathBuf, PathBuf) {
@@ -1059,199 +903,12 @@ fn materialized_settings(fixture: &Fixture) -> (PathBuf, PathBuf) {
 
 #[test]
 fn an_agents_own_settings_file_is_bound_read_only_and_named_by_its_container_path() {
-    let fixture = Fixture::new("settings-bind", true);
-    let runner = fixture.runner();
-    let settings = fixture.paths.settings();
-    assert_eq!(
-        settings,
-        fixture
-            .private_root
-            .join("runs")
-            .join(&fixture.identity.run_id)
-            .join("settings"),
-        "the runner recognizes the directory `RunPaths` materializes settings into"
-    );
-    let (worker_own, reviewer_own) = materialized_settings(&fixture);
-    let claude = AgentId::new("claude-code");
-    let worker = worker_request(
-        naming_its_settings(&worker_own),
-        fixture.task_a.clone(),
-        claude.clone(),
-        Duration::from_secs(10),
-        worker_id(0),
-    );
-    let review = review_request(
-        naming_its_settings(&reviewer_own),
-        fixture.task_a.clone(),
-        claude,
-        Duration::from_secs(10),
-        review_pass_id(),
-    );
-    for (request, own, inside) in [
-        (&worker, &worker_own, "/upstroke/settings/t1-1.json"),
-        (&review, &reviewer_own, "/upstroke/settings/t1-review.json"),
-    ] {
-        let plan = runner.plan(request).expect("plans");
-        let mounts = plan.mounts();
-        let targets: Vec<&str> = mounts.iter().map(Mount::target).collect();
-        assert_eq!(
-            targets,
-            vec![
-                "/upstroke/workspace",
-                "/upstroke/gitview",
-                "/upstroke/gitobjects",
-                "/upstroke/workspace/.git",
-                "/upstroke/credentials/claude-code",
-                "/tmp",
-                inside,
-            ],
-            "{:?}: the role's own mounts, and its one settings file",
-            request.role
-        );
-        assert_eq!(
-            settings_mounts(mounts),
-            vec![&Mount::Path {
-                source: own.clone(),
-                target: inside.to_owned(),
-                read_only: true,
-            }],
-            "{:?}: exactly its own file, read-only, and no other invocation's",
-            request.role
-        );
-        assert_eq!(
-            plan.launch.spec.command,
-            vec!["claude", "-p", "--settings", inside],
-            "{:?}: the agent is given the container's path",
-            request.role
-        );
-        assert!(
-            !plan
-                .launch
-                .spec
-                .command
-                .iter()
-                .any(|arg| arg.contains(&*fixture.private_root.to_string_lossy())),
-            "{:?}: no host path reaches the container's argv: {:?}",
-            request.role,
-            plan.launch.spec.command
-        );
-        assert!(
-            fixture.confinement().violations(mounts).is_empty(),
-            "{:?}",
-            fixture.confinement().violations(mounts)
-        );
-        for (category, path) in &fixture.withheld() {
-            for source in sources(mounts) {
-                assert!(
-                    !path.starts_with(&source),
-                    "the mount `{}` hands the container `{}` ({})",
-                    source.display(),
-                    path.display(),
-                    category.passage()
-                );
-            }
-        }
-        assert!(
-            !sources(mounts)
-                .iter()
-                .any(|source| source == &settings || source == &fixture.paths.private),
-            "{:?}: the settings directory and the private half stay withheld",
-            request.role
-        );
-    }
+    confinement_and_env::an_agents_own_settings_file_is_bound_read_only_and_named_by_its_container_path();
 }
 
 #[test]
 fn only_the_invocations_own_settings_file_is_bound_and_no_argument_grants_another() {
-    let fixture = Fixture::new("settings-own-only", true);
-    let runner = fixture.runner();
-    let (worker_own, reviewer_own) = materialized_settings(&fixture);
-    let claude = AgentId::new("claude-code");
-    let ten = Duration::from_secs(10);
-    let host = |path: &Path| path.to_string_lossy().into_owned();
-
-    let with_another = worker_request(
-        naming_its_settings(&worker_own).arg(host(&reviewer_own)),
-        fixture.task_a.clone(),
-        claude.clone(),
-        ten,
-        worker_id(0),
-    );
-    let plan = runner.plan(&with_another).expect("plans");
-    assert_eq!(
-        settings_mounts(plan.mounts()),
-        vec![&Mount::Path {
-            source: worker_own.clone(),
-            target: "/upstroke/settings/t1-1.json".to_owned(),
-            read_only: true,
-        }],
-        "another invocation's settings file named in the argv is given no mount"
-    );
-    assert_eq!(
-        plan.launch.spec.command,
-        vec![
-            "claude".to_owned(),
-            "-p".to_owned(),
-            "--settings".to_owned(),
-            "/upstroke/settings/t1-1.json".to_owned(),
-            host(&reviewer_own),
-        ],
-        "only the intended argument is rewritten; the other stays the host path it was"
-    );
-
-    for (case, request) in [
-        (
-            "an argument naming a settings file, with no metadata",
-            worker_request(
-                crate::runner::CommandSpec::new("claude")
-                    .arg("--settings")
-                    .arg(host(&worker_own)),
-                fixture.task_a.clone(),
-                claude.clone(),
-                ten,
-                worker_id(1),
-            ),
-        ),
-        (
-            "metadata whose file no argument names",
-            worker_request(
-                crate::runner::CommandSpec::new("codex")
-                    .arg("exec")
-                    .settings_file(Some(worker_own.clone())),
-                fixture.task_a.clone(),
-                claude.clone(),
-                ten,
-                worker_id(2),
-            ),
-        ),
-        (
-            "a gate carrying metadata and the argument",
-            gate_request(
-                naming_its_settings(&worker_own),
-                fixture.task_a.clone(),
-                ten,
-                gate_id(0),
-            ),
-        ),
-        (
-            "an agent probe carrying metadata and the argument",
-            crate::agent::probe_request("claude-code", naming_its_settings(&worker_own), 0, ten)
-                .expect("an agent probe request"),
-        ),
-    ] {
-        let plan = runner.plan(&request).expect("plans");
-        assert!(
-            settings_mounts(plan.mounts()).is_empty(),
-            "{case}: no settings mount: {:?}",
-            plan.mounts()
-        );
-        let mut expected = vec![request.command.program.clone()];
-        expected.extend(request.command.args.iter().cloned());
-        assert_eq!(
-            plan.launch.spec.command, expected,
-            "{case}: the argv is the command's own"
-        );
-    }
+    confinement_and_env::only_the_invocations_own_settings_file_is_bound_and_no_argument_grants_another();
 }
 
 #[test]
@@ -1317,129 +974,19 @@ fn an_own_settings_file_that_is_not_a_regular_file_of_the_runs_settings_director
 
 #[test]
 fn the_container_runner_refuses_a_request_carrying_a_credential_profile_before_starting_anything() {
-    let fixture = Fixture::new("credential-profile", true);
-    let runner = fixture.runner();
-    let profile = fixture.root.join("pool-profile");
-    let ten = Duration::from_secs(10);
-    for (tag, request) in [
-        (
-            "a worker",
-            worker_request(
-                ShellKind::Sh.spec("exit 0"),
-                fixture.task_a.clone(),
-                AgentId::new("claude-code"),
-                ten,
-                worker_id(0),
-            ),
-        ),
-        (
-            "a gate",
-            gate_request(
-                ShellKind::Sh.spec("exit 0"),
-                fixture.task_a.clone(),
-                ten,
-                gate_id(0),
-            ),
-        ),
-    ] {
-        assert!(
-            runner.plan(&request).is_ok(),
-            "{tag}: the control: the same request with no profile plans"
-        );
-        let ops = fixture.trace.ops();
-        let profiled = request.with_credential_profile(profile.clone());
-        let refused = runner
-            .run_blocking(&profiled)
-            .expect_err("a request carrying a credential profile is refused");
-        assert_eq!(
-            refused.fate,
-            crate::error::ProcessFate::NeverStarted,
-            "{tag}: {refused}"
-        );
-        let message = refused.source.to_string();
-        assert!(
-            message.contains("a pool's profile is supported on the host runner only")
-                && message.contains(&*profile.to_string_lossy()),
-            "{tag}: the refusal does not say why, or for which profile: {message}"
-        );
-        assert_eq!(
-            fixture.trace.ops(),
-            ops,
-            "{tag}: the refused request asked the container runtime something"
-        );
-        assert!(
-            fixture.runtime.fake().container_names().is_empty(),
-            "{tag}: a container exists"
-        );
-        assert!(
-            list_intents(&fixture.private_root)
-                .expect("scan")
-                .is_empty(),
-            "{tag}: an intent was written"
-        );
-    }
+    confinement_and_env::the_container_runner_refuses_a_request_carrying_a_credential_profile_before_starting_anything();
 }
 
 #[cfg(unix)]
 #[test]
 fn every_container_is_created_as_the_coordinators_user() {
-    let expected = effective_ids();
-    let fixture = Fixture::new("container-user", true);
-    let runner = fixture.runner();
-    let mut roles = BTreeSet::new();
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        assert_eq!(
-            plan.launch.spec.user,
-            Some(expected),
-            "{:?} is not created as the coordinator's effective uid and gid",
-            request.role
-        );
-        let args = crate::runner::container::docker_create_arguments(&plan.launch.spec)
-            .expect("the planned mounts are carried exactly");
-        let at = args
-            .iter()
-            .position(|arg| arg == "--user")
-            .unwrap_or_else(|| panic!("{:?}: no --user in {args:?}", request.role));
-        assert_eq!(
-            args.get(at + 1),
-            Some(&format!("{}:{}", expected.uid, expected.gid)),
-            "{:?}: {args:?}",
-            request.role
-        );
-        assert!(
-            at < args
-                .iter()
-                .position(|arg| *arg == plan.launch.spec.image_id)
-                .expect("the image id"),
-            "{:?}: --user is an option of `docker create`, before the image: {args:?}",
-            request.role
-        );
-        roles.insert(request.role.label());
-    }
-    assert_eq!(
-        roles.len(),
-        5,
-        "both probes, the worker, the gate and the reviewer: {roles:?}"
-    );
+    confinement_and_env::every_container_is_created_as_the_coordinators_user();
 }
 
 #[cfg(not(unix))]
 #[test]
 fn every_container_keeps_the_images_user_off_unix() {
-    let fixture = Fixture::new("container-user", true);
-    let runner = fixture.runner();
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        assert_eq!(plan.launch.spec.user, None, "{:?}", request.role);
-        assert!(
-            !crate::runner::container::docker_create_arguments(&plan.launch.spec)
-                .expect("the planned mounts are carried exactly")
-                .contains(&"--user".to_owned()),
-            "{:?}",
-            request.role
-        );
-    }
+    confinement_and_env::every_container_keeps_the_images_user_off_unix();
 }
 
 #[test]
@@ -1532,194 +1079,24 @@ fn a_commands_stdin_reaches_its_own_container_exactly_and_through_nothing_else()
 
 #[test]
 fn a_workspace_that_contains_a_withheld_path_is_refused_before_any_effect() {
-    let fixture = Fixture::new("hostile-ws", true);
-    let runner = fixture.runner();
-    for (tag, workspace, expected) in [
-        (
-            "the repository root",
-            fixture.repo.clone(),
-            vec![Withheld::PublicLog, Withheld::AuthoritativeGit],
-        ),
-        (
-            "the private root",
-            fixture.private_root.clone(),
-            vec![Withheld::PrivateArtifacts, Withheld::SiblingWorktree],
-        ),
-        (
-            "the filesystem root",
-            fixture
-                .repo
-                .ancestors()
-                .last()
-                .expect("every path has a root")
-                .to_path_buf(),
-            Withheld::ALL.to_vec(),
-        ),
-    ] {
-        let request = worker_request(
-            ShellKind::Sh.spec("exit 0"),
-            workspace,
-            AgentId::new("claude-code"),
-            Duration::from_secs(10),
-            worker_id(0),
-        );
-        let refusal = runner
-            .plan(&request)
-            .expect_err("a workspace containing a withheld path is refused");
-        let message = refusal.to_string();
-        for category in expected {
-            assert!(
-                message.contains(category.passage()),
-                "{tag}: the refusal does not name {category:?}: {message}"
-            );
-        }
-    }
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
+    confinement_and_env::a_workspace_that_contains_a_withheld_path_is_refused_before_any_effect();
 }
 
 #[test]
 fn only_the_reviewer_receives_a_read_only_worktree() {
-    let fixture = Fixture::new("ro-review", true);
-    let runner = fixture.runner();
-    let mut read_only = Vec::new();
-    let mut writable = Vec::new();
-    let mut without = Vec::new();
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        match target_of(plan.mounts(), "/upstroke/workspace") {
-            Some(mount) if mount.read_only() => read_only.push(request.role.label()),
-            Some(_) => writable.push(request.role.label()),
-            None => without.push(request.role.label()),
-        }
-    }
-    assert_eq!(read_only, vec!["review".to_owned()], "{read_only:?}");
-    assert_eq!(
-        writable,
-        vec!["implement".to_owned(), "gate".to_owned()],
-        "{writable:?}"
-    );
-    assert_eq!(
-        without,
-        vec!["probe(claude-code)".to_owned(), "probe(shell)".to_owned()],
-        "{without:?}"
-    );
-    assert_eq!(read_only.len() + writable.len() + without.len(), 5);
+    confinement_and_env::only_the_reviewer_receives_a_read_only_worktree();
 }
 
 #[cfg(unix)]
 #[test]
 fn every_role_and_probe_gets_the_recorded_mounts_and_review_and_probes_get_them_read_only() {
-    let fixture = Fixture::new("configured-mounts", true);
-    let (policy, shared, tools) = fixture.mounted_policy();
-    let mounted = fixture.runner_over(policy);
-    let plain = fixture.runner();
-    let mut forced = Vec::new();
-    let mut as_recorded = Vec::new();
-    for request in requests(&fixture.task_a) {
-        let role = request.role.label();
-        let plan = mounted.plan(&request).expect("plans");
-        assert_eq!(
-            target_of(plan.mounts(), "/data"),
-            Some(&Mount::Path {
-                source: shared.clone(),
-                target: "/data".to_owned(),
-                read_only: true,
-            }),
-            "{role}: the recorded read-only mount"
-        );
-        let tools_mount = target_of(plan.mounts(), "/opt/tools").expect("the read-write mount");
-        assert_eq!(
-            tools_mount,
-            &Mount::Path {
-                source: tools.clone(),
-                target: "/opt/tools".to_owned(),
-                read_only: forces_configured_mounts_read_only(&request.role),
-            },
-            "{role}: the recorded read-write mount"
-        );
-        if tools_mount.read_only() {
-            forced.push(role.clone());
-        } else {
-            as_recorded.push(role.clone());
-        }
-        let own: Vec<&Mount> = plan
-            .mounts()
-            .iter()
-            .filter(|mount| !matches!(mount.target(), "/data" | "/opt/tools"))
-            .collect();
-        let unmounted = plain.plan(&request).expect("plans");
-        assert_eq!(
-            own,
-            unmounted.mounts().iter().collect::<Vec<_>>(),
-            "{role}: a configured mount changed the role's own mounts"
-        );
-        assert!(
-            fixture.confinement().violations(plan.mounts()).is_empty(),
-            "{role}: {:?}",
-            fixture.confinement().violations(plan.mounts())
-        );
-    }
-    assert_eq!(
-        forced,
-        vec![
-            "probe(claude-code)".to_owned(),
-            "probe(shell)".to_owned(),
-            "review".to_owned()
-        ]
-    );
-    assert_eq!(
-        as_recorded,
-        vec!["implement".to_owned(), "gate".to_owned()],
-        "a gate is given an explicitly read-write mount as the operator recorded it"
-    );
+    confinement_and_env::every_role_and_probe_gets_the_recorded_mounts_and_review_and_probes_get_them_read_only();
 }
 
 #[cfg(unix)]
 #[test]
 fn the_docker_argument_names_exactly_the_recorded_mount() {
-    let fixture = Fixture::new("mount-argument", true);
-    let (policy, shared, tools) = fixture.mounted_policy();
-    let runner = fixture.runner_over(policy);
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        let args = crate::runner::container::docker_create_arguments(&plan.launch.spec)
-            .expect("every planned mount is carried exactly");
-        let options: Vec<&str> = args
-            .windows(2)
-            .filter(|pair| pair[0] == "--mount")
-            .map(|pair| pair[1].as_str())
-            .collect();
-        let read_only = forces_configured_mounts_read_only(&request.role);
-        for (source, target, readonly) in
-            [(&shared, "/data", true), (&tools, "/opt/tools", read_only)]
-        {
-            let expected = format!(
-                "type=bind,source={},target={target}{}",
-                source.to_str().expect("utf-8"),
-                if readonly { ",readonly" } else { "" }
-            );
-            assert_eq!(
-                options
-                    .iter()
-                    .filter(|option| option.contains(&format!("target={target}")))
-                    .copied()
-                    .collect::<Vec<_>>(),
-                vec![expected.as_str()],
-                "{}: the argument does not denote the recorded mount",
-                request.role.label()
-            );
-        }
-        assert_eq!(
-            options.len(),
-            plan.mounts().len(),
-            "an argument for every mount and no other"
-        );
-    }
+    confinement_and_env::the_docker_argument_names_exactly_the_recorded_mount();
 }
 
 #[cfg(unix)]
@@ -1783,61 +1160,7 @@ fn a_recorded_mount_that_moved_or_reaches_a_withheld_path_refuses_the_plan_befor
 #[cfg(unix)]
 #[test]
 fn a_recorded_policy_whose_targets_a_fresh_run_refuses_starts_no_container() {
-    use crate::error::ProcessFate;
-    use crate::runner::container::runtime::RuntimeOp;
-
-    let fixture = Fixture::new("recorded-target-plan", true);
-    let (policy, _shared, _tools) = fixture.mounted_policy();
-    let request = gate_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        Duration::from_secs(10),
-        gate_id(0),
-    );
-    fixture
-        .runner_over(fixtures::with_recorded_targets(&policy, &["/data"]))
-        .plan(&request)
-        .expect("the control: the same record at a target a fresh run accepts plans");
-
-    for (targets, needle) in fixtures::REFUSED_RECORDED_TARGETS {
-        let planted = fixtures::with_recorded_targets(&policy, targets);
-        assert_eq!(
-            planted.completeness(),
-            Ok(()),
-            "{targets:?}: the record is self-consistent, so only the target rule can refuse it"
-        );
-        let refused = fixture
-            .runner_over(planted)
-            .run_blocking(&request)
-            .expect_err("a recorded target a fresh run refuses refuses the invocation");
-        assert_eq!(
-            refused.fate,
-            ProcessFate::NeverStarted,
-            "{targets:?}: {refused}"
-        );
-        let message = refused.to_string();
-        assert!(
-            message.contains("is refused for this container") && message.contains(needle),
-            "{targets:?}: the refusal names the target rule: {message}"
-        );
-    }
-    assert!(
-        !fixture
-            .runtime
-            .fake()
-            .journal()
-            .iter()
-            .any(|entry| entry.op == RuntimeOp::Create),
-        "a refused record created a container: {:?}",
-        fixture.runtime.fake().journal()
-    );
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty(),
-        "a refused plan wrote an intent"
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
+    confinement_and_env::a_recorded_policy_whose_targets_a_fresh_run_refuses_starts_no_container();
 }
 
 /// The order of the plan's two guards on a recorded mount: a record whose
@@ -1977,193 +1300,12 @@ fn a_mount_the_runtimes_option_cannot_carry_exactly_refuses_the_plan_before_any_
 
 #[test]
 fn the_credential_volume_is_mounted_exactly_when_its_location_is_supplied() {
-    let fixture = Fixture::new("creds", true);
-    let with_volumes = fixture.runner();
-    let without_volumes = ContainerRunner::new(
-        RunnerPolicy {
-            credential_volumes: None,
-            ..container_policy()
-        },
-        fixture.identity.clone(),
-        &fixture.repo,
-        fixtures::plain_checkout(&fixture.repo.join(".git")),
-        image_environment(),
-        Box::new(fixture.runtime.clone()),
-    )
-    .expect("a container policy with no volumes")
-    .with_poll(Duration::ZERO);
-
-    let mut mounted = 0_usize;
-    let mut cells = 0_usize;
-    let mut volume_names: BTreeSet<String> = BTreeSet::new();
-    for (recorded, runner) in [(true, &with_volumes), (false, &without_volumes)] {
-        for request in requests(&fixture.task_a) {
-            let plan = runner.plan(&request).expect("plans");
-            let volume = plan.mounts().iter().find_map(|mount| match mount {
-                Mount::Volume { name, target, .. } => Some((name.clone(), target.clone())),
-                Mount::Path { .. } | Mount::Tmpfs { .. } => None,
-            });
-            let key = request.agent.as_ref().and_then(host::credential_location);
-            let in_env = key.and_then(|key| {
-                plan.env()
-                    .iter()
-                    .find(|(name, _)| name == key)
-                    .map(|(_, value)| value.clone())
-                    .filter(|value| !value.is_empty())
-            });
-            let expected =
-                recorded && supplies_credential_location(&request.role) && request.agent.is_some();
-            if let Some(key) = key {
-                assert!(
-                    plan.env().iter().any(|(name, _)| name == key),
-                    "{} (recorded: {recorded}): `{key}` is not named at all, so the recorded \
-                     image's own value reaches the container",
-                    request.role
-                );
-            }
-            assert_eq!(
-                volume.is_some(),
-                expected,
-                "{} (recorded: {recorded}) mounted {volume:?}",
-                request.role
-            );
-            assert_eq!(
-                in_env.is_some(),
-                volume.is_some(),
-                "{}: the mount and the location disagree — {volume:?} vs {in_env:?}",
-                request.role
-            );
-            if let (Some((name, target)), Some(value)) = (volume, in_env) {
-                assert_eq!(
-                    target, value,
-                    "{}: the variable points elsewhere",
-                    request.role
-                );
-                volume_names.insert(name);
-                mounted += 1;
-            }
-            assert_eq!(
-                runner
-                    .credential_volume_for(&request.role, request.agent.as_ref())
-                    .is_some(),
-                expected,
-                "{}",
-                request.role
-            );
-            cells += 1;
-        }
-    }
-    assert_eq!(cells, 10, "five roles crossed with recorded/absent");
-    assert_eq!(mounted, 3, "implement, review and the agent probe, once");
-
-    let mut hostile_cells = 0_usize;
-    for request in hostile_bindings(&fixture.task_a) {
-        assert!(request.agent.is_some(), "the fixture bound no agent");
-        assert!(
-            !supplies_credential_location(&request.role),
-            "{}: this role does take credentials, so the cell is not hostile",
-            request.role
-        );
-        assert!(
-            fixture
-                .runtime
-                .volume_present("upstroke-creds-claude")
-                .expect("reachable"),
-            "the volume this role must not receive does not exist"
-        );
-        let plan = with_volumes.plan(&request).expect("plans");
-        assert!(
-            !plan
-                .mounts()
-                .iter()
-                .any(|mount| matches!(mount, Mount::Volume { .. })),
-            "{}: a role that takes no credentials was handed a credential volume — \
-             `host-v1` refuses this shape whatever agent the request names",
-            request.role
-        );
-        assert_eq!(
-            plan.env()
-                .iter()
-                .find(|(key, _)| key == "CLAUDE_CONFIG_DIR")
-                .map(|(_, value)| value.as_str()),
-            Some(""),
-            "{}: and it was told where they live",
-            request.role
-        );
-        assert_eq!(
-            with_volumes.credential_volume_for(&request.role, request.agent.as_ref()),
-            None,
-            "{}",
-            request.role
-        );
-        hostile_cells += 1;
-    }
-    assert_eq!(
-        hostile_cells, 2,
-        "a gate and a shell probe, each bound anyway"
-    );
-    assert_eq!(
-        volume_names,
-        BTreeSet::from(["upstroke-creds-claude".to_owned()]),
-        "the volume is the one the record names for that agent"
-    );
+    confinement_and_env::the_credential_volume_is_mounted_exactly_when_its_location_is_supplied();
 }
 
 #[test]
 fn every_container_is_created_from_the_recorded_id_even_after_the_reference_moves() {
-    let fixture = Fixture::new("recorded-id", true);
-    let runner = fixture.runner();
-    let request = gate_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        Duration::from_secs(10),
-        gate_id(0),
-    );
-
-    let before = runner.plan(&request).expect("plans");
-    assert_eq!(before.launch.spec.image_id, IMAGE_ID);
-
-    fixture
-        .runtime
-        .fake()
-        .move_tag(IMAGE_REFERENCE, OTHER_IMAGE_ID);
-    assert_eq!(
-        fixture
-            .runtime
-            .image_by_reference(IMAGE_REFERENCE)
-            .expect("reachable")
-            .expect("present")
-            .id,
-        OTHER_IMAGE_ID,
-        "the fixture did not move the reference"
-    );
-    let after = runner.plan(&request).expect("plans");
-    assert_eq!(
-        after.launch.spec.image_id, IMAGE_ID,
-        "a moved reference changed what executes (INV-23, DESIGN.md:610)"
-    );
-
-    fixture.trace.clear();
-    runner.run_blocking(&request).expect("runs");
-    assert_eq!(
-        fixture
-            .trace
-            .ops()
-            .iter()
-            .filter(|op| **op == RuntimeOp::Create)
-            .count(),
-        1
-    );
-    assert_eq!(
-        fixture
-            .trace
-            .ops()
-            .iter()
-            .filter(|op| **op == RuntimeOp::InspectImageByReference)
-            .count(),
-        0,
-        "the runner resolved a reference on the way to creating a container"
-    );
+    confinement_and_env::every_container_is_created_from_the_recorded_id_even_after_the_reference_moves();
 }
 
 #[test]
@@ -2353,61 +1495,7 @@ fn the_image_mismatch_phase_is_read_from_the_invocation() {
 
 #[test]
 fn a_policy_that_is_not_a_container_policy_is_refused_at_construction() {
-    let fixture = Fixture::new("policy", true);
-    let cases: Vec<(&str, RunnerPolicy)> = vec![
-        ("a host policy", crate::runner::policy::host_policy()),
-        (
-            "a container policy with no image",
-            RunnerPolicy {
-                image: None,
-                ..container_policy()
-            },
-        ),
-        (
-            "a container policy with an empty image id",
-            RunnerPolicy {
-                image: Some(ImageIdentity {
-                    reference: IMAGE_REFERENCE.to_owned(),
-                    id: String::new(),
-                    digest: None,
-                }),
-                ..container_policy()
-            },
-        ),
-        (
-            "a container kind under the host contract",
-            RunnerPolicy {
-                policy: RunnerContract::HostV1,
-                ..container_policy()
-            },
-        ),
-    ];
-    for (tag, policy) in cases {
-        ContainerRunner::new(
-            policy,
-            fixture.identity.clone(),
-            &fixture.repo,
-            fixtures::plain_checkout(&fixture.repo.join(".git")),
-            image_environment(),
-            Box::new(fixture.runtime.clone()),
-        )
-        .err()
-        .unwrap_or_else(|| panic!("{tag} was accepted"));
-    }
-    let runner = ContainerRunner::new(
-        container_policy(),
-        fixture.identity.clone(),
-        &fixture.repo,
-        fixtures::plain_checkout(&fixture.repo.join(".git")),
-        image_environment(),
-        Box::new(fixture.runtime.clone()),
-    )
-    .expect("accepted");
-    assert_eq!(
-        runner.policy_digest(),
-        crate::runner::policy::runner_policy_sha256(&container_policy())
-    );
-    assert!(runner.policy_digest().starts_with("sha256:"));
+    confinement_and_env::a_policy_that_is_not_a_container_policy_is_refused_at_construction();
 }
 
 #[test]
@@ -2553,139 +1641,12 @@ fn failing_preflight_probe_on_resume_refuses_before_recovery_event_and_reclaims_
 
 #[test]
 fn two_incarnations_of_one_probe_are_two_container_invocations() {
-    let fixture = Fixture::new("epochs", true);
-    let mut names = BTreeSet::new();
-    let mut intents = BTreeSet::new();
-    for incarnation in [INCARNATION_1, INCARNATION_2] {
-        for invocation in [shell_probe_id(), agent_probe_id("claude-code")] {
-            let identity = RunIdentity {
-                incarnation: incarnation.to_owned(),
-                ..fixture.identity.clone()
-            };
-            let runner = fixture.runner_with(identity);
-            let request = if invocation.render().starts_with("p.shell") {
-                host::shell_probe_request(ShellKind::Sh, fixture.task_a.clone(), invocation.clone())
-            } else {
-                crate::agent::probe_request(
-                    "claude-code",
-                    ShellKind::Sh.spec("claude --version"),
-                    0,
-                    Duration::from_secs(10),
-                )
-                .expect("an agent probe request")
-            };
-            let plan = runner.plan(&request).expect("plans");
-            names.insert(plan.launch.name.as_str().to_owned());
-            intents.insert(plan.launch.name.intent_path(&fixture.private_root));
-            assert_eq!(
-                plan.launch.intent.incarnation, incarnation,
-                "the record does not carry the incarnation it was built for"
-            );
-        }
-    }
-    assert_eq!(shell_probe_id().render(), shell_probe_id().render());
-    assert_eq!(names.len(), 4, "{names:?}");
-    assert_eq!(intents.len(), 4, "{intents:?}");
+    confinement_and_env::two_incarnations_of_one_probe_are_two_container_invocations();
 }
 
 #[test]
 fn probe_and_execution_compose_through_one_code_path() {
-    let source = std::fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("runner")
-            .join("container")
-            .join("exec.rs"),
-    )
-    .expect("read this module");
-    let production = crate::effects::blank_comments(&crate::effects::production_region(&source));
-    assert_eq!(
-        production.matches("self.environment.compose(").count(),
-        1,
-        "the environment is composed in more than one place"
-    );
-    assert_eq!(
-        production.matches("self.plan(").count(),
-        1,
-        "a request becomes a plan in more than one place"
-    );
-    assert_eq!(
-        production.matches("self.mounts(").count(),
-        1,
-        "the mount set is built in more than one place"
-    );
-
-    let fixture = Fixture::new("parity-probe", true);
-    let runner = fixture.runner();
-    let overlay = (
-        "CLAUDE_CODE_MAX_OUTPUT_TOKENS".to_owned(),
-        "8000".to_owned(),
-    );
-    let pairs: Vec<(&str, RunnerRequest, RunnerRequest)> = vec![
-        (
-            "the agent probe and the worker it certifies",
-            crate::agent::probe_request(
-                "claude-code",
-                ShellKind::Sh
-                    .spec("claude --version")
-                    .env(&overlay.0, &overlay.1),
-                0,
-                Duration::from_secs(10),
-            )
-            .expect("an agent probe request"),
-            worker_request(
-                ShellKind::Sh.spec("claude -p").env(&overlay.0, &overlay.1),
-                fixture.task_a.clone(),
-                AgentId::new("claude-code"),
-                Duration::from_secs(10),
-                worker_id(0),
-            ),
-        ),
-        (
-            "the shell probe and the gate it certifies",
-            host::shell_probe_request(ShellKind::Sh, fixture.task_a.clone(), shell_probe_id()),
-            gate_request(
-                ShellKind::Sh.spec("cargo test"),
-                fixture.task_a.clone(),
-                Duration::from_secs(10),
-                gate_id(0),
-            ),
-        ),
-    ];
-    for (tag, probe, execution) in pairs {
-        let probed = runner.plan(&probe).expect("plans");
-        let executed = runner.plan(&execution).expect("plans");
-        assert_eq!(
-            probed.launch.spec.image_id, executed.launch.spec.image_id,
-            "{tag}: two boundaries"
-        );
-        let composed = |plan: &InvocationPlan| -> BTreeMap<String, String> {
-            plan.env().iter().cloned().collect()
-        };
-        assert_eq!(
-            composed(&probed),
-            composed(&executed),
-            "{tag}: pre-flight certifies an environment the attempt does not run in"
-        );
-        let probe_targets: BTreeSet<&str> = probed.mounts().iter().map(Mount::target).collect();
-        let execution_targets: BTreeSet<&str> =
-            executed.mounts().iter().map(Mount::target).collect();
-        assert!(
-            probe_targets.is_subset(&execution_targets),
-            "{tag}: {probe_targets:?} vs {execution_targets:?}"
-        );
-        let difference: BTreeSet<&&str> = execution_targets.difference(&probe_targets).collect();
-        assert_eq!(
-            difference,
-            BTreeSet::from([
-                &"/upstroke/workspace",
-                &"/upstroke/gitview",
-                &"/upstroke/gitobjects",
-                &"/upstroke/workspace/.git",
-            ]),
-            "{tag}: the probe and the execution differ by something other than the worktree"
-        );
-    }
+    confinement_and_env::probe_and_execution_compose_through_one_code_path();
 }
 
 #[test]
@@ -2865,42 +1826,7 @@ fn a_container_that_outlives_its_timeout_is_stopped_and_removed() {
 
 #[test]
 fn output_beyond_the_bound_is_truncated_and_reported_as_limited() {
-    for (tag, bytes, limited) in [("under", 8_usize, false), ("over", 40_usize, true)] {
-        let fixture = Fixture::new(&format!("bound-{tag}"), true);
-        fixture.runtime.scripts(ContainerExecution {
-            exit_code: Some(0),
-            stdout: vec![b'x'; bytes],
-            stderr: Vec::new(),
-            output_limited: false,
-        });
-        let runner = fixture.runner().with_output_limit(16);
-        let request = gate_request(
-            ShellKind::Sh.spec("yes"),
-            fixture.task_a.clone(),
-            Duration::from_secs(10),
-            gate_id(0),
-        );
-        let output = runner.run_blocking(&request).expect("runs");
-        assert_eq!(output.output_limited, limited, "{tag}");
-        assert_eq!(output.stdout.len(), bytes.min(16), "{tag}");
-        assert_eq!(output.code, Some(0), "{tag}: the exit status is held fixed");
-
-        let probe = host::run_shell_probe(
-            &fixture.runner().with_output_limit(16),
-            ShellKind::Sh,
-            fixture.task_a.clone(),
-            shell_probe_id(),
-        );
-        if limited {
-            let refusal = probe.expect_err("a shell that printed too much is refused");
-            assert!(
-                refusal.to_string().contains("bounded output allowance"),
-                "{refusal}"
-            );
-        } else {
-            probe.expect("and an ordinary one is not");
-        }
-    }
+    subprocess_guards::output_beyond_the_bound_is_truncated_and_reported_as_limited();
 }
 
 #[test]
@@ -3416,158 +2342,12 @@ impl GitView for IntentPeek {
 
 #[test]
 fn the_public_constructor_withholds_every_category_from_every_role() {
-    let fixture = Fixture::new("default-confinement", true);
-    let runner = ContainerRunner::new(
-        container_policy(),
-        fixture.identity.clone(),
-        &fixture.repo,
-        fixtures::plain_checkout(&fixture.repo.join(".git")),
-        image_environment(),
-        Box::new(fixture.runtime.clone()),
-    )
-    .expect("a container policy");
-
-    let execution_root =
-        crate::workspace_manager::execution_root_of(&fixture.private_root, repo_key(), RUN_ID);
-    let hostile: Vec<(Withheld, PathBuf)> = vec![
-        (Withheld::PublicLog, fixture.paths.public.clone()),
-        (Withheld::PrivateArtifacts, fixture.private_root.clone()),
-        (Withheld::SiblingWorktree, execution_root),
-        (Withheld::AuthoritativeGit, fixture.repo.clone()),
-    ];
-
-    let mut refused = 0_usize;
-    let mut probe_cells = 0_usize;
-    let mut named: BTreeSet<Withheld> = BTreeSet::new();
-    for (category, workspace) in &hostile {
-        for request in requests(workspace) {
-            if receives_a_worktree(&request.role) {
-                let refusal = runner
-                    .plan(&request)
-                    .expect_err("a workspace containing a withheld path is refused");
-                let message = refusal.to_string();
-                assert!(
-                    message.contains(category.passage()),
-                    "{} / {}: {message}",
-                    request.role,
-                    workspace.display()
-                );
-                named.insert(*category);
-                refused += 1;
-            } else {
-                let plan = runner
-                    .plan(&request)
-                    .expect("a probe has no worktree to refuse");
-                for source in sources(plan.mounts()) {
-                    assert!(
-                        !source.starts_with(workspace),
-                        "{}: a probe was handed `{}`",
-                        request.role,
-                        source.display()
-                    );
-                }
-                probe_cells += 1;
-            }
-        }
-    }
-    assert_eq!(
-        refused,
-        4 * 3,
-        "four categories crossed with three worktree roles"
-    );
-    assert_eq!(
-        probe_cells,
-        4 * 2,
-        "four categories crossed with two probe roles"
-    );
-    assert_eq!(named.len(), Withheld::ALL.len(), "{named:?}");
-
-    let mut planned = 0_usize;
-    for request in requests(&fixture.task_a) {
-        runner
-            .plan(&request)
-            .expect("the role's own worktree plans");
-        planned += 1;
-    }
-    assert_eq!(planned, 5);
-
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
+    confinement_and_env::the_public_constructor_withholds_every_category_from_every_role();
 }
 
 #[test]
 fn the_execution_root_and_its_worktree_namespaces_are_withheld_and_one_worktree_is_not() {
-    let fixture = Fixture::new("exec-root", true);
-    let runner = fixture.runner();
-    let execution_root =
-        crate::workspace_manager::execution_root_of(&fixture.private_root, repo_key(), RUN_ID);
-    let namespaces: Vec<PathBuf> = vec![
-        execution_root.clone(),
-        execution_root.join("tasks"),
-        execution_root.join("merge"),
-        execution_root.join("snapshots"),
-    ];
-
-    let confinement = Confinement::of_run(
-        &fixture.identity,
-        &fixture.repo,
-        fixtures::plain_checkout(&fixture.repo.join(".git")),
-    );
-    for path in &namespaces {
-        assert!(
-            confinement
-                .entries()
-                .iter()
-                .any(|(category, entry)| *category == Withheld::SiblingWorktree && entry == path),
-            "`of_run` does not withhold `{}`: {:?}",
-            path.display(),
-            confinement.entries()
-        );
-    }
-
-    let mut refused = 0_usize;
-    for path in &namespaces {
-        for request in requests(path) {
-            if !receives_a_worktree(&request.role) {
-                continue;
-            }
-            let refusal = runner
-                .plan(&request)
-                .expect_err("a mount containing every worktree is refused");
-            assert!(
-                refusal
-                    .to_string()
-                    .contains(Withheld::SiblingWorktree.passage()),
-                "{} / {}: {refusal}",
-                request.role,
-                path.display()
-            );
-            refused += 1;
-        }
-    }
-    assert_eq!(
-        refused,
-        4 * 3,
-        "four namespace directories, three worktree roles"
-    );
-
-    let mut planned = 0_usize;
-    for workspace in [&fixture.task_a, &fixture.task_b, &fixture.merge] {
-        for request in requests(workspace) {
-            if !receives_a_worktree(&request.role) {
-                continue;
-            }
-            runner
-                .plan(&request)
-                .unwrap_or_else(|error| panic!("{}: {error}", workspace.display()));
-            planned += 1;
-        }
-    }
-    assert_eq!(planned, 3 * 3, "three worktrees, three worktree roles");
+    confinement_and_env::the_execution_root_and_its_worktree_namespaces_are_withheld_and_one_worktree_is_not();
 }
 
 #[test]
@@ -3982,146 +2762,17 @@ fn a_launch_that_fails_at_any_step_releases_everything_it_reached() {
 
 #[test]
 fn the_working_directory_is_the_runners_own_for_every_role() {
-    let fixture = Fixture::new("workdir", true);
-    let runner = fixture.runner();
-    let mut seen: BTreeMap<String, String> = BTreeMap::new();
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        let workdir =
-            plan.launch.spec.workdir.clone().unwrap_or_else(|| {
-                panic!("{}: the image chose the working directory", request.role)
-            });
-        seen.insert(request.role.label(), workdir);
-    }
-    assert_eq!(
-        seen,
-        BTreeMap::from([
-            ("implement".to_owned(), "/upstroke/workspace".to_owned()),
-            ("gate".to_owned(), "/upstroke/workspace".to_owned()),
-            ("review".to_owned(), "/upstroke/workspace".to_owned()),
-            ("probe(shell)".to_owned(), "/tmp".to_owned()),
-            ("probe(claude-code)".to_owned(), "/tmp".to_owned()),
-        ]),
-        "the working directory rule moved"
-    );
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        let workdir = plan.launch.spec.workdir.clone().expect("pinned");
-        assert!(
-            plan.mounts().iter().any(|mount| mount.target() == workdir),
-            "{}: the working directory `{workdir}` is not a declared mount",
-            request.role
-        );
-    }
+    confinement_and_env::the_working_directory_is_the_runners_own_for_every_role();
 }
 
 #[test]
 fn a_cwd_relative_or_absent_path_refuses_every_role_before_any_effect() {
-    let fixture = Fixture::new("hostile-path", true);
-    let cases: Vec<(&str, ContainerEnvironment, &str)> = vec![
-        (
-            "a relative component",
-            ContainerEnvironment::from_image(vec![(
-                "PATH".to_owned(),
-                CWD_RELATIVE_PATH.to_owned(),
-            )]),
-            "DESIGN.md:612",
-        ),
-        (
-            "no PATH at all — the production default",
-            ContainerEnvironment::inherited(),
-            "names no `PATH`",
-        ),
-    ];
-    let mut refused = 0_usize;
-    for (tag, environment, expected) in cases {
-        let runner = ContainerRunner::new(
-            container_policy(),
-            fixture.identity.clone(),
-            &fixture.repo,
-            fixtures::plain_checkout(&fixture.repo.join(".git")),
-            environment,
-            Box::new(fixture.runtime.clone()),
-        )
-        .expect("a container policy");
-        for request in requests(&fixture.task_a) {
-            let refusal = runner
-                .plan(&request)
-                .expect_err("an environment that cannot certify resolution is refused");
-            assert!(
-                refusal.to_string().contains(expected),
-                "{tag} / {}: {refusal}",
-                request.role
-            );
-            refused += 1;
-        }
-    }
-    assert_eq!(refused, 2 * 5, "two hostile bases crossed with five roles");
-
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
-
-    let runner = fixture.runner();
-    let mut supplied: BTreeSet<String> = BTreeSet::new();
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        supplied.insert(
-            plan.env()
-                .iter()
-                .find(|(key, _)| key == "PATH")
-                .map(|(_, value)| value.clone())
-                .expect("the runner supplies PATH"),
-        );
-    }
-    assert_eq!(
-        supplied,
-        BTreeSet::from([IMAGE_PATH.to_owned()]),
-        "the five roles do not execute under one PATH"
-    );
+    confinement_and_env::a_cwd_relative_or_absent_path_refuses_every_role_before_any_effect();
 }
 
 #[test]
 fn every_role_gets_a_read_only_root_and_one_ephemeral_scratch_mount() {
-    let fixture = Fixture::new("read-only-root", true);
-    let runner = fixture.runner();
-    let mut rows = 0_usize;
-    for request in requests(&fixture.task_a) {
-        let plan = runner.plan(&request).expect("plans");
-        assert!(
-            plan.launch.spec.read_only_root,
-            "{}: the container layer is writable, so a write outside every declared \
-             mount would succeed",
-            request.role
-        );
-        let scratch: Vec<Mount> = plan
-            .mounts()
-            .iter()
-            .filter(|mount| matches!(mount, Mount::Tmpfs { .. }))
-            .cloned()
-            .collect();
-        assert_eq!(
-            scratch,
-            vec![Mount::Tmpfs {
-                target: "/tmp".to_owned()
-            }],
-            "{}: {:?}",
-            request.role,
-            plan.mounts()
-        );
-        for mount in plan.mounts() {
-            let declared = match mount {
-                Mount::Path { .. } | Mount::Volume { .. } => true,
-                Mount::Tmpfs { target } => target == "/tmp",
-            };
-            assert!(declared, "{}: {mount:?}", request.role);
-        }
-        rows += 1;
-    }
-    assert_eq!(rows, 5);
+    confinement_and_env::every_role_gets_a_read_only_root_and_one_ephemeral_scratch_mount();
 }
 
 fn image_environment_of(
@@ -6355,46 +5006,7 @@ fn a_cancelled_container_invocation_is_released_through_the_reclaim_steps_before
 
 #[test]
 fn a_launch_that_fails_after_a_cancellation_reports_the_cancellation() {
-    let fixture = Fixture::new("cancel-failed-start", false);
-    fixture.runtime.fake().set_failing(RuntimeOp::Start);
-    let runner = fixture.runner();
-    let request = worker_request(
-        ShellKind::Sh
-            .spec("cat")
-            .stdin(prompt("cancelled-start", 4 * 1024)),
-        fixture.task_a.clone(),
-        AgentId::new("claude-code"),
-        Duration::from_secs(600),
-        worker_id(0),
-    );
-    let cancellation = crate::runner::Cancellation::new();
-    let mut observer = CancelAfter {
-        inner: RecordingHooks::new(fixture.trace.clone()),
-        cancellation: cancellation.clone(),
-        at: crate::topology::effects::EffectSiteId::Container(ContainerSite::Create),
-    };
-
-    let error = runner
-        .run_blocking_with(
-            &request,
-            RunnerCall::new(cancellation).observed_in_container_by(&mut observer),
-        )
-        .expect_err("a start that fails reports an error");
-    assert!(
-        error.is_cancelled(),
-        "a launch that fails once a cancellation is requested reports the cancellation: {error}"
-    );
-    assert_eq!(
-        error.fate,
-        ProcessFate::Gone,
-        "with the fate the reclaim established: {error}"
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
+    subprocess_guards::a_launch_that_fails_after_a_cancellation_reports_the_cancellation();
 }
 
 #[test]
@@ -6464,109 +5076,17 @@ fn assert_unresolved_removal_fate(fixture: &Fixture, cancelled: bool) {
 #[test]
 #[ignore = "owned helper for the unresolved-removal guard"]
 fn unresolved_removal_child() {
-    use crate::agent::proc::test_support::{
-        IsolatedJobControl, RetainedMockReaper, assert_no_children_in_isolated_test,
-    };
-
-    let job_control = IsolatedJobControl::new();
-    let path = std::env::var(UNRESOLVED_REMOVAL_PATH).expect("the parent names the removal path");
-    let cancelled = match path.as_str() {
-        "cancelled" => true,
-        "completed" => false,
-        _ => panic!("an unknown removal path: {path}"),
-    };
-    let ending =
-        std::env::var(UNRESOLVED_REMOVAL_ENDING).expect("the parent names the helper ending");
-    assert!(matches!(ending.as_str(), "return" | "unwind"), "{ending}");
-    let fixture = Fixture::new(&format!("unresolved-removal-{path}-{ending}"), !cancelled);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let job_control = job_control;
-        let reaper = RetainedMockReaper::new(&fixture.private_root, INCARNATION_1);
-        assert_unresolved_removal_fate(&fixture, cancelled);
-        assert!(
-            armed_for(&fixture.private_root, INCARNATION_1),
-            "the runner's drop exercised the production retained-reaper backstop"
-        );
-        assert!(
-            ending != "unwind",
-            "deliberate unwind after retained reaper"
-        );
-        reaper.collect();
-        job_control.collect();
-    }));
-    if ending == "unwind" {
-        let payload = outcome.expect_err("the deliberate unwind exercised guard cleanup");
-        assert_eq!(
-            payload.downcast_ref::<&str>(),
-            Some(&"deliberate unwind after retained reaper")
-        );
-    } else if let Err(payload) = outcome {
-        std::panic::resume_unwind(payload);
-    }
-    assert_no_children_in_isolated_test();
+    subprocess_guards::unresolved_removal_child();
 }
 
 #[test]
 fn a_container_call_cancelled_before_it_starts_writes_no_intent() {
-    let fixture = Fixture::new("cancel-before", true);
-    let runner = fixture.runner();
-    let request = worker_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        AgentId::new("claude-code"),
-        Duration::from_secs(60),
-        worker_id(1),
-    );
-    let cancellation = crate::runner::Cancellation::new();
-    cancellation.cancel();
-    let error = runner
-        .run_blocking_with(&request, RunnerCall::new(cancellation))
-        .expect_err("a cancelled call reports an error");
-    assert!(error.is_cancelled(), "{error}");
-    assert_eq!(error.fate, ProcessFate::NeverStarted, "{error}");
-    assert!(
-        fixture.trace.rendered().is_empty(),
-        "nothing was reached: {:#?}",
-        fixture.trace.rendered()
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
+    subprocess_guards::a_container_call_cancelled_before_it_starts_writes_no_intent();
 }
 
 #[test]
 fn a_call_that_holds_input_open_is_refused_before_any_container_question() {
-    let fixture = Fixture::new("hold-input", true);
-    let runner = fixture.runner();
-    let request = worker_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        AgentId::new("claude-code"),
-        Duration::from_secs(60),
-        worker_id(1),
-    );
-    let error = runner
-        .run_blocking_with(
-            &request,
-            RunnerCall::new(crate::runner::Cancellation::new()).holding_input_until(b"QX7"),
-        )
-        .expect_err("a call that holds input open is refused");
-    assert!(!error.is_cancelled(), "{error}");
-    assert_eq!(error.fate, ProcessFate::NeverStarted, "{error}");
-    assert!(
-        fixture.trace.rendered().is_empty(),
-        "nothing was reached: {:#?}",
-        fixture.trace.rendered()
-    );
-    assert!(fixture.runtime.fake().container_names().is_empty());
-    assert!(
-        list_intents(&fixture.private_root)
-            .expect("scan")
-            .is_empty()
-    );
+    subprocess_guards::a_call_that_holds_input_open_is_refused_before_any_container_question();
 }
 
 #[cfg(unix)]
@@ -6862,42 +5382,6 @@ fn an_observation_that_leaves_a_process_unresolved_keeps_the_invocation_unresolv
     assert_unresolved_observation_fate(&Fixture::new("unresolved-observation", false));
 }
 
-fn assert_unresolved_observation_fate(fixture: &Fixture) {
-    use crate::error::ProcessFate;
-
-    fixture.runtime.leaves_its_observation_unresolved();
-    let request = gate_request(
-        ShellKind::Sh.spec("exit 0"),
-        fixture.task_a.clone(),
-        Duration::from_secs(10),
-        gate_id(0),
-    );
-
-    let error = fixture
-        .runner()
-        .run_blocking(&request)
-        .expect_err("the supervision's observation left a process unresolved");
-    assert_eq!(error.fate, ProcessFate::Unresolved, "{error}");
-    assert!(
-        error
-            .to_string()
-            .contains(ProcessFate::Unresolved.describe()),
-        "{error}"
-    );
-    let ops = fixture.trace.ops();
-    assert!(
-        ops.contains(&RuntimeOp::Start)
-            && ops.contains(&RuntimeOp::Remove)
-            && !ops.contains(&RuntimeOp::Collect),
-        "the container started, nothing was collected, and the release removed it: {ops:?}"
-    );
-    assert_eq!(
-        fixture.runtime.fake().container_names(),
-        Vec::<String>::new(),
-        "the release completed, and the invocation is still unresolved"
-    );
-}
-
 #[test]
 fn a_prestart_failure_whose_cleanup_leaves_a_process_unresolved_keeps_the_invocation_unresolved() {
     #[cfg(unix)]
@@ -6985,183 +5469,12 @@ fn run_admitted(
     }
 }
 
-fn assert_unresolved_prestart_cleanup_fate(fixture: &Fixture) {
-    let runner = fixture.runner();
-
-    let (control, control_name) = agent_probe_named(0);
-    fixture
-        .runtime
-        .fake()
-        .substitute_reported_image_id(control_name.as_str(), OTHER_IMAGE_ID);
-    let settled = run_admitted(fixture, &runner, &control, &control_name);
-    assert_settled_and_released("a mismatch whose cleanup is clean", &settled);
-
-    for (ordinal, case, primary) in [
-        (
-            1,
-            "a reported image id that differs from the record",
-            "reports image id",
-        ),
-        (2, "a create the runtime refuses", "armed failing"),
-    ] {
-        let (request, name) = agent_probe_named(ordinal);
-        if ordinal == 1 {
-            fixture
-                .runtime
-                .fake()
-                .substitute_reported_image_id(name.as_str(), OTHER_IMAGE_ID);
-        } else {
-            fixture.runtime.fake().set_failing(RuntimeOp::Create);
-        }
-        fixture
-            .runtime
-            .fake()
-            .leave_a_process_unresolved_at_removal(name.as_str());
-        let end = run_admitted(fixture, &runner, &request, &name);
-        assert_unresolved_and_held(case, &end);
-        assert!(
-            end.message.contains(primary) && end.message.contains("unresolved at its removal"),
-            "{case}: the primary failure and the cleanup's own fact are both reported: {}",
-            end.message
-        );
-        assert!(
-            fixture.runtime.fake().container(name.as_str()).is_none(),
-            "{case}: the cleanup removed what the runtime created; only a process is unknown"
-        );
-    }
-    assert!(
-        !fixture.trace.ops().contains(&RuntimeOp::Start),
-        "no invocation here reached `docker start`: {:?}",
-        fixture.trace.ops()
-    );
-}
-
-fn assert_unresolved_volume_inspection_fate(fixture: &Fixture) {
-    let volume = "upstroke-creds-claude";
-    let context = MountContext::bind_with(
-        &fixture.repo,
-        fixtures::plain_checkout(&fixture.repo.join(".git")),
-        &fixture.private_root,
-        &[],
-    )
-    .expect("the fixture binds a mount context");
-    let selection = crate::config::RunnerSelection {
-        kind: RunnerKind::Container,
-        image: Some(IMAGE_REFERENCE.to_owned()),
-        credential_volumes: recorded_volumes(&container_policy()),
-        mounts: Vec::new(),
-        from_config: true,
-    };
-    let resolved = crate::runner::container::resolve::resolve_container(
-        &fixture.runtime,
-        &selection,
-        &context,
-    )
-    .expect("the run's preflight finds every recorded credential volume");
-    assert_eq!(
-        resolved.credential_volumes,
-        container_policy().credential_volumes,
-        "the premise: the initial resolution recorded the volumes the runner mounts"
-    );
-    let runner = fixture.runner();
-
-    fixture.runtime.fake().remove_volume(volume);
-    let (absent, absent_name) = agent_probe_named(0);
-    let refused = run_admitted(fixture, &runner, &absent, &absent_name);
-    assert_settled_and_released("an absent volume", &refused);
-    assert!(
-        refused
-            .message
-            .contains("is not present in the container runtime"),
-        "{}",
-        refused.message
-    );
-    fixture.runtime.fake().add_volume(volume);
-
-    fixture.runtime.fake().set_failing(RuntimeOp::InspectVolume);
-    let (failed, failed_name) = agent_probe_named(1);
-    let failure = run_admitted(fixture, &runner, &failed, &failed_name);
-    assert_settled_and_released("an inspection that failed", &failure);
-
-    fixture.runtime.leaves_its_volume_inspections_unresolved();
-    let (request, name) = agent_probe_named(2);
-    let end = run_admitted(fixture, &runner, &request, &name);
-    assert_unresolved_and_held("an unresolved inspection", &end);
-    assert!(
-        end.message
-            .contains("could not be asked whether the credential volume")
-            && end.message.contains(volume),
-        "the contextual R20 refusal is kept beside the fate: {}",
-        end.message
-    );
-    let ops = fixture.trace.ops();
-    assert!(
-        !ops.contains(&RuntimeOp::Create)
-            && ops.contains(&RuntimeOp::Stop)
-            && ops.contains(&RuntimeOp::Remove),
-        "no container was ever created, and each cancel's stop and removal were asked: {ops:?}"
-    );
-    assert!(
-        fixture.runtime.fake().container_names().is_empty(),
-        "the runtime established the never-created container absent, which settles nothing \
-         about the inspection's process"
-    );
-}
-
 #[cfg(unix)]
 #[test]
 #[ignore = "owned helper for the unresolved start, observation, pre-start cleanup and volume \
             inspection guards"]
 fn unresolved_process_child() {
-    use crate::agent::proc::test_support::{
-        IsolatedJobControl, RetainedMockReaper, assert_no_children_in_isolated_test,
-    };
-
-    let job_control = IsolatedJobControl::new();
-    let case =
-        std::env::var(UNRESOLVED_PROCESS_CASE).expect("the parent names the unresolved case");
-    let ending =
-        std::env::var(UNRESOLVED_PROCESS_ENDING).expect("the parent names the helper ending");
-    assert!(
-        matches!(
-            case.as_str(),
-            "start" | "observation" | "prestart-cleanup" | "volume-inspection"
-        ),
-        "{case}"
-    );
-    assert!(matches!(ending.as_str(), "return" | "unwind"), "{ending}");
-    let fixture = Fixture::new(&format!("unresolved-{case}-{ending}"), false);
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let job_control = job_control;
-        let reaper = RetainedMockReaper::new(&fixture.private_root, INCARNATION_1);
-        match case.as_str() {
-            "start" => assert_unresolved_start_fate(&fixture),
-            "observation" => assert_unresolved_observation_fate(&fixture),
-            "prestart-cleanup" => assert_unresolved_prestart_cleanup_fate(&fixture),
-            "volume-inspection" => assert_unresolved_volume_inspection_fate(&fixture),
-            _ => panic!("an unknown unresolved-process case: {case}"),
-        }
-        assert!(
-            armed_for(&fixture.private_root, INCARNATION_1),
-            "the runner's drop exercised the production retained-reaper backstop"
-        );
-        assert!(
-            ending != "unwind",
-            "deliberate unwind after retained reaper"
-        );
-        reaper.collect();
-        job_control.collect();
-    }));
-    if ending == "unwind" {
-        let payload = outcome.expect_err("the deliberate unwind exercised guard cleanup");
-        assert_eq!(
-            payload.downcast_ref::<&str>(),
-            Some(&"deliberate unwind after retained reaper")
-        );
-    } else if let Err(payload) = outcome {
-        std::panic::resume_unwind(payload);
-    }
-    assert_no_children_in_isolated_test();
+    subprocess_guards::unresolved_process_child();
 }
 
 #[cfg(unix)]
