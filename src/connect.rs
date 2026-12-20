@@ -3,6 +3,7 @@
 
 #![allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 
+mod discovery;
 mod pools;
 mod render;
 
@@ -63,6 +64,7 @@ pub fn run_with<'a>(
     adapters: &dyn AdapterSource,
     ids: impl IntoIterator<Item = &'a str>,
 ) -> Result<ConnectReport, UpstrokeError> {
+    // The report and the UTF-8 error each need a path they can own beyond the options borrow.
     let path = match &opts.pools_path {
         Some(path) => path.clone(),
         None => util::user_upstroke_dir()
@@ -88,68 +90,7 @@ pub fn run_with<'a>(
             })
         })
         .transpose()?;
-    let mut carried = existing_text.map(operator_keys).unwrap_or_default();
-
-    let mut warnings = Vec::new();
-    let mut agents: Vec<AgentReport> = Vec::new();
-    let mut seen: Vec<&str> = Vec::new();
-    for id in ids {
-        if seen.contains(&id) {
-            continue;
-        }
-        seen.push(id);
-        let Some(adapter) = adapters.get(id) else {
-            continue;
-        };
-
-        let runner = crate::runner::host::HostRunner::new();
-        let discovered = adapter
-            .probe(&runner)
-            .and_then(|caps| adapter.discover(&runner, &caps));
-        match discovered {
-            Ok(discovery) => {
-                let missing = crate::catalog::missing_from(id, &discovery.models);
-                if !missing.is_empty() {
-                    warnings.push(format!(
-                        "{id} does not advertise catalogued model(s): {}. Cross-family review \
-                         binds to catalogued names, so one this CLI rejects fails at runtime — \
-                         upgrade upstroke or pin a model it lists.",
-                        missing.join(", ")
-                    ));
-                }
-                let mut pool = pool_for_agent(id, &discovery);
-                if let Some(kept) = carried.remove(&pool.name) {
-                    for problem in kept.apply(&mut pool) {
-                        warnings.push(format!("pool `{}`: {problem}", pool.name));
-                    }
-                }
-                agents.push(AgentReport {
-                    agent: id.to_owned(),
-                    outcome: Ok(discovery),
-                    pool: Some(pool),
-                });
-            }
-            Err(error) => {
-                if matches!(error, UpstrokeError::CodexRosterUpgrade { .. })
-                    && existing_text.is_some_and(has_codex_pool)
-                {
-                    return Err(UpstrokeError::Refused {
-                        message: format!(
-                            "cannot rediscover the saved Codex pool: {error}. {} was left \
-                             unchanged, including its operator settings; --force does not \
-                             override this roster upgrade refusal",
-                            path.display()
-                        ),
-                    });
-                }
-                agents.push(AgentReport {
-                    agent: id.to_owned(),
-                    outcome: Err(error.to_string()),
-                    pool: None,
-                });
-            }
-        }
-    }
+    let (agents, warnings) = discovery::agent_reports(adapters, ids, &path, existing_text)?;
 
     let content = render::pools_file(&agents);
     let existing = existing_text;
