@@ -496,8 +496,9 @@ pub fn reset_wait_until(now_unix: u64, resets_unix: impl IntoIterator<Item = u64
 }
 
 /// Returns a reset notice with `pool` and `reset_at` inserted verbatim.
-/// Supply `wait` including the two-minute margin. The display rounds its
-/// whole seconds up to minutes and shows the result in hours and minutes.
+/// Pass the time remaining until two minutes after the reset as `wait`.
+/// During that grace period, pass only the time left in it. The display
+/// rounds whole seconds up to minutes and shows the result in hours and minutes.
 pub fn reset_wait_line(pool: &str, reset_at: &str, wait: Duration) -> String {
     render::reset_wait_line(pool, reset_at, wait)
 }
