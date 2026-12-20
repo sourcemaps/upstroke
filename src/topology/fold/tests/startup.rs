@@ -27,15 +27,15 @@ fn bindings_for(tiers: &[Tier]) -> Vec<BindingSummary> {
 }
 
 fn run_started_with_ladder(break_it: BreakFrozenInputs) -> (FrozenInputs, TopologyEvent) {
-    let started = run_started();
+    let mut record = run_started();
     let mut plan = plan();
-    let mut chains = started.chains.clone();
-    let index = chains
-        .iter()
-        .position(|chain| chain.task == "zeta")
+    let chain = record
+        .chains
+        .iter_mut()
+        .find(|chain| chain.task == "zeta")
         .expect("zeta's chain");
-    break_it(&mut plan, &mut chains[index]);
-    let record = RunStarted4 { chains, ..started };
+    break_it(&mut plan, chain);
+
     let digest = TaskRegistry::originals_with_agents(
         &plan,
         &record.registry_record(),
