@@ -663,3 +663,305 @@ pub(super) fn torn_by_another_process(
 /// (`CI-FLAKE-WINDOWS-ADD-REFUSAL-PAST-REGISTRY-DEADLINE`).
 pub(super) const PRODUCTION_REGISTRY_DEADLINE: std::time::Duration =
     std::time::Duration::from_secs(10);
+
+// The controlled-clock tests keep their entry points and contract docs in
+// `registry_cycles` so their qualified test paths stay stable.
+
+pub(super) fn run_a_registry_access_passes_two_failures_and_returns_the_success_after_them() {
+    let (_tree, key) = contract_key("registry-access-success");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut made = 0_u32;
+    let result = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || Again::Attempt,
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            if made < 3 {
+                Err(attempt_failed(made))
+            } else {
+                Ok(30_u32)
+            }
+        },
+    );
+    contained(wall, "the success");
+    assert_eq!(
+        result.expect("the third attempt succeeds"),
+        30,
+        "its own value"
+    );
+    assert_eq!(made, 3);
+    assert_eq!(contended_attempts(&key), 2);
+}
+
+pub(super) fn run_an_undecidable_veto_refuses_at_once_naming_why() {
+    let (_tree, key) = contract_key("registry-access-undecidable");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut made = 0_u32;
+    let started = clock.now();
+    let result: Result<(), _> = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || Again::Undecidable {
+            why: "the destination now holds a file".to_owned(),
+        },
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            Err(attempt_failed(made))
+        },
+    );
+    let took = clock.now().saturating_duration_since(started);
+    contained(wall, "the refusal");
+    let message = registry_refusal(result, "an undecidable veto");
+    assert_eq!(made, 1, "no attempt after an undecidable veto");
+    assert!(
+        took < REGISTRY_ACCESS_DEADLINE,
+        "it refused at once, not at the deadline: {took:?}"
+    );
+    assert_eq!(
+        took,
+        std::time::Duration::ZERO,
+        "it asked for no wait on its clock: {took:?}"
+    );
+    assert!(
+        message.contains("the destination now holds a file")
+            && message.contains("1 attempt(s)")
+            && message.ends_with("git error: attempt 1 failed"),
+        "{message}"
+    );
+    assert_eq!(contended_attempts(&key), 0);
+}
+
+pub(super) fn run_the_final_attempt_passes_a_failure_repaired_by_the_deadline() {
+    let (_tree, key) = contract_key("registry-access-final");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut made = 0_u32;
+    let repaired = clock.now() + REGISTRY_ACCESS_DEADLINE;
+    let result = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || Again::Attempt,
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            if clock.now() >= repaired {
+                Ok(made)
+            } else {
+                Err(attempt_failed(made))
+            }
+        },
+    );
+    contained(wall, "the final attempt");
+    let last = result.expect("the final attempt, at the deadline, meets the repaired store");
+    assert!(
+        last >= 2,
+        "the store was repaired only at the deadline, so earlier attempts failed: {last}"
+    );
+    assert_eq!(
+        contended_attempts(&key),
+        usize::try_from(last - 1).expect("a count fits"),
+        "every attempt before the final one failed and answered `Attempt`"
+    );
+}
+
+pub(super) fn run_the_final_attempt_follows_an_attempt_the_deadline_passed_during() {
+    let (_tree, key) = contract_key("registry-access-straddle");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut made = 0_u32;
+    let repaired = clock.now() + REGISTRY_ACCESS_DEADLINE;
+    let result = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || Again::Attempt,
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            let whole = clock.now() >= repaired;
+            if made == 1 {
+                clock.advance(REGISTRY_ACCESS_DEADLINE + std::time::Duration::from_millis(100));
+            }
+            if whole {
+                Ok(made)
+            } else {
+                Err(attempt_failed(made))
+            }
+        },
+    );
+    contained(wall, "the final attempt");
+    assert_eq!(
+        result.expect("the final attempt, after the deadline, meets the repaired store"),
+        2,
+        "the first attempt read the store before its repair; the second is the final one"
+    );
+    assert_eq!(
+        contended_attempts(&key),
+        1,
+        "one failure, answered `Attempt`"
+    );
+}
+
+pub(super) fn run_contended_attempts_counts_exactly_the_attempt_answers() {
+    let (_tree, key) = contract_key("registry-access-counted");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let mut answers = [Again::Attempt, Again::Attempt, Again::Return].into_iter();
+    let mut made = 0_u32;
+    let result: Result<(), _> = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || answers.next().unwrap_or(Again::Return),
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            Err(attempt_failed(made))
+        },
+    );
+    contained(wall, "the third failure");
+    match result {
+        Err(UpstrokeError::Git { message }) => assert_eq!(message, "attempt 3 failed"),
+        other => panic!("the third failure is returned as it was: {other:?}"),
+    }
+    assert_eq!((made, contended_attempts(&key)), (3, 2));
+}
+
+pub(super) fn run_a_veto_that_blocks_past_the_deadline_is_followed_by_the_final_attempt_alone() {
+    let (_tree, key) = contract_key("registry-access-slow-veto");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let blocked = REGISTRY_ACCESS_DEADLINE + std::time::Duration::from_millis(100);
+    let mut made = 0_u32;
+    let mut began: Vec<std::time::Instant> = Vec::new();
+    let started = clock.now();
+    let result: Result<(), _> = tolerant_registry_access(
+        &key,
+        RegistryHold::Unheld,
+        &mut clock_pause(&clock, wall),
+        &mut || {
+            contained(wall, "a veto");
+            clock.advance(blocked);
+            Again::Attempt
+        },
+        &mut || {
+            contained(wall, "an attempt");
+            made += 1;
+            began.push(clock.now());
+            Err(attempt_failed(made))
+        },
+    );
+    let took = clock.now().saturating_duration_since(started);
+    contained(wall, "the refusal");
+    let message = registry_refusal(result, "an access whose veto blocked past its deadline");
+    assert_eq!(
+        made, 2,
+        "the final attempt after the veto, and none after it"
+    );
+    assert!(
+        began
+            .get(1)
+            .is_some_and(|second| *second >= started + REGISTRY_ACCESS_DEADLINE),
+        "the final attempt began after the deadline: {began:?}"
+    );
+    assert!(
+        took >= blocked + blocked,
+        "it returned after the final attempt's veto: {took:?}"
+    );
+    assert!(message.contains("2 attempt(s)"), "{message}");
+}
+
+pub(super) fn run_r_x_held_alone_refuses_a_shared_access_with_no_attempt_and_passes_an_unheld_one()
+{
+    let (_tree, key) = contract_key("registry-access-rx");
+    let clock = super::RegistryClock::hold(&key);
+    let wall = std::time::Instant::now();
+    let bound = std::time::Duration::from_secs(60);
+    for (holder_alone, hold) in [
+        (true, RegistryHold::Shared),
+        (true, RegistryHold::Unheld),
+        (false, RegistryHold::Shared),
+        (false, RegistryHold::Exclusive),
+    ] {
+        let lock = registry_lock_of(&key);
+        let (held, holding) = std::sync::mpsc::channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            if holder_alone {
+                let _held = lock
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = held.send(());
+                let _ = released.recv_timeout(bound);
+            } else {
+                let _held = lock
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let _ = held.send(());
+                let _ = released.recv_timeout(bound);
+            }
+        });
+        holding
+            .recv_timeout(bound)
+            .expect("the other thread holds R-X");
+        let mut made = 0_u32;
+        let started = clock.now();
+        let result = tolerant_registry_access(
+            &key,
+            hold,
+            &mut clock_pause(&clock, wall),
+            &mut || Again::Attempt,
+            &mut || {
+                contained(wall, "an attempt");
+                made += 1;
+                Ok(made)
+            },
+        );
+        let took = clock.now().saturating_duration_since(started);
+        let _ = release.send(());
+        holder.join().expect("the holder thread");
+        contained(wall, "a case");
+        let waits = match hold {
+            RegistryHold::Unheld => false,
+            RegistryHold::Shared => holder_alone,
+            RegistryHold::Exclusive => true,
+        };
+        if waits {
+            let message = registry_refusal(
+                result,
+                &format!("a {hold:?} access beside R-X held (alone: {holder_alone})"),
+            );
+            assert_eq!(made, 0, "{hold:?}: no attempt ran");
+            assert!(
+                message.contains("no attempt ran")
+                    && message.contains(&format!("{REGISTRY_ACCESS_DEADLINE:?}")),
+                "{message}"
+            );
+            assert!(took >= REGISTRY_ACCESS_DEADLINE, "{hold:?}: {took:?}");
+        } else {
+            assert_eq!(
+                took,
+                std::time::Duration::ZERO,
+                "{hold:?} (holder alone: {holder_alone}) asked for no wait on its clock; the \
+                 access returned {result:?}"
+            );
+            assert_eq!(
+                result.expect("the access runs beside the holder"),
+                1,
+                "{hold:?} (holder alone: {holder_alone})"
+            );
+            assert!(
+                took < REGISTRY_ACCESS_DEADLINE,
+                "{hold:?} (holder alone: {holder_alone}) did not wait: {took:?}"
+            );
+        }
+    }
+}
