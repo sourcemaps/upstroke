@@ -1,4 +1,61 @@
+#![forbid(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::disallowed_macros
+)]
+
 use super::*;
+
+type BreakRunner = fn(&mut RunnerPolicy);
+
+type BreakLadder = fn(&mut FrozenLadder);
+
+type BreakFrozenInputs = fn(&mut Plan, &mut ChainSummary);
+
+type BreakSpawn = fn(&mut FrozenSpawn);
+
+fn bindings_for(tiers: &[Tier]) -> Vec<BindingSummary> {
+    tiers
+        .iter()
+        .map(|tier| BindingSummary {
+            tier: *tier,
+            agent: format!("zeta-{tier}-agent"),
+            model: format!("zeta-{tier}-model"),
+            pinned: *tier == Tier::Frontier,
+        })
+        .collect()
+}
+
+fn run_started_with_ladder(break_it: BreakFrozenInputs) -> (FrozenInputs, TopologyEvent) {
+    let started = run_started();
+    let mut plan = plan();
+    let mut chains = started.chains.clone();
+    let index = chains
+        .iter()
+        .position(|chain| chain.task == "zeta")
+        .expect("zeta's chain");
+    break_it(&mut plan, &mut chains[index]);
+    let record = RunStarted4 { chains, ..started };
+    let digest = TaskRegistry::originals_with_agents(
+        &plan,
+        &record.registry_record(),
+        &record.probed_agents,
+    )
+    .expect("the derivation accepts every ladder in this table")
+    .digest();
+    (
+        FrozenInputs {
+            plan,
+            normalized_plan_digest: NORMALIZED_DIGEST.to_owned(),
+        },
+        ev(TopologyEventBody::RunStarted {
+            data: Box::new(RunStarted4 {
+                registry_digest: digest,
+                ..record
+            }),
+        }),
+    )
+}
 
 #[test]
 fn a_topology_log_is_folded_from_its_run_started_and_from_nothing_else() {
