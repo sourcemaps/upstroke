@@ -272,6 +272,78 @@ fn an_empty_marker_or_one_holding_a_line_feed_is_refused_before_the_reaper_start
     }
 }
 
+pub(super) struct TerminateFaultAt {
+    pub(super) inner: crate::runner::HarnessHooks,
+    pub(super) at: HookPhase,
+}
+
+impl SpawnHooks for TerminateFaultAt {
+    fn point(&mut self, point: SubEffectPoint) -> Injection {
+        self.inner.point(point)
+    }
+
+    fn point_mode(
+        &mut self,
+        point: SubEffectPoint,
+        mode: crate::topology::effects::InjectionMode,
+    ) -> Injection {
+        self.inner.point_mode(point, mode)
+    }
+
+    fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
+        let answered = self.inner.phase(site, phase);
+        if site == ProcessSite::Terminate && phase == self.at {
+            Injection::Error
+        } else {
+            answered
+        }
+    }
+
+    fn child_created(&mut self, pid: u32) {
+        self.inner.child_created(pid);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) struct SpawnAfterThenTerminateAfterFault {
+    pub(super) inner: crate::runner::HarnessHooks,
+    pub(super) created: Vec<(u32, u64)>,
+}
+
+#[cfg(not(target_os = "macos"))]
+impl SpawnHooks for SpawnAfterThenTerminateAfterFault {
+    fn point(&mut self, point: SubEffectPoint) -> Injection {
+        self.inner.point(point)
+    }
+
+    fn point_mode(
+        &mut self,
+        point: SubEffectPoint,
+        mode: crate::topology::effects::InjectionMode,
+    ) -> Injection {
+        self.inner.point_mode(point, mode)
+    }
+
+    fn phase(&mut self, site: ProcessSite, phase: HookPhase) -> Injection {
+        let answered = self.inner.phase(site, phase);
+        if phase == HookPhase::After {
+            Injection::Error
+        } else {
+            answered
+        }
+    }
+
+    fn child_created(&mut self, pid: u32) {
+        #[cfg(windows)]
+        let created = super::super::ambient::process_creation_time(pid)
+            .expect("the created child's creation time");
+        #[cfg(not(windows))]
+        let created = 0_u64;
+        self.created.push((pid, created));
+        self.inner.child_created(pid);
+    }
+}
+
 #[test]
 fn a_fault_before_the_terminate_primitive_settles_the_child_and_leaves_its_fate_unresolved() {
     a_fault_at_the_terminate_funnel_settles_the_child_and_reports_its_fate(
