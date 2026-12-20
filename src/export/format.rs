@@ -6,12 +6,14 @@
 
 use std::path::Path;
 
+use serde::Serialize;
+
 use crate::error::UpstrokeError;
-use crate::events::SelectionOrigin;
+use crate::events::{self, SelectionOrigin};
 use crate::ir::{Effort, TaskKind, Tier, Usage};
 use crate::ladder::{FailureKind, FailureOrigin};
 
-use super::{AttemptKey, ExportUsage, decimal};
+use super::{AttemptKey, decimal, review_outcome};
 
 pub(super) fn selection_origin(value: Option<SelectionOrigin>) -> &'static str {
     match value {
@@ -77,6 +79,42 @@ pub(super) fn failure_origin(value: FailureOrigin) -> &'static str {
         FailureOrigin::Worker => "worker",
         FailureOrigin::Reviewer => "reviewer",
     }
+}
+
+#[derive(Serialize)]
+pub(super) struct Review {
+    pub(super) pass: String,
+    pub(super) adapter_id: String,
+    pub(super) adapter_cli_version: Option<String>,
+    pub(super) model: String,
+    pub(super) effort: Option<&'static str>,
+    pub(super) pool: Option<String>,
+    pub(super) cost_usd: Option<f64>,
+    pub(super) outcome: &'static str,
+}
+
+// Rows outlive the parsed events, so each review owns its strings.
+pub(super) fn review(value: &events::ReviewRecord) -> Review {
+    Review {
+        pass: value.pass.clone(),
+        adapter_id: value.adapter.clone().unwrap_or_else(|| value.agent.clone()),
+        adapter_cli_version: value.preflight_cli_version.clone(),
+        model: value.model.clone(),
+        effort: value.effort.map(effort),
+        pool: value.pool.clone(),
+        cost_usd: value.cost_usd,
+        outcome: review_outcome(value.outcome),
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct ExportUsage {
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+    pub(super) cache_creation_input_tokens: Option<u64>,
+    pub(super) cache_read_input_tokens: Option<u64>,
+    pub(super) num_turns: Option<u32>,
+    pub(super) reasoning_output_tokens: Option<u64>,
 }
 
 pub(super) fn export_usage(value: &Usage) -> ExportUsage {
