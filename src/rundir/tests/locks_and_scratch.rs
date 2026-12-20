@@ -1128,6 +1128,7 @@ pub(super) fn an_interrupted_sentinel_read_is_made_again_within_the_same_bound()
 pub(super) fn a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused() {
     assert_late_sentinel_eof_refused(Duration::ZERO);
     assert_late_sentinel_eof_refused(Duration::from_millis(60));
+    assert_late_eof_after_synchronous_close();
 }
 
 #[cfg(unix)]
@@ -1180,6 +1181,35 @@ fn assert_late_sentinel_eof_refused(entry_delay: Duration) {
             || (!held.eof_late && report.starts_with("a copy of the sentinel was still open")),
         "the report says which it was, the EOF late or a copy open at the tick: {report}"
     );
+}
+
+/// Both threaded cases can time out before the closer runs. Force EOF on
+/// the first read by closing the sender after the reader's bound has passed
+/// and before the socket's read timeout starts.
+#[cfg(unix)]
+fn assert_late_eof_after_synchronous_close() {
+    let (sentinel, mut observer) = sentinel_pair();
+    let bound = Duration::from_millis(20);
+    let mut sender = Some(sentinel);
+    let mut reader = Answering(move |buffer: &mut [u8]| {
+        if let Some(sender) = sender.take() {
+            let deadline = Instant::now() + bound;
+            while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                std::thread::sleep(remaining);
+            }
+            // A sibling fork may still hold a copy when we drop the sender.
+            sender
+                .shutdown(std::net::Shutdown::Write)
+                .expect("close the sentinel's write half across all copies");
+        }
+        observer.read(buffer)
+    });
+
+    let held = sentinel_closed_within(&mut reader, bound, &mut |_| {})
+        .expect_err("the reader must refuse EOF observed after the bound");
+    assert!(held.eof_late, "the reader must report late EOF: {held}");
+    assert!(held.waited >= bound, "EOF was reported too soon: {held}");
+    assert_eq!(held.observations, 0, "the first read answered EOF: {held}");
 }
 
 /// An end closed before the observation answers EOF at the first read, well
