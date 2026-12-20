@@ -529,11 +529,9 @@ fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
 }
 
 #[cfg(test)]
-use snapshot::{begin_snapshot_with, finish_snapshot_with};
-
-#[cfg(test)]
 mod tests {
     use super::format::{failure_kind, failure_projection, is_supported_rfc3339};
+    use super::snapshot::{begin_snapshot_with, finish_snapshot_with};
     use super::*;
     use crate::events::AttemptRecord;
     use crate::ir::{Effort, Task, TaskKind, Tier};
