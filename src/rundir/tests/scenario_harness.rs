@@ -6,6 +6,8 @@
 
 #[cfg(unix)]
 use super::*;
+#[cfg(unix)]
+use crate::workspace_manager::fixture::say_on_stderr;
 
 /// How long [`run_parked_fork_scenario`] gives the scenario process before
 /// it kills it: a bound on a scenario that wedges, never a measure of one
@@ -164,6 +166,72 @@ pub(super) fn cut_answered(
         Err(error) => Err(error.to_string()),
     }
 }
+
+#[cfg(unix)]
+impl Lifeline {
+    /// Account for a scenario the wrapper has returned from, before anything
+    /// about it is asserted: observe whether every process of the scenario
+    /// has exited ([`LEFTOVER_BOUND`]), then cut, then observe the same
+    /// within [`LEASE_RELEASE_BOUND`], then observe each of `groups` -- the
+    /// scenario's own and any it named as a leader of its own -- to have no
+    /// process running, without signalling it
+    /// ([`group_observed_empty_within`]). Every observation is bounded and
+    /// made one attempt at a time. The first finding is the state the
+    /// wrapper left, kept for the test's own assertions; the rest are this
+    /// test's cleanup of it, which ran whatever the wrapper did.
+    ///
+    /// The presence end's EOF says every holder has closed it, not that a
+    /// group is empty: a process that closed or replaced its stdin, or left
+    /// its group, escapes it, and the group observations cover the first.
+    /// None of the scenarios here does either: every process they make keeps
+    /// the stdin it inherits -- the children they spawn inherit it, a parked
+    /// fork keeps stdio, and a scenario owner inside a scenario passes the
+    /// lifeline on -- and none leaves its group but a scenario leader, which
+    /// leads a group of its own with a warden of its own; a warden holds the
+    /// cut end, never the presence end.
+    pub(super) fn account(&mut self, groups: &[libc::pid_t]) -> Leftovers {
+        let when_the_wrapper_returned =
+            sentinel_closed_within(&mut self.presence, LEFTOVER_BOUND, &mut |_| {});
+        let shutdown_answer = self.cut.shutdown(std::net::Shutdown::Write);
+        Self::account_after_cut(
+            when_the_wrapper_returned,
+            shutdown_answer,
+            &mut self.presence,
+            groups,
+        )
+    }
+
+    pub(super) fn account_after_cut(
+        when_the_wrapper_returned: Result<(Duration, u32), SentinelHeldPastBound>,
+        shutdown_answer: std::io::Result<()>,
+        presence: &mut impl std::io::Read,
+        groups: &[libc::pid_t],
+    ) -> Leftovers {
+        // Even a late EOF proves the presence peer had closed before shutdown.
+        let presence_closed = match when_the_wrapper_returned {
+            Ok(_) => true,
+            Err(held) => held.eof_late,
+        };
+        let cut = cut_answered(shutdown_answer, presence_closed);
+        let after_the_cut = sentinel_closed_within(presence, LEASE_RELEASE_BOUND, &mut |_| {});
+        let groups = groups
+            .iter()
+            .map(|&group| {
+                (
+                    group,
+                    group_observed_empty_within(group, SCENARIO_GROUP_BOUND),
+                )
+            })
+            .collect();
+        Leftovers {
+            when_the_wrapper_returned,
+            cut,
+            after_the_cut,
+            groups,
+        }
+    }
+}
+
 /// Observe the process group `pgid` until no process of it is running or
 /// `bound` runs out, without signalling it: [`group_observed_empty_within_by`]
 /// with the wall clock.
@@ -324,6 +392,313 @@ pub(super) fn run_parked_fork_scenario_within(
     let status = owned.end(ended);
     (status, owned.text())
 }
+
+#[cfg(unix)]
+impl ScenarioChild {
+    /// The scenario process's pid, which is also its group's id.
+    pub(super) fn pid(&self) -> libc::pid_t {
+        libc::pid_t::try_from(self.child.id()).expect("a pid fits its type")
+    }
+
+    /// One turn of the stderr drain ([`drain_turn`]), the text kept and a
+    /// failed read noted: `true` once the pipe has answered EOF or failed.
+    /// Never retries: the caller's loop, and its deadline, decide whether
+    /// another turn is made.
+    pub(super) fn drain(&mut self) -> bool {
+        if self.eof {
+            return true;
+        }
+        match drain_turn(&mut self.stderr, &mut self.text) {
+            DrainTurn::Eof => self.eof = true,
+            DrainTurn::Failed(error) => {
+                self.note(&format!("the scenario's stderr could not be read: {error}"));
+                self.eof = true;
+            }
+            DrainTurn::Drained | DrainTurn::Interrupted | DrainTurn::Budget => {}
+        }
+        self.eof
+    }
+
+    /// Drain until the pipe answers EOF or `bound` runs out: whether it did.
+    fn drain_until_eof(&mut self, bound: Duration) -> bool {
+        let deadline = Instant::now() + bound;
+        loop {
+            if self.drain() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            rest_within(
+                Duration::from_millis(10),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
+    /// [`Self::drain_until_eof`], noting a pipe still open at the end of the
+    /// bound: every process of the group is dead by then, so a copy still
+    /// open is held outside it, which nothing here owns.
+    fn drain_until_eof_or_note(&mut self, bound: Duration) {
+        if !self.drain_until_eof(bound) {
+            self.note(&format!(
+                "the scenario's stderr did not answer EOF within {bound:?} of the group's kill: a \
+                 process outside the group holds a copy"
+            ));
+        }
+    }
+
+    /// `SIGKILL` to the group, before any collection: `true` when the group
+    /// is now dead or was already empty (`ESRCH`); a refusal by the OS is
+    /// noted and answered `false`, and nothing here reads it as a kill.
+    pub(super) fn kill_group(&mut self) -> bool {
+        match crate::workspace_manager::fixture::kill_process_group(&mut self.child) {
+            Ok(()) => {
+                self.note("the scenario's process group was killed");
+                true
+            }
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => {
+                self.note("the scenario's process group was already empty");
+                true
+            }
+            Err(error) => {
+                self.note(&format!(
+                    "the scenario's process group could not be killed: {error}"
+                ));
+                false
+            }
+        }
+    }
+
+    /// Collect the scenario process within `bound`, `try_wait` every 5 ms:
+    /// its status, or `None` for a process still there at the end of the
+    /// bound or one that could not be polled, either noted with the pid.
+    /// Never `Child::wait`, which would hold the owner for as long as the
+    /// process lives, a kill the OS refused included (`PR320-R3-MAIN-002`).
+    pub(super) fn collect_within(&mut self, bound: Duration) -> Option<std::process::ExitStatus> {
+        if let Some(status) = self.collected {
+            return Some(status);
+        }
+        let deadline = Instant::now() + bound;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => {
+                    self.collected = Some(status);
+                    return Some(status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.note(&format!(
+                        "the scenario process {} could not be polled: {error}",
+                        self.pid()
+                    ));
+                    return None;
+                }
+            }
+            if Instant::now() >= deadline {
+                self.note(&format!(
+                    "the scenario process {} was not collected within {bound:?}",
+                    self.pid()
+                ));
+                return None;
+            }
+            rest_within(
+                Duration::from_millis(5),
+                deadline.saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
+    /// End the scenario's group and account for it, the process having ended
+    /// (`ended`) or run past its bound: the group is killed while the
+    /// leader's id is still its own, the leader is collected, the group is
+    /// observed until no member of it is left ([`group_ended`]) and the
+    /// stderr is drained to EOF, each within [`SCENARIO_GROUP_BOUND`], and
+    /// whatever a step could not do is noted. The status is the scenario's
+    /// own, for a process that ended; a process killed at its bound has
+    /// none, whatever its collection read. A kill the OS refused leaves a
+    /// leader that has not ended uncollected and the pipe undrained, and
+    /// says so, rather than waiting on either: the status is then `None` and
+    /// the notes name the refusal and the pid. The pipe's EOF is never what
+    /// says the group is empty: it says every copy of the pipe is closed,
+    /// which a member that redirected or closed its stderr leaves true while
+    /// it lives (`PR320-R3-MAIN-001`).
+    fn end(&mut self, ended: bool) -> Option<std::process::ExitStatus> {
+        let killed = self.kill_group();
+        let status = if killed || ended {
+            self.collect_within(SCENARIO_GROUP_BOUND).filter(|_| ended)
+        } else {
+            self.note(&format!(
+                "the scenario process {} is left uncollected: alive, in a group that could not \
+                 be killed",
+                self.pid()
+            ));
+            None
+        };
+        if killed {
+            self.await_group_end_or_note(SCENARIO_GROUP_BOUND);
+            self.drain_until_eof_or_note(SCENARIO_GROUP_BOUND);
+        } else {
+            self.drain();
+            if !self.eof {
+                self.note("the scenario's stderr is left open: its holders could not be killed");
+            }
+        }
+        status
+    }
+
+    /// Observe the scenario's group, killed a moment ago, every 10 ms until
+    /// no member of it is left or `bound` runs out, and note which: whether
+    /// it was found empty. A group that could not be observed is noted as
+    /// not accounted for, never as empty. [`Self::await_group_end_or_note_by`]
+    /// with the wall clock.
+    pub(super) fn await_group_end_or_note(&mut self, bound: Duration) -> bool {
+        self.await_group_end_or_note_by(bound, &mut || Instant::now())
+    }
+
+    /// [`Self::await_group_end_or_note`] with `now` as the clock: one
+    /// absolute deadline, `bound` from the first reading, that every pass
+    /// over the group answers to as well as this loop ([`group_seen_by`]).
+    /// Only a pass that completed before the deadline can say the group is
+    /// empty: a pass whose steps all succeed but together outlast it answers
+    /// that it was not finished, which is noted as the group not accounted
+    /// for and never read as empty, and the loop ends there -- the deadline
+    /// having passed, there is no second pass to make. A pass cut short after
+    /// one that found a member running notes that member as still running at
+    /// the last pass that finished, not only the unfinished pass: the rest
+    /// before it, capped at the deadline, may leave it no step to take
+    /// (`a_scenario_owners_group_observation_that_found_a_member_running_says_so_when_a_later_pass_meets_its_deadline`).
+    /// Before
+    /// `PR320-R6-MAIN-001` the pass took no deadline and an empty answer
+    /// returned before the loop looked at its own, so a pass of successful
+    /// steps held the owner 646 ms against a 100 ms bound and its drop 3.2 s
+    /// against 2 s. The clock is a parameter so that the permanent regression
+    /// drives it over the real `/proc`
+    /// (`a_scenario_owners_group_observation_whose_steps_all_succeed_but_outlast_its_deadline_is_not_read_as_empty`).
+    pub(super) fn await_group_end_or_note_by(
+        &mut self,
+        bound: Duration,
+        now: &mut dyn FnMut() -> Instant,
+    ) -> bool {
+        let started = now();
+        let deadline = started + bound;
+        let mut found_running = false;
+        loop {
+            match group_seen_by(self.pid(), deadline, now) {
+                Ok(GroupSeen::Ended) => {
+                    self.note(&format!(
+                        "the scenario's group was empty {:?} after the kill",
+                        now().saturating_duration_since(started)
+                    ));
+                    return true;
+                }
+                Ok(GroupSeen::MemberRunning) => found_running = true,
+                Ok(GroupSeen::Unfinished { listed }) => {
+                    let seen = if found_running {
+                        "a member of it was still running at the last pass that finished, and the \
+                         next met the deadline"
+                    } else {
+                        "the observation met its deadline"
+                    };
+                    self.note(&format!(
+                        "the scenario's group was not observed to its end within {bound:?}: \
+                         {seen} after {listed} entries; its members are not accounted for"
+                    ));
+                    return false;
+                }
+                Err(error) => {
+                    self.note(&format!(
+                        "the scenario's group could not be observed: {error}; its members are \
+                         not accounted for"
+                    ));
+                    return false;
+                }
+            }
+            let reading = now();
+            if reading >= deadline {
+                self.note(&format!(
+                    "a member of the scenario's group was still running {bound:?} after the kill"
+                ));
+                return false;
+            }
+            rest_within(
+                Duration::from_millis(10),
+                deadline.saturating_duration_since(reading),
+            );
+        }
+    }
+
+    fn note(&mut self, note: &str) {
+        self.notes.push_str("\n[");
+        self.notes.push_str(note);
+        self.notes.push(']');
+    }
+
+    /// The stderr read so far and the notes, as text.
+    pub(super) fn text(&self) -> String {
+        let mut text = String::from_utf8_lossy(&self.text).into_owned();
+        text.push_str(&self.notes);
+        text
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ScenarioChild {
+    fn drop(&mut self) {
+        // Best effort by nature, as `ParkedFork`'s drop is: a caller that is
+        // unwinding has nothing to answer to, and a panic here would abort
+        // it. A process already collected has had its group killed, or the
+        // kill refused and noted, before the collection (`end`); one not yet
+        // collected is killed with its group, before the collection,
+        // collected within the bound and its group observed until no member
+        // is left -- or, after a kill the OS refused, polled once and left.
+        // Whichever of those steps could not be done is said on stderr, the
+        // one channel a drop has, each state as it is: a refused kill is a
+        // refusal whether or not the leader could be collected, and a
+        // collected leader is not the group ended (`PR320-R4-MAIN-003`,
+        // `PR320-R4-REG-003`). Said through `say_on_stderr`, not a print
+        // macro: the macro retries an interrupted write forever and panics on
+        // a failed one, and a panic here while the caller unwinds is an abort
+        // (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`, `PR320-R5-REG-002`).
+        if self.collected.is_some() {
+            return;
+        }
+        let killed = self.kill_group();
+        let bound = if killed {
+            SCENARIO_GROUP_BOUND
+        } else {
+            Duration::ZERO
+        };
+        let status = self.collect_within(bound);
+        let group_ended = killed && self.await_group_end_or_note(SCENARIO_GROUP_BOUND);
+        if killed && status.is_some() && group_ended {
+            return;
+        }
+        say_on_stderr(&format!(
+            "[the scenario process {} was dropped by its owner with its cleanup incomplete: the \
+             group {}; the process {}; the group {}:{}]\n",
+            self.pid(),
+            if killed {
+                "was killed"
+            } else {
+                "could not be killed"
+            },
+            match status {
+                Some(status) => format!("was collected ({status})"),
+                None => String::from("is left uncollected"),
+            },
+            if !killed {
+                "is not accounted for"
+            } else if group_ended {
+                "was empty"
+            } else {
+                "was not observed empty within the bound"
+            },
+            self.notes
+        ));
+    }
+}
+
 /// What ended one turn of a drain ([`drain_turn`]).
 #[cfg(unix)]
 #[derive(Debug)]
@@ -906,34 +1281,7 @@ fn dropping_a_scenario_owner_whose_group_kill_the_os_refuses_reports_it_although
         "and this test ended it, through the dropped leader's group's own warden: {text}"
     );
 }
-/// A reader whose every read answers what `answer` says: the seam through
-/// which the drain, the report read and the sentinel observation are driven
-/// with the answers a pipe or a socket gives -- bytes, EOF, `WouldBlock`,
-/// `TimedOut`, `Interrupted` -- in an order a test chooses, without a signal
-/// or a policy to arrange them.
-#[cfg(unix)]
-struct Answering<F: FnMut(&mut [u8]) -> std::io::Result<usize>>(F);
-#[cfg(unix)]
-impl<F: FnMut(&mut [u8]) -> std::io::Result<usize>> std::io::Read for Answering<F> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        (self.0)(buffer)
-    }
-}
-/// A writer whose every write answers what `answer` says: the seam through
-/// which the release write is driven with the answers a socket gives -- the
-/// byte taken, nothing taken, an interruption -- and its attempts counted.
-#[cfg(unix)]
-pub(super) struct Writing<F: FnMut(&[u8]) -> std::io::Result<usize>>(pub(super) F);
-#[cfg(unix)]
-impl<F: FnMut(&[u8]) -> std::io::Result<usize>> std::io::Write for Writing<F> {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        (self.0)(bytes)
-    }
 
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 /// A drain turn ends on the first interruption and hands the question of
 /// another turn back to its caller: a pipe that answers `Interrupted` to
 /// every read costs one read per turn, never a retry inside the drain
@@ -942,12 +1290,12 @@ impl<F: FnMut(&[u8]) -> std::io::Result<usize>> std::io::Write for Writing<F> {
 #[test]
 fn a_drain_turn_ends_on_an_interruption_and_leaves_the_deadline_to_its_caller() {
     let mut reads = 0_u32;
-    let mut interrupted = Answering(|_: &mut [u8]| {
+    let interrupted = |_: &mut [u8]| {
         reads += 1;
         Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-    });
+    };
     let mut text = Vec::new();
-    let turn = drain_turn(&mut interrupted, &mut text);
+    let turn = drain_turn(&mut locks_and_scratch::answering(interrupted), &mut text);
     assert!(
         matches!(turn, DrainTurn::Interrupted),
         "an interrupted read ends the turn as what it was: {turn:?}"
@@ -962,13 +1310,13 @@ fn a_drain_turn_ends_on_an_interruption_and_leaves_the_deadline_to_its_caller() 
 #[test]
 fn a_drain_turn_with_output_that_never_pauses_ends_at_its_work_budget() {
     let mut reads = 0_usize;
-    let mut endless = Answering(|buffer: &mut [u8]| {
+    let endless = |buffer: &mut [u8]| {
         reads += 1;
         buffer.fill(b'x');
         Ok(buffer.len())
-    });
+    };
     let mut text = Vec::new();
-    let turn = drain_turn(&mut endless, &mut text);
+    let turn = drain_turn(&mut locks_and_scratch::answering(endless), &mut text);
     assert!(
         matches!(turn, DrainTurn::Budget),
         "the turn ended at its budget: {turn:?}"
@@ -979,7 +1327,7 @@ fn a_drain_turn_with_output_that_never_pauses_ends_at_its_work_budget() {
         DRAIN_TURN_READS * 4096,
         "everything read was kept"
     );
-    let mut ending = Answering(|buffer: &mut [u8]| {
+    let mut ending = locks_and_scratch::answering(|buffer: &mut [u8]| {
         buffer.fill(b'y');
         Ok(2)
     });
@@ -1010,7 +1358,7 @@ fn a_drain_turn_returns_eof_a_pause_and_a_failure_as_what_they_were() {
         Ok(0),
         Ok(3),
     ];
-    let mut scripted = Answering(move |buffer: &mut [u8]| match answers.pop() {
+    let mut scripted = locks_and_scratch::answering(move |buffer: &mut [u8]| match answers.pop() {
         Some(Ok(count)) => {
             buffer
                 .get_mut(..count)
@@ -1134,284 +1482,49 @@ fn a_group_pass_that_completes_after_its_deadline_is_unfinished_not_empty() {
         "the same pass inside its deadline finds the group empty"
     );
 }
-/// The report read keeps one deadline across interruptions: a socket that
-/// answers `Interrupted` to every read is asked again until the deadline,
-/// which no answer restarts, and the read then fails with `TimedOut`
-/// (`PR320-R3-MAIN-004`). `read_exact` would retry inside itself, each
-/// retry a fresh socket timeout.
+
 #[cfg(unix)]
 #[test]
 fn a_report_read_keeps_one_deadline_across_interruptions() {
-    use crate::workspace_manager::fixture::read_report_within;
-
-    let mut reads = 0_u32;
-    let mut interrupted = Answering(|_: &mut [u8]| {
-        reads += 1;
-        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-    });
-    let bound = Duration::from_millis(100);
-    let started = Instant::now();
-    let error = read_report_within(&mut interrupted, started + bound)
-        .expect_err("a report that never arrives is a timeout, not a wait");
-    let took = started.elapsed();
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    assert!(
-        took >= bound && took < bound * 20,
-        "the deadline was kept, once: {took:?} against {bound:?} after {reads} interrupted reads"
-    );
-    assert!(reads > 1, "the interrupted read was made again: {reads}");
-    assert!(
-        error.to_string().contains("0 of 9 bytes read"),
-        "the error says how much arrived: {error}"
-    );
+    locks_and_scratch::a_report_read_keeps_one_deadline_across_interruptions();
 }
-/// The report read keeps what a short read delivered: a socket answering one
-/// byte at a time, with timeouts and interruptions between, assembles the
-/// nine bytes; one that closes early fails with how much had arrived.
+
 #[cfg(unix)]
 #[test]
 fn a_report_read_assembles_short_answers_and_reports_an_early_close() {
-    use crate::workspace_manager::fixture::{REPORT_LEN, read_report_within};
-
-    let report: Vec<u8> = (1..=REPORT_LEN).map(|byte| byte as u8).collect();
-    let mut next = 0_usize;
-    let mut interruptions = 0_u32;
-    let mut byte_at_a_time = Answering(|buffer: &mut [u8]| {
-        if interruptions < 2 * next as u32 + 1 {
-            interruptions += 1;
-            return Err(std::io::Error::from(if next % 2 == 0 {
-                std::io::ErrorKind::Interrupted
-            } else {
-                std::io::ErrorKind::TimedOut
-            }));
-        }
-        let byte = *report
-            .get(next)
-            .expect("the script ends at the report's length");
-        *buffer.first_mut().expect("a buffer with room") = byte;
-        next += 1;
-        Ok(1)
-    });
-    let read = read_report_within(&mut byte_at_a_time, Instant::now() + Duration::from_secs(5))
-        .expect("the report assembles from short reads");
-    assert_eq!(read.to_vec(), report);
-    assert_eq!(next, REPORT_LEN);
-    let mut remaining = 3_usize;
-    let mut early_close = Answering(|buffer: &mut [u8]| {
-        if remaining == 0 {
-            return Ok(0);
-        }
-        remaining -= 1;
-        *buffer.first_mut().expect("a buffer with room") = 7;
-        Ok(1)
-    });
-    let error = read_report_within(&mut early_close, Instant::now() + Duration::from_secs(5))
-        .expect_err("a reader that closes before the report is an error");
-    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
-    assert!(
-        error.to_string().contains("after 3 of 9 report bytes"),
-        "{error}"
-    );
+    locks_and_scratch::a_report_read_assembles_short_answers_and_reports_an_early_close();
 }
-/// The report read looks at its deadline before every turn, a successful
-/// short read included: a reader answering one byte per read, under a clock
-/// that advances thirty milliseconds a reading against a fifty millisecond
-/// deadline, is asked twice and the third turn is the timeout, naming the
-/// two bytes; a deadline consulted only on a read that failed would accept
-/// all nine bytes at 270 ms (`PR320-R4-MAIN-002`, `PR320-R4-REG-001`).
+
 #[cfg(unix)]
 #[test]
 fn a_report_read_looks_at_its_deadline_before_every_turn_a_successful_short_read_included() {
-    use crate::workspace_manager::fixture::read_report_within_by;
-
-    let origin = Instant::now();
-    let mut readings = 0_u32;
-    let mut reads = 0_u32;
-    let mut one_byte = Answering(|buffer: &mut [u8]| {
-        reads += 1;
-        *buffer.first_mut().expect("a buffer with room") = 7;
-        Ok(1)
-    });
-    let error = read_report_within_by(&mut one_byte, origin + Duration::from_millis(50), || {
-        let now = origin + Duration::from_millis(30) * readings;
-        readings += 1;
-        now
-    })
-    .expect_err("a report still arriving when the deadline passes is a timeout");
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    assert_eq!(
-        reads, 2,
-        "two reads were made before the deadline was found passed"
-    );
-    assert_eq!(
-        readings, 3,
-        "the clock was read at the top of each of the three turns"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("2 of 9 bytes read; the last read delivered bytes"),
-        "the error says how much arrived and what the last read answered: {error}"
-    );
+    locks_and_scratch::a_report_read_looks_at_its_deadline_before_every_turn_a_successful_short_read_included();
 }
-/// A report complete only after its deadline is not accepted: a reader that
-/// answers the nine bytes in one read, under a clock that reads past the
-/// deadline on the completion turn, is a timeout naming nine of nine bytes,
-/// and the same reader under a clock that has not passed it is the report.
-/// One deadline, on completion as on progress.
+
 #[cfg(unix)]
 #[test]
 fn a_report_complete_only_after_its_deadline_is_not_accepted() {
-    use crate::workspace_manager::fixture::{REPORT_LEN, read_report_within_by};
-
-    let origin = Instant::now();
-    let deadline = origin + Duration::from_millis(50);
-    let whole = |buffer: &mut [u8]| {
-        assert_eq!(
-            buffer.len(),
-            REPORT_LEN,
-            "the first read is offered the whole report"
-        );
-        buffer.fill(7);
-        Ok(REPORT_LEN)
-    };
-    let mut readings = 0_u32;
-    let error = read_report_within_by(&mut Answering(whole), deadline, || {
-        readings += 1;
-        // Before the deadline at the first turn, before the read; past it at
-        // the second, the completion turn.
-        origin + Duration::from_millis(60) * (readings - 1)
-    })
-    .expect_err("a report complete only after the deadline is not accepted");
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
-    assert_eq!(readings, 2, "the clock was read at both turns");
-    assert!(
-        error.to_string().contains("9 of 9 bytes read"),
-        "the error says the whole report had arrived, late: {error}"
-    );
-    let report = read_report_within_by(&mut Answering(whole), deadline, || origin)
-        .expect("a report complete before the deadline is accepted");
-    assert_eq!(report, [7; REPORT_LEN]);
+    locks_and_scratch::a_report_complete_only_after_its_deadline_is_not_accepted();
 }
-/// An interrupted sentinel read is made again within the same bound: it
-/// observed nothing, so it is neither counted nor acknowledged, and a socket
-/// that answers `Interrupted` to every read ends in the bound's report with
-/// zero observations, never a panic and never past the bound
-/// (`PR320-R3-MAIN-005`); interruptions between timeouts and the EOF change
-/// neither the count nor the acknowledgements.
+
 #[cfg(unix)]
 #[test]
 fn an_interrupted_sentinel_read_is_made_again_within_the_same_bound() {
-    let mut reads = 0_u32;
-    let mut interrupted = Answering(|_: &mut [u8]| {
-        reads += 1;
-        Err(std::io::Error::from(std::io::ErrorKind::Interrupted))
-    });
-    let bound = Duration::from_millis(100);
-    let mut acknowledged = Vec::new();
-    let started = Instant::now();
-    let held = sentinel_closed_within(&mut interrupted, bound, &mut |read| acknowledged.push(read))
-        .expect_err("a sentinel that is never read as closed is reported at the bound");
-    let took = started.elapsed();
-    assert_eq!(
-        held.observations, 0,
-        "an interrupted read observed nothing: {held}"
-    );
-    assert!(
-        held.waited >= bound && took < bound * 20,
-        "the bound was kept, once, across {reads} interruptions: {took:?}"
-    );
-    assert!(reads > 1, "the interrupted read was made again: {reads}");
-    assert!(
-        acknowledged.is_empty(),
-        "and nothing was acknowledged: {acknowledged:?}"
-    );
-
-    let mut answers = vec![
-        Ok(0),
-        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
-        Err(std::io::Error::from(std::io::ErrorKind::TimedOut)),
-        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
-        Err(std::io::Error::from(std::io::ErrorKind::Interrupted)),
-        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
-    ];
-    let mut scripted = Answering(move |_: &mut [u8]| {
-        answers
-            .pop()
-            .expect("the script ends at EOF, which ends the observation")
-    });
-    let mut acknowledged = Vec::new();
-    let (_, observations) =
-        sentinel_closed_within(&mut scripted, Duration::from_secs(5), &mut |read| {
-            acknowledged.push(read);
-        })
-        .expect("EOF ends the observation");
-    assert_eq!(
-        observations, 3,
-        "two reads found a copy open and the third read EOF; the interruptions counted for nothing"
-    );
-    assert_eq!(
-        acknowledged,
-        vec![1, 2],
-        "each read that found a copy open was acknowledged, once"
-    );
+    locks_and_scratch::an_interrupted_sentinel_read_is_made_again_within_the_same_bound();
 }
-/// An EOF that a sentinel read begun within the bound answers only after it
-/// is refused, on a real [`sentinel_pair`] with its own 50 ms read tick: the
-/// other end is closed twenty milliseconds after a twenty millisecond bound,
-/// and the read waiting on it returns EOF late
-/// (`PR320-R8-SENTINEL-READER-ACCEPTS-A-LATE-EOF`). Before, EOF was returned
-/// at once and the bound looked at only after a read that found a copy open,
-/// so this read as a close within the bound. A closing thread held off past
-/// the read's tick leaves the copy open at the tick instead, which is the
-/// bound's report all the same. The closing thread is joined before any
-/// assertion.
+
 #[cfg(unix)]
 #[test]
 fn a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused() {
-    let (sentinel, mut observer) = sentinel_pair();
-    let bound = Duration::from_millis(20);
-    let started = Instant::now();
-    let closing = std::thread::spawn(move || {
-        let late = started + bound + Duration::from_millis(20);
-        while Instant::now() < late {
-            std::thread::sleep(late.saturating_duration_since(Instant::now()));
-        }
-        drop(sentinel);
-    });
-    let answer = sentinel_closed_within(&mut observer, bound, &mut |_| {});
-    closing.join().expect("the closing thread ends");
-    let held = match answer {
-        Ok((took, observations)) => panic!(
-            "an EOF read only after the bound is not a close within it: read as one after \
-             {took:?} and {observations} reads, against {bound:?}"
-        ),
-        Err(held) => held,
-    };
-    assert!(
-        held.waited >= held.bound,
-        "reported at the bound's end, not before it: {held}"
-    );
-    let report = held.to_string();
-    assert!(
-        (held.eof_late && report.starts_with("the sentinel answered EOF only after the full 20ms"))
-            || (!held.eof_late && report.starts_with("a copy of the sentinel was still open")),
-        "the report says which it was, the EOF late or a copy open at the tick: {report}"
-    );
+    locks_and_scratch::a_sentinel_eof_read_after_the_bound_on_a_real_socket_is_refused();
 }
-/// An end closed before the observation answers EOF at the first read, well
-/// within the bound, and is accepted: the refusal above is the EOF's
-/// lateness, not the reader's.
+
 #[cfg(unix)]
 #[test]
 fn a_sentinel_eof_read_within_the_bound_on_a_real_socket_is_accepted() {
-    let (sentinel, mut observer) = sentinel_pair();
-    drop(sentinel);
-    let (_, observations) =
-        sentinel_closed_within(&mut observer, Duration::from_secs(5), &mut |_| {})
-            .expect("an EOF read within the bound is a close within it");
-    assert_eq!(observations, 1, "the first read answered EOF");
+    locks_and_scratch::a_sentinel_eof_read_within_the_bound_on_a_real_socket_is_accepted();
 }
+
 /// A descriptor above the soft limit -- opened, then the limit lowered
 /// beneath it, as a test that narrows `RLIMIT_NOFILE` leaves one -- is
 /// still closed by the parked fork's sweep, whose ceiling comes from the

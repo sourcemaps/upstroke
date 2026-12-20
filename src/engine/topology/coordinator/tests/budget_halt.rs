@@ -178,3 +178,143 @@ fn a_declined_embedded_question_stops_a_running_sibling_attempt() {
 fn a_halt_answers_a_request_its_intake_still_buffers() {
     halt_and_lineage_cancellation::a_halt_answers_a_request_its_intake_still_buffers();
 }
+
+use super::*;
+
+pub(super) use self::seeded_projections::{
+    attempt_level, attempt_level_problems, canonical, dispatched_bases, final_tree, key_of,
+};
+
+struct Recording {
+    inner: crate::engine::topology::seams::HarnessTopologyHooks,
+    folds: Vec<(&'static str, TopologyFold)>,
+}
+
+impl Recording {
+    fn over(wide: &Wide) -> Self {
+        Self {
+            inner: wide.env.hooks(),
+            folds: Vec::new(),
+        }
+    }
+}
+
+impl TopologyHooks for Recording {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        self.inner.effects()
+    }
+
+    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
+        self.inner.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.inner.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.inner.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        self.inner.spawn()
+    }
+
+    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
+        self.inner.folded(fold, events);
+        if let Some(last) = events.last() {
+            // Later appends must leave each earlier fold available to ending_as.
+            self.folds.push((last.body.kind(), fold.clone()));
+        }
+    }
+}
+
+fn ending_as(fold: &TopologyFold, outcome: RunOutcome) -> Result<(), String> {
+    let event = TopologyEvent {
+        ts: "2026-09-30T00:00:00Z".to_owned(),
+        body: TopologyEventBody::RunFinished {
+            data: crate::engine::topology::closure::run_finished(fold, outcome),
+        },
+    };
+    fold.plan_transition(&event)
+        .map(drop)
+        .map_err(|refusal| refusal.to_string())
+}
+
+pub(super) const TIGHT: crate::engine::topology::select::Ceiling =
+    crate::engine::topology::select::Ceiling {
+        run_usd: Some(0.4),
+        task_usd: None,
+    };
+
+pub(super) fn planted_settlement(
+    key: TaskKey,
+    transition: crate::topology::events::SettlementTransition,
+) -> TopologyEventBody {
+    TopologyEventBody::AttemptFinished {
+        data: Box::new(crate::topology::events::AttemptFinished4 {
+            key,
+            generation: GenerationId(0),
+            attempt: AttemptNumber(1),
+            record: Box::new(crate::events::AttemptRecord {
+                attempt: 1,
+                tier: "mid".to_owned(),
+                model: "scaffold-model".to_owned(),
+                pool: None,
+                resumed: false,
+                duration: Duration::from_millis(5),
+                cost_usd: Some(0.5),
+                reviews: Vec::new(),
+                session_id: None,
+                usage: None,
+                failure: Some(crate::events::FailureRecord {
+                    kind: crate::ladder::FailureKind::GateFailed,
+                    origin: crate::ladder::FailureOrigin::Worker,
+                    reason: "the planted drained settlement".to_owned(),
+                    detail: None,
+                }),
+            }),
+            settlement: crate::topology::events::AttemptSettlement::Closed {
+                transition,
+                lease: crate::topology::events::LeaseDisposition::PredictedReleased,
+            },
+        }),
+    }
+}
+
+pub(super) fn settled_but(run: &mut TopologyRun, held: &[InvocationId]) -> Result<(), String> {
+    let ledger = run.broker_mut().invocations();
+    let mut running: Vec<String> = ledger.running().into_iter().map(str::to_owned).collect();
+    running.sort();
+    let mut expected: Vec<String> = held.iter().map(InvocationId::render).collect();
+    expected.sort();
+    let mut holders: Vec<String> = ledger
+        .slots()
+        .holders()
+        .into_iter()
+        .map(InvocationId::render)
+        .collect();
+    holders.sort();
+    let slotted: Vec<String> = held
+        .iter()
+        .filter(|invocation| crate::engine::topology::identity::is_slotted(invocation))
+        .map(InvocationId::render)
+        .collect();
+    let settled = ledger.completed() + ledger.cancelled();
+    if running != expected
+        || holders != slotted
+        || !ledger.pending().is_empty()
+        || !ledger.slots().pending().is_empty()
+        || settled + held.len() != ledger.registered()
+        || ledger.duplicates() != 0
+    {
+        return Err(format!(
+            "running {running:?} (expected {expected:?}), pair holders {holders:?}, pending \
+             {:?}, registered {}, settled {settled}, duplicates {}",
+            ledger.pending(),
+            ledger.registered(),
+            ledger.duplicates()
+        ));
+    }
+    Ok(())
+}

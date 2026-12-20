@@ -26,7 +26,7 @@ use super::*;
 /// one pair taken out of it, which is the enumeration; the measurement that
 /// does not depend on the enumeration is
 /// [`assert_a_role_process_sees_replacements`].
-pub(super) fn base_without_replacement_isolation() -> HostEnvironment {
+fn base_without_replacement_isolation() -> HostEnvironment {
     let case = KeyCase::current();
     let base: Vec<(OsString, OsString)> = environment_without_ambient_replacement_controls()
         .into_iter()
@@ -101,7 +101,7 @@ pub(super) fn assert_a_role_process_sees_replacements(tag: &str) {
 }
 
 /// One `git` gate, run through the production runner in `workspace`.
-pub(super) fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> ProcessOutput {
+fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> ProcessOutput {
     let request = crate::runner::gate_request(
         CommandSpec {
             program: "git".to_owned(),
@@ -128,6 +128,135 @@ pub(super) fn gate_in(runner: &HostRunner, workspace: &Path, args: &[&str]) -> P
         workspace.display()
     );
     output
+}
+
+pub(super) fn assert_snapshot_uses_judged_tree(
+    fixture: &Fixture,
+    judged_tree: &str,
+    other_commit: &str,
+) {
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 1),
+            &SnapshotInput::Tree {
+                tree: oid(judged_tree),
+                parent: oid(other_commit),
+            },
+        )
+        .expect("the judged tree is a tree of this repository");
+
+    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so the bytes
+    // checked out are the bytes committed on every platform and this
+    // comparison is about which blob, not about line endings.
+    assert_eq!(
+        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
+        "A\n",
+        "the snapshot materialises the judged tree, not the object replacing it"
+    );
+    let recorded = git(
+        &fixture.base,
+        &["cat-file", "commit", snapshot.head().as_str()],
+    );
+    assert!(
+        recorded.contains(&format!("tree {judged_tree}")),
+        "the ephemeral commit records the judged tree: {recorded}"
+    );
+
+    fixture
+        .manager
+        .remove_snapshot(&mut NoHooks, &snapshot)
+        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+}
+
+pub(super) fn assert_role_reads_judged_tree(
+    fixture: &Fixture,
+    judged_tree: &str,
+    other_commit: &str,
+) {
+    let snapshot = fixture
+        .manager
+        .add_snapshot(
+            &mut NoHooks,
+            &SnapshotName::gates(0, 1, 1),
+            &SnapshotInput::Tree {
+                tree: oid(judged_tree),
+                parent: oid(other_commit),
+            },
+        )
+        .expect("the judged tree is a tree of this repository");
+
+    // The fixture pins `core.autocrlf=false` and `core.eol=lf`, so what a role
+    // process reads back is the blob and not the platform's line endings.
+    assert_eq!(
+        fs::read_to_string(snapshot.path().join("replaced.txt")).expect("the checkout"),
+        "A\n",
+        "the manager's own commands already materialise the judged tree"
+    );
+
+    let runner = HostRunner::new().with_environment(base_without_replacement_isolation());
+    let shown = gate_in(&runner, snapshot.path(), &["show", "HEAD:replaced.txt"]);
+    assert_eq!(
+        shown.stdout, "A\n",
+        "a gate reading the snapshot through Git read the object `git replace` \
+         points at, not the tree the snapshot was taken of"
+    );
+    let status = gate_in(&runner, snapshot.path(), &["status", "--porcelain"]);
+    assert_eq!(
+        status.stdout.trim(),
+        "",
+        "a gate saw the untouched snapshot as dirty, because Git compared its \
+         index against the replacing tree"
+    );
+
+    fixture
+        .manager
+        .remove_snapshot(&mut NoHooks, &snapshot)
+        .expect("Snapshot.Remove + Snapshot.RemoveIntent");
+}
+
+pub(super) fn assert_quiescence_over_replaced_tree(fixture: &Fixture) {
+    let slot = fixture.add_task(&mut NoHooks, "q", 1);
+    let path = fixture
+        .manager
+        .slot_target(&slot)
+        .expect("the worktree path");
+
+    let held = git(&path, &["rev-parse", "HEAD^{tree}"]);
+    let other = git(
+        &fixture.base,
+        &["rev-parse", &format!("{}^{{tree}}", fixture.seed)],
+    );
+    assert_ne!(held, other, "two distinct trees");
+
+    assert!(
+        matches!(
+            fixture
+                .manager
+                .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
+                .expect("verify"),
+            Ok(())
+        ),
+        "the worktree holds its own tree before anything is installed"
+    );
+
+    git(&fixture.base, &["replace", &held, &other]);
+    assert_eq!(
+        git(&fixture.base, &["replace", "-l"]),
+        held,
+        "the replacement is in place"
+    );
+
+    let verdict = fixture
+        .manager
+        .verify_worktree(&mut NoHooks, &slot, &Quiescence::HoldsTree(held.clone()))
+        .expect("verify");
+    assert!(
+        matches!(verdict, Ok(())),
+        "a worktree nothing wrote to is quiescent; Git answered about \
+         `refs/replace/{held}` instead: {verdict:?}"
+    );
 }
 
 /// Where [`the_neutraliser_defeats_every_ambient_control_it_enumerates`] tells

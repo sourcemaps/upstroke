@@ -18,7 +18,8 @@ mod root_and_lineages;
 mod staging_recovery;
 
 pub(super) use self::candidate_kills::{
-    a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume,
+    AttemptResidue, a_kill_at_the_candidate_pins_deletion_converges_on_the_next_resume,
+    a_kill_inside_the_attempt_is_settled_interrupted_by_the_next_resume_which_reclaims_what_it_left,
     kill_the_candidate_sequence,
     run_a_kill_before_the_candidate_commit_is_written_is_settled_interrupted_and_the_next_generation_writes_it,
     run_candidate_sequence_kill_child,
@@ -38,6 +39,7 @@ pub(super) use self::helpers::{
 };
 pub(super) use self::root_and_lineages::{
     run_a_fault_after_the_execution_root_is_recreated_leaves_the_root_and_the_next_resume_adopts_it,
+    run_a_fresh_incarnation_closes_a_retained_repair_generation_lineage_held_and_the_next_materializes_again,
     run_a_resume_after_finalization_pruned_the_execution_root_and_the_pins_recreates_the_root_and_integrates_the_queued_candidate,
     run_two_lineages_publish_in_lineage_order_and_the_younger_candidate_waits_behind_the_older,
 };

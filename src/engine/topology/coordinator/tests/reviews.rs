@@ -17,6 +17,93 @@ mod width_one_and_resume;
 #[cfg(test)]
 mod width_three_faults_and_kills;
 
+pub(in super::super) struct FailingOnce {
+    pub(super) effects: crate::workspace_manager::HarnessEffects,
+    pub(super) fail_at: Option<(crate::topology::effects::EffectSiteId, u32)>,
+}
+
+impl crate::workspace_manager::EffectHooks for FailingOnce {
+    fn phase(
+        &mut self,
+        site: crate::topology::effects::EffectSiteId,
+        phase: crate::topology::effects::HookPhase,
+    ) -> crate::topology::effects::Injection {
+        let answer = self.effects.phase(site, phase);
+        if phase != crate::topology::effects::HookPhase::Before {
+            return answer;
+        }
+        match self.fail_at {
+            Some((at, 0)) if at == site => {
+                self.fail_at = None;
+                crate::topology::effects::Injection::Error
+            }
+            Some((at, skip)) if at == site => {
+                self.fail_at = Some((at, skip - 1));
+                answer
+            }
+            _ => answer,
+        }
+    }
+
+    fn durability_ledger(&self) -> crate::util::DurabilityLedger {
+        self.effects.durability_ledger()
+    }
+
+    fn refusal_cause(&self) -> Option<String> {
+        self.effects.refusal_cause()
+    }
+}
+
+pub(super) struct CasFailing {
+    inner: crate::engine::topology::seams::HarnessTopologyHooks,
+    effects: FailingOnce,
+}
+
+impl CasFailing {
+    pub(super) fn over(wide: &Wide) -> Self {
+        Self {
+            inner: wide.env.hooks(),
+            effects: FailingOnce {
+                // The fault injector and the pipeline hooks share the run's harness.
+                effects: crate::workspace_manager::HarnessEffects::new(std::sync::Arc::clone(
+                    &wide.env.harness,
+                )),
+                fail_at: None,
+            },
+        }
+    }
+
+    pub(super) fn fail_the_next(&mut self, site: crate::topology::effects::RefSite) {
+        self.fail_after(site, 0);
+    }
+
+    pub(super) fn fail_after(&mut self, site: crate::topology::effects::RefSite, passing: u32) {
+        self.effects.fail_at = Some((crate::topology::effects::EffectSiteId::Ref(site), passing));
+    }
+}
+
+impl TopologyHooks for CasFailing {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        &mut self.effects
+    }
+
+    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
+        self.inner.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.inner.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.inner.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        self.inner.spawn()
+    }
+}
+
 fn alpha_then_beta(runner: &RecordingRunner) -> Scheduler<'_> {
     Scheduler::scripted(
         runner,

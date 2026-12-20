@@ -4,6 +4,9 @@
     clippy::disallowed_macros
 )]
 
+#[cfg(unix)]
+use super::{OBSERVE_TICK, Observed, ParkedFork, say_on_stderr, write_release};
+
 /// How long [`super::ParkedFork::holding`] waits for the child's report before it
 /// collects the child and fails: a bound on a child that wedges before it
 /// parks, never a measure of a healthy one, which reports in microseconds.
@@ -251,5 +254,190 @@ pub(crate) fn read_report_within_by(
             }
             Err(error) => return Err(error),
         }
+    }
+}
+
+#[cfg(unix)]
+impl ParkedFork {
+    /// The parked child's pid.
+    pub(crate) fn pid(&self) -> libc::pid_t {
+        self.pid
+    }
+
+    /// The two descriptors the child holds above stdio, by the numbers this
+    /// process opened them under, which the child's table shares: the one it
+    /// was forked to hold, then its socket end.
+    pub(crate) fn kept(&self) -> [libc::c_int; 2] {
+        [self.kept, self.socket]
+    }
+
+    /// This fork with `bound` in place of [`REAP_BOUND`] as the time a
+    /// release or a drop gives the child to exit before killing it: for a
+    /// test whose child is meant to be killed, so that it does not pay ten
+    /// seconds to see the kill.
+    pub(crate) fn reap_bound(mut self, bound: std::time::Duration) -> Self {
+        self.reap_bound = bound;
+        self
+    }
+
+    /// Whether the child has not ended, as the kernel answers it: `waitpid`
+    /// with `WNOHANG` on this child's pid reports nothing while the child
+    /// runs or is stopped, and collects it once it has ended. A child found
+    /// ended is collected here and its status kept for the release, so a
+    /// zombie never reads as alive and the pid is never waited for twice.
+    /// An observation a signal interrupted observed nothing and is made
+    /// again, after a rest of the observation tick ([`rest_within`]), within
+    /// the reap bound of this call; one that failed otherwise, or was
+    /// interrupted for the whole bound, answered neither alive nor ended,
+    /// and this panics saying so rather than answer either.
+    pub(crate) fn is_alive(&self) -> bool {
+        if self.ended.get().is_some() {
+            return false;
+        }
+        let started = std::time::Instant::now();
+        loop {
+            match self.observe() {
+                Ok(Observed::NotEnded) => return true,
+                Ok(Observed::Ended(status)) => {
+                    self.ended.set(Some(status));
+                    return false;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                    assert!(
+                        started.elapsed() < self.reap_bound,
+                        "waitpid({}, WNOHANG) was interrupted at every observation for {:?}: {error}",
+                        self.pid,
+                        self.reap_bound
+                    );
+                }
+                Err(error) => panic!("waitpid({}, WNOHANG): {error}", self.pid),
+            }
+            rest_within(
+                OBSERVE_TICK,
+                self.reap_bound.saturating_sub(started.elapsed()),
+            );
+        }
+    }
+
+    /// Let the child go on to its exit, and reap it: its exit status, within
+    /// the reap bound of the release or after a kill.
+    ///
+    /// # Panics
+    ///
+    /// When the release could not be written and the child then had to be
+    /// killed -- the message says both, and the status the killed child was
+    /// collected with -- or when the child could not be observed, killed or
+    /// collected within the bounds: the message names the pid, the step and
+    /// the state the child is left in, and the release's own failure when
+    /// there was one too. Whatever the kernel allowed has been collected
+    /// before the panic.
+    pub(crate) fn release(mut self) -> std::process::ExitStatus {
+        let reaped = self.release_and_reap();
+        match (reaped.collected, reaped.released) {
+            (Ok((status, false)), _) | (Ok((status, true)), Ok(())) => status,
+            (Ok((status, true)), Err(write)) => panic!(
+                "release the parked child {}: its release could not be written: {write}; it was \
+                 killed at the end of {:?} and collected: {status}",
+                self.pid, self.reap_bound
+            ),
+            (Err(collect), Ok(())) => panic!("release the parked child {}: {collect}", self.pid),
+            (Err(collect), Err(write)) => panic!(
+                "release the parked child {}: {collect}; its release could not be written \
+                 either: {write}",
+                self.pid
+            ),
+        }
+    }
+
+    /// The release and the reap, shared by [`Self::release`] and `Drop`: the
+    /// release byte is written once ([`write_release`]) -- a write that
+    /// neither waits for the child to read it, so a stopped child does not
+    /// block it, nor is made again, so an interruption does not hold the
+    /// owner outside its bound -- this process's end of the socket is
+    /// dropped, so a child the byte did not reach reads EOF instead, and the
+    /// child is then collected within the reap bound, killed first if it is
+    /// still there at the end. Never panics, so `Drop` can run it while
+    /// unwinding. The answer keeps the collection and the write apart
+    /// ([`Reaped`]): a child killed and collected after a write that failed
+    /// is collected, and the write failed, and neither is read as the other
+    /// (`PR320-R5-MAIN-003`, `PR320-R5-REG-003`). A child that ended by
+    /// itself, before or despite a failed write, ended the way its status
+    /// says.
+    fn release_and_reap(&mut self) -> Reaped {
+        if let Some(status) = self.ended.get() {
+            return Reaped {
+                collected: Ok((status, false)),
+                released: Ok(()),
+            };
+        }
+        let released = match self.release.take() {
+            // The stream is dropped at the end of this arm: the EOF that
+            // releases a child the byte did not reach.
+            Some(mut release) => write_release(&mut release),
+            None => Ok(()),
+        };
+        Reaped {
+            collected: self.collect(self.reap_bound),
+            released,
+        }
+    }
+}
+
+/// What a release and reap came to ([`ParkedFork::release_and_reap`]): the
+/// collection and the release write, each as it answered. A write that
+/// failed and a child the kill then ended and the owner collected are both
+/// facts, and neither stands in for the other (`PR320-R5-MAIN-003`,
+/// `PR320-R5-REG-003`).
+#[cfg(unix)]
+struct Reaped {
+    /// The child's status and whether the kill was needed, or the error that
+    /// names the step and the state the child is left in
+    /// ([`ParkedFork::collect`]).
+    collected: std::io::Result<(std::process::ExitStatus, bool)>,
+    /// The release write's own answer: `Ok` when the byte was written or
+    /// there was nothing left to write.
+    released: std::io::Result<()>,
+}
+
+#[cfg(unix)]
+impl Drop for ParkedFork {
+    fn drop(&mut self) {
+        // Best effort by nature: a drop has no caller to answer to, the
+        // status is `release`'s to return, and a panic here would abort a
+        // test already unwinding through it. What a drop guarantees is what
+        // `release_and_reap` does before it returns anything at all: the
+        // child is released and collected, killed first past the reap bound,
+        // every step bounded. What it could not do is said on stderr, the
+        // one channel a drop has, each state as it is (`PR320-R4-MAIN-003`):
+        // a release that could not be written, with the child killed and
+        // collected after it and its status (`PR320-R5-MAIN-003`,
+        // `PR320-R5-REG-003`); or a child left uncollected -- alive after a
+        // kill the OS refused, killed and not collected, or not observed --
+        // with the error that names the step, and the release's failure too
+        // when there was one. Said through `say_on_stderr`, which writes the
+        // descriptor itself and makes nothing again: an interrupted or
+        // refused write ends the saying and never the drop's bound, and an
+        // error is never a panic (`PR320-R5-MAIN-001`, `PR320-R5-REG-001`).
+        // This file forbids the print macros (`PR6-LANEF-004` in `fixture.rs`).
+        // A stderr that cannot be written leaves a drop no channel at all.
+        let reaped = self.release_and_reap();
+        let line = match (&reaped.collected, &reaped.released) {
+            (Ok((_, false)), _) | (Ok((_, true)), Ok(())) => return,
+            (Ok((status, true)), Err(write)) => format!(
+                "[the parked child {} could not be released by its owner's drop: {write}; it was \
+                 killed at the end of {:?} and collected: {status}]\n",
+                self.pid, self.reap_bound
+            ),
+            (Err(collect), Ok(())) => format!(
+                "[the parked child {} was left uncollected by its owner's drop: {collect}]\n",
+                self.pid
+            ),
+            (Err(collect), Err(write)) => format!(
+                "[the parked child {} was left uncollected by its owner's drop: {collect}; its \
+                 release could not be written either: {write}]\n",
+                self.pid
+            ),
+        };
+        say_on_stderr(&line);
     }
 }
