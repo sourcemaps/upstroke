@@ -131,6 +131,48 @@ fn a_refusal_names_the_branch_and_says_whether_anything_happened() {
     }
 }
 
+fn blanked_bytes(source: &str, code: &str) -> usize {
+    assert_eq!(
+        code.len(),
+        source.len(),
+        "a production region of {} bytes against {} of source did not blank in place, so \
+         every line number derived from an offset into it names a different line",
+        code.len(),
+        source.len()
+    );
+    source
+        .as_bytes()
+        .iter()
+        .zip(code.as_bytes())
+        .filter(|(from, to)| from != to)
+        .count()
+}
+
+fn assert_blanked_region(file: &str, source: &str, code: &str, retained_floor: usize) {
+    let blanked = blanked_bytes(source, code);
+    assert!(
+        blanked > 0,
+        "nothing was blanked out of {file}'s {} bytes. Either the file carries no comment \
+         and no literal, or the blanker has stopped removing them — and the second reads \
+         exactly like a clean file to every needle below",
+        source.len()
+    );
+    let source_non_ws = source
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    let retained_non_ws = code
+        .bytes()
+        .filter(|byte| !byte.is_ascii_whitespace())
+        .count();
+    assert!(
+        retained_non_ws * retained_floor > source_non_ws,
+        "{retained_non_ws} of {file}'s {source_non_ws} non-whitespace bytes survived blanking, \
+         at or below 1/{retained_floor} of it — a census over a fraction of a file reports zero \
+         for the part it never read"
+    );
+}
+
 #[test]
 fn the_blanked_region_count_falls_to_zero_when_nothing_was_removable() {
     let panic_message = |result: Result<(), Box<dyn std::any::Any + Send>>| -> String {
@@ -345,6 +387,103 @@ fn the_loop_selects_through_one_function() {
          selector guarded by one checkpoint is the pair; a selected step that \
          reached the loop unguarded is `INV-07`'s failure"
     );
+}
+
+const DRIVEN_TRANSITIONS: [(&str, usize, usize); 5] = [
+    ("begin_dispatch", 1, 1),
+    ("begin_retry", 1, 1),
+    ("settle_judged", 2, 1),
+    ("close_run", 2, 2),
+    ("hard_block", 1, 1),
+];
+
+fn transition_calls(code: &str, transition: &str) -> Vec<(String, bool)> {
+    let needle = format!("{transition}(");
+    let bytes = code.as_bytes();
+    code.match_indices(&needle)
+        .filter_map(|(at, _)| {
+            let before = at
+                .checked_sub(1)
+                .and_then(|index| bytes.get(index))
+                .copied();
+            if before.is_some_and(|byte| byte.is_ascii_alphanumeric() || byte == b'_') {
+                return None;
+            }
+            let rest = code.get(at + needle.len()..)?;
+            let mut depth = 0_usize;
+            let mut end = rest.len();
+            for (index, character) in rest.char_indices() {
+                match character {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' if depth == 0 => {
+                        end = index;
+                        break;
+                    }
+                    ')' | ']' | '}' => depth -= 1,
+                    ',' if depth == 0 => {
+                        end = index;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let operator = rest
+                .get(..end)?
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            Some((operator, before == Some(b'.')))
+        })
+        .collect()
+}
+
+fn transition_bypasses(run: &str, coordinator: &str) -> Vec<String> {
+    let mut bypasses = Vec::new();
+    for (transition, in_run, in_coordinator) in DRIVEN_TRANSITIONS {
+        let defined = run
+            .matches(&format!(
+                "pub(in crate::engine::topology) fn {transition}<O: Operator + ?Sized>("
+            ))
+            .count();
+        if defined != 1 {
+            bypasses.push(format!(
+                "`{transition}` is defined {defined} time(s) generic over its operator, not once"
+            ));
+        }
+        let calls = transition_calls(run, transition);
+        if calls.len() != in_run {
+            bypasses.push(format!(
+                "engine/topology/run calls `{transition}` {} time(s), not {in_run}: {calls:?}",
+                calls.len()
+            ));
+        }
+        for (operator, method) in &calls {
+            if *method
+                || !["&mut self.stepping(seams, hooks)", "operator"].contains(&operator.as_str())
+            {
+                bypasses.push(format!(
+                    "engine/topology/run calls `{transition}` with `{operator}`, which is neither \
+                     the width-1 step's own `Stepping` nor the operator it was handed"
+                ));
+            }
+        }
+        let calls = transition_calls(coordinator, transition);
+        if calls.len() != in_coordinator {
+            bypasses.push(format!(
+                "coordinator.rs calls `{transition}` {} time(s), not {in_coordinator}: {calls:?}",
+                calls.len()
+            ));
+        }
+        for (operator, method) in &calls {
+            if *method || operator != "self" {
+                bypasses.push(format!(
+                    "coordinator.rs calls `{transition}` with `{operator}`, not with itself as the \
+                     operator"
+                ));
+            }
+        }
+    }
+    bypasses
 }
 
 #[test]
