@@ -199,6 +199,9 @@ fn read_answer_as<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Returns the question header, trimmed context and options numbered from one
+/// as newline-terminated terminal lines. Control characters within each line
+/// become spaces or visible escapes.
 pub fn render_question(question: &Question) -> String {
     render::question(question)
 }
@@ -492,6 +495,9 @@ pub fn reset_wait_until(now_unix: u64, resets_unix: impl IntoIterator<Item = u64
         .map(|reset| reset.saturating_add(RESET_WAIT_MARGIN.as_secs()))
 }
 
+/// Returns a reset notice with `pool` and `reset_at` inserted verbatim.
+/// Supply `wait` including the two-minute margin. The display rounds its
+/// whole seconds up to minutes and shows the result in hours and minutes.
 pub fn reset_wait_line(pool: &str, reset_at: &str, wait: Duration) -> String {
     render::reset_wait_line(pool, reset_at, wait)
 }
