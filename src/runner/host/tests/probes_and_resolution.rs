@@ -562,16 +562,16 @@ pub(super) fn assert_execute_bit_required(root: &Path) {
     )
     .expect_err("a file with no execute bit is not a program");
 
-    assert_eq!(
-        resolve_program(
-            "x",
-            &composed(&[("PATH", &only_blocked), ("PATHEXT", OsStr::new(".EXE"))]),
-            KeyCase::Insensitive,
-            ProgramNaming::Windows,
-        )
-        .ok(),
-        None,
-        "Windows names `x` only through PATHEXT, so this row must refuse for the other reason"
+    let windows = resolve_program(
+        "x",
+        &composed(&[("PATH", &only_blocked), ("PATHEXT", OsStr::new(".EXE"))]),
+        KeyCase::Insensitive,
+        ProgramNaming::Windows,
+    );
+    assert!(
+        matches!(windows, Err(UpstrokeError::Refused { .. })),
+        "Windows names `x` only through PATHEXT, so this row must refuse for the other reason: \
+         {windows:?}"
     );
 }
 
@@ -680,13 +680,10 @@ pub(super) fn assert_resolution_order(root: &Path, workspace: &Path) {
     let name = format!("upstroke-d1-{}", crate::ulid::ulid());
     let bin = root.join("bin");
     let shim = marker_shim(&bin, &shim_file_name(&name), "ONCE");
-    let absolute = shim
-        .to_str()
-        .expect("a scratch path this crate can name")
-        .to_owned();
+    let absolute = shim.to_str().expect("a scratch path this crate can name");
 
     for (what, program) in [
-        ("a bare name", name.clone()),
+        ("a bare name", name.as_str()),
         ("an absolute path", absolute),
     ] {
         let witness = ResolutionWitness::new();
@@ -696,7 +693,7 @@ pub(super) fn assert_resolution_order(root: &Path, workspace: &Path) {
 
         let before = program_resolutions();
         let output = runner
-            .run_blocking(&named_request(&program, "arg", workspace))
+            .run_blocking(&named_request(program, "arg", workspace))
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         assert_eq!(output.stdout.trim(), "ONCE:arg", "{what}");
         assert_eq!(
@@ -997,25 +994,19 @@ pub(super) fn assert_npm_shim_equivalence(root: &Path, workspace: &Path) {
     let mut installed = Vec::new();
     for cli in CLIS {
         let file = shim_file_name(cli);
-        installed.push((
-            cli,
-            file.clone(),
-            marker_shim(&bin, &file, &cli.to_uppercase()),
-        ));
+        let path = marker_shim(&bin, &file, &cli.to_uppercase());
+        installed.push((cli, file, path));
     }
 
-    let mut contents: Vec<String> = std::fs::read_dir(&bin)
+    let mut contents: Vec<OsString> = std::fs::read_dir(&bin)
         .expect("read the installation directory")
-        .map(|entry| {
-            entry
-                .expect("an installation entry")
-                .file_name()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|entry| entry.expect("an installation entry").file_name())
         .collect();
     contents.sort();
-    let mut expected: Vec<String> = installed.iter().map(|(_, file, _)| file.clone()).collect();
+    let mut expected: Vec<&OsStr> = installed
+        .iter()
+        .map(|(_, file, _)| OsStr::new(file))
+        .collect();
     expected.sort();
     assert_eq!(contents, expected, "one file per CLI, and nothing else");
     for (cli, file, _) in &installed {

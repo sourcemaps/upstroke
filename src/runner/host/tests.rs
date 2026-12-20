@@ -3215,9 +3215,8 @@ pub(crate) mod inherited_writer {
 
 #[test]
 fn path_directory_order_decides_between_installations_and_pathext_only_within_one() {
-    let root = scratch("resolve-order");
-    probes_and_resolution::assert_path_precedence(&root);
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("resolve-order");
+    probes_and_resolution::assert_path_precedence(tree.path());
 }
 
 #[test]
@@ -3305,9 +3304,8 @@ fn a_windows_name_is_pathext_and_never_the_extensionless_file() {
 #[cfg(unix)]
 #[test]
 fn a_candidate_without_the_execute_bit_is_skipped_the_way_execvp_skips_it() {
-    let root = scratch("resolve-mode");
-    probes_and_resolution::assert_execute_bit_required(&root);
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("resolve-mode");
+    probes_and_resolution::assert_execute_bit_required(tree.path());
 }
 
 #[test]
@@ -3463,29 +3461,26 @@ fn a_bare_name_that_only_pathext_resolves_runs_through_the_host_runner() {
 
 #[test]
 fn two_runners_in_one_process_resolve_one_name_against_their_own_environments() {
-    let root = scratch("resolve-two-runners");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-two-runners");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    probes_and_resolution::assert_independent_runner_paths(&root, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_independent_runner_paths(tree.path(), &workspace);
 }
 
 #[test]
 fn an_absolute_program_is_spawned_as_given_even_when_path_holds_that_name() {
-    let root = scratch("resolve-absolute");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-absolute");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    probes_and_resolution::assert_absolute_program_precedence(&root, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_absolute_program_precedence(tree.path(), &workspace);
 }
 
 #[test]
 fn a_program_is_resolved_once_per_spawn_before_any_of_it_and_never_before_compose_refuses() {
-    let root = scratch("resolve-once");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("resolve-once");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    probes_and_resolution::assert_resolution_order(&root, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_resolution_order(tree.path(), &workspace);
 }
 
 #[test]
@@ -3714,29 +3709,26 @@ fn one_boundary_executes_one_file_for_a_name_across_a_probe_and_the_attempt() {
 
 #[test]
 fn one_name_is_searched_once_for_a_boundary_and_asked_for_once_per_spawn() {
-    let root = scratch("searched-once");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("searched-once");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    probes_and_resolution::assert_search_counts_across_roles(&root, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_search_counts_across_roles(tree.path(), &workspace);
 }
 
 #[test]
 fn a_resolution_question_is_the_program_and_the_environment_that_answers_it() {
-    let root = scratch("memo-key");
-    probes_and_resolution::assert_resolution_cache_key(&root);
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("memo-key");
+    probes_and_resolution::assert_resolution_cache_key(tree.path());
 }
 
 #[test]
 fn a_refused_name_is_refused_identically_without_asking_the_filesystem_again() {
-    let root = scratch("memo-refusal");
-    let workspace = root.join("ws");
-    let bin = root.join("bin");
+    let tree = scratch_tree("memo-refusal");
+    let workspace = tree.path().join("ws");
+    let bin = tree.path().join("bin");
     std::fs::create_dir_all(&workspace).expect("a workspace");
     std::fs::create_dir_all(&bin).expect("an empty installation directory");
     probes_and_resolution::assert_cached_refusal(&bin, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -3917,18 +3909,16 @@ fn production_control() {
 
 #[test]
 fn an_npm_style_installation_runs_by_bare_name_exactly_as_it_runs_by_path() {
-    let root = scratch("npm-style-equivalence");
-    let workspace = root.join("ws");
+    let tree = scratch_tree("npm-style-equivalence");
+    let workspace = tree.path().join("ws");
     std::fs::create_dir_all(&workspace).expect("a workspace");
-    probes_and_resolution::assert_npm_shim_equivalence(&root, &workspace);
-    let _ = std::fs::remove_dir_all(&root);
+    probes_and_resolution::assert_npm_shim_equivalence(tree.path(), &workspace);
 }
 
 #[test]
 fn every_path_entry_this_runner_searches_names_a_location_on_its_own() {
-    let root = scratch("path-entry-rule");
-    probes_and_resolution::assert_path_entry_search(&root);
-    let _ = std::fs::remove_dir_all(&root);
+    let tree = scratch_tree("path-entry-rule");
+    probes_and_resolution::assert_path_entry_search(tree.path());
 }
 
 #[cfg(unix)]
