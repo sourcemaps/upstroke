@@ -4,7 +4,185 @@
     clippy::disallowed_macros
 )]
 
+use super::super::intent::ContainerIntent;
 use super::*;
+use crate::rundir::scratch_tree::ScratchTree;
+use crate::runner::AgentId;
+
+/// A scratch tree for one test, guarded by the token that authorises its
+/// deletion.
+///
+/// The helper here built `temp_dir()/upstroke-container-<tag>-<pid>-<thread>` and pre-cleaned it with a
+/// discarded `remove_dir_all` before it had any claim on the name, then
+/// returned a root nothing reclaimed (`PR64-CLEANUP-003-SCRATCH-PRECLEAN`,
+/// `PR7-SCRATCH-FIXTURE-LEAK`). A thread id distinguishes two fixtures inside
+/// one process and nothing else: a second process, or a second run of this one
+/// under a pid Windows recycled, reaches the same name. `acquire` refuses an
+/// occupied root rather than emptying it, keys on a ULID no recycled pid can
+/// supply, and reclaims on drop.
+///
+/// **Bind the guard to a live local**: `let _ = scratch("x")` drops it at the
+/// end of that statement and deletes the fixture.
+pub(super) fn scratch(tag: &str) -> ScratchTree {
+    let parent = std::env::temp_dir();
+    match crate::rundir::scratch_tree::acquire(&parent, tag) {
+        Ok(tree) => tree,
+        Err(refusal) => panic!(
+            "a scratch tree for `{tag}` under {}: {refusal:?}",
+            parent.display()
+        ),
+    }
+}
+
+pub(super) const REPO_KEY: &str = "0123456789abcdef";
+pub(super) const RUN_A: &str = "01KZRN48A4ZK3AEDST3RJ8HMA4";
+pub(super) const RUN_B: &str = "01KZS7R0V1ZD6MC290MG350QXF";
+pub(super) const INCARNATION_1: &str = "01KZTAAAAAAAAAAAAAAAAAAAAA";
+pub(super) const INCARNATION_2: &str = "01KZTBBBBBBBBBBBBBBBBBBBBB";
+
+pub(super) const IMAGE_ID: &str =
+    "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+pub(super) const OTHER_IMAGE_ID: &str =
+    "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+pub(super) const IMAGE_REFERENCE: &str = "ghcr.io/example/upstroke-runner:v1";
+pub(super) const MANIFEST_DIGEST: &str =
+    "sha256:3333333333333333333333333333333333333333333333333333333333333333";
+pub(super) const POLICY_DIGEST: &str =
+    "sha256:4444444444444444444444444444444444444444444444444444444444444444";
+
+pub(super) fn shell_probe() -> InvocationId {
+    InvocationId::probe(ProbeTarget::Shell, 0).expect("the shell probe identity")
+}
+
+pub(super) fn agent_probe() -> InvocationId {
+    InvocationId::probe(ProbeTarget::Agent(AgentId::new("claude-code")), 0)
+        .expect("the agent probe identity")
+}
+
+pub(super) fn intent_for(
+    run: &str,
+    incarnation: &str,
+    invocation: &InvocationId,
+) -> ContainerIntent {
+    ContainerIntent {
+        run_id: run.to_owned(),
+        run_dir: format!("/srv/public/{run}"),
+        incarnation: incarnation.to_owned(),
+        repo_key: REPO_KEY.to_owned(),
+        invocation: invocation.render(),
+        runner_policy_sha256: POLICY_DIGEST.to_owned(),
+    }
+}
+
+pub(super) fn name_for(run: &str, incarnation: &str, invocation: &InvocationId) -> ContainerName {
+    ContainerName::new(REPO_KEY, run, incarnation, invocation).expect("a container name")
+}
+
+fn labels_for(root: &Path, record: &ContainerIntent) -> BTreeMap<String, String> {
+    record.labels(root)
+}
+
+pub(super) fn spec_for(
+    name: &ContainerName,
+    record: &ContainerIntent,
+    root: &Path,
+    image_id: &str,
+) -> CreateSpec {
+    CreateSpec {
+        name: name.as_str().to_owned(),
+        image_id: image_id.to_owned(),
+        labels: labels_for(root, record),
+        mounts: vec![Mount::Path {
+            source: PathBuf::from("/srv/work/task"),
+            target: "/work".to_owned(),
+            read_only: false,
+        }],
+        env: vec![("HOME".to_owned(), "/home/upstroke".to_owned())],
+        command: vec!["/bin/sh".to_owned(), "-c".to_owned(), "exit 0".to_owned()],
+        workdir: Some("/work".to_owned()),
+        read_only_root: true,
+        user: None,
+        open_stdin: false,
+    }
+}
+
+pub(super) struct Fixture {
+    /// The guard over the root [`Fixture::new`] acquired, kept for the
+    /// fixture's whole life so the tree is reclaimed when it drops -- on a
+    /// panicking assertion as much as on a normal return. `None` when the
+    /// caller supplied a root it guards itself ([`Fixture::at`]).
+    _tree: Option<ScratchTree>,
+    pub(super) root: PathBuf,
+    pub(super) trace: ContainerTrace,
+    pub(super) runtime: FakeRuntime,
+    pub(super) view: DisposableDirView,
+    pub(super) plan: LaunchPlan,
+}
+
+impl Fixture {
+    pub(super) fn new(tag: &str, run: &str, incarnation: &str, invocation: &InvocationId) -> Self {
+        let tree = scratch(tag);
+        let mut fixture = Self::at(tree.path().to_path_buf(), run, incarnation, invocation);
+        fixture._tree = Some(tree);
+        fixture
+    }
+
+    /// [`Fixture::new`], built in `root`, a directory the caller owns.
+    ///
+    /// For the witnesses that hold a `rundir::scratch_tree` guard over their
+    /// fixture, so that the guard reclaims the fixture's private root however
+    /// the witness ends (#292's review round 6). [`Fixture::new`] now holds a
+    /// guard of its own and reaches its root through this.
+    fn at(root: PathBuf, run: &str, incarnation: &str, invocation: &InvocationId) -> Self {
+        // The runtime, view and hooks share one trace so tests can check
+        // the order of effects across all three.
+        let trace = ContainerTrace::recording();
+        let runtime = FakeRuntime::new(trace.clone());
+        runtime.add_image(IMAGE_ID, Some(MANIFEST_DIGEST));
+        runtime.add_image(OTHER_IMAGE_ID, None);
+        runtime.tag(IMAGE_REFERENCE, IMAGE_ID);
+        let record = intent_for(run, incarnation, invocation);
+        let name = name_for(run, incarnation, invocation);
+        let spec = spec_for(&name, &record, &root, IMAGE_ID);
+        let view = GitViewRequest {
+            path: root.join("views").join(name.as_str()),
+            workspace: PathBuf::from("/srv/work/task"),
+            head: Some("0".repeat(40)),
+        };
+        Self {
+            // `at` is handed a root the caller guards; `new` puts its own
+            // guard in immediately after this returns.
+            _tree: None,
+            // The plan owns a snapshot of the caller's invocation and the
+            // root that the fixture also keeps for independent checks.
+            plan: LaunchPlan {
+                private_root: root.clone(),
+                name,
+                invocation: invocation.clone(),
+                intent: record,
+                spec,
+                view,
+            },
+            view: DisposableDirView::new(trace.clone()),
+            runtime,
+            trace,
+            root,
+        }
+    }
+
+    pub(super) fn hooks(&self) -> RecordingHooks {
+        RecordingHooks::new(self.trace.clone())
+    }
+}
+
+pub(super) fn at(trace: &ContainerTrace, needle: &str) -> usize {
+    trace.position(needle).unwrap_or_else(|| {
+        panic!(
+            "`{needle}` is not in the trace, which is {:#?}",
+            trace.rendered()
+        )
+    })
+}
 
 #[test]
 fn an_attached_client_is_settled_or_reported_unresolved_within_its_bound() {
