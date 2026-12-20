@@ -222,6 +222,166 @@ pub(super) fn run_the_driver_carries_an_accepted_attempt_through_the_candidate_s
     );
 }
 
+pub(in super::super) fn run_a_dependent_task_is_dispatched_into_its_dependencys_merged_work() {
+    let fixture = Fixture::build(
+        "dependent-dispatch",
+        Damage {
+            two_tasks: true,
+            beta_depends_on_alpha: true,
+            ..Damage::default()
+        },
+    );
+    let planted = plant_queued_candidate(&fixture);
+    let planned = TopologyFold::replay(
+        fixture.inputs(),
+        &TopologyFold::parse_log(&fixture.log_bytes()).expect("the planted log parses"),
+    )
+    .expect("the planted log replays");
+    assert!(
+        !planned.ready(BETA),
+        "beta waits on alpha, so its dispatch is the one that follows a publication"
+    );
+
+    let driven = drive(&fixture, &DriveSeams::default(), 2);
+
+    assert!(
+        matches!(
+            driven.progress.first(),
+            Some(Ok(Progress::Integrated { key: ALPHA, .. }))
+        ),
+        "the first step publishes alpha: {:?}",
+        driven.progress
+    );
+    assert_eq!(
+        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
+        Some(planted.commit.as_str()),
+        "and the integration ref carries that publication"
+    );
+
+    let worker = driven
+        .runs
+        .iter()
+        .find(|run| {
+            matches!(
+                run.invocation,
+                crate::runner::InvocationId::Attempt {
+                    key: BETA,
+                    role: crate::runner::invocation::AttemptRole::Worker,
+                    ..
+                }
+            )
+        })
+        .expect("the second step starts beta's worker");
+    assert_eq!(
+        worker.checkout.get("candidate.txt").map(String::as_str),
+        Some("the candidate edit\n"),
+        "beta's agent reads what alpha merged, in the worktree it was handed: DESIGN §26 \
+         verdict 1 dispatches at the run's integration head at dispatch, and beta is the first \
+         task this run dispatches after a publication moved that head. The checkout held {:?}",
+        worker.checkout.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        worker.head.as_deref(),
+        Some(planted.commit.as_str()),
+        "which is the head the log authorizes and not the base the run started at ({})",
+        fixture.base_sha.as_str()
+    );
+
+    let dispatched = driven
+        .log
+        .iter()
+        .find_map(|event| match &event.body {
+            TopologyEventBody::TaskDispatched { data } if data.key == BETA => Some(data),
+            _ => None,
+        })
+        .expect("beta's dispatch is durable");
+    assert_eq!(
+        dispatched.base_sha, planted.commit,
+        "and the durable record names the base the worktree was actually created at, which is \
+         what a resume rebuilds it from"
+    );
+
+    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("the result log parses");
+    let once = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
+    let twice = TopologyFold::replay(fixture.inputs(), &events).expect("replays again");
+    assert_eq!(once.state(), twice.state(), "replay twice equal");
+}
+
+pub(in super::super) fn run_a_dispatch_recorded_before_this_rule_resumes_at_the_base_it_recorded() {
+    let fixture = Fixture::two_tasks("old-log-dispatch-base");
+    let published = plant_published_beta(&fixture);
+    append_events(&fixture, &[dispatched_at(&fixture.base_sha)]);
+    assert_ne!(
+        published, fixture.base_sha,
+        "the publication moved the head away from the run's starting base"
+    );
+
+    let old_log = TopologyFold::parse_log(&fixture.log_bytes()).expect("the old log parses");
+    let replayed = TopologyFold::replay(fixture.inputs(), &old_log).expect("the old log replays");
+    assert_eq!(
+        replayed
+            .task(ALPHA)
+            .and_then(|task| task.generations.first())
+            .map(|generation| generation.base_sha.clone()),
+        Some(fixture.base_sha.clone()),
+        "the fold takes the open generation's base from `task_dispatched`, which is where a log \
+         written before the dispatch rule changed put the run's starting base"
+    );
+
+    let driven = drive(&fixture, &DriveSeams::default(), 1);
+
+    assert_eq!(
+        ref_target(&fixture, fixture.started.integration_ref.as_str()).as_deref(),
+        Some(published.as_str()),
+        "the integration head is elsewhere throughout"
+    );
+    let worker = driven
+        .runs
+        .iter()
+        .find(|run| {
+            matches!(
+                run.invocation,
+                crate::runner::InvocationId::Attempt {
+                    key: ALPHA,
+                    role: crate::runner::invocation::AttemptRole::Worker,
+                    ..
+                }
+            )
+        })
+        .expect("the step continues alpha's open generation");
+    assert_eq!(
+        worker.head.as_deref(),
+        Some(fixture.base_sha.as_str()),
+        "a resume rebuilds the worktree at the base the dispatch recorded, not at the head that \
+         has since been published: the durable record decides, so an old log replays to the \
+         decisions it recorded"
+    );
+    assert!(
+        !worker.checkout.contains_key("other.txt"),
+        "and nothing merged after that dispatch appears in it: {:?}",
+        worker.checkout.keys().collect::<Vec<_>>()
+    );
+
+    let dispatches: Vec<&CommitSha> = driven
+        .log
+        .iter()
+        .filter_map(|event| match &event.body {
+            TopologyEventBody::TaskDispatched { data } if data.key == ALPHA => Some(&data.base_sha),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        dispatches,
+        vec![&fixture.base_sha],
+        "a continuation appends no second `task_dispatched` and rewrites no base"
+    );
+
+    let events = TopologyFold::parse_log(&fixture.log_bytes()).expect("the result log parses");
+    let once = TopologyFold::replay(fixture.inputs(), &events).expect("replays");
+    let twice = TopologyFold::replay(fixture.inputs(), &events).expect("replays again");
+    assert_eq!(once.state(), twice.state(), "replay twice equal");
+}
+
 pub(super) fn run_a_runs_spend_is_the_same_live_as_on_replay() {
     use crate::engine::topology::run::{RunSeams, TopologyRun};
     use crate::engine::topology::select::{Ceiling, Spend};

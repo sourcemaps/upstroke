@@ -82,7 +82,6 @@ use self::builders::*;
 use self::candidate_and_staging::*;
 use self::crash_and_answers::*;
 use self::drive_and_verification::*;
-use self::finalization::tear;
 use self::finalization_and_closure::*;
 use self::fixture::*;
 use self::harness::*;
@@ -90,6 +89,10 @@ use self::kills_and_closure::STAGING_PATH_KILL_CHILD;
 use self::plants::*;
 use self::process_and_lease_faults::*;
 use self::report_barriers::BarrierHooks;
+use self::verification::{
+    RUNTIME_LOST_MID_GATE, last_event_kind, production_container_runner, snapshot_intents,
+    unavailable_terminals,
+};
 #[cfg(target_os = "linux")]
 use verification::assert_a_later_resume_whose_every_rest_is_refused_reaches_production;
 

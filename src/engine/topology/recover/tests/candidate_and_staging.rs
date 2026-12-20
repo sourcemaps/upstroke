@@ -38,6 +38,7 @@ pub(super) use self::helpers::{
 };
 pub(super) use self::root_and_lineages::{
     run_a_fault_after_the_execution_root_is_recreated_leaves_the_root_and_the_next_resume_adopts_it,
+    run_a_fresh_incarnation_closes_a_retained_repair_generation_lineage_held_and_the_next_materializes_again,
     run_a_resume_after_finalization_pruned_the_execution_root_and_the_pins_recreates_the_root_and_integrates_the_queued_candidate,
     run_two_lineages_publish_in_lineage_order_and_the_younger_candidate_waits_behind_the_older,
 };

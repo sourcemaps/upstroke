@@ -15,6 +15,12 @@ mod profiles_and_plans;
 #[cfg(test)]
 mod settlement_and_refusals;
 
+pub(super) use self::driver_execution::{
+    run_a_dependent_task_is_dispatched_into_its_dependencys_merged_work,
+    run_a_dispatch_recorded_before_this_rule_resumes_at_the_base_it_recorded,
+};
+pub(super) use self::escalation_and_briefs::run_the_retaining_incarnation_retries_in_place;
+
 #[test]
 fn the_barrier_is_the_only_topology_route_from_a_proven_prefix_to_an_append_handle() {
     barrier_and_order::run_the_barrier_is_the_only_topology_route_from_a_proven_prefix_to_an_append_handle();

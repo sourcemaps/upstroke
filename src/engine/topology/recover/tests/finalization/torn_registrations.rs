@@ -53,6 +53,25 @@ fn snapshot_slot(sequence: u64) -> crate::workspace_manager::Slot {
     }
 }
 
+fn tear(manager: &crate::workspace_manager::WorkspaceManager, checkout: &Path) -> PathBuf {
+    let admin = crate::workspace_manager::fixture::tear_registration(manager, checkout);
+    let name = admin
+        .file_name()
+        .expect("an administrative directory has a name")
+        .to_string_lossy()
+        .into_owned();
+    let refused = message(
+        &manager
+            .worktree_records()
+            .expect_err("Git's enumeration dies on a zero-length commondir"),
+    );
+    assert!(
+        refused.contains(&name) && refused.contains("commondir"),
+        "the enumeration dies on {name}'s commondir: {refused}"
+    );
+    admin
+}
+
 fn assert_unregistered(manager: &crate::workspace_manager::WorkspaceManager, paths: &[&Path]) {
     let records = manager.worktree_records().expect("Git enumerates again");
     for path in paths {
@@ -64,6 +83,58 @@ fn assert_unregistered(manager: &crate::workspace_manager::WorkspaceManager, pat
             path.display()
         );
     }
+}
+
+pub(in super::super) fn run_a_resume_over_a_torn_open_generation_recreates_its_worktree() {
+    let fixture = Fixture::build(
+        "torn-open-generation",
+        Damage {
+            open_generation: true,
+            ..Damage::default()
+        },
+    );
+    let worktree = plant_task_worktree(&fixture, ALPHA, fixture.base_sha.as_str());
+    let manager = fixture.manager();
+    let admin = tear(&manager, &worktree);
+
+    let mut hooks = HarnessTopologyHooks::new(harness()).recording_durability();
+    let (recovered, handle) = resume_holding_manager(&fixture, &manager, &mut hooks)
+        .expect("a resume over a torn open generation converges");
+    drop(handle);
+    assert_eq!(
+        recovered.recreated,
+        vec![(
+            ALPHA,
+            GEN,
+            Reuse::Recreated {
+                failure: crate::workspace_manager::VerifyFailure::NotRegistered
+            }
+        )]
+    );
+    assert!(worktree.exists());
+    assert_eq!(
+        crate::workspace_manager::fixture::git(&worktree, &["rev-parse", "HEAD"]),
+        fixture.base_sha.0
+    );
+    assert!(
+        manager
+            .worktree_records()
+            .expect("Git enumerates again")
+            .iter()
+            .any(|record| crate::util::same_path(record.path(), &worktree))
+    );
+    assert_eq!(
+        manager.intents().expect("intents"),
+        vec![crate::engine::topology::dispatch::task_slot(ALPHA, GEN)]
+    );
+    let commondir = admin.join("commondir");
+    assert!(
+        !commondir.exists()
+            || std::fs::metadata(&commondir)
+                .expect("the new registration's commondir")
+                .len()
+                > 0
+    );
 }
 
 pub(super) fn run_a_torn_snapshot_registration_does_not_wedge_the_snapshot_reclaim() {
