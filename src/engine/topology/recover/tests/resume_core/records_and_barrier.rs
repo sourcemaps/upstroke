@@ -426,3 +426,113 @@ pub(super) fn resume_refuses_before_any_fold_derived_effect_when_prefix_sync_fai
         "and no recovery event"
     );
 }
+
+pub(in super::super) fn run_an_error_after_the_logs_torn_tail_is_truncated_refuses_the_resume_before_any_effect_and_the_next_resume_converges()
+ {
+    use crate::topology::effects::{EntryPhase, ResourceRow};
+
+    let tag = "open-log-truncate-error";
+    let fixture = Fixture::healthy(tag);
+    let planted = the_runs_first_resume_by_an_incarnation_that_then_dies(&fixture, tag);
+    let committed = fixture.log_bytes();
+    crate::workspace_manager::fixture::write_file(
+        &fixture.log(),
+        &[
+            committed.as_slice(),
+            b"{\"ts\":\"2026-08-23T09:41".as_slice(),
+        ]
+        .concat(),
+    );
+    let site = EffectSiteId::Event(EventSite::OpenLog);
+    let point = SubEffectPoint::TruncateTornTail;
+    let mode = InjectionMode::ErrorReturn;
+    assert_eq!(
+        site.semantics(EntryPhase::Point { point, mode }).rows,
+        vec![ResourceRow::R21],
+        "{tag}"
+    );
+    assert_the_creation_prefix_is_complete(&fixture, tag);
+
+    // Each resume shares a harness with its observer. Lock only to arm the
+    // fault or inspect coverage, never across the resume itself.
+    let faulted = harness();
+    faulted
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .arm(site, point, mode)
+        .expect("TruncateTornTail supports an error return");
+    let text = message(
+        &resume_with_real_refs(&fixture, &faulted)
+            .map(|_| ())
+            .expect_err("the error after the truncation refuses the resume"),
+    );
+    assert!(
+        text.contains(point.name()) && text.contains("the run is resumable"),
+        "{tag}: the write command refuses resumably, naming the point: {text}"
+    );
+    assert_eq!(
+        fixture.log_bytes(),
+        committed,
+        "{tag}: the unterminated final line is truncated and nothing is appended"
+    );
+    {
+        let seen = faulted.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            seen.observed(site, HookPhase::Point { point, mode }),
+            "{tag}: the armed point fired"
+        );
+        assert!(
+            !seen.touched(EffectSiteId::Event(EventSite::ProvePrefixStable))
+                && !seen.touched(EffectSiteId::RunDir(RunDirSite::RemoveMarker))
+                && !seen.touched(EffectSiteId::Event(EventSite::Append)),
+            "{tag}: no proof, no census effect and no recovery event follow the refusal"
+        );
+        let beyond_the_open: Vec<EffectSiteId> = seen
+            .coverage()
+            .iter()
+            .map(|observation| observation.site)
+            .filter(|site| {
+                !matches!(
+                    site,
+                    EffectSiteId::Lock(_) | EffectSiteId::Event(EventSite::OpenLog)
+                )
+            })
+            .collect();
+        assert!(
+            beyond_the_open.is_empty(),
+            "{tag}: the refused resume entered nothing but its locks and the open: \
+             {beyond_the_open:?}"
+        );
+    }
+
+    let observed = harness();
+    let (_, handle) =
+        resume_with_real_refs(&fixture, &observed).expect("the next resume converges");
+    drop(handle);
+    assert_no_repair_of_the_creation_prefix(&observed, tag);
+    {
+        let seen = observed.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            seen.observed(site, HookPhase::After)
+                && seen.observed(
+                    EffectSiteId::Event(EventSite::ProvePrefixStable),
+                    HookPhase::After
+                ),
+            "{tag}: the next open repeats the barrier"
+        );
+        assert!(
+            !seen.reached_point(site, point, mode),
+            "{tag}: the truncation the refused open made stands, so nothing is truncated again"
+        );
+    }
+    assert!(
+        fixture.log_bytes().starts_with(&committed),
+        "{tag}: the committed prefix survives"
+    );
+    assert_eq!(
+        kinds_after(&fixture, planted),
+        vec!["run_resumed"],
+        "{tag}: the next resume appends after the committed prefix"
+    );
+    assert_replays_twice_equal(&fixture, tag);
+}

@@ -6,6 +6,12 @@
 
 use super::*;
 
+pub(super) use self::repair_admission_and_answers::{
+    a_kill_at_the_answer_ingestion_converges_on_the_next_incarnation, answers_of,
+    run_a_binding_answer_naming_no_frozen_option_is_refused_before_any_append,
+    run_answer_ingest_kill_child,
+};
+
 #[cfg(test)]
 mod outages_and_entitlements;
 #[cfg(test)]
