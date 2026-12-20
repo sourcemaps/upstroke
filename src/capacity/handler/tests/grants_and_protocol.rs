@@ -1142,172 +1142,22 @@ fn an_agent_with_no_listed_pool_is_granted_no_pool() {
 
 #[test]
 fn grant_ids_count_every_grant_given() {
-    let mut ledger = Ledger::new();
-    let first = request_line("w-1", "claude");
-    let granted = decide_and_apply(&mut ledger, &first, T1, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected);
-    let close = close_line("g-0001", Outcome::Held);
-    let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
-        r#""at":"2026-12-08T05:10:00Z"}"#,
-    );
-    assert_eq!(closed, expected);
-    let second = request_line("w-2", "claude");
-    let granted = ledger.decide(second.as_bytes(), ts(T3), &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-2","grant":"g-0002","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted.line(), expected);
+    super::closes_and_bounds::run_grant_ids_count_every_grant_given();
 }
 
 #[test]
 fn a_repeated_request_is_answered_with_the_same_grant() {
-    let pools = [listed("claude", "pool-a", Some("/home/u/.claude-a"))];
-    let mut ledger = Ledger::new();
-    let line = request_line("w-1", "claude");
-    let granted = decide_and_apply(&mut ledger, &line, T1, &pools);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":"pool-a","pool_sha256":null,"profile":"/home/u/.claude-a","#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected);
-    let repeated = ledger.decide(line.as_bytes(), ts(T2), &pools);
-    assert_eq!(repeated.line(), expected);
+    super::closes_and_bounds::run_a_repeated_request_is_answered_with_the_same_grant();
 }
 
 #[test]
 fn a_request_that_differs_for_an_open_work_is_work_open() {
-    let mut ledger = Ledger::new();
-    let line = request_line("w-1", "claude");
-    let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected);
-    let differing = [
-        request_with("w-1", "review", "claude", "claude-opus", None, None),
-        request_with("w-1", "build", "codex", "claude-opus", None, None),
-        request_with("w-1", "build", "claude", "claude-sonnet", None, None),
-        request_with(
-            "w-1",
-            "build",
-            "claude",
-            "claude-opus",
-            UsdMicros::new(250_000),
-            None,
-        ),
-        request_with(
-            "w-1",
-            "build",
-            "claude",
-            "claude-opus",
-            None,
-            Some(Name::of("s-1")),
-        ),
-    ];
-    let expected = concat!(
-        r#"{"protocol":1,"type":"deny","work":"w-1","reason":"work-open","#,
-        r#""at":"2026-12-08T05:10:00Z","as_of":null}"#,
-    );
-    for differs in differing {
-        let line = differs.render();
-        let denied = ledger.decide(line.as_bytes(), ts(T2), &[]);
-        assert_eq!(denied.line(), expected, "{line}");
-    }
-
-    let mut multi_ledger = Ledger::new();
-    let opened = request_candidates(
-        "w-1",
-        &[("claude", "claude-opus"), ("codex", "gpt-5")],
-        None,
-    );
-    let opened_line = opened.render();
-    let granted = decide_and_apply(&mut multi_ledger, &opened_line, T1, &[]);
-    let expected_grant = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected_grant);
-    let repeated = multi_ledger.decide(opened_line.as_bytes(), ts(T2), &[]);
-    assert_eq!(repeated.line(), expected_grant);
-
-    let multi_differing = [
-        request_candidates(
-            "w-1",
-            &[("codex", "gpt-5"), ("claude", "claude-opus")],
-            None,
-        ),
-        request_candidates(
-            "w-1",
-            &[("claude", "claude-opus"), ("codex", "gpt-5-mini")],
-            None,
-        ),
-        request_candidates("w-1", &[("claude", "claude-opus")], None),
-        request_candidates(
-            "w-1",
-            &[("claude", "claude-opus"), ("copilot", "gpt-5")],
-            None,
-        ),
-    ];
-    for differs in multi_differing {
-        let line = differs.render();
-        let denied = multi_ledger.decide(line.as_bytes(), ts(T2), &[]);
-        assert_eq!(denied.line(), expected, "{line}");
-    }
+    super::closes_and_bounds::run_a_request_that_differs_for_an_open_work_is_work_open();
 }
 
 #[test]
 fn a_closed_work_may_ask_again() {
-    let mut ledger = Ledger::new();
-    let line = request_line("w-1", "claude");
-    let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected);
-    let close = close_line("g-0001", Outcome::Held);
-    let closed = decide_and_apply(&mut ledger, &close, T2, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
-        r#""at":"2026-12-08T05:10:00Z"}"#,
-    );
-    assert_eq!(closed, expected);
-    let other = request_with(
-        "w-1",
-        "review",
-        "codex",
-        "claude-sonnet",
-        UsdMicros::new(250_000),
-        Some(Name::of("s-1")),
-    );
-    let expected_claude = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0002","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
-    );
-    let expected_codex = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0002","agent":"codex","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:20:00Z","as_of":null}"#,
-    );
-    for (again, expected) in [(line, expected_claude), (other.render(), expected_codex)] {
-        let asked = ledger.decide(again.as_bytes(), ts(T3), &[]);
-        assert_eq!(asked.line(), expected, "{again}");
-    }
+    super::closes_and_bounds::run_a_closed_work_may_ask_again();
 }
 
 #[test]
@@ -1395,25 +1245,7 @@ fn a_close_is_read_when_the_request_reader_calls_its_type_unknown() {
 
 #[test]
 fn no_decision_depends_on_a_grants_age() {
-    let mut ledger = Ledger::new();
-    let line = request_line("w-1", "claude");
-    let granted = decide_and_apply(&mut ledger, &line, T1, &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"grant","work":"w-1","grant":"g-0001","agent":"claude","#,
-        r#""pool":null,"pool_sha256":null,"profile":null,"#,
-        r#""at":"2026-12-08T05:00:00Z","as_of":null}"#,
-    );
-    assert_eq!(granted, expected);
-    let later = T1 + 10 * 365 * 86_400;
-    let repeated = ledger.decide(line.as_bytes(), ts(later), &[]);
-    assert_eq!(repeated.line(), expected);
-    let close = close_line("g-0001", Outcome::Held);
-    let closed = ledger.decide(close.as_bytes(), ts(later), &[]);
-    let expected = concat!(
-        r#"{"protocol":1,"type":"closed","grant":"g-0001","#,
-        r#""at":"2036-12-05T05:00:00Z"}"#,
-    );
-    assert_eq!(closed.line(), expected);
+    super::closes_and_bounds::run_no_decision_depends_on_a_grants_age();
 }
 
 #[test]
