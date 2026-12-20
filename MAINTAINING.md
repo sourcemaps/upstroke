@@ -403,6 +403,16 @@ files and listing every retired ID in the sweep pull request body (preserving th
 in git history; retired rows leave the `findings/` queue, the release tech-debt sweep, and
 release-notes enumeration alongside ledger-only P3 nits).
 
+**One-time retirement on 2026-12-20.** The owner accepted the risk of retiring all 253
+non-`security-trust` P3 records present at `c19318639b0d57eb6501765f727a3e6a8c653cee`.
+For this snapshot alone, severity and category determine eligibility in place of the exclusions
+above. Each review checks every deletion against the filename and frontmatter at that commit.
+The pull request lists every retired ID and requires direct owner merge. The six
+`security-trust` P3s and all higher-severity findings remain in the queue. Retirement changes
+tracking only. It leaves evidence, pending decisions, mandatory standards, recurring failure
+repairs and release obligations (*Release contract*) in force. The usual criteria apply to every
+later sweep.
+
 ### Review finding ledger
 
 Every actionable finding gets a stable id and one row in the pull request's ledger:
@@ -797,6 +807,25 @@ additionally refuses pre-release versions (`-`) unless `UPSTROKE_CRATES_ALLOW_PR
 runs `cargo publish --locked`. Create releases from an already merged mainline commit. Complete a
 green publish-disabled `workflow_dispatch` dry run on the target commit before creating a new `v*`
 tag.
+
+**Before the first release that writes schema-4 logs, two obligations must be met.** They predate
+the 2026-12-20 retirement (*Tech debt sweeps*), which left them in force. Their full records are at
+`c1931863`, and `findings/README.md` gives the lookup:
+
+- `PR454-POSITIONAL-AMENDMENT`: one check in `parse_log` (`src/topology/fold/parse.rs`) that
+  refuses any committed line the writer would not write, with a table test over the canonical
+  corpus. Every line the writer writes stays readable. The change keeps an explicit `"mounts": []`
+  reading as empty, or changes that reading on purpose.
+- `PR454-BULK-EDIT-QUEUE-SCAN`: a fix of its own, which lets the candidate queue
+  (`src/topology/queue.rs`) answer for a task without a scan.
+
+The same snapshot records a separate PR12 obligation in `PR11-OVERSHOOT-BOUND-IN-NO-OUTPUT`.
+Before a budget-stopped run at width above one reaches a user, the report or status line must
+explain the possible overspend. It includes the remaining spend of pipelines admitted before
+the stop, including later review passes and re-asks. That amount is unknown at the stop and
+cannot be bounded by counting invocations. A report change requires a schema version and
+validator update. Keep the guidance to use `max_parallel = 1` for a narrow stop in the user
+documentation. See `design/26_design_merge_queue_protocol.md` for the ledger requirement.
 
 The 2026-09-01 relicensing requires each archive to carry `LICENSE`, `NOTICE`, and generated
 third-party attributions. The automated archive-attribution gate is now enforced in `release.yml`:

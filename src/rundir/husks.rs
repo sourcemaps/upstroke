@@ -93,7 +93,7 @@ pub fn remove_public_husk(public: &Path, hooks: &mut dyn RunDirHooks) -> Result<
 ///   that replaces the regular file between them is unlinked, and nothing
 ///   here closes that window.
 /// - **On Windows a reparse point can answer as a regular file**
-///   (`PR369-WINDOWS-REPARSE-AS-STAGED`, deferred). `FileType` counts a reparse
+///   (`PR369-WINDOWS-REPARSE-AS-STAGED` at `c1931863`). `FileType` counts a reparse
 ///   point as a link only when its tag is a name surrogate, so one that is
 ///   not and is not a directory answers `is_file()`, and is unlinked as the
 ///   staged marker.
@@ -164,7 +164,7 @@ fn remove_listed_husk_marker_last(public: &Path) -> Result<(), UpstrokeError> {
 /// answers true again (`PR369-STAGED-REPLACEMENT-DELETED`). It answers for the
 /// moment it is asked, and nothing holds the entry still afterwards.
 ///
-/// **Windows is not closed** (`PR369-WINDOWS-REPARSE-AS-STAGED`, deferred).
+/// **Windows is not closed** (`PR369-WINDOWS-REPARSE-AS-STAGED` at `c1931863`).
 /// `FileType` counts a reparse point as a link only when its tag is a name
 /// surrogate, so a reparse point that is not one and is not a directory answers
 /// `is_file()` there, and is taken for the staged marker.

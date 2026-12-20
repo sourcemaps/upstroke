@@ -405,76 +405,6 @@ impl ResidueArtifact {
         Self::ReaperHeldGroup,
         Self::HoldReleased,
     ];
-
-    /// The words an entry's `expected_residue.detail` must carry.
-    pub const fn detail(self) -> &'static str {
-        match self {
-            Self::Nothing => "nothing has been performed, so no row holds anything",
-            Self::TargetIntact => {
-                "nothing has been performed: the artifact this site acts on is present and \
-                 unchanged, held by the row row() names"
-            }
-            Self::PrecursorDurable => {
-                "nothing has been performed: the artifact this site creates does not exist, and \
-                 the durable first half of its own two-step protocol — the intent behind an add, \
-                 the staged temporary behind an atomic publication — is held by the row row() \
-                 names"
-            }
-            Self::NotReached => {
-                "the site was not reached: an exact-base fast publication creates no staging \
-                 worktree, cherry-picks nothing, and takes no prepared pin"
-            }
-            Self::NoEffectPerformed => {
-                "no effect was performed: the site is a read-only observation"
-            }
-            Self::Referenced => "the artifact is present and referenced by the row row() names",
-            Self::Unreferenced => "the object is present and unreferenced, R27",
-            Self::Released => {
-                "the removal is durable; the objects it referenced are released to R27 and its \
-                 administrative residue went with it"
-            }
-            Self::Removed => {
-                "the removal is durable and released no object; the row that accounted for what \
-                 it removed holds nothing"
-            }
-            Self::IdNotRecorded => {
-                "an R27 object without a recorded id: the child has exited with the object \
-                 written and the coordinator has not read the printed id"
-            }
-            Self::ObjectsUnreferenced => "objects present and unreferenced, R27",
-            Self::ObjectsAndAdministrativeResidue => {
-                "objects present and unreferenced, R27, with administrative residue in the owning \
-                 worktree or a registered-but-unpopulated worktree"
-            }
-            Self::UnsyncedBytes => "bytes written, possibly partially, and not synced",
-            Self::UnsyncedLine => "a complete newline-terminated line written and not synced",
-            Self::SyncedLine => "the appended line is synced",
-            Self::LogCreated => "the log file exists and its directory is fsynced",
-            Self::TornTailTruncated => "the unterminated final line is truncated",
-            Self::PrefixPossiblyNonDurable => "the surviving prefix is possibly non-durable",
-            Self::NoHostProcess => {
-                "no host process: the ambient handle closes and the kernel terminates the stub or \
-                 tree"
-            }
-            Self::NoProcessSpawned => {
-                "no host process: the refusal precedes the ambient join, so nothing was spawned \
-                 and nothing was terminated"
-            }
-            Self::ReaperHeldGroup => {
-                "a process group the reaper settles while holding its shared cleanup hold, R28"
-            }
-            Self::HoldReleased => {
-                "the momentary hold was taken and given back before the command returned, so no \
-                 row is left holding it"
-            }
-        }
-    }
-}
-
-impl fmt::Display for ResidueArtifact {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.detail())
-    }
 }
 
 /// What a resume does about this entry's durable residue.
@@ -538,57 +468,6 @@ impl ResumeAction {
         Self::RefuseUnspawned,
         Self::RepeatProbe,
     ];
-
-    /// The words an entry's `resume_action` must carry.
-    pub const fn text(self) -> &'static str {
-        match self {
-            Self::ResumeUnperformed => {
-                "resume from the prefix in which nothing was performed: the site's before-phase \
-                 action"
-            }
-            Self::NotExecuted => "nothing to resume: the site performed no effect",
-            Self::AdoptPerformed => "resume adopting the completed effect",
-            Self::ReclaimReleased => {
-                "resume adopting the completed removal; the released objects are unreferenced and \
-                 Git prunes them"
-            }
-            Self::RepeatObservation => {
-                "nothing to resume: the observation performs no effect and is repeated"
-            }
-            Self::AppendErrorProtocol => {
-                "the append-error protocol, with the stable-prefix barrier at its reopen"
-            }
-            Self::NextOpenConverges => {
-                "no live action: the next open converges the surviving prefix through its \
-                 stable-prefix barrier before any fold-derived effect"
-            }
-            Self::RefuseResumably => {
-                "the write command refuses resumably with no fold-derived effect, and the next \
-                 open repeats the barrier"
-            }
-            Self::AmbientHandleTerminates => {
-                "nothing to resume: the ambient handle closes and the kernel terminates the stub \
-                 or tree"
-            }
-            Self::ReaperSettlesGroup => {
-                "nothing to resume: the reaper settles the group while holding its cleanup hold"
-            }
-            Self::RefuseUnspawned => {
-                "nothing to resume: the write command refuses before the ambient join, and no \
-                 process was spawned"
-            }
-            Self::RepeatProbe => {
-                "nothing to resume: the momentary hold was given back before the command \
-                 returned, and the probe is repeated"
-            }
-        }
-    }
-}
-
-impl fmt::Display for ResumeAction {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.text())
-    }
 }
 
 /// The residue and recovery semantics of one `(site, phase)` — the whole of

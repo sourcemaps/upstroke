@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use self::checks::check_review_efforts;
 use self::prompt::{REASK_PROMPT, materialize_prompt};
 use crate::agent::{AgentAdapter, TaskRun};
 use crate::catalog::{self, Family};
@@ -192,85 +193,8 @@ impl ReviewPlan {
         }
     }
 
-    fn self_review_risk(
-        &self,
-        plan: &Plan,
-        chains: &[ResolvedChain],
-    ) -> Option<SelfReviewRisk<'_>> {
-        let primary = self.primary.as_ref()?;
-        let mut at_risk: Vec<(String, Vec<String>)> = plan
-            .tasks
-            .iter()
-            .zip(chains)
-            .enumerate()
-            .filter_map(|(index, (task, chain))| {
-                if self
-                    .second_opinion
-                    .get(index)
-                    .and_then(Option::as_ref)
-                    .is_some()
-                {
-                    return None;
-                }
-                let mut matching_bindings: Vec<String> = chain
-                    .rungs
-                    .iter()
-                    .filter(|r| {
-                        catalog::same_underlying_model(
-                            &r.binding.agent,
-                            &r.binding.model,
-                            &primary.agent,
-                            &primary.model,
-                        )
-                    })
-                    .map(|r| format!("{}/{}", r.binding.agent, r.binding.model))
-                    .collect();
-                if matching_bindings.is_empty() {
-                    return None;
-                }
-                matching_bindings.sort();
-                matching_bindings.dedup();
-                Some((task.id.to_string(), matching_bindings))
-            })
-            .collect();
-        if at_risk.is_empty() {
-            return None;
-        }
-        at_risk.sort_by(|a, b| a.0.cmp(&b.0));
-        Some(SelfReviewRisk { primary, at_risk })
-    }
-
     pub fn passes_for(&self, index: usize, implementer: &PassBinding) -> Vec<ReviewPass> {
         passes_for(ReviewBindings::of_plan(self, index), implementer)
-    }
-}
-
-struct SelfReviewRisk<'a> {
-    primary: &'a PassBinding,
-    at_risk: Vec<(String, Vec<String>)>,
-}
-
-impl SelfReviewRisk<'_> {
-    fn self_review_exact_only(&self, primary_desc: &str) -> bool {
-        self.at_risk
-            .iter()
-            .all(|(_, bindings)| bindings.as_slice() == [primary_desc])
-    }
-
-    fn self_review_task_ids(&self) -> String {
-        self.at_risk
-            .iter()
-            .map(|(id, _)| id.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-
-    fn self_review_entries(&self) -> String {
-        self.at_risk
-            .iter()
-            .map(|(id, bindings)| format!("{id} (via {})", bindings.join(", ")))
-            .collect::<Vec<_>>()
-            .join(", ")
     }
 }
 
@@ -485,46 +409,6 @@ pub fn plan_for(
         }
     }
     Ok(resolved)
-}
-
-fn check_review_efforts(
-    plan: &Plan,
-    chains: &[ResolvedChain],
-    reviews: &ReviewPlan,
-    effort: Effort,
-) -> Result<(), UpstrokeError> {
-    if let Some(primary) = &reviews.primary {
-        check_review_effort("the `primary` review role", primary, effort)?;
-    }
-    if let Some(alternative) = &reviews.alternative {
-        // `passes_for` turns to the alternative only where the primary would review its own work.
-        if reviews.self_review_risk(plan, chains).is_some() {
-            check_review_effort("the `cross-family` review role", alternative, effort)?;
-        }
-    }
-    for (task, second) in plan.tasks.iter().zip(&reviews.second_opinion) {
-        let Some(second) = second else {
-            continue;
-        };
-        let role = format!("the `second-opinion` review role for task `{}`", task.id);
-        check_review_effort(&role, second, effort)?;
-    }
-    Ok(())
-}
-
-fn check_review_effort(
-    role: &str,
-    binding: &PassBinding,
-    effort: Effort,
-) -> Result<(), UpstrokeError> {
-    if binding.agent != crate::agent::antigravity::ADAPTER_ID {
-        return Ok(());
-    }
-    crate::agent::antigravity::validate_effort(&binding.model, Some(effort)).map_err(|refusal| {
-        UpstrokeError::Refused {
-            message: format!("{role} cannot run: {refusal}"),
-        }
-    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1137,6 +1021,7 @@ fn string_list(value: Option<&Value>) -> Vec<String> {
     }
 }
 
+mod checks;
 mod prompt;
 
 #[cfg(test)]

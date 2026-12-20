@@ -322,7 +322,7 @@ fn class_of<T>(observed: Observed<T>) -> RunDirClass {
 /// as one answer. That is what `startup_census`'s "anything else" licenses, and
 /// the paragraphs below say what the census then does with it, but the *reason*
 /// is lost at this return and no caller can recover it. Giving the census
-/// report a reason is `SWEEP-CLASSIFY-010`, a deferred row against
+/// report a reason is `SWEEP-CLASSIFY-010`, recorded at `c1931863` against
 /// `src/engine/topology/startup.rs`.
 ///
 /// **What has moved out of that set is the read that did not finish.** An
@@ -506,7 +506,7 @@ pub(super) fn first_line(file: &mut File) -> Observed<Vec<u8>> {
 /// the length of the log's first line, and a census of a directory holding a
 /// hostile one pays it. Bounding that is a decision about what the census may
 /// spend rather than about what a first line is, so it is `SWEEP-CLASSIFY-012`,
-/// a deferred row, rather than a bound invented here.
+/// recorded at `c1931863`, rather than a bound invented here.
 ///
 /// **Two reads, and the second is not assumed to agree with the first.** The
 /// scan finds an offset in constant memory and then the line is re-read from

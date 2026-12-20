@@ -75,31 +75,9 @@ struct Chain {
     attempts_per: u32,
 }
 
-#[derive(Serialize)]
-struct Review {
-    pass: String,
-    adapter_id: String,
-    adapter_cli_version: Option<String>,
-    model: String,
-    effort: Option<&'static str>,
-    pool: Option<String>,
-    cost_usd: Option<f64>,
-    outcome: &'static str,
-}
-
 pub struct Loaded {
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
-}
-
-#[derive(Serialize)]
-struct ExportUsage {
-    input_tokens: Option<u64>,
-    output_tokens: Option<u64>,
-    cache_creation_input_tokens: Option<u64>,
-    cache_read_input_tokens: Option<u64>,
-    num_turns: Option<u32>,
-    reasoning_output_tokens: Option<u64>,
 }
 
 type AttemptKey = (String, u32, u32);
@@ -109,7 +87,7 @@ mod schema_3;
 mod schema_4;
 mod snapshot;
 
-use format::{bad_join, invalid, key_text, tier, validate_timestamp};
+use format::{ExportUsage, Review, bad_join, invalid, key_text, tier, validate_timestamp};
 use schema_3::{
     RunContext, Settlement, SettlementKind, build_row, settlements, unique_chains, unique_tasks,
 };
