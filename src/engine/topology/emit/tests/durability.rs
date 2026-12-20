@@ -517,11 +517,17 @@ pub(super) fn run_append_error_with_failed_prefix_sync_reports_undetermined_with
         after[before.len()..].len(),
         "arithmetic sanity for the slice below"
     );
-    assert!(after[before.len()..].ends_with(b"\n"));
+    let appended = &after[before.len()..];
+    assert!(appended.ends_with(b"\n"));
+    assert_eq!(
+        appended.iter().filter(|&&byte| byte == b'\n').count(),
+        1,
+        "expected exactly one appended line"
+    );
     assert_eq!(
         after
             .windows(after.len() - before.len())
-            .filter(|w| *w == &after[before.len()..])
+            .filter(|w| *w == appended)
             .count(),
         1,
         "the append was retried"
