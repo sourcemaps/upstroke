@@ -905,3 +905,294 @@ fn report_budgeted_alias_hold_moves_the_fingerprint() {
         "snapshot generations and calibration pool fingerprint differ; using capacity priors";
     assert!(rendered.contains(note), "{rendered}");
 }
+
+fn report_budget(kind: PoolKind, agent: &str, name: &str) -> calibrate::PoolSpec {
+    calibrate::PoolSpec {
+        name: name.to_owned(),
+        agent: agent.to_owned(),
+        kind,
+        profile: None,
+        reserve_bp: 2_000,
+        monthly_allowance_micros: Some(100_000_000),
+        monthly_spent_micros: None,
+        usable: true,
+        held: false,
+    }
+}
+
+fn write_monthly_observation(root: &std::path::Path, age: u64, used: f64) {
+    use crate::workspace_manager::fixture::write_file;
+    let dir = usage::store_dir(&root.join("machine"));
+    let stored = usage::UsageReport {
+        pool: "monthly".to_owned(),
+        provider: "anthropic-cost".to_owned(),
+        account: None,
+        token_env: Some("TEST_USAGE_KEY".to_owned()),
+        fetched_at: FIXTURE_NOW - age,
+        windows: vec![usage::UsageWindow {
+            label: "month".to_owned(),
+            used,
+            resets_at: None,
+        }],
+    };
+    write_file(
+        &usage::report_path(&dir, "monthly"),
+        stored.encode().expect("stored reading").as_bytes(),
+    );
+}
+
+#[test]
+fn report_excludes_missing_or_expired_monthly_spend_but_counts_measured_zero() {
+    use crate::workspace_manager::fixture::scratch;
+    for kind in [PoolKind::Credits, PoolKind::ApiKey] {
+        let tree = scratch("capacity-monthly-coverage");
+        let extra = format!(
+            r#"[pools.monthly]
+kind = "{kind}"
+agent = "claude-code"
+monthly_allowance = 100
+usage_provider = "anthropic-cost"
+usage_token_env = "TEST_USAGE_KEY"
+"#
+        );
+        let spec = report_budget(kind, "claude-code", "monthly");
+        let (opts, path, mut windows, mut specs) =
+            pooled_capacity_files(tree.path(), &extra, vec![spec]);
+        let mut subscription = None;
+        for (observation, expected_spend) in [
+            (None, None),
+            (Some((900, 0.0)), Some(0)),
+            (Some((900, 100.0)), Some(100_000_000)),
+            (Some((901, 0.0)), None),
+        ] {
+            if let Some((age, used)) = observation {
+                write_monthly_observation(tree.path(), age, used);
+            }
+            // Matching the stamped fingerprint checks the projected amount down to a micro-dollar.
+            let spec = specs
+                .iter_mut()
+                .find(|spec| spec.name == "monthly")
+                .expect("monthly budget");
+            spec.monthly_spent_micros = expected_spend;
+            windows.pools_sha256 = Some(calibrate::pools_fingerprint_sha256(&specs));
+            write_windows(&path, &windows);
+            let mut view = report(&opts, &NoAdapters).expect("capacity report");
+            let pooled = view.pooled.as_ref().expect("monthly fingerprint");
+            assert!(pooled.has_live_windows);
+            let known = expected_spend.is_some();
+            let coverage = calibrate::CoverageSummary {
+                subscription_windows: 2,
+                exact: usize::from(known),
+                missing: usize::from(!known),
+                ..Default::default()
+            };
+            assert_eq!(pooled.coverage, coverage, "{kind} {observation:?}");
+            let independent = *codex_slot_standing(&view);
+            assert_eq!(*subscription.get_or_insert(independent), independent);
+            let monthly = pooled
+                .models
+                .iter()
+                .find(|row| row.model == "claude-opus-5-5")
+                .expect("monthly model")
+                .standing;
+            assert_eq!(monthly.burst, calibrate::BurstReadiness::default());
+            assert_eq!(
+                monthly
+                    .budget
+                    .map(|budget| (budget.used_bp, budget.open_bp)),
+                expected_spend.map(|spent| if spent == 0 { (0, 8_000) } else { (10_000, 0) })
+            );
+            let concise = view.render();
+            assert_eq!(concise.contains("claude-opus-5-5:"), known, "{concise}");
+            assert_eq!(concise.contains("excluded 1 missing"), !known, "{concise}");
+            view.verbose = true;
+            let verbose = view.render();
+            assert_eq!(
+                verbose.contains("monthly: unknown [unknown]"),
+                !known,
+                "{verbose}"
+            );
+            assert_eq!(
+                verbose.contains("names no reset"),
+                observation.is_some() && !known,
+                "{verbose}"
+            );
+            assert_eq!(view.gathered.reported.contains_key("monthly"), known);
+        }
+    }
+}
+
+#[test]
+fn report_keeps_the_alias_signal_past_reset_until_service_without_inventing_spend() {
+    use crate::workspace_manager::fixture::{scratch, write_file};
+    let tree = scratch("capacity-alias-reset");
+    let extra = r#"[pools.codex-api]
+kind = "api-key"
+agent = "codex"
+monthly_allowance = 100
+"#;
+    let alias = report_budget(PoolKind::ApiKey, "codex", "codex-api");
+    let (mut opts, path, mut windows, mut specs) =
+        pooled_capacity_files(tree.path(), extra, vec![alias]);
+    let default = windows
+        .pools
+        .iter_mut()
+        .find(|row| row.pool == "codex-pro")
+        .expect("default subscription");
+    let short = default
+        .windows
+        .iter_mut()
+        .find(|row| row.period == calibrate::BucketPeriod::FiveHour)
+        .expect("short window");
+    short.used_bp = Some(2_500);
+    write_windows(&path, &windows);
+    let load = |opts: &CapacityOptions| report(opts, &NoAdapters).expect("capacity report");
+    let first = load(&opts);
+    let baseline = *codex_slot_standing(&first);
+    assert_eq!(baseline.burst.ready_accounts, 2);
+    assert_eq!(baseline.burst.total_accounts, 2);
+    assert_eq!(
+        baseline.coverage,
+        calibrate::CoverageSummary {
+            subscription_windows: 2,
+            ..Default::default()
+        }
+    );
+
+    let log_path =
+        crate::rundir::public_dir(&opts.repo_root, LEGACY_RUN).join(crate::rundir::EVENT_LOG);
+    let mut log = legacy_line(&Event {
+        ts: STAMPED_AT.to_owned(),
+        ..legacy_run_started(LEGACY_RUN)
+    });
+    let reset = FIXTURE_NOW + 1;
+    log.extend(legacy_line(&Event {
+        ts: "2026-11-11T03:01:00Z".to_owned(),
+        body: EventBody::PoolExhausted {
+            task: "limited".to_owned(),
+            data: PoolExhausted {
+                pool: "codex-api".to_owned(),
+                agent: "codex".to_owned(),
+                reset_at: Some(crate::util::rfc3339_utc(reset)),
+                detail: FIVE_HOUR_LIMIT.to_owned(),
+            },
+        },
+    }));
+    write_file(&log_path, &log);
+    let stamp = |windows: &mut calibrate::WindowsSnapshot,
+                 specs: &mut [calibrate::PoolSpec],
+                 held: bool| {
+        let alias = specs
+            .iter_mut()
+            .find(|spec| spec.name == "codex-api")
+            .expect("budget alias");
+        alias.held = held;
+        alias.monthly_spent_micros = if held {
+            alias.monthly_allowance_micros
+        } else {
+            None
+        };
+        windows.pools_sha256 = Some(calibrate::pools_fingerprint_sha256(specs));
+        write_windows(&path, windows);
+    };
+    stamp(&mut windows, &mut specs, true);
+    for now in [reset - 1, reset, reset + 1] {
+        opts.now_unix = Some(now);
+        let mut held = load(&opts);
+        let slot = codex_slot_standing(&held);
+        assert_eq!(slot.burst.ready_accounts, 1);
+        assert_eq!(slot.burst.total_accounts, 2);
+        assert_eq!(slot.coverage, baseline.coverage);
+        let budget = slot.budget.expect("weekly budget");
+        assert!(budget.open_bp > 0);
+        assert!(budget.open_bp < baseline.budget.expect("initial budget").open_bp);
+        held.verbose = true;
+        let text = held.render();
+        assert!(text.contains("codex-api: exhausted [signal]"), "{text}");
+    }
+
+    // Later service retires the refusal. An unpriced attempt supplies no monthly amount.
+    log.extend(legacy_line(&Event {
+        ts: crate::util::rfc3339_utc(reset + 1),
+        body: EventBody::AttemptFinished {
+            task: "served".to_owned(),
+            attempt: 1,
+            rung: 0,
+            profile: "p".to_owned(),
+            parking: None,
+            transition: None,
+            prepared_commit: None,
+            data: Box::new(settled(Some("codex-api"), Vec::new())),
+        },
+    }));
+    write_file(&log_path, &log);
+    assert!(load(&opts).pooled.is_none());
+    stamp(&mut windows, &mut specs, false);
+    let mut restored = load(&opts);
+    assert_eq!(*codex_slot_standing(&restored), baseline);
+    restored.verbose = true;
+    let text = restored.render();
+    assert!(text.contains("codex-api: unknown [unknown]"), "{text}");
+}
+
+#[test]
+fn report_counts_a_measured_alias_once_without_filling_in_unknown_spend() {
+    let tree = crate::workspace_manager::fixture::scratch("capacity-monthly-alias");
+    let extra = r#"[pools.monthly]
+kind = "api-key"
+agent = "claude-code"
+monthly_allowance = 100
+usage_provider = "anthropic-cost"
+usage_token_env = "TEST_USAGE_KEY"
+
+[pools.unseen]
+kind = "credits"
+agent = "claude-code"
+monthly_allowance = 100
+
+[pools.other]
+kind = "credits"
+agent = "claude-code"
+profile = "other"
+monthly_allowance = 100
+"#;
+    let mut measured = report_budget(PoolKind::ApiKey, "claude-code", "monthly");
+    measured.monthly_spent_micros = Some(40_000_000);
+    let unseen = report_budget(PoolKind::Credits, "claude-code", "unseen");
+    let mut other = report_budget(PoolKind::Credits, "claude-code", "other");
+    other.profile = Some("other".to_owned());
+    let (opts, path, windows, _) =
+        pooled_capacity_files(tree.path(), extra, vec![measured, unseen, other]);
+    write_windows(&path, &windows);
+    write_monthly_observation(tree.path(), 60, 40.0);
+    let mut view = report(&opts, &NoAdapters).expect("capacity report");
+    let pooled = view.pooled.as_ref().expect("alias fingerprint");
+    assert_eq!(
+        pooled.coverage,
+        calibrate::CoverageSummary {
+            subscription_windows: 2,
+            exact: 1,
+            missing: 1,
+            ..Default::default()
+        }
+    );
+    let row = pooled
+        .models
+        .iter()
+        .find(|row| row.model == "claude-opus-5-5")
+        .expect("monthly model");
+    let budget = row.standing.budget.expect("known budget");
+    assert_eq!(
+        (budget.used_bp, budget.open_bp, budget.held_bp),
+        (4_000, 4_000, 2_000)
+    );
+    assert_eq!(row.standing.burst, calibrate::BurstReadiness::default());
+    view.verbose = true;
+    let text = view.render();
+    for pool in ["unseen", "other"] {
+        assert!(
+            text.contains(&format!("{pool}: unknown [unknown]")),
+            "{text}"
+        );
+    }
+}
