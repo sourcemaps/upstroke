@@ -24,7 +24,7 @@ Retirement does not establish a repair or resolve a pending decision. To recover
 record, substitute the ID or filename in either command.
 
 ```bash
-git grep -F -x 'id: <ID>' c1931863 -- findings/
+git grep -E '^id: <ID>$' c1931863 -- findings/
 git show c1931863:findings/<filename>
 ```
 
