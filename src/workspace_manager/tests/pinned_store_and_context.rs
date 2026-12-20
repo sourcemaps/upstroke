@@ -436,7 +436,7 @@ pub(super) fn assert_exchanged_target_refused(handed: &PinChild) {
     let moved = target.with_extension("moved-away");
     let mut hooks = SubstituteAtBefore {
         site: slot.remove_site(),
-        target: target.clone(),
+        target,
         moved: moved.clone(),
         victim: victim.clone(),
         file_link: false,
