@@ -66,6 +66,9 @@ use topology_public::{
     BorrowedTopologyStub, SharedTopologyStubs, TOPOLOGY_STUB, TOPOLOGY_STUB_EDIT,
     TOPOLOGY_STUB_REVIEW, TopologyStub, assert_merged_on_the_integration_branch,
 };
+use topology_status::{
+    IncludeState, PrivateEntry, every_ref, moved_entries, put_include, snapshot_under,
+};
 
 // Thin test-only effect wrappers owned by this allowlisted legacy test root so
 // every extracted child module under `src/engine/tests/` enforces
@@ -2084,14 +2087,6 @@ fn the_container_runtime_seam_observes_only_while_armed_and_only_on_its_own_thre
     );
 }
 
-/// What one path under a private root is: its kind, its permission bits and its bytes or target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum PrivateEntry {
-    Directory { mode: u32 },
-    File { mode: u32, bytes: Vec<u8> },
-    Link { target: PathBuf },
-}
-
 /// Everything persistent under `root`, the root itself included, by path relative to it.
 fn private_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, PrivateEntry> {
     snapshot_under(root, false, "")
@@ -2102,139 +2097,6 @@ fn private_snapshot_in(
     case: &str,
 ) -> std::collections::BTreeMap<PathBuf, PrivateEntry> {
     snapshot_under(root, false, case)
-}
-
-fn snapshot_under(
-    top: &Path,
-    outside_git: bool,
-    case: &str,
-) -> std::collections::BTreeMap<PathBuf, PrivateEntry> {
-    fn mode(metadata: &fs::Metadata) -> u32 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            metadata.permissions().mode()
-        }
-        #[cfg(not(unix))]
-        {
-            u32::from(metadata.permissions().readonly())
-        }
-    }
-    let at = if case.is_empty() {
-        String::new()
-    } else {
-        format!("{case}: ")
-    };
-    let failed = |what: &str, path: &Path, error: &std::io::Error| {
-        format!(
-            "{at}the snapshot of {}: {what} {}: {error}",
-            top.display(),
-            path.display()
-        )
-    };
-    let mut entries = std::collections::BTreeMap::new();
-    let first = fs::symlink_metadata(top)
-        .unwrap_or_else(|error| panic!("{}", failed("the metadata of", top, &error)));
-    entries.insert(
-        PathBuf::new(),
-        PrivateEntry::Directory { mode: mode(&first) },
-    );
-    let mut pending = vec![top.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let listed = fs::read_dir(&directory)
-            .unwrap_or_else(|error| panic!("{}", failed("listing", &directory, &error)));
-        for entry in listed {
-            let path = entry
-                .unwrap_or_else(|error| panic!("{}", failed("an entry of", &directory, &error)))
-                .path();
-            let relative = path
-                .strip_prefix(top)
-                .expect("under the snapshot's top")
-                .to_path_buf();
-            if outside_git && relative == Path::new(".git") {
-                continue;
-            }
-            let metadata = fs::symlink_metadata(&path)
-                .unwrap_or_else(|error| panic!("{}", failed("the metadata of", &path, &error)));
-            let found = if metadata.file_type().is_symlink() {
-                PrivateEntry::Link {
-                    target: fs::read_link(&path).unwrap_or_else(|error| {
-                        panic!("{}", failed("the target of", &path, &error))
-                    }),
-                }
-            } else if metadata.is_dir() {
-                pending.push(path.clone());
-                PrivateEntry::Directory {
-                    mode: mode(&metadata),
-                }
-            } else {
-                PrivateEntry::File {
-                    mode: mode(&metadata),
-                    bytes: fs::read(&path)
-                        .unwrap_or_else(|error| panic!("{}", failed("reading", &path, &error))),
-                }
-            };
-            entries.insert(relative, found);
-        }
-    }
-    entries
-}
-
-/// The paths whose entry differs between two snapshots, each with how, and never its bytes.
-fn moved_entries(
-    before: &std::collections::BTreeMap<PathBuf, PrivateEntry>,
-    after: &std::collections::BTreeMap<PathBuf, PrivateEntry>,
-) -> Vec<String> {
-    let mut moved = Vec::new();
-    for (path, entry) in after {
-        match before.get(path) {
-            None => moved.push(format!("created {}", path.display())),
-            Some(earlier) if earlier != entry => moved.push(format!("changed {}", path.display())),
-            Some(_) => {}
-        }
-    }
-    for path in before.keys().filter(|path| !after.contains_key(*path)) {
-        moved.push(format!("removed {}", path.display()));
-    }
-    moved
-}
-
-fn every_ref(repo: &Path) -> String {
-    git_in(repo, &["for-each-ref", "--format=%(refname) %(objectname)"])
-}
-
-#[derive(Debug, Clone, Copy)]
-enum IncludeState {
-    Absent,
-    Changed,
-}
-
-/// Leaves `root`'s include absent — its whole `git` directory gone — or holding other bytes in
-/// a directory a writer would tighten, so that publishing it is visible in every path, byte and
-/// mode it touches.
-fn put_include(root: &Path, state: IncludeState) {
-    let directory = root.join("git");
-    match state {
-        IncludeState::Absent => {
-            if directory.exists() {
-                fs::remove_dir_all(&directory).expect("the include's directory, removed");
-            }
-        }
-        IncludeState::Changed => {
-            fs::create_dir_all(&directory).expect("the include's directory");
-            fs::write(
-                directory.join("recorded-objects.gitconfig"),
-                "[core]\n\tuseReplaceRefs = true\n",
-            )
-            .expect("an include holding other bytes");
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))
-                    .expect("a directory the include's writer would tighten");
-            }
-        }
-    }
 }
 
 /// Runs [`recorded_shell_helper`] in a process of its own whose `PATH` starts with `shells`.
