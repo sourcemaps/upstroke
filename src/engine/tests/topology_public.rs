@@ -19,6 +19,171 @@ mod resume_refusals_and_proofs;
 #[cfg(test)]
 mod signal_recovery;
 
+// ===========================================================================
+// PR12: a schema-4 run through the public entry points
+// ===========================================================================
+//
+// The stub agent is a real CLI as far as the runner is concerned: every probe,
+// worker and reviewer is a native-shell process the production `HostRunner`
+// starts in the run's own worktrees. Nothing here replaces the runner, the
+// workspace manager, the loop or the event log.
+
+pub(super) const TOPOLOGY_STUB: &str = "claude-code";
+pub(super) const TOPOLOGY_STUB_REVIEW: &str = "UPSTROKE-TOPOLOGY-STUB-REVIEW";
+const TOPOLOGY_STUB_VERDICT: &str = "```json\n{\"pass\": true, \"reasons\": [\"meets the \
+                                     acceptance criteria\"], \"required_changes\": []}\n```";
+const TOPOLOGY_STUB_QUESTION: &str =
+    "UPSTROKE-QUESTION: which of the two widget formats does the spec mean?";
+const TOPOLOGY_STUB_ASKS: &str = "UPSTROKE-TOPOLOGY-STUB-ASKS";
+/// The worker's edit: one line appended to `agent-output.txt`, spelled so that
+/// both shells `shell_spec` picks run it alike, `cmd /C` on Windows and `sh -c`
+/// elsewhere (`gates::ShellKind::native`). `echo` is a builtin of both and `>>`
+/// appends in both; with no space before `>>`, `cmd` writes no trailing blank.
+/// `cmd` ends the line with CRLF and `sh` with LF, and every assertion over the
+/// file reads it by content. The `printf '…\n'` spelling this replaces was a
+/// `sh` command: `cmd` does not quote with `'`, has no `printf` builtin, and
+/// opens a redirection's file before it looks the program up.
+pub(super) const TOPOLOGY_STUB_EDIT: &str = "echo edited by the topology stub>> agent-output.txt";
+
+pub(super) struct TopologyStub {
+    worker_script: String,
+    // Concurrent workers must consume each scripted question at most once.
+    questions_left: Mutex<usize>,
+}
+
+impl TopologyStub {
+    pub(super) fn new(worker_script: &str, questions: usize) -> Self {
+        Self {
+            worker_script: worker_script.to_owned(),
+            questions_left: Mutex::new(questions),
+        }
+    }
+}
+
+impl AgentAdapter for TopologyStub {
+    fn id(&self) -> &'static str {
+        TOPOLOGY_STUB
+    }
+
+    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
+        let request = crate::agent::probe_request(
+            TOPOLOGY_STUB,
+            shell_spec("exit 0"),
+            0,
+            Duration::from_secs(60),
+        )?;
+        let output = runner.run_blocking(&request)?;
+        if output.code != Some(0) {
+            return Err(UpstrokeError::Agent {
+                message: format!("the topology stub's probe exited {:?}", output.code),
+            });
+        }
+        Ok(Caps {
+            version: "0.0.0-topology-stub".to_owned(),
+            json_output: true,
+            session_resume: false,
+            cost_reporting: true,
+            read_only_mode: true,
+            acp: false,
+            model_list: false,
+        })
+    }
+
+    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
+        if run.profile.permissions == PermissionMode::ReadOnly {
+            return Ok(shell_spec(&format!("echo {TOPOLOGY_STUB_REVIEW}")));
+        }
+        Ok(shell_spec(&self.worker_script))
+    }
+
+    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
+        // Only a worker that exited cleanly completed, as a real adapter reads
+        // its end (`agent::claude`'s `parse_output`): a timeout is a timeout,
+        // and any other end is an agent error whose stderr the attempt reports.
+        // Read as `Completed`, a failed edit was reported as an empty diff.
+        if out.timed_out || out.output_limited || out.code != Some(0) {
+            return Ok(Outcome {
+                status: if out.timed_out {
+                    OutcomeStatus::Timeout
+                } else {
+                    OutcomeStatus::AgentError
+                },
+                diff: String::new(),
+                detail: None,
+                session_id: None,
+                usage: None,
+                cost_usd: Some(0.01),
+                transcript_path: PathBuf::new(),
+                duration: out.duration,
+            });
+        }
+        let detail = if out.stdout.contains(TOPOLOGY_STUB_REVIEW) {
+            TOPOLOGY_STUB_VERDICT
+        } else if out.stdout.contains(TOPOLOGY_STUB_ASKS) {
+            TOPOLOGY_STUB_QUESTION
+        } else {
+            let mut left = self
+                .questions_left
+                .lock()
+                .map_err(|_| UpstrokeError::Agent {
+                    message: "topology stub lock poisoned".to_owned(),
+                })?;
+            if *left > 0 {
+                *left -= 1;
+                TOPOLOGY_STUB_QUESTION
+            } else {
+                "done"
+            }
+        };
+        Ok(Outcome {
+            status: OutcomeStatus::Completed,
+            diff: String::new(),
+            detail: Some(detail.to_owned()),
+            session_id: None,
+            usage: None,
+            cost_usd: Some(0.01),
+            transcript_path: PathBuf::new(),
+            duration: out.duration,
+        })
+    }
+}
+
+/// The stub, shareable across the coordinator's pipeline threads.
+pub(super) struct SharedTopologyStubs(pub(super) std::sync::Arc<TopologyStub>);
+
+impl AdapterSource for SharedTopologyStubs {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
+    }
+
+    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
+        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
+    }
+}
+
+/// The same stub behind a source that cannot be shared: the step loop.
+pub(super) struct BorrowedTopologyStub<'a>(pub(super) &'a TopologyStub);
+
+impl AdapterSource for BorrowedTopologyStub<'_> {
+    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
+        (id == TOPOLOGY_STUB).then_some(self.0 as &dyn AgentAdapter)
+    }
+}
+
+pub(super) fn assert_merged_on_the_integration_branch(repo: &Path, report: &RunReport) {
+    let merged = git_in(
+        repo,
+        &[
+            "show",
+            &format!("refs/heads/{}:agent-output.txt", report.branch),
+        ],
+    );
+    assert!(
+        merged.contains("edited by the topology stub"),
+        "the integration branch holds the stub's edit: {merged}"
+    );
+}
+
 #[test]
 fn the_topology_stubs_edit_appends_one_line_per_run_under_the_native_shell() {
     entry_and_records::run_the_topology_stubs_edit_appends_one_line_per_run_under_the_native_shell(

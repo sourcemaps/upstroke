@@ -61,6 +61,11 @@ mod topology_public;
 mod topology_status;
 
 use kept_pin_capture::{after_capture_failed, kept_pins, status_of, warning_with};
+use topology_profiles::{BorrowedObserved, ESCALATES, ObservedStub, SharedObserved};
+use topology_public::{
+    BorrowedTopologyStub, SharedTopologyStubs, TOPOLOGY_STUB, TOPOLOGY_STUB_EDIT,
+    TOPOLOGY_STUB_REVIEW, TopologyStub, assert_merged_on_the_integration_branch,
+};
 
 // Thin test-only effect wrappers owned by this allowlisted legacy test root so
 // every extracted child module under `src/engine/tests/` enforces
@@ -2330,156 +2335,6 @@ fn link_the_registry_into(registry: &Path, repository: &Path, other: &Path) {
         .expect("the run's registry, a link into the other repository");
 }
 
-// ===========================================================================
-// PR12: a schema-4 run through the public entry points
-// ===========================================================================
-//
-// The stub agent is a real CLI as far as the runner is concerned: every probe,
-// worker and reviewer is a native-shell process the production `HostRunner`
-// starts in the run's own worktrees. Nothing here replaces the runner, the
-// workspace manager, the loop or the event log.
-
-const TOPOLOGY_STUB: &str = "claude-code";
-const TOPOLOGY_STUB_REVIEW: &str = "UPSTROKE-TOPOLOGY-STUB-REVIEW";
-const TOPOLOGY_STUB_VERDICT: &str = "```json\n{\"pass\": true, \"reasons\": [\"meets the \
-                                     acceptance criteria\"], \"required_changes\": []}\n```";
-const TOPOLOGY_STUB_QUESTION: &str =
-    "UPSTROKE-QUESTION: which of the two widget formats does the spec mean?";
-const TOPOLOGY_STUB_ASKS: &str = "UPSTROKE-TOPOLOGY-STUB-ASKS";
-/// The worker's edit: one line appended to `agent-output.txt`, spelled so that
-/// both shells `shell_spec` picks run it alike, `cmd /C` on Windows and `sh -c`
-/// elsewhere (`gates::ShellKind::native`). `echo` is a builtin of both and `>>`
-/// appends in both; with no space before `>>`, `cmd` writes no trailing blank.
-/// `cmd` ends the line with CRLF and `sh` with LF, and every assertion over the
-/// file reads it by content. The `printf '…\n'` spelling this replaces was a
-/// `sh` command: `cmd` does not quote with `'`, has no `printf` builtin, and
-/// opens a redirection's file before it looks the program up.
-const TOPOLOGY_STUB_EDIT: &str = "echo edited by the topology stub>> agent-output.txt";
-
-struct TopologyStub {
-    worker_script: String,
-    questions_left: Mutex<usize>,
-}
-
-impl TopologyStub {
-    fn new(worker_script: &str, questions: usize) -> Self {
-        Self {
-            worker_script: worker_script.to_owned(),
-            questions_left: Mutex::new(questions),
-        }
-    }
-}
-
-impl AgentAdapter for TopologyStub {
-    fn id(&self) -> &'static str {
-        TOPOLOGY_STUB
-    }
-
-    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
-        let request = crate::agent::probe_request(
-            TOPOLOGY_STUB,
-            shell_spec("exit 0"),
-            0,
-            Duration::from_secs(60),
-        )?;
-        let output = runner.run_blocking(&request)?;
-        if output.code != Some(0) {
-            return Err(UpstrokeError::Agent {
-                message: format!("the topology stub's probe exited {:?}", output.code),
-            });
-        }
-        Ok(Caps {
-            version: "0.0.0-topology-stub".to_owned(),
-            json_output: true,
-            session_resume: false,
-            cost_reporting: true,
-            read_only_mode: true,
-            acp: false,
-            model_list: false,
-        })
-    }
-
-    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
-        if run.profile.permissions == PermissionMode::ReadOnly {
-            return Ok(shell_spec(&format!("echo {TOPOLOGY_STUB_REVIEW}")));
-        }
-        Ok(shell_spec(&self.worker_script))
-    }
-
-    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
-        // Only a worker that exited cleanly completed, as a real adapter reads
-        // its end (`agent::claude`'s `parse_output`): a timeout is a timeout,
-        // and any other end is an agent error whose stderr the attempt reports.
-        // Read as `Completed`, a failed edit was reported as an empty diff.
-        if out.timed_out || out.output_limited || out.code != Some(0) {
-            return Ok(Outcome {
-                status: if out.timed_out {
-                    OutcomeStatus::Timeout
-                } else {
-                    OutcomeStatus::AgentError
-                },
-                diff: String::new(),
-                detail: None,
-                session_id: None,
-                usage: None,
-                cost_usd: Some(0.01),
-                transcript_path: PathBuf::new(),
-                duration: out.duration,
-            });
-        }
-        let detail = if out.stdout.contains(TOPOLOGY_STUB_REVIEW) {
-            TOPOLOGY_STUB_VERDICT
-        } else if out.stdout.contains(TOPOLOGY_STUB_ASKS) {
-            TOPOLOGY_STUB_QUESTION
-        } else {
-            let mut left = self
-                .questions_left
-                .lock()
-                .map_err(|_| UpstrokeError::Agent {
-                    message: "topology stub lock poisoned".to_owned(),
-                })?;
-            if *left > 0 {
-                *left -= 1;
-                TOPOLOGY_STUB_QUESTION
-            } else {
-                "done"
-            }
-        };
-        Ok(Outcome {
-            status: OutcomeStatus::Completed,
-            diff: String::new(),
-            detail: Some(detail.to_owned()),
-            session_id: None,
-            usage: None,
-            cost_usd: Some(0.01),
-            transcript_path: PathBuf::new(),
-            duration: out.duration,
-        })
-    }
-}
-
-/// The stub, shareable across the coordinator's pipeline threads.
-struct SharedTopologyStubs(std::sync::Arc<TopologyStub>);
-
-impl AdapterSource for SharedTopologyStubs {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
-    }
-
-    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
-        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
-    }
-}
-
-/// The same stub behind a source that cannot be shared: the step loop.
-struct BorrowedTopologyStub<'a>(&'a TopologyStub);
-
-impl AdapterSource for BorrowedTopologyStub<'_> {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == TOPOLOGY_STUB).then_some(self.0 as &dyn AgentAdapter)
-    }
-}
-
 fn topology_options(repo: &Path) -> RunOptions {
     let mut opts = options(repo);
     opts.legacy_writer = false;
@@ -2508,20 +2363,6 @@ fn first_line_of_the_log(repo: &Path, run_id: &str) -> serde_json::Value {
         .expect("the run's event log");
     serde_json::from_str(log.lines().next().expect("a committed first line"))
         .expect("the first line is an event")
-}
-
-fn assert_merged_on_the_integration_branch(repo: &Path, report: &RunReport) {
-    let merged = git_in(
-        repo,
-        &[
-            "show",
-            &format!("refs/heads/{}:agent-output.txt", report.branch),
-        ],
-    );
-    assert!(
-        merged.contains("edited by the topology stub"),
-        "the integration branch holds the stub's edit: {merged}"
-    );
 }
 
 /// Two tasks whose path hints are disjoint. Without hints each would take the
@@ -3081,117 +2922,6 @@ fn log_events(repo: &Path, run_id: &str) -> Vec<serde_json::Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("a committed event"))
         .collect()
-}
-
-/// The model the default bindings give the frontier tier (`catalog::example_binding`).
-const FRONTIER_MODEL: &str = "claude-opus-5";
-
-/// The mark a task's body carries to make its workers below the frontier end without an
-/// edit, so that its ladder must escalate onto the frontier.
-const ESCALATES: &str = "UPSTROKE-ESCALATES";
-
-/// A ladder from the mid tier onto the frontier for implementation tasks, an approval once the
-/// run has reported half a cent of spend, and nobody at a terminal.
-const SPEND_APPROVAL_CONFIG: &str = "[routing]\n\
-     implement = { chain = [\"mid\", \"frontier\"], attempts_per = 1 }\n\n\
-     [interaction]\nmode = \"never\"\nask_before = { frontier_escalation_over_usd = 0.005 }\n";
-
-/// What [`ObservedStub`] was asked to build.
-#[derive(Debug, Clone)]
-struct Built {
-    model: String,
-    reviewer: bool,
-    prompt: String,
-}
-
-/// The topology stub, recording every worker and reviewer it is asked to build: the model, whether
-/// it reviews, and the prompt it was handed. A worker below the frontier tier whose prompt
-/// carries [`ESCALATES`] ends without an edit.
-struct ObservedStub {
-    stub: TopologyStub,
-    built: Mutex<Vec<Built>>,
-}
-
-impl ObservedStub {
-    fn new(questions: usize) -> Self {
-        Self {
-            stub: TopologyStub::new(TOPOLOGY_STUB_EDIT, questions),
-            built: Mutex::new(Vec::new()),
-        }
-    }
-
-    fn built(&self) -> Vec<Built> {
-        self.built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// The model each worker ran on, in order.
-    fn workers(&self) -> Vec<String> {
-        self.built()
-            .into_iter()
-            .filter(|built| !built.reviewer)
-            .map(|built| built.model)
-            .collect()
-    }
-}
-
-impl AgentAdapter for ObservedStub {
-    fn id(&self) -> &'static str {
-        self.stub.id()
-    }
-
-    fn probe(&self, runner: &dyn crate::runner::Runner) -> Result<Caps, UpstrokeError> {
-        self.stub.probe(runner)
-    }
-
-    fn build(&self, run: &TaskRun) -> Result<CommandSpec, UpstrokeError> {
-        let reviewer = run.profile.permissions == PermissionMode::ReadOnly;
-        self.built
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(Built {
-                model: run.profile.model.clone(),
-                reviewer,
-                prompt: run.prompt.clone(),
-            });
-        if !reviewer && run.profile.model != FRONTIER_MODEL && run.prompt.contains(ESCALATES) {
-            return Ok(shell_spec("exit 0"));
-        }
-        self.stub.build(run)
-    }
-
-    fn parse(&self, out: &ProcessOutput) -> Result<Outcome, UpstrokeError> {
-        self.stub.parse(out)
-    }
-}
-
-/// [`ObservedStub`], shareable across the coordinator's pipeline threads.
-struct SharedObserved(std::sync::Arc<ObservedStub>);
-
-impl AdapterSource for SharedObserved {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == TOPOLOGY_STUB).then_some(&*self.0 as &dyn AgentAdapter)
-    }
-
-    fn shared(&self) -> Option<std::sync::Arc<dyn AdapterSource + Send + Sync>> {
-        Some(std::sync::Arc::new(Self(std::sync::Arc::clone(&self.0))))
-    }
-}
-
-/// [`ObservedStub`] behind a source that cannot be shared: the step loop.
-struct BorrowedObserved<'a>(&'a ObservedStub);
-
-impl AdapterSource for BorrowedObserved<'_> {
-    fn get(&self, id: &str) -> Option<&dyn AgentAdapter> {
-        (id == TOPOLOGY_STUB).then_some(self.0 as &dyn AgentAdapter)
-    }
-}
-
-/// One task whose ladder escalates from the mid tier onto the frontier.
-fn escalating_plan() -> String {
-    format!("## One\n<!-- upstroke: id=t1 kind=implement depends= -->\n{ESCALATES}\n")
 }
 
 #[cfg(unix)]
