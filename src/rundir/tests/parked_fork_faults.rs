@@ -187,6 +187,210 @@ fn a_liveness_observation_interrupted_for_the_whole_bound_fails_instead_of_answe
         "observe-a-parked-fork-whose-every-observation-is-interrupted",
     );
 }
+
+/// The body of
+/// `parked_fork_faults::a_release_whose_every_observation_is_interrupted_ends_at_its_bounds_and_says_the_child_is_uncollected`,
+/// in a process of its own
+/// (`release-a-parked-fork-whose-every-observation-is-interrupted`): its
+/// assertions are that test's, and a failed one fails this process, which the
+/// test reads.
+#[cfg(target_os = "linux")]
+pub(super) fn release_a_parked_fork_whose_every_observation_is_interrupted() {
+    use crate::workspace_manager::fixture::ParkedFork;
+    use std::os::fd::AsRawFd as _;
+
+    const BOUND: Duration = Duration::from_millis(100);
+    let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
+    let (answered, releasing) = on_a_thread_within(BOUND * 60, move || {
+        let anchor = File::open("/dev/null").expect("a descriptor for the fork to keep");
+        let parked = ParkedFork::holding(anchor.as_raw_fd()).reap_bound(BOUND);
+        pid_sender
+            .send(parked.pid())
+            .expect("the test waits for the pid");
+        refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
+        let started = Instant::now();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parked.release()));
+        (
+            unwound.map_err(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default()
+            }),
+            started.elapsed(),
+        )
+    });
+    let pid = pid_receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the fork was made and said which pid");
+    // The answer is checked before the join: a thread spinning under a policy
+    // that is its own for good cannot be unblocked, so a bound that ran out is
+    // this scenario's failure, and the thread is left to end with this
+    // process. The child does not end with it by itself -- a stopped child
+    // cannot read the EOF its parent's death gives it -- and it is the
+    // wrapper's kill of this process's group, made once this process has
+    // exited and before its collection, that ends it (`PR320-R5-MAIN-004`,
+    // `PR320-R5-REG-004`).
+    let (released, took) = answered.expect(
+        "the release returned within sixty times its reap bound; a release that makes an \
+         interrupted observation again inside itself is the defect this test holds",
+    );
+    releasing.join().expect("the releasing thread ends");
+    let message =
+        released.expect_err("a release that could not observe its child is a panic, not a status");
+    assert!(
+        message.contains(&format!(
+            "release the parked child {pid}: the parked child {pid} was sent SIGKILL at the end \
+             of {BOUND:?} and not collected within another {BOUND:?}; unobserved, the last \
+             observation answering: "
+        )) && message.contains("(os error 4)"),
+        "the panic names the pid, the signal sent, the second bound and the interruption: \
+         {message}"
+    );
+    assert!(
+        took >= BOUND * 2 && took < BOUND * 60,
+        "the release spent the reap bound, then the reap bound again after the kill, and \
+         returned: {took:?}"
+    );
+    let status = collect_child_within(pid, Duration::from_secs(5))
+        .expect("the child is this test's to collect once its owner gave up");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the child read its release and ended by itself, unseen by its owner: {status:?}"
+    );
+    assert!(is_reaped(pid), "and is collected now");
+}
+
+/// The body of
+/// `parked_fork_faults::dropping_a_parked_fork_whose_every_observation_is_interrupted_returns_within_its_bounds`,
+/// in a process of its own
+/// (`drop-a-stopped-parked-fork-whose-every-observation-is-interrupted`): its
+/// assertions are that test's, and a failed one fails this process, which the
+/// test reads.
+#[cfg(target_os = "linux")]
+pub(super) fn drop_a_stopped_parked_fork_whose_every_observation_is_interrupted() {
+    use crate::workspace_manager::fixture::ParkedFork;
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::ExitStatusExt as _;
+
+    const BOUND: Duration = Duration::from_millis(100);
+    let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
+    let (dropped, dropping) = on_a_thread_within(BOUND * 60, move || {
+        let anchor = File::open("/dev/null").expect("a descriptor for the fork to keep");
+        let parked = ParkedFork::holding(anchor.as_raw_fd()).reap_bound(BOUND);
+        stop_parked_child(parked.pid());
+        pid_sender
+            .send(parked.pid())
+            .expect("the test waits for the pid");
+        refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
+        let started = Instant::now();
+        drop(parked);
+        started.elapsed()
+    });
+    let pid = pid_receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the fork was made and said which pid");
+    // The answer is checked before the join: a thread spinning under a policy
+    // that is its own for good cannot be unblocked, so a bound that ran out is
+    // this scenario's failure, and the thread is left to end with this
+    // process. The child does not end with it by itself -- a stopped child
+    // cannot read the EOF its parent's death gives it -- and it is the
+    // wrapper's kill of this process's group, made once this process has
+    // exited and before its collection, that ends it (`PR320-R5-MAIN-004`,
+    // `PR320-R5-REG-004`).
+    let took = dropped.expect(
+        "the drop returned within sixty times its reap bound; a drop that makes an interrupted \
+         observation again inside itself is the defect this test holds",
+    );
+    dropping.join().expect("the dropping thread ends");
+    assert!(
+        took >= BOUND * 2 && took < BOUND * 60,
+        "the drop spent the reap bound, then the reap bound again after the kill, and returned: \
+         {took:?}"
+    );
+    let status = collect_child_within(pid, Duration::from_secs(5))
+        .expect("the killed child is this test's to collect once its owner gave up");
+    assert_eq!(
+        status.signal(),
+        Some(libc::SIGKILL),
+        "the child was killed at the end of the reap bound: {status:?}"
+    );
+    assert!(is_reaped(pid), "and is collected now");
+}
+
+/// The body of
+/// `parked_fork_faults::a_liveness_observation_interrupted_for_the_whole_bound_fails_instead_of_answering`,
+/// in a process of its own
+/// (`observe-a-parked-fork-whose-every-observation-is-interrupted`): its
+/// assertions are that test's, and a failed one fails this process, which the
+/// test reads.
+#[cfg(target_os = "linux")]
+pub(super) fn observe_a_parked_fork_whose_every_observation_is_interrupted() {
+    use crate::workspace_manager::fixture::ParkedFork;
+    use std::os::fd::AsRawFd as _;
+
+    const BOUND: Duration = Duration::from_millis(100);
+    let (pid_sender, pid_receiver) = std::sync::mpsc::channel();
+    let (answered, observing) = on_a_thread_within(BOUND * 60, move || {
+        let anchor = File::open("/dev/null").expect("a descriptor for the fork to keep");
+        let parked = ParkedFork::holding(anchor.as_raw_fd()).reap_bound(BOUND);
+        pid_sender
+            .send(parked.pid())
+            .expect("the test waits for the pid");
+        refuse_syscall_on_this_thread(libc::SYS_wait4, libc::EINTR);
+        let started = Instant::now();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| parked.is_alive()));
+        let took = started.elapsed();
+        drop(parked);
+        (
+            unwound.map_err(|payload| {
+                payload
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .unwrap_or_default()
+            }),
+            took,
+        )
+    });
+    let pid = pid_receiver
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the fork was made and said which pid");
+    // The answer is checked before the join: a thread spinning under a policy
+    // that is its own for good cannot be unblocked, so a bound that ran out is
+    // this scenario's failure, and the thread is left to end with this
+    // process. The child does not end with it by itself -- a stopped child
+    // cannot read the EOF its parent's death gives it -- and it is the
+    // wrapper's kill of this process's group, made once this process has
+    // exited and before its collection, that ends it (`PR320-R5-MAIN-004`,
+    // `PR320-R5-REG-004`).
+    let (answer, took) = answered.expect(
+        "the observation returned within sixty times its reap bound; one that makes an \
+         interrupted observation again forever is the defect this test holds",
+    );
+    observing.join().expect("the observing thread ends");
+    let message = answer
+        .expect_err("an observation interrupted for the whole bound is a failure, not an answer");
+    assert!(
+        message.contains(&format!(
+            "waitpid({pid}, WNOHANG) was interrupted at every observation for {BOUND:?}"
+        )) && message.contains("(os error 4)"),
+        "the panic names the pid, the bound and the interruption: {message}"
+    );
+    assert!(
+        took >= BOUND && took < BOUND * 60,
+        "the observation spent its bound and no more: {took:?}"
+    );
+    let status = collect_child_within(pid, Duration::from_secs(5))
+        .expect("the child is this test's to collect once its owner gave up");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the child read the release the drop wrote and ended by itself: {status:?}"
+    );
+    assert!(is_reaped(pid), "and is collected now");
+}
+
 /// Run `scenario` in a process of its own and hold it to having run to its
 /// end: exit 0, which the scenario's assertions give only when all of them
 /// held, and the wrapper's notes saying that the scenario's group was killed
