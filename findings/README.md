@@ -14,6 +14,20 @@ file.** This directory is the tracked open-finding queue
 and nothing else. An `ls` is the backlog to work and sweep, worst first, with nothing to run and
 nothing to filter.
 
+## Looking up the December 2026 retirement
+
+On 2026-12-20 the owner retired the 253 non-`security-trust` P3s at
+`c19318639b0d57eb6501765f727a3e6a8c653cee` as accepted risk under the one-time exception in
+`MAINTAINING.md` (*Tech debt sweeps*). The six security P3s stayed open. A retired ID or
+path in an older guard, test or sweep record refers to the evidence at that snapshot.
+Retirement does not establish a repair or resolve a pending decision. To recover the original
+record, substitute the ID or filename in either command.
+
+```bash
+git grep -E '^id: <ID>$' c1931863 -- findings/
+git show c1931863:findings/<filename>
+```
+
 ## Naming
 
 ```
