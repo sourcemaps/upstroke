@@ -955,22 +955,7 @@ fn a_full_id_of_the_wrong_object_type_is_refused_naming_the_type_its_role_requir
 
 #[test]
 fn changed_paths_decode_byte_wise_and_one_undecodable_path_is_repo_wide() {
-    // Hostile, and hostile in independent directions: order, case,
-    // separators inside a name, a multi-byte name, a name that is longer
-    // than any plausible buffer, and a leading-dot name. The status letters
-    // vary independently of the paths, so a decoder that ignored the status
-    // field and one that mis-read it are different observations.
-    let hostile: &[(&[u8], &[u8])] = &[
-        (b"M", b"src/Zebra/UBER.rs"),
-        (b"A", b"a b/c\td.rs"),
-        (b"D", b".hidden"),
-        (b"T", "docs/\u{fc}nicode.md".as_bytes()),
-        (
-            b"M",
-            b"a/very/deep/directory/chain/that/keeps/going/well/past/any/plausible/buffer/size/f.rs",
-        ),
-        (b"A", b"build.rs"),
-    ];
+    let hostile = hooks_and_worktree_helpers::HOSTILE_STATUS_PATHS;
     let mut bytes = Vec::new();
     for (status, path) in hostile {
         bytes.extend_from_slice(&status_record(status, &[path]));
@@ -1028,14 +1013,7 @@ fn changed_paths_decode_byte_wise_and_one_undecodable_path_is_repo_wide() {
 /// than produced by this decoder's inverse.
 #[test]
 fn both_endpoints_of_a_rename_or_copy_record_reach_the_region() {
-    let mut bytes = Vec::new();
-    bytes.extend_from_slice(&status_record(
-        b"R100",
-        &[b"src/auth.rs", b"archive/auth.rs"],
-    ));
-    bytes.extend_from_slice(&status_record(b"C75", &[b"src/lib.rs", b"src/copy.rs"]));
-    bytes.extend_from_slice(&status_record(b"A", &[b"src/added.rs"]));
-    bytes.extend_from_slice(&status_record(b"D", &[b"src/gone.rs"]));
+    let bytes = hooks_and_worktree_helpers::rename_and_copy_records();
 
     let decoded = decode_changed_paths(&bytes);
     let paths: Vec<&str> = decoded
@@ -1068,40 +1046,7 @@ fn both_endpoints_of_a_rename_or_copy_record_reach_the_region() {
 /// so that regression cannot produce a plausible short answer.
 #[test]
 fn an_unparsable_status_record_is_repo_wide_and_never_shorter() {
-    let cases: &[(&str, Vec<u8>)] = &[
-        ("--name-only output, where a path arrives as a status", {
-            let mut bytes = Vec::new();
-            for path in [b"archive/auth.rs".as_slice(), b"src/added.rs".as_slice()] {
-                bytes.extend_from_slice(path);
-                bytes.push(0);
-            }
-            bytes
-        }),
-        (
-            "a rename record with only one endpoint",
-            status_record(b"R100", &[b"src/auth.rs"]),
-        ),
-        (
-            "a status letter that is not one of Git's",
-            status_record(b"Z", &[b"src/auth.rs"]),
-        ),
-        (
-            "a single-endpoint letter carrying a score",
-            status_record(b"M50", &[b"src/auth.rs"]),
-        ),
-        (
-            "a rename letter carrying no score",
-            status_record(b"R", &[b"src/auth.rs", b"archive/auth.rs"]),
-        ),
-        (
-            "a rename score that is not a number",
-            status_record(b"Rxx", &[b"src/auth.rs", b"archive/auth.rs"]),
-        ),
-        (
-            "a status field that does not decode",
-            status_record(b"\xff", &[b"src/auth.rs"]),
-        ),
-    ];
+    let cases: &[(&str, Vec<u8>)] = &hooks_and_worktree_helpers::unparsable_status_records();
     for (name, bytes) in cases {
         assert!(
             decode_changed_paths(bytes).is_repo_wide(),

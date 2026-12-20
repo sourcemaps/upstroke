@@ -729,6 +729,72 @@ pub(super) fn status_record(status: &[u8], paths: &[&[u8]]) -> Vec<u8> {
     bytes
 }
 
+// Hostile, and hostile in independent directions: order, case,
+// separators inside a name, a multi-byte name, a name that is longer
+// than any plausible buffer, and a leading-dot name. The status letters
+// vary independently of the paths, so a decoder that ignored the status
+// field and one that mis-read it are different observations.
+pub(super) const HOSTILE_STATUS_PATHS: &[(&[u8], &[u8])] = &[
+    (b"M", b"src/Zebra/UBER.rs"),
+    (b"A", b"a b/c\td.rs"),
+    (b"D", b".hidden"),
+    (b"T", "docs/\u{fc}nicode.md".as_bytes()),
+    (
+        b"M",
+        b"a/very/deep/directory/chain/that/keeps/going/well/past/any/plausible/buffer/size/f.rs",
+    ),
+    (b"A", b"build.rs"),
+];
+
+pub(super) fn rename_and_copy_records() -> Vec<u8> {
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&status_record(
+        b"R100",
+        &[b"src/auth.rs", b"archive/auth.rs"],
+    ));
+    bytes.extend_from_slice(&status_record(b"C75", &[b"src/lib.rs", b"src/copy.rs"]));
+    bytes.extend_from_slice(&status_record(b"A", &[b"src/added.rs"]));
+    bytes.extend_from_slice(&status_record(b"D", &[b"src/gone.rs"]));
+    bytes
+}
+
+pub(super) fn unparsable_status_records() -> [(&'static str, Vec<u8>); 7] {
+    [
+        ("--name-only output, where a path arrives as a status", {
+            let mut bytes = Vec::new();
+            for path in [b"archive/auth.rs".as_slice(), b"src/added.rs".as_slice()] {
+                bytes.extend_from_slice(path);
+                bytes.push(0);
+            }
+            bytes
+        }),
+        (
+            "a rename record with only one endpoint",
+            status_record(b"R100", &[b"src/auth.rs"]),
+        ),
+        (
+            "a status letter that is not one of Git's",
+            status_record(b"Z", &[b"src/auth.rs"]),
+        ),
+        (
+            "a single-endpoint letter carrying a score",
+            status_record(b"M50", &[b"src/auth.rs"]),
+        ),
+        (
+            "a rename letter carrying no score",
+            status_record(b"R", &[b"src/auth.rs", b"archive/auth.rs"]),
+        ),
+        (
+            "a rename score that is not a number",
+            status_record(b"Rxx", &[b"src/auth.rs", b"archive/auth.rs"]),
+        ),
+        (
+            "a status field that does not decode",
+            status_record(b"\xff", &[b"src/auth.rs"]),
+        ),
+    ]
+}
+
 /// A well-formed SHA-1 object id of an object no fixture has: it passes every
 /// argument check and then makes the Git child itself fail, which is the only
 /// way into a funnel body's failure path.

@@ -9,7 +9,6 @@ mod render;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use self::checks::{check_pin_adapters, check_worker_efforts};
 use crate::agent;
 use crate::capacity;
 use crate::config::{self, Config};
@@ -18,7 +17,7 @@ use crate::gates::{self, ShellGate};
 use crate::ir::Plan;
 use crate::plan::{self, Parsed};
 use crate::review;
-use crate::route::{self, ResolvedChain};
+use crate::route::ResolvedChain;
 
 #[derive(Debug, Clone)]
 pub struct ValidateOptions {
@@ -147,28 +146,10 @@ pub fn analyze_captured(
             Ok(config) => config,
             Err(error) => return Err(error.with_warnings(all_warnings)),
         };
-    if let Err(error) = graph::check_graph(&plan, &mut all_warnings) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let default_config_path = opts.config_root.join("upstroke.toml");
-    let config_path = opts.config_path.as_deref().unwrap_or(&default_config_path);
-    if let Err(error) = check_pin_adapters(&config.pins, builtin_adapter, config_path) {
-        return Err(error.with_warnings(all_warnings));
-    }
-    let chains: Vec<ResolvedChain> = plan
-        .tasks
-        .iter()
-        .map(|t| route::resolve(t, &config))
-        .collect();
-    let fresh = matches!(
-        opts.engine_limits,
-        config::EngineLimits::Fresh | config::EngineLimits::Topology
-    );
-    if fresh {
-        if let Err(error) = check_worker_efforts(&plan, &chains, &config) {
-            return Err(error.with_warnings(all_warnings));
-        }
-    }
+    let chains = match checks::validate_and_resolve(&plan, &config, opts, &mut all_warnings) {
+        Ok(chains) => chains,
+        Err(error) => return Err(error.with_warnings(all_warnings)),
+    };
     let gates_from_config = config.gates.is_some();
     let gates = match &config.gates {
         Some(configured) => configured
@@ -285,7 +266,9 @@ impl Report {
 
 #[cfg(test)]
 mod tests {
+    use super::checks::check_pin_adapters;
     use super::*;
+    use crate::route;
     use crate::rundir::scratch_tree::{ScratchTree, acquire};
     use std::env;
     use std::io;

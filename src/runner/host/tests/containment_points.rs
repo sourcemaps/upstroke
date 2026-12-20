@@ -338,6 +338,51 @@ pub(super) fn program_shapes(root: &Path, stdin: &[u8]) -> Vec<ProgramShape> {
     shapes
 }
 
+pub(super) fn assert_program_shapes(shapes: &[ProgramShape]) {
+    assert_eq!(
+        shapes.len(),
+        if cfg!(windows) { 5 } else { 4 },
+        "the program shapes this platform's production can produce"
+    );
+    let programs: BTreeSet<&str> = shapes
+        .iter()
+        .map(|shape| shape.command.program.as_str())
+        .collect();
+    assert_eq!(
+        programs.len(),
+        shapes.len(),
+        "two shapes share a program, so one of them proves nothing: {programs:?}"
+    );
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|shape| !Path::new(&shape.command.program).is_absolute())
+            .count(),
+        1,
+        "exactly one shape is a bare name the child's program search has to resolve"
+    );
+    assert_eq!(
+        shapes
+            .iter()
+            .filter(|shape| shape.command.program.contains(' '))
+            .count(),
+        1,
+        "exactly one shape's path needs quoting, so quoting and file kind are two \
+         fields and not one"
+    );
+    #[cfg(windows)]
+    {
+        let batch = |suffix: &str| {
+            shapes
+                .iter()
+                .filter(|shape| shape.command.program.to_ascii_lowercase().ends_with(suffix))
+                .count()
+        };
+        assert_eq!(batch(".cmd"), 2, "the npm shape, with and without a space");
+        assert_eq!(batch(".bat"), 1, "the other batch extension");
+    }
+}
+
 pub(super) const WORKER_STDIN: &str = "## Task one\n\nthe materialized worker prompt, delivered on \
                             stdin the way `AgentAdapter::stdin_payload` says\n";
 
@@ -383,6 +428,300 @@ pub(super) fn production_request(
     })
 }
 
+pub(super) fn assert_role_grid(requests: &[RunnerRequest]) {
+    assert_eq!(requests.len(), 5, "one request per role");
+
+    let labels: BTreeSet<String> = requests.iter().map(|r| r.role.label()).collect();
+    assert_eq!(labels.len(), 5, "five distinct roles: {labels:?}");
+    let bound = requests.iter().filter(|r| r.agent.is_some()).count();
+    assert_eq!(bound, 3, "the worker, the reviewer and the agent probe");
+    assert_eq!(requests.len() - bound, 2, "the gate and the shell probe");
+    for request in requests {
+        assert_eq!(
+            request.agent.is_some(),
+            request.role.is_slotted(),
+            "{}: R3 — \"agent slot + pool slot pair (worker, review, re-ask, agent probe) … \
+             the shell probe and gates are non-slotted\"",
+            request.role
+        );
+    }
+    let ids: BTreeSet<String> = requests.iter().map(|r| r.invocation.render()).collect();
+    assert_eq!(ids.len(), 5, "five distinct identities: {ids:?}");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.invocation.probe_target().is_some())
+            .count(),
+        2,
+        "both probes carry a probe identity"
+    );
+    let attempt_tokens: BTreeSet<&str> = ids
+        .iter()
+        .filter(|id| id.starts_with('k'))
+        .filter_map(|id| id.split('.').nth(3))
+        .collect();
+    assert_eq!(
+        attempt_tokens,
+        BTreeSet::from(["worker", "gate0", "review_pass0"]),
+        "the three in-attempt roles carry their own role token, not one shared identity"
+    );
+    let paired: BTreeSet<(String, bool, String)> = requests
+        .iter()
+        .map(|r| (r.role.label(), r.agent.is_some(), r.invocation.render()))
+        .collect();
+    assert_eq!(paired.len(), 5, "five distinct (role, binding, identity)");
+
+    let carrying_a_payload: BTreeSet<String> = requests
+        .iter()
+        .filter(|r| !r.command.stdin.is_empty())
+        .map(|r| r.role.label())
+        .collect();
+    assert_eq!(
+        carrying_a_payload,
+        BTreeSet::from(["implement".to_owned(), "review".to_owned()]),
+        "the roles whose adapter delivers a prompt on stdin"
+    );
+    let payloads: BTreeSet<&[u8]> = requests
+        .iter()
+        .map(|r| r.command.stdin.as_slice())
+        .collect();
+    assert_eq!(
+        payloads.len(),
+        3,
+        "empty, a worker prompt and a reviewer prompt — three distinct payloads, so a \
+         suppression keyed on the payload cannot be green in either direction"
+    );
+
+    let shell_program = native().spec(SHELL_PROBE_COMMAND).program;
+    let on_the_recorded_shell: BTreeSet<String> = requests
+        .iter()
+        .filter(|r| r.command.program == shell_program)
+        .map(|r| r.role.label())
+        .collect();
+    assert_eq!(
+        on_the_recorded_shell,
+        BTreeSet::from(["gate".to_owned(), "probe(shell)".to_owned()]),
+        "the two roles production runs on the recorded shell"
+    );
+    let programs: BTreeSet<&str> = requests
+        .iter()
+        .map(|r| r.command.program.as_str())
+        .collect();
+    assert_eq!(
+        programs.len(),
+        2,
+        "a shell and a CLI: {programs:?} — a grid whose every child was a shell proves \
+         nothing about the three roles that never run one"
+    );
+    let argv: BTreeSet<&[String]> = requests.iter().map(|r| r.command.args.as_slice()).collect();
+    assert_eq!(argv.len(), 2, "and two distinct argument vectors: {argv:?}");
+    for request in requests {
+        assert_eq!(
+            request.command.program != shell_program,
+            request.agent.is_some(),
+            "{}: a request runs a CLI without a binding, or is bound and runs a shell",
+            request.role
+        );
+    }
+    assert_ne!(
+        carrying_a_payload,
+        requests
+            .iter()
+            .filter(|r| r.agent.is_some())
+            .map(|r| r.role.label())
+            .collect::<BTreeSet<String>>(),
+        "the stdin payload and the agent binding partition the grid identically, so a \
+         suppression keyed on either would be indistinguishable"
+    );
+
+    let timeouts: BTreeSet<(String, Duration)> = requests
+        .iter()
+        .map(|r| (r.role.label(), r.timeout))
+        .collect();
+    assert_eq!(
+        timeouts,
+        BTreeSet::from([
+            ("probe(shell)".to_owned(), SHELL_PROBE_TIMEOUT),
+            ("probe(claude-code)".to_owned(), AGENT_PROBE_TIMEOUT),
+            (
+                "implement".to_owned(),
+                crate::engine::DEFAULT_ATTEMPT_TIMEOUT
+            ),
+            ("gate".to_owned(), crate::config::DEFAULT_GATE_TIMEOUT),
+            (
+                "review".to_owned(),
+                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT
+            ),
+        ]),
+        "each role carries the timeout production gives it"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.timeout)
+            .collect::<BTreeSet<Duration>>()
+            .len(),
+        5,
+        "five distinct timeouts, so a suppression keyed on one value cannot survive"
+    );
+
+    assert!(
+        requests.iter().all(|r| r.command.env.is_empty()),
+        "production composes an overlay now; the grid has to carry one too"
+    );
+
+    let workspaces: BTreeSet<&Path> = requests.iter().map(|r| r.workspace.as_path()).collect();
+    assert_eq!(
+        workspaces.len(),
+        2,
+        "the coordinator's directory and the worktree: {workspaces:?}"
+    );
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|r| r.workspace == crate::agent::probe_workspace())
+            .map(|r| r.role.label())
+            .collect::<BTreeSet<String>>(),
+        BTreeSet::from(["probe(claude-code)".to_owned()]),
+        "`probe_request` is the one builder that chooses its own workspace"
+    );
+    assert!(
+        requests.iter().all(|r| r.workspace.is_absolute()),
+        "every request's workspace is absolute — `HostRunner::run` clears the environment, \
+         so a drive-relative path would resolve against nothing"
+    );
+}
+
+pub(super) fn additional_invocation_cases(workspace: &Path) -> Vec<(&'static str, RunnerRequest)> {
+    let attempt = |role| InvocationId::legacy_attempt(TaskKey(0), AttemptNumber(1), role, 0);
+    let cases: Vec<(&str, RunnerRequest)> = vec![
+        (
+            "a review re-ask",
+            crate::runner::review_request(
+                agent_cli_command(REVIEW_STDIN.as_bytes()),
+                workspace.to_path_buf(),
+                fixture_agent(),
+                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
+                attempt(AttemptRole::ReviewReask(0)),
+            ),
+        ),
+        (
+            "the third review pass",
+            crate::runner::review_request(
+                agent_cli_command(REVIEW_STDIN.as_bytes()),
+                workspace.to_path_buf(),
+                fixture_agent(),
+                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
+                attempt(AttemptRole::ReviewPass(2)),
+            ),
+        ),
+        (
+            "the fourth gate of an attempt's gate list",
+            crate::runner::gate_request(
+                shell_command(),
+                workspace.to_path_buf(),
+                crate::config::DEFAULT_GATE_TIMEOUT,
+                attempt(AttemptRole::Gate(3)),
+            ),
+        ),
+        (
+            "an agent probe at the auth-status ordinal",
+            crate::agent::probe_request(
+                claude::ADAPTER_ID,
+                agent_cli_command(b""),
+                2,
+                AGENT_PROBE_TIMEOUT,
+            )
+            .expect("a shipped adapter id"),
+        ),
+    ];
+    let grid: BTreeSet<String> = ExecutionRole::all()
+        .iter()
+        .map(|role| {
+            production_request(role, workspace)
+                .unwrap_or_else(|error| panic!("{role}: {error}"))
+                .invocation
+                .render()
+        })
+        .collect();
+    let here: BTreeSet<String> = cases
+        .iter()
+        .map(|(_, request)| request.invocation.render())
+        .collect();
+    assert_eq!(here.len(), 4, "four distinct identities: {here:?}");
+    assert!(
+        here.is_disjoint(&grid),
+        "an identity the role grid already sends: {here:?} vs {grid:?}"
+    );
+    cases
+}
+
+pub(super) fn shipped_agent_bindings() -> Vec<&'static str> {
+    let roster: Vec<&str> = crate::agent::ADAPTERS
+        .iter()
+        .map(|adapter| adapter.id())
+        .collect();
+    assert_eq!(
+        roster.len(),
+        4,
+        "the shipped adapters, as the adapter registry lists them: {roster:?}"
+    );
+    assert!(
+        roster.contains(&claude::ADAPTER_ID),
+        "the grid's own id is in the roster, so this test is a superset of it"
+    );
+    roster
+}
+
+pub(super) fn shim_role_cases(shim: &str, workspace: &Path) -> Vec<(&'static str, RunnerRequest)> {
+    let cases: Vec<(&str, RunnerRequest)> = vec![
+        (
+            "implement",
+            crate::runner::worker_request(
+                agent_cli_command_at(shim, WORKER_STDIN.as_bytes()),
+                workspace.to_path_buf(),
+                fixture_agent(),
+                crate::engine::DEFAULT_ATTEMPT_TIMEOUT,
+                worker_invocation(),
+            ),
+        ),
+        (
+            "review",
+            crate::runner::review_request(
+                agent_cli_command_at(shim, REVIEW_STDIN.as_bytes()),
+                workspace.to_path_buf(),
+                fixture_agent(),
+                crate::config::DEFAULT_REVIEW_PASS_TIMEOUT,
+                review_invocation(),
+            ),
+        ),
+        (
+            "probe(claude-code)",
+            crate::agent::probe_request(
+                claude::ADAPTER_ID,
+                agent_cli_command_at(shim, b""),
+                0,
+                AGENT_PROBE_TIMEOUT,
+            )
+            .expect("a shipped adapter id"),
+        ),
+    ];
+    assert_eq!(
+        cases.len(),
+        ExecutionRole::all()
+            .iter()
+            .filter(|role| {
+                !matches!(
+                    role,
+                    ExecutionRole::Gate | ExecutionRole::Probe(ProbeTarget::Shell)
+                )
+            })
+            .count(),
+        "every role production runs on an agent CLI, and only those"
+    );
+    cases
+}
+
 pub(super) fn run_in_role(
     runner: &HostRunner,
     role: &ExecutionRole,
@@ -397,6 +736,9 @@ pub(super) fn run_in_role(
     Ok(())
 }
 
+// The runner owns the hooks. The test keeps a handle to read the same spawn's observations
+// after the call returns. Callbacks lock one record at a time. Tests that read two records
+// together lock the harness before the child list.
 pub(super) struct RoleWitness {
     pub(super) harness: Arc<Mutex<HookHarness>>,
     pub(super) order: Arc<Mutex<Vec<SubEffectPoint>>>,
