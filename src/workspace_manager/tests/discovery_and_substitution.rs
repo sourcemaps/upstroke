@@ -793,6 +793,68 @@ pub(super) const HOSTILE_SLOT_NAMES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The names of this module's `pub fn`s **spelt** `&self`, `slot: &Slot`, and
+/// `-> Result<` — matched in the source rather than listed, and matched by
+/// spelling rather than derived, which is the limit
+/// `every_slot_taking_primitive_refuses_a_hostile_slot_name` states in full.
+///
+/// `slot_path` and `intent_path` are deliberately not in this set: they
+/// return a `PathBuf` infallibly and are path arithmetic, which is why the
+/// predicate is "returns a `Result`" rather than "mentions a `Slot`".
+/// Associated constructors that do not take `&self` (such as
+/// `IntentRecord::new`, which validates its own `Slot`) are likewise excluded
+/// so the grid remains the set of `WorkspaceManager` primitives.
+pub(super) fn slot_taking_fallible_primitives() -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let mut seen_fns = 0_usize;
+    for (_, source) in this_modules_sources() {
+        let (file_names, file_seen) = slot_taking_fallible_primitives_in(&source);
+        names.extend(file_names);
+        seen_fns += file_seen;
+    }
+    // The domain, asserted rather than assumed: the scan read this module's
+    // signatures and not nothing.
+    assert!(
+        seen_fns > 30,
+        "the scan read this module's signatures rather than nothing: {seen_fns}"
+    );
+    names
+}
+
+/// The scan itself, over text rather than over a path, so
+/// [`refs_and_intents::the_slot_primitive_scan_reads_code_and_never_prose`] can inject a
+/// violation into it. Returns the names and how many `pub fn`s were examined.
+pub(super) fn slot_taking_fallible_primitives_in(source: &str) -> (BTreeSet<String>, usize) {
+    // **Comments and string literals blanked first** (§12: "a census of Rust
+    // structure blanks comments and string … literals before counting"; and
+    // `PR4-CENSUS-COMMENT-ORACLE`, the standing row for a census that counted
+    // a doc comment). Every needle here is code — `pub fn`, `slot: &Slot`,
+    // `-> Result<` — so a signature written inside a block comment or a raw
+    // string is prose and not a method of this module. The blanker is
+    // `crate::effects`', the one in the tree, which carries its own proof;
+    // this census does not write a second (`PR5D-VISIBILITY-CHECK-DUPLICATED`
+    // is the standing row for a parser written twice).
+    let blanked = crate::effects::blank_comments_and_strings(source);
+    let mut names = BTreeSet::new();
+    let mut seen_fns = 0_usize;
+    for chunk in blanked.split("\n    pub fn ").skip(1) {
+        seen_fns += 1;
+        let Some((signature, _)) = chunk.split_once('{') else {
+            continue;
+        };
+        let Some(name) = signature.split(['(', '<']).next() else {
+            continue;
+        };
+        if signature.contains("&self")
+            && signature.contains("slot: &Slot")
+            && signature.contains("-> Result<")
+        {
+            names.insert(name.to_owned());
+        }
+    }
+    (names, seen_fns)
+}
+
 type SlotCall<'a> = Box<dyn Fn(&Slot) -> Result<(), UpstrokeError> + 'a>;
 
 pub(super) fn slot_primitive_calls(fixture: &Fixture) -> Vec<(&'static str, SlotCall<'_>)> {
@@ -901,66 +963,4 @@ pub(super) fn slot_primitive_calls(fixture: &Fixture) -> Vec<(&'static str, Slot
             Box::new(move |slot| manager.kept_instances(&mut NoHooks, slot).map(drop)),
         ),
     ]
-}
-
-/// The names of this module's `pub fn`s **spelt** `&self`, `slot: &Slot`, and
-/// `-> Result<` — matched in the source rather than listed, and matched by
-/// spelling rather than derived, which is the limit
-/// `every_slot_taking_primitive_refuses_a_hostile_slot_name` states in full.
-///
-/// `slot_path` and `intent_path` are deliberately not in this set: they
-/// return a `PathBuf` infallibly and are path arithmetic, which is why the
-/// predicate is "returns a `Result`" rather than "mentions a `Slot`".
-/// Associated constructors that do not take `&self` (such as
-/// `IntentRecord::new`, which validates its own `Slot`) are likewise excluded
-/// so the grid remains the set of `WorkspaceManager` primitives.
-pub(super) fn slot_taking_fallible_primitives() -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
-    let mut seen_fns = 0_usize;
-    for (_, source) in this_modules_sources() {
-        let (file_names, file_seen) = slot_taking_fallible_primitives_in(&source);
-        names.extend(file_names);
-        seen_fns += file_seen;
-    }
-    // The domain, asserted rather than assumed: the scan read this module's
-    // signatures and not nothing.
-    assert!(
-        seen_fns > 30,
-        "the scan read this module's signatures rather than nothing: {seen_fns}"
-    );
-    names
-}
-
-/// The scan itself, over text rather than over a path, so
-/// [`refs_and_intents::the_slot_primitive_scan_reads_code_and_never_prose`] can inject a
-/// violation into it. Returns the names and how many `pub fn`s were examined.
-pub(super) fn slot_taking_fallible_primitives_in(source: &str) -> (BTreeSet<String>, usize) {
-    // **Comments and string literals blanked first** (§12: "a census of Rust
-    // structure blanks comments and string … literals before counting"; and
-    // `PR4-CENSUS-COMMENT-ORACLE`, the standing row for a census that counted
-    // a doc comment). Every needle here is code — `pub fn`, `slot: &Slot`,
-    // `-> Result<` — so a signature written inside a block comment or a raw
-    // string is prose and not a method of this module. The blanker is
-    // `crate::effects`', the one in the tree, which carries its own proof;
-    // this census does not write a second (`PR5D-VISIBILITY-CHECK-DUPLICATED`
-    // is the standing row for a parser written twice).
-    let blanked = crate::effects::blank_comments_and_strings(source);
-    let mut names = BTreeSet::new();
-    let mut seen_fns = 0_usize;
-    for chunk in blanked.split("\n    pub fn ").skip(1) {
-        seen_fns += 1;
-        let Some((signature, _)) = chunk.split_once('{') else {
-            continue;
-        };
-        let Some(name) = signature.split(['(', '<']).next() else {
-            continue;
-        };
-        if signature.contains("&self")
-            && signature.contains("slot: &Slot")
-            && signature.contains("-> Result<")
-        {
-            names.insert(name.to_owned());
-        }
-    }
-    (names, seen_fns)
 }
