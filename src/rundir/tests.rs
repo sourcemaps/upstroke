@@ -69,6 +69,8 @@ use locks_and_scratch::identity_of_the_descriptor;
 #[cfg(unix)]
 use locks_and_scratch::lease_released_within;
 #[cfg(unix)]
+use locks_and_scratch::read_the_wardens_word_within;
+#[cfg(unix)]
 use locks_and_scratch::sentinel_attribution;
 #[cfg(unix)]
 use locks_and_scratch::sentinel_closed_within;
@@ -5428,70 +5430,6 @@ fn spawn_a_warden(harness: &str) -> Result<std::process::Child, String> {
             Err(format!(
                 "{silence} (the warden was killed: {killed:?}; collected: {status:?})"
             ))
-        }
-    }
-}
-
-/// The warden's one line of word, `warden armed <group>` or `warden refused:
-/// <why>`, read from `words` -- whose reads each wait at most their timeout
-/// -- one read per turn, `deadline` looked at before every turn: before a
-/// word a read completed is accepted, as well as before another read is
-/// made. A read begun in time can return after the deadline, its timeout
-/// being the socket's and not the caller's, and a word it completed then
-/// came late and is refused, as a report complete only after its deadline
-/// is (`read_report_within_by`); before, the word was accepted first and the
-/// deadline looked at only before the next read (`PR320-R7-MAIN-001`,
-/// `PR320-R7-REG-001`,
-/// `a_warden_word_completed_after_the_deadline_on_a_real_socket_is_refused`).
-/// The lines libtest itself writes first are skipped.
-///
-/// # Errors
-///
-/// No word by the deadline -- none said, or one complete only after it --
-/// the warden's end closed with none, or a read that failed.
-#[cfg(unix)]
-fn read_the_wardens_word_within(
-    words: &mut impl std::io::Read,
-    deadline: Instant,
-) -> Result<String, String> {
-    let mut text = Vec::new();
-    let mut buffer = [0_u8; 256];
-    loop {
-        let word = String::from_utf8_lossy(&text)
-            .split_inclusive('\n')
-            .filter(|line| line.ends_with('\n'))
-            .find(|line| line.starts_with("warden "))
-            .map(|word| word.trim_end().to_owned());
-        if Instant::now() >= deadline {
-            return Err(match word {
-                Some(word) => {
-                    format!("the warden's word was complete only after its deadline: {word}")
-                }
-                None => format!(
-                    "the warden said nothing within {WARDEN_BOUND:?}: {}",
-                    String::from_utf8_lossy(&text)
-                ),
-            });
-        }
-        if let Some(word) = word {
-            return Ok(word);
-        }
-        match words.read(&mut buffer) {
-            Ok(0) => {
-                return Err(format!(
-                    "the warden closed its end unsaid: {}",
-                    String::from_utf8_lossy(&text)
-                ));
-            }
-            Ok(count) => text.extend_from_slice(buffer.get(..count).unwrap_or_default()),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock
-                        | std::io::ErrorKind::TimedOut
-                        | std::io::ErrorKind::Interrupted
-                ) => {}
-            Err(error) => return Err(format!("the warden's word could not be read: {error}")),
         }
     }
 }
