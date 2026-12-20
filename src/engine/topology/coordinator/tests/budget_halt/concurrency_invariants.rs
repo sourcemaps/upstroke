@@ -76,6 +76,39 @@ pub(super) fn concurrent_attempts_at_one_generation_and_attempt_use_distinct_sna
     assert!(wide.run.invocations_balance());
 }
 
+struct Folding {
+    inner: crate::engine::topology::seams::HarnessTopologyHooks,
+    states: Vec<(usize, Option<RunState>)>,
+}
+
+impl TopologyHooks for Folding {
+    fn effects(&mut self) -> &mut dyn crate::workspace_manager::EffectHooks {
+        self.inner.effects()
+    }
+
+    fn rundir(&mut self) -> &mut dyn crate::rundir::RunDirHooks {
+        self.inner.rundir()
+    }
+
+    fn events(&mut self) -> &mut dyn crate::events::log::EventHooks {
+        self.inner.events()
+    }
+
+    fn container(&mut self) -> &mut dyn crate::runner::container::ContainerHooks {
+        self.inner.container()
+    }
+
+    fn spawn(&mut self) -> &mut dyn crate::agent::proc::SpawnHooks {
+        self.inner.spawn()
+    }
+
+    fn folded(&mut self, fold: &TopologyFold, events: &[TopologyEvent]) {
+        self.inner.folded(fold, events);
+        // Each log prefix needs its own state for comparison with replay after the run.
+        self.states.push((events.len(), fold.state().cloned()));
+    }
+}
+
 pub(super) fn live_state_equals_replay_after_every_append_at_width_three() {
     let tasks = three();
     let runner = holding(&tasks, &[]);
