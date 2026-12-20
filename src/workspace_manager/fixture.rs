@@ -2531,7 +2531,7 @@ pub(crate) fn run_replacement_witness_child(test: &str) -> std::process::ExitSta
 /// round 4) — either via [`run_replacement_witness_child`]
 /// (`src/workspace_manager/tests/snapshots_and_diffs.rs`, `src/gates.rs`,
 /// `src/workspace.rs`, `src/engine/tests.rs`, `src/runner/host/tests.rs`) or
-/// directly (`src/workspace_manager/tests/staging_and_scrub.rs`,
+/// directly (`src/workspace_manager/tests/staging_and_scrub/git_environment.rs`,
 /// `src/engine/tests.rs`), with workspace-manager child helpers retained in
 /// `src/workspace_manager/tests.rs`. Rounds 1, 2 and 3 each shipped one witness
 /// that could pass without its fix, and each repair reached only the witness a
