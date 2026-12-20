@@ -107,12 +107,14 @@ type AttemptKey = (String, u32, u32);
 mod format;
 mod schema_3;
 mod schema_4;
+mod snapshot;
 
 use format::{bad_join, invalid, key_text, tier, validate_timestamp};
 use schema_3::{
     RunContext, Settlement, SettlementKind, build_row, settlements, unique_chains, unique_tasks,
 };
 use schema_4::schema_4_rows;
+use snapshot::{begin_snapshot, finish_snapshot};
 
 pub fn load(repo_root: &Path, wanted: &str) -> Result<Loaded, UpstrokeError> {
     let run_id = rundir::resolve_run_id(repo_root, wanted)?;
@@ -290,71 +292,6 @@ fn review_outcome(value: ReviewPassOutcome) -> &'static str {
         ReviewPassOutcome::Passed => "passed",
         ReviewPassOutcome::Failed => "failed",
         ReviewPassOutcome::Unavailable => "unavailable",
-    }
-}
-
-fn begin_snapshot(public: &Path, run_id: &str, path: &Path) -> Result<Vec<u8>, UpstrokeError> {
-    begin_snapshot_with(
-        run_id,
-        || rundir::is_running(public),
-        || events::read_bytes(path),
-    )
-}
-
-fn begin_snapshot_with(
-    run_id: &str,
-    mut is_running: impl FnMut() -> bool,
-    mut read: impl FnMut() -> Result<Vec<u8>, UpstrokeError>,
-) -> Result<Vec<u8>, UpstrokeError> {
-    if is_running() {
-        return Err(live_refusal(run_id));
-    }
-    let text = read()?;
-    if is_running() {
-        return Err(live_refusal(run_id));
-    }
-    Ok(text)
-}
-
-fn finish_snapshot(
-    public: &Path,
-    run_id: &str,
-    path: &Path,
-    original: &[u8],
-) -> Result<(), UpstrokeError> {
-    finish_snapshot_with(
-        run_id,
-        original,
-        || rundir::is_running(public),
-        || events::read_bytes(path),
-    )
-}
-
-fn finish_snapshot_with(
-    run_id: &str,
-    original: &[u8],
-    mut is_running: impl FnMut() -> bool,
-    mut read: impl FnMut() -> Result<Vec<u8>, UpstrokeError>,
-) -> Result<(), UpstrokeError> {
-    let current = read()?;
-    if is_running() {
-        return Err(live_refusal(run_id));
-    }
-    if current != original {
-        return Err(UpstrokeError::Refused {
-            message: format!(
-                "run `{run_id}` changed while its decision snapshot was being read; retry once the run is settled"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn live_refusal(run_id: &str) -> UpstrokeError {
-    UpstrokeError::Refused {
-        message: format!(
-            "run `{run_id}` is live and its decision dataset is still moving; wait for it to finish or stop it before exporting"
-        ),
     }
 }
 
@@ -594,6 +531,7 @@ fn decimal(bytes: &[u8], start: usize, len: usize) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::format::{failure_kind, failure_projection, is_supported_rfc3339};
+    use super::snapshot::{begin_snapshot_with, finish_snapshot_with};
     use super::*;
     use crate::events::AttemptRecord;
     use crate::ir::{Effort, Task, TaskKind, Tier};
