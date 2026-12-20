@@ -8,12 +8,12 @@ mod this_file_is_test_only {}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Barrier};
 
 use super::{
-    Boundary, Census, CensusStart, DiscoveredBy, LABEL_FILTER, Ownership, WriteCommand,
-    private_root_label, run_startup_census, view_path,
+    Boundary, Census, CensusStart, DiscoveredBy, LABEL_FILTER, Ownership, private_root_label,
+    run_startup_census, view_path,
 };
 #[cfg(unix)]
 use crate::error::UpstrokeError;
@@ -21,7 +21,7 @@ use crate::runner::container::intent::{
     ContainerName, LABEL_INCARNATION, LABEL_PRIVATE_ROOT, containers_dir,
 };
 use crate::runner::container::runtime::{
-    ContainerRuntime, ContainerTrace, Liveness, OwnerLiveness, QuestionBound, RuntimeOp,
+    ContainerRuntime, ContainerTrace, Liveness, QuestionBound, RuntimeOp,
 };
 use crate::runner::container::{
     ContainerHooks, DisposableDirView, FakeRuntime, RecordingHooks, TERMINATION_OBSERVATIONS,
@@ -31,9 +31,8 @@ use crate::runner::{InvocationId, ProbeTarget};
 use crate::topology::effects::ContainerSite;
 
 use helpers::{
-    Harness, IMAGE_ID, INC_1, INC_2, INC_3, Owner, POLICY_A, POLICY_B, REPO_KEY_A, REPO_KEY_B,
-    RUN_A, RUN_B, RUN_C, RecordingLiveness, agent_probe, at, fresh, refusal, resume, scratch,
-    shell_probe,
+    Harness, IMAGE_ID, INC_1, INC_2, INC_3, Owner, POLICY_A, REPO_KEY_A, REPO_KEY_B, RUN_A, RUN_B,
+    RUN_C, RecordingLiveness, agent_probe, at, fresh, refusal, resume, scratch, shell_probe,
 };
 
 struct WedgedRuntime {
@@ -183,77 +182,7 @@ fn the_owner_lock_is_probed_exactly_once_per_candidate() {
 
 #[test]
 fn a_live_runs_dead_earlier_incarnation_is_untouched_by_a_foreign_census() {
-    for owner_is_live in [true, false] {
-        let mut harness = Harness::new(if owner_is_live {
-            "crossed-live"
-        } else {
-            "crossed-dead"
-        });
-        let earlier = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-        let current = Owner::new(RUN_B, INC_2, REPO_KEY_A);
-        assert_eq!(
-            earlier.run_dir, current.run_dir,
-            "two incarnations of one run share one public run directory, which is what makes \
-             this the crossed cell rather than two unrelated runs"
-        );
-        if owner_is_live {
-            harness.liveness.set_live(&current.run_dir);
-        }
-        let old = seed(
-            &harness.root,
-            &harness.runtime,
-            &earlier,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-        let new = seed(
-            &harness.root,
-            &harness.runtime,
-            &current,
-            &agent_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-        assert_ne!(old, new, "the incarnation component separates the names");
-
-        let complete = harness
-            .census(&fresh(INC_3))
-            .expect("a foreign census of another run's containers");
-        let report = complete.report();
-
-        if owner_is_live {
-            assert!(report.reclaimed.is_empty(), "{:#?}", report.reclaimed);
-            assert_eq!(report.untouched.len(), 2);
-            assert!(report.was_untouched(&old) && report.was_untouched(&new));
-            assert!(
-                harness.holds(&old) && harness.holds(&new),
-                "a live owner's containers were killed, including the dead incarnation's"
-            );
-            assert!(harness.intent_exists(&old) && harness.intent_exists(&new));
-            for entry in &report.untouched {
-                assert_eq!(entry.ownership, Ownership::ForeignRunLiveOwner);
-            }
-        } else {
-            assert_eq!(report.reclaimed.len(), 2, "{:#?}", report.reclaimed);
-            assert!(report.untouched.is_empty());
-            assert!(!harness.holds(&old) && !harness.holds(&new));
-            assert!(!harness.intent_exists(&old) && !harness.intent_exists(&new));
-            for entry in &report.reclaimed {
-                assert_eq!(entry.ownership, Ownership::ForeignRunDeadOwner);
-            }
-            let incarnations: BTreeSet<&str> = report
-                .reclaimed
-                .iter()
-                .map(|entry| entry.incarnation.as_str())
-                .collect();
-            assert_eq!(
-                incarnations.len(),
-                2,
-                "a dead owner's containers span both its incarnations"
-            );
-        }
-    }
+    ownership_and_barrier::a_live_runs_dead_earlier_incarnation_is_untouched_by_a_foreign_census();
 }
 
 #[test]
@@ -263,43 +192,7 @@ fn arm_two_gives_one_answer_whatever_the_incarnation_that_reaches_it() {
 
 #[test]
 fn the_census_learns_no_incarnation_from_the_owner_liveness_seam() {
-    let harness = Harness::new("no-incarnation-from-lock");
-    let dead = Owner::new(RUN_B, INC_2, REPO_KEY_A);
-    seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    harness
-        .census(&resume(RUN_A, INC_1))
-        .expect("a census of a dead foreign owner");
-
-    harness.liveness.with_probe_log(|log| {
-        assert_eq!(log, std::slice::from_ref(&dead.run_dir));
-    });
-    let one_bit: bool = harness.liveness.is_running(&dead.run_dir);
-    assert!(!one_bit);
-
-    let source = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner/container/census.rs"),
-    )
-    .expect("the census module");
-    let production =
-        crate::effects::blank_comments_and_strings(&crate::effects::production_region(&source));
-    for needle in ["run.lock", "lock_file", "acquire", "holder"] {
-        assert!(
-            !production.contains(needle),
-            "the census names `{needle}`; the incarnation comes from run_started(4)/\
-             run_resumed(4) and is never read from lock-file contents"
-        );
-    }
-    assert!(
-        production.contains("is_running("),
-        "the census asks the one-bit seam, so this scan is looking at the right file"
-    );
+    ownership_and_barrier::the_census_learns_no_incarnation_from_the_owner_liveness_seam();
 }
 
 #[test]
@@ -394,63 +287,7 @@ fn orphan_reclaimed_before_slot_reset() {
 
 #[test]
 fn live_owner_untouched_while_dead_orphan_reclaimed() {
-    let mut harness = Harness::new("live-and-dead");
-    let live = Owner::new(RUN_A, INC_1, REPO_KEY_A);
-    let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B);
-    assert_ne!(live.repo_key, dead.repo_key, "different repositories");
-    assert_ne!(live.run_dir, dead.run_dir);
-    harness.liveness.set_live(&live.run_dir);
-
-    let a = seed(
-        &harness.root,
-        &harness.runtime,
-        &live,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    let b = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-
-    let complete = harness.census(&fresh(INC_3)).expect("the census completes");
-    let report = complete.report();
-
-    assert_eq!(report.reclaimed.len(), 1);
-    assert_eq!(report.reclaimed[0].name, b);
-    assert_eq!(report.untouched.len(), 1);
-    assert_eq!(report.untouched[0].name, a);
-    assert!(
-        harness.holds(&a),
-        "the live coordinator's container continues"
-    );
-    assert!(harness.intent_exists(&a));
-    assert!(!harness.holds(&b));
-
-    let named_a: Vec<String> = harness
-        .trace
-        .rendered()
-        .into_iter()
-        .filter(|entry| entry.starts_with("rt:") && entry.ends_with(a.as_str()))
-        .collect();
-    assert!(
-        named_a.is_empty(),
-        "the census issued operations against a live owner's container: {named_a:?}"
-    );
-
-    assert!(
-        at(&harness.trace, &format!("rt:observe:{b}"))
-            < at(&harness.trace, &format!("rt:remove:{b}"))
-    );
-    assert!(
-        !harness.trace.ops().contains(&RuntimeOp::InspectVolume),
-        "a census inspects no volume; the turn is taken by a consumer of the token"
-    );
+    ownership_and_barrier::live_owner_untouched_while_dead_orphan_reclaimed();
 }
 
 #[test]
@@ -526,109 +363,12 @@ fn labeled_orphan_without_intent_reclaimed() {
 
 #[test]
 fn same_run_resume_reclaims_earlier_incarnation_orphan() {
-    let harness = Harness::new("resume-earlier-incarnation");
-    let earlier = Owner::new(RUN_A, INC_1, REPO_KEY_A);
-    let probe = shell_probe();
-    let orphan = seed(
-        &harness.root,
-        &harness.runtime,
-        &earlier,
-        &probe,
-        Present::Both,
-        Liveness::Running,
-    );
-
-    let mine = Owner::new(RUN_A, INC_2, REPO_KEY_A);
-    let would_be = mine.name(&probe);
-    assert_eq!(
-        probe.render(),
-        shell_probe().render(),
-        "the probe identity repeats across incarnations by construction, which is why the \
-         name carries the incarnation"
-    );
-    assert_ne!(orphan, would_be, "the container names differ");
-    assert_ne!(
-        orphan.intent_path(&harness.root),
-        would_be.intent_path(&harness.root),
-        "the intent paths differ, so no earlier ownership evidence is overwritten"
-    );
-
-    let complete = harness
-        .census(&resume(RUN_A, INC_2))
-        .expect("the resume's census completes");
-    let report = complete.report();
-    assert_eq!(report.command, WriteCommand::Resume);
-    assert_eq!(report.reclaimed.len(), 1);
-    assert_eq!(report.reclaimed[0].name, orphan);
-    assert_eq!(
-        report.reclaimed[0].ownership,
-        Ownership::OwnRunEarlierIncarnation,
-        "dead by construction: the run lock is exclusive and this process holds it"
-    );
-    harness.liveness.with_probe_log(|log| {
-        assert!(
-            log.is_empty(),
-            "arm (i) probed the lock of the run this process is itself driving: {log:?}"
-        );
-    });
-    assert!(!harness.holds(&orphan) && !harness.intent_exists(&orphan));
-
-    assert!(
-        !harness.holds(&would_be),
-        "this incarnation has started nothing yet; the census precedes every invocation"
-    );
+    ownership_and_barrier::same_run_resume_reclaims_earlier_incarnation_orphan();
 }
 
 #[test]
 fn same_run_resume_censuses_recorded_root_after_default_changed() {
-    let recorded = Harness::new("recorded-root");
-    let tree = scratch("default-root-that-moved");
-    let other_root = tree.path();
-    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-
-    let in_recorded = seed(
-        &recorded.root,
-        &recorded.runtime,
-        &dead,
-        &shell_probe(),
-        Present::IntentOnly,
-        Liveness::Gone,
-    );
-    let mut hooks = RecordingHooks::new(ContainerTrace::off());
-    write_intent(
-        &mut hooks,
-        ContainerSite::WriteIntent,
-        other_root,
-        &in_recorded,
-        &dead.record(&shell_probe()),
-    )
-    .expect("an intent under the other root");
-
-    let complete = recorded
-        .census(&resume(RUN_A, INC_2))
-        .expect("the census completes");
-    assert_eq!(complete.private_root(), recorded.root.as_path());
-    assert_eq!(complete.report().reclaimed.len(), 1);
-    assert!(!recorded.intent_exists(&in_recorded));
-    assert!(
-        in_recorded.intent_path(other_root).exists(),
-        "the census reached into a root it was not given: different private roots are \
-         disjoint worlds"
-    );
-
-    let filtered: Vec<String> = recorded
-        .trace
-        .rendered()
-        .into_iter()
-        .filter(|entry| entry.starts_with("rt:list-by-label:"))
-        .collect();
-    assert_eq!(
-        filtered,
-        vec![format!(
-            "rt:list-by-label:{}",
-            private_root_label(&recorded.root)
-        )]
-    );
+    evidence_and_reachability::same_run_resume_censuses_recorded_root_after_default_changed();
 }
 
 #[test]
@@ -949,93 +689,12 @@ fn a_reclaimer_suspended_mid_sequence_converges_with_one_that_finished() {
 
 #[test]
 fn schema4_probe_container_owned_during_preflight_untouched_by_foreign_census() {
-    let mut harness = Harness::new("preflight-probes");
-    let preflighting = Owner::new(RUN_A, INC_1, REPO_KEY_A).with_policy(POLICY_A);
-    let dead = Owner::new(RUN_B, INC_2, REPO_KEY_B).with_policy(POLICY_B);
-    harness.liveness.set_live(&preflighting.run_dir);
-
-    let mut held = Vec::new();
-    for invocation in [shell_probe(), agent_probe()] {
-        held.push(seed(
-            &harness.root,
-            &harness.runtime,
-            &preflighting,
-            &invocation,
-            Present::Both,
-            Liveness::Running,
-        ));
-    }
-    let orphan = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-
-    let complete = harness
-        .census(&fresh(INC_3))
-        .expect("a concurrent foreign census");
-    let report = complete.report();
-    assert_eq!(report.untouched.len(), 2);
-    for name in &held {
-        assert!(report.was_untouched(name));
-        assert!(harness.holds(name), "a preflighting run's probe was killed");
-        assert!(harness.intent_exists(name));
-    }
-    assert_eq!(report.reclaimed.len(), 1);
-    assert_eq!(report.reclaimed[0].name, orphan);
-    assert!(!harness.holds(&orphan));
-
-    assert_eq!(
-        held.iter().collect::<BTreeSet<_>>().len(),
-        2,
-        "a shell probe and an agent probe, two distinct names"
-    );
+    ownership_and_barrier::schema4_probe_container_owned_during_preflight_untouched_by_foreign_census();
 }
 
 #[test]
 fn census_refuses_when_intents_exist_without_reachable_runtime() {
-    let harness = Harness::new("intents-without-runtime");
-    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    let name = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::IntentOnly,
-        Liveness::Gone,
-    );
-    harness.runtime.set_unreachable(RuntimeOp::ListByLabel);
-    assert!(
-        harness.runtime.probe().is_ok(),
-        "`probe` still answers: an implementation that gated on it would proceed here"
-    );
-
-    let error = harness
-        .census(&fresh(INC_2))
-        .expect_err("intents exist and the runtime cannot be reached");
-    let message = refusal(&error);
-    assert!(message.contains("cannot be reached"), "{message}");
-    assert!(
-        message.contains("prove those containers terminated"),
-        "{message}"
-    );
-    assert!(
-        harness.intent_exists(&name),
-        "the refusal happened before any effect: the record is untouched"
-    );
-    assert!(
-        harness.trace.sites().is_empty(),
-        "the refusal reached a funnel site: {:#?}",
-        harness.trace.rendered()
-    );
-
-    harness.runtime.set_reachable(RuntimeOp::ListByLabel);
-    let complete = harness.census(&fresh(INC_2)).expect("now it proceeds");
-    assert_eq!(complete.report().reclaimed.len(), 1);
-    assert!(!harness.intent_exists(&name));
+    evidence_and_reachability::census_refuses_when_intents_exist_without_reachable_runtime();
 }
 
 #[test]
@@ -1050,280 +709,22 @@ fn a_reachable_runtime_that_refuses_to_list_refuses_the_write_command() {
 
 #[test]
 fn census_report_names_reclaimed_probe_boundary() {
-    let harness = Harness::new("boundary-from-digest");
-    let one = Owner::new(RUN_B, INC_1, REPO_KEY_A).with_policy(POLICY_A);
-    let two = Owner::new(RUN_C, INC_2, REPO_KEY_B).with_policy(POLICY_B);
-    assert_ne!(one.policy, two.policy, "two distinct runner policies");
-
-    let first = seed(
-        &harness.root,
-        &harness.runtime,
-        &one,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    let second = seed(
-        &harness.root,
-        &harness.runtime,
-        &two,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-
-    let complete = harness.census(&fresh(INC_3)).expect("the census completes");
-    let report = complete.report();
-    assert_eq!(report.reclaimed.len(), 2);
-    assert_eq!(
-        report.boundary_of(&first),
-        Some(&Boundary::FromIntent(POLICY_A.to_owned()))
-    );
-    assert_eq!(
-        report.boundary_of(&second),
-        Some(&Boundary::FromIntent(POLICY_B.to_owned()))
-    );
-    let digests: BTreeSet<Option<&str>> = report
-        .reclaimed
-        .iter()
-        .map(|entry| entry.boundary.digest())
-        .collect();
-    assert_eq!(
-        digests.len(),
-        2,
-        "the report carried one boundary for two containers with different policies"
-    );
-
-    let recorded: BTreeSet<String> = [POLICY_A, POLICY_B]
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    let reported: BTreeSet<String> = report
-        .reclaimed
-        .iter()
-        .filter_map(|entry| entry.boundary.digest().map(str::to_owned))
-        .collect();
-    assert_eq!(reported, recorded);
-
-    assert!(!harness.root.join("events.jsonl").exists());
+    evidence_and_reachability::census_report_names_reclaimed_probe_boundary();
 }
 
 #[test]
 fn an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect() {
-    let cells: [(&str, &str, &str, bool, bool); 6] = [
-        ("own-run-own-incarnation", RUN_A, INC_1, false, true),
-        ("own-run-earlier-incarnation", RUN_A, INC_2, false, false),
-        (
-            "foreign-run-own-incarnation-lock-free",
-            RUN_C,
-            INC_1,
-            false,
-            false,
-        ),
-        (
-            "foreign-run-own-incarnation-lock-held",
-            RUN_C,
-            INC_1,
-            true,
-            false,
-        ),
-        (
-            "foreign-run-earlier-incarnation-lock-free",
-            RUN_C,
-            INC_2,
-            false,
-            false,
-        ),
-        (
-            "foreign-run-earlier-incarnation-lock-held",
-            RUN_C,
-            INC_2,
-            true,
-            false,
-        ),
-    ];
-    assert_eq!(
-        cells
-            .iter()
-            .map(|(_, run, incarnation, held, _)| (run, incarnation, held))
-            .collect::<BTreeSet<_>>()
-            .len(),
-        6,
-        "six distinct cells of {{owner run}} x {{incarnation}} x {{lock}}"
-    );
-    assert_eq!(
-        cells
-            .iter()
-            .filter(|(_, _, _, _, refuses)| *refuses)
-            .count(),
-        1,
-        "exactly one cell of the grid is arm (i)'s own-incarnation refusal; if a second one \
-         refuses, the comparison has been hoisted in front of the owner-run split again"
-    );
-
-    for (tag, run_id, incarnation, lock_held, refuses) in cells {
-        let mut harness = Harness::new(&format!("own-incarnation-{tag}"));
-        let orphan_owner = Owner::new(RUN_B, INC_3, REPO_KEY_B);
-        let orphan = seed(
-            &harness.root,
-            &harness.runtime,
-            &orphan_owner,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-        let suspect_owner = Owner::new(run_id, incarnation, REPO_KEY_A);
-        if lock_held {
-            harness.liveness.set_live(&suspect_owner.run_dir);
-        }
-        let suspect = seed(
-            &harness.root,
-            &harness.runtime,
-            &suspect_owner,
-            &agent_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-
-        let outcome = harness.census(&resume(RUN_A, INC_1));
-        if refuses {
-            let error = outcome.expect_err("refused");
-            let message = refusal(&error);
-            assert!(message.contains("own incarnation"), "[{tag}] {message}");
-            assert!(
-                message.contains("cannot exist at census time"),
-                "[{tag}] {message}"
-            );
-            assert!(
-                harness.trace.sites().is_empty(),
-                "[{tag}] the census reclaimed something and then refused: {:#?}",
-                harness.trace.rendered()
-            );
-            assert!(
-                harness.holds(&orphan) && harness.intent_exists(&orphan),
-                "[{tag}] the other orphan was reclaimed on behalf of a write command that refused"
-            );
-            assert!(
-                harness.holds(&suspect) && harness.intent_exists(&suspect),
-                "[{tag}] the container the census refused over was killed anyway"
-            );
-        } else {
-            let complete = outcome.expect("an earlier incarnation is reclaimable or skipped");
-            assert!(!harness.holds(&orphan), "[{tag}] the dead orphan survived");
-            assert_eq!(
-                harness.holds(&suspect),
-                lock_held,
-                "[{tag}] a live foreign owner's container was killed, or a dead one survived"
-            );
-            assert_eq!(
-                complete.report().was_untouched(&suspect),
-                lock_held,
-                "[{tag}] the report disagrees with what happened to the machine"
-            );
-        }
-    }
+    ownership_and_barrier::an_intent_naming_this_processs_own_incarnation_is_refused_before_any_effect();
 }
 
 #[test]
 fn a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_killed() {
-    for (tag, incarnation) in [("own", INC_1), ("earlier", INC_2)] {
-        let mut harness = Harness::new(&format!("held-foreign-{tag}"));
-        let owner = Owner::new(RUN_C, incarnation, REPO_KEY_B);
-        harness.liveness.set_live(&owner.run_dir);
-        let container = seed(
-            &harness.root,
-            &harness.runtime,
-            &owner,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-
-        let complete = harness
-            .census(&resume(RUN_A, INC_1))
-            .expect("a live foreign owner is skipped, whatever its incarnation");
-        assert!(complete.report().was_untouched(&container), "[{tag}]");
-        assert_eq!(
-            complete
-                .report()
-                .untouched
-                .iter()
-                .map(|entry| entry.ownership)
-                .collect::<Vec<_>>(),
-            vec![Ownership::ForeignRunLiveOwner],
-            "[{tag}]"
-        );
-        assert!(
-            harness.holds(&container),
-            "[{tag}] a live owner's container was killed"
-        );
-        assert!(harness.intent_exists(&container), "[{tag}]");
-        assert!(harness.view_exists(&container), "[{tag}]");
-        assert!(
-            harness.trace.sites().is_empty(),
-            "[{tag}] the funnel touched a live owner's container: {:#?}",
-            harness.trace.rendered()
-        );
-    }
+    ownership_and_barrier::a_live_foreign_owners_container_naming_this_incarnation_is_refused_and_not_killed();
 }
 
 #[test]
 fn a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed() {
-    for (tag, lock_held) in [("free", false), ("held", true)] {
-        let mut harness = Harness::new(&format!("dead-foreign-own-incarnation-{tag}"));
-        let owner = Owner::new(RUN_C, INC_1, REPO_KEY_B);
-        if lock_held {
-            harness.liveness.set_live(&owner.run_dir);
-        }
-        let container = seed(
-            &harness.root,
-            &harness.runtime,
-            &owner,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-
-        let complete = harness
-            .census(&resume(RUN_A, INC_1))
-            .expect("arm (ii) classifies by the owner's lock, whatever the incarnation");
-        let report = complete.report();
-        assert_eq!(
-            report.was_untouched(&container),
-            lock_held,
-            "[{tag}] the report disagrees with the owner's lock"
-        );
-        assert_eq!(
-            harness.holds(&container),
-            lock_held,
-            "[{tag}] a dead owner's container survived, or a live owner's was killed"
-        );
-        assert_eq!(
-            harness.intent_exists(&container),
-            lock_held,
-            "[{tag}] the intent record and the container disagree"
-        );
-        assert_eq!(
-            report
-                .reclaimed
-                .iter()
-                .map(|entry| entry.ownership)
-                .collect::<Vec<_>>(),
-            if lock_held {
-                Vec::new()
-            } else {
-                vec![Ownership::ForeignRunDeadOwner]
-            },
-            "[{tag}]"
-        );
-        harness.liveness.with_probe_log(|log| {
-            assert_eq!(
-                log,
-                std::slice::from_ref(&owner.run_dir),
-                "[{tag}] arm (ii) reached without probing the owner's run.lock"
-            );
-        });
-    }
+    ownership_and_barrier::a_dead_foreign_owners_container_naming_this_incarnation_is_reclaimed();
 }
 
 #[test]
@@ -1348,60 +749,7 @@ fn the_stable_prefix_barrier_refuses_each_of_its_four_predicates_independently()
 
 #[test]
 fn both_halves_of_discovery_are_scanned_and_every_cell_is_classified() {
-    let harness = Harness::new("both-halves");
-    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    let invocations = [
-        InvocationId::probe(ProbeTarget::Shell, 0).expect("shell probe 0"),
-        InvocationId::probe(ProbeTarget::Shell, 1).expect("shell probe 1"),
-        agent_probe(),
-    ];
-    let cells = [Present::Both, Present::IntentOnly, Present::LabelOnly];
-    let mut expected = Vec::new();
-    for (invocation, present) in invocations.iter().zip(cells) {
-        let name = seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            invocation,
-            present,
-            Liveness::Running,
-        );
-        expected.push((
-            name,
-            match present {
-                Present::Both => DiscoveredBy::IntentAndLabel,
-                Present::IntentOnly | Present::IntentAndViewAfterReaper => DiscoveredBy::IntentOnly,
-                Present::LabelOnly => DiscoveredBy::LabelOnly,
-            },
-        ));
-    }
-
-    let complete = harness.census(&fresh(INC_2)).expect("the census completes");
-    let report = complete.report();
-    assert_eq!(report.reclaimed.len(), 3);
-    for (name, discovered_by) in &expected {
-        let entry = report
-            .reclaimed
-            .iter()
-            .find(|entry| &entry.name == name)
-            .unwrap_or_else(|| panic!("`{name}` was not reclaimed: {:#?}", report.reclaimed));
-        assert_eq!(entry.discovered_by, *discovered_by);
-        assert!(!harness.holds(name) && !harness.intent_exists(name));
-    }
-    let cells: BTreeSet<DiscoveredBy> = report
-        .reclaimed
-        .iter()
-        .map(|entry| entry.discovered_by)
-        .collect();
-    assert_eq!(
-        cells.into_iter().collect::<Vec<_>>(),
-        DiscoveredBy::ALL.to_vec(),
-        "the fixture reached every cell the enum declares"
-    );
-
-    let empty = Harness::new("neither-half");
-    let complete = empty.census(&fresh(INC_2)).expect("an empty namespace");
-    assert!(complete.report().reclaimed.is_empty());
+    evidence_and_reachability::both_halves_of_discovery_are_scanned_and_every_cell_is_classified();
 }
 
 #[test]
@@ -1416,30 +764,7 @@ fn the_private_root_label_is_injective_over_hostile_roots() {
 
 #[test]
 fn every_topology_write_command_performs_the_census() {
-    let mut reclaimed_by = Vec::new();
-    for command in WriteCommand::ALL {
-        let harness = Harness::new(&format!("write-command-{}", command.name()));
-        let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-        let name = seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-        let start = match command {
-            WriteCommand::Run => fresh(INC_2),
-            WriteCommand::Resume => resume(RUN_A, INC_2),
-        };
-        let complete = harness.census(&start).expect("the census completes");
-        assert_eq!(complete.report().command, *command);
-        assert_eq!(complete.report().reclaimed.len(), 1);
-        assert!(!harness.holds(&name));
-        reclaimed_by.push(*command);
-    }
-    assert_eq!(reclaimed_by, WriteCommand::ALL.to_vec());
-    assert_eq!(WriteCommand::ALL.len(), 2);
+    token_census::every_topology_write_command_performs_the_census();
 }
 
 #[test]
@@ -1472,107 +797,12 @@ fn the_token_scan_excuses_a_return_position_and_nothing_else() {
 
 #[test]
 fn r20_is_persistent_output_in_every_at_run_end_outcome_and_no_census_path_touches_it() {
-    const AT_RUN_END: &[(&str, &str)] = &[
-        ("Complete", "persistent_output"),
-        ("Parked", "persistent_output"),
-        ("Halted", "persistent_output"),
-        ("BudgetExceeded", "persistent_output"),
-        ("NoRunFinished", "persistent_output"),
-    ];
-    assert_eq!(AT_RUN_END.len(), 5);
-    let dispositions: BTreeSet<&str> = AT_RUN_END.iter().map(|(_, value)| *value).collect();
-    assert_eq!(
-        dispositions.into_iter().collect::<Vec<_>>(),
-        vec!["persistent_output"],
-        "R20 is operator-owned in every outcome; a row with a `pruned` cell is a row a run \
-         may clean up"
-    );
-
-    let harness = Harness::new("r20-untouched");
-    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    harness.runtime.add_volume("upstroke-claude-code");
-    for invocation in [shell_probe(), agent_probe()] {
-        seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            &invocation,
-            Present::Both,
-            Liveness::Running,
-        );
-    }
-    let complete = harness.census(&fresh(INC_2)).expect("the census completes");
-    assert_eq!(complete.report().reclaimed.len(), 2);
-    assert!(
-        !harness.trace.ops().contains(&RuntimeOp::InspectVolume),
-        "a census inspected a volume: {:?}",
-        harness.trace.ops()
-    );
-    assert!(
-        harness
-            .runtime
-            .volume_present("upstroke-claude-code")
-            .expect("ask the runtime"),
-        "the volume this census reclaimed containers around is still there"
-    );
-
-    let production =
-        crate::effects::blank_comments_and_strings(&crate::effects::production_region(
-            &fs::read_to_string(
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/runner/container/census.rs"),
-            )
-            .expect("the census module"),
-        ));
-    for needle in ["volume_present", "add_volume", "remove_volume"] {
-        assert!(!production.contains(needle), "the census names `{needle}`");
-    }
+    evidence_and_reachability::r20_is_persistent_output_in_every_at_run_end_outcome_and_no_census_path_touches_it();
 }
 
 #[test]
 fn r26_is_released_in_four_outcomes_and_the_census_is_the_mechanism_for_no_run_finished() {
-    const AT_RUN_END: &[(&str, &str)] = &[
-        ("Complete", "released"),
-        ("Parked", "released"),
-        ("Halted", "released"),
-        ("BudgetExceeded", "released"),
-        ("NoRunFinished", "reclaimed at the next write-command start"),
-    ];
-    assert_eq!(AT_RUN_END.len(), 5);
-    assert_eq!(
-        AT_RUN_END
-            .iter()
-            .filter(|(_, value)| *value == "released")
-            .count(),
-        4,
-        "a container surviving a park or a budget stop keeps spending while the run is \
-         supposed to be quiescent"
-    );
-
-    let harness = Harness::new("r26-no-run-finished");
-    let never_finished = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    let name = seed(
-        &harness.root,
-        &harness.runtime,
-        &never_finished,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    assert!(
-        harness.view_exists(&name),
-        "R19's directory is there to prune"
-    );
-    harness.census(&fresh(INC_2)).expect("the census completes");
-    assert!(!harness.holds(&name), "R26: the container");
-    assert!(!harness.view_exists(&name), "R19: the view");
-    assert!(!harness.intent_exists(&name), "R26: the intent record");
-    assert!(
-        fs::read_dir(containers_dir(&harness.root))
-            .expect("the namespace")
-            .next()
-            .is_none(),
-        "the ledgers balance: nothing is left in the namespace"
-    );
+    evidence_and_reachability::r26_is_released_in_four_outcomes_and_the_census_is_the_mechanism_for_no_run_finished();
 }
 
 #[test]
@@ -2009,84 +1239,13 @@ fn the_recorded_run_directory_distinguishes_directories_a_lossy_rendering_merged
 #[test]
 #[cfg(unix)]
 fn a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is() {
-    let mut harness = Harness::new("hostile-run-dir-live-owner");
-    let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
-    let lossy = PathBuf::from("/repo/a/.upstroke/runs/B");
-    assert_ne!(real, lossy);
-
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
-    harness.liveness.set_live(&live.run_dir);
-    let held = seed(
-        &harness.root,
-        &harness.runtime,
-        &live,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    let dead = Owner::new(RUN_C, INC_3, REPO_KEY_B);
-    let orphan = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &agent_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-
-    let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    harness.liveness.with_probe_log(|log| {
-        assert!(
-            log.contains(&live.run_dir),
-            "the census never asked about the directory the owner actually locked: {log:?}"
-        );
-        assert!(
-            !log.contains(&lossy),
-            "the census probed `{}`, a different real directory, where there is no lock: {log:?}",
-            lossy.display()
-        );
-    });
-    assert!(
-        complete.report().was_untouched(&held),
-        "a live owner's container was reclaimed"
-    );
-    assert!(harness.holds(&held) && harness.intent_exists(&held));
-    assert!(
-        !harness.holds(&orphan),
-        "the dead orphan beside it survived"
-    );
+    path_labels::a_live_owner_under_a_hostile_run_directory_is_probed_where_it_actually_is();
 }
 
 #[test]
 #[cfg(unix)]
 fn a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock() {
-    let mut harness = Harness::new("hostile-run-dir-label-only");
-    let real = PathBuf::from(r"/repo\a/.upstroke/runs/B");
-    let live = Owner::new(RUN_B, INC_2, REPO_KEY_A).with_run_dir(real);
-    harness.liveness.set_live(&live.run_dir);
-    let held = seed(
-        &harness.root,
-        &harness.runtime,
-        &live,
-        &shell_probe(),
-        Present::LabelOnly,
-        Liveness::Running,
-    );
-
-    let complete = harness.census(&fresh(INC_1)).expect("a foreign census");
-    harness.liveness.with_probe_log(|log| {
-        assert_eq!(
-            log,
-            std::slice::from_ref(&live.run_dir),
-            "the label half of discovery probed a different directory than the record half"
-        );
-    });
-    assert!(complete.report().was_untouched(&held));
-    assert_eq!(
-        complete.report().untouched[0].discovered_by,
-        DiscoveredBy::LabelOnly
-    );
-    assert!(harness.holds(&held));
+    path_labels::a_label_only_container_under_a_hostile_run_directory_reaches_the_same_lock();
 }
 
 #[test]
@@ -2101,130 +1260,13 @@ fn a_run_directory_that_names_no_lock_blocks_admission_from_either_source() {
 
 #[test]
 fn a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachable() {
-    let diagnostics: [(&str, &str, bool); 4] = [
-        (
-            "the process cannot use the socket",
-            "permission denied while trying to connect to the docker API at \
-             unix:///var/run/docker.sock",
-            true,
-        ),
-        (
-            "the socket is not there",
-            "failed to connect to the docker API at unix:///nonexistent/docker.sock; check if \
-             the path is correct and if the daemon is running: dial unix \
-             /nonexistent/docker.sock: connect: no such file or directory",
-            true,
-        ),
-        (
-            "the daemon is not listening",
-            "Cannot connect to the Docker daemon at tcp://127.0.0.1:1. Is the docker daemon \
-             running?",
-            true,
-        ),
-        (
-            "the daemon answered and would not list",
-            "Error response from daemon: conflict: unable to list containers",
-            false,
-        ),
-    ];
-
-    for (what, stderr, unreachable) in diagnostics {
-        let harness = Harness::new("no-intents-diagnostic");
-        harness
-            .runtime
-            .set_docker_stderr(RuntimeOp::ListByLabel, stderr);
-        let outcome = harness.census(&fresh(INC_1));
-        if unreachable {
-            let complete = outcome.unwrap_or_else(|error| {
-                panic!(
-                    "[{what}] a machine with no container evidence refused to run at all: {error}"
-                )
-            });
-            assert_eq!(
-                complete.report().runtime_use,
-                super::RuntimeUse::NotRequired,
-                "[{what}] the report claims the runtime was consulted"
-            );
-            assert!(complete.report().reclaimed.is_empty(), "[{what}]");
-        } else {
-            let error = outcome.expect_err("a runtime that answered and would not list");
-            let message = refusal(&error);
-            assert!(
-                message.contains("reached and refused"),
-                "[{what}] {message}"
-            );
-        }
-
-        let harness = Harness::new("one-intent-diagnostic");
-        let owner = Owner::new(RUN_B, INC_2, REPO_KEY_A);
-        seed(
-            &harness.root,
-            &harness.runtime,
-            &owner,
-            &shell_probe(),
-            Present::IntentOnly,
-            Liveness::Gone,
-        );
-        harness
-            .runtime
-            .set_docker_stderr(RuntimeOp::ListByLabel, stderr);
-        let error = harness
-            .census(&fresh(INC_1))
-            .expect_err("an intent exists and the runtime did not list");
-        let message = refusal(&error);
-        assert!(
-            message.contains(stderr.split(':').next().unwrap_or(stderr)),
-            "[{what}] the refusal must quote what the runtime said: {message}"
-        );
-        assert!(
-            harness.trace.sites().is_empty(),
-            "[{what}] the census performed an effect before refusing: {:#?}",
-            harness.trace.rendered()
-        );
-    }
+    evidence_and_reachability::a_census_with_no_intents_proceeds_past_every_diagnostic_that_means_unreachable();
 }
 
 #[test]
 fn a_resume_converges_on_a_container_a_foreign_fresh_census_already_removed() {
-    for (tag, first, second) in [
-        ("fresh then resume", fresh(INC_2), resume(RUN_A, INC_3)),
-        ("resume then fresh", resume(RUN_A, INC_3), fresh(INC_2)),
-    ] {
-        let harness = Harness::new(&format!("cross-role-converge-{tag}"));
-        let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-        let name = seed(
-            &harness.root,
-            &harness.runtime,
-            &dead,
-            &shell_probe(),
-            Present::Both,
-            Liveness::Running,
-        );
-
-        let one = harness
-            .census(&first)
-            .unwrap_or_else(|error| panic!("[{tag}] the first reclaimer refused: {error}"));
-        assert_eq!(one.report().reclaimed.len(), 1, "[{tag}]");
-        assert!(
-            !harness.holds(&name) && !harness.intent_exists(&name),
-            "[{tag}]"
-        );
-
-        let two = harness.census(&second).unwrap_or_else(|error| {
-            panic!(
-                "[{tag}] the second reclaimer refused over state the first had already \
-                 reclaimed: {error}"
-            )
-        });
-        assert!(two.report().reclaimed.is_empty(), "[{tag}]");
-        assert!(two.report().untouched.is_empty(), "[{tag}]");
-        assert_eq!(
-            two.report().command,
-            second.command(),
-            "[{tag}] the report names the wrong write command"
-        );
-        assert_ne!(one.report().command, two.report().command, "[{tag}]");
-    }
+    ownership_and_barrier::a_resume_converges_on_a_container_a_foreign_fresh_census_already_removed(
+    );
 }
 
 #[test]
@@ -2318,53 +1360,7 @@ fn a_fresh_and_a_resuming_census_race_one_container_and_converge() {
 
 #[test]
 fn st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery() {
-    let harness = Harness::new("st16-j-before-any-effect");
-    let dead = Owner::new(RUN_B, INC_1, REPO_KEY_A);
-    let name = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::IntentOnly,
-        Liveness::Gone,
-    );
-    harness.runtime.set_unreachable(RuntimeOp::ListByLabel);
-
-    let outcome = harness.census(&fresh(INC_2));
-    let message = refusal(
-        outcome
-            .as_ref()
-            .expect_err("intents exist, runtime unreachable"),
-    );
-    assert!(message.contains("cannot be reached"), "{message}");
-
-    assert!(
-        harness.trace.sites().is_empty(),
-        "a funnel site ran before the refusal: {:#?}",
-        harness.trace.rendered()
-    );
-    assert_eq!(
-        harness.runtime.calls(),
-        vec![RuntimeOp::ListByLabel],
-        "the census asked the runtime something other than the reachability question before \
-         refusing: {:?}",
-        harness.runtime.calls()
-    );
-    assert!(
-        harness.intent_exists(&name),
-        "the record was touched before the refusal"
-    );
-    harness.liveness.with_probe_log(|log| {
-        assert!(
-            log.is_empty(),
-            "an owner's lock was probed on behalf of a write command that refused: {log:?}"
-        );
-    });
-
-    assert!(
-        outcome.is_err(),
-        "a refusing census must produce no CensusComplete"
-    );
+    token_census::st16_j_refuses_before_any_effect_and_before_the_token_that_precedes_recovery();
 }
 
 #[test]
@@ -2425,58 +1421,7 @@ fn an_intent_only_candidate_after_the_reaper_still_has_its_view_pruned() {
 
 #[test]
 fn an_unpruned_view_is_reclaimed_because_its_intent_survived() {
-    use crate::topology::effects::{EffectSiteId, HookPhase};
-
-    let harness = Harness::new("anchor");
-    let dead = Owner::new(RUN_A, INC_1, REPO_KEY_A);
-    let name = seed(
-        &harness.root,
-        &harness.runtime,
-        &dead,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    assert!(harness.view_exists(&name), "the fixture's premise");
-
-    let mut hooks = RecordingHooks::new(harness.trace.clone());
-    hooks.fail_at(
-        EffectSiteId::Container(ContainerSite::UnmountGitView),
-        HookPhase::Before,
-    );
-    let refused = harness
-        .run_with(&mut hooks, &resume(RUN_A, INC_2))
-        .expect_err("a census that could not prune a view must not report completion");
-    let _ = refusal(&refused);
-
-    assert!(!harness.holds(&name), "the container was removed");
-    assert!(harness.view_exists(&name), "the fixture's obstruction held");
-    assert!(
-        harness.intent_exists(&name),
-        "the R26 record was removed while the R19 view it is the only handle on survived; \
-         `<R>/views` is never enumerated, so nothing can ever find that directory again"
-    );
-
-    let complete = harness
-        .census(&resume(RUN_A, INC_3))
-        .expect("the census completes");
-    assert_eq!(complete.report().reclaimed.len(), 1);
-    assert!(!harness.view_exists(&name), "R19 still has residue");
-    assert!(!harness.intent_exists(&name));
-
-    let clean = Harness::new("anchor-control");
-    let name = seed(
-        &clean.root,
-        &clean.runtime,
-        &dead,
-        &shell_probe(),
-        Present::Both,
-        Liveness::Running,
-    );
-    clean
-        .census(&resume(RUN_A, INC_2))
-        .expect("the census completes");
-    assert!(!clean.view_exists(&name) && !clean.intent_exists(&name));
+    evidence_and_reachability::an_unpruned_view_is_reclaimed_because_its_intent_survived();
 }
 
 #[test]
